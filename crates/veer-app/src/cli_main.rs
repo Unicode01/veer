@@ -38,8 +38,16 @@ pub const VEER_USAGE: &str = r#"Usage:
   veer version [--json]    show build information
   veer help                show this help
 
-Run "veer plugin help", "veer kfuncs help", "veer hot-restart help",
-"veer tls help" or "veer token help" for command details.
+With the daemon running (as root, through its local API socket):
+  veer readonly [on|off]   keep the panel and the API from changing anything
+  veer rule|site|range|egress-nat|network|reservation|ipv6 <command>
+                           list, show, add, update, delete, enable, disable
+  veer plugin list|show|enable|disable|action|logs|records <...>
+  veer show <what>         interfaces, workers, runtime, stats, egress targets
+  veer flows evict <...>   end matching active flows
+  veer api [METHOD] PATH   call any API route
+
+Run "veer <command> help" for command details.
 "#;
 
 /// Go `writeVeerUsage`.

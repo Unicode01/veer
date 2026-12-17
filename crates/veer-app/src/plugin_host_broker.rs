@@ -256,14 +256,17 @@ pub fn plugin_host_event_needs_result(event: &PluginControlEvent) -> bool {
     event.kind == "action" && event.action.as_ref().is_some_and(|action| action.runtime_update == "runtime_query")
 }
 
-/// Go `exportPluginHandlerResult`.
+/// Go `exportPluginHandlerResult`. A result the host cannot take (too large,
+/// not JSON) is the handler's own failure: the runtime ran it, so it does
+/// not count toward the handler's circuit (plugin_control_health.rs).
 pub fn export_plugin_handler_result(value: &Value, label: &str, limit: usize) -> Result<GoValue> {
+    use crate::plugin_control_health::PluginControlHandlerError;
     if value.is_undefined() {
         return Ok(GoValue::Nil);
     }
-    let data = json::marshal(&value.export()).map_err(|err| anyhow!("{label} is not JSON serializable: {err}"))?;
+    let data = json::marshal(&value.export()).map_err(|err| anyhow::Error::new(PluginControlHandlerError(format!("{label} is not JSON serializable: {err}"))))?;
     if data.len() > limit {
-        return Err(anyhow!("{label} exceeds {limit} bytes"));
+        return Err(anyhow::Error::new(PluginControlHandlerError(format!("{label} exceeds {limit} bytes"))));
     }
     Ok(plugin_control_decode_json(&data))
 }

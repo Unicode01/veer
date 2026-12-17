@@ -325,6 +325,50 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
             ("expires_unix", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
+    // The terminal table (docs/DEVICES.md 3.3): written when a policy
+    // changes and when the daemon stops, never periodically.
+    (
+        "devices",
+        &[
+            ("mac", "TEXT PRIMARY KEY"),
+            ("device_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_kbps", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_kbps", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocked", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_packets", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_packets", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_dropped", "INTEGER NOT NULL DEFAULT 0"),
+            ("download_dropped", "INTEGER NOT NULL DEFAULT 0"),
+            ("first_seen", "TEXT NOT NULL DEFAULT ''"),
+            ("last_seen", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    ),
+    // Settings of the device list (docs/DEVICES.md 9.4): one row per
+    // name, written when the panel changes one.
+    (
+        "device_settings",
+        &[
+            ("name", "TEXT PRIMARY KEY"),
+            ("value", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    ),
+    // The DHCPv4 leases (docs/DEVICES.md 6.6): written when the daemon
+    // stops, read when it starts. The key (bridge, client_key) is a table
+    // constraint, which the column list can only carry after the last
+    // column; the table is new, so no ALTER ever adds that column.
+    (
+        "dhcpv4_leases",
+        &[
+            ("bridge", "TEXT NOT NULL DEFAULT ''"),
+            ("client_key", "TEXT NOT NULL DEFAULT ''"),
+            ("mac", "TEXT NOT NULL DEFAULT ''"),
+            ("ip", "TEXT NOT NULL DEFAULT ''"),
+            ("hostname", "TEXT NOT NULL DEFAULT ''"),
+            ("expires_at", "INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bridge, client_key)"),
+        ],
+    ),
 ];
 
 /// Go `SchemaIndexes`.
@@ -924,7 +968,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 19);
+        assert_eq!(SCHEMA.len(), 22);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

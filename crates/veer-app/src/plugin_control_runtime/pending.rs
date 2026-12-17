@@ -120,6 +120,7 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
         per_cpu: Some(controller.clone()),
         scan: Some(controller.clone()),
         ring_read: Some(controller.clone()),
+        open: Some(controller.clone()),
         transaction: Some(controller.clone()),
         data_applier_provider: Some(controller.clone()),
         update_provider: Some(controller.clone()),
@@ -127,6 +128,7 @@ pub fn plugin_control_controllers_for_process_manager(pm: Weak<crate::procmgr::P
         action_update_provider: Some(controller),
         attachment_status: Some(Arc::new(crate::plugin_control_attachments::ProcessManagerAttachmentStatus(pm.clone()))),
         dataplane_policy: Some(Arc::new(crate::dataplane_policy::ProcessManagerDataplanePolicy(pm.clone()))),
+        devices: Some(Arc::new(crate::plugin_control_devices::ProcessManagerDevices(pm.clone()))),
         process_manager: Some(pm),
         ..Default::default()
     }
@@ -213,6 +215,8 @@ pub struct PluginControlManagerExt {
     pub blob_store: Mutex<Option<Arc<crate::plugin_blob_store::PluginBlobStore>>>,
     pub l2_transport: Mutex<Option<Arc<dyn PluginControlL2Transport>>>,
     pub udp_transport: Mutex<Option<Arc<dyn PluginControlUDPTransport>>>,
+    /// `net.icmp.ping`'s probes (tests replace it).
+    pub icmp_transport: Mutex<Option<Arc<dyn crate::plugin_control_icmp::PluginControlICMPTransport>>>,
     /// Go `nativePool` (3c-4).
     pub native_pool: Option<Arc<crate::plugin_native_worker::PluginNativeWorkerPool>>,
     /// Go `nativeHostCalls` (3c-4).
@@ -240,6 +244,7 @@ impl Default for PluginControlManagerExt {
             blob_store: Mutex::new(None),
             l2_transport: Mutex::new(None),
             udp_transport: Mutex::new(None),
+            icmp_transport: Mutex::new(None),
             native_pool: None,
             native: Default::default(),
             network_broker: Mutex::new(None),
@@ -260,6 +265,7 @@ impl PluginControlManagerExt {
             native_pool: Some(crate::plugin_native_worker::new_plugin_native_worker_pool(cfg.map(|cfg| Arc::new(cfg.clone())))),
             l2_transport: Mutex::new(Some(crate::plugin_control_l2::new_plugin_control_l2_transport())),
             udp_transport: Mutex::new(Some(crate::plugin_control_udp::new_plugin_control_udp_transport())),
+            icmp_transport: Mutex::new(Some(crate::plugin_control_icmp::new_plugin_control_icmp_transport())),
             socket_registry: Mutex::new(Some(crate::plugin_control_socket::PluginControlSocketRegistry::new(Some(socket_transport.clone())))),
             network_broker: Mutex::new(Some(crate::plugin_control_client::new_plugin_control_network_broker(Some(socket_transport)))),
             secret_store: crate::plugin_secrets::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),

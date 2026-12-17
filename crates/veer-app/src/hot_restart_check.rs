@@ -50,6 +50,8 @@ mod linux {
         hot_restart_overall_verdict, HOT_RESTART_SOURCE_NONE, HOT_RESTART_SOURCE_PINNED, HOT_RESTART_SOURCE_RUNNING, HOT_RESTART_VERDICT_COLD,
         HOT_RESTART_VERDICT_HOT, HOT_RESTART_VERDICT_NONE, HOT_RESTART_VERDICT_UNKNOWN,
     };
+    use crate::kernel_capacity::KernelMapCapacities;
+    use crate::kernel_load_settings_linux::KernelLoadSettings;
     use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
     use crate::kernel_runtime_hotrestart_linux::{
         build_tc_kernel_hot_restart_map_state, build_xdp_kernel_hot_restart_map_state, compare_kernel_hot_restart_map_replacements,
@@ -62,7 +64,7 @@ mod linux {
         VEER_RUNTIME_STATE_DIR_ENV,
     };
     use crate::kernel_runtime_linux::{
-        load_embedded_kernel_collection_spec, KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, KERNEL_STATS_MAP_NAME, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4,
+        load_embedded_kernel_collection_spec_with_settings, KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, KERNEL_STATS_MAP_NAME, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4,
         KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4,
         KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, TC_FLOW_MIGRATION_FLAG_V4_OLD, TC_FLOW_MIGRATION_FLAG_V6_OLD,
     };
@@ -108,14 +110,15 @@ mod linux {
             std::env::set_var(VEER_RUNTIME_STATE_DIR_ENV, Path::new(&opts.install_dir).join(".kernel-state"));
         }
         let mut report = HotRestartCheckReport::default();
-        let (traffic_stats, found) = hot_restart_check_traffic_stats(&opts.config_path)?;
+        let (settings, found) = hot_restart_check_settings(&opts.config_path)?;
+        let traffic_stats = settings.traffic_stats;
         if found {
             report.config = opts.config_path.clone();
         } else {
             report.notes.push(format!("no config at {}; checking with the default settings", opts.config_path));
         }
         report.traffic_stats = traffic_stats;
-        let checks = new_hot_restart_engine_checks(traffic_stats, opts.skip_stats)?;
+        let checks = new_hot_restart_engine_checks(settings, opts.skip_stats)?;
         let mut daemons = HotRestartLiveDaemons::default();
         let mut engines = Vec::with_capacity(checks.len());
         for check in &checks {
@@ -131,14 +134,27 @@ mod linux {
     /// itself because `loadConfig` also tightens the file's permissions,
     /// and the check changes nothing.
     pub fn hot_restart_check_traffic_stats(path: &str) -> Result<(bool, bool)> {
+        hot_restart_check_settings(path).map(|(settings, found)| (settings.traffic_stats, found))
+    }
+
+    /// Every load-time setting the next daemon loads the TC object with
+    /// (traffic statistics, the terminal table, the bridge path kfunc), and
+    /// whether the config exists.
+    pub fn hot_restart_check_settings(path: &str) -> Result<(KernelLoadSettings, bool)> {
         let data = match std::fs::read(path) {
             Ok(data) => data,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((false, false)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((KernelLoadSettings::default(), false)),
             Err(err) => return Err(anyhow!("read config: {}", crate::goerr::path_error("open", path, &err))),
         };
         let mut cfg = Config::default();
         veer_gocompat::json::unmarshal(&data, &mut cfg).map_err(|err| anyhow!("parse config {path}: {err}"))?;
-        Ok((cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC), true))
+        let settings = KernelLoadSettings {
+            traffic_stats: cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC),
+            terminals: cfg.device_table,
+            // The module the running daemon loaded stays for the next one.
+            bridge_kfunc: crate::kernel_runtime_linux::kernel_bridge_kfunc_available(),
+        };
+        Ok((settings, true))
     }
 
     /// Go `hotRestartEngineCheck`: what the successor would start one engine
@@ -152,10 +168,13 @@ mod linux {
     }
 
     /// Go `newHotRestartEngineChecks`: the TC and XDP objects of this
-    /// binary with the config's settings.
-    pub fn new_hot_restart_engine_checks(traffic_stats: bool, skip_stats: bool) -> Result<Vec<HotRestartEngineCheck>> {
-        let tc_spec = load_embedded_kernel_collection_spec(traffic_stats)?;
-        let tc_hash = kernel_tc_hot_restart_object_hash(traffic_stats)?;
+    /// binary with the config's settings. The terminal table only changes
+    /// the TC programs (and the object hash), never the compat token, so
+    /// switching it leaves the verdict as it is.
+    pub fn new_hot_restart_engine_checks(settings: KernelLoadSettings, skip_stats: bool) -> Result<Vec<HotRestartEngineCheck>> {
+        let traffic_stats = settings.traffic_stats;
+        let tc_spec = load_embedded_kernel_collection_spec_with_settings(settings)?;
+        let tc_hash = kernel_tc_hot_restart_object_hash(settings)?;
         let xdp_spec = load_embedded_xdp_collection_spec(traffic_stats)?;
         let xdp_hash = kernel_xdp_hot_restart_object_hash(traffic_stats)?;
         Ok(vec![
@@ -355,12 +374,16 @@ mod linux {
             }
         }
 
-        /// Go `buildState`.
+        /// Go `buildState`. The check adopts like a successor that sizes
+        /// its IPv6 maps, so every preserved IPv6 map is checked and
+        /// reported (a successor without IPv6 rules may take its own
+        /// placeholders instead of empty ones, which never makes it cold).
         fn build_state(&self, source: &dyn MapSource) -> Result<Option<KernelHotRestartMapState>> {
+            let desired = KernelMapCapacities { ipv6: true, ..Default::default() };
             if self.engine == KERNEL_ENGINE_XDP {
-                return build_xdp_kernel_hot_restart_map_state(&Default::default(), source, self.skip_stats);
+                return build_xdp_kernel_hot_restart_map_state(&desired, source, self.skip_stats);
             }
-            build_tc_kernel_hot_restart_map_state(&Default::default(), source, self.skip_stats)
+            build_tc_kernel_hot_restart_map_state(&desired, source, self.skip_stats)
         }
 
         /// Go `layoutRules`: TC copies grown flow values, XDP none.

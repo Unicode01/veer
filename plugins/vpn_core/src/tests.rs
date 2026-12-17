@@ -40,6 +40,14 @@ fn key_of(byte: u8) -> String {
     b64_with(&[byte; 32], b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
 }
 
+/// What the fake `wg pubkey` answers for keys other than private():
+/// a different, valid key.
+fn derived_public(private: &str) -> String {
+    const ABC: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let shifted: String = private[..42].chars().map(|c| ABC.chars().nth((ABC.find(c).unwrap() + 1) % 64).unwrap()).collect();
+    format!("{shifted}{}", &private[42..])
+}
+
 fn private() -> String {
     key_of(1)
 }
@@ -99,6 +107,20 @@ struct World {
     op_seq: u64,
     dispatched: Vec<Value>,
     hold_dispatch: bool,
+    /// vpn_steer maps: map name -> key -> value.
+    steer: BTreeMap<String, BTreeMap<String, String>>,
+    /// Set while the vpn_steer object is not loaded.
+    steer_unloaded: bool,
+    steer_writes: usize,
+    evictions: Vec<Value>,
+    /// crypto.randomBytes draws.
+    random: u64,
+    /// net.http.request calls on loopback (control API) and the answer.
+    api_calls: Vec<Value>,
+    api_reply: Value,
+    /// nft tables: name -> owner comment, and the scripts loaded.
+    nft: BTreeMap<String, String>,
+    nft_scripts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -123,7 +145,7 @@ fn tun_link(name: &str, ifindex: u64) -> Value {
     json!({"ifname": name, "ifindex": ifindex, "ifalias": "", "linkinfo": {"info_kind": "tun"}, "flags": ["UP"], "mtu": 1420})
 }
 
-fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
+fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
     let features = opts.features.clone().unwrap_or_default();
     let info = opts.host_info.clone();
     fake.adapter("plugin.host", move |_| {
@@ -150,6 +172,13 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     });
     let s = w.clone();
     fake.adapter("net.link.getOffloads", move |_| Ok(s.lock().unwrap().offloads.clone()));
+    let s = w.clone();
+    fake.adapter("crypto.randomBytes", move |args| {
+        let mut st = s.lock().unwrap();
+        st.random += 1;
+        let n = js::number(&args[0]) as usize;
+        Ok(json!(format!("{:0width$x}", st.random, width = n * 2)))
+    });
     fake.adapter("process.binaryStatus", |args| Ok(json!({"id": args[0], "versions": []})));
     fake.adapter("plugins.services.resolve", |_| Ok(json!({"provider": "wan_core", "service": "wan.adapter", "version": "1.0.0"})));
     let s = w.clone();
@@ -244,6 +273,14 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             if a[0] == "syncconf" {
                 st.config = js::string(&request["stdin"]);
             }
+            if a[0] == "genkey" {
+                st.random += 1;
+                return Ok(ok(format!("{}\n", key_of(100 + st.random as u8))));
+            }
+            let stdin = js::string(js::or(&request["stdin"], &json!(""))).trim().to_string();
+            if a[0] == "pubkey" && !stdin.is_empty() && stdin != private() {
+                return Ok(ok(format!("{}\n", derived_public(&stdin))));
+            }
             assert!(a.get(2).map(|f| f != "dump" && f != "private-key").unwrap_or(true));
             return Ok(ok(if a[0] == "pubkey" || a.get(2).map(String::as_str) == Some("public-key") { public() } else { "peer\t123".to_string() }));
         }
@@ -256,6 +293,25 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             st.sysctl.insert(name.to_string(), value.parse().unwrap());
             return Ok(ok(String::new()));
         }
+        if command.ends_with("/nft") {
+            if a[0] == "-f" {
+                let script = js::string(&request["stdin"]);
+                let name = script.lines().find_map(|l| l.strip_prefix("table inet ").and_then(|r| r.strip_suffix(" {"))).unwrap().to_string();
+                let owner = script.lines().find_map(|l| l.trim().strip_prefix("comment \"").and_then(|r| r.strip_suffix('"'))).unwrap().to_string();
+                st.nft.insert(name, owner);
+                st.nft_scripts.push(script);
+                return Ok(ok(String::new()));
+            }
+            if a[0] == "delete" {
+                st.nft.remove(&a[3]);
+                return Ok(ok(String::new()));
+            }
+            let name = a.last().unwrap().clone();
+            return Ok(match st.nft.get(&name) {
+                Some(owner) => ok(json!({"nftables": [{"metainfo": {}}, {"table": {"family": "inet", "name": name, "handle": 1, "comment": owner}}]}).to_string()),
+                None => json!({"stdout": "", "stderr": "Error: No such file or directory", "exit_code": 1}),
+            });
+        }
         assert!(command.ends_with("/ip"), "{command}");
         if a.contains(&"route".to_string()) {
             assert_eq!(a, ["-j", "-4", "route", "show", "table", "all"]);
@@ -263,6 +319,18 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
         }
         let args: Vec<&String> = a.iter().filter(|v| *v != "-j" && *v != "-d").collect();
         let field = |k: &str| args.iter().position(|v| *v == k).and_then(|i| args.get(i + 1)).map(|s| s.to_string()).unwrap_or_default();
+        if args[0] == "addr" {
+            let dev = field("dev");
+            let addr = args[2].clone();
+            let l = st.links.iter_mut().find(|l| l["ifname"] == json!(dev)).expect("ip addr on a missing link");
+            let mut list = js::array(&l["addresses"]);
+            list.retain(|v| *v != json!(addr));
+            if args[1] == "replace" {
+                list.push(json!(addr));
+            }
+            l["addresses"] = json!(list);
+            return Ok(ok(String::new()));
+        }
         assert_eq!(args[0], "link");
         match args[1].as_str() {
             "show" => return Ok(ok(json!(st.links).to_string())),
@@ -358,6 +426,17 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     let s = w.clone();
     fake.adapter("ebpf.mapGet", move |args| {
         let mut st = s.lock().unwrap();
+        if args[0] == "vpn_steer" {
+            if st.steer_unloaded {
+                return Err("ebpf.mapGet: plugin runtime target is not loaded".to_string());
+            }
+            let map = js::string(&args[1]);
+            let key = js::string(&args[2]);
+            // steer_config is an array: entry 0 always exists.
+            return Ok(st.steer.get(&map).and_then(|m| m.get(&key)).cloned().map(Value::String).unwrap_or_else(|| {
+                if map == "steer_config" { json!("0000000000000000") } else { Value::Null }
+            }));
+        }
         st.map_reads += 1;
         match st.map.get(&js::string(&args[2])) {
             Some(value) => Ok(json!(value)),
@@ -373,7 +452,25 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
     let s = w.clone();
     fake.adapter("ebpf.mapTransaction", move |args| {
         let mut st = s.lock().unwrap();
-        for op in js::array(&args[0]["operations"]) {
+        let ops = js::array(&args[0]["operations"]);
+        assert!(ops.len() <= 256, "transaction of {} operations", ops.len());
+        if ops.iter().any(|op| op["object"] == "vpn_steer") {
+            if st.steer_unloaded {
+                return Err("ebpf.mapTransaction: plugin runtime target is not loaded".to_string());
+            }
+            for op in ops {
+                assert_eq!(op["object"], "vpn_steer");
+                let map = st.steer.entry(js::string(&op["map"])).or_default();
+                if op["op"] == "put" {
+                    map.insert(js::string(&op["key"]), js::string(&op["value"]));
+                } else {
+                    map.remove(&js::string(&op["key"]));
+                }
+                st.steer_writes += 1;
+            }
+            return Ok(json!({}));
+        }
+        for op in ops {
             let key = js::string(&op["key"]);
             if op["op"] == "put" {
                 st.map_writes += 1;
@@ -383,6 +480,43 @@ fn install_adapters(fake: &FakeHost, w: &W, opts: &Opts) {
             }
         }
         Ok(json!({}))
+    });
+    let s = w.clone();
+    fake.adapter("ebpf.mapScan", move |args| {
+        let st = s.lock().unwrap();
+        assert_eq!(args[0], "vpn_steer");
+        if st.steer_unloaded {
+            return Err("ebpf.mapScan: plugin runtime target is not loaded".to_string());
+        }
+        let cursor = js::string(&args[2]["cursor"]);
+        let limit = js::number(&args[2]["limit"]) as usize;
+        let empty = BTreeMap::new();
+        let map = st.steer.get(&js::string(&args[1])).unwrap_or(&empty);
+        let entries: Vec<Value> = map
+            .iter()
+            .filter(|(k, _)| cursor.is_empty() || k.as_str() > cursor.as_str())
+            .take(limit)
+            .map(|(k, v)| json!({"key": k, "value": v}))
+            .collect();
+        let last = entries.last().map(|e| js::string(&e["key"])).unwrap_or_default();
+        let done = map.keys().filter(|k| k.as_str() > last.as_str()).count() == 0 || entries.is_empty();
+        Ok(json!({"entries": entries, "cursor": last, "done": done}))
+    });
+    let s = w.clone();
+    fake.adapter("dataplane.flows.evict", move |args| {
+        s.lock().unwrap().evictions.push(args[0].clone());
+        Ok(json!({"flows": 0}))
+    });
+    let targets = fake.clone();
+    fake.adapter("dataplane.egressTargets.list", move |_| {
+        Ok(Value::Array(
+            targets
+                .records("egress_target_plans")
+                .iter()
+                .filter(|r| r["enabled"] != false)
+                .map(|r| merge(r["data"].clone(), json!({"plugin_id": "vpn_core", "record_key": r["key"], "status": "running", "bytes_in": 0, "bytes_out": 0, "active_flows": 0})))
+                .collect(),
+        ))
     });
     let s = w.clone();
     fake.adapter("operations.getByKey", move |args| Ok(s.lock().unwrap().operations.get(&js::string(&args[0])).cloned().unwrap_or(Value::Null)));
@@ -517,6 +651,8 @@ fn fixture(config: Value) -> Env {
 fn core_config(driver: &str) -> String {
     if driver == "mihomo" {
         json!({"proxies": [{"password": "sensitive-core-password"}], "tun": {"auto-route": true}}).to_string()
+    } else if driver == "xray" {
+        json!({"outbounds": [{"protocol": "freedom", "tag": "direct"}]}).to_string()
     } else {
         json!({"outbounds": [{"type": "direct", "tag": "direct"}]}).to_string()
     }
@@ -727,6 +863,42 @@ fn wg_is_opt_in_and_registration_and_drafts_do_not_change_networking() {
     assert_eq!(manifest["stability"], "lab");
 }
 
+/// FakeHost answers every method; the real host refuses one the manifest's
+/// permissions do not cover. Every host method the plugin's sources call
+/// must be granted by plugin.json, as the SDK contract maps them.
+#[test]
+fn the_manifest_grants_every_host_method_the_plugin_calls() {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    let granted: Vec<String> = js::array(&manifest["control"]["permissions"]).iter().map(js::string).collect();
+    let contract: Value = serde_json::from_str(include_str!("../../../sdk/plugin/api-contract.json")).unwrap();
+    let capabilities = js::array(&contract["control"]["capabilities"]);
+    let sources = [
+        include_str!("lib.rs"),
+        include_str!("coreconf.rs"),
+        include_str!("drivers.rs"),
+        include_str!("health.rs"),
+        include_str!("inbounds.rs"),
+        include_str!("service.rs"),
+        include_str!("share.rs"),
+        include_str!("steer.rs"),
+        include_str!("subs.rs"),
+        include_str!("wgserver.rs"),
+    ];
+    let mut methods = std::collections::BTreeSet::new();
+    for source in sources {
+        for part in source.split(".call(\"").skip(1) {
+            methods.insert(part.split('"').next().unwrap().to_string());
+        }
+    }
+    assert!(methods.contains("crypto.randomBytes") && methods.len() > 30, "{methods:?}");
+    for method in &methods {
+        let capability = capabilities.iter().find(|c| c["method"] == json!(method)).unwrap_or_else(|| panic!("{method} is not a host method"));
+        for permission in js::array(&capability["permissions"]) {
+            assert!(granted.contains(&js::string(&permission)), "{method} needs permission {permission}");
+        }
+    }
+}
+
 #[test]
 fn wg_publishes_a_segmented_wan_installs_both_directions_and_cleans_and_reapplies() {
     let mut h = fixture(profile(json!({})));
@@ -867,7 +1039,7 @@ fn vpn_0_9_0_leases_and_bindings_move_to_the_tunnel_adapter_without_rebuilding()
     assert_eq!(h.map_size(), 2);
     h.fake().edit_timer("wg_repair", |_| {});
     h.timer("wg_repair");
-    assert!(h.timers().get("wg_repair").is_none());
+    assert!(!h.timers().contains_key("wg_repair"));
     assert!(h.timers().contains_key("tunnel_repair"));
     h.apply();
     let lease = h.lease();
@@ -1014,9 +1186,10 @@ fn the_manifest_selects_the_tunnel_object_by_host_capability() {
             .map(|o| js::string(&o["path"]))
             .collect()
     };
-    assert_eq!(picks(&[]), ["tunnel_adapter.o"]);
-    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1"]), ["tunnel_adapter-kfuncs.o"]);
-    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.handoff_ingress.v1"]), ["tunnel_adapter-direct.o"]);
+    // The steering object has one build for every host.
+    assert_eq!(picks(&[]), ["tunnel_adapter.o", "vpn_steer.o"]);
+    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1"]), ["tunnel_adapter-kfuncs.o", "vpn_steer.o"]);
+    assert_eq!(picks(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.handoff_ingress.v1"]), ["tunnel_adapter-direct.o", "vpn_steer.o"]);
 }
 
 #[test]
@@ -1149,7 +1322,7 @@ fn sing_box_binds_the_uplink_ip_for_concrete_outbounds_and_direct_dns() {
             {"type": "hosts", "tag": "hosts", "predefined": {}}]}});
     for ip in ["192.0.2.9", "2001:db8::9"] {
         let p = json!({"driver": "sing_box", "slot": 1, "interface": "vtundefault", "mtu": 1420, "upstream_interface": "eth0", "upstream_ip": ip});
-        let config: Value = serde_json::from_str(js::string(&drivers::build(&p, Some(&source.to_string())).unwrap()["config"]).as_str()).unwrap();
+        let config: Value = serde_json::from_str(js::string(&drivers::build(&p, Some(&source.to_string()), None).unwrap()["config"]).as_str()).unwrap();
         let key = if ip.contains(':') { "inet6_bind_address" } else { "inet4_bind_address" };
         for v in [&config["outbounds"][2], &config["outbounds"][3], &config["dns"]["servers"][0]] {
             assert_eq!(v[key], ip);
@@ -1171,6 +1344,18 @@ fn sing_box_binds_the_uplink_ip_for_concrete_outbounds_and_direct_dns() {
     h.set_profile("default", draft, true);
     h.reconcile();
     assert_eq!(h.specs().last().unwrap()["config"], original, "recovery must ignore later drafts");
+}
+
+#[test]
+fn an_xray_exit_needs_a_host_that_names_its_config_json() {
+    // Xray reads only a config file with a known extension.
+    let mut old = vpn_with("xray", json!({}), Opts { features: Some(vec![]), ..Opts::default() });
+    assert!(old.apply_err().contains("core_format_unsupported"));
+    assert!(old.specs().is_empty());
+    let mut h = vpn_with("xray", json!({}), Opts { features: Some(vec!["control.process.config_json.v1"]), ..Opts::default() });
+    h.apply();
+    let spec = h.specs().last().cloned().expect("xray started");
+    assert_eq!(spec["args"], json!(["run", "-format", "json", "-c", "{config.json}"]));
 }
 
 #[test]
@@ -1285,6 +1470,89 @@ fn health_settings_are_bounded_and_reject_credentials_and_bad_urls() {
 }
 
 #[test]
+fn health_settings_keep_an_ordered_exit_dns_list() {
+    let list = |value: Value| health::settings(&value).map(|s| (s["resolver_ip"].clone(), s["resolvers"].clone()));
+    assert_eq!(list(json!({})).unwrap(), (json!("1.1.1.1"), json!(["1.1.1.1", "8.8.8.8", "9.9.9.9"])));
+    // An older single server stays first; the public fallbacks follow.
+    assert_eq!(list(json!({"resolver_ip": "10.0.0.53"})).unwrap(), (json!("10.0.0.53"), json!(["10.0.0.53", "1.1.1.1", "8.8.8.8"])));
+    assert_eq!(list(json!({"resolver_ip": "8.8.8.8"})).unwrap().1, json!(["8.8.8.8", "1.1.1.1", "9.9.9.9"]));
+    // A list is taken as given.
+    assert_eq!(list(json!({"resolvers": [" 223.5.5.5 ", "119.29.29.29"]})).unwrap(), (json!("223.5.5.5"), json!(["223.5.5.5", "119.29.29.29"])));
+    assert_eq!(list(json!({"resolvers": ["9.9.9.9"], "resolver_ip": "9.9.9.9"})).unwrap().1, json!(["9.9.9.9"]));
+    for bad in [
+        json!({"resolvers": []}),
+        json!({"resolvers": ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1", "8.8.4.4"]}),
+        json!({"resolvers": ["1.1.1.1", "1.1.1.1"]}),
+        json!({"resolvers": ["dns.example"]}),
+        json!({"resolvers": ["2001:db8::53"]}),
+        json!({"resolvers": "1.1.1.1"}),
+        json!({"resolvers": ["8.8.8.8"], "resolver_ip": "1.1.1.1"}),
+    ] {
+        assert!(health::settings(&bad).is_err(), "{bad}");
+    }
+}
+
+/// On hosts with `control.dns_resolvers.v1`, everything that goes through
+/// an exit asks the exit's DNS list in order (the host moves on past a
+/// SERVFAIL or timeout); a server that failed first lands in the log.
+#[test]
+fn exit_requests_ask_the_exit_dns_list() {
+    let opts = Opts {
+        features: Some(vec!["control.dns_resolvers.v1", "control.process_binaries.interface.v1", "control.files.v1"]),
+        host_info: json!({"os": "linux", "arch": "amd64"}),
+        inventory: vec![json!({"name": "eth0", "ifindex": 2, "kind": "device", "up": true})],
+        ..Opts::default()
+    };
+    let mut h = vpn_with("mihomo", json!({}), opts);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    let body = "ss://YWVzLTEyOC1nY206cGFzcw@192.0.2.50:8388#HK%2001\n".to_string();
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"status_code": 204, "headers": {}, "body_text": body, "bytes": body.len(), "resolver_failures": ["1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)"]}))
+    });
+    let installs = Arc::new(Mutex::new(Vec::new()));
+    let i = installs.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        i.lock().unwrap().push(args[0].clone());
+        Ok(json!({"install": {"state": "resolving"}}))
+    });
+    h.apply();
+    let defaults = json!(["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
+
+    // Health check: the list, not resolver_ip.
+    h.act("health_check", json!({}));
+    health_tick(&mut h);
+    let health = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(health["resolvers"], defaults);
+    assert!(health["resolver_ip"].is_null(), "{health}");
+
+    // A subscription through the exit, then directly: only the first carries the list.
+    h.act("sub_save", json!({"key": "tunnel_sub", "url": "https://sub.example.com/list?token=s3cret", "via_exit": "default"}));
+    h.act("sub_refresh", json!({"key": "tunnel_sub"}));
+    let sub = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((sub["interface"].clone(), sub["resolvers"].clone()), (h.lease()["plan"]["local"].clone(), defaults.clone()));
+    h.act("sub_save", json!({"key": "direct_sub", "url": "https://sub.example.com/direct", "interface": "eth0"}));
+    h.act("sub_refresh", json!({"key": "direct_sub"}));
+    assert!(requests.lock().unwrap().last().unwrap()["resolvers"].is_null(), "a direct fetch keeps the system's DNS");
+
+    // The exit's own list, set through the health settings, is used as given.
+    h.act("health_settings", json!({"key": "default", "settings": {"resolvers": ["223.5.5.5", "8.8.8.8"]}}));
+    h.act("sub_refresh", json!({"key": "tunnel_sub"}));
+    assert_eq!(requests.lock().unwrap().last().unwrap()["resolvers"], json!(["223.5.5.5", "8.8.8.8"]));
+    h.act("core_install", json!({"driver": "sing_box", "via_exit": "default"}));
+    assert_eq!(installs.lock().unwrap()[0]["resolvers"], json!(["223.5.5.5", "8.8.8.8"]));
+    h.act("core_install", json!({"driver": "mihomo"}));
+    assert!(installs.lock().unwrap()[1]["resolvers"].is_null());
+
+    // The failed server is in the log with its reason; the URL is not.
+    let logs: Vec<String> = h.fake().logs().into_iter().map(|(_, text)| text).filter(|t| t.contains("DNS servers failed")).collect();
+    assert!(logs.iter().any(|t| t.starts_with("Subscription tunnel_sub: ") && t.contains("1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)")), "{logs:?}");
+    assert!(logs.iter().any(|t| t.starts_with("Health check of default: ")), "{logs:?}");
+    assert!(logs.iter().all(|t| !t.contains("s3cret") && !t.contains("sub.example.com")), "{logs:?}");
+}
+
+#[test]
 fn health_uses_the_applied_wan_and_does_not_mutate_forwarding() {
     for driver in ["wireguard", "mihomo", "sing_box"] {
         let mut h = any_fixture(driver, Opts::default());
@@ -1326,7 +1594,7 @@ fn health_counts_failures_sanitizes_errors_and_recovers() {
     let r = response.clone();
     h.fake().adapter("net.http.request", move |_| r.lock().unwrap().clone());
     h.apply();
-    let mut check = |h: &mut Env| {
+    let check = |h: &mut Env| {
         h.act("health_check", json!({}));
         health_tick(h);
         health_state(h)
@@ -1561,6 +1829,20 @@ fn vpn_installs_official_cores_in_the_background() {
     for payload in [json!({"driver": "wireguard"}), json!({"driver": "mihomo", "version": "../../tmp"}), json!({"driver": "mihomo", "sha256": "bad"})] {
         h.act_err("core_install", payload);
     }
+    // Xray needs the host's zip extraction.
+    assert!(h.act_err("core_install", json!({"driver": "xray"})).contains("core_format_unsupported"));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    for (arch, asset, member) in [("amd64", "Xray-linux-64.zip", "xray"), ("arm", "Xray-linux-arm32-v5.zip", "xray"), ("mipsle", "Xray-linux-mips32le.zip", "xray_softfloat")] {
+        let host = json!({"os": "linux", "arch": arch, "available_features": ["control.process_binaries.zip.v1"]});
+        let request = drivers::install(&json!({"driver": "xray", "version": "26.11.9"}), &host).unwrap();
+        assert_eq!(
+            request,
+            json!({"id": "xray", "executable": "xray", "format": "zip", "release_url": "https://api.github.com/repos/XTLS/Xray-core/releases/tags/v26.11.9",
+                "asset": asset, "archive_path": member, "check_args": ["version"]})
+        );
+    }
+    let host = json!({"os": "linux", "arch": "s390x", "available_features": ["control.process_binaries.zip.v1"]});
+    assert!(drivers::install(&json!({"driver": "xray"}), &host).is_err());
 }
 
 #[test]
@@ -2224,7 +2506,7 @@ fn chain_fixture() -> Env {
     let proxy = |driver: &str, slot: u64, upstream: &str| {
         json!({"data": {"driver": driver, "slot": slot, "mtu": 1420, "upstream_interface": upstream, "config_secret": format!("core_{driver}_{slot}")}, "enabled": true})
     };
-    let mut h = vpn_with("sing_box", json!({}), Opts {
+    let h = vpn_with("sing_box", json!({}), Opts {
         inventory: vec![json!({"name": "eth0", "ifindex": 2, "kind": "ethernet", "up": true, "addresses": ["192.0.2.1/24"]})],
         resources: json!({"profiles": {"bmid": proxy("sing_box", 2, "veerwg1"), "aback": proxy("mihomo", 3, "veervpn2"), "zfar": proxy("sing_box", 4, "veervpn3")}}),
         secrets: vec![
@@ -2259,7 +2541,7 @@ fn vpn_chains_proxy_exits_behind_applied_exits() {
     // Loose already (2) or off (0) stays as it is.
     h.st().sysctl = BTreeMap::from([("net.ipv4.conf.all.rp_filter".to_string(), 2.0)]);
     assert_eq!(apply(&mut h, "aback").unwrap()["phase"], "applied");
-    assert!(h.st().sysctl.get("net.ipv4.conf.veervpn2.rp_filter").is_none());
+    assert!(!h.st().sysctl.contains_key("net.ipv4.conf.veervpn2.rp_filter"));
     assert_eq!(spec_config(h.specs().iter().find(|s| s["id"] == "vpn_aback").unwrap())["interface-name"], "veervpn2");
     // Three exits in front are too many.
     assert!(apply(&mut h, "zfar").unwrap_err().contains("[upstream_chain_too_long]"));
@@ -2345,6 +2627,131 @@ fn vpn_recovers_chained_exits_front_first_and_rebinds_on_a_rebuilt_front() {
     for key in ["default", "bmid", "aback"] {
         assert_eq!(h.status(key)["phase"], "applied", "{key}");
     }
+}
+
+/// The control API's /proxies/<name> answers of a fake core, by name.
+fn serve_proxies(h: &Env, proxies: Arc<Mutex<Value>>) -> Arc<Mutex<Vec<String>>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let c = calls.clone();
+    h.fake().adapter("net.http.request", move |args| {
+        let url = js::string(&args[0]["url"]);
+        c.lock().unwrap().push(url.clone());
+        assert_eq!(args[0]["interface"], "lo");
+        assert!(args[0]["timeout_ms"].as_i64().unwrap() <= 2000);
+        let segment = url.rsplit('/').next().unwrap();
+        let mut bytes = Vec::new();
+        let raw = segment.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'%' {
+                bytes.push(u8::from_str_radix(&segment[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                bytes.push(raw[i]);
+                i += 1;
+            }
+        }
+        let name = String::from_utf8(bytes).unwrap();
+        match proxies.lock().unwrap().get(&name) {
+            Some(item) => Ok(json!({"status_code": 200, "body_text": item.to_string()})),
+            None => Ok(json!({"status_code": 404, "body_text": "{\"message\":\"resource not found\"}"})),
+        }
+    });
+    calls
+}
+
+#[test]
+fn inspect_names_the_node_the_strategy_groups_chose() {
+    let mut h = vpn("mihomo");
+    let source = format!(
+        "ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second\ntrojan://third-secret@node3.example:443?sni=example.com#second",
+        b64url(b"aes-128-gcm:import-secret")
+    );
+    let groups = json!([{"name": "Proxy", "type": "select", "nodes": ["Auto", "*"]}, {"name": "Auto", "type": "url-test", "nodes": ["*"]}]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": groups}));
+    h.apply();
+    // The status keeps the node of the apply (a subscription resets it to the first).
+    assert_eq!(h.status("default")["node"], json!({"name": "first", "type": "ss"}));
+    assert_eq!(h.kv("applied_default")["group"], "Proxy");
+    let proxies = Arc::new(Mutex::new(json!({
+        "Proxy": {"name": "Proxy", "type": "Selector", "now": "Auto", "all": ["Auto", "first", "second", "second #2"], "history": []},
+        "Auto": {"name": "Auto", "type": "URLTest", "now": "second #2", "all": ["first", "second", "second #2"]},
+        "first": {"name": "first", "type": "Shadowsocks"},
+        "second #2": {"name": "second #2", "type": "Trojan"},
+        "Balance": {"name": "Balance", "type": "LoadBalance", "now": "", "all": ["first", "second"]},
+    })));
+    let calls = serve_proxies(&h, proxies.clone());
+    // Proxy picks Auto, Auto picks the second "second": the card names that node.
+    let live = json!({"name": "second #2", "type": "trojan", "group": "Proxy", "path": ["Proxy", "Auto"], "live": true});
+    assert_eq!(h.act("inspect", json!({}))["node"], live);
+    assert_eq!(*calls.lock().unwrap(), vec!["http://127.0.0.1:39090/proxies/Proxy", "http://127.0.0.1:39090/proxies/Auto", "http://127.0.0.1:39090/proxies/second%20%232"]);
+    // A switch through the control API shows on the next read.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("first");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss", "group": "Proxy", "path": ["Proxy"], "live": true}));
+    // A load balancer has no single node: the card names the group.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("Balance");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "Balance", "type": "load-balance", "group": "Proxy", "path": ["Proxy"], "live": true}));
+    // A loop between groups names the group where it turns.
+    proxies.lock().unwrap()["Proxy"]["now"] = json!("Auto");
+    proxies.lock().unwrap()["Auto"]["now"] = json!("Proxy");
+    assert_eq!(h.act("inspect", json!({}))["node"]["name"], "Auto");
+    // A core that does not answer: the node of the apply.
+    proxies.lock().unwrap().as_object_mut().unwrap().remove("Proxy");
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    h.fake().adapter("net.http.request", |_| Err("dial tcp 127.0.0.1:39090: connect: connection refused".into()));
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    assert!(!h.act("inspect", json!({})).to_string().contains(&h.secret("ctl_default").unwrap()));
+}
+
+#[test]
+fn inspect_keeps_the_applied_node_without_strategy_groups() {
+    let mut h = vpn("mihomo");
+    let source = format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 1}));
+    h.apply();
+    let calls = serve_proxies(&h, Arc::new(Mutex::new(json!({}))));
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "second", "type": "trojan"}));
+    assert!(calls.lock().unwrap().is_empty(), "a single-node core is not asked");
+    assert_eq!(h.kv("applied_default")["group"], "");
+}
+
+/// A hot upgrade from before 0.17.1 keeps the applied record, which has no
+/// `group`: inspect resolves the main group from the saved config and names
+/// the live node without a new apply. The group is named in Chinese and
+/// Emoji, so the control API URL runs past 100 bytes.
+#[test]
+fn inspect_resolves_the_group_of_a_record_from_before_0_17_1() {
+    let mut h = vpn("mihomo");
+    let source = format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"));
+    let group = "🚀 节点选择 | 香港";
+    let groups = json!([{"name": group, "type": "select", "nodes": ["*"]}]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": groups}));
+    h.apply();
+    let mut record = h.kv("applied_default");
+    assert_eq!(record["group"], group);
+    record.as_object_mut().unwrap().remove("group");
+    h.kv_set("applied_default", record);
+    let proxies = Arc::new(Mutex::new(json!({
+        group: {"name": group, "type": "Selector", "now": "second", "all": ["first", "second"]},
+        "second": {"name": "second", "type": "Trojan"},
+    })));
+    let calls = serve_proxies(&h, proxies);
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "second", "type": "trojan", "group": group, "path": [group], "live": true}));
+    let url = calls.lock().unwrap()[0].clone();
+    assert_eq!(url, "http://127.0.0.1:39090/proxies/%F0%9F%9A%80%20%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9%20%7C%20%E9%A6%99%E6%B8%AF");
+    assert!(url.len() > 100, "{url}");
+
+    // An old record of a config without groups: nothing to ask.
+    let source = format!("ss://{}@192.0.2.2:8388#first", b64url(b"aes-128-gcm:import-secret"));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": source, "selected": 0, "groups": []}));
+    h.apply();
+    let mut record = h.kv("applied_default");
+    assert_eq!(record["group"], "");
+    record.as_object_mut().unwrap().remove("group");
+    h.kv_set("applied_default", record);
+    calls.lock().unwrap().clear();
+    assert_eq!(h.act("inspect", json!({}))["node"], json!({"name": "first", "type": "ss"}));
+    assert!(calls.lock().unwrap().is_empty(), "a single-node core is not asked");
 }
 
 #[test]
@@ -2470,6 +2877,47 @@ fn generate(driver: &str, source: &str) -> Value {
 
 const DRIVERS: [&str; 2] = ["mihomo", "sing_box"];
 
+/// The Xray configuration test-share.test.js expects too.
+const XRAY_EXPECTED: &str = r#"{"log":{"loglevel":"warning"},"outbounds":[{"tag":"veer-node","protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"ID","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"example.com","fingerprint":"chrome","publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","shortId":"ab12"},"sockopt":{"dialerProxy":"veer-hop-2"}}},{"tag":"direct","protocol":"freedom"},{"tag":"veer-hop-1","protocol":"shadowsocks","settings":{"servers":[{"address":"192.0.2.2","port":8388,"method":"aes-128-gcm","password":"p@ss:word"}]},"streamSettings":{"network":"tcp"}},{"tag":"veer-hop-2","protocol":"trojan","settings":{"servers":[{"address":"2001:db8::1","port":443,"password":"p@ss:word"}]},"streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"proxy"},"security":"tls","tlsSettings":{"serverName":"example.com"},"sockopt":{"dialerProxy":"veer-hop-1"}}},{"tag":"dns-out","protocol":"dns"}],"dns":{"servers":["1.1.1.1"],"queryStrategy":"UseIPv4","tag":"veer-dns"},"inbounds":[{"tag":"veer-vpn","protocol":"tun","sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}],"routing":{"domainStrategy":"AsIs","rules":[{"inboundTag":["veer-dns"],"outboundTag":"veer-node"},{"port":"53","outboundTag":"dns-out"},{"ip":["10.0.0.0/8"],"outboundTag":"direct"},{"domain":["domain:example.com"],"outboundTag":"direct"}]}}"#;
+
+#[test]
+fn share_imports_links_for_xray_with_chains_direct_rules_and_the_dns_hijack() {
+    let source = samples()[..4].join("\n");
+    assert_eq!(parse(&source, "xray").len(), 4);
+    let bad = [samples()[4].clone(), samples()[5].clone(), format!("vless://{ID}@node.example:443?security=tls&type=h2&sni=example.com"),
+        format!("ss://{}@host:443", b64("aes-192-gcm:private-password"))];
+    for link in bad {
+        let err = share::parse(&json!(link), "xray").unwrap_err().to_string();
+        assert!(err.contains("Xray") && !err.contains("private-password"), "{link}: {err}");
+    }
+    let want: Value = serde_json::from_str(&XRAY_EXPECTED.replace("ID", ID)).unwrap();
+    let v = create("xray", &source, json!(2), json!({"dns_hijack": true, "direct_domains": "example.com", "direct_cidrs": ["10.0.0.0/8"]}), json!([0, 3]));
+    assert_eq!(share::generate(&v).unwrap(), want);
+    let plain = generate("xray", &samples()[1]);
+    assert_eq!(
+        plain["outbounds"],
+        json!([{"tag": "veer-node", "protocol": "vmess", "settings": {"vnext": [{"address": "node.example", "port": 443, "users": [{"id": ID, "security": "auto"}]}]},
+            "streamSettings": {"network": "ws", "wsSettings": {"path": "/proxy", "host": "cdn.example"}, "security": "tls",
+                "tlsSettings": {"serverName": "cdn.example", "alpn": ["h2", "http/1.1"], "fingerprint": "chrome"}}}, {"tag": "direct", "protocol": "freedom"}])
+    );
+    assert_eq!(plain["dns"]["servers"], json!(["223.5.5.5"]));
+    assert_eq!(plain["routing"]["rules"], json!([{"inboundTag": ["veer-dns"], "outboundTag": "direct"}]));
+    assert!(plain.get("inbounds").is_none());
+    // The driver moves the placeholder's sniffing onto Veer's TUN, and a
+    // service drops the placeholder.
+    let p = json!({"driver": "xray", "slot": 1, "interface": "vtunx", "mtu": 1420, "upstream_interface": "eth0"});
+    let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
+    let inbounds = js::array(&built["inbounds"]);
+    assert_eq!(inbounds.len(), 1);
+    assert_eq!(inbounds[0]["settings"]["name"], "vtunx");
+    assert_eq!(inbounds[0]["sniffing"]["routeOnly"], true);
+    assert_eq!(built["outbounds"][0]["streamSettings"]["sockopt"], json!({"dialerProxy": "veer-hop-2"}));
+    assert_eq!(built["outbounds"][2]["streamSettings"]["sockopt"], json!({"interface": "eth0"}));
+    let service = json!({"driver": "xray", "role": "service"});
+    let built: Value = serde_json::from_str(&js::string(&drivers::build(&service, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
+    assert!(js::array(&built["inbounds"]).is_empty());
+}
+
 #[test]
 fn share_parses_plain_url_safe_and_wrapped_lists_without_losing_text() {
     for driver in DRIVERS {
@@ -2542,7 +2990,7 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
             let v = create(driver, &link, json!(0), json!({}), Value::Null);
             let config = share::generate(&v).unwrap();
             let p = json!({"driver": driver, "slot": 2, "interface": "vtunhome", "mtu": 1420, "upstream_interface": "eth0"});
-            let spec = drivers::build(&p, Some(&v.to_string())).unwrap();
+            let spec = drivers::build(&p, Some(&v.to_string()), None).unwrap();
             let text = js::string(&spec["config"]);
             let built: Value = serde_json::from_str(&text).unwrap();
             assert!(!text.contains("veer_proxy"));
@@ -2551,7 +2999,8 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
                 assert_eq!(js::array(&config["rules"]).last().unwrap(), "MATCH,veer-node");
                 assert_eq!(built["interface-name"], "eth0");
                 assert_eq!(built["tun"]["auto-route"], false);
-                assert_eq!(built["mixed-port"], 0);
+                // The import opens no proxy port or controller of its own.
+                assert!(built.get("mixed-port").is_none() && built.get("external-controller").is_none());
             } else {
                 assert_eq!(config["route"]["final"], "veer-node");
                 assert_eq!(config["route"]["default_domain_resolver"], "bootstrap");
@@ -2561,7 +3010,7 @@ fn share_generates_complete_configs_and_keeps_wan_topology_under_plugin_control(
             }
         }
         let other = if driver == "mihomo" { "sing_box" } else { "mihomo" };
-        let err = drivers::build(&json!({"driver": other}), Some(&create(driver, &samples()[0], Value::Null, Value::Null, Value::Null).to_string())).unwrap_err();
+        let err = drivers::build(&json!({"driver": other}), Some(&create(driver, &samples()[0], Value::Null, Value::Null, Value::Null).to_string()), None).unwrap_err();
         assert!(err.to_string().contains("another core"));
     }
 }
@@ -2621,7 +3070,7 @@ fn share_chains_the_selected_node_through_front_nodes() {
             assert_eq!(config["dns"]["servers"][1]["detour"], "veer-node");
             // A source address binds the sockets the core opens itself: direct and the first hop.
             let p = json!({"driver": driver, "slot": 1, "interface": "vtunhome", "mtu": 1420, "upstream_interface": "eth0", "upstream_ip": "192.0.2.9"});
-            let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string())).unwrap()["config"])).unwrap();
+            let built: Value = serde_json::from_str(&js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"])).unwrap();
             let mut bound: Vec<String> = js::array(&built["outbounds"]).iter().filter(|o| o["bind_interface"] == "eth0").map(|o| js::string(&o["tag"])).collect();
             bound.sort();
             assert_eq!(bound, ["direct", "veer-hop-1"]);
@@ -2707,14 +3156,17 @@ fn share_rejects_incomplete_or_unsupported_links_without_credentials_in_errors()
 /// generated protocol, transport, DNS and routing fields.
 #[test]
 fn generated_configurations_pass_the_real_core_check() {
-    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX")] {
+    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX"), ("xray", "VEER_TEST_XRAY")] {
         let Ok(binary) = std::env::var(var) else {
             continue;
         };
         let dir = std::env::temp_dir().join(format!("veer-import-config-{}-{driver}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Xray has no Hysteria2, AnyTLS or HTTP/2 transport.
+        let samples = || if driver == "xray" { samples()[..4].to_vec() } else { samples() };
         let mut links: Vec<String> = samples();
-        for ty in ["tcp", "ws", "grpc", "h2"] {
+        let transports: &[&str] = if driver == "xray" { &["tcp", "ws", "grpc"] } else { &["tcp", "ws", "grpc", "h2"] };
+        for &ty in transports {
             for protocol in ["vless", "vmess"] {
                 let service = if ty == "grpc" { "&serviceName=proxy" } else { "" };
                 links.push(format!("{protocol}://{ID}@node.example:443?security=tls&type={ty}{service}&sni=example.com"));
@@ -2727,14 +3179,23 @@ fn generated_configurations_pass_the_real_core_check() {
             cases.push((samples().join("\n"), i, json!([(i + 1) % n, (i + 2) % n])));
         }
         for (link, selected, via) in cases {
-            for opts in [json!({}), json!({"dns_hijack": true, "direct_domains": ["example.com"], "direct_cidrs": ["10.0.0.0/8", "fd00::/8"]})] {
+            let mut all = vec![json!({}), json!({"dns_hijack": true, "direct_domains": ["example.com"], "direct_cidrs": ["10.0.0.0/8", "fd00::/8"]})];
+            // The transparent-proxy switches (src/tproxy.rs), without files the check directory lacks.
+            if driver != "xray" {
+                all.push(json!({"dns_hijack": true, "block_quic": true, "persist_selection": true, "proxy_dns": "https://dns.google/dns-query", "direct_domains": ["example.com"],
+                    "ipv6_mode": "block_listed", "ipv6_block": ["netflix.com", "example.com"], "dns_direct": ["example.cn"], "direct_dns": "119.29.29.29", "dns_follow_rules": true}));
+                all.push(json!({"dns_hijack": true, "ipv6_mode": "ipv4_only", "proxy_dns": "https://1.1.1.1:443/dns-query"}));
+            }
+            for opts in all {
                 let v = create(driver, &link, json!(selected), opts, via.clone());
                 let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
-                let config = js::string(&drivers::build(&p, Some(&v.to_string())).unwrap()["config"]);
+                let config = js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"]);
                 let file = dir.join("config.json");
                 std::fs::write(&file, config).unwrap();
                 let args: Vec<String> = if driver == "mihomo" {
                     vec!["-t".into(), "-d".into(), dir.display().to_string(), "-f".into(), file.display().to_string()]
+                } else if driver == "xray" {
+                    vec!["run".into(), "-test".into(), "-c".into(), file.display().to_string()]
                 } else {
                     vec!["check".into(), "-c".into(), file.display().to_string()]
                 };
@@ -2743,5 +3204,611 @@ fn generated_configurations_pass_the_real_core_check() {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The real cores check configurations that read uploaded rule sets the
+/// way core_check asks the host to run them: the rule sets copied into a
+/// private directory, `{work_dir}` replaced by it, the command started
+/// from `/` (the directory process.exec used before work_dir). The old
+/// sing-box arguments fail there with the reported "open
+/// /veer-rulesets/...: no such file or directory".
+#[test]
+fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
+    use std::io::Write as _;
+    for (driver, var) in [("mihomo", "VEER_TEST_MIHOMO"), ("sing_box", "VEER_TEST_SING_BOX")] {
+        let Ok(binary) = std::env::var(var) else {
+            continue;
+        };
+        let (name, data, native) = if driver == "mihomo" {
+            ("google.list", "+.google.com\nexample.org\n", "proxies: []\nrule-providers:\n  google: {type: file, behavior: domain, format: text, path: ./veer-rulesets/google.list}\nrules:\n  - RULE-SET,google,DIRECT\n  - MATCH,DIRECT\n".to_string())
+        } else {
+            (
+                "geosite-google.json",
+                r#"{"version": 1, "rules": [{"domain_suffix": ["google.com"]}]}"#,
+                json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "google", "format": "source", "path": "veer-rulesets/geosite-google.json"}],
+                    "rules": [{"rule_set": ["google"], "outbound": "direct"}]}})
+                .to_string(),
+            )
+        };
+        let area = std::env::temp_dir().join(format!("veer-check-area-{}-{driver}", std::process::id()));
+        std::fs::create_dir_all(&area).unwrap();
+        std::fs::write(area.join(name), data).unwrap();
+        let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
+        let config = js::string(&drivers::build(&p, Some(&native), None).unwrap()["config"]);
+        let uploaded = [json!({"area": "rulesets", "name": name, "bytes": data.len(), "sha256": "ab".repeat(32)})];
+        let wanted = crate::files::process_files(driver, &config, &uploaded).unwrap();
+        assert_eq!(wanted, vec![json!({"name": format!("veer-rulesets/{name}"), "file": format!("rulesets/{name}")})]);
+        let run = |work_dir: bool| {
+            let request = crate::service::check_request(driver, &json!(binary), &config, if work_dir { &wanted } else { &[] }, work_dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("veer-check-work-{}-{driver}-{work_dir}", std::process::id()));
+            std::fs::create_dir_all(dir.join("veer-rulesets")).unwrap();
+            for file in js::array(&request["files"]) {
+                std::fs::copy(area.join(js::text(&file["file"]).trim_start_matches("rulesets/")), dir.join(js::text(&file["name"]))).unwrap();
+            }
+            let args: Vec<String> = js::array(&request["args"]).iter().map(|a| js::string(a).replace("{work_dir}", &dir.display().to_string())).collect();
+            let mut child = std::process::Command::new(&binary)
+                .args(&args)
+                .current_dir("/")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(js::string(&request["stdin"]).as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let (ok, said) = run(true);
+        assert!(ok, "{driver} with the rule set in its work directory: {said}");
+        if driver == "sing_box" {
+            let (ok, said) = run(false);
+            assert!(!ok && said.contains("no such file"), "sing-box found the rule set without a work directory: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&area);
+    }
+}
+
+mod core;
+mod steer;
+mod subs;
+mod wgserver;
+
+// ------------------------------------------------------------ file areas
+
+const FILE_FEATURES: [&str; 2] = ["control.process.work_dir.v1", "control.files.v1"];
+
+/// A fixture whose host serves `uploaded` as the rulesets area.
+fn vpn_files(driver: &str, uploaded: &[&str]) -> Env {
+    let h = vpn_with(driver, json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    let list: Vec<Value> = uploaded.iter().map(|name| json!({"area": "rulesets", "name": name, "bytes": 10, "sha256": "ab".repeat(32)})).collect();
+    h.fake().adapter("files.list", move |args| {
+        assert_eq!(args[0]["area"], "rulesets");
+        Ok(json!(list))
+    });
+    h
+}
+
+fn import_links() -> String {
+    format!("ss://{}@192.0.2.2:8388#first\ntrojan://another-secret@node.example:443?sni=example.com#second", b64url(b"aes-128-gcm:import-secret"))
+}
+
+#[test]
+fn vpn_rule_sets_reach_the_generated_config_and_the_core_work_directory() {
+    let mut h = vpn_files("mihomo", &["cn.mrs", "GeoSite.dat", "ads.srs", "country.mmdb"]);
+    let rules = json!([
+        {"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"},
+        {"file": "GeoSite.dat", "value": "category-ads-all", "target": "REJECT"},
+        {"file": "cn.mrs", "behavior": "domain", "target": "PROXY"}
+    ]);
+    let saved = h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "options": {"direct_cidrs": ["10.0.0.0/8"]}, "rule_sets": rules}));
+    assert_eq!(saved["form"]["rule_sets"][1], json!({"file": "GeoSite.dat", "value": "category-ads-all", "target": "REJECT"}));
+    // Saving without rule_sets keeps them; the form shows them.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "options": {"direct_cidrs": ["10.0.0.0/8"]}}));
+    assert_eq!(js::array(&h.act("core_form", json!({}))["rule_sets"]).len(), 3);
+    h.apply();
+    let spec = h.specs()[0].clone();
+    let config = spec_config(&spec);
+    assert_eq!(config["rule-providers"]["cn.mrs"], json!({"type": "file", "behavior": "domain", "format": "mrs", "path": "./veer-rulesets/cn.mrs"}));
+    let lines: Vec<String> = js::array(&config["rules"]).iter().map(js::string).collect();
+    let at = |line: &str| lines.iter().position(|l| l == line).unwrap_or_else(|| panic!("{line} missing from {lines:?}"));
+    assert!(at("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve") < at("RULE-SET,cn.mrs,DIRECT"));
+    assert!(at("RULE-SET,cn.mrs,DIRECT") < at("GEOSITE,category-ads-all,REJECT"));
+    assert!(at("RULE-SET,cn.mrs,veer-node") < at("MATCH,veer-node"));
+    assert_eq!(lines.last().unwrap(), "MATCH,veer-node");
+    assert_eq!(config["sniffer"]["enable"], true);
+    assert_eq!(spec["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}, {"name": "GeoSite.dat", "file": "rulesets/GeoSite.dat"}]));
+    assert_eq!(spec["work_dir"], true);
+
+    // Rules are checked against this core and its nodes.
+    for (rule, code) in [
+        (json!({"file": "cn.mrs", "target": "nowhere"}), "rule_set_invalid"),
+        (json!({"file": "ads.srs", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "GeoSite.dat", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "cn.mrs", "behavior": "classical", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "../cn.mrs", "target": "DIRECT"}), "rule_set_invalid"),
+        (json!({"file": "cn.exe", "target": "DIRECT"}), "rule_set_invalid"),
+    ] {
+        let err = h.act_err("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [rule]}));
+        assert!(err.contains(code), "{rule}: {err}");
+    }
+    let err = h.act_err("set_core_config", json!({"format": "links", "driver": "xray", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs"}]}));
+    assert!(err.contains("rule_sets_unsupported_driver"), "{err}");
+
+    // GEOIP reads one database; GeoIP.dat turns on geodata mode.
+    let err = h.act_err(
+        "set_core_config",
+        json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [{"file": "Country.mmdb", "value": "CN"}, {"file": "GeoIP.dat", "value": "CN"}]}),
+    );
+    assert!(err.contains("rule_set_invalid"), "{err}");
+
+    // A rule set the configuration names but nobody uploaded stops the start.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": [{"file": "gone.mrs", "behavior": "ipcidr"}]}));
+    let err = h.try_apply().unwrap_err();
+    assert!(err.contains("ruleset_missing") && err.contains("gone.mrs"), "{err}");
+}
+
+#[test]
+fn vpn_sing_box_rule_sets_and_native_configs_get_their_files() {
+    let mut h = vpn_files("sing_box", &["ads.srs", "direct.json", "cn.mrs"]);
+    h.act(
+        "set_core_config",
+        json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 1,
+            "rule_sets": [{"file": "ads.srs", "target": "REJECT"}, {"file": "direct.json", "target": "DIRECT"}, {"file": "ads.srs", "target": "PROXY"}]}),
+    );
+    h.apply();
+    let spec = h.specs()[0].clone();
+    let config = spec_config(&spec);
+    assert_eq!(
+        config["route"]["rule_set"],
+        json!([{"type": "local", "tag": "ads.srs", "format": "binary", "path": "veer-rulesets/ads.srs"}, {"type": "local", "tag": "direct.json", "format": "source", "path": "veer-rulesets/direct.json"}])
+    );
+    let rules = js::array(&config["route"]["rules"]);
+    assert_eq!(rules[0]["action"], "sniff");
+    assert!(rules.contains(&json!({"rule_set": ["ads.srs"], "action": "reject"})));
+    assert!(rules.contains(&json!({"rule_set": ["direct.json"], "action": "route", "outbound": "direct"})));
+    assert!(rules.contains(&json!({"rule_set": ["ads.srs"], "action": "route", "outbound": "veer-node"})));
+    assert_eq!(spec["files"], json!([{"name": "veer-rulesets/ads.srs", "file": "rulesets/ads.srs"}, {"name": "veer-rulesets/direct.json", "file": "rulesets/direct.json"}]));
+    let err = h.act_err("set_core_config", json!({"format": "links", "driver": "sing_box", "value": "", "selected": 1, "rule_sets": [{"file": "cn.mrs"}]}));
+    assert!(err.contains("rule_set_invalid"), "{err}");
+
+    // A native configuration names the path itself; nothing else is copied.
+    let mut h = vpn_files("sing_box", &["ads.srs", "other.srs"]);
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "ads", "format": "binary", "path": "veer-rulesets/ads.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    h.apply();
+    assert_eq!(h.specs()[0]["files"], json!([{"name": "veer-rulesets/ads.srs", "file": "rulesets/ads.srs"}]));
+    // Without rule sets in the configuration the area is not even listed.
+    let mut h = vpn_with("sing_box", json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
+    h.apply();
+    assert!(h.specs()[0]["files"].is_null());
+}
+
+/// The check of an exit whose configuration reads uploaded rule sets
+/// (veer-rulesets/geosite-google.srs) gets them as the running core does:
+/// process.exec runs in a private work directory the host fills with the
+/// files, and `-D`/`-d {work_dir}` resolve the relative paths there. A
+/// host without control.exec.work_dir.v1 cannot, so the check says so
+/// instead of failing on a missing file; Xray reads no uploaded rule sets.
+#[test]
+fn the_core_check_gets_the_rule_sets_the_configuration_reads() {
+    const EXEC_WORK_DIR: &str = "control.exec.work_dir.v1";
+    let checks = |h: &Env| {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let r = requests.clone();
+        h.fake().adapter("process.exec", move |args| {
+            r.lock().unwrap().push(args[0].clone());
+            Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))
+        });
+        requests
+    };
+    let features = |extra: &[&'static str]| {
+        let mut all = FILE_FEATURES.to_vec();
+        all.extend_from_slice(extra);
+        Opts { features: Some(all), ..Opts::default() }
+    };
+    let uploaded = |h: &Env, names: &'static [&'static str]| {
+        let list: Vec<Value> = names.iter().map(|name| json!({"area": "rulesets", "name": name, "bytes": 10, "sha256": "ab".repeat(32)})).collect();
+        h.fake().adapter("files.list", move |_| Ok(json!(list)));
+    };
+
+    // sing-box, generated and native configurations.
+    let mut h = vpn_with("sing_box", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &["geosite-google.srs", "other.srs"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 0, "rule_sets": [{"file": "geosite-google.srs", "target": "PROXY"}]}));
+    // The check copies exactly what the started core gets.
+    h.apply();
+    let started = h.specs()[0]["files"].clone();
+    let requests = checks(&h);
+    let out = h.act("core_check", json!({}));
+    assert_eq!((out["checked"].clone(), out["ok"].clone()), (json!(true), json!(true)), "{out}");
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["check", "-c", "stdin", "-D", "{work_dir}"]);
+    assert_eq!(request["work_dir"], true);
+    assert_eq!(request["files"], json!([{"name": "veer-rulesets/geosite-google.srs", "file": "rulesets/geosite-google.srs"}]));
+    assert_eq!(request["files"], started);
+    assert!(js::string(&request["stdin"]).contains("\"path\":\"veer-rulesets/geosite-google.srs\""));
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "google", "format": "binary", "path": "veer-rulesets/geosite-google.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    requests.lock().unwrap().clear();
+    h.act("core_check", json!({}));
+    assert_eq!(requests.lock().unwrap()[0]["files"], json!([{"name": "veer-rulesets/geosite-google.srs", "file": "rulesets/geosite-google.srs"}]));
+
+    // Mihomo: its home directory is the work directory, geodata included.
+    let mut h = vpn_with("mihomo", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &["cn.mrs", "GeoSite.dat"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0,
+        "rule_sets": [{"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"}, {"file": "GeoSite.dat", "value": "google", "target": "PROXY"}]}));
+    let requests = checks(&h);
+    assert_eq!(h.act("core_check", json!({}))["ok"], true);
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["-t", "-d", "{work_dir}", "-f", "/dev/stdin"]);
+    assert_eq!(request["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}, {"name": "GeoSite.dat", "file": "rulesets/GeoSite.dat"}]));
+    // Without rule sets the check runs as before: Mihomo keeps its shared
+    // home, where geodata it downloads stays for the next check.
+    let mut h = vpn_with("mihomo", json!({}), features(&[EXEC_WORK_DIR]));
+    h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
+    let requests = checks(&h);
+    h.act("core_check", json!({}));
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["-t", "-d", "/tmp/veer-vpn-check", "-f", "/dev/stdin"]);
+    assert!(request["work_dir"].is_null() && request["files"].is_null());
+    // The host counts Go's escapes of <, > and &.
+    assert_eq!(crate::service::check_request_bytes(&json!({"a": "<&>"})), r#"{"a":"<&>"}"#.len() + 15);
+    // A rule set that was never uploaded is the apply's error.
+    let mut h = vpn_with("sing_box", json!({}), features(&[EXEC_WORK_DIR]));
+    uploaded(&h, &[]);
+    let native = json!({"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rule_set": [{"type": "local", "tag": "gone", "format": "binary", "path": "veer-rulesets/gone.srs"}]}});
+    h.act("set_core_config", json!({"value": native.to_string()}));
+    let requests = checks(&h);
+    let err = h.act_err("core_check", json!({}));
+    assert!(err.contains("ruleset_missing") && err.contains("gone.srs"), "{err}");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // An older host: no check that would fail on a missing file.
+    let mut h = vpn_with("sing_box", json!({}), features(&[]));
+    uploaded(&h, &["geosite-google.srs"]);
+    h.act("set_core_config", json!({"format": "links", "driver": "sing_box", "value": import_links(), "selected": 0, "rule_sets": [{"file": "geosite-google.srs", "target": "PROXY"}]}));
+    let requests = checks(&h);
+    let out = h.act("core_check", json!({}));
+    assert_eq!((out["checked"].clone(), out["reason"].clone()), (json!(false), json!("files_unsupported")), "{out}");
+    assert!(requests.lock().unwrap().is_empty());
+    // ... while a configuration without rule sets is checked as before.
+    let mut h = vpn_with("sing_box", json!({}), features(&[]));
+    let requests = checks(&h);
+    assert_eq!(h.act("core_check", json!({}))["ok"], true);
+    let request = requests.lock().unwrap()[0].clone();
+    assert_eq!(args_of(&request), ["check", "-c", "stdin"]);
+    assert!(request["work_dir"].is_null() && request["files"].is_null());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+type Served = Arc<Mutex<BTreeMap<String, Result<Value, String>>>>;
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+/// A host serving rule-set downloads by URL and keeping what files.put
+/// writes (files.stat and files.read answer from it, reads in pieces of at
+/// most `max_bytes`); the digest follows the content.
+fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
+    let served: Served = Arc::default();
+    let (requests, puts): (Seen, Seen) = (Arc::default(), Arc::default());
+    let stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+    let (s, r) = (served.clone(), requests.clone());
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        s.lock().unwrap().get(&js::string(&args[0]["url"])).cloned().unwrap_or_else(|| Err("no route to host".into()))
+    });
+    let info = |name: &Value, body: &[u8]| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        json!({"area": "rulesets", "name": name, "bytes": body.len(), "sha256": format!("{:064x}", hasher.finish())})
+    };
+    let (p, files) = (puts.clone(), stored.clone());
+    h.fake().adapter("files.put", move |args| {
+        let body = if args[0]["text"].is_null() { unhex_test(&js::string(&args[0]["payload_hex"])) } else { js::string(&args[0]["text"]).into_bytes() };
+        p.lock().unwrap().push(args[0].clone());
+        files.lock().unwrap().insert(js::string(&args[0]["name"]), body.clone());
+        Ok(info(&args[0]["name"], &body))
+    });
+    let files = stored.clone();
+    h.fake().adapter("files.stat", move |args| Ok(files.lock().unwrap().get(&js::string(&args[0]["name"])).map(|body| info(&args[0]["name"], body)).unwrap_or(Value::Null)));
+    let files = stored.clone();
+    h.fake().adapter("files.read", move |args| {
+        let files = files.lock().unwrap();
+        let body = files.get(&js::string(&args[0]["name"])).ok_or("file not found")?;
+        let offset = (js::number(&args[0]["offset"]) as usize).min(body.len());
+        let end = (offset + (js::number(&args[0]["max_bytes"]) as usize).min(1 << 20)).min(body.len());
+        Ok(json!({"payload_hex": hex(&body[offset..end])}))
+    });
+    (served, requests, puts)
+}
+
+fn unhex_test(text: &str) -> Vec<u8> {
+    (0..text.len() / 2).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
+    let mut h = vpn_files("mihomo", &["cn.mrs", "other.yaml"]);
+    let (served, requests, puts) = serve_rule_downloads(&h);
+    let url = "https://rules.example/cn.mrs?token=s3cret";
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"}]}));
+    h.apply();
+    assert_eq!(h.specs().len(), 1);
+
+    // A new source is due at once; the page sees the URL without its query.
+    h.act("ruleset_source_save", json!({"name": "cn.mrs", "url": url, "interval_hours": 6}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["url"], url);
+    assert_eq!(record["url_display"], "https://rules.example/cn.mrs?…");
+    assert_eq!(record["state"], "never");
+    assert!(h.timers().contains_key("vpn_rulesets"));
+
+    // The timer downloads it through the host routes, checks it, writes it
+    // and restarts the core that reads it; the restart copies the new file.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0102"})));
+    h.timer("vpn_rulesets");
+    let request = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(request["url"], url);
+    assert_eq!(request["response_body"], "hex");
+    assert_eq!(request["max_response_bytes"], 4 * 1024 * 1024);
+    assert_eq!(request["timeout_ms"], 15000);
+    assert!(!js::string(&request["interface"]).is_empty());
+    assert_eq!(puts.lock().unwrap().last().unwrap(), &json!({"area": "rulesets", "name": "cn.mrs", "payload_hex": "28b52ffd0102"}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["state"], "ready");
+    assert_eq!(record["restarted"], json!(["default"]));
+    assert!(record["last_updated_at"].as_u64().unwrap() > 0);
+    assert_eq!(record["consecutive_failures"], 0);
+    assert!(h.proc("default").is_null(), "the core reading cn.mrs stopped");
+    h.timer("tunnel_event");
+    assert_eq!(h.specs().len(), 2, "the repair started the core again");
+    assert_eq!(h.specs()[1]["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}]));
+    let updated = record["last_updated_at"].clone();
+
+    // The same content again: not written, no restart, no new update time.
+    shift_clock(60_000.0);
+    let written = puts.lock().unwrap().len();
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["last_updated_at"], updated);
+    assert_eq!(record["changed"], false);
+    assert!(record["last_checked_at"].as_u64().unwrap() > updated.as_u64().unwrap());
+    assert_eq!(puts.lock().unwrap().len(), written, "identical content is not written again");
+    assert!(!h.proc("default").is_null());
+    assert_eq!(h.specs().len(), 2);
+    // Same size, other bytes: written and restarted.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0109"})));
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    assert_eq!(puts.lock().unwrap().len(), written + 1);
+    assert_eq!(h.fake().data("ruleset_sources", "cn.mrs")["changed"], true);
+    assert!(h.proc("default").is_null(), "changed content restarts the core");
+    h.timer("tunnel_event");
+    assert_eq!(h.specs().len(), 3);
+
+    // A web page in place of the rule set is refused; the file and the core stay.
+    let written = puts.lock().unwrap().len();
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": hex(b"<!DOCTYPE html><html>")})));
+    let err = h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    assert!(err.contains("ruleset_invalid"), "{err}");
+    assert_eq!(puts.lock().unwrap().len(), written);
+    assert!(!h.proc("default").is_null());
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!((record["state"].clone(), record["consecutive_failures"].clone()), (json!("error"), json!(1)));
+    let checked = record["last_checked_at"].as_u64().unwrap();
+    assert_eq!(record["next_update_at"].as_u64().unwrap(), checked + 60_000);
+    // HTTP errors back off twice as long; an error never shows the URL's token.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 404})));
+    assert!(h.act_err("ruleset_update", json!({"name": "cn.mrs"})).contains("HTTP 404"));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["next_update_at"].as_u64().unwrap(), record["last_checked_at"].as_u64().unwrap() + 120_000);
+    served.lock().unwrap().insert(url.into(), Err(format!("Get \"{url}\": dial tcp: i/o timeout")));
+    let err = h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    assert!(err.contains("ruleset_fetch_failed") && !err.contains("s3cret"), "{err}");
+    assert!(!js::string(&h.fake().data("ruleset_sources", "cn.mrs")["last_error"]).contains("s3cret"));
+
+    // Through an applied exit: its boundary interface. An empty URL keeps the stored one.
+    h.act("ruleset_source_save", json!({"name": "cn.mrs", "url": "", "via_exit": "default", "interval_hours": 0}));
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0103"})));
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    let request = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(request["interface"], h.lease()["plan"]["local"]);
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!((record["url"].clone(), record["next_update_at"].clone(), record["state"].clone()), (json!(url), json!(0), json!("ready")));
+    assert!(h.proc("default").is_null(), "new content restarts the core");
+    h.timer("tunnel_event");
+    assert!(!h.proc("default").is_null());
+
+    // A text rule set downloads as text; one no core reads restarts nothing.
+    served.lock().unwrap().insert("https://rules.example/other.yaml".into(), Ok(json!({"status_code": 200, "body_text": "payload:\n  - '+.example.org'\n"})));
+    h.act("ruleset_source_save", json!({"name": "other.yaml", "url": "https://rules.example/other.yaml"}));
+    h.act("ruleset_update", json!({"name": "other.yaml"}));
+    assert_eq!(requests.lock().unwrap().last().unwrap()["response_body"], "text");
+    assert_eq!(puts.lock().unwrap().last().unwrap()["text"], "payload:\n  - '+.example.org'\n");
+    assert_eq!(h.fake().data("ruleset_sources", "other.yaml")["restarted"], json!([]));
+    assert!(!h.proc("default").is_null());
+    // Interval 0 is manual only, from the first save on.
+    h.act("ruleset_source_save", json!({"name": "manual.list", "url": "https://rules.example/manual.list", "interval_hours": 0}));
+    assert_eq!(h.fake().data("ruleset_sources", "manual.list")["next_update_at"], json!(0));
+
+    // Names, URLs and intervals are checked; names differing only in case collide.
+    for (payload, code) in [
+        (json!({"name": "cn.exe", "url": url}), "ruleset_unsupported"),
+        (json!({"name": "../cn.mrs", "url": url}), "file_name_invalid"),
+        (json!({"name": "ads.mrs", "url": "ftp://rules.example/ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs", "url": "https://user:pw@rules.example/ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs", "url": url, "interval_hours": 200}), "ruleset_source_invalid"),
+        (json!({"name": "CN.mrs", "url": url}), "ruleset_source_invalid"),
+    ] {
+        let err = h.act_err("ruleset_source_save", payload.clone());
+        assert!(err.contains(code), "{payload}: {err}");
+    }
+    assert!(h.act_err("ruleset_update", json!({"name": "ads.mrs"})).contains("ruleset_source_missing"));
+
+    // Forgetting the sources keeps the files and stops the timer.
+    h.act("ruleset_source_delete", json!({"name": "cn.mrs"}));
+    h.act("ruleset_source_delete", json!({"name": "other.yaml"}));
+    assert!(h.fake().record("ruleset_sources", "cn.mrs").is_none());
+    assert!(!h.timers().contains_key("vpn_rulesets"));
+}
+
+/// The host side of an upload: `files.read` of the staged data.
+fn serve_uploads(h: &Env, uploads: Vec<(&'static str, Vec<u8>)>) {
+    let uploads: BTreeMap<String, Vec<u8>> = uploads.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    h.fake().adapter("files.read", move |args| {
+        let data = &uploads[&js::string(&args[0]["upload"])];
+        let offset = args[0]["offset"].as_u64().unwrap_or(0) as usize;
+        let max = args[0]["max_bytes"].as_u64().unwrap() as usize;
+        let chunk = &data[offset.min(data.len())..(offset + max).min(data.len())];
+        Ok(json!({"payload_hex": chunk.iter().map(|b| format!("{b:02x}")).collect::<String>(), "eof": offset + max >= data.len()}))
+    });
+}
+
+#[test]
+fn vpn_verifies_uploads_and_keeps_rule_sets_in_use() {
+    let mut h = vpn_files("mihomo", &["cn.mrs"]);
+    let mut mmdb = vec![0u8; 300 << 10];
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    mmdb.extend_from_slice(&[0; 64]);
+    serve_uploads(
+        &h,
+        vec![
+            ("elf", b"\x7fELF\x02\x01\x01".to_vec()),
+            ("script", b"#!/bin/sh\necho".to_vec()),
+            ("tgz", vec![0x1f, 0x8b, 8, 0]),
+            ("mrs", vec![0x28, 0xb5, 0x2f, 0xfd, 4, 0]),
+            ("yaml", "payload:\n  - '+.example.cn'\n".as_bytes().to_vec()),
+            ("srs", b"SRS\x03rest".to_vec()),
+            ("geosite", vec![0x0a, 0x20, 0x0a]),
+            ("mmdb", mmdb.clone()),
+            ("text", b"plain text".to_vec()),
+        ],
+    );
+    let verify = |h: &mut Env, area: &str, name: &str, upload: &str, bytes: usize| {
+        h.act("file_verify", json!({"op": "put", "area": area, "name": name, "upload": upload, "bytes": bytes, "sha256": "ab".repeat(32)}))
+    };
+    for (area, name, upload, bytes) in [
+        ("cores", "mihomo", "elf", 7),
+        ("cores", "sing-box-1.12.0-linux-amd64.tar.gz", "tgz", 4),
+        ("rulesets", "cn.mrs", "mrs", 6),
+        ("rulesets", "ads.yaml", "yaml", 26),
+        ("rulesets", "ads.srs", "srs", 8),
+        ("rulesets", "geosite.dat", "geosite", 3),
+        ("rulesets", "Country.mmdb", "mmdb", mmdb.len()),
+    ] {
+        assert_eq!(verify(&mut h, area, name, upload, bytes), json!({"accept": true}), "{area}/{name}");
+    }
+    for (area, name, upload, bytes, code) in [
+        ("cores", "mihomo", "script", 14, "core_file_invalid"),
+        ("cores", "mihomo.zip", "tgz", 4, "core_file_invalid"),
+        ("rulesets", "cn.mrs", "yaml", 26, "ruleset_invalid"),
+        ("rulesets", "ads.srs", "text", 10, "ruleset_invalid"),
+        ("rulesets", "GeoIP.dat", "text", 10, "ruleset_invalid"),
+        ("rulesets", "Country.mmdb", "text", 10, "ruleset_invalid"),
+        ("rulesets", "custom.dat", "geosite", 3, "ruleset_unsupported"),
+        ("rulesets", "ads.json", "text", 10, "ruleset_invalid"),
+        ("rulesets", "ads.yaml", "elf", 0, "file_empty"),
+    ] {
+        let answer = verify(&mut h, area, name, upload, bytes);
+        assert_eq!(answer["accept"], false, "{area}/{name}: {answer}");
+        assert!(js::string(&answer["error"]).starts_with(&format!("[{code}]")), "{area}/{name}: {answer}");
+    }
+    // A rule set a profile uses stays until the profile drops it.
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs", "behavior": "domain"}]}));
+    let answer = h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "cn.mrs"}));
+    assert_eq!(answer["accept"], false);
+    assert!(js::string(&answer["error"]).starts_with("[ruleset_in_use]") && js::string(&answer["error"]).contains("default"), "{answer}");
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "other.mrs"})), json!({"accept": true}));
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "cores", "name": "mihomo"})), json!({"accept": true}));
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": "", "selected": 0, "rule_sets": []}));
+    assert_eq!(h.act("file_verify", json!({"op": "delete", "area": "rulesets", "name": "cn.mrs"})), json!({"accept": true}));
+}
+
+#[test]
+fn vpn_imports_uploaded_cores_and_drops_the_upload() {
+    // Hosts without file areas say so.
+    let mut h = vpn("mihomo");
+    assert!(h.act_err("core_import", json!({"driver": "mihomo", "name": "mihomo"})).contains("files_unsupported"));
+
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(FILE_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"id": args[0]["id"], "install": {"state": "resolving"}}))
+    });
+    let d = deleted.clone();
+    h.fake().adapter("files.delete", move |args| {
+        d.lock().unwrap().push(args[0].clone());
+        Ok(json!({"deleted": true}))
+    });
+    h.fake().adapter("files.stat", |args| {
+        let name = js::string(&args[0]["name"]);
+        Ok(if name == "missing" { Value::Null } else { json!({"area": "cores", "name": name, "bytes": 100, "sha256": "0123456789ab".repeat(5) + "cdef"}) })
+    });
+    let result = h.act("core_import", json!({"driver": "sing_box", "name": "sing-box-1.12.0-linux-amd64.tar.gz"}));
+    assert_eq!(result["install"]["state"], "resolving");
+    assert_eq!(
+        requests.lock().unwrap()[0],
+        json!({"id": "sing_box", "executable": "sing-box", "version": "local-0123456789ab", "format": "tar.gz",
+            "file": "cores/sing-box-1.12.0-linux-amd64.tar.gz", "archive_path": "sing-box", "check_args": ["version"]})
+    );
+    h.act("core_import", json!({"driver": "mihomo", "name": "mihomo-linux-amd64.gz", "version": "v1.19.9"}));
+    assert_eq!(
+        requests.lock().unwrap()[1],
+        json!({"id": "mihomo", "executable": "mihomo", "version": "v1.19.9", "format": "gzip", "file": "cores/mihomo-linux-amd64.gz", "check_args": ["-v"]})
+    );
+    h.act("core_import", json!({"driver": "xray", "name": "Xray-linux-64.zip", "member": "bin/xray"}));
+    assert_eq!(requests.lock().unwrap()[2]["archive_path"], "bin/xray");
+    for (payload, code) in [
+        (json!({"driver": "mihomo", "name": "mihomo", "version": "../x"}), "core_version_invalid"),
+        (json!({"driver": "xray", "name": "x.zip", "member": "../xray"}), "core_member_invalid"),
+        (json!({"driver": "mihomo", "name": "missing"}), "core_file_missing"),
+        (json!({"driver": "mihomo", "name": "../etc"}), "core_file_missing"),
+    ] {
+        let err = h.act_err("core_import", payload.clone());
+        assert!(err.contains(code), "{payload}: {err}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    // Every import that found its upload removed it, the failed ones too.
+    let names: Vec<String> = deleted.lock().unwrap().iter().map(|d| js::string(&d["name"])).collect();
+    assert_eq!(names, ["sing-box-1.12.0-linux-amd64.tar.gz", "mihomo-linux-amd64.gz", "Xray-linux-64.zip", "mihomo", "x.zip"]);
+    assert!(deleted.lock().unwrap().iter().all(|d| d["area"] == "cores"));
+}
+
+#[test]
+fn vpn_downloads_cores_through_an_applied_exit() {
+    for supported in [false, true] {
+        let features = if supported { vec!["control.process_binaries.interface.v1"] } else { vec![] };
+        let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(features), host_info: json!({"os": "linux", "arch": "amd64"}), ..Opts::default() });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let r = requests.clone();
+        h.fake().adapter("process.binaryInstall", move |args| {
+            r.lock().unwrap().push(args[0].clone());
+            Ok(json!({"install": {"state": "resolving"}}))
+        });
+        h.apply();
+        let local = js::string(&h.lease()["plan"]["local"]);
+        assert!(!local.is_empty());
+        if !supported {
+            assert!(h.act_err("core_install", json!({"driver": "mihomo", "via_exit": "default"})).contains("via_exit_unsupported"));
+            continue;
+        }
+        h.act("core_install", json!({"driver": "sing_box", "via_exit": "default"}));
+        let request = requests.lock().unwrap()[0].clone();
+        assert_eq!(request["interface"], json!(local));
+        assert!(request["source_ip"].is_null() || js::string(&request["source_ip"]).parse::<std::net::IpAddr>().is_ok(), "{request}");
+        assert!(h.act_err("core_install", json!({"driver": "mihomo", "via_exit": "other"})).contains("via_exit_unavailable"));
+        // Without via_exit the host's routes carry the download.
+        h.act("core_install", json!({"driver": "mihomo"}));
+        assert!(requests.lock().unwrap()[1]["interface"].is_null());
     }
 }

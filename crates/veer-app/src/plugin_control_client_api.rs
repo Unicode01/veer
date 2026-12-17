@@ -11,10 +11,12 @@ use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{GoMap, GoValue};
 
 use crate::config::go_trim_space;
+use crate::plugin_control::PluginControlNetEndpointPolicy;
 use crate::plugin_control_client::{
-    plugin_control_http_remote_port, plugin_control_http_response_object, sorted_plugin_control_dns_records, validate_plugin_control_dns_request,
-    validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES,
-    PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES,
+    parse_plugin_control_resolver, plugin_control_http_remote_port, plugin_control_http_response_object_for, sorted_plugin_control_dns_records,
+    validate_plugin_control_dns_request, validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker,
+    PLUGIN_CONTROL_DNS_MAX_NAME_BYTES, PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, PLUGIN_CONTROL_HTTP_MAX_REQUEST_BYTES, PLUGIN_CONTROL_HTTP_MAX_URL_BYTES,
+    PLUGIN_CONTROL_MAX_RESOLVERS,
 };
 use crate::plugin_control_net::require_net_endpoint_access;
 use crate::plugin_control_runtime::pending::{net_namespace_object_field, require_net_access, require_plugin_network_namespace};
@@ -30,6 +32,46 @@ pub fn validate_plugin_control_client_call_count(call: &FunctionCall, api: &str)
 
 fn field(obj: &hv::Object, name: &str) -> Value {
     obj.get(name).unwrap_or_default()
+}
+
+/// The `resolvers` field: an array of `ip`, `ip:port` or `[ipv6]:port`
+/// strings (`control.dns_resolvers.v1`); empty when left out.
+fn resolvers_field(obj: &hv::Object, api: &str) -> HostResult<Vec<(std::net::IpAddr, i64)>> {
+    let items = match field(obj, "resolvers").export() {
+        GoValue::Nil => return Ok(Vec::new()),
+        GoValue::Array(items) => items,
+        _ => throwf!("{api}: resolvers must be an array of DNS server addresses"),
+    };
+    if items.is_empty() || items.len() > PLUGIN_CONTROL_MAX_RESOLVERS {
+        throwf!("{api}: resolvers must list 1 to {PLUGIN_CONTROL_MAX_RESOLVERS} DNS servers");
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let GoValue::String(text) = item else { throwf!("{api}: resolvers must be an array of DNS server addresses") };
+        match parse_plugin_control_resolver(&text) {
+            Ok(server) => out.push(server),
+            Err(err) => throwf!("{api}: {err:#}"),
+        }
+    }
+    Ok(out)
+}
+
+impl PluginControlHost {
+    /// The `dns` endpoint policy of every listed server, merged: each must
+    /// be declared on the interface; the resolver dials only these.
+    fn resolvers_policy(&self, interface_name: &str, host_name: &str, resolvers: &[(std::net::IpAddr, i64)], api: &str) -> HostResult<PluginControlNetEndpointPolicy> {
+        let mut merged = PluginControlNetEndpointPolicy::default();
+        for (ip, port) in resolvers {
+            let policy = require_net_endpoint_access(self, "dns", interface_name, host_name, Some(*ip), *port, api)?;
+            merged.authorized = true;
+            merged.any_ip |= policy.any_ip;
+            merged.prefixes.extend(policy.prefixes);
+        }
+        if merged.any_ip {
+            merged.prefixes.clear();
+        }
+        Ok(merged)
+    }
 }
 
 impl PluginControlHost {
@@ -59,15 +101,20 @@ impl PluginControlHost {
         let namespace = require_plugin_network_namespace(self, &namespace, API)?;
         let mut req = PluginControlHTTPRequest {
             method: optional_string(&obj, "method"),
-            url: self.required_string_object_field(&obj, "url")?,
+            // A URL is checked against its own limit, not the identifier
+            // limit: percent-encoded node names and subscription links run
+            // past 64 bytes.
+            url: self.required_string_object_field_within(&obj, "url", PLUGIN_CONTROL_HTTP_MAX_URL_BYTES)?,
             interface: interface_name.clone(),
             namespace,
             source_ip: self.optional_ip_object_field(&obj, &["source_ip", "local_ip", "bind_ip"])?,
             resolver_ip: self.optional_ip_object_field(&obj, &["resolver_ip", "dns_server"])?,
             resolver_port: self.optional_port_object_field(&obj, 53, &["resolver_port", "dns_port"])?,
+            resolvers: resolvers_field(&obj, API)?,
             dns_transport: optional_string(&obj, "dns_transport"),
             timeout: self.socket_timeout_object_field(&obj, API)?,
-            max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES, &["max_response_bytes"]),
+            max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, &["max_response_bytes"]),
+            response_body: optional_string(&obj, "response_body"),
             server_name: optional_string(&obj, "server_name"),
             ..Default::default()
         };
@@ -113,10 +160,15 @@ impl PluginControlHost {
             self.require_permission("net.dns")?;
             require_net_access(self, "dns", &interface_name, API)?;
             req.resolver_policy = require_net_endpoint_access(self, "dns", &interface_name, &remote_host, req.resolver_ip, req.resolver_port, API)?;
+        } else if !req.resolvers.is_empty() {
+            self.require_permission("net.dns")?;
+            require_net_access(self, "dns", &interface_name, API)?;
+            req.resolver_policy = self.resolvers_policy(&interface_name, &remote_host, &req.resolvers, API)?;
         }
         let broker = self.network_broker_or_throw(API)?;
-        match broker.http_request(req) {
-            Ok(response) => Ok(hv::to_value(plugin_control_http_response_object(&response))),
+        let response_body = req.response_body.clone();
+        match broker.http_request(req).and_then(|response| plugin_control_http_response_object_for(&response, &response_body)) {
+            Ok(value) => Ok(hv::to_value(value)),
             Err(err) => throwf!("{API}: {err:#}"),
         }
     }
@@ -137,7 +189,9 @@ impl PluginControlHost {
         let namespace = net_namespace_object_field(self, &obj, API)?;
         let namespace = require_plugin_network_namespace(self, &namespace, API)?;
         let mut req = PluginControlDNSRequest {
-            name: self.required_string_object_field(&obj, "name")?,
+            // Up to 253 bytes and a trailing dot; the labels are checked in
+            // validate_plugin_control_dns_request.
+            name: self.required_string_object_field_within(&obj, "name", PLUGIN_CONTROL_DNS_MAX_NAME_BYTES + 1)?,
             record_type: optional_string(&obj, "type"),
             service: optional_string(&obj, "service"),
             protocol: optional_string(&obj, "protocol"),
@@ -146,6 +200,7 @@ impl PluginControlHost {
             source_ip: self.optional_ip_object_field(&obj, &["source_ip", "local_ip", "bind_ip"])?,
             resolver_ip: self.optional_ip_object_field(&obj, &["resolver_ip", "server_ip", "dns_server"])?,
             resolver_port: self.optional_port_object_field(&obj, 53, &["resolver_port", "server_port", "dns_port"])?,
+            resolvers: resolvers_field(&obj, API)?,
             transport: optional_string(&obj, "transport"),
             timeout: self.socket_timeout_object_field(&obj, API)?,
             ..Default::default()
@@ -153,19 +208,26 @@ impl PluginControlHost {
         if let Err(err) = validate_plugin_control_dns_request(&mut req) {
             throwf!("{API}: {err:#}");
         }
-        req.endpoint_policy = require_net_endpoint_access(self, "dns", &interface_name, &req.name.clone(), req.resolver_ip, req.resolver_port, API)?;
+        req.endpoint_policy = if req.resolvers.is_empty() {
+            require_net_endpoint_access(self, "dns", &interface_name, &req.name.clone(), req.resolver_ip, req.resolver_port, API)?
+        } else {
+            self.resolvers_policy(&interface_name, &req.name.clone(), &req.resolvers, API)?
+        };
         let broker = self.network_broker_or_throw(API)?;
         let response = match broker.dns_lookup(req) {
             Ok(response) => sorted_plugin_control_dns_records(response),
             Err(err) => throwf!("{API}: {err:#}"),
         };
-        let out: BTreeMap<String, GoValue> = [
+        let mut out: BTreeMap<String, GoValue> = [
             ("name".to_string(), GoValue::String(response.name)),
             ("type".to_string(), GoValue::String(response.record_type)),
             ("records".to_string(), GoValue::Array(response.records)),
         ]
         .into_iter()
         .collect();
+        if !response.resolver_failures.is_empty() {
+            out.insert("resolver_failures".to_string(), GoValue::Array(response.resolver_failures.into_iter().map(GoValue::String).collect()));
+        }
         Ok(hv::to_value(GoValue::Object(out)))
     }
 }

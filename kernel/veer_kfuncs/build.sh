@@ -19,6 +19,13 @@ module="$MODULE_DIR/veer_kfuncs.ko"
 release=$(modinfo -F vermagic "$module" | awk '{print $1}')
 case "$release" in ''|*[!a-zA-Z0-9._+-]*) echo "invalid kernel release" >&2; exit 1 ;; esac
 if ! readelf -S "$module" | grep -q '\.BTF '; then
+    # A DKMS build for a kernel that has not booted yet may have no BTF of
+    # that kernel: it only checks that the source compiles there, and Veer
+    # builds the module again once the kernel runs (docs/KERNEL.md).
+    if [ "${VEER_KFUNCS_SKIP_BTF:-}" = 1 ]; then
+        echo "veer_kfuncs.ko built without BTF for $release: its kfuncs cannot register" >&2
+        exit 0
+    fi
     if [ -z "${VMLINUX_BTF:-}" ]; then
         [ "$release" = "$(uname -r)" ] || {
             echo "cross-kernel BTF generation requires matching VMLINUX_BTF" >&2; exit 1;
@@ -44,7 +51,9 @@ if ! readelf -S "$module" | grep -q '\.BTF '; then
     trap 'rm -rf -- "$work"' EXIT INT TERM
     resolved="$work/veer_kfuncs.ko"
     cp "$module" "$resolved"
-    pahole -J --btf_base "$VMLINUX_BTF" "$resolved"
+    # pahole adds the section with llvm-objcopy unless told otherwise; kbuild
+    # hands it the kernel's objcopy the same way, so hosts need no LLVM.
+    LLVM_OBJCOPY="${LLVM_OBJCOPY:-objcopy}" pahole -J --btf_base "$VMLINUX_BTF" "$resolved"
     "$resolver" -b "$VMLINUX_BTF" "$resolved"
     if [ -f "$resolved.BTF" ]; then
         [ -f "$resolved.BTF_ids" ] || { echo "resolver omitted .BTF_ids output" >&2; exit 1; }

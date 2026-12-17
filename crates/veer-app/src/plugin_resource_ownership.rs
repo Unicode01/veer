@@ -42,6 +42,9 @@ use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost, Plugi
 pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK: &str = "net.link";
 pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE: &str = "net.link.state";
 pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD: &str = "net.link.offload";
+/// The root qdisc a plugin set on a link (`net.qdisc.replace`): a link
+/// mutation of the property `qdisc` whose original is the kernel's default.
+pub const PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC: &str = "net.link.qdisc";
 pub const PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS: &str = "net.addr";
 pub const PLUGIN_OWNED_RESOURCE_TYPE_ROUTE: &str = "net.route";
 pub const PLUGIN_OWNED_RESOURCE_TYPE_RULE: &str = "net.rule";
@@ -137,6 +140,7 @@ pub fn valid_plugin_owned_resource_type(value: &str) -> bool {
         PLUGIN_OWNED_RESOURCE_TYPE_LINK
             | PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE
             | PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD
+            | PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC
             | PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS
             | PLUGIN_OWNED_RESOURCE_TYPE_ROUTE
             | PLUGIN_OWNED_RESOURCE_TYPE_RULE
@@ -144,6 +148,42 @@ pub fn valid_plugin_owned_resource_type(value: &str) -> bool {
             | PLUGIN_OWNED_RESOURCE_TYPE_TUN_TAP
             | PLUGIN_OWNED_RESOURCE_TYPE_NAMESPACE
     )
+}
+
+/// The lease type of a link property: offloads and the root qdisc have
+/// their own, the other properties share the link-state one.
+pub fn plugin_link_mutation_resource_type(property: &str) -> &'static str {
+    if property.starts_with("offload.") {
+        PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD
+    } else if property == "qdisc" {
+        PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC
+    } else {
+        PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE
+    }
+}
+
+/// Whose qdisc lease a link has ([`PluginControlHost::plugin_link_qdisc_lease`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginLinkQdiscLease {
+    None,
+    /// This plugin's, on the link as it is now.
+    Mine,
+    /// This plugin's, taken on a link since replaced (or in another boot
+    /// or namespace instance): it covers nothing.
+    MineStale,
+    /// Another plugin's.
+    Other(String),
+}
+
+/// Who created a link ([`PluginControlHost::plugin_link_owner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginLinkOwner {
+    /// No plugin: a link of the host or of the administrator.
+    Unowned,
+    /// This plugin.
+    Mine,
+    /// Another plugin.
+    Other(String),
 }
 
 /// The store a host method passes on (Go: `h.db`, possibly nil).
@@ -871,6 +911,19 @@ impl PluginControlHost {
         }
     }
 
+    /// Which plugin created the link, without refusing another plugin's
+    /// (the root qdisc lease is independent of who created the link).
+    pub fn plugin_link_owner(&self, namespace: &str, name: &str) -> Result<PluginLinkOwner> {
+        let Some(db) = self.db() else { return Err(anyhow!("plugin ownership store is unavailable")) };
+        let key = plugin_control_net_scoped_resource_key(namespace, name);
+        match veer_store::plugin_owned_resource_or_nil(&db, PLUGIN_OWNED_RESOURCE_TYPE_LINK, &key) {
+            Err(err) => Err(anyhow!("inspect link ownership: {err:#}")),
+            Ok(None) => Ok(PluginLinkOwner::Unowned),
+            Ok(Some(owned)) if owned.plugin_id == self.plugin().id() => Ok(PluginLinkOwner::Mine),
+            Ok(Some(owned)) => Ok(PluginLinkOwner::Other(owned.plugin_id)),
+        }
+    }
+
     /// Go `claimPluginOwnedResources`: stores the claims in one store
     /// transaction (duplicates once) and returns the ones it inserted or
     /// moved to a new device generation; a slot of another plugin fails all.
@@ -987,7 +1040,18 @@ impl PluginControlHost {
     pub fn claim_plugin_link_mutations(&self, info: &PluginControlNetLinkInfo, originals: &BTreeMap<String, GoValue>, api: &str) -> Result<Vec<PluginOwnedResourceRef>> {
         let namespace = normalize_plugin_control_namespace(&info.namespace);
         let owned = self.plugin_owned_link_state(&namespace, &info.name, api)?;
-        if owned || originals.is_empty() {
+        if owned {
+            return Ok(Vec::new());
+        }
+        self.claim_plugin_link_mutation_leases(info, originals)
+    }
+
+    /// The leases of [`Self::claim_plugin_link_mutations`] without its
+    /// ownership check: the caller decided the link may be changed (the
+    /// root qdisc of another plugin's link, `net.qdisc.replace`).
+    pub fn claim_plugin_link_mutation_leases(&self, info: &PluginControlNetLinkInfo, originals: &BTreeMap<String, GoValue>) -> Result<Vec<PluginOwnedResourceRef>> {
+        let namespace = normalize_plugin_control_namespace(&info.namespace);
+        if originals.is_empty() {
             return Ok(Vec::new());
         }
         let namespace_identity = self.plugin_control_namespace_identity(&namespace)?;
@@ -995,7 +1059,7 @@ impl PluginControlHost {
         // BTreeMap iterates in Go's sort.Strings order.
         for (property, value) in originals {
             let original = json::marshal(value).map_err(|err| anyhow!("{err}"))?;
-            let resource_type = if property.starts_with("offload.") { PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD } else { PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE };
+            let resource_type = plugin_link_mutation_resource_type(property);
             let metadata = PluginOwnedLinkMutation {
                 version: 1,
                 boot_id: plugin_ownership_boot_id(),
@@ -1015,6 +1079,41 @@ impl PluginControlHost {
             });
         }
         self.claim_plugin_owned_resources(&claims)
+    }
+
+    /// The qdisc lease of `interface` and whose it is. A lease of this
+    /// plugin is checked against the link as it is now (boot, namespace
+    /// instance, ifindex, kind and MAC, as a new claim would be).
+    pub fn plugin_link_qdisc_lease(&self, admin: &dyn PluginControlNetAdmin, namespace: &str, interface: &str) -> Result<PluginLinkQdiscLease> {
+        let Some(db) = self.db() else { return Err(anyhow!("plugin ownership store is unavailable")) };
+        let namespace = normalize_plugin_control_namespace(namespace);
+        let key = plugin_control_net_scoped_resource_key(&namespace, &format!("{interface}/qdisc"));
+        let Some(owned) = veer_store::plugin_owned_resource_or_nil(&db, PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC, &key)? else {
+            return Ok(PluginLinkQdiscLease::None);
+        };
+        if owned.plugin_id != self.plugin().id() {
+            return Ok(PluginLinkQdiscLease::Other(owned.plugin_id));
+        }
+        let (info, present) = admin.link_lookup(interface)?;
+        if !present {
+            return Ok(PluginLinkQdiscLease::MineStale);
+        }
+        let now = PluginOwnedLinkMutation {
+            version: 1,
+            boot_id: plugin_ownership_boot_id(),
+            namespace: namespace.clone(),
+            namespace_identity: self.plugin_control_namespace_identity(&namespace)?,
+            interface: interface.to_string(),
+            property: "qdisc".into(),
+            original: RawJson::new(b"\"default\"".to_vec()),
+            original_if_index: info.if_index,
+            original_kind: info.kind.clone(),
+            original_mac: info.mac.clone(),
+        };
+        if plugin_owned_resource_generation_changed(&owned.metadata_json, marshal_text(&now)?.as_bytes()) {
+            return Ok(PluginLinkQdiscLease::MineStale);
+        }
+        Ok(PluginLinkQdiscLease::Mine)
     }
 
     /// Go `preparePluginEnsureLinkMutation`.
@@ -1386,7 +1485,7 @@ impl PluginControlHost {
     /// Go `releaseRestoredPluginLinkLease`: drops a link-state lease once the
     /// property is back to its original value.
     pub fn release_restored_plugin_link_lease(&self, namespace: &str, interface_name: &str, property: &str, desired: &GoValue) -> Result<()> {
-        let resource_type = if property.starts_with("offload.") { PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD } else { PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE };
+        let resource_type = plugin_link_mutation_resource_type(property);
         let key = plugin_control_net_scoped_resource_key(namespace, &format!("{interface_name}/{property}"));
         let Some(db) = self.db() else { return Err(anyhow!("{GO_NIL_DEREFERENCE}")) };
         let owned = veer_store::plugin_owned_resource_or_nil(&db, resource_type, &key)?;
@@ -1800,7 +1899,7 @@ pub fn restore_plugin_owned_resource(admin: &Arc<dyn PluginControlNetAdmin>, ite
             }
             scoped.link_delete(&metadata.name)
         }
-        PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE | PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD => {
+        PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE | PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD | PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC => {
             let metadata: PluginOwnedLinkMutation = decode_metadata(&item.metadata_json)?;
             let (Some(scoped), true) = plugin_control_net_admin_for_owned_namespace(admin, &metadata.namespace, &metadata.namespace_identity)? else {
                 return Ok(());
@@ -1920,6 +2019,8 @@ pub fn restore_plugin_owned_link_mutation(admin: &dyn PluginControlNetAdmin, met
             admin.link_set_promiscuous(&metadata.interface, unmarshal_original(&metadata.original)?)?;
             Ok(())
         }
+        // The original is always the kernel's default root.
+        "qdisc" => crate::plugin_control_net_qdisc::restore_plugin_control_net_qdisc(admin, &metadata.interface),
         "gso" => {
             let mut value: PluginControlNetGSORequest = unmarshal_original(&metadata.original)?;
             value.interface = metadata.interface.clone();
@@ -2070,7 +2171,7 @@ pub fn plugin_owned_resource_cleanup_priority(item: &PluginOwnedResource) -> i64
                 4
             }
         }
-        PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD => 4,
+        PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD | PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC => 4,
         PLUGIN_OWNED_RESOURCE_TYPE_LINK => 10 + plugin_owned_link_cleanup_priority(item),
         PLUGIN_OWNED_RESOURCE_TYPE_NAMESPACE => 30,
         _ => 5,

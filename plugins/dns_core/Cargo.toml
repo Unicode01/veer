@@ -1,0 +1,25 @@
+[package]
+name = "veer-plugin-dns-core"
+version = "0.2.4"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A caching DNS forwarder for the LAN, served from the plugin's own worker process"
+
+[lib]
+name = "dns_core"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin" }
+# The service thread's event loop and its sockets (docs/plugins/dns_core/DESIGN.md §3).
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+# malloc_trim after a list download (src/lists.rs).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }

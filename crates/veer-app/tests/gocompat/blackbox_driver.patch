@@ -86,3 +86,54 @@
  		if _, err := os.Stat(filepath.Join(pluginDir, name)); err != nil {
  			t.Fatalf("firewall plugin directory %s is incomplete (build firewall.o with scripts/build-plugin-ebpf.sh): %v", pluginDir, err)
  		}
+--- a/internal/app/plugin_vpn_linux_test.go
++++ b/internal/app/plugin_vpn_linux_test.go
+@@ -883,7 +883,47 @@
+ 		probe(selected, selectedSource)
+ 		probe(direct, "192.0.2.1")
+ 		waitHealth("unhealthy", "timeout")
+-		if routesBefore != ip("-j", "route", "show", "table", "all") || interfacesBefore != ip("-o", "link", "show") {
++		// RIIR black-box driver: the kernel adds its own IPv6 link-local
++		// routes (table local, protocol kernel, fe80::) when a link's
++		// link-local address finishes DAD, which can fall inside this
++		// window; no health check makes them. Compare without them.
++		withoutLinkLocal := func(routes string) string {
++			var kept []string
++			for _, line := range strings.Split(strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(routes), "["), "]"), "},{", "}\n{"), "\n") {
++				if strings.Contains(line, `"table":"local"`) && strings.Contains(line, `"protocol":"kernel"`) && strings.Contains(line, `"dst":"fe80:`) {
++					continue
++				}
++				kept = append(kept, line)
++			}
++			return strings.Join(kept, "\n")
++		}
++		before := withoutLinkLocal(routesBefore)
++		if routesAfter, interfacesAfter := withoutLinkLocal(ip("-j", "route", "show", "table", "all")), ip("-o", "link", "show"); before != routesAfter || interfacesBefore != interfacesAfter {
++			// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++			// name the routes and links that changed.
++			changed := func(before, after string) string {
++				lines := func(text string) []string { return strings.Split(strings.ReplaceAll(text, "},{", "}\n{"), "\n") }
++				left := map[string]int{}
++				for _, line := range lines(before) {
++					left[line]++
++				}
++				var out []string
++				for _, line := range lines(after) {
++					if left[line] > 0 {
++						left[line]--
++					} else {
++						out = append(out, "+ "+line)
++					}
++				}
++				for _, line := range lines(before) {
++					if left[line] > 0 {
++						left[line]--
++						out = append(out, "- "+line)
++					}
++				}
++				return strings.Join(out, "\n")
++			}
++			t.Logf("routes changed:\n%s\nlinks changed:\n%s", changed(before, routesAfter), changed(interfacesBefore, interfacesAfter))
+ 			t.Fatal("health checks mutated host routes or interface topology")
+ 		}
+ 		if driver != "" {

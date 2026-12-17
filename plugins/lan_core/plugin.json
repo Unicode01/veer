@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "lan_core",
   "name": "LAN Core",
-  "version": "1.5.3",
+  "version": "1.6.3",
   "kind": "control",
   "stability": "stable",
-  "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited or manual DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
+  "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited, manual or local (DNS Core) DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -79,6 +79,11 @@
         "interfaces": [
           "en*",
           "eth*",
+          "bond*",
+          "team*",
+          "vlan*",
+          "wl*",
+          "usb*",
           "fw*",
           "lan*",
           "tap*",
@@ -101,6 +106,13 @@
       }
     ],
     "resource_access": [
+      {
+        "plugin": "dns_core",
+        "resource": "status",
+        "methods": [
+          "get"
+        ]
+      },
       {
         "plugin": "wan_core",
         "resource": "status",
@@ -232,6 +244,12 @@
           "description": "Read bridge and actual bridge-member link counters without persisting a snapshot.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
+        },
+        {
+          "id": "dns_local_status",
+          "description": "Whether DNS Core serves the named LAN bridges now, so that they can hand out this router as their DNS server.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
         }
       ],
       "services": [
@@ -241,6 +259,7 @@
           "description": "LAN bridge, addressing, DHCP and routed egress service.",
           "actions": [
             "apply_network",
+            "dns_local_status",
             "teardown",
             "traffic_stats"
           ],
@@ -271,7 +290,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "732bce635a9ed2eee176007daeba9bfdb5c57d33b6fdaf75e605e6a67d990639",
+        "sha256": "1cbe032a486fa43716355cd0c915a315d70edf4f8d5aeaa8e2ab8a812d8aaea6",
         "page": "lan",
         "page_title": "LAN",
         "resources": [
@@ -310,6 +329,7 @@
         ],
         "actions": [
           "apply_network",
+          "dns_local_status",
           "teardown",
           "traffic_stats"
         ],

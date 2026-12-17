@@ -24,7 +24,7 @@ pub const PLUGIN_CONTROL_MAP_CLEAR_MAX_ENTRIES: u32 = 16384;
 /// The five controllers of one runtime that implements them all.
 macro_rules! all_controllers {
     ($rt:expr) => {
-        PluginEBPFMapControllers { map: Some($rt), per_cpu: Some($rt), transaction: Some($rt), scan: Some($rt), ring_read: Some($rt) }
+        PluginEBPFMapControllers { map: Some($rt), per_cpu: Some($rt), transaction: Some($rt), scan: Some($rt), ring_read: Some($rt), open: Some($rt) }
     };
 }
 
@@ -75,6 +75,12 @@ macro_rules! refs_controllers {
                     clone_plugin_map_in_refs(&refs, plugin_id, object_id, map_name)?
                 };
                 read_plugin_ring_buffer(&m, map_name, request)
+            }
+        }
+        impl PluginEBPFMapOpenController for $ty {
+            fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle> {
+                let refs = ($refs)(self, plugin_id);
+                open_plugin_map_in_refs(&refs, plugin_id, object_id, map_name)
             }
         }
     };
@@ -150,6 +156,12 @@ impl PluginEBPFMapTransactionController for OrderedKernelRuleRuntime {
 impl PluginEBPFMapScanController for OrderedKernelRuleRuntime {
     fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult> {
         OrderedKernelRuleRuntime::scan_plugin_map(self, plugin_id, object_id, map_name, request)
+    }
+}
+
+impl PluginEBPFMapOpenController for OrderedKernelRuleRuntime {
+    fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle> {
+        OrderedKernelRuleRuntime::open_plugin_map(self, plugin_id, object_id, map_name)
     }
 }
 
@@ -391,6 +403,21 @@ pub fn scan_plugin_map_in_refs(
         result.cursor = Vec::new();
     }
     Ok(result)
+}
+
+/// A descriptor of one plugin map and its shape, for `ebpf.mapOpen`.
+pub fn open_plugin_map_in_refs(refs: &[LoadedPluginObjectRef], plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle> {
+    use std::os::fd::AsFd;
+    let m = find_plugin_loaded_map(refs, plugin_id, object_id, map_name)?;
+    let fd = m.as_fd().try_clone_to_owned().map_err(|err| anyhow!("open map {map_name}: {err}"))?;
+    Ok(PluginEBPFMapHandle {
+        fd,
+        map_type: m.map_type().0,
+        key_size: m.key_size(),
+        value_size: m.value_size(),
+        max_entries: m.max_entries(),
+        per_cpu: is_per_cpu(m.map_type()),
+    })
 }
 
 /// Go `clonePluginMapInRefs`.

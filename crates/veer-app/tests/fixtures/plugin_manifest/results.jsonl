@@ -97,7 +97,7 @@
 {"op":"manifest","name":"pipeline: control main absolute","error":"control: main: absolute paths are not allowed"}
 {"op":"manifest","name":"pipeline: control resolved cleared","result":{"api_version":"v1","id":"edge_plugin","name":"Edge Plugin","version":"1.0.0","kind":"pipeline","stability":"lab","control":{"main":"c.js"}}}
 {"op":"manifest","name":"pipeline: control unknown","error":"json: unknown field \"mian\""}
-{"op":"manifest","name":"pipeline: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
+{"op":"manifest","name":"pipeline: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, files, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
 {"op":"manifest","name":"pipeline: control bad permission token","error":"control: permission \"net admin\" must match ^[a-z0-9][a-z0-9_.-]{0,63}$"}
 {"op":"manifest","name":"pipeline: control permissions sorted","result":{"api_version":"v1","id":"edge_plugin","name":"Edge Plugin","version":"1.0.0","kind":"pipeline","stability":"lab","control":{"main":"c.js","permissions":["blob","kv","timer"]}}}
 {"op":"manifest","name":"pipeline: resource access ok","result":{"api_version":"v1","id":"edge_plugin","name":"Edge Plugin","version":"1.0.0","kind":"pipeline","stability":"lab","control":{"main":"c.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"a","resource":"x","methods":["delete"]},{"plugin":"z_plugin","resource":"settings","methods":["get","list"]}]}}}
@@ -128,13 +128,13 @@
 {"op":"manifest","name":"pipeline: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"pipeline: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"pipeline: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"pipeline: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"pipeline: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, icmp, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"pipeline: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"pipeline: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"pipeline: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
 {"op":"manifest","name":"pipeline: net access long wildcard","result":{"api_version":"v1","id":"edge_plugin","name":"Edge Plugin","version":"1.0.0","kind":"pipeline","stability":"lab","control":{"main":"c.js","permissions":["net.admin"],"net_access":[{"interfaces":["abcdefghijklmnop*"],"operations":["link.read"]}]}}}
 {"op":"manifest","name":"pipeline: net access remote host tcp","error":"control: net_access: [0].remote_hosts cannot scope tcp because the raw socket API requires IP addresses"}
-{"op":"manifest","name":"pipeline: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, tcp, or udp operation"}
+{"op":"manifest","name":"pipeline: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, icmp, tcp, or udp operation"}
 {"op":"manifest","name":"pipeline: net access bad port","error":"control: net_access: [0].remote_ports: port 0 is outside 1..65535"}
 {"op":"manifest","name":"pipeline: net access bad host","error":"control: net_access: [0].remote_hosts: host \"a..b\" is invalid"}
 {"op":"manifest","name":"pipeline: net access bad wildcard host","error":"control: net_access: [0].remote_hosts: host pattern \"a.*.com\" may use a wildcard only as the complete leftmost label"}
@@ -197,7 +197,7 @@
 {"op":"manifest","name":"js: control main absolute","error":"control: main: absolute paths are not allowed"}
 {"op":"manifest","name":"js: control resolved cleared","result":{"api_version":"v1","id":"js_plugin","name":"JS","version":"0.1.0","kind":"control","stability":"lab","control":{"main":"c.js"}}}
 {"op":"manifest","name":"js: control unknown","error":"json: unknown field \"mian\""}
-{"op":"manifest","name":"js: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
+{"op":"manifest","name":"js: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, files, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
 {"op":"manifest","name":"js: control bad permission token","error":"control: permission \"net admin\" must match ^[a-z0-9][a-z0-9_.-]{0,63}$"}
 {"op":"manifest","name":"js: control permissions sorted","result":{"api_version":"v1","id":"js_plugin","name":"JS","version":"0.1.0","kind":"control","stability":"lab","control":{"main":"c.js","permissions":["blob","kv","timer"]}}}
 {"op":"manifest","name":"js: resource access ok","result":{"api_version":"v1","id":"js_plugin","name":"JS","version":"0.1.0","kind":"control","stability":"lab","control":{"main":"c.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"a","resource":"x","methods":["delete"]},{"plugin":"z_plugin","resource":"settings","methods":["get","list"]}]}}}
@@ -228,13 +228,13 @@
 {"op":"manifest","name":"js: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"js: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"js: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"js: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"js: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, icmp, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"js: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"js: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"js: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
 {"op":"manifest","name":"js: net access long wildcard","result":{"api_version":"v1","id":"js_plugin","name":"JS","version":"0.1.0","kind":"control","stability":"lab","control":{"main":"c.js","permissions":["net.admin"],"net_access":[{"interfaces":["abcdefghijklmnop*"],"operations":["link.read"]}]}}}
 {"op":"manifest","name":"js: net access remote host tcp","error":"control: net_access: [0].remote_hosts cannot scope tcp because the raw socket API requires IP addresses"}
-{"op":"manifest","name":"js: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, tcp, or udp operation"}
+{"op":"manifest","name":"js: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, icmp, tcp, or udp operation"}
 {"op":"manifest","name":"js: net access bad port","error":"control: net_access: [0].remote_ports: port 0 is outside 1..65535"}
 {"op":"manifest","name":"js: net access bad host","error":"control: net_access: [0].remote_hosts: host \"a..b\" is invalid"}
 {"op":"manifest","name":"js: net access bad wildcard host","error":"control: net_access: [0].remote_hosts: host pattern \"a.*.com\" may use a wildcard only as the complete leftmost label"}
@@ -297,7 +297,7 @@
 {"op":"manifest","name":"native: control main absolute","error":"control: main: absolute paths are not allowed"}
 {"op":"manifest","name":"native: control resolved cleared","result":{"api_version":"v1","id":"native_plugin","name":"Native","version":"2.3.4","kind":"control","stability":"preview","control":{"main":"c.js"}}}
 {"op":"manifest","name":"native: control unknown","error":"json: unknown field \"mian\""}
-{"op":"manifest","name":"native: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
+{"op":"manifest","name":"native: control bad permission","error":"control: permission \"root\" must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, files, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker"}
 {"op":"manifest","name":"native: control bad permission token","error":"control: permission \"net admin\" must match ^[a-z0-9][a-z0-9_.-]{0,63}$"}
 {"op":"manifest","name":"native: control permissions sorted","result":{"api_version":"v1","id":"native_plugin","name":"Native","version":"2.3.4","kind":"control","stability":"preview","control":{"main":"c.js","permissions":["blob","kv","timer"]}}}
 {"op":"manifest","name":"native: resource access ok","result":{"api_version":"v1","id":"native_plugin","name":"Native","version":"2.3.4","kind":"control","stability":"preview","control":{"main":"c.js","permissions":["plugin.resource"],"resource_access":[{"plugin":"a","resource":"x","methods":["delete"]},{"plugin":"z_plugin","resource":"settings","methods":["get","list"]}]}}}
@@ -328,13 +328,13 @@
 {"op":"manifest","name":"native: net access no access","error":"control: net_access is required when a network data or administration permission is declared"}
 {"op":"manifest","name":"native: net access l2 without permission","error":"control: net_access operation \"l2\" requires net.l2 permission"}
 {"op":"manifest","name":"native: net access admin op without permission","error":"control: net_access operation \"route.write\" requires net.admin permission"}
-{"op":"manifest","name":"native: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp"}
+{"op":"manifest","name":"native: net access bad op","error":"control: net_access: [0].operations: operation \"root\" must be one of addr.write, bridge.fdb.read, dns, http, icmp, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp"}
 {"op":"manifest","name":"native: net access empty interfaces","error":"control: net_access: [0].interfaces: interfaces cannot be empty"}
 {"op":"manifest","name":"native: net access bad interface","error":"control: net_access: [0].interfaces: interface pattern \"eth 0\" contains invalid characters"}
 {"op":"manifest","name":"native: net access long interface","error":"control: net_access: [0].interfaces: interface pattern \"abcdefghijklmnop\" exceeds 15 bytes"}
 {"op":"manifest","name":"native: net access long wildcard","result":{"api_version":"v1","id":"native_plugin","name":"Native","version":"2.3.4","kind":"control","stability":"preview","control":{"main":"c.js","permissions":["net.admin"],"net_access":[{"interfaces":["abcdefghijklmnop*"],"operations":["link.read"]}]}}}
 {"op":"manifest","name":"native: net access remote host tcp","error":"control: net_access: [0].remote_hosts cannot scope tcp because the raw socket API requires IP addresses"}
-{"op":"manifest","name":"native: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, tcp, or udp operation"}
+{"op":"manifest","name":"native: net access remote without endpoint op","error":"control: net_access: [0]: remote endpoint scope requires dns, http, icmp, tcp, or udp operation"}
 {"op":"manifest","name":"native: net access bad port","error":"control: net_access: [0].remote_ports: port 0 is outside 1..65535"}
 {"op":"manifest","name":"native: net access bad host","error":"control: net_access: [0].remote_hosts: host \"a..b\" is invalid"}
 {"op":"manifest","name":"native: net access bad wildcard host","error":"control: net_access: [0].remote_hosts: host pattern \"a.*.com\" may use a wildcard only as the complete leftmost label"}

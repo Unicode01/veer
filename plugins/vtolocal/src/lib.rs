@@ -73,8 +73,12 @@ impl Plugin for VToLocal {
                 Ok(Outcome::Done)
             }
             "onAction" => {
+                let action = js::text(g(g(ctx, "action"), "id"));
+                if msg.request_read_only() && matches!(action.as_str(), "apply" | "teardown") {
+                    bail!("read-only mode: {action} is disabled");
+                }
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
-                match js::text(g(g(ctx, "action"), "id")).as_str() {
+                match action.as_str() {
                     "apply" => {
                         let profile = load_profile(host, &payload)?;
                         set_record_if_changed(host, "links", &js::text(&profile["profile_key"]), &profile, true)?;
@@ -106,7 +110,12 @@ fn teardown_link(host: &Host, teardown: &Value) -> Result<()> {
     let previous = previous_status(host, &key)?;
     host.resources_set("links", &key, teardown, false)?;
     let previous_teardown = teardown_previous_state(&previous);
-    let cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_profile(teardown));
+    let teardown_target = if !safe_iface_name(g(&previous_teardown, "local_interface")).is_empty() {
+        teardown_profile(&previous_teardown)
+    } else {
+        teardown_profile(teardown)
+    };
+    let cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_target);
     let mut delete_error = String::new();
     let delete_target = if managed_link_proven(&previous_teardown) { safe_iface_name(g(&previous_teardown, "local_interface")) } else { String::new() };
     let delete_skipped = delete_target.is_empty();
@@ -123,11 +132,12 @@ fn teardown_link(host: &Host, teardown: &Value) -> Result<()> {
         "managed_link": js::is_true(g(&previous_teardown, "managed_link")) || !delete_target.is_empty(),
         "link_delete_skipped": delete_skipped,
     });
+    if delete_skipped {
+        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
+    }
     if !delete_error.is_empty() {
         status["phase"] = json!("delete_failed");
         status["last_error"] = json!(delete_error);
-    } else if delete_skipped {
-        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
     } else if !cleanup_errors.is_empty() {
         status["phase"] = json!("delete_partial");
         status["last_error"] = json!(cleanup_errors.join("; "));
@@ -158,15 +168,19 @@ fn arm_repair_timer(host: &Host, records: Option<&[Value]>) -> Result<()> {
 fn apply_records(host: &Host, records: &[Value], report_errors: bool) -> Result<()> {
     let mut failures = Vec::new();
     for record in records.iter().filter(|record| !record.is_null()) {
+        let key = record_token(record);
         if js::is_false(g(record, "enabled")) {
-            let key = record_token(record);
-            teardown_link(host, &normalize_profile(&key, js::or(g(record, "data"), &json!({})))?)?;
+            let result = normalize_profile(&key, js::or(g(record, "data"), &json!({}))).and_then(|profile| teardown_link(host, &profile));
+            if let Err(err) = result {
+                mark_apply_error(host, &json!(key), &err.to_string())?;
+                failures.push(format!("{key}: {err}"));
+            }
             continue;
         }
-        let result = normalize_profile(&js::text(g(record, "key")), js::or(g(record, "data"), &json!({}))).and_then(|profile| apply_profile(host, &profile));
+        let result = normalize_profile(&key, js::or(g(record, "data"), &json!({}))).and_then(|profile| apply_profile(host, &profile));
         if let Err(err) = result {
-            mark_apply_error(host, g(record, "key"), &err.to_string())?;
-            failures.push(format!("{}: {err}", record_token(record)));
+            mark_apply_error(host, &json!(key), &err.to_string())?;
+            failures.push(format!("{key}: {err}"));
         }
     }
     if report_errors && !failures.is_empty() {
@@ -198,11 +212,22 @@ fn apply_profile(host: &Host, profile: &Value) -> Result<()> {
     let local_interface = js::text(&profile["local_interface"]);
     let previous = previous_status(host, &key)?;
     let result = host.call("net.link.ensureDummy", json!([{"name": local_interface, "mtu": profile["mtu"], "up": true}]))?;
+    let created = js::is_true(g(&result, "created"));
     let same_managed_link = managed_link_proven(&previous) && safe_iface_name(g(&previous, "local_interface")) == local_interface;
-    let mut cleanup_errors = cleanup_managed_state(host, &previous, profile);
-    cleanup_errors.extend(cleanup_managed_link_replacement(host, &previous, profile));
-    replace_addrs(host, &local_interface, &js::array(&profile["addresses"]))?;
-    replace_routes(host, &local_interface, &js::array(&profile["routes"]))?;
+    let changed = managed_link_changed(&previous, profile);
+    let mut cleanup_errors = if !changed { cleanup_managed_state(host, &previous, profile) } else { Vec::new() };
+    let configured = replace_addrs(host, &local_interface, &js::array(&profile["addresses"]))
+        .and_then(|()| replace_routes(host, &local_interface, &js::array(&profile["routes"])));
+    if let Err(err) = configured {
+        if created {
+            let _ = host.call("net.link.delete", json!([local_interface]));
+        }
+        return Err(err);
+    }
+    if changed {
+        cleanup_errors.extend(cleanup_managed_state(host, &previous, profile));
+        cleanup_errors.extend(cleanup_managed_link_replacement(host, &previous, profile));
+    }
     let status = json!({
         "phase": "applied",
         "profile_key": key,
@@ -212,7 +237,7 @@ fn apply_profile(host: &Host, profile: &Value) -> Result<()> {
         "addresses": profile["addresses"],
         "routes": profile["routes"],
         "cleanup_errors": cleanup_errors,
-        "managed_link": js::is_true(g(&result, "created")) || same_managed_link,
+        "managed_link": created || same_managed_link,
         "route_count": js::array(&profile["routes"]).len(),
         "pipeline_ingress_interface": local_interface,
         "pipeline_egress_interface": local_interface,
@@ -283,14 +308,81 @@ fn teardown_previous_state(previous: &Value) -> Value {
     })
 }
 
+fn validate_local_iface(value: &str) -> Result<String> {
+    let name = iface_name(value, "local_interface")?;
+    if name == "." || name == ".." || name.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '\\' || ch == ':') {
+        bail!("local_interface contains invalid characters");
+    }
+    Ok(name)
+}
+
+fn parse_mtu(value: &Value) -> Result<i64> {
+    if value.is_null() || matches!(value, Value::String(text) if text.trim().is_empty()) {
+        return Ok(1492);
+    }
+    let parsed = match value {
+        Value::Number(num) => num.as_i64().or_else(|| {
+            let f = num.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    let Some(mtu) = parsed else {
+        bail!("mtu must be an integer");
+    };
+    if mtu == 0 {
+        return Ok(1492);
+    }
+    if !(576..=65535).contains(&mtu) {
+        bail!("mtu must be between 576 and 65535");
+    }
+    Ok(mtu)
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((ip, prefix)) = value.trim().split_once('/') else {
+        return false;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => bits <= 32,
+        Ok(std::net::IpAddr::V6(_)) => bits <= 128,
+        Err(_) => false,
+    }
+}
+
 fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
-    let local_interface = js::text(js::or(g(raw, "local_interface"), &json!("veerlocal0")));
+    let local_interface = validate_local_iface(&js::text(js::or(g(raw, "local_interface"), &json!("veerlocal0"))))?;
+    let mtu = parse_mtu(g(raw, "mtu"))?;
+    let addresses = cidr_list(js::first(&[g(raw, "addresses"), g(raw, "local_addresses"), &json!([])]));
+    for cidr in &addresses {
+        if !valid_cidr(cidr) {
+            bail!("invalid address CIDR: {cidr}");
+        }
+    }
+    let routes = js::array(g(raw, "routes"));
+    for route in &routes {
+        let dst = js::text(g(route, "dst"));
+        if dst.is_empty() || (dst != "default" && !valid_cidr(&dst)) {
+            bail!("invalid route destination: {dst}");
+        }
+    }
     Ok(json!({
         "profile_key": key,
-        "local_interface": iface_name(&local_interface, "local_interface")?,
-        "mtu": js::int_value(g(raw, "mtu"), 576, 65535, 1492),
-        "addresses": cidr_list(js::first(&[g(raw, "addresses"), g(raw, "local_addresses"), &json!([])])),
-        "routes": js::array(g(raw, "routes")),
+        "local_interface": local_interface,
+        "mtu": mtu,
+        "addresses": addresses,
+        "routes": routes,
     }))
 }
 
@@ -427,5 +519,65 @@ mod tests {
         let (_, mut h) = fixture();
         let err = h.action("apply", json!({"profile_key": "lab", "local_interface": "this-name-is-too-long"})).unwrap_err();
         assert!(err.to_string().contains("exceeds 15 bytes"), "{err}");
+    }
+
+    #[test]
+    fn read_only_mode_blocks_apply_and_teardown() {
+        let (_, mut h) = fixture();
+        h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0"})).unwrap();
+        for action in ["apply", "teardown"] {
+            let ctx = json!({"kind": "action", "action": {"id": action}, "payload": {"profile_key": "lab"}, "request": {"source": "api", "read_only": true}});
+            let err = h.run(veer_plugin::MsgKind::Action, "onAction", ctx).unwrap_err();
+            assert!(err.to_string().contains("read-only"), "{action}: {err}");
+        }
+    }
+
+    #[test]
+    fn validation_rejects_bad_interfaces_mtu_cidrs_and_routes() {
+        let (_, mut h) = fixture();
+        for bad in [
+            json!({"profile_key": "bad1", "local_interface": "veerl:0"}),
+            json!({"profile_key": "bad2", "local_interface": ".."}),
+            json!({"profile_key": "bad3", "local_interface": "veerl0", "mtu": 500}),
+            json!({"profile_key": "bad4", "local_interface": "veerl0", "mtu": 70000}),
+            json!({"profile_key": "bad5", "local_interface": "veerl0", "addresses": ["192.0.2.1"]}),
+            json!({"profile_key": "bad6", "local_interface": "veerl0", "addresses": ["192.0.2.1/33"]}),
+            json!({"profile_key": "bad7", "local_interface": "veerl0", "routes": [{"dst": "not-a-cidr"}]}),
+        ] {
+            assert!(h.action("apply", bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_address_install_rolls_back_newly_created_dummy_and_keeps_old_link() {
+        let (k, mut h) = fixture();
+        h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"]})).unwrap();
+        h.fake.adapter("net.addr.replace", |_| Err("EPERM".to_string()));
+        let err = h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl1", "addresses": ["169.254.2.1/32"]})).unwrap_err();
+        assert!(err.to_string().contains("EPERM"), "{err}");
+        let k = k.lock().unwrap();
+        assert!(!k.links.contains_key("veerl1"), "failed new dummy must be rolled back");
+        assert!(k.links.contains_key("veerl0"), "previous working dummy must remain intact");
+    }
+
+    #[test]
+    fn teardown_marks_delete_partial_on_unmanaged_cleanup_error_and_disabled_errors_are_isolated() {
+        let (_, mut h) = fixture();
+        h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"]})).unwrap();
+        h.fake.edit_record("status", "lab", |data| data["managed_link"] = json!(false));
+        h.fake.adapter("net.addr.delete", |_| Err("EPERM".to_string()));
+        h.action("teardown", json!({"profile_key": "lab"})).unwrap();
+        let status = h.fake.data("status", "lab");
+        assert_eq!(status["phase"], "delete_partial", "{status}");
+        assert_eq!(status["link_delete_skipped"], true);
+        assert!(status["link_delete_skip_reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(status["last_error"].as_str().is_some_and(|s| s.contains("EPERM")));
+
+        // Corrupted disabled record must not abort reconciliation for healthy enabled links.
+        h.fake.host().resources_set("links", "bad_disabled", &json!({"local_interface": "bad:iface"}), false).unwrap();
+        h.fake.host().resources_set("links", "good", &json!({"local_interface": "veerl2", "mtu": 1450}), true).unwrap();
+        h.reconcile().unwrap();
+        assert_eq!(h.fake.data("status", "bad_disabled")["phase"], "error");
+        assert_eq!(h.fake.data("status", "good")["phase"], "applied");
     }
 }

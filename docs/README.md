@@ -260,12 +260,15 @@ Authorization: Bearer <web_token>
 - `kernel_tcp_established_idle_timeout_seconds`：内核已建立 TCP flow 的空闲超时；`0` 表示按 IPv4/IPv6 flow map 的最高利用率自动选择，正数表示固定秒数。auto 在利用率达到 50% / 70% / 85% 时依次采用 6 小时 / 1 小时 / 10 分钟，低负载采用 24 小时；回落阈值分别为 45% / 65% / 80%，避免临界点抖动
 - `kernel_nat_ports_map_limit`：内核 NAT 端口 map 容量，`0` 表示自适应
 - `kernel_nat_port_min` / `kernel_nat_port_max`：内核 Full NAT / Egress NAT 的端口池，默认 20000–65535。NAT 地址就是宿主自己的地址，宿主连接用的临时端口（`net.ipv4.ip_local_port_range`，Linux 默认 32768–60999）若也被 NAT 占用，回包会被当作 NAT 回程转给内网主机（Full Cone 的回程不看对端），宿主那条连接只能超时。所以内核 NAT 启动时从端口池里去掉宿主的临时端口范围，取剩下较大的一段，默认配置下实际使用 20000–32767；运行时视图 TC/XDP 引擎的 `nat_port_min` / `nat_port_max` 显示实际范围。端口池整个落在临时端口范围内时按配置使用并记录警告。临时端口范围只在启动时读取，修改后重启 Veer 生效；需要更多 NAT 端口时可以调小宿主的临时端口范围，或把端口池配置到它之外
-  - 端口按对端共享：对称型 Egress NAT 和非透明（Full NAT）端口转发像 Linux nf_nat 一样按五元组占用 NAT 端口，同一个端口同时服务去往不同对端的映射（Egress NAT 的对端是目的地址和端口，端口转发的对端是后端）。端口池大小因此是每个 NAT 地址、每种协议下“到同一个对端”的映射上限，默认配置下是 12768 个，不再是所有映射合计的上限。端口转发只有一个后端，所以单条端口转发规则的并发连接上限不变，仍是端口池大小
+  - 端口按对端共享：对称型 Egress NAT 和非透明（Full NAT）端口转发像 Linux nf_nat 一样按五元组占用 NAT 端口，同一个端口同时服务去往不同对端的映射（Egress NAT 的对端是目的地址和端口，端口转发的对端是后端）。端口池大小因此是每个 NAT 地址、每种协议下“到同一个对端”优先使用的端口数，默认配置下是 12768 个，不是所有映射合计的上限
+  - 到同一个对端的端口池用完后，这两种 NAT 的 IPv4 TCP 和 UDP 连接像 Linux nf_nat 一样改用端口池以外的端口：先沿用客户端自己的源端口，条件是它不低于 1024、宿主上也没有会收到这个对端发往该端口的报文的 socket（连接、监听或绑定了该端口的 UDP socket）；不行（比如源端口本身就在端口池里、已被占用）就在端口池上方或下方不低于 1024 的端口里（取端口多的一侧，默认是 32768–65535），从这条连接的哈希选定的位置起顺序找 16 个（XDP 引擎 8 个），用第一个空闲且宿主 socket 没占用的；都不行才丢弃这条连接。所以到同一对端的并发连接不再止于端口池大小，单条端口转发规则（只有一个后端）也是如此。代价是这些端口多半落在宿主的临时端口范围里：映射存在期间，宿主自己恰好用同一个端口连同一个对端的连接，或者绑定在出口网卡上（`SO_BINDTODEVICE`，查找时看不到）的 socket，回包会被这条映射收走。这只在端口池用完时才会发生；Full Cone 不这样做
   - Full Cone 映射对所有对端开放，仍然独占端口：有共享映射的端口不会分给 Full Cone。端口上最后一条共享映射结束后，维护任务先把端口标为回收中，下一轮仍无映射才删除记录，之后端口才能分给 Full Cone
   - `kernel_nat_ports_map_limit` 同时决定端口记录表和共享映射表的容量，共享映射每条连接占一项；运行时视图的 `nat_map_entries` 统计映射数（独占端口加共享映射），见 API 文档
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
+- `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
+- `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.md)。启动时读取，改动后重启（热重启即可）生效
 - `web_tls`：管理面使用 HTTPS，`deploy.sh` 新安装写为 `true`；配置里没有这一项时按 `false` 处理，所以升级前的配置继续用明文 HTTP。`web_tls_cert_file` / `web_tls_key_file`：自备证书和私钥（PEM，相对路径相对安装目录），两项须同时设置；不设时使用自签证书。见下文“管理面 HTTPS”
 - `experimental_features`：实验特性开关，默认都应保持关闭，按需验证后再开
 
@@ -333,6 +336,10 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 - 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露令牌。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
 - v0.4.2 及以前的版本不认识这两项，会因 `web_token` 为空拒绝启动。降级前先把 `web_token_sha256`、`plugin_admin_token_sha256` 改回 `web_token`、`plugin_admin_token`，填入令牌本身。
 
+**只读模式：** `veer readonly on` 让面板和经网络的 API 只能读、不能改（写操作返回 `423`，面板左下角显示“只读”），需要修改时 `veer readonly off`，或 `veer readonly off --for 30m` 临时放开、到时自动恢复。主机上的 `veer` 命令不受影响。详见 [API.md](API.md#只读模式)。
+
+**本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.md#本机-api-socket-与命令行)。
+
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.md#日志)。
 
 ## Dataplane
@@ -366,6 +373,9 @@ TC 与 XDP 选择建议：
 - `XDP` 可用但应按目标拓扑单独验证
 - `xdp_generic` 默认开启：XDP 转发引擎在 veth 和 bridge 成员口上优先用 generic 模式，其他接口先试原生模式；用了 XDP 转发引擎、网卡又没有原生 XDP 时，会以 generic 模式挂载，而不是退回 TC。只想在原生 XDP 网卡上用 XDP 时设为 `false`
 - `bridge_xdp`、`kernel_tc_*` 系列开关都属于实验路径
+- 开启 `device_table` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（终端表只在 TC 引擎上），运行时视图的回退原因里写明
+
+终端表（`device_table: true`）：TC 数据面按 LAN 终端的 MAC 地址给经路由器上网的 IPv4 Egress NAT 连接记上终端编号，每个终端上行、下行各计字节、包数和丢包数，可以分别限速（超出的包丢弃）或整体断流。LAN 接口是 Egress NAT 条目的 `parent_interface`，daemon 跟着这些接口的邻居表登记终端；计数只在接口查询时读取，策略变更和 daemon 退出时写入数据库，空闲时没有周期任务和磁盘写入。IPv6、端口转发、终端与路由器本机之间的流量和 XDP 引擎上的流量不在范围内。范围、开销和限制见 [DEVICES.md](DEVICES.md)。
 
 后端在 Egress NAT 之后、经用户态透明代理访问时（透明共享建站，以及走用户态的透明规则和范围），宿主会以客户端的地址去连后端，后端的回包因此发往客户端的地址。TC 路径在新建 NAT 映射之前检查本机是否已有这条连接的 socket：只有本地地址正好是该目的地址、对端正好是该来源的 socket 才算。命中时把包交给宿主协议栈，再由透明代理的策略路由送到 socket，不做转换。监听通配地址的服务（例如 `0.0.0.0:53`）不受影响，虚拟机自己的出站流量照常转换。虚拟机新建 TCP 连接的首包是 SYN，不做这次查找，只有非 SYN 的 TCP 首包和新的 UDP 流才查。XDP 路径没有这项检查。
 
@@ -394,8 +404,9 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 
 - **取舍**：分派程序先为每个可缓存的包查一次连接表，还没有记录的包随后照常走完整路径。测试机上（MTU 1500、关闭 GRO），长连接每个包在路由器上的 BPF 时间从约 400 ns 降到约 260 ns；一条约 8 个包的短连接多花约 2–4% 的 BPF 时间，路由器每包的总开销和每个忙碌核心的建连速率相差都在 3% 以内，处于测量误差范围。关闭时除了连接表项多占的内存（见下）没有可测到的开销。端口转发：测试机上已建立的 TCP 流，Full NAT 两个方向约 99.6% 的包、透明转发约 98% 的回程包直接从记录发出；每条只有几个包的 64 字节 UDP 转发，透明规则的包速约多 6%，Full NAT 约多 7%。下载、代理、视频等长连接大流量收益明显；只跑大量短连接时收益很小，可以关闭省下这部分开销。
 - **只缓存**：不带 VLAN 标签的 IPv4 TCP/UDP 包，以及不带扩展头的 IPv6 TCP/UDP 包；SYN、FIN、RST 总是交给核心程序，FIN/RST 同时作废这条连接两个方向的记录。记录只用于和写入时从同一个网卡进来、目的 MAC 也相同、长度不超过下一跳已验证长度的包，Full Cone 的去程还要求目的地址相同；其他包交给核心程序检查，下一跳接受更长的包后记录的长度上限随之放宽。运行时视图 TC 引擎的 `diag_flow_cache_hit` 统计直接从记录发出的包数。
+- **网桥后面的下一跳**：下一跳在网桥后面时（例如回程发往 `br-lan` 下的客户端），FIB 给出的出口是网桥，包发到网桥后还要走一遍网桥的发送路径才排到成员端口上。记录里写的是网桥转发表为这个 MAC 学到的成员端口，之后的包直接从端口发出。守护进程跟随内核的转发表事件维护一张（网桥，MAC）→ 端口的表（最多 16384 项，按需分配），每次 reconcile 之后、网桥或端口变化时以及每 30 秒整体核对一次；表里没有的下一跳照旧经网桥发出，客户端换到另一个端口时所有记录立即作废。端口转发发往网桥后面的后端时：规则生效时网桥已经学到后端的，规则本身就指向成员端口，每个包直接从端口发出，但这时 Full NAT 去程的包不写记录、每个包走核心程序（回程照常缓存）；生效时网桥还没学到的（例如开机时后端还没发过包），规则指向网桥，直到规则再次生效，这时 Full NAT 的去程由记录直接发往端口，透明转发的去程不进缓存，核心程序按同一张表把每个包直接发往端口（IPv4）。测试机上这四种情况各约 1.2–1.4 万个去程包，经网桥发送路径的不超过 3 个。守护进程还订阅内核的 TC 事件：已知网桥上的 root qdisc 被添加、替换或删除时立即核对一次（不等 30 秒），Veer 自己在 clsact 上挂程序和过滤器不触发核对。只对同时满足这些条件的网桥生效：没有开启 VLAN 过滤和 STP，网桥设备上只有默认 qdisc，出口方向没有过滤器或程序（给网桥做了整形，或有插件在网桥出口挂了钩子时保持原路径）；成员端口须为 up、处于 STP 的 forwarding 状态、本身不是网桥、MTU 不小于网桥。不满足时日志写明是哪个网桥和原因。装了 veer_kfuncs 1.3.0 时，开启 VLAN 过滤或 STP 的网桥、网桥上的 802.1Q 设备也直达端口：由内核解析成员口和 VLAN 标签，只发往处于 forwarding 状态的端口，端口被阻塞或站点换口后 1 秒内改道，见 [KERNEL.md](KERNEL.md)“网桥路径”。直接从端口发出的包不经过网桥出口方向的 ebtables / nft bridge 规则，也不计入网桥设备自己的发送计数、在网桥设备上抓包也看不到（成员端口的计数和抓包照常），这与固定后端的端口转发一直以来的行为相同。LAN Core 的“LAN 流量”卡片因此按成员口求和（1.5.5 起）。
 - **流量统计**：开启 `kernel_traffic_stats` 时缓存照常使用，从记录发出的包和核心程序处理的包一样，把 TCP/UDP 负载字节计入规则的入、出流量；新建和关闭连接的计数本来就由核心程序完成。测试机上开着流量统计时，长连接每个包在路由器上的总开销约从 790 ns 降到 630 ns，计数和线上实际的负载字节完全一致。
-- **不使用缓存**：入口挂了插件钩子的网卡（进来的包不写记录，插件钩子看到每个包）。开启了 `kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast` 时核心程序不写记录：两者让核心程序不经 FIB 解析下一跳，记不下下一跳。运行时视图顶层的 `kernel_tc_flow_cache` 是配置值，TC 引擎的 `flow_cache` 表示缓存是否生效，`flow_cache_disabled_by` 给出让它不生效的选项。
+- **不使用缓存**：入口挂了插件钩子的网卡（进来的包不写记录，插件钩子看到每个包），声明了 `flow_cache: "new_flows"` 的钩子除外：这类钩子只看缓存没有接手的包（新连接、SYN/FIN/RST、每条连接约每秒一个包），只有它们时网卡照常使用缓存，见 [PLUGIN.md](PLUGIN.md)“只看新连接的 Hook”。开启了 `kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast` 时核心程序不写记录：两者让核心程序不经 FIB 解析下一跳，记不下下一跳。运行时视图顶层的 `kernel_tc_flow_cache` 是配置值，TC 引擎的 `flow_cache` 表示缓存是否生效，`flow_cache_disabled_by` 给出让它不生效的选项。
 - **失效**：规则或插件钩子变化、用户态清理连接时，所有记录立即作废（递增代数即可，不遍历连接表），变化过程中正在处理的包写下的记录在 25 ms 后再作废一次。规则不变时的本机地址变化和核心程序的快路径一样，在 1 秒窗口内生效。热重启后新程序从新的代数开始，迁移过来的连接表项带的旧记录不再使用。
 - **内存**：每个 IPv4 连接表项多 40 字节（64 → 104 字节），每个 IPv6 连接表项多 56 字节（112 → 168 字节）；按默认容量（每个地址族两组各 131072 项）IPv4 约多 10 MB、IPv6 约多 14 MB，不开启缓存也一样。另有两个各 16384 项的下一跳缓存（IPv4、IPv6）。从更早的版本热重启升级时，旧的连接表项按新布局复制过去，连接不断，见 [KERNEL.md](KERNEL.md#热更新预检)。
 
@@ -448,6 +459,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - attach 状态和 attach mode
 - map 占用、容量、自适应配置
 - degraded / pressure / retry / self-heal 状态
+- daemon 的 eBPF map 与程序占用的内核内存（`GET /api/kernel/memory`，按需读取）；内核已开启 `kernel.bpf_stats_enabled` 时还有 eBPF 程序的 CPU 占比、每秒次数和平均耗时，Veer 不替用户开启它
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
 
@@ -468,7 +480,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 
 ## 插件层
 
-`release.sh` 会把 `wan_core`、`lan_core`、`vtolocal`、`pppoe_client` 和 `firewall` 五个 stable 插件（每个带 x86_64/aarch64 的 glibc 与 musl 原生库）打成可选包 `veer-plugins.tar.gz`，放进每个架构的 release 归档；部署默认不安装插件，设置 `VEER_INSTALL_PLUGINS=1` 才会安装。安装后仍需手动设置 `plugins_enabled=true` 才会运行插件控制面，进入数据面还需设置 `plugins_dataplane_enabled=true`。`packet_observer`、`router_wizard` 与 [vpn_core](plugins/vpn_core/README.md) 仍是源码内的 lab 插件，不进入默认发布包。VPN 插件支持内核 WireGuard、Mihomo、sing-box 和外部 TUN，通过 WAN Core 边界和双向 TC 适配器接入核心：支持 ingress 交接的 helper 使用单接口边界，其余环境使用 veth 兼容路径，内部 peer 对普通界面隐藏。现有 LAN/出向 NAT 可选择隧道出口，无需关闭快速 NAT。插件架构、开发接口和边界说明见 [PLUGIN.md](PLUGIN.md)。
+`release.sh` 会把 `wan_core`、`lan_core`、`vtolocal`、`pppoe_client` 和 `firewall` 五个 stable 插件（每个带 x86_64/aarch64 的 glibc 与 musl 原生库）打成可选包 `veer-plugins.tar.gz`，放进每个架构的 release 归档；部署默认不安装插件，设置 `VEER_INSTALL_PLUGINS=1` 才会安装。安装后仍需手动设置 `plugins_enabled=true` 才会运行插件控制面，进入数据面还需设置 `plugins_dataplane_enabled=true`。`packet_observer`、`router_wizard`、[dns_core](plugins/dns_core/DESIGN.md)、[qos](plugins/qos/DESIGN.md)、[multiwan](plugins/multiwan/DESIGN.md)、[ddns](plugins/ddns/DESIGN.md)、[upnp](plugins/upnp/DESIGN.md) 与 [vpn_core](plugins/vpn_core/README.md) 仍是源码内的 lab 插件，不进入默认发布包。VPN 插件支持内核 WireGuard、Mihomo、sing-box 和外部 TUN，通过 WAN Core 边界和双向 TC 适配器接入核心：支持 ingress 交接的 helper 使用单接口边界，其余环境使用 veth 兼容路径，内部 peer 对普通界面隐藏。现有 LAN/出向 NAT 可选择隧道出口，无需关闭快速 NAT。插件架构、开发接口和边界说明见 [PLUGIN.md](PLUGIN.md)。
 
 ## 平台与依赖
 

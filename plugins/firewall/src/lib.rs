@@ -139,6 +139,10 @@ impl Plugin for Firewall {
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 let id = js::text(g(g(ctx, "action"), "id"));
+                let read_only = msg.request_read_only();
+                if read_only && matches!(id.as_str(), "apply" | "confirm" | "rollback" | "unban" | "set_add" | "set_del" | "set_flush") {
+                    bail!("只读模式已开启，不能执行 {id}（请先在宿主机运行 veer readonly off）");
+                }
                 let result = match id.as_str() {
                     "apply" => {
                         fw.apply(&payload)?;
@@ -292,12 +296,22 @@ fn same_json(a: &Value, b: &Value) -> bool {
 }
 
 fn normalize_baseline(data: &Value) -> Result<compile::Baseline> {
+    if !data.is_object() {
+        bail!("baseline 必须是对象");
+    }
     // A missing field is off; anything but one of the mode strings is wrong.
     let mode = |field: &str, modes: &[&str]| -> Option<String> {
         match data.get(field) {
             None => Some("off".to_string()),
             Some(Value::String(text)) if modes.contains(&text.as_str()) => Some(text.clone()),
             Some(_) => None,
+        }
+    };
+    let bool_field = |field: &str| -> Result<bool> {
+        match data.get(field) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => bail!("{field} 必须是布尔值"),
         }
     };
     let Some(bogon) = mode("bogon_sources", &BOGON_MODES) else {
@@ -308,62 +322,93 @@ fn normalize_baseline(data: &Value) -> Result<compile::Baseline> {
     };
     Ok(compile::Baseline {
         bogon_sources: bogon,
-        invalid_tcp_flags: js::is_true(g(data, "invalid_tcp_flags")),
-        drop_fragments: js::is_true(g(data, "drop_fragments")),
+        invalid_tcp_flags: bool_field("invalid_tcp_flags")?,
+        drop_fragments: bool_field("drop_fragments")?,
         urpf,
     })
 }
 
 fn normalize_settings(data: &Value) -> Result<Settings> {
     let mut interfaces: Vec<String> = Vec::new();
-    for name in js::array(js::or(g(data, "interfaces"), &json!([]))) {
-        let name = js::string(&name).trim().to_string();
-        if !iface_name_valid(&name) {
-            bail!("接口名无效: {name}");
+    match data.get("interfaces") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for name in items {
+                let name = js::string(name).trim().to_string();
+                if !iface_name_valid(&name) || name == "lo" {
+                    bail!("接口名无效: {name}");
+                }
+                if !interfaces.contains(&name) {
+                    interfaces.push(name);
+                }
+            }
         }
-        if !interfaces.contains(&name) {
-            interfaces.push(name);
-        }
+        Some(_) => bail!("interfaces 必须是数组"),
+    }
+    if interfaces.len() > 16 {
+        bail!("挂载接口最多 16 个");
     }
     let mut trusted = Vec::new();
-    for raw in js::array(js::or(g(data, "trusted_sources"), &json!([]))) {
-        trusted.push(compile::parse_cidr(&raw)?);
+    let mut seen_trusted = HashSet::new();
+    match data.get("trusted_sources") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for raw in items {
+                let cidr = compile::parse_cidr(raw)?;
+                if seen_trusted.insert(cidr.text.clone()) {
+                    trusted.push(cidr);
+                }
+            }
+        }
+        Some(_) => bail!("trusted_sources 必须是数组"),
     }
-    let seconds = match data.get("confirm_timeout_seconds") {
-        None => DEFAULT_CONFIRM_SECONDS,
-        Some(value) => js::number(value),
+    if trusted.len() > compile::MAX_TRUSTED {
+        bail!("信任来源最多 {} 个", compile::MAX_TRUSTED);
+    }
+    let confirm_seconds = match data.get("confirm_timeout_seconds") {
+        None | Some(Value::Null) => DEFAULT_CONFIRM_SECONDS as i64,
+        Some(value) => compile::strict_int_in(value, 30, 600, "确认超时")?,
     };
-    if !(seconds >= 30.0 && seconds <= 600.0) {
-        bail!("确认超时必须在 30 到 600 秒之间");
-    }
-    let log_rate = match data.get("log_per_second") {
-        None => DEFAULT_LOG_PER_SECOND,
-        Some(value) => js::number(value),
+    let log_per_second = match data.get("log_per_second") {
+        None | Some(Value::Null) => DEFAULT_LOG_PER_SECOND as i64,
+        Some(value) => compile::strict_int_in(value, 0, 1000, "丢包日志速率")?,
     };
-    if !(log_rate >= 0.0 && log_rate <= 1000.0) || log_rate.floor() != log_rate {
-        bail!("丢包日志速率必须是 0 到 1000 之间的整数");
-    }
+    let connection_tracking = match data.get("connection_tracking") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("connection_tracking 必须是布尔值"),
+    };
     let mut blocklists: Vec<String> = Vec::new();
-    for name in js::array(js::or(g(data, "blocklists"), &json!([]))) {
-        let name = js::string(&name);
-        if !compile::set_name_valid(&name) {
-            bail!("黑名单集合名无效: {name}");
+    match data.get("blocklists") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for name in items {
+                let name = js::string(name);
+                if !compile::set_name_valid(&name) {
+                    bail!("黑名单集合名无效: {name}");
+                }
+                if !blocklists.contains(&name) {
+                    blocklists.push(name);
+                }
+            }
         }
-        if !blocklists.contains(&name) {
-            blocklists.push(name);
-        }
+        Some(_) => bail!("blocklists 必须是数组"),
     }
     if blocklists.len() > compile::BLOCK_SETS {
         bail!("黑名单集合最多 {} 个", compile::BLOCK_SETS);
     }
+    let baseline = match data.get("baseline") {
+        None | Some(Value::Null) => normalize_baseline(&json!({}))?,
+        Some(value) => normalize_baseline(value)?,
+    };
     Ok(Settings {
         interfaces,
         trusted,
-        confirm_seconds: seconds.floor() as i64,
-        log_per_second: log_rate as i64,
-        connection_tracking: js::is_true(g(data, "connection_tracking")),
+        confirm_seconds,
+        log_per_second,
+        connection_tracking,
         blocklists,
-        baseline: normalize_baseline(js::or(g(data, "baseline"), &json!({})))?,
+        baseline,
     })
 }
 
@@ -527,6 +572,11 @@ impl<'a> Fw<'a> {
         for set in &mut sets {
             set.id = ids.ids[&set.key];
         }
+        // Validate eBPF map capacities eagerly so check() catches overflows
+        // before install() mutates hooks or snapshot state.
+        compile::compile_sets(&sets, &settings.baseline).map_err(|err| RulesetErrors(vec![err.to_string()]))?;
+        compile::compile_generation(&policies, &settings.trusted, 0, &ids.ids, &settings)
+            .map_err(|err| RulesetErrors(vec![err.to_string()]))?;
         Ok(Ruleset { policies, settings, sets, slots: assigned.ids, fresh: assigned.fresh, set_ids: ids.ids })
     }
 
@@ -553,7 +603,11 @@ impl<'a> Fw<'a> {
             if truthy(g(&page, "done")) || entries.is_empty() {
                 return Ok(());
             }
-            cursor = js::string(g(&page, "cursor"));
+            let next_cursor = match g(&page, "cursor") {
+                Value::String(s) if !s.is_empty() => s.clone(),
+                _ => return Ok(()),
+            };
+            cursor = next_cursor;
         }
         Ok(())
     }
@@ -621,7 +675,7 @@ impl<'a> Fw<'a> {
                 continue;
             };
             let ifindex = js::number(g(&link, "ifindex"));
-            if !truthy(&link) || !(ifindex > 0.0) {
+            if !truthy(&link) || !ifindex.is_finite() || ifindex <= 0.0 {
                 continue;
             }
             if is_l3_mac(&js::string(js::or(g(&link, "mac"), &json!("")))) {
@@ -827,7 +881,6 @@ impl<'a> Fw<'a> {
         st["set_ids"] = u32_map_value(&ruleset.set_ids);
         self.reset_baselines(&mut st, &ruleset.fresh);
         self.clear_limit_state(&ruleset.fresh);
-        self.forget_gone_sets(&ruleset.set_ids)?;
         self.commit(&mut st, &ruleset)?;
         self.save_state(&st)
     }
@@ -846,6 +899,9 @@ impl<'a> Fw<'a> {
             let mut kept = Value::Object(kept);
             if normalize_settings(&kept).is_err() {
                 kept = json!({"interfaces": js::or(g(&settings, "interfaces"), &json!([]))});
+                if normalize_settings(&kept).is_err() {
+                    kept = json!({"interfaces": []});
+                }
             }
             confirmed = snapshot_of(&[], &kept, &[]);
         }
@@ -940,7 +996,16 @@ impl<'a> Fw<'a> {
             return Ok(());
         }
         let applied = self.read_snapshot("applied")?.unwrap_or_else(|| snapshot_of(&[], &json!({}), &[]));
+        let settings = normalize_settings(js::or(g(&applied, "settings"), &json!({})))?;
+        if js::is_true(g(&st, "dirty")) && !settings.interfaces.is_empty() {
+            let reason = js::string(g(&st, "last_error"));
+            if reason.is_empty() {
+                bail!("规则尚未同步到数据面，不能确认");
+            }
+            bail!("规则尚未同步到数据面，不能确认: {reason}");
+        }
         self.write_snapshot("confirmed", &applied)?;
+        self.forget_gone_sets(&u32_map(&st["set_ids"]))?;
         st["pending"] = Value::Null;
         st["confirmed_at"] = js::num(now());
         self.host.timer_clear(CONFIRM_TIMER)?;
@@ -1227,15 +1292,15 @@ impl<'a> Fw<'a> {
     /// Lifts bans: {key} one ban, {policy} every ban of a policy, {all: true} all.
     fn unban(&self, payload: &Value) -> Result<Value> {
         let mut keys = Vec::new();
-        if let Some(key) = payload.get("key") {
-            let key = js::string(key).to_lowercase();
-            if key.len() != 40 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(key_val) = payload.get("key").filter(|v| !v.is_null()) {
+            let key = js::string(key_val).to_lowercase();
+            if key.len() != 40 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || compile::decode_limit_key(&key).is_none() {
                 bail!("封禁记录无效");
             }
             keys.push(key);
-        } else if js::is_true(g(payload, "all")) || payload.get("policy").is_some() {
+        } else if js::is_true(g(payload, "all")) || payload.get("policy").is_some_and(|v| !v.is_null()) {
             let mut slot = None;
-            if let Some(policy) = payload.get("policy") {
+            if let Some(policy) = payload.get("policy").filter(|v| !v.is_null()) {
                 let name = js::string(policy);
                 let st = self.load_state()?;
                 match u32_map(&st["slots"]).get(&name) {
@@ -1254,12 +1319,15 @@ impl<'a> Fw<'a> {
         } else {
             bail!("需要 key、policy 或 all");
         }
+        let mut removed = 0usize;
         for key in &keys {
             // The SYN count goes too, or the next SYN would ban the source again.
-            let _ = self.ebpf("mapDelete", json!([OBJECT, "fw_ban", key]));
+            if self.ebpf("mapDelete", json!([OBJECT, "fw_ban", key])).is_ok() {
+                removed += 1;
+            }
             let _ = self.ebpf("mapDelete", json!([OBJECT, "fw_rate", key]));
         }
-        Ok(json!({"removed": keys.len()}))
+        Ok(json!({"removed": removed}))
     }
 
     /// set_add elements kept for cold starts: {set: {cidr text: expires wall ms, 0 = until removed}}.
@@ -1304,19 +1372,28 @@ impl<'a> Fw<'a> {
     fn set_add(&self, payload: &Value) -> Result<Value> {
         let name = js::string(js::or(g(payload, "set"), &json!("")));
         let id = self.applied_set_id(&json!(name))?;
-        let elements = Self::element_list(payload)?;
+        let raw_elements = Self::element_list(payload)?;
+        let mut seen = HashSet::new();
+        let elements: Vec<Cidr> = raw_elements.into_iter().filter(|c| seen.insert(c.text.clone())).collect();
         let seconds = match payload.get("timeout_seconds") {
-            None => 0.0,
-            Some(value) => js::number(value),
+            None | Some(Value::Null) => 0.0,
+            Some(value) => compile::strict_int_in(value, 0, MAX_SET_TIMEOUT as i64, "timeout_seconds")? as f64,
         };
-        if !(seconds >= 0.0 && seconds <= MAX_SET_TIMEOUT) || seconds.floor() != seconds {
-            bail!("timeout_seconds 必须是 0 到 {} 之间的整数", MAX_SET_TIMEOUT as i64);
-        }
         let mono = self.monotonic_ms();
         if seconds != 0.0 && mono.is_none() {
             bail!("这个 Veer 读不到单调时钟，不能设置超时");
         }
         let mut dyn_sets = self.dynamic_elements()?;
+        // Drop already-expired KV entries before checking MAX_API_ELEMENTS.
+        let wall = now();
+        for set_val in dyn_sets.values_mut() {
+            if let Some(map) = set_val.as_object_mut() {
+                map.retain(|_, exp| {
+                    let e = js::number(exp);
+                    e.is_finite() && (e == 0.0 || e > wall)
+                });
+            }
+        }
         let mut own = dyn_sets.get(&name).and_then(Value::as_object).cloned().unwrap_or_default();
         let mut total: usize = dyn_sets.values().map(|set| set.as_object().map(|m| m.len()).unwrap_or(0)).sum();
         let mut ops = Vec::new();
@@ -1333,16 +1410,18 @@ impl<'a> Fw<'a> {
             if total > MAX_API_ELEMENTS {
                 bail!("set_add 的元素合计最多 {MAX_API_ELEMENTS} 个");
             }
-            own.insert(cidr.text.clone(), js::num(if seconds != 0.0 { now() + seconds * 1000.0 } else { 0.0 }));
+            own.insert(cidr.text.clone(), js::num(if seconds != 0.0 { wall + seconds * 1000.0 } else { 0.0 }));
             let expires = if seconds != 0.0 { mono.unwrap() + seconds * 1000.0 } else { 0.0 };
             ops.push(json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": compile::set_value(expires, compile::SET_KIND_API)}));
             added += 1;
         }
-        self.transact(&ops)?;
-        dyn_sets.insert(name, Value::Object(own));
-        self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
-        if seconds != 0.0 {
-            self.schedule_prune(seconds * 1000.0)?;
+        if added > 0 {
+            self.transact(&ops)?;
+            dyn_sets.insert(name, Value::Object(own));
+            self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
+            if seconds != 0.0 {
+                self.schedule_prune(seconds * 1000.0)?;
+            }
         }
         Ok(json!({"added": added}))
     }
@@ -1357,14 +1436,13 @@ impl<'a> Fw<'a> {
         for cidr in Self::element_list(payload)? {
             let key = compile::set_key(id, &cidr);
             let decoded = self.set_lookup(&key).and_then(|value| compile::decode_set_value(&value));
-            own.remove(&cidr.text);
-            match decoded {
-                Some(value) if value.kind != "static" => {
-                    if self.ebpf("mapDelete", json!([OBJECT, "fw_sets", key])).is_ok() {
-                        removed += 1;
-                    }
+            if let Some(value) = decoded {
+                if value.kind != "static" && self.ebpf("mapDelete", json!([OBJECT, "fw_sets", key])).is_ok() {
+                    own.remove(&cidr.text);
+                    removed += 1;
                 }
-                _ => {}
+            } else {
+                own.remove(&cidr.text);
             }
         }
         dyn_sets.insert(name, Value::Object(own));
@@ -1386,13 +1464,18 @@ impl<'a> Fw<'a> {
                 }
             }
         })?;
+        let mut removed = 0usize;
         for key in &keys {
-            let _ = self.ebpf("mapDelete", json!([OBJECT, "fw_sets", key]));
+            if self.ebpf("mapDelete", json!([OBJECT, "fw_sets", key])).is_ok() {
+                removed += 1;
+            }
         }
-        let mut dyn_sets = self.dynamic_elements()?;
-        dyn_sets.remove(&name);
-        self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
-        Ok(json!({"removed": keys.len()}))
+        if removed == keys.len() {
+            let mut dyn_sets = self.dynamic_elements()?;
+            dyn_sets.remove(&name);
+            self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
+        }
+        Ok(json!({"removed": removed}))
     }
 
     /// One page of a set's elements: {items: [{cidr, kind, remaining_seconds}], cursor, done}.
@@ -1442,7 +1525,7 @@ impl<'a> Fw<'a> {
             };
             for (text, expires) in own {
                 let expires = js::number(expires);
-                if expires != 0.0 && (expires <= wall || mono.is_none()) {
+                if !expires.is_finite() || (expires != 0.0 && (expires <= wall || mono.is_none())) {
                     continue;
                 }
                 let Ok(cidr) = compile::parse_cidr_str(text) else {
@@ -1518,6 +1601,9 @@ impl<'a> Fw<'a> {
                 let before = own.len();
                 own.retain(|_, expires| {
                     let expires = js::number(expires);
+                    if !expires.is_finite() {
+                        return false;
+                    }
                     if expires > wall {
                         soonest(expires - wall);
                     }

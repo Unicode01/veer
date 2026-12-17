@@ -99,15 +99,16 @@ impl Plugin for WanCore {
             // comparing revisions.
             "onRecordEvent" => {
                 let profile_changed = events(ctx).iter().any(|event| {
-                    let resource = js::or(g(event, "resource"), g(g(event, "payload"), "resource_id"));
-                    js::text(resource) == "profiles"
+                    let plugin_id = js::text(js::or(g(event, "plugin_id"), g(g(event, "payload"), "plugin_id")));
+                    let resource = js::text(js::or(g(event, "resource"), g(g(event, "payload"), "resource_id")));
+                    (plugin_id.is_empty() || plugin_id == "wan_core") && resource == "profiles"
                 });
                 if profile_changed {
                     arm_once_event(host, LIGHT_EVENT_TIMER)?;
                 }
                 Ok(Outcome::Done)
             }
-            "onAction" => self.on_action(host, ctx),
+            "onAction" => self.on_action(host, ctx, msg.request_read_only()),
             _ => Ok(Outcome::Unhandled),
         }
     }
@@ -234,9 +235,12 @@ impl WanCore {
         Ok(())
     }
 
-    fn on_action(&mut self, host: &Host, ctx: &Value) -> Result<Outcome> {
+    fn on_action(&mut self, host: &Host, ctx: &Value, read_only: bool) -> Result<Outcome> {
         let action = js::text(g(g(ctx, "action"), "id"));
         let payload = js::or(g(ctx, "payload"), &json!({})).clone();
+        if read_only && matches!(action.as_str(), "apply_session" | "prepare_handoff" | "teardown") {
+            bail!("read-only mode: {action} is disabled");
+        }
         match action.as_str() {
             "apply_session" => {
                 let plan = load_plan(host, &payload)?;
@@ -429,7 +433,7 @@ fn expand_ipv6(ip: &str) -> Option<Vec<u32>> {
     }
     let mut parts: Vec<&str> = head;
     if halves.len() == 2 {
-        parts.extend(std::iter::repeat("0").take(missing as usize));
+        parts.extend(std::iter::repeat_n("0", missing as usize));
     }
     parts.extend(tail);
     let mut out = Vec::with_capacity(8);
@@ -494,7 +498,10 @@ fn apply_records(host: &Host, records: &[Value], report_errors: bool) -> Result<
     let mut failures = Vec::new();
     for record in records.iter().filter(|record| !record.is_null()) {
         if js::is_false(g(record, "enabled")) {
-            disable_session_runtime(host, record)?;
+            if let Err(err) = disable_session_runtime(host, record) {
+                mark_apply_error(host, g(record, "key"), &err)?;
+                failures.push(format!("{}: {}", js::token(js::or(g(record, "key"), &json!("default"))), err));
+            }
             continue;
         }
         let payload = json!({"key": g(record, "key"), "session": js::or(g(record, "data"), &json!({}))});
@@ -662,8 +669,8 @@ fn apply_session(host: &Host, plan: &Plan) -> Result<()> {
             "pipeline_interface": js::or(g(&previous, "pipeline_interface"), &profile["pipeline_interface"]),
             "pipeline_ifindex": js::or(g(&previous, "pipeline_ifindex"), &json!(0)),
             "pipeline_mac": js::or(g(&previous, "pipeline_mac"), &json!("")),
-            "handoff_mode": previous_handoff_mode(&previous),
-            "managed_link": managed_link_proven(&previous) && !managed_link_changed(&previous, profile),
+            "handoff_mode": if truthy(g(&previous, "local_interface")) { json!(previous_handoff_mode(&previous)) } else { profile["handoff_mode"].clone() },
+            "managed_link": managed_link_proven(&previous),
             "original_arp": g(&previous, "original_arp"),
             "arp_disabled_by_plugin": js::is_true(g(&previous, "arp_disabled_by_plugin")),
             "segmentation_ready": previous_segmentation_ready,
@@ -943,7 +950,15 @@ fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
     let previous = previous_status(host, &plan.key)?;
     host.resources_set("sessions", &plan.key, &plan.session, false)?;
     let previous_teardown = teardown_previous_state(&previous);
-    let mut cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_profile(&plan.profile));
+    let teardown_target = if !safe_iface_name(g(&previous_teardown, "local_interface")).is_empty() {
+        teardown_profile(&previous_teardown)
+    } else {
+        teardown_profile(&plan.profile)
+    };
+    let mut cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_target);
+    if !managed_link_proven(&previous_teardown) {
+        cleanup_removed_rules(host, g(&previous_teardown, "rules"), &json!([]), &mut cleanup_errors);
+    }
     let mut delete_error = String::new();
     let delete_target = if managed_link_proven(&previous_teardown) { safe_iface_name(g(&previous_teardown, "local_interface")) } else { String::new() };
     let delete_skipped = delete_target.is_empty();
@@ -984,11 +999,12 @@ fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
         "link_delete_skipped": delete_skipped,
         "veer_core": veer_core_handoff(&plan.profile, false),
     });
+    if delete_skipped {
+        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
+    }
     if !delete_error.is_empty() {
         status["phase"] = json!("delete_failed");
         status["last_error"] = json!(delete_error);
-    } else if delete_skipped {
-        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
     } else if !cleanup_errors_of(&status).is_empty() {
         status["phase"] = json!("delete_partial");
         status["last_error"] = json!(cleanup_errors_of(&status).join("; "));
@@ -1276,7 +1292,7 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
 }
 
 fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Result<Value> {
-    let local_interface = js::text(js::or(g(raw, "local_interface"), &json!("veerlocal0")));
+    let local_interface = validate_wan_iface(&js::text(js::or(g(raw, "local_interface"), &json!("veerlocal0"))), "local_interface")?;
     let default_mode = {
         let driver = js::lower(js::first(&[g(session, "driver"), g(raw, "driver"), g(raw, "driver_plugin")]));
         if driver == "pppoe" || js::lower(g(raw, "driver_plugin")) == "pppoe_client" {
@@ -1287,37 +1303,57 @@ fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Re
     };
     let handoff_mode = normalize_handoff_mode(js::first(&[g(raw, "handoff_mode"), g(raw, "pipeline_mode"), &json!(default_mode)]));
     let derived = if handoff_mode == "segmented_veth" { json!(derived_pipeline_interface(&local_interface, key)) } else { json!("") };
-    let pipeline_interface = js::text(js::first(&[g(raw, "pipeline_interface"), g(raw, "tunnel_interface"), g(raw, "vtap_interface"), &derived]));
+    let pipeline_interface = if handoff_mode == "segmented_veth" {
+        validate_wan_iface(&js::text(js::first(&[g(raw, "pipeline_interface"), g(raw, "tunnel_interface"), g(raw, "vtap_interface"), &derived])), "pipeline_interface")?
+    } else {
+        String::new()
+    };
     if handoff_mode == "segmented_veth" && local_interface == pipeline_interface {
         bail!("local_interface and pipeline_interface must be different");
     }
     let mut addresses = cidr_list(js::first(&[g(raw, "addresses"), g(raw, "local_addresses"), &json!([])]));
+    for cidr in &addresses {
+        if !valid_cidr(cidr) {
+            bail!("invalid address CIDR: {cidr}");
+        }
+    }
     let mut routes = js::array(g(raw, "routes"));
+    for route in &routes {
+        let dst = js::text(g(route, "dst"));
+        if dst.is_empty() || (dst != "default" && !valid_cidr(&dst)) {
+            bail!("invalid static route destination: {dst}");
+        }
+    }
     let mut rules = js::array(g(raw, "rules"));
     let mut neighbors = js::array(g(raw, "neighbors"));
+    let route_metric = parse_strict_int_or_default(g(raw, "route_metric"), "route_metric", 0, 2147483647, 0)?;
+    let route_metric_v6 = parse_strict_int_or_default(g(raw, "route_metric_v6"), "route_metric_v6", 0, 2147483647, 0)?;
     let install_default_route_v6 = js::bool_value(g(raw, "install_default_route_v6"), js::is_true(g(session, "install_default_route_v6")));
     let identity = allocate_ipv6_routing_identity(host, key, raw)?;
     if session_usable(session) {
         let ipv4 = js::text(g(session, "ipv4"));
-        addresses = append_cidr_unique(addresses, &ipv4_host_cidr(&ipv4));
-        addresses = append_cidr_unique(addresses, &ipv6_host_cidr(&js::text(g(session, "ipv6"))));
+        let ipv4_cidr = strict_ipv4_host_cidr(&ipv4);
+        let ipv6 = js::text(g(session, "ipv6"));
+        let ipv6_cidr = strict_ipv6_host_cidr(&ipv6);
+        addresses = append_cidr_unique(addresses, &ipv4_cidr);
+        addresses = append_cidr_unique(addresses, &ipv6_cidr);
         addresses = append_cidr_unique(addresses, &ipv6_link_local_cidr(&js::text(g(session, "ipv6_link_local"))));
-        let ipv4_peer_cidr = ipv4_host_cidr(&js::text(g(session, "ipv4_peer")));
+        let ipv4_peer_cidr = strict_ipv4_host_cidr(&js::text(g(session, "ipv4_peer")));
         let segmented = handoff_mode == "segmented_veth" || handoff_mode == "direct_gro";
-        if segmented && !ipv4.is_empty() && !ipv4_peer_cidr.is_empty() {
+        if segmented && !ipv4_cidr.is_empty() && !ipv4_peer_cidr.is_empty() {
             // Different PPP sessions often share the same AC address. A route
             // in main would replace another WAN's route even with a
             // different dev/src.
             routes = append_route_unique(routes, json!({"dst": ipv4_peer_cidr, "dev": local_interface, "src": ipv4, "table": identity.table}));
             rules = append_rule_unique(
                 rules,
-                json!({"family": "ipv4", "priority": identity.priority, "table": identity.table, "src": ipv4_host_cidr(&ipv4), "dst": ipv4_peer_cidr}),
+                json!({"family": "ipv4", "priority": identity.priority, "table": identity.table, "src": ipv4_cidr, "dst": ipv4_peer_cidr}),
             );
         }
-        if js::bool_value(g(raw, "install_default_route"), false) && !ipv4.is_empty() {
+        if js::bool_value(g(raw, "install_default_route"), false) && !ipv4_cidr.is_empty() {
             routes = append_route_unique(
                 routes,
-                json!({"dst": "0.0.0.0/0", "dev": local_interface, "src": ipv4, "metric": js::int_value(g(raw, "route_metric"), 0, 2147483647, 0)}),
+                json!({"dst": "0.0.0.0/0", "dev": local_interface, "src": ipv4, "metric": route_metric}),
             );
         }
         if install_default_route_v6 {
@@ -1330,24 +1366,25 @@ fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Re
                 routes = append_route_unique(
                     routes,
                     json!({"dst": "::/0", "dev": local_interface, "gateway": gateway, "table": identity.table,
-                        "metric": js::int_value(g(raw, "route_metric_v6"), 0, 2147483647, 0)}),
+                        "metric": route_metric_v6}),
                 );
                 rules = append_rule_unique(rules, json!({"family": "ipv6", "priority": identity.priority, "table": MAIN_ROUTE_TABLE, "dst": source_prefix}));
                 rules = append_rule_unique(rules, json!({"family": "ipv6", "priority": identity.priority + 1, "table": identity.table, "src": source_prefix}));
                 neighbors = append_neighbor_unique(neighbors, json!({"interface": local_interface, "ip": gateway, "mac": session["peer_mac"], "state": "permanent"}));
-            } else if truthy(g(session, "ipv6")) {
+            } else if !ipv6_cidr.is_empty() {
                 routes = append_route_unique(
                     routes,
-                    json!({"dst": "::/0", "dev": local_interface, "src": session["ipv6"], "metric": js::int_value(g(raw, "route_metric_v6"), 0, 2147483647, 0)}),
+                    json!({"dst": "::/0", "dev": local_interface, "src": ipv6, "metric": route_metric_v6}),
                 );
             }
         }
     }
-    let mtu = js::int_value(js::or(g(raw, "mtu"), g(session, "mtu")), 576, 65535, 1492);
+    let session_mtu = js::int_value(g(session, "mtu"), 576, 65535, 1492);
+    let mtu = parse_mtu_or_default(g(raw, "mtu"), session_mtu)?;
     Ok(json!({
         "profile_key": key,
-        "local_interface": iface_name(&local_interface, "local_interface")?,
-        "pipeline_interface": if handoff_mode == "segmented_veth" { iface_name(&pipeline_interface, "pipeline_interface")? } else { String::new() },
+        "local_interface": local_interface,
+        "pipeline_interface": pipeline_interface,
         "handoff_mode": handoff_mode,
         "mtu": mtu,
         "interface_preparation": normalize_interface_preparation(g(raw, "interface_preparation"), &json!(mtu)),
@@ -1359,8 +1396,8 @@ fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Re
         "ipv6_rule_priority": identity.priority,
         "install_default_route": js::bool_value(g(raw, "install_default_route"), false),
         "install_default_route_v6": install_default_route_v6,
-        "route_metric": js::int_value(g(raw, "route_metric"), 0, 2147483647, 0),
-        "route_metric_v6": js::int_value(g(raw, "route_metric_v6"), 0, 2147483647, 0),
+        "route_metric": route_metric,
+        "route_metric_v6": route_metric_v6,
         "egress_nat_redirect_mode": normalize_redirect_mode(js::first(&[g(raw, "egress_nat_redirect_mode"), g(raw, "redirect_mode"), &json!("")])),
     }))
 }
@@ -1371,8 +1408,11 @@ struct RoutingIdentity {
 }
 
 fn allocate_ipv6_routing_identity(host: &Host, key: &str, raw: &Value) -> Result<RoutingIdentity> {
-    let explicit_table = js::int_value(js::or(g(raw, "ipv6_route_table"), g(raw, "route_table_v6")), 1, 2147483647, 0);
-    let explicit_priority = js::int_value(js::or(g(raw, "ipv6_rule_priority"), g(raw, "rule_priority_v6")), 1, 32764, 0);
+    let explicit_table = parse_optional_routing_id(raw, "ipv6_route_table", "route_table_v6", 1, 2147483647)?;
+    if matches!(explicit_table, 253..=255) {
+        bail!("ipv6_route_table cannot use reserved Linux routing table {explicit_table}");
+    }
+    let explicit_priority = parse_optional_routing_id(raw, "ipv6_rule_priority", "rule_priority_v6", 1, 32764)?;
     let mut used_tables = std::collections::HashSet::new();
     let mut used_priorities = std::collections::HashSet::new();
     let mut records = host.resources_list("profiles")?;
@@ -1383,8 +1423,8 @@ fn allocate_ipv6_routing_identity(host: &Host, key: &str, raw: &Value) -> Result
             continue;
         }
         let data = g(record, "data");
-        let table = js::int_value(js::or(g(data, "ipv6_route_table"), g(data, "route_table_v6")), 1, 2147483647, 0);
-        let priority = js::int_value(js::or(g(data, "ipv6_rule_priority"), g(data, "rule_priority_v6")), 1, 32764, 0);
+        let table = parse_optional_routing_id(data, "ipv6_route_table", "route_table_v6", 1, 2147483647).unwrap_or(0);
+        let priority = parse_optional_routing_id(data, "ipv6_rule_priority", "rule_priority_v6", 1, 32764).unwrap_or(0);
         if table != 0 {
             used_tables.insert(table);
         }
@@ -1421,15 +1461,10 @@ fn stable_token_hash(value: &str) -> u32 {
 
 fn ipv6_route_source_prefix(session: &Value) -> String {
     let value = first_text(&[g(session, "pd_prefix"), g(session, "ipv6_prefix")]);
-    if !value.is_empty() {
+    if !value.is_empty() && valid_ipv6_cidr(&value) {
         return value;
     }
-    let ipv6 = js::text(g(session, "ipv6"));
-    if ipv6.is_empty() {
-        String::new()
-    } else {
-        format!("{ipv6}/128")
-    }
+    strict_ipv6_host_cidr(&js::text(g(session, "ipv6")))
 }
 
 fn normalize_interface_preparation(value: &Value, mtu: &Value) -> Value {
@@ -1520,12 +1555,131 @@ fn append_cidr_unique(values: Vec<String>, cidr: &str) -> Vec<String> {
 
 
 
+fn validate_wan_iface(value: &str, field: &str) -> Result<String> {
+    let name = iface_name(value, field)?;
+    if name == "." || name == ".." || name.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == ':') {
+        bail!("{field} contains invalid interface name characters");
+    }
+    Ok(name)
+}
+
+fn parse_strict_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64().or_else(|| {
+            let f = num.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn is_empty_value(value: &Value) -> bool {
+    value.is_null() || matches!(value, Value::String(text) if text.trim().is_empty())
+}
+
+fn parse_strict_int_or_default(value: &Value, field: &str, min: i64, max: i64, default: i64) -> Result<i64> {
+    if is_empty_value(value) {
+        return Ok(default);
+    }
+    let Some(parsed) = parse_strict_i64(value) else {
+        bail!("{field} must be an integer");
+    };
+    if parsed < min || parsed > max {
+        bail!("{field} must be between {min} and {max}");
+    }
+    Ok(parsed)
+}
+
+fn parse_mtu_or_default(value: &Value, default: i64) -> Result<i64> {
+    if is_empty_value(value) {
+        return Ok(default);
+    }
+    let Some(parsed) = parse_strict_i64(value) else {
+        bail!("mtu must be an integer");
+    };
+    if parsed == 0 {
+        return Ok(default);
+    }
+    if !(576..=65535).contains(&parsed) {
+        bail!("mtu must be between 576 and 65535");
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_routing_id(raw: &Value, primary: &str, alias: &str, min: i64, max: i64) -> Result<i64> {
+    let value = if !is_empty_value(g(raw, primary)) { g(raw, primary) } else { g(raw, alias) };
+    if is_empty_value(value) {
+        return Ok(0);
+    }
+    let Some(parsed) = parse_strict_i64(value) else {
+        bail!("{primary} must be an integer");
+    };
+    if parsed == 0 {
+        return Ok(0);
+    }
+    if parsed < min || parsed > max {
+        bail!("{primary} must be between {min} and {max}");
+    }
+    Ok(parsed)
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((ip, prefix)) = value.trim().split_once('/') else {
+        return false;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => bits <= 32,
+        Ok(std::net::IpAddr::V6(_)) => bits <= 128,
+        Err(_) => false,
+    }
+}
+
+fn valid_ipv6_cidr(value: &str) -> bool {
+    let Some((ip, prefix)) = value.trim().split_once('/') else {
+        return false;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    ip.parse::<std::net::Ipv6Addr>().is_ok() && bits <= 128
+}
+
+fn strict_ipv4_host_cidr(value: &str) -> String {
+    match value.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(addr) => format!("{addr}/32"),
+        Err(_) => String::new(),
+    }
+}
+
+fn strict_ipv6_host_cidr(value: &str) -> String {
+    match value.trim().parse::<std::net::Ipv6Addr>() {
+        Ok(addr) => format!("{addr}/128"),
+        Err(_) => String::new(),
+    }
+}
+
 fn ipv6_link_local_cidr(value: &str) -> String {
-    let value = value.trim();
-    if value.is_empty() || !value.contains(':') || value.chars().any(|ch| ch.is_whitespace() || ch == '/') {
+    let Ok(addr) = value.trim().parse::<std::net::Ipv6Addr>() else {
+        return String::new();
+    };
+    if (addr.segments()[0] & 0xffc0) != 0xfe80 {
         return String::new();
     }
-    format!("{value}/64")
+    format!("{addr}/64")
 }
 
 fn append_route_unique(routes: Vec<Value>, route: Value) -> Vec<Value> {

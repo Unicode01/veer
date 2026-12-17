@@ -201,8 +201,10 @@ impl Drop for SecondUplink {
 
 /// The steer plugin: the classifier above on the guest's port (forward, with
 /// `policy: ["egress", "accounting"]`) and on every reply attachment
-/// (accounting only).
-fn write_steer_plugin(plugins_root: &Path, forward_if: &str) -> bool {
+/// (accounting only). With `new_flows` the forward hook declares
+/// `policy: ["egress"]` and `flow_cache: "new_flows"` and there is no reply
+/// hook (a global reply hook would keep the flow cache off everywhere).
+fn write_steer_plugin(plugins_root: &Path, forward_if: &str, new_flows: bool) -> bool {
     copy_dir_for_test(&bundled_plugins_source_dir().join("include"), &plugins_root.join("include"));
     let dir = plugins_root.join("steer");
     std::fs::create_dir_all(&dir).unwrap();
@@ -219,6 +221,22 @@ fn write_steer_plugin(plugins_root: &Path, forward_if: &str) -> bool {
   }
 }"#;
     std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+    let forward_declaration = if new_flows { "policy: ['egress'],\n  flow_cache: 'new_flows'" } else { "policy: ['egress', 'accounting']" };
+    let reply_hook = if new_flows {
+        ""
+    } else {
+        r#"hooks.attach({
+  id: 'steer-reply',
+  engine: 'tc',
+  attach: 'ingress',
+  stage: 'pre_reply',
+  priority: 20,
+  program: 'steer:tc_steer_reply',
+  mode: 'observe',
+  policy: ['accounting']
+});
+"#
+    };
     let control = format!(
         r#"plugin.capabilities(['steer', 'tc']);
 ebpf.loadObject({{
@@ -236,19 +254,9 @@ pipeline.attach({{
   program: 'steer:tc_steer',
   mode: 'observe',
   interfaces: [{forward_if:?}],
-  policy: ['egress', 'accounting']
+  {forward_declaration}
 }});
-hooks.attach({{
-  id: 'steer-reply',
-  engine: 'tc',
-  attach: 'ingress',
-  stage: 'pre_reply',
-  priority: 20,
-  program: 'steer:tc_steer_reply',
-  mode: 'observe',
-  policy: ['accounting']
-}});
-"#
+{reply_hook}"#
     );
     std::fs::write(dir.join("control.js"), control).unwrap();
     std::fs::write(dir.join("steer.bpf.c"), STEER_SOURCE).unwrap();
@@ -411,7 +419,7 @@ fn root_policy_egress_targets_select_exits_fail_closed_and_evict() {
     let t = &topology;
 
     let plugins_root = TempDir::new();
-    if !write_steer_plugin(&plugins_root.0, &t.child_host_if) {
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, false) {
         return;
     }
     let cfg = pipeline_cfg(&plugins_root.0);
@@ -559,6 +567,111 @@ fn root_policy_egress_targets_select_exits_fail_closed_and_evict() {
     drop(recover);
 }
 
+// A selecting hook that declares flow_cache "new_flows" (policy egress
+// only, no reply hook): a new flow leaves by the chosen exit and its
+// established packets leave from fast-path records. The hook sees an
+// established flow again only when the cache does not serve a packet,
+// about once a second (a record is good for one flow-timestamp window): a
+// changed choice with the rebind flag moves a still-sending flow to the
+// other exit within 3 s, and without the flag the flow stays.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_egress_targets_with_a_new_flows_hook_keep_the_flow_cache() {
+    use crate::kernel_runtime_linux::KERNEL_DIAG_MAP_NAME;
+    use crate::kernel_tc_flow_cache_linux::prog_test_support::flow_cache_hits_for_test;
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, true) {
+        return;
+    }
+    let cfg = crate::model::Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(t);
+    // 2: the second uplink; 3: the first uplink as a target.
+    let targets = vec![target(2, &wan2.host_if), target(3, &t.uplink_host_if)];
+    reconcile(&rt, &rule, targets, "initial");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachment mode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let state = rt.state_for("steer");
+    assert!(state.as_ref().is_some_and(|state| state.error.is_empty() && state.attached), "steer plugin state = {state:?}");
+    let attachments = state.map(|state| state.attachments.to_vec()).unwrap_or_default();
+    assert!(
+        attachments.iter().any(|attachment| attachment.hook_id == "steer-forward" && attachment.flow_cache == "new_flows"),
+        "steer attachments = {attachments:?}, want steer-forward with flow_cache new_flows"
+    );
+    let coll = rt.coll();
+    let diag = coll.maps.get(KERNEL_DIAG_MAP_NAME).expect("diag map");
+
+    let (p_wan2, p_sticky, p_rebind) = (STEER_PORT_BASE + 1, STEER_PORT_BASE + 4, STEER_PORT_BASE + 5);
+    let wan2_listener = backend_listen(t, p_wan2);
+    let sticky_listener = backend_listen(t, p_sticky);
+    let rebind_listener = backend_listen(t, p_rebind);
+
+    // A new flow takes the chosen exit; its established packets leave from
+    // the records in both directions. 50 echo rounds carry 50 data segments
+    // each way; a direction takes the full path only for the first packet
+    // of a window and the next one, which records (the bounds of the flow
+    // cache root tests). The reply direction alone, which enters an
+    // interface without hooks, gives 50 hits: 75 needs the hooked direction
+    // served as well.
+    steer(&rt, p_wan2, 2, 0, 0, 0);
+    let mut conn = Conn::open(t, &wan2_listener, p_wan2);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR, "target 2: the second uplink's address");
+    let hits_before = flow_cache_hits_for_test(diag);
+    for round in 0..50 {
+        conn.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("echo round {round} through target 2: {err}"));
+    }
+    let hits = flow_cache_hits_for_test(diag) - hits_before;
+    eprintln!("50 echo rounds through target 2: {hits} packets left from fast-path records");
+    assert!(hits >= 75, "{hits} packets of 50 echo rounds left from fast-path records, want at least 75 (both directions)");
+    drop(conn);
+
+    // Without the rebind flag an established flow keeps its exit, also
+    // after the hook saw its packets with the new choice: 2.5 s of rounds
+    // span more than two windows.
+    steer(&rt, p_sticky, 2, 0, 0, 0);
+    let mut sticky = Conn::open(t, &sticky_listener, p_sticky);
+    assert_eq!(sticky.seen.ip().to_string(), WAN2_HOST_ADDR);
+    sticky.echo(Duration::from_secs(3)).unwrap();
+    steer(&rt, p_sticky, 3, 0, 0, 0);
+    let until = Instant::now() + Duration::from_millis(2500);
+    let mut round = 0;
+    while Instant::now() < until {
+        sticky.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("established flow after the choice changed without rebind, round {round}: {err}"));
+        round += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(target_flows(&rt, 3), 0, "a flow moved to target 3 without the rebind flag");
+    assert!(target_flows(&rt, 2) >= 1, "the established flow of target 2 is gone");
+    drop(sticky);
+
+    // With the rebind flag the still-sending flow moves at its next packet
+    // the cache does not serve: rebuilt on the first uplink, where the
+    // backend does not know the connection, so an echo fails within 3 s.
+    steer(&rt, p_rebind, 2, 0, 0, 0);
+    let mut rebind = Conn::open(t, &rebind_listener, p_rebind);
+    rebind.echo(Duration::from_secs(3)).unwrap();
+    steer(&rt, p_rebind, 3, POLICY_F_REBIND, 0, 0);
+    let changed = Instant::now();
+    let mut moved = None;
+    while changed.elapsed() < Duration::from_secs(3) {
+        if rebind.echo(Duration::from_millis(300)).is_err() {
+            moved = Some(changed.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let moved = moved.unwrap_or_else(|| panic!("the connection kept working for 3 s after a rebind to another exit"));
+    eprintln!("the rebind took effect after {moved:?}");
+    drop(rebind);
+}
+
 /// The test's TC runtime as the process manager holds it.
 struct SharedTc(Arc<Tc>);
 
@@ -609,7 +722,7 @@ fn root_policy_egress_target_follows_its_exit_through_netlink() {
     let t = &topology;
 
     let plugins_root = TempDir::new();
-    if !write_steer_plugin(&plugins_root.0, &t.child_host_if) {
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, false) {
         return;
     }
     let cfg = pipeline_cfg(&plugins_root.0);

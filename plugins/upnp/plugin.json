@@ -1,0 +1,367 @@
+{
+  "api_version": "v1",
+  "id": "upnp",
+  "name": "UPnP",
+  "version": "0.1.3",
+  "kind": "control",
+  "stability": "lab",
+  "description": "UPnP IGD port mapping service (SSDP + SOAP) on a dedicated service thread, publishing temporary forwards through Veer forward_rule_plans.",
+  "compatibility": {
+    "runtime": ">=1.0.0 <2.0.0",
+    "control_api_abi": 1,
+    "features": [
+      "control.events.v1",
+      "control.native.v1",
+      "control.net_admin",
+      "control.net_events.v1",
+      "control.read_only.v1",
+      "control.read_only_events.v1",
+      "control.resource_schema.v1",
+      "plans.core.v1",
+      "ui.capabilities.v1"
+    ]
+  },
+  "dependencies": [
+    {
+      "id": "wan_core",
+      "version": ">=1.4.0 <2.0.0",
+      "optional": true
+    },
+    {
+      "id": "lan_core",
+      "version": ">=1.0.0 <2.0.0",
+      "optional": true
+    },
+    {
+      "id": "firewall",
+      "version": ">=1.0.0 <2.0.0",
+      "optional": true
+    }
+  ],
+  "control": {
+    "library": {
+      "x86_64-linux-gnu": {
+        "path": "lib/x86_64-linux-gnu/libupnp.so"
+      },
+      "x86_64-linux-musl": {
+        "path": "lib/x86_64-linux-musl/libupnp.so"
+      },
+      "aarch64-linux-gnu": {
+        "path": "lib/aarch64-linux-gnu/libupnp.so"
+      },
+      "aarch64-linux-musl": {
+        "path": "lib/aarch64-linux-musl/libupnp.so"
+      }
+    },
+    "worker": "dedicated",
+    "permissions": [
+      "crypto",
+      "event",
+      "kv",
+      "net.admin",
+      "net.tcp",
+      "net.udp",
+      "plugin.register",
+      "plugin.resource",
+      "resource",
+      "timer",
+      "ui"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "link.read",
+          "tcp",
+          "udp"
+        ]
+      }
+    ],
+    "resource_access": [
+      {
+        "plugin": "wan_core",
+        "resource": "status",
+        "methods": [
+          "get",
+          "list"
+        ]
+      },
+      {
+        "plugin": "lan_core",
+        "resource": "status",
+        "methods": [
+          "list"
+        ]
+      },
+      {
+        "plugin": "firewall",
+        "resource": "snapshots",
+        "methods": [
+          "get"
+        ]
+      }
+    ],
+    "register": {
+      "capabilities": [
+        "upnp",
+        "port_mapping",
+        "control"
+      ],
+      "resources": [
+        {
+          "id": "settings",
+          "description": "UPnP service settings: enable switch, WAN/LAN interfaces, HTTP port, client CIDR and port whitelists, lease limits. One record, key default.",
+          "methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "runtime_apply",
+          "max_records": 1,
+          "max_record_bytes": 8192,
+          "schema_version": 1,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "wan_id": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "wan_interface": {
+                "type": "string",
+                "maxLength": 15
+              },
+              "lan_interfaces": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "maxLength": 15
+                }
+              },
+              "http_port": {
+                "type": "integer",
+                "minimum": 1024,
+                "maximum": 65535
+              },
+              "friendly_name": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "secure_mode": {
+                "type": "boolean"
+              },
+              "soap_read_only": {
+                "type": "boolean"
+              },
+              "allowed_client_cidrs": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "string",
+                  "maxLength": 32
+                }
+              },
+              "allowed_external_ports": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "string",
+                  "maxLength": 16
+                }
+              },
+              "allowed_internal_ports": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "string",
+                  "maxLength": 16
+                }
+              },
+              "max_mappings": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256
+              },
+              "default_lease_seconds": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 604800
+              },
+              "max_lease_seconds": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 604800
+              },
+              "allow_permanent_lease": {
+                "type": "boolean"
+              },
+              "notify_interval_seconds": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 3600
+              }
+            }
+          }
+        },
+        {
+          "id": "mappings",
+          "description": "Active UPnP port mapping leases persisted for UI display and restart recovery.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 256,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "forward_rule_plans",
+          "description": "Core port forwarding plans compiled by Veer from active UPnP mappings.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 256,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "status",
+          "description": "Current UPnP service state, listeners, counters and warnings. One record, key default.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 16384
+        }
+      ],
+      "actions": [
+        {
+          "id": "status",
+          "description": "Return current UPnP status, active mappings with remaining lease time, listeners and counters.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "interfaces",
+          "description": "List WAN Core statuses, LAN Core bridges and host interfaces.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "revoke_mapping",
+          "description": "Revoke one active UPnP mapping by key or protocol + external_port.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "clear_mappings",
+          "description": "Revoke all active UPnP mappings and delete their forward_rule_plans.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "upnp_net_addr",
+          "topic": "net.addr",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "upnp_net_link",
+          "topic": "net.link",
+          "match": "prefix",
+          "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "upnp_records",
+          "topic": "resource.changed",
+          "handler": "onRecordEvent",
+          "queue_size": 16
+        },
+        {
+          "id": "upnp_readonly",
+          "topic": "readonly.changed",
+          "handler": "onReadOnlyChange",
+          "queue_size": 16,
+          "when": {
+            "feature": "control.read_only_events.v1"
+          }
+        }
+      ],
+      "ui": {
+        "static_dir": "ui",
+        "entry": "index.html",
+        "sha256": "13865e481fa9c3dfc64493953547b9805a0856871a9c0827c2e78924837da708",
+        "page": "upnp",
+        "page_title": "UPnP",
+        "resources": [
+          {
+            "resource": "settings",
+            "methods": [
+              "list",
+              "get",
+              "create",
+              "update"
+            ]
+          },
+          {
+            "resource": "mappings",
+            "methods": [
+              "list",
+              "get"
+            ]
+          },
+          {
+            "resource": "status",
+            "methods": [
+              "list",
+              "get"
+            ]
+          }
+        ],
+        "actions": [
+          "status",
+          "interfaces",
+          "revoke_mapping",
+          "clear_mappings"
+        ]
+      }
+    }
+  }
+}

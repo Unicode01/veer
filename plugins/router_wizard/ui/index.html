@@ -26,7 +26,9 @@
       display: flex; align-items: center; justify-content: flex-start; gap: 4px; min-width: 0;
       color: var(--veer-muted); font-size: var(--veer-fs-sm); font-weight: 500;
     }
-    .router-field-label > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .router-field-label > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+    .router-check-field { gap: 2px; }
+    .router-port-value { overflow-wrap: anywhere; }
     .router-hint {
       display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 16px; height: 16px;
       border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius-pill);
@@ -65,13 +67,21 @@
 
     /* Status, steps and downstream plugins */
     .router-output-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
-    .router-step-list, .router-status-list, .router-step-group-list { display: grid; gap: 0; }
-    .router-step-group { display: grid; gap: 8px; min-width: 0; }
+    /* The lists hold the columns and every group and row is a subgrid of
+       them, so the details and pills line up across rows and groups. */
+    .router-step-list, .router-status-list { display: grid; grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) max-content; column-gap: 12px; row-gap: 0; }
+    .router-step-group, .router-step-group-list, .router-step, .router-plugin-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; min-width: 0; }
+    .router-step-group-list { row-gap: 0; }
+    .router-step-group { row-gap: 8px; }
+    .router-step-group-title, .router-step-list > p { grid-column: 1 / -1; }
     .router-step-group + .router-step-group { margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--veer-border); }
     .router-step-group-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .router-step, .router-plugin-row {
-      display: grid; grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) auto; gap: 12px; align-items: center;
-      min-width: 0; padding: 12px 0; border-bottom: 1px solid var(--veer-border);
+      row-gap: 4px; align-items: center;
+      padding: 12px 0; border-bottom: 1px solid var(--veer-border);
+    }
+    @supports not (grid-template-columns: subgrid) {
+      .router-step, .router-plugin-row { grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) 9em; column-gap: 12px; }
     }
     .router-step:last-child, .router-plugin-row:last-child { border-bottom: 0; }
     .router-step-main, .router-plugin-main { min-width: 0; font-family: var(--veer-mono); font-size: var(--veer-fs-sm); font-weight: 500; overflow-wrap: anywhere; }
@@ -82,7 +92,7 @@
     }
     @media (max-width: 640px) {
       .router-section { grid-template-columns: minmax(0, 1fr); }
-      .router-step, .router-plugin-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+      .router-step-list, .router-status-list { grid-template-columns: minmax(0, 1fr) max-content; }
       .router-step-detail, .router-plugin-detail { grid-column: 1 / -1; grid-row: 2; }
     }
   </style>
@@ -91,12 +101,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify;
+      const notifyError = F.notifyError;
 
       const messages = {
         'zh-CN': {
@@ -110,6 +120,15 @@
           'status.tearing': '拆除中',
           'status.deleted': '已拆除',
           'status.refreshing': '刷新中',
+          'status.unsaved': '有未保存的更改',
+          'confirm.discardTitle': '放弃未保存的更改？',
+          'confirm.discardMessage': '表单里的修改还没有保存，重新加载会用已保存的配置替换它们。',
+          'action.discard': '放弃并重新加载',
+          'ph.optional': '可选',
+          'ph.username': '宽带账号',
+          'ph.password': '宽带密码',
+          'ph.passwordStored': '已保存，留空则不变',
+          'ph.redirect': '留空 / prepared_l2',
           'title': 'Router',
           'desc': '单 WAN / LAN 配置入口：WAN 选择系统已有出口或 PPPoE，LAN 创建 bridge 并生成 Egress NAT。',
           'badge.control': 'control only',
@@ -168,6 +187,7 @@
           'action.cancel': '取消',
           'action.refresh': '刷新',
           'hint.noRuntime': '当前路由器配置尚未应用，无需拆除。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除路由器',
           'confirm.teardownMessage': '将按编排顺序停止 LAN、WAN 和关联转发配置，期间网络会中断，是否继续？',
           'toast.saved': '配置已保存。',
@@ -177,6 +197,12 @@
           'toast.defaultLoaded': '还没有保存配置，已使用默认值。',
           'empty.status': '还没有状态。点击刷新或应用。',
           'empty.steps': '还没有执行步骤。',
+          'error.bridgeInvalid': 'LAN Bridge 名称无效（1-15 字符，不含空格、斜杠或冒号）。',
+          'error.mtuRange': 'LAN MTU 必须是 576 到 65535 之间的整数。',
+          'error.cidrInvalid': '网关 CIDR 格式无效（如 192.168.100.1/24）。',
+          'error.macInvalid': '指定 MAC 必须是有效的单播 MAC 地址（如 02:11:22:33:44:55）。',
+          'error.readOnly': '当前为只读模式，无法修改路由器配置。',
+          'error.lastError': '最近错误',
           'stat.phase': '阶段',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -215,6 +241,15 @@
           'status.tearing': 'Tearing down',
           'status.deleted': 'Deleted',
           'status.refreshing': 'Refreshing',
+          'status.unsaved': 'Unsaved changes',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'The changes in the form are not saved; reloading replaces them with the saved configuration.',
+          'action.discard': 'Discard and Reload',
+          'ph.optional': 'optional',
+          'ph.username': 'account name',
+          'ph.password': 'password',
+          'ph.passwordStored': 'saved; leave empty to keep it',
+          'ph.redirect': 'blank / prepared_l2',
           'title': 'Router',
           'desc': 'Single WAN / LAN config entry: WAN uses an existing system egress or PPPoE, LAN creates a bridge and generated Egress NAT.',
           'badge.control': 'control only',
@@ -273,6 +308,7 @@
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh',
           'hint.noRuntime': 'The router configuration is not applied, so there is nothing to tear down.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown router?',
           'confirm.teardownMessage': 'This stops LAN, WAN, and related forwarding configuration in orchestration order and interrupts connectivity.',
           'toast.saved': 'Config saved.',
@@ -282,6 +318,12 @@
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
           'empty.status': 'No status yet. Refresh or apply first.',
           'empty.steps': 'No executed steps yet.',
+          'error.bridgeInvalid': 'Invalid LAN bridge name (1-15 characters, no spaces, slashes, or colons).',
+          'error.mtuRange': 'LAN MTU must be an integer between 576 and 65535.',
+          'error.cidrInvalid': 'Gateway addresses must use CIDR notation (e.g. 192.168.100.1/24).',
+          'error.macInvalid': 'Manual MAC must be a valid unicast MAC address (e.g. 02:11:22:33:44:55).',
+          'error.readOnly': 'Read-only mode is active; router changes are disabled.',
+          'error.lastError': 'Last Error',
           'stat.phase': 'Phase',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -347,13 +389,13 @@
 
       const wanMode = select([['existing', 'value.existing'], ['pppoe', 'value.pppoe']]);
       const wanEgress = mono(input('', 'eth0 / pppoe-wan'));
-      const wanSource = mono(input('', 'optional source IP'));
+      const wanSource = mono(input('', ''));
       const pppoeInterface = mono(input('', 'eth0'));
       const pppoeRandomMac = checkbox(true);
       const pppoeMacAddress = mono(input('', '02:xx:xx:xx:xx:xx'));
-      const pppoeUsername = input('', 'username');
-      const pppoePassword = input('', 'password', 'password');
-      const pppoeService = input('', 'optional');
+      const pppoeUsername = input('', '');
+      const pppoePassword = input('', '', 'password');
+      const pppoeService = input('', '');
       const pppoeAuth = select([['pap', 'PAP'], ['chap', 'CHAP']]);
       const pppoeIPv6 = checkbox(false);
       const pppoePD = checkbox(false);
@@ -362,7 +404,7 @@
       const lanBridge = mono(input('br-lan', 'br-lan'));
       const lanPorts = mono(input('', 'eth1, eth2, eth3'));
       const lanAddresses = mono(input('192.168.100.1/24', '192.168.100.1/24, fd00:100::1/64'));
-      const lanMtu = input('1500', '1500', 'number');
+      const lanMtu = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '1500', placeholder: '1500', min: '576', max: '65535', step: '1' } });
       const autoNAT = checkbox(true);
       const lanDHCPv4 = checkbox(true);
       const lanDNSMode = select([['auto', 'value.dnsAuto'], ['manual', 'value.dnsManual'], ['disabled', 'value.dnsDisabled']]);
@@ -370,13 +412,14 @@
       let lanDNSServersField = null;
       const protocolOptions = [['tcp', 'TCP'], ['udp', 'UDP'], ['icmp', 'ICMP']];
       const protocolChecks = {};
-      const protocolSummary = F.h('span', { className: 'router-multi-value' });
+      const protocolSummary = F.h('span', { className: 'router-multi-value', attrs: { id: 'router-protocol-value' } });
       let protocolButton = null;
       let protocolMenu = null;
       const natProtocol = protocolMultiSelect();
       const natType = select([['symmetric', 'value.symmetric'], ['full_cone', 'value.fullCone']]);
-      const redirectMode = input('', 'blank / prepared_l2');
+      const redirectMode = input('', '');
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
       function mono(node) {
         node.classList.add('veer-mono');
@@ -488,9 +531,34 @@
         if (event.key === 'Escape') closeProtocolMenu();
       });
       function csv(value) { return value.split(',').map((item) => item.trim()).filter(Boolean); }
+      function validIface(name) {
+        return !!name && name.length <= 15 && name !== '.' && name !== '..' && !/[\s/\\:]/.test(name);
+      }
+      function parseLanMtu() {
+        if (lanMtu.validity && lanMtu.validity.badInput) throw new Error(T('error.mtuRange'));
+        const raw = String(lanMtu.value == null ? '' : lanMtu.value).trim();
+        if (!raw) return 1500;
+        if (!/^-?\d+$/.test(raw)) throw new Error(T('error.mtuRange'));
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < 576 || parsed > 65535) throw new Error(T('error.mtuRange'));
+        return parsed;
+      }
       let pppoePasswordStored = false;
       function payload() {
         const isPPPoE = wanMode.value === 'pppoe';
+        const bridge = lanBridge.value.trim() || 'br-lan';
+        if (!validIface(bridge)) throw new Error(T('error.bridgeInvalid'));
+        const parsedMtu = parseLanMtu();
+        const addrs = csv(lanAddresses.value);
+        if (addrs.some(function (cidr) { return !/^[^\s/]+\/\d{1,3}$/.test(cidr); })) {
+          throw new Error(T('error.cidrInvalid'));
+        }
+        const macVal = pppoeMacAddress.value.trim();
+        if (isPPPoE && !pppoeRandomMac.checked) {
+          if (!/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macVal)) throw new Error(T('error.macInvalid'));
+          const first = parseInt(macVal.slice(0, 2), 16);
+          if ((first & 1) !== 0 || macVal.replace(/[:-]/g, '') === '000000000000') throw new Error(T('error.macInvalid'));
+        }
         const data = {
           wan: {
             mode: wanMode.value,
@@ -498,10 +566,10 @@
             egress_interface: isPPPoE ? '' : wanEgress.value.trim()
           },
           lan: {
-            bridge: lanBridge.value.trim() || 'br-lan',
+            bridge: bridge,
             ports: csv(lanPorts.value),
-            addresses: csv(lanAddresses.value),
-            mtu: Number(lanMtu.value || 1500),
+            addresses: addrs,
+            mtu: parsedMtu,
             auto_egress_nat: autoNAT.checked,
             dhcpv4_enabled: lanDHCPv4.checked,
             dns_mode: lanDNSMode.value || 'auto',
@@ -515,7 +583,7 @@
           data.wan.pppoe = {
             interface: pppoeInterface.value.trim(),
             mac_mode: pppoeRandomMac.checked ? 'random' : 'manual',
-            mac_address: pppoeMacAddress.value.trim(),
+            mac_address: macVal,
             username: pppoeUsername.value.trim(),
             password: pppoePassword.value || (pppoePasswordStored ? '__redacted__' : ''),
             service: pppoeService.value.trim(),
@@ -542,27 +610,52 @@
           removable: !!lastStatus && !['', 'not_configured', 'deleted'].includes(phase)
         };
       }
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so saving, applying and tearing down are off.
+      // Refreshing the status still works: refresh_status is a
+      // read_only "plugin" action that changes no network state.
+      function readOnly() { return F.readOnly === true; }
+      function syncFormControls() {
+        const locked = readOnly() || !!pendingButton;
+        const isPPPoE = wanMode.value === 'pppoe';
+        [wanMode, wanSource, lanBridge, lanPorts, lanAddresses, lanMtu, autoNAT, lanDHCPv4, lanDNSMode, lanDNSServers, natType, redirectMode].forEach(function (control) {
+          control.disabled = locked;
+        });
+        if (protocolButton) {
+          protocolButton.disabled = locked;
+          if (locked) closeProtocolMenu();
+        }
+        wanEgress.disabled = locked || isPPPoE;
+        [pppoeInterface, pppoeRandomMac, pppoeUsername, pppoePassword, pppoeService, pppoeAuth, pppoeIPv6, pppoePD, pppoeTunnel, pppoeRedial].forEach(function (control) {
+          control.disabled = locked || !isPPPoE;
+        });
+        pppoeMacAddress.disabled = locked || !isPPPoE || pppoeRandomMac.checked;
+      }
       function syncActionButtons() {
+        syncFormControls();
         if (!applyButton) return;
         const runtime = routerRuntimeState();
         [saveButton, loadButton, refreshButton].forEach(function (button) {
+          const writes = button === saveButton;
           F.setButtonState(button, {
             label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
             busy: button === pendingButton,
-            disabled: !!pendingButton && button !== pendingButton
+            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+            title: writes && readOnly() ? T('hint.readOnly') : ''
           });
         });
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(runtime.applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
-          disabled: !!pendingButton && applyButton !== pendingButton
+          disabled: readOnly() || (!!pendingButton && applyButton !== pendingButton),
+          title: readOnly() ? T('hint.readOnly') : ''
         });
         F.setButtonState(teardownButton, {
           label: teardownButton === pendingButton ? pendingLabel : T('action.teardown'),
           busy: teardownButton === pendingButton,
-          disabled: !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
+          disabled: readOnly() || !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
-          title: runtime.removable ? '' : T('hint.noRuntime')
+          title: readOnly() ? T('hint.readOnly') : (runtime.removable ? '' : T('hint.noRuntime'))
         });
       }
       async function runButtonTask(button, busyText, task) {
@@ -575,26 +668,41 @@
           F.requestResize();
         }
       }
-      function field(labelKey, control, hintKey) {
-        const labelChildren = [textNode('span', null, labelKey)];
-        if (hintKey) labelChildren.push(bindAttr(F.h('span', { className: 'router-hint', text: '?' }), 'title', hintKey));
-        return F.h('label', { className: F.classes.field }, [
-          F.h('span', { className: 'router-field-label' }, labelChildren),
-          control
-        ]);
+      // Help behind a "?": the host's tip (hover, focus or tap), or a title on older hosts.
+      function tip(key) {
+        const node = F.tip ? F.tip('') : F.h('span', { className: 'router-hint', text: '?' });
+        return bindAttr(node, F.tip ? 'aria-label' : 'title', key);
       }
+      let labelSeq = 0;
+      function labelRow(labelKey, hintKey) {
+        const text = textNode('span', { attrs: { id: 'router-label-' + (++labelSeq) } }, labelKey);
+        return { id: text.id, node: F.h('span', { className: 'router-field-label' }, hintKey ? [text, tip(hintKey)] : [text]) };
+      }
+      // A field whose control is named by its label text alone, with its help behind a "?".
+      function field(labelKey, control, hintKey) {
+        const label = labelRow(labelKey, hintKey);
+        control.setAttribute('aria-labelledby', label.id);
+        return F.h('label', { className: F.classes.field }, [label.node, control]);
+      }
+      // The protocol picker is a button: its name is the label and the current choice.
       function controlField(labelKey, control, hintKey) {
-        const labelChildren = [textNode('span', null, labelKey)];
-        if (hintKey) labelChildren.push(bindAttr(F.h('span', { className: 'router-hint', text: '?' }), 'title', hintKey));
-        return F.h('div', { className: F.classes.field }, [
-          F.h('span', { className: 'router-field-label' }, labelChildren),
-          control
-        ]);
+        const label = labelRow(labelKey, hintKey);
+        if (protocolButton && control.contains(protocolButton)) protocolButton.setAttribute('aria-labelledby', label.id + ' router-protocol-value');
+        return F.h('div', { className: F.classes.field }, [label.node, control]);
       }
       function checkboxField(labelKey, control, hintKey) {
         const label = F.h('label', null, [control, textNode('span', null, labelKey)]);
-        if (hintKey) bindAttr(label, 'title', hintKey);
-        return F.h('div', { className: F.classes.field + ' router-check-field' }, [label]);
+        return F.h('div', { className: F.classes.field + ' router-check-field' }, hintKey ? [label, tip(hintKey)] : [label]);
+      }
+      // Edits not saved yet: shown in the status; Reload asks before dropping them.
+      let dirty = false;
+      function markDirty(event) {
+        if (dirty || (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button'))) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
+      function syncPasswordPlaceholder() {
+        pppoePassword.setAttribute('placeholder', T(pppoePasswordStored ? 'ph.passwordStored' : 'ph.password'));
       }
       function section(titleKey, children) {
         return F.h('section', { className: 'router-section' }, [
@@ -606,6 +714,7 @@
         textBindings.forEach((item) => { item.node.textContent = T(item.key, item.params); });
         attrBindings.forEach((item) => { item.node.setAttribute(item.attr, T(item.key, item.params)); });
         status.textContent = T(statusKey);
+        syncPasswordPlaceholder();
         renderStatus();
         renderTopology();
         updateModeVisibility();
@@ -615,9 +724,21 @@
 
       async function saveConfig(options) {
         options = options || {};
+        if (readOnly()) {
+          const err = new Error(T('error.readOnly'));
+          if (!options.silent) notifyError(err);
+          throw err;
+        }
         setStatus('status.saving');
         try {
-          await F.data.upsert('config', CONFIG_KEY, payload(), { enabled: true });
+          const body = payload();
+          await F.data.upsert('config', CONFIG_KEY, body, { enabled: true });
+          if (pppoePassword.value) {
+            pppoePasswordStored = true;
+            pppoePassword.value = '';
+          }
+          syncPasswordPlaceholder();
+          dirty = false;
           setStatus('status.saved');
           if (!options.silent) notify(T('toast.saved'));
         } catch (e) {
@@ -664,6 +785,7 @@
         const password = pppoe.password || data.pppoe_password || data.password || '';
         pppoePasswordStored = password === '__redacted__';
         pppoePassword.value = pppoePasswordStored ? '' : password;
+        syncPasswordPlaceholder();
         pppoeService.value = pppoe.service || data.pppoe_service || '';
         pppoeAuth.value = pppoe.auth || data.pppoe_auth || 'pap';
         pppoeIPv6.checked = pppoe.negotiate_ipv6 === true || data.pppoe_negotiate_ipv6 === true;
@@ -683,6 +805,7 @@
         redirectMode.value = lan.redirect_mode || data.redirect_mode || '';
         updateModeVisibility();
         updateLANAddressingVisibility();
+        dirty = false;
       }
 
       function updateLANAddressingVisibility() {
@@ -703,9 +826,16 @@
       async function refreshStatus() {
         setStatus('status.refreshing');
         try {
-          lastStatus = await F.action('refresh_status', payload());
-          await loadStatusOnly();
-          setStatus('status.idle');
+          const response = await F.action('refresh_status', {});
+          const live = response && response.result ? response.result : response;
+          if (live && typeof live === 'object' && live.phase) {
+            lastStatus = live;
+            renderStatus();
+            renderTopology();
+          } else {
+            await loadStatusOnly();
+          }
+          setStatus(dirty ? 'status.unsaved' : 'status.idle');
         } catch (e) {
           setStatus('status.failed');
           notifyError(e);
@@ -714,10 +844,18 @@
         }
       }
       async function applyRouter(button) {
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          lastStatus = await F.action('apply_router', payload());
+          const body = payload();
+          lastStatus = await F.action('apply_router', body);
+          if (pppoePassword.value) {
+            pppoePasswordStored = true;
+            pppoePassword.value = '';
+          }
+          syncPasswordPlaceholder();
+          dirty = false;
           await loadStatusOnly();
           setStatus('status.applied');
           notify(T('toast.applied'));
@@ -731,6 +869,7 @@
         }
       }
       async function teardownRouter(button) {
+        if (readOnly() || pendingButton) return;
         try {
           const confirmed = await F.confirm({
             title: T('confirm.teardownTitle'),
@@ -739,7 +878,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly() || pendingButton) return;
         } catch (e) {
           notifyError(e);
           return;
@@ -747,7 +886,7 @@
         setBusy(button, true, T('status.tearing'));
         setStatus('status.tearing');
         try {
-          lastStatus = await F.action('teardown_router', payload());
+          lastStatus = await F.action('teardown_router', {});
           await loadStatusOnly();
           setStatus('status.deleted');
           notify(T('toast.deleted'));
@@ -789,6 +928,12 @@
           F.stat(T('stat.egress'), lastStatus.wan_egress_interface || '—'),
           timeStat(T('stat.updated'), lastStatus.updated_at)
         ]));
+        if (lastStatus.last_error) {
+          // A notice (F.notice) that closes with its own button and stays closed while the
+          // error is the same; an older host shows the text.
+          const errorText = T('error.lastError') + ': ' + lastStatus.last_error;
+          statusBody.appendChild(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
+        }
         const stepGroups = [
           ['steps.apply', lastStatus.steps],
           ['steps.rollback', lastStatus.rollback_steps],
@@ -846,18 +991,7 @@
         const isPPPoE = wanMode.value === 'pppoe';
         existingFields.hidden = isPPPoE;
         pppoeFields.hidden = !isPPPoE;
-        wanEgress.disabled = isPPPoE;
-        pppoeInterface.disabled = !isPPPoE;
-        pppoeRandomMac.disabled = !isPPPoE;
-        pppoeMacAddress.disabled = !isPPPoE || pppoeRandomMac.checked;
-        pppoeUsername.disabled = !isPPPoE;
-        pppoePassword.disabled = !isPPPoE;
-        pppoeService.disabled = !isPPPoE;
-        pppoeAuth.disabled = !isPPPoE;
-        pppoeIPv6.disabled = !isPPPoE;
-        pppoePD.disabled = !isPPPoE;
-        pppoeTunnel.disabled = !isPPPoE;
-        pppoeRedial.disabled = !isPPPoE;
+        syncFormControls();
         renderTopology();
         F.requestResize();
       }
@@ -909,7 +1043,9 @@
       saveButton = i18nButton('action.save', function () {
         runButtonTask(saveButton, T('status.saving'), function () { return saveConfig(); }).catch(function () {});
       }, true);
-      loadButton = i18nButton('action.load', function () {
+      loadButton = i18nButton('action.load', async function () {
+        if (pendingButton) return;
+        if (dirty && !await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true })) return;
         runButtonTask(loadButton, T('status.loading'), function () { return loadConfig({ silent: false }); }).catch(function () {});
       }, true);
       applyButton = i18nButton('action.apply', function () { applyRouter(applyButton); });
@@ -919,6 +1055,11 @@
       }, true);
       syncActionButtons();
       updateLANAddressingVisibility();
+      const configGrid = F.h('div', { className: 'router-config-grid' }, [wanSection, lanSection]);
+      configGrid.addEventListener('input', markDirty);
+      configGrid.addEventListener('change', markDirty);
+      [[wanSource, 'ph.optional'], [pppoeUsername, 'ph.username'], [pppoeService, 'ph.optional'], [redirectMode, 'ph.redirect']].forEach(function (item) { bindAttr(item[0], 'placeholder', item[1]); });
+      syncPasswordPlaceholder();
       const page = F.h('main', { className: F.classes.page + ' router-page' }, [
         F.stack([
           F.h('section', { className: 'veer-context' }, [
@@ -935,7 +1076,7 @@
           ]),
           F.card([topologyBody]),
           F.card([
-            F.h('div', { className: 'router-config-grid' }, [wanSection, lanSection]),
+            configGrid,
             F.h('div', { className: F.classes.toolbar + ' router-actions' }, [
               saveButton,
               loadButton,

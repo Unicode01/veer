@@ -86,7 +86,7 @@ my_plugin/
 ```
 
 - `control.library` 按目标给出库路径，`sha256` 可选：声明时必须匹配；未声明时宿主在建立已应用快照时计算摘要，加载前校验库未被替换。`scripts/package-plugins.sh` 打包时为每个已构建的目标写入摘要，并删除未构建的目标。没有 `library` 的插件只注册 surface（声明式插件），任何需要 handler 的事件都会报错。
-- `control.worker` 选择 worker：`shared`（默认，与其他插件共用一个 worker 进程）或 `dedicated`。共享 worker 中某个插件崩溃或超时后，宿主会把它降到独立 worker。
+- `control.worker` 选择 worker：`shared`（默认，与其他插件共用一个 worker 进程）或 `dedicated`。共享 worker 中某个插件崩溃或超时后，宿主会把它降到独立 worker。共享 worker 退出后，下一次 handler 调用时才启动新的 worker 和实例；独立 worker（声明的或降级后的）在插件仍启用时结束，宿主不等下一次调用就把插件带回来：worker 自己退出（被杀、崩溃），或宿主因插件出错而停掉它（handler、加载或卸载超时，宿主调用次数超限，协议错误）时，宿主记一条日志，等待 250 ms 后启动新的 worker 和实例，并像激活时一样运行插件的 reconcile（`onReconcile` 和 `runtime_apply` 资源）；启动或 reconcile 失败时等待时间翻倍重试（最长 30 秒），直到成功或插件被停用、卸载。两分钟内接连结束的 worker，每次等待也翻倍（250 ms、500 ms … 最长 30 秒），重启成功不会让它重新变快；安静两分钟后回到 250 ms。停用、卸载、插件库更新、宿主关闭和热重启时结束的 worker 不走这条路。每次重启计入 `runtime.isolation.restart_count`。
 - `control.upgrade_state: true` 表示插件实现 `onUpgradeSnapshot/onUpgradeRestore`（见下文）。
 - `control.register` 的每个键对应一个注册方法，每项就是该方法接受的对象：`capabilities`（`plugin.capabilities`）、`virtual_interfaces`、`pipeline_nodes`（`pipeline.node`）、`handoffs`（`pipeline.handoff`）、`ebpf_objects`（`ebpf.loadObject`）、`ring_subscriptions`（`ebpf.ringSubscribe`）、`pipeline_attach`（`pipeline.attach`）、`hooks`（`hooks.attach`）、`resources`（`plugin.resource`）、`actions`（`plugin.action`）、`services`（`plugin.service`）、`subscriptions`（`events.subscribe`）和 `ui`（`ui.register`）。宿主按这个顺序注册，与库是否已加载无关；本文后面以 `plugin.resource({...})` 这类写法描述的注册参数，都写在对应的键下。
 - 任一项可带 `"when": {"feature": "...", "not_feature": "..."}`，只在宿主 `available_features` 满足条件时注册；例如按 `dataplane.kfuncs.handoff.v1` 选择两份 eBPF object 之一。
@@ -128,7 +128,7 @@ Veer 在加载插件库或 eBPF 前检查宿主 runtime、控制 API ABI、TC pi
 
 - `pipeline_nodes`（`pipeline.node({id, description})`）：声明纯 veer 逻辑链节点，不创建 Linux 接口。
 - `handoffs`（`pipeline.handoff({id, type, description})`）：声明系统接入适配器，通常对应 bridge、veth、tun 或本机路由管理。
-- `pipeline_attach`（`pipeline.attach({direction, attach, priority, program, interfaces})`）：声明 eBPF 程序应进入哪条 veer 逻辑链和 TC ingress/egress 挂载点；Veer 根据 core priority 自动编排 core 前后和 tail-call slot。
+- `pipeline_attach`（`pipeline.attach({direction, attach, priority, program, interfaces})`）：声明 eBPF 程序应进入哪条 veer 逻辑链和 TC ingress/egress 挂载点；Veer 根据 core priority 自动编排 core 前后和 tail-call slot。条目还可以用 `policy` 声明写哪些策略记录字段（见“策略记录 ABI v1”），用 `flow_cache: "new_flows"` 声明 Hook 只需要看新连接（见“只看新连接的 Hook（`flow_cache`）”）。
 - `virtual_interfaces` 与 `hooks`（`plugin.virtualInterface()`、`hooks.attach()`）仍可用，但只作为兼容/低层入口。
 
 ### 宿主 API 的调用方式
@@ -142,19 +142,21 @@ let record = host.call("resources.get", json!(["profiles", "default"]))?; // 记
 
 返回值是方法结果的 JSON（无返回值的方法为 `null`）；宿主拒绝调用（权限、阶段、参数校验或方法自身失败）时返回错误，错误文本就是本文所说的“抛错”内容。所有方法都经过同一张方法表、同一套权限检查和参数校验，Rust SDK 的 `Host` 为常用方法提供了带类型的封装（`host.resources_get`、`host.kv_set` 等）。方法清单、每个方法要求的权限和可调用阶段见 `GET /api/plugin-sdk-contract` 或 [`sdk/plugin/api-contract.json`](../sdk/plugin/api-contract.json)。
 
-只是系统调用、背后没有宿主状态的方法由 worker 在插件进程内直接执行，不经过与宿主之间的连接：`net.link.get`、`net.link.list`、`net.link.getOffloads`（宿主网络命名空间内）、`net.l2.*`、`net.udp.*`、`crypto.md5` 和 `crypto.randomBytes`（清单见 contract 的 `worker_methods`）。它们的参数、返回值、错误文本、权限、阶段限制和 `net_access` 检查与宿主实现一致，等待时间同样受 handler 截止时间约束；PPPoE 这类拨号插件的发现、认证、LCP/IPCP 和 keepalive 帧因此完全在插件进程内收发。指定其他网络命名空间的查询仍由宿主执行，因为这些命名空间归宿主登记。其余方法经宿主执行：存储与跨插件协调（`resources`、`kv`、`secret`、`events`、`plugins.*` 等）、网络变更（需要宿主的所有权登记、跨插件锁和崩溃回滚日志）、eBPF map 读写（map 属于宿主加载、会随升级替换的 object）、`process.*`（托管进程与审计）、`net.socket.*`（宿主读取并把数据作为事件投递）以及 `net.http`/`net.dns`。定时器和事件同样由宿主投递，因为 handler 的串行执行和上下文由宿主组织。
+只是系统调用、背后没有宿主状态的方法由 worker 在插件进程内直接执行，不经过与宿主之间的连接：`net.link.get`、`net.link.list`、`net.link.getOffloads`（宿主网络命名空间内）、`net.l2.*`、`net.udp.*`、`net.icmp.ping`（宿主网络命名空间内）、`crypto.md5`、`crypto.randomBytes` 和 worker 定时器 `timer.local.*`，以及 `onLocalTimer` 里的 `ebpf.mapGet`/`ebpf.mapGetPerCPU`（清单见 contract 的 `worker_methods`，后两个见下文“worker 定时器”）。它们的参数、返回值、错误文本、权限、阶段限制和 `net_access` 检查与宿主实现一致，等待时间同样受 handler 截止时间约束；PPPoE 这类拨号插件的发现、认证、LCP/IPCP 和 keepalive 帧因此完全在插件进程内收发。指定其他网络命名空间的查询仍由宿主执行，因为这些命名空间归宿主登记。其余方法经宿主执行：存储与跨插件协调（`resources`、`kv`、`secret`、`events`、`plugins.*` 等）、网络变更（需要宿主的所有权登记、跨插件锁和崩溃回滚日志）、eBPF map 读写（map 属于宿主加载、会随升级替换的 object；只有插件用 `ebpf.mapOpen` 交给 worker 的 map 能在 `onLocalTimer` 里本地读）、`process.*`（托管进程与审计）、`net.socket.*`（宿主读取并把数据作为事件投递）以及 `net.http`/`net.dns`。`timer.*` 定时器和事件同样由宿主投递，因为 handler 的串行执行和上下文由宿主组织；只做本地工作的周期任务可以用 worker 定时器，不唤醒宿主。
 
 注册方法（`plugin.*`、`pipeline.*`、`ebpf.loadObject`、`hooks.attach`、`ui.register`、`events.subscribe` 等）只在宿主按 manifest 注册时使用，handler 中调用会被拒绝；`kv`、`resources`、`secret`、`blob`、`timer`、`worker`、`net.*` 和 `ebpf.mapPut/mapDelete/mapClear` 这类有副作用的 API 只能在 handler 中使用。
 
 ## 控制面生命周期
 
-控制面不进入 TC/XDP 热路径。插件库由 worker 进程（`veer-plugin-worker`，嵌在 veer 二进制中，启动时从内存文件执行；`ps`/`top` 中进程名为 `veer-plugins`，命令行为 `veer-plugin-worker <分组>`，例如 `shared`、`dedicated:<插件 ID>`）加载；每个插件在 worker 中有一个实例，实例在 handler 调用之间保持状态，同一插件的主控制事件串行执行。Veer 主进程持有数据库、Secret、网络对象的所有权与变更日志以及 eBPF object：worker 不持有 Web Token、SQLite 句柄或 eBPF map FD；只读网络查询和 L2/UDP 收发由 worker 用自己的 socket 完成（见上文）。插件只能调用 manifest 已授权且 contract 中存在的方法。
+控制面不进入 TC/XDP 热路径。插件库由 worker 进程（`veer-plugin-worker`，嵌在 veer 二进制中，启动时从内存文件执行；`ps`/`top` 中进程名为 `veer-plugins`，命令行为 `veer-plugin-worker <分组>`，例如 `shared`、`dedicated:<插件 ID>`）加载；每个插件在 worker 中有一个实例，实例在 handler 调用之间保持状态，同一插件的主控制事件串行执行。Veer 主进程持有数据库、Secret、网络对象的所有权与变更日志以及 eBPF object：worker 不持有 Web Token 或 SQLite 句柄，eBPF map 只持有插件用 `ebpf.mapOpen` 打开、只用来查询的句柄；只读网络查询和 L2/UDP 收发由 worker 用自己的 socket 完成（见上文）。插件只能调用 manifest 已授权且 contract 中存在的方法。
 
 handler 收到一条消息：handler 名（`onReconcile`、`onResourceApply`、`onAction`、`onTimer`、`onEvent`、事件订阅声明的 handler 等）和上下文 JSON（`ctx.action`、`ctx.payload`、`ctx.resource`、`ctx.records`、`ctx.timer`、`ctx.event`/`ctx.events` 等）。插件不处理的 handler 返回 `Outcome::Unhandled`；返回值用于 `runtime_query` 动作、Worker 调用、升级 snapshot 和迁移结果。事件订阅的投递是批量的：一次最多 64 个事件放在 `ctx.events`，`ctx.event` 是其中最后一个，插件应按批处理以减少每事件开销。
 
 ### 进程与故障边界
 
 worker 与主进程之间是有界的长度前缀帧：限制单帧大小、64 层 JSON 深度、单事件 4096 次 host call 和 20 秒执行时间；JSON 数字按 IEEE double 传递，需要精确表达超过 2^53 的计数或标识时应使用十进制字符串。插件 panic 由 SDK 在 ABI 边界捕获并作为错误返回，实例随后重建；handler 超时、worker 崩溃或协议错误会结束该实例（共享 worker 中的插件被降到独立 worker），不会自动重放失败事件，后续事件按 250 ms 到 30 s 的指数退避重建实例。`runtime.isolation` 报告承载插件实例的 worker 进程（PID、RSS）、重启次数与退避状态。
+
+每个控制 handler 有独立的熔断：连续 5 次运行时故障后暂停 1 秒，之后每次翻倍、最长 1 分钟，同一时间只放一个恢复探测。只有运行时自身的故障计数：worker 崩溃或 panic、执行超时、帧或协议损坏。handler 正常运行后返回的错误（拒绝请求、上游不可达、外部 API 报错）说明运行时是好的，按完成的调用计，不会让这个 handler 或经它的其他调用被熔断。插件不必为了避免熔断而把业务错误包装成成功返回。熔断状态在 catalog 插件视图的 `runtime.control_health` 中可见。
 
 原生插件运行在宿主授予的 worker 进程中，没有进程内沙箱：manifest 的权限、`net_access`、`resource_access` 等约束经宿主的调用和 worker 代为执行的方法；worker 的这层检查用于防止插件误操作，不构成安全边界，库自身直接执行的系统调用不受它们限制。只安装来源可信、签名验证通过的插件包。
 
@@ -164,7 +166,7 @@ systemd 部署保留文件系统只读保护和私有临时目录。命名 netwo
 
 资源事务、插件包安装和实例热升级提供宿主可控制范围内的原子提交与失败回滚。普通 handler 内的 netlink 修改、eBPF map 写入、socket 写入、L2/UDP 发送和跨插件动作不能形成跨内核与外部对端的全局事务；插件必须使用幂等 reconcile、明确的 ownership 和补偿清理。handler 返回错误时仍会提交它已登记的 timer 变更；超时或实例退出则丢弃该未完成事件的 timer journal。插件在 handler 中写入自己 `runtime_apply` 资源并要求立即应用时，对应的 `onResourceApply` 在当前 handler 返回后执行。一轮 reconcile 中插件写过的资源会记入可回滚日志，这一轮提交或回滚之前，其他写入方写这些资源会得到 `plugin resource migration is pending`。宿主自己发起的 reconcile（失败后的重试、数据面自愈）与经 API 执行的动作、资源写入和启停互斥：后者等这一轮结束再执行，执行期间宿主推迟自己的 reconcile。插件包安装、批量安装和观察期回滚也先等正在进行的 reconcile 结束，再开启自己的资源迁移事务。
 
-Veer 每 2 秒在独立后台任务中检查插件源目录，重叠扫描会合并。文件身份、大小、mtime 和权限未变时复用内容 hash，每 30 秒重新计算完整内容指纹，因此保留大小和 mtime 的内容修改也会被发现。插件增删或 `plugin.json`、插件库、UI、eBPF object 变化只会设置 `update_available`，不会自动加载候选代码或重建数据面；显式开启 `plugins_remote_install_enabled` 后，WebUI 的“应用更新”或 `POST /api/plugins/reload` 会复制一份稳定候选快照，不使用扫描缓存，完成 manifest、库、UI 和 object 校验后再 reconcile。默认关闭远程安装时，请在本机更新文件并重启服务。校验或运行时切换失败会保留上一份已应用快照。
+Veer 用 inotify 监视插件源目录，目录有变化时最迟约 2 秒后在独立后台任务中检查（无法监视时每 2 秒检查一次），重叠扫描会合并。文件身份、大小、mtime 和权限未变时复用内容 hash，每 30 秒重新计算完整内容指纹，因此保留大小和 mtime 的内容修改也会被发现。插件增删或 `plugin.json`、插件库、UI、eBPF object 变化只会设置 `update_available`，不会自动加载候选代码或重建数据面；显式开启 `plugins_remote_install_enabled` 后，WebUI 的“应用更新”或 `POST /api/plugins/reload` 会复制一份稳定候选快照，不使用扫描缓存，完成 manifest、库、UI 和 object 校验后再 reconcile。默认关闭远程安装时，请在本机更新文件并重启服务。校验或运行时切换失败会保留上一份已应用快照。
 
 启动时同样先创建私有已应用快照；快照失败会保持外部控制面和数据面插件关闭，并在 catalog 中报告错误，绝不退回可变源目录直接执行。
 
@@ -181,6 +183,30 @@ Veer 每 2 秒在独立后台任务中检查插件源目录，重叠扫描会合
 切换时 Veer 会暂停该插件的新调用，排空在途请求，在旧实例调用 `onUpgradeSnapshot`，再在候选实例调用 `onUpgradeRestore`；全部成功后才原子替换实例所有权。失败会丢弃候选并继续使用旧实例。首次启动没有可交接的状态时不调用 restore。`ctx.upgrade` 包含 `protocol_version`、`phase`、`scope`、`worker_name`、`from_version`、`to_version`、`state`、`timers` 和 `sockets`。每个 snapshot 必须是 JSON 值且不超过 256 KiB。snapshot/restore 阶段只允许 `log.*`；KV、resource、blob、timer、worker、network、注册 API 与 eBPF map API 均被禁止，避免候选失败后留下外部副作用。实现 restore 后，宿主持有的 timer 会保持原 generation 和触发时间，socket 句柄会在候选仍声明相同 `net.tcp`/`net.udp` 权限及 `net_access` 时转移。普通 reconcile 会继续持有未变化 object 的现有私有 map；object 字节变化时，只有旧、新版本都声明相同 `state_maps policy=preserve`、`schema_version` 相同且 map spec 兼容的 map 才会复用原 FD。实例 snapshot 与 dataplane map 状态是两套独立契约，不能互相替代。
 
 声明 `worker` 权限后，`worker.call(name, handler, payload)` 同步调用、`worker.dispatch(name, handler, payload)` 异步投递一个 handler。原生插件的 `worker.call` 在主实例中执行；`worker.dispatch` 在该插件的另一个实例中执行，所以 HTTP 探测这类阻塞工作不会挡住主实例的事件队列。每个插件最多同时保留 256 个 worker 请求和 16 MiB worker payload，超限调用会立即失败；`worker.stats()` 返回当前值、峰值、拒绝次数和上限。
+
+### 服务线程（`veer_plugin::service`）
+
+自己承载流量的插件（例如 `dns_core` 的 DNS 服务）在插件实例里起一个服务线程，用自己的 socket 和事件循环收发，查询不等 handler、也不经过宿主。Rust SDK 的 `ServiceThread` 管这个线程的生命周期：`ServiceThread::spawn(name, host, wake, body)` 起线程；丢弃 `ServiceThread`、调用 `stop()` 或实例停用时请求停止并等待线程返回（最多 5 秒，超时则留下该线程并记一条错误日志）。
+
+- `wake` 是一个可在任意线程调用的函数，用来打断服务线程阻塞中的事件循环（`mio::Waker`、eventfd、条件变量等）；每条控制消息入队后和请求停止时都会调用它。
+- `body` 收到 `Inbox`：每次被唤醒后用 `try_recv()` 取完所有控制消息，`stopping()` 为真时返回。
+- `send(control)` 只投递；`request(timeout, |reply| Control::…(reply))` 投递一条带 `Reply` 的消息并等待服务线程 `reply.send(value)`，超时或服务已结束时返回错误。
+- 服务线程只能调用 `Host::log`（含 `info`/`warn`/`error` 等）、`Host::post` 和 `Host::monotonic_ns`；其他宿主方法只能在 handler 所在的线程调用。
+- `body` panic 或未被要求停止就返回时，SDK 用 `host.post` 给实例发一条 wake 消息（`MsgKind::Wake`），payload 为 `{"service": name, "event": "panicked" | "exited", "message": …}`，插件据此重启服务。请求停止后的返回不发消息。
+
+### worker 定时器（`timer.local`）
+
+宿主提供 `control.worker_timers.v1`（`plugin.host` 的 `available_features` 里有它）时，插件可以把只做本地工作的周期任务放进 worker：定时器在 worker 里计时，到期在插件实例上调用 `onLocalTimer`，不经过宿主，也不唤醒宿主进程。没有这个 feature 的宿主上应退回 `timer.*`；插件不应把它写进 `compatibility.features`，否则旧宿主会拒绝加载。
+
+- `timer.local.setTimeout(name, delayMs, payload)`、`timer.local.setInterval(name, delayMs, payload)`、`timer.local.clear(name)`、`timer.local.list()`：需要 `timer` 权限，任何 handler 都能调用（由 worker 执行）。名字只能用字母、数字、`_`、`.`、`-`，最长 64 字节；间隔 10 ms 到 24 小时；payload 不超过 16 KiB；每个实例最多 32 个，同名再设会替换。
+- 到期时 handler 名为 `onLocalTimer`，`ctx.timer` 含 `name`、`kind`（`timeout`/`interval`）、`delay_ms`、`payload`、`fired_at`（Unix 毫秒）和 `local: true`。它与宿主投递的消息在同一个实例线程上串行执行，最长 5 秒；一次唤醒最多执行 8 个到期定时器，然后先处理宿主消息。
+- `onLocalTimer` 里只能调用 worker 自己执行的方法（`worker_methods`）以及 `log.*`、`host.post`；其他方法返回 `VEER_EPERM`。需要宿主的工作用 `host.post(payload)` 交给实例，随后在 `onWake` 里（`ctx.payload`）继续。
+- `ebpf.mapOpen(object, map)`：需要 `ebpf.map_read`，只能在宿主投递的 handler 里调用。宿主把该 map 的描述符随调用结果交给 worker，返回 `{object, map, type, key_size, value_size, max_entries, per_cpu}`；每个实例最多 16 个，同一 map 再打开会替换。此后 `onLocalTimer` 里的 `ebpf.mapGet(object, map, keyHex)`、`ebpf.mapGetPerCPU(...)` 由 worker 直接查询，结果和错误与宿主一致；在其他 handler 里这两个方法仍经宿主。句柄指向打开时的 map：object 重新加载（插件 reconcile、数据面重建）后要重新打开，例如在 `onReconcile` 里。
+- 与 `timer.*` 的区别：worker 定时器不出现在 `timer.list` 里，不进入 handler 的 timer journal（设置和清除立即生效，handler 失败也不撤销），升级时不交接，worker 或实例重启后消失。插件应在 `onReconcile`、`onUpgradeRestore` 或第一次需要时重新设置。`onLocalTimer` 返回 `Outcome::Unhandled` 时该定时器被清除并记一条警告；返回错误只记日志，定时器保留。
+
+Rust SDK 的 `Host` 提供 `timer_local_set_interval`、`timer_local_set_timeout`、`timer_local_clear`、`timer_local_list` 和 `ebpf_map_open`。测试里 `Harness::fire_local_timer(name)` 以 `onLocalTimer` 触发 worker 定时器（期间只放行 worker 方法），`Harness::deliver_posts()` 把 `host.post` 的内容作为 `onWake` 投递，`FakeHost::local_timers()`、`open_maps()` 用于断言。pppoe_client 的 LCP 保活就是这样做的：会话健康、没有记录要写时，保活只在 worker 里发 echo、读隧道计数；echo 失败、要计次或要刷新记录时才交给宿主。
+
+插件库自己打开的 socket 不经过宿主的 `net_access` 检查；manifest 里的 `net.udp`、`net.tcp` 声明用于让权限摘要如实显示。带服务线程的插件应声明 `"worker": "dedicated"`，这样服务线程不与其他插件共用 worker 进程，宿主热重启时随该 worker 一起重启。独立 worker 在插件仍启用时结束（被杀、崩溃，或因 handler 超时等被宿主停掉）后，宿主不等下一次 handler 调用：约 250 ms 后启动新的 worker 和实例并运行插件的 reconcile，插件在 `onReconcile` 里重新起服务线程（见上文 `control.worker`）。
 
 ### 测试
 
@@ -234,6 +260,31 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 
 较大数据使用 `begin -> write -> commit`，每个 write 必须给出连续 offset，单块最大 1 MiB；可在 begin 声明 `expected_bytes` 和 `sha256`，commit 不匹配时不会替换旧对象。另有 `abort/stat/list/delete`。每插件最多 8 个、全局最多 64 个在途 upload，临时字节也受独立配额；禁用、冷替换、进程退出和 generation 切换会中止未提交 upload，已提交 Blob 保留。Blob 以 `0600` 明文存储，不应用来替代会自动加密和脱敏的 `secret` API。该能力对应 `control.blobs.v1`。
 
+### 文件区（`control.files`）
+
+规则集、地理数据库、要导入的程序包这类由用户上传、可能有几百 MiB 的文件放在文件区，不经过 action JSON、Base64 或 Blob。插件在 manifest 的 `control.files` 里声明区域，并申请 `files` 权限；对应 feature `control.files.v1`（SDK 契约 35）：
+
+```json
+"permissions": ["files"],
+"control": {"files": [{
+  "area": "rulesets",
+  "description": "Rule sets and geodata",
+  "max_bytes": 134217728,
+  "max_files": 128,
+  "extensions": [".srs", ".mrs", ".dat"],
+  "verify_action": "file_verify",
+  "ui": ["list", "get", "put", "delete"]
+}]}
+```
+
+- `area` 为 `^[a-z0-9][a-z0-9_-]{0,31}$`，每插件最多 16 个。`max_bytes` 是单文件上限，`max_files` 为 1–4096，`extensions` 最多 16 个后缀，省略时不限。文件名是一段 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，没有子目录。
+- 数据流式写进 `<plugins_dir>.veer-state/files/<plugin>/`：边写边算 SHA-256，按摘要存成不可变对象，再原子替换名字指向的记录，所以同名替换提交前旧文件照常可读。SQLite 里没有这些数据。同时进行的上传每插件最多 4 个、全局最多 16 个。
+- 宿主只检查身份、只读模式、名字、区域声明的大小、个数和后缀，以及管理员在 `config.json` 设的兜底配额 `plugins_resource_limits.plugin_file_mb`（默认 4096）和 `global_file_mb`（默认 16384）。文件内容能不能用由插件判断：声明了 `verify_action` 时，宿主在提交写入或删除前以 `runtime_query` 方式调用这个动作，载荷为 `{"op":"put","area","name","bytes","sha256","upload","replaces"}` 或 `{"op":"delete","area","name","bytes","sha256"}`。返回 `{"accept": false, "error": "..."}` 时拒绝，HTTP 应答 `422`、`code=plugin_file_rejected`，`error` 原样是插件给的原因；动作本身失败也按拒绝处理。校验时用 `files.read({upload, offset, max_bytes})` 读还没提交的数据。
+- 控制面方法：`files.list({area})`、`files.stat({area, name})`（不存在时为 null）、`files.read({area, name | upload, offset, max_bytes, encoding})`（每次最多 1 MiB；`encoding` 为 `hex`（默认，返回 `payload_hex`）或 `text`）、`files.put({area, name, payload_hex | text})`（最多 8 MiB；插件自己写的文件不经过 `verify_action`，内容由插件写入前自己检查）、`files.delete({area, name})`。文件信息为 `{area, name, bytes, sha256, updated_at}`。
+- 大文件不必经过插件：`process.binaryInstall` 的 `file: "<area>/<name>"` 直接从文件区安装程序，`process.start` 的 `files` 把文件复制进进程的工作目录（见下文 `process.start` 的 `work_dir` 说明）。
+- `ui` 决定插件自己的页面能用哪些方法，页面通过 `VeerPluginHost.files` 上传、读取和删除（见“WebUI 和插件通信”）；HTTP 接口见 [API.md](API.md) 的“插件文件区”。
+- 文件区进入 `veer plugin backup/restore`（不含进行中的上传），清除数据的卸载会删除它。
+
 资源的 `methods` 控制 HTTP/UI 可访问能力：
 
 ```json
@@ -266,11 +317,31 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 - `runtime_apply`：触发资源级运行时应用，进入插件的 `onResourceApply` handler 或宿主 runtime update。
 - 动作可使用 `runtime_query`：执行 `onAction` handler 并把 JSON 返回值放进 HTTP 响应的 `result`，不写 action runtime status、不触发 core 重分发，适合流量、链路和设备状态快照。返回值最大 64 KiB。
 
+#### 只读模式
+
+宿主开启[只读模式](API.md#只读模式)（`veer readonly on`）后，面板和经网络的 API 不能修改宿主的任何东西；插件自己的数据和行为由插件决定，宿主只传状态：
+
+- `onAction` 的 `ctx.request` 是 `{"source": "api" | "cli" | "internal", "read_only": bool}`：`api` 来自面板或 API 客户端，`cli` 来自主机上的 `veer` 命令，`internal` 来自 daemon 或其他插件。`read_only` 为 `true` 时插件不应做任何修改。Rust SDK 用 `msg.request_source()`、`msg.request_read_only()` 读取。
+- 只读时宿主照常执行 `runtime_query` 动作（带 `read_only: true`）；`runtime_apply` 动作默认返回 `423`，不进入插件。动作声明 `"read_only": "plugin"` 后宿主照常转给插件，由插件判断，适合“改的是外部系统或只是触发一次探测”的动作。`read_only: "plugin"` 只能用于 `runtime_apply`。
+- 插件资源的增删改（`/api/plugins/<id>/resources/...`）是宿主写操作，只读时返回 `423`。
+- 插件页面：`VeerPluginHost.readOnly` 为当前状态，`VeerPluginHost.onReadOnlyChange(cb)` 在切换时回调；只读时应禁用编辑控件。动作清单（`VeerPluginHost.actions`）带有每个动作的 `read_only`。
+- 插件后台（自带服务线程、定时任务等不经过动作的逻辑）：`plugin.host()` 的 `read_only` 是当前状态（与面板看到的一致，暂停期间为 `false`），`read_only_paused_until` 是 `veer readonly off --for` 暂停结束的 Unix 秒数（没有暂停为 `0`）。状态变化时宿主向所有插件投递系统事件 `readonly.changed`（`{"read_only": bool, "paused_until": int}`），不需要额外权限，只要 `event` 权限订阅：`veer readonly on/off`、暂停开始和到期都会投递，同一状态重复写入不投递；状态文件无法信任时按只读投递。宿主在插件启动前就已读入状态，启动时直接读 `plugin.host()`，之后跟事件即可（feature `control.read_only_events.v1`，SDK 契约 32；事件依赖 Linux inotify）。
+
+```json
+"actions": [{"id": "probe", "runtime_update": "runtime_apply", "read_only": "plugin"}]
+```
+
+对应 feature 为 `control.read_only.v1`，SDK 契约版本 22。
+
+自带插件的做法：页面在只读时禁用会修改东西的按钮（保存、应用、拆除、拨号/断开、探测、删除、内核安装与切换等，以及只用来新建的按钮），提示里写明用 `veer readonly off` 关闭只读；加载、刷新、查看详情、日志和翻页照常可用，表单仍可编辑但不能保存。以下动作声明了 `"read_only": "plugin"`，只读时照常执行：PPPoE Client 的 `debug_stats`（读隧道计数，写一条诊断记录）、Router Wizard 的 `refresh_status`（刷新状态快照，不改网络）、VPN 插件的 `health_check`（发起一次路径探测）和 `core_api_call`（经核心控制 API 测速；切换节点、断开连接仍被插件拒绝）；它的 `core_check`（用已安装的核心检查配置，不改运行中的出口）是 runtime_query，本来就不受只读限制。注意 HTTP 动作接口只为 runtime_query 动作回传插件的 `result`，runtime_apply 动作只回 `status` 与 `runtime_status`：界面要读结果的动作声明为 query，apply 之后需要的状态由界面另行查询。防火墙的“确认”只读时同样被拒，若开启只读时正有一套规则等待确认，到期后按设计恢复上一次确认的规则。
+
+不要把 `control.read_only.v1` 写进 `compatibility.features`，除非插件离开只读模式就会做错事：没有这个 feature 的旧宿主也没有只读模式，`ctx.request` 里没有 `read_only`（Rust SDK 读出 `false`），插件照常运行；写进去之后旧宿主拒绝加载。旧宿主注册动作时也拒绝不认识的字段，所以动作的 `read_only` 要放在 `"when": {"feature": "control.read_only.v1"}` 的一项里，另写一项同 id、不带 `read_only` 的 `"when": {"not_feature": "control.read_only.v1"}`（PPPoE Client 的 `debug_stats` 就是这样）。五个 stable 自带插件因此不要求它，回退到 v0.6.1 时 `deploy.sh` 保留的新版插件仍能运行。
+
 需要复用核心网络能力时，使用约定资源而不是直接修改 Veer 全局配置表：`forward_rule_plans` 编排端口转发，`egress_nat_plans` 编排 Egress NAT，`dhcpv4_plans` 在已有 LAN bridge 上启用 DHCPv4，`ipv6_assignment_plans` 编排 IPv6 路由、网关地址、RA 与 DHCPv6。这些记录只生成带稳定负数 ID 的 synthetic runtime，不复制到核心业务表；插件禁用或记录失活后会随下一次 runtime apply 撤销。
 
 `egress_nat_plans` 与手工出向 NAT、托管网络自动 NAT 统一按接口范围和协议编排：`parent_interface` 不带 `child_interface` 时提供默认出口；指定子接口的启用规则覆盖该子接口上相交的协议，其余子接口和协议继续使用默认出口。同一范围上的协议重叠仍视为冲突。覆盖规则暂时缺少接口或出口、或运行失败时，不会自动恢复父接口默认出口；只有禁用或删除覆盖规则才恢复继承。接口增删会重新计算实际子集，所有子接口及协议均已覆盖的默认规则显示为 `overridden`。
 
-`dhcpv4_plans` 支持 `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`。固定租约写在同一 plan 内：
+`dhcpv4_plans` 支持 `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`。`dns_servers`（这里和 `ipv6_assignment_plans` 里的）去重后按给出的顺序下发，最多 8 个；终端通常先问第一个。固定租约写在同一 plan 内：
 
 ```rust
 host.call("resources.set", json!(["dhcpv4_plans", "lan0", {
@@ -455,7 +526,7 @@ for op in js::array(&host.call("operations.list", json!([{"resumable": true, "li
 
 插件只能通过 `events.deadLetters()` 查看自己的死信，通过 `events.retry(deliveryId)` 把 dead 状态恢复为 pending，或通过 `events.discard(deliveryId)` 明确丢弃；不能删除仍在等待投递的 pending 事件。管理员可在插件管理页统一筛选、重试和确认丢弃所有插件死信，也可使用 `/api/plugin-event-dead-letters` 系列接口。重试复用原 `delivery_id`、payload 和幂等上下文，不会重新发布或生成第二条事件；handler 仍应使用 `ctx.event.delivery_id` 实现下游幂等。所有管理员变更都会写入插件审计日志。
 
-运行时同时校验 topic 命名空间和真实发布来源，不能通过伪造 `plugin.<其他插件>.*` 绕过授权。系统事件包括 `net.link`、`net.addr`、`net.neigh`、`net.route`、`net.rule`、`net.offload`、`process.state`、`resource.changed` 和 `plugin.lifecycle`。网络事件要求 `net.admin` 以及对应接口的 `net_access: link.read`；多路径路由只有在全部相关接口均获授权且接口解析完整时才会投递。`net.rule` 是策略规则的增删（payload 含 `operation`、`family`、`table`、`priority`、`action`，规则带入出接口时另含 `iif`/`oif`），授权与写规则一致：带接口的规则要求对这些接口有 `rule.write`，不带接口的要求任一 `rule.write`。`net.offload` 是设备 offload 功能的变化（`interface`、`ifindex`），无论变化来自 ethtool、ioctl 还是宿主自己；它依赖内核的 ethtool netlink（Linux 5.6 起），更早的内核不会投递。两者对应 feature `control.net_policy_events.v1`。`process.state` 在插件托管进程进入新状态时投递给启动它的插件（`id`、`state`、`pid`、`starts`、`exit_code`、`started_at`），状态包括 `exited`、`backoff`、`running`、`stopped` 和 `failed`，对应 feature `control.process_events.v1`。订阅前可用 `plugin.host().available_features` 判断宿主是否提供；旧宿主会拒绝未知的系统 topic。网络事件可能丢失时（netlink 订阅中断后重新订阅、规则或 offload 监听的缓冲区溢出、订阅队列满了丢弃了网络事件、网络订阅刚启动而错过了此前的变化），宿主会在 `net.link`（订阅具体 net topic 时为该 topic）上投递 `{"operation":"resync","reason":...}`。它不带接口名，投递给所有具备 `net.admin` 的网络订阅；收到后应按内核当前状态全量核对，而不是只处理某个接口。
+运行时同时校验 topic 命名空间和真实发布来源，不能通过伪造 `plugin.<其他插件>.*` 绕过授权。系统事件包括 `net.link`、`net.addr`、`net.neigh`、`net.route`、`net.rule`、`net.offload`、`process.state`、`resource.changed`、`plugin.lifecycle` 和 `readonly.changed`（见[只读模式](#只读模式)）。网络事件要求 `net.admin` 以及对应接口的 `net_access: link.read`；多路径路由只有在全部相关接口均获授权且接口解析完整时才会投递。`net.rule` 是策略规则的增删（payload 含 `operation`、`family`、`table`、`priority`、`action`，规则带入出接口时另含 `iif`/`oif`），授权与写规则一致：带接口的规则要求对这些接口有 `rule.write`，不带接口的要求任一 `rule.write`。`net.offload` 是设备 offload 功能的变化（`interface`、`ifindex`），无论变化来自 ethtool、ioctl 还是宿主自己；它依赖内核的 ethtool netlink（Linux 5.6 起），更早的内核不会投递。两者对应 feature `control.net_policy_events.v1`。`process.state` 在插件托管进程进入新状态时投递给启动它的插件（`id`、`state`、`pid`、`starts`、`exit_code`、`started_at`），状态包括 `exited`、`backoff`、`running`、`stopped` 和 `failed`，对应 feature `control.process_events.v1`。订阅前可用 `plugin.host().available_features` 判断宿主是否提供；旧宿主会拒绝未知的系统 topic。网络事件可能丢失时（netlink 订阅中断后重新订阅、规则或 offload 监听的缓冲区溢出、订阅队列满了丢弃了网络事件、网络订阅刚启动而错过了此前的变化），宿主会在 `net.link`（订阅具体 net topic 时为该 topic）上投递 `{"operation":"resync","reason":...}`。它不带接口名，投递给所有具备 `net.admin` 的网络订阅；收到后应按内核当前状态全量核对，而不是只处理某个接口。
 
 ## WebUI 和插件通信
 
@@ -503,7 +574,7 @@ WebUI 通信链路如下：
 Promise.all([
   VeerPluginHost.assets.style("assets/plugin.css"),
   VeerPluginHost.assets.script("assets/plugin.js")
-]).catch(VeerPluginHost.toastError);
+]).catch(VeerPluginHost.notifyError);
 </script>
 ```
 
@@ -518,9 +589,9 @@ async function saveProfile() {
   const host = window.VeerPluginHost;
   try {
     await host.data.upsert("profiles", "default", { enabled: true }, { enabled: true });
-    host.toast("Saved");
+    host.notify("Saved", 4000, "success");
   } catch (error) {
-    host.toastError(error);
+    host.notifyError(error);
   }
 }
 </script>
@@ -528,7 +599,7 @@ async function saveProfile() {
 
 插件 UI 使用 TypeScript 或 `// @ts-check` 时可引用 `sdk/plugin/webui.d.ts`，其中包含 `window.VeerPluginHost`、RPC 错误、record picker 和 collection editor 类型。
 
-宿主注入的基础样式（`internal/app/web/js/plugins.js` 的 `pluginHostComponentCSS()`）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
+宿主注入的基础样式（`internal/app/web/js/plugins.js` 的 `pluginHostComponentCSS()`）同时给出页面骨架：顶部说明、KPI 条（发丝线分隔，不画卡片）、卡片标题与页脚操作栏、复选框、空状态、`.veer-route` / `.veer-port` 跳线，以及 680px 以下把 `.veer-table` 每行堆叠成卡片（`host.table()` 给单元格加 `data-label`；自建表格可给状态、操作单元格加 `veer-cell-status`、`veer-cell-actions`）。表格单元格默认不换行、表格在容器里横向滚动；报错、说明这类长文本单元格加 `veer-cell-wrap`（`host.classes.cellWrap`）就在格内折行。地址、端口、接口名和 MAC 的输入框与文字加 `veer-mono`。插件页面只写自己特有的样式；在较旧的宿主上这些骨架样式缺失，页面仍可用，只是排版回到旧样式。
 
 可用 helper：
 
@@ -545,18 +616,52 @@ async function saveProfile() {
 - `VeerPluginHost.plugins.resources.get(plugin, resource, key)`
 - `VeerPluginHost.assets.text/json/style/script/dataURL`
 - `VeerPluginHost.action(action, payload)`
-- `VeerPluginHost.toast(message)`
-- `VeerPluginHost.toastError(error)`
 - `VeerPluginHost.notify(message, timeout?, tone?)`
 - `VeerPluginHost.notifyError(error, timeout?)`
 - `VeerPluginHost.headerActions(buttons)`
 - `VeerPluginHost.errorText(error)`
 - `VeerPluginHost.confirm({title, message, confirmText, cancelText, danger})`
 - `VeerPluginHost.requestResize()`
+- `VeerPluginHost.tip(text)`
+- `VeerPluginHost.notice(content, {tone, key, dismissible, remember, className, onClose})`
+- `VeerPluginHost.scrollIntoView(element, {block})`
 
-新页面优先使用 `notify` / `notifyError`，通知由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。旧 `toast` / `toastError` 仍返回 iframe 内的元素，兼容已有插件。
+`notify` / `notifyError` 是宿主通知，由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。`toast` / `toastError` 已废弃：它们在 iframe 里自己画提示，只为兼容旧插件保留，新代码和内置插件都不再使用。
 
-`headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用和隐藏状态自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
+反馈放在哪里（与宿主页面一致）：
+
+- 宿主通知（`notify` / `notifyError`）：一次操作的结果或失败，例如保存、刷新、删除、某个按钮点了之后出错。通知自动消失。
+- 页面横幅或卡片错误区（`notice`）：只放持续存在的异常或待处理状态，例如整页或某个列表加载失败（带重试按钮）、卡片上持续的运行错误、待确认的回滚倒计时、只读模式说明。状态解除后横幅消失。
+- 字段下方：只放表单字段的校验错误。
+
+同一件事只用一种方式提示，不要既弹通知又出横幅；插件不要自己画浮层通知。插件返回的错误以 `[code] ` 开头时，宿主可能再包一层前缀（如 `control handler onAction failed: [sub_fetch_failed] ...`），页面应在整段文字里找 `[code]`，显示该错误码的说明和处理建议，原文作为补充信息。
+
+后台刷新与正在用的控件：宿主每 5 秒的刷新在有人用控件时暂停——宿主自己的输入框、下拉框、行内菜单、主题菜单、命令面板、浮层和各个弹窗打开时，刷新不开始，已发出的刷新也等它们关掉再把结果画上去；插件标签页的刷新只更新页头状态，不重新激活标签页，也不重载页面。宿主看不到插件页面内部，所以插件页面会在状态变化时告诉宿主自己“正在用”：焦点在下拉框、多行文本、可编辑区或文字类输入框上，或者页面里有 `dialog[open]`、未隐藏的 `[role="menu"]` / `[role="listbox"]`、`aria-expanded="true"` 的 `[aria-haspopup]` 按钮。焦点在这个插件页面上且它报告“正在用”时，宿主刷新同样暂停。插件自己的定时刷新不要重建正在用的控件：只更新状态文字，表单、下拉框和折叠框的展开状态保持原样（自带插件都按这个做）。自己画的弹出菜单请用上面的 `role` 或 `aria-haspopup`/`aria-expanded` 标出来，关闭时设 `hidden`。
+
+折叠框（`<details>`）：宿主给出默认样式——上方一条细线、44 px 高的标题行和箭头、展开后底部 16 px——全部写在 `:where()` 里，权重为零，插件给自己的折叠框写的任何规则（类名或标签选择器）都优先。只有上方细线的折叠框不需要左右内边距；插件自己加了整圈边框的折叠框要同时给出四边内边距（例如 `padding: 2px 16px`、展开后 `padding-bottom: 16px`），让标题文字和里面的控件离边框至少 8 px。`plugin_pages.spec.js` 的布局检查会量这个距离。
+
+`tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
+
+`notice(content, options)` 返回一条轻量提示：页面自身的底色、细边框和次要文字色，语气只由行首的小圆点表示（`tone` 为 `warn`（默认）、`danger`、`info` 或 `ok`），两种主题下都和页面融为一体；`danger` 的角色是 `alert`，其余是 `status`。`content` 可以是文字、节点或它们的数组。右侧有一个画出来的关闭按钮（名称随语言切换），点击后隐藏提示并调用 `onClose`；默认记住关闭（按 `key` 和提示文字），同一页面重绘出同样的提示时保持隐藏，换了文字会再次出现。需要用户做决定的提示（例如带确认按钮的倒计时）传 `dismissible: false`；一次性的操作错误传 `remember: false` 或在 `onClose` 里清掉错误。提示文字写给用户看：说明状态和下一步，不要直接露出内部配置字段名。旧宿主没有这个方法，插件应先判断再调用（例如退回带类名的 `<p>`）。
+
+iframe 的高度跟随内容（最高 20000 px，更长的页面在框内滚动），页面自己通常不滚动，元素的 `scrollIntoView()` 带不动外层页面。`scrollIntoView(element, {block})` 先同步一次高度，再请宿主滚动面板，以最小距离让该元素露出在顶栏下方；元素比可视区高或 `block: "start"` 时对齐顶部；页面超过高度上限时先在框内把元素滚到可见处。只有当前可见的插件页面会滚动。这两个方法在旧宿主上不存在，插件应先判断再调用（例如退回带 `title` 的“?”和元素自身的 `scrollIntoView`）。
+
+`headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用、隐藏状态和提示（`title`，最多 300 字符）自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
+
+#### 文件区（`VeerPluginHost.files`）
+
+manifest 区域的 `ui` 授予页面 `list/get/put/delete`。`files.areas` 列出页面可用的区域（`area/description/max_bytes/max_files/extensions/verified/methods`）。数据以 Blob 从页面直接流式上传给宿主，不做 JSON 或 Base64 编码，也不占用页面 RPC 的载荷上限：
+
+```js
+const area = await VeerPluginHost.files.list('rulesets');      // {..., bytes, files: [{name, bytes, sha256, updated_at}]}
+await VeerPluginHost.files.put('rulesets', 'cn.srs', input.files[0], {
+  onProgress: ({loaded, total}) => { bar.value = total ? loaded / total : 0; }
+});
+const {text} = await VeerPluginHost.files.text('rulesets', 'mine.json');  // 文本最多 8 MiB
+await VeerPluginHost.files.remove('rulesets', 'old.srs');
+```
+
+`put` 接受 `File`、`Blob`、`ArrayBuffer` 或字符串，可带 `sha256`（宿主比对），120 秒没有进展时失败。插件的校验动作拒绝时，Promise 以插件给出的原因拒绝。`get` 返回 `{blob, sha256, bytes}`，`download` 让浏览器保存文件。只读模式下 `put` 和 `remove` 返回 `423`。
 
 #### 深链跳转（`ui.navigate`）
 
@@ -580,6 +685,8 @@ VeerPluginHost.onNavigate(function (params) { /* 被别的页面带参数打开 
 - 只有当前可见的插件页面可以发起跳转，每个 iframe 每秒最多一次；跳转不开放宿主 URL、DOM 或认证信息。
 
 对应 feature 为 `ui.navigate.v1`。
+
+只读模式下页面可读 `VeerPluginHost.readOnly`、用 `VeerPluginHost.onReadOnlyChange(function (readOnly) {})` 跟随切换，见上文“只读模式”。
 
 #### 首页总览小组件（`ui.dashboard_widgets`）
 
@@ -622,7 +729,7 @@ const messages = {
 };
 
 const button = F.button(F.t(messages, "save"), async function () {
-  F.toast(F.t(messages, "saved", { name: "default" }));
+  F.notify(F.t(messages, "saved", { name: "default" }), 4000, "success");
 });
 
 F.onLocaleChange(function () {
@@ -643,6 +750,7 @@ F.onLocaleChange(function () {
 - 真实接口只出现在边界：例如 `eth1` 是 TC attach 点，`br-lan` 是 LAN ingress 点。
 - `pipeline.node()` / `plugin.virtualInterface()` 只描述逻辑节点或能力，不会创建系统网卡，也没有 ifindex。
 - `pipeline.attach({ interfaces: [...] })` 同时定义 dispatcher 挂载目标和该 Hook 的执行白名单；即使其他规则或插件也让 dispatcher 挂在同一组接口上，该 Hook 也不会在声明范围外执行。它不会把 vtap 落成 netdev。
+- 入口挂了 TC 插件 Hook 的接口默认不使用连接缓存，Hook 看到进来的每个包。只按新连接做决定的 `pre_forward` Hook 可以声明 `flow_cache: "new_flows"`，不再让缓存关闭，见下文“只看新连接的 Hook（`flow_cache`）”。
 - 动态 TC/XDP 适配器可设置 `binding_required: true`，并在 `compatibility.features` 声明 `dataplane.hook_bindings.v1`。此时必须声明 `hook_bindings` 资源并提供启用、含有效非空 `interfaces` 的对应 Hook 记录才能挂载；记录缺失、禁用、损坏或读取失败时不挂载，不回退到全局或静态 `interfaces`。未设置此标记的 Hook 保持原有语义。
 - `vtolocal` 使用单个 dummy 接入 Linux 协议栈；`wan_core` 的 direct 模式使用 dummy，`segmented_veth` 创建 local/pipeline veth 对，`direct_gro` 使用 helper 提供的单个 `veerwan`。它们都是显式 L3/分段边界，不是逻辑 veer 节点。
 
@@ -791,15 +899,15 @@ int tc_steer(struct __sk_buff *skb)
 
 - 声明了 `policy` 的 Hook 在当前接口、当前方向的链里时，core 在进链前清零策略记录，在固定位置读取一次：forward 方向在 `pre_forward` 链结束后、查规则前读取，reply 方向在 `post_reply` 链结束后、回包改写前读取。reply 方向只有进入回包 core 的包（命中 flow 的回包）会被读取和记账，没进入回包 core 的包写的分组被丢弃。没有这类 Hook 的接口和插件链不增加 lookup，没有插件链的接口路径不变。
 - `egress` 只能声明在 `pre_forward`（forward 方向、`priority < 1000`、不是 `after_apply`）。`accounting` 可以声明在 `pre_forward`、`pre_reply` 和 `post_reply`，分别计入 forward 和 reply 计数。写了未声明的字段，或写在不会被读取的 stage 上，core 都会忽略。`post_reply` Hook 能从 `tc_plugin_ctx_v4/v6` 读到回包对应的 LAN 客户端地址，按客户端分组记回程流量时应挂在这里。
-- 出口选择只作用于命中 Egress NAT 的 IPv4 包。端口转发、透明规则、发往本机或本地网络的包，以及没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
-- 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
+- 出口选择作用于命中 Egress NAT 的 IPv4 包，以及选中了 IPv6 路由模式目标的 IPv6 包（见下文“IPv6 路由模式”）。端口转发、透明规则、发往本机或本地网络的包，以及其余没有命中规则的包，都忽略 `egress_id`。NAT 类型（对称或 Full Cone）和 LAN 侧检查仍取自命中的 Egress NAT；出口目标提供出口网卡、源地址、L2 下一跳和规则 ID。
+- 默认只在新 flow 的首包生效。已建立的 flow 固定在建立时的出口，后续包改选不影响它：flow 记录的规则 ID 就是出口目标的规则 ID，core 按它找回出口。flags 带 `VEER_POLICY_F_REBIND` 时，本包的选择也作用于已建立的 flow。若出口不同，core 删除该 flow 的去程条目并丢弃本包，下一个包按新出口建 flow；这与 Egress NAT 规则变更时的处理相同。Hook 声明了 `flow_cache: "new_flows"` 时，已建立 flow 的包大多直接从连接缓存发出、不经过 Hook，REBIND 在这个 flow 下一个经过 Hook 的包上生效，通常在 1 秒之内。已建立的长连接要立即换出口或断开，用下文的 flow 驱逐。
 - fail-closed：选中的出口不存在（未声明、已禁用、已删除）或已失效（出口网卡消失、没有 IPv4 地址）时，core 丢包；已建立在该出口上的 flow 同样丢包，不会回落到默认 WAN。
 - 复用：NAT 端口分配、共享端口与 TIME_WAIT 游标、flow cache、按规则 ID 的流量统计、热重启继承都与普通 Egress NAT 相同。出口目标的规则 ID 固定为 `0xFFFF0000 | egress_id`，这段编号不会分配给其他规则；出口内容不变时 revision 也不变，热重启和升级都不打断这些 flow。
-- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
+- 记账：`tc_policy_accounting_v1` 是 1024 项的 per-CPU 数组，每个分组记 forward/reply 的包数和字节数（字节为 TC 看到的 `skb->len`）。计数只增不减；守护进程重启（含热重启）后从 0 开始，读取方遇到计数变小时按重置处理。分组编号是全机共享的命名空间，多个插件共用时应约定编号。内置插件的约定：vpn_core 占用出口目标 64000..64999（64000 + 出口 slot，64999 从不声明，用来让缺失出口的规则 fail-closed）和记账分组 768..1023；multiwan 占用出口目标 63000..63999（63000 + 线路 slot，63999 从不声明，用作黑洞）。其他插件应避开这些号段。flow 结构不记录分组，所以回程记账由 reply 方向的 Hook 自己分类，不依赖 flow。
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
-对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.accounting.v1`。
+对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.egress_targets.ipv6_nptv6.v1`（IPv6 前缀转换）、`dataplane.accounting.v1`。
 
 #### 出口目标：`egress_target_plans`
 
@@ -811,6 +919,7 @@ int tc_steer(struct __sk_buff *skb)
 
 - `egress_id` 取 `1..65535`，全机唯一。重复时按插件 ID、记录 key 排序，先出现的生效，其余记录报错并跳过。
 - `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
+- `ipv6` 可选：`{"mode": "route"}` 让选中该目标的 IPv6 包也从这个出口离开（见下文“IPv6 路由模式”）；`{"mode": "nptv6", "lan_prefix": …, "prefix": …}` 在此基础上把 LAN 前缀换成线路的前缀（见下文“IPv6 前缀转换（NPTv6）”）；省略或 `{"mode": "off"}` 时目标只作用于 IPv4。
 - 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
 - 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
 - 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。这些 flow 的 LAN 主机发出的 ICMP 差错（端口不可达等）同样丢弃，不会经内核默认路由发出。
@@ -818,6 +927,85 @@ int tc_steer(struct __sk_buff *skb)
 - 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。
 
 一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。
+
+#### IPv6 路由模式
+
+Veer 没有 IPv6 Egress NAT，LAN 发往公网的 IPv6 包由内核路由。出口目标默认不影响它们。记录带 `"ipv6": {"mode": "route"}` 时，选中该目标的 IPv6 包从目标的出口离开，地址不变：
+
+```json
+{"egress_id": 2, "out_interface": "tun-exit", "ipv6": {"mode": "route"}}
+```
+
+适合代理核心的 TUN 出口，以及 LAN 使用该线路自己前缀的运营商线路。多条运营商线路共用一个 LAN 前缀时，从非本线路发出的包会被运营商的源地址过滤丢弃，需要地址改写（见 [EGRESS-IPV6.md](EGRESS-IPV6.md)）。
+
+- 转发由内核完成：core 只给选中目标的 IPv6 包打防火墙标记 `0x76650000 | egress_id`，内核按目标自己的路由表（编号 `0x76650000 + egress_id`）转发。下一跳、邻居解析、MTU 和 Packet Too Big 都与普通路由相同。宿主管理两组 IPv6 策略规则：优先级 5200 的一条共用规则让带标记的包先用 main 表中比默认路由更具体的路由（`suppress_prefixlength 0`），所以发往本机、LAN、直连网段和 main 表里具体路由的包不受影响；优先级 5201 每个目标一条，指向它的路由表。这些规则都排在 wan_core 的 IPv6 规则之前。标记的高 16 位 `0x7665` 和这段表号归宿主所有，插件不要使用。
+- 下一跳：目标表里的默认路由照搬出口网卡上现有的 IPv6 默认路由（在所有路由表里找，包括 wan_core 分段模式的会话表；metric 最小的优先，相同时 main 表优先）。没有邻居的出口（TUN、PPP、关闭 ARP 的网卡）没有默认路由时直接走 `default dev <出口>`。
+- fail-closed：目标表始终有一条 `unreachable` 默认路由。出口网卡不存在、未启用、断开，或出口上找不到 IPv6 默认路由时，选中这个目标的包被内核以 ICMPv6 不可达拒绝，不会回落到默认线路。出口断开时内核立即删掉表里的路由，不用等宿主刷新。
+- 只对声明了路由模式的目标生效：IPv4 目标（没有 `ipv6` 或 `"mode": "off"`）和未声明的 `egress_id` 不影响 IPv6，这些包照旧按 main 表转发，与 SDK contract 33 之前相同。需要阻断 IPv6 的插件仍要自己丢包（例如 vpn_core 的 `ipv6: "block"`）。
+- 无状态：IPv6 包不建 Veer flow，Hook 对每个包都执行（`flow_cache: "new_flows"` 对它们没有作用），换出口后下一个包即生效；`VEER_POLICY_F_REBIND` 和 flow 驱逐对它们没有意义。按连接分流的插件要自己记住每个连接的选择。分片：IPv6 路由器不分片，出口 MTU 较小时客户端收到 Packet Too Big 后自行分片；非首片没有端口，按端口分类的 Hook 给不出选择，这些分片会走 main 表。按源地址或 MAC 分类没有这个问题。
+- 刷新：宿主跟随出口网卡的 link 事件和所有路由表中 IPv6 默认路由的变化重新准备目标表。守护进程停止时删除这些规则和表；热重启时保留，由新进程接管。
+- 状态：路由模式的目标在 `GET /api/egress-targets` 和 `dataplane.egressTargets.list()` 里多一个 `ipv6` 对象：`{"mode": "route", "out_ifindex", "gateway", "table", "mark", "status", "error"}`。`status` 为 `running`、`down`（`error` 给出原因）或尚未应用的 `pending`；`gateway` 为空表示 `default dev`。IPv4 侧和 IPv6 侧相互独立：在没有 IPv4 地址的出口上，目标的 `status` 是 `down`，`ipv6.status` 可以是 `running`。
+- feature：`dataplane.egress_targets.ipv6_route.v1`（Linux，SDK contract 33）。
+
+#### IPv6 前缀转换（NPTv6）
+
+多条运营商线路共用一个 LAN 前缀时，从非本线路发出的包会被运营商的源地址过滤丢弃。`"mode": "nptv6"` 在路由模式之外，按 RFC 6296 在出口网卡上做无状态前缀转换：出去的包把源地址的 LAN 前缀换成线路的前缀，回来的包把目的地址换回去。
+
+```json
+{"egress_id": 3, "out_interface": "wan2", "ipv6": {"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"}}
+```
+
+- `lan_prefix`（必填）：LAN 设备使用的前缀，/1 到 /64，主机位为 0。多个 LAN 子网可以用一个较短的前缀一起写。
+- `prefix`（必填）：这条线路分到的前缀，通常是 wan_core 会话的委派前缀（`pd_prefix`）。不长于 `lan_prefix`，主机位为 0，不能包含 `lan_prefix`。转换使用的映射块由 `prefix` 的位加上 `lan_prefix` 在 `prefix` 长度之后的位组成，长度与 `lan_prefix` 相同（状态里的 `mapped_prefix`），所以 LAN 的第 k 个子网对应线路前缀的第 k 个子网。宿主不知道线路的委派前缀，不支持 `"auto"`：插件从 wan_core 的会话状态读出前缀写进记录，前缀变化时更新记录。
+- 转换算法与 Linux 的 `ip6tables -j SNPT/DNPT` 相同：替换前缀位，再给一个 16 位字加上反码调整值，使地址的反码和不变，所以 TCP、UDP、ICMPv6 的校验和都不用改，分片和其他协议同样转换。`lan_prefix` 不长于 /48 时调整子网 ID（第 4 个字）；否则调整接口标识里第一个不是 `0xffff` 的字，四个字都是 `0xffff` 的地址无法转换，这些包被丢弃。
+- ICMPv6 差错报文（Packet Too Big、不可达、超时等）里的原始包同样转换：出向改内层的目的地址，入向改内层的源地址。路由器自己发出的差错（外层不转换）也改内层，所以 PMTU 发现和端口不可达照常送到发送方。
+- 程序：每个 NPTv6 出口的 TC 入向和出向各挂一个程序（`nptv6_ingress`、`nptv6_egress`；没有链路层头的出口，如 TUN、PPP、隧道，用 `_l3` 版本），优先级 2，在出口上其他 Veer 程序之前。它们只查 `nptv6_v1` 表（LPM，键为出口、方向和前缀，512 项），只转换源地址（出向）或目的地址（入向）落在表项前缀里的 IPv6 包，其他包原样放行。转换按出口进行，不看防火墙标记：本机从 LAN 前缀地址经这个出口发出的包也会转换。没有 NPTv6 目标的网卡不挂这些程序，转发路径没有任何额外开销。运行时视图里这些挂载的程序标签为 `nptv6`。
+- 冲突与 fail-closed：以下情况目标的 IPv6 侧为 `down`（`error` 给出原因），选中它的包被内核以 ICMPv6 不可达拒绝：映射块含有本机地址（例如线路前缀已经分给了某个 LAN，或者就配在出口上）；同一出口上与另一个目标的前缀重叠（`lan_prefix` 和 `prefix` 都相同的两个目标共用一组转换）；出口上的程序挂载失败（下一次 reconcile 重试）；出口新出现、程序还没挂上（宿主自动做一次完整 reconcile 后恢复）。按 `egress_id` 从小到大处理，先处理的目标生效。路由模式的 fail-closed 规则（出口断开、没有默认路由）同样适用。
+- 线路要把映射块路由到出口（委派前缀就是这样）。前缀若直接配在出口链路上，运营商会用邻居发现找映射块里的地址，宿主不代答，这种前缀不能用。
+- 状态：`ipv6` 对象的 `mode` 为 `nptv6`，另有 `lan_prefix`、`prefix`、`mapped_prefix`。
+- feature：`dataplane.egress_targets.ipv6_nptv6.v1`（Linux，SDK contract 34）。
+
+### 只看新连接的 Hook（`flow_cache`）
+
+TC 连接缓存（顶层配置 `kernel_tc_flow_cache`，见 [README.md](README.md)）让已建立连接的包在分派程序入口直接发出，排在插件链之前。为了让 Hook 看到每个包，入口挂了插件 Hook 的接口默认不写缓存记录：LAN 口上挂一个 Hook，这个 LAN 的每个上行包都走完整路径。
+
+只为新连接做决定的 Hook（例如按新连接选出口，用 `veer_policy_select_egress()`）不需要后续的包。这类 Hook 在 `pipeline_attach` 条目里声明：
+
+```json
+"pipeline_attach": [{
+  "id": "steer",
+  "direction": "forward",
+  "priority": 120,
+  "program": "steer:tc_steer",
+  "interfaces": ["br-lan"],
+  "policy": ["egress"],
+  "flow_cache": "new_flows"
+}]
+```
+
+声明后它不再让接口的缓存关闭。Hook 看到的是缓存没有接手的包：
+
+- 每条连接最初的包，直到 core 为它写下记录；
+- 每个 TCP SYN、FIN、RST；
+- 每条已建立连接大约每秒一个包（一条记录只在一个连接时间窗口内有效，过期后有一个包走完整路径并重新记录）；
+- 缓存从不接手的包：ICMP、分片、带 VLAN 标签的帧、带扩展头的 IPv6，以及 core 不转发的连接。
+
+其余的包它看不到。所以：
+
+- 不能计数：`policy` 里不能有 `accounting`，插件自己的统计也不能当作总量；
+- 出口选择对新连接照常生效；已建立连接上的 `VEER_POLICY_F_REBIND` 在这个连接的下一个包到达 Hook 时生效，通常在 1 秒之内；`dataplane.flows.evict` 仍立即生效；
+- 对已建立连接的处置（丢包、重定向）同样要等到下一个到达 Hook 的包才生效。
+
+校验规则：
+
+- 取值只能是空或 `new_flows`（不区分大小写，前后空格忽略），只用于 `engine: "tc"` 的 Hook；
+- 不能和 `policy` 里的 `accounting` 同时声明（这类 Hook 看不到每个包，无法记账）；
+- 不能和 `packet_metadata` 同时声明（被缓存发出的包没有经过这个 Hook，后面的 Hook 读不到它写的 metadata）；
+- 只能在 `pre_forward`：forward 方向、Veer Core 之前（`priority < 1000`）、挂在入口（`attach` 为 `ingress` 或 `both`，不能是 `egress`）。放在其他 stage 时插件进入错误状态，和 `policy` 放错 stage 一样。
+
+一个接口只有在进来的包要经过的每个 Hook 都声明了 `new_flows` 时才使用缓存：全局 Hook（不带 `interfaces`）也算在内，forward 和 reply 两条链都算。只要有一个 Hook 需要每个包，这个接口的缓存仍然关闭。Hook 的声明变化时宿主重写链配置并作废所有缓存记录，从需要每个包改成 `new_flows` 或反过来都立即生效。运行时视图和插件状态里的挂载项带 `flow_cache` 字段（没有声明时省略）。
+
+设计和实测数字见 [FLOW-CACHE-HOOKS.md](FLOW-CACHE-HOOKS.md)。
 
 ### 活跃 flow 驱逐
 
@@ -1005,13 +1193,23 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 ## 网络管理权限
 
-`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
+`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.icmp`、`net.http`、`net.dns` 和 `net.tuntap` 是两段式授权：既要在 `control.permissions` 声明总权限，也要在 `control.net_access` 声明可操作接口模式和操作。命名 namespace 内的操作还必须声明 `net.namespace` 和 `control.namespace_access`；其中 `host` 表示初始 namespace，命名 namespace 支持显式名称或 `*` 通配模式。邻居表与 bridge FDB 读取分别使用 `neigh.read` 和 `bridge.fdb.read`，不会隐式获得写权限；接口 root qdisc 的读取和修改分别使用 `qdisc.read` 和 `qdisc.write`。`net.udp` 提供 `send`、`recv`、`exchange`，Linux 下会按声明接口尝试绑定设备，适合控制面探测、协商和轻量 L4 管理流量；`net.tcp` 用于下文的宿主持久 socket。数据面隧道仍应放在 TC/eBPF。
 
-每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`tcp` 或 `udp` 的远端。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
+每条 `net_access` 可用 `remote_hosts`、`remote_cidrs` 和 `remote_ports` 进一步收窄 `http`、`dns`、`icmp`、`tcp` 或 `udp` 的远端（`icmp` 只能用 `remote_cidrs`：ICMP 没有端口，与带 `remote_ports` 的操作写在同一条里会被拒绝，应单独写一条）。三个字段都省略时保持“不限制远端”的兼容语义；只要填写某一字段，请求就必须同时满足该字段。域名支持精确值、`*` 或仅位于最左侧的 `*.example.com`，CIDR 同时支持 IPv4/IPv6，端口为 `1..65535`。原始 TCP/UDP/ICMP API 只接受 IP，因此不能用 `remote_hosts` 授权。宿主会在连接前、重定向、UDP 回包、TCP accept 和 socket 热更新时重新检查 endpoint；无法解析的远端地址按拒绝处理。
 
 `net.http.request()` 提供受限 HTTP/HTTPS 客户端，支持绑定接口、namespace、源地址、请求头、有限请求体、同源重定向、TLS 1.2+、私有 CA 和双向 TLS。它不读取系统代理，也不允许覆盖 `Host` 等保留头。自定义 `resolver_ip` 时，插件除 `net.http + operations:["http"]` 外，还必须持有 `net.dns + operations:["dns"]`，resolver endpoint 也必须通过 DNS 的 `remote_cidrs/remote_ports` 范围。目标 URL 与 resolver 是两次独立授权，不能用 HTTP 权限间接访问任意 DNS 服务。
 
+`resolvers`（feature `control.dns_resolvers.v1`，SDK 契约 36）给出 1–4 台按顺序尝试的 DNS：`"1.1.1.1"`、`"8.8.8.8:53"` 或 `"[2001:db8::53]:53"`，默认端口 53，不能和 `resolver_ip` 同时用，不能重复。`net.http.request`、`net.dns.lookup` 和 `process.binaryInstall`（带 `interface` 时）都接受；授权同 `resolver_ip`，每一台都要在 DNS 的 `net_access` 范围内，`binaryInstall` 还要求插件持有 `net.dns`。某台返回 SERVFAIL、REFUSED 等非零 RCODE、超时或连不上时换下一台，NXDOMAIN 是确定答复，直接返回。错误写明 RCODE 名称和扩展错误（RFC 8914 EDE，如 `server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)`）；几台都失败时错误列出每一台：`lookup <name>: 1.1.1.1:53: ...; 8.8.8.8:53: ...`。前面的服务器失败、后面的答上时，结果带 `resolver_failures`（`["1.1.1.1:53: ...", ...]`），插件可以记日志。不带 `resolvers` 和 `resolver_ip` 时仍用本机 resolv.conf。经 VPN 出口这类隧道发请求时，建议给出列表，不要依赖本机配置的单台 DNS。
+
+响应体整体读入内存，超过 `max_response_bytes` 时请求失败，不会截断返回。`max_response_bytes` 默认 4 MiB，最大 8 MiB（feature `control.http_large_response.v1`，SDK 契约 29；更早的宿主上限 4 MiB）。结果默认同时带 `body_hex` 和（正文是 UTF-8 时）`body_text`，用 `response_body` 只取一种：`"text"` 只返回 `body_text`（正文不是 UTF-8 时请求失败），`"hex"` 只返回 `body_hex`，`"both"` 为默认。`max_response_bytes` 超过 4 MiB 时必须选 `"text"` 或 `"hex"`，这样一次结果占的内存不超过默认上限时两种编码都带的情况。`bytes` 总是正文字节数。拉取大订阅、规则集一类数据：
+
+```json
+{"interface": "wan0", "url": "https://sub.example.com/list.yaml", "max_response_bytes": 8388608, "response_body": "text", "timeout_ms": 15000}
+```
+
 `net.dns.lookup()` 支持 `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR`，可选择 UDP/TCP resolver、接口、namespace、源地址和超时。DNS 返回数量和总大小受宿主限制；HTTP/DNS 都由主进程建立 socket，插件 worker 不会获得网络 FD。对应 feature 为 `control.http_client.v1` 和 `control.dns_client.v1`。
+
+长度按字段自己的上限检查（去掉首尾空白后的字节数）：`net.http.request` 的 `url` 最长 4096 字节，带百分号编码的中文、Emoji 节点名和订阅链接都在这个范围里；`net.dns.lookup` 的 `name` 最长 253 字节，可以再带一个结尾的 `.`，每个标签最长 63 字节；`files.*` 的 `name` 最长 128 字节。超过时报 `<字段> exceeds <上限> bytes`，缺少或为空时报 `<字段> is required`。接口名、句柄、id、版本这类标识字段最长 64 字节。v0.7.0 之前的宿主把 `url`、DNS `name` 和文件 `name` 也限制在 64 字节，超出时误报 `url is required`。
 
 ```json
 {
@@ -1067,6 +1265,36 @@ let fdb = host.call("net.bridge.fdb.list", json!([{"interface": "br-lan", "limit
 
 邻居项包含 `namespace/interface/ip/mac/family/state/vlan/flags/flags_ext/type`，FDB 项包含 `namespace/interface/bridge/mac/state/vlan/flags/flags_ext/type`。读取使用 netlink 控制面快照，不进入数据面热路径；命名 namespace 仍需 `net.namespace` 与对应 `namespace_access`。
 
+### 接口队列（root qdisc）
+
+`net.qdisc.list`、`net.qdisc.replace`、`net.qdisc.delete` 管理接口的 root qdisc，只支持白名单里的种类，目前只有 `cake`。不提供 class、filter 和 ingress qdisc，也不接受任意 netlink 属性。三个方法要求 `net.admin`，`list` 要求接口上的 `qdisc.read`，`replace`/`delete` 要求 `qdisc.write`；命名 namespace 同样需要 `net.namespace` 与 `namespace_access`。宿主自己的 TC 程序挂在 `clsact` 上，与 root qdisc 互不影响。
+
+- `net.qdisc.list({interface?, stats?, namespace?})` 返回 `{items}`，每项是一个接口的 root qdisc：`namespace/interface/ifindex/kind/handle/owned`，`handle` 是 `tc` 的写法（`8001:`、内核默认的为 `0:`）。`owned` 表示这是本插件设置的。白名单内的种类另有 `options`（与 `replace` 的选项同名，原样传回 `replace` 得到同样的状态）。`stats: true` 时加 `stats`：`bytes/packets/drops/overlimits/requeues/backlog_bytes/backlog_packets`，cake 另有 `stats.cake`：`capacity_estimate_bps/memory_used/memory_limit` 和每个 tin 一项的 `tins`（`threshold_rate_bps/sent_bytes/sent_packets/dropped_packets/ecn_marked_packets/backlog_bytes/peak_delay_us/avg_delay_us/base_delay_us/sparse_flows/bulk_flows/unresponsive_flows`）。省略 `interface` 时列出所有有 `qdisc.read` 的接口。
+- `net.qdisc.replace({interface, kind, options?, namespace?})` 设置 root qdisc，返回设置之后的那一项。`options` 是整体值，不是合并：没给的选项回到默认值。同种类的 root 由内核原地修改（handle 和计数不变）。
+- `net.qdisc.delete({interface, namespace?})` 删除本插件设置的 root qdisc，内核随后换回默认的；返回 `true`，没有本插件的 qdisc 时返回 `false`。
+
+cake 的选项（未给的取括号里的默认值）：`bandwidth_bps` 整数 bit/s，0…10¹²（0，不限速；内核按 byte/s 保存，向下取整）；`diffserv` 为 `besteffort/diffserv3/diffserv4/diffserv8/precedence`（`diffserv3`）；`flow_mode` 为 `flowblind/srchost/dsthost/hosts/flows/dual-srchost/dual-dsthost/triple-isolate`（`triple-isolate`）；`nat` 布尔（false，需要内核有 conntrack）；`ack_filter` 为 `off/on/aggressive`（`off`）；`overhead` 整数 -64…256；`mpu` 整数 0…256（0）；`link_layer` 为 `none/atm/ptm`（`none`）；`raw` 布尔；`rtt_us` 整数 1000…1000000（100000，target 取它的 1/20）；`memory_limit` 字节，0 表示自动，否则 65536…268435456（0）；`wash`、`ingress`、`autorate_ingress` 布尔（false）；`split_gso` 布尔（true）；`fwmark` 整数 0…4294967295（0）。给了 `overhead` 就开启开销补偿（即 `raw: false`），两者都不给时是内核默认的 `raw`；`raw: true` 只能配 `overhead` 0 或不给。不认识的选项、类型不对、越界的值都会报错并指出是哪一项。
+
+所有权：`replace` 只接手内核默认的 root（handle 主号为 0，例如 `noqueue`、`pfifo_fast`、`fq_codel`、`mq`）或本插件之前设置的；管理员手工添加的、其他插件设置的一律拒绝，错误里写明现在的种类和 handle。宿主先写租约（类型 `net.link.qdisc`，键 `<接口>/qdisc`，原值“内核默认”）再改内核，内核拒绝时撤掉这次新写的租约。插件禁用、卸载或 `net.lease.restore` 时删掉它名下的 root qdisc；接口被删后重建（ifindex、种类或 MAC 变化）或跨 boot 时旧租约作废，不碰新接口。本插件创建的接口不写租约，`replace` 也不检查现有的 root，除非另一个插件持有这个接口的 qdisc 租约：那时 `replace` 被拒绝、`delete` 返回 `false`、`list` 的 `owned` 为 false。别的插件创建的接口（例如 lan_core 的网桥）同样可以设 root qdisc（需要 `qdisc.write`）：qdisc 租约与接口归谁无关，规则与没人管的接口相同；接口的主人不能替换或删除别的插件租下的 root，接口的其他属性仍只有主人能改。主人删除接口时 qdisc 随接口消失，删除不受 qdisc 租约影响，剩下的租约在清理时只被释放。网桥设备上有非默认的 root qdisc 时，核心的“网桥后下一跳直达成员端口”不对这个网桥生效（包要经过网桥的队列才被整形）；宿主订阅 TC 事件，在网桥上设置或删除 root qdisc 后立即重新判断，不等 30 秒的定期核对。内核没有 cake 时，`replace` 报 `net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)`。
+
+```rust
+host.call("net.qdisc.replace", json!([{"interface": "eth0", "kind": "cake",
+    "options": {"bandwidth_bps": 20_000_000, "nat": true, "overhead": 18}}]))?;
+let items = host.call("net.qdisc.list", json!([{"interface": "eth0", "stats": true}]))?;
+let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
+```
+
+### 终端清单（`devices.list`）
+
+```rust
+let list = host.call("devices.list", json!([]))?;
+```
+
+- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`sampled_at_ms`、`devices`、`cleanup`），字段见 [API.md](API.md) 第 11.1 节（终端的 `removable` 和列表的 `cleanup` 是后来加的字段，旧宿主上没有）：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。不带连接数（`connections`）：数连接要扫数据面流表，只给面板按需用。
+- 需要 `devices.read` 权限。清单里有 LAN 上每台设备的 MAC、地址和主机名，这个权限不随其他权限附带。
+- 没有对应的事件，要跟踪变化的插件按需调用。调用会让内核确认 LAN 接口上过期的邻居，整个进程 30 秒最多一次，与 API 一起算。
+- 不需要额外的 feature；SDK 契约版本 26 起提供。
+
 ### 受控 network namespace 与 TUN/TAP
 
 插件不能直接调用 `setns`、打开 `/dev/net/tun` 或获得设备 FD。主进程提供 `net.namespace.get/list/ensure/delete/release/owned` 与 `net.tuntap.ensure/close/read/write/list/owned`；只有插件创建且持有 ownership 的 namespace 可以删除，使用白名单内已有 namespace 不会自动取得所有权。`net.link/addr/route/rule/neigh` 请求以及 `net.l2/udp/socket` 请求都可带 `namespace`；Socket 和 Raw L2 FD 在目标 namespace 内创建，之后由宿主持有。批量路由、规则或邻居事务的所有成员必须位于同一 namespace，避免伪装成跨 namespace 原子提交。
@@ -1100,7 +1328,7 @@ host.call("net.route.replace", json!([{"namespace": ns["name"], "dst": "192.0.2.
 
 `read/write` 每次只处理一个最大 65535 字节的包，读取最长等待 15 秒，适合协议协商、诊断和低频控制流量。它经过插件 IPC，不应用作 VPN、PPPoE 或隧道的逐包转发路径；生产数据面应由 TC/eBPF object 处理，控制面只维护状态机和 map。宿主保留 FD，并用内部唤醒通道保证插件禁用不会等待长轮询超时。
 
-插件创建的 bridge/veth/dummy/macvlan，以及对已有接口 master、up/down、MTU、ARP、promiscuous、offload、GSO、地址和路由的修改都会写入宿主资源租约。租约按属性互斥，记录首次修改前的值和 Linux boot ID；插件禁用、卸载或加载失败时按依赖顺序恢复，同名接口 identity 已变化或系统已跨 boot 时只丢弃旧租约，不会修改新设备。插件主动把属性、地址或自己新增的路由恢复到原值时租约自动释放。`net.lease.list()` 可读取本插件当前租约；`net.lease.restore(type, key)` 会恢复并释放指定租约，失败时保留记录供重试。`net.link.delete()` 只允许删除本插件通过 ensure API 创建并持有的 link，不能凭接口白名单删除宿主或其他插件的设备。
+插件创建的 bridge/veth/dummy/macvlan，以及对已有接口 master、up/down、MTU、ARP、promiscuous、offload、GSO、root qdisc、地址和路由的修改都会写入宿主资源租约。租约按属性互斥，记录首次修改前的值和 Linux boot ID；插件禁用、卸载或加载失败时按依赖顺序恢复，同名接口 identity 已变化或系统已跨 boot 时只丢弃旧租约，不会修改新设备。插件主动把属性、地址或自己新增的路由恢复到原值时租约自动释放。`net.lease.list()` 可读取本插件当前租约；`net.lease.restore(type, key)` 会恢复并释放指定租约，失败时保留记录供重试。`net.link.delete()` 只允许删除本插件通过 ensure API 创建并持有的 link，不能凭接口白名单删除宿主或其他插件的设备。
 
 `net.link.ensureVeth()` 的 `peer_internal: true` 把 peer 端标记为内部管道（例如 WAN 边界的 pipeline 端）：只要本插件仍持有这对 veth，且接口 identity 与租约一致，WebUI 和 `GET /api/interfaces`、宿主网络拓扑接口就不列出它；`include_internal=true` 仍可查询。标记写在所有权记录里，对已存在的 veth 再次调用时按最新值更新，旧宿主会忽略该字段。宿主不读取插件自己的资源记录来判断接口用途。
 
@@ -1217,6 +1445,38 @@ if reply.is_null() {
 
 `exchange` 中的 `port` 是远端端口，接收侧默认按发送目标 IP 和端口过滤回包。单独使用 `net.udp.recv` 时，`port` 表示本地监听端口；如果需要避免歧义，可显式使用 `remote_port`、`local_port`。
 
+### ICMP 探测
+
+`net.icmp.ping({interface, remote_ip, local_ip?, count?, interval_ms?, timeout_ms?, size?, ttl?, namespace?})` 从指定接口发 ICMP echo，IPv4 和 IPv6 都支持，供多线路健康检查这类插件使用，插件不必自己开原始 socket 或为此单独起 worker。需要 `net.icmp` 权限和接口级 `icmp` 操作（feature `control.net_icmp.v1`，SDK contract 28）；该条目写了 `remote_cidrs` 时，`remote_ip` 必须落在其中。指定其他网络命名空间时还需要 `net.namespace` 与 `namespace_access`。
+
+- `interface` 必填，探测用 `SO_BINDTODEVICE` 绑定到它；`remote_ip` 必填，必须是单播地址；`local_ip` 可选，指定源地址，必须与 `remote_ip` 同一地址族。链路本地 IPv6 地址按 `interface` 取 scope。
+- `count` 为 1–10（默认 1），`interval_ms` 为两次发送的间隔 10–10000（默认 1000），`timeout_ms` 为每个探测等待回包的时间 1–30000（默认 1000），`size` 为 ICMP 头之后的负载字节数 8–1400（默认 56，与 `ping -s` 相同），`ttl` 为 1–255，不填或 0 用系统默认（IPv6 为跳数限制）。`(count - 1) * interval_ms + timeout_ms` 不得超过 30000，也不得超过当前 handler 剩余的截止时间，否则直接报错而不是悄悄缩短等待。
+- 优先使用非特权 ICMP 数据报 socket（`net.ipv4.ping_group_range` 允许时，内核按 socket 分配标识符，只投递属于它的回包）；不允许时退回原始 socket。原始 socket 会看到命名空间里所有 ICMP 报文，只有同时满足以下条件的才算回包：源地址等于 `remote_ip`、类型为 echo reply 且 code 为 0、标识符是本次调用随机选的值、序号属于仍在等待的探测、负载与该探测发出的完全一致（每次调用一个 8 字节随机 cookie），IPv4 还要校验 ICMP 校验和。迟于 `timeout_ms` 到达的回包不计。
+- 返回 `{namespace, interface, family, remote_ip, local_ip, socket, count, sent, received, lost, rtt_min_us?, rtt_avg_us?, rtt_max_us?, probes, error?}`。`socket` 为 `dgram` 或 `raw`；`local_ip` 为指定的源地址，未指定时为空串；`rtt_*` 以微秒计，只在收到回包时出现。`probes` 每项为 `{seq, received, rtt_us?, bytes?, error?}`，`bytes` 为回包的 ICMP 报文长度（头部加负载）。某个探测发送失败（例如没有路由）只记在该项的 `error` 里、不计入 `sent`，不会让整个调用抛错；等待期间网络报告的错误（例如 ICMP 不可达）放在顶层 `error`。socket 无法创建或绑定时调用抛错。
+- 原生插件在宿主网络命名空间内的调用由 worker 在插件进程内直接执行，与宿主实现共用同一份探测代码（`crates/veer-icmp`）；指定其他命名空间时由宿主执行。
+
+```rust
+let result = host.call("net.icmp.ping", json!([{
+    "interface": "wan1",
+    "remote_ip": "2001:db8::53",
+    "count": 3,
+    "interval_ms": 200,
+    "timeout_ms": 800
+}]))?;
+let healthy = result["received"].as_u64().unwrap_or(0) >= 2;
+```
+
+```json
+{
+  "control": {
+    "permissions": ["net.icmp"],
+    "net_access": [
+      { "interfaces": ["wan*", "pppoe-*"], "operations": ["icmp"], "remote_cidrs": ["0.0.0.0/0", "::/0"] }
+    ]
+  }
+}
+```
+
 ### 持久 TCP/UDP socket
 
 长期控制连接使用宿主持有的 `net.socket`，句柄可以跨 handler 保留。TCP 需要 `net.tcp` 权限与接口级 `tcp` 操作；UDP 沿用 `net.udp` 权限与 `udp` 操作。每个插件最多持有 32 个句柄；插件停用、冷替换或进程退出时会自动关闭，事务式热升级可以继承句柄。
@@ -1266,11 +1526,15 @@ socket 生命周期不受单次 handler 结束影响，但一次拨号、手工�
 可选 `veer_kfuncs` 模块为 TC 插件提供 `dataplane.kfuncs.handoff.v1`，按探测结果另行发布 `dataplane.kfuncs.handoff_ingress.v1` 和 `dataplane.kfuncs.wan.v1`。插件必须根据宿主实际发布的 available_features 选择独立增强对象，缺少能力时保留基础路径；其 skb 所有权、GSO/GRO、编译/部署与生命周期契约见 [KERNEL.md](KERNEL.md)。这项能力默认不编译、不部署。
 
 - `wan_core`（stable）：消费标准化 WAN session；direct 模式管理本地 L3 dummy，`segmented_veth` 管理 local/pipeline veth 边界，`direct_gro` 管理可选 helper 的单口 GRO 边界。
-- `lan_core`（stable）：管理 LAN bridge，并生成 Egress NAT、DHCPv4 和 IPv6 assignment plan。
+- `lan_core`（stable）：管理 LAN bridge，并生成 Egress NAT、DHCPv4 和 IPv6 assignment plan；下发的 DNS 可以是 WAN 的（`auto`）、手填的（`manual`）、本机的（`local`，由 dns_core 应答）或不下发（`disabled`）。
 - `vtolocal`（stable）：创建静态本地 L3 dummy，并管理该接口上的地址与路由。
 - `pppoe_client`（stable）：raw L2 PPPoE 控制面和双向 TC 隧道插件（Rust）。`src/tests.rs` 模拟 AC 覆盖控制面，插件目录内另有 Linux 黑盒脚本，覆盖 discovery、PAP/CHAP、IPv6CP、DHCPv6-PD、keepalive/redial、disconnect 和 tunnel map 写入。生产使用前仍应在目标运营商/AC 上跑真实断线重拨、IPv4/IPv6/PD、长流稳定性和目标拓扑吞吐验收。
 - `packet_observer`（lab）：TC pipeline 观测示例，需要执行 `build.sh` 生成 eBPF object。
 - `router_wizard`（lab）：组合 PPPoE/WAN/LAN 资源的路由配置向导示例。
+- [ddns](plugins/ddns/DESIGN.md)（lab）：动态域名解析（DDNS），支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与通用 Webhook；监听 `net.addr`/`net.link` 与 `wan_core` 状态变化自动更新 IPv4/IPv6，凭据加密存宿主 `secret`，支持只读模式干跑测试与状态/历史展示。
+- [dns_core](plugins/dns_core/DESIGN.md)（lab）：给 LAN 用的缓存 DNS 转发器，提供本地名称（含 `*.` 后缀）、上游 race/order、域名拦截（可订阅 hosts / AdBlock / dnsmasq 列表）、按域名分流到别的上游组（可绑定出口接口）和解析测试；服务跑在插件自己的 worker 进程里（`veer_plugin::service`），只在所列 LAN 接口的地址上监听。0.2.1 起注册服务 `dns.resolver`（资源 `status`，其中有 `interfaces` 和 `port`），lan_core 的 `local` 模式靠它判断某个 LAN 由它应答。
+- [qos](plugins/qos/DESIGN.md)（lab）：智能流控（SQM），用 cake 在每条 WAN 线路的物理口上整形上行、在每个 LAN 网桥上整形下行（`ingress` 模式，`dual-dsthost`）；线路类型预设开销补偿，多个 LAN 按比例分下行。只用 `net.qdisc`，挂着的整形器以 `net.qdisc.list` 的 `owned` 为准，不另记；设置写入、WAN Core / LAN Core 状态记录变化或所涉接口的链路事件（合并 250 ms）时 reconcile；一切如愿时没有定时器，只有整形器被宿主拒绝（别人的 qdisc、内核没有 `sch_cake`、内核报错）时每 30 秒重试一次。动作 `stats`（只读）返回各整形器的计数和 cake 每个 tin 的延迟。
+- [upnp](plugins/upnp/DESIGN.md)（lab）：UPnP IGD 端口映射服务，在独立服务线程（`veer_plugin::service`）内实现 SSDP（`239.255.255.250:1900`）与 IGD SOAP，通过 `forward_rule_plans` 对接 Veer 核心端口转发，支持租约自动到期清理、安全模式与网段/端口白名单、只读保护及活跃映射手动撤销。
 - [firewall](plugins/firewall/DESIGN.md)（stable）：XDP 无状态来源过滤，按 TCP/UDP 目标端口（可选目标地址）配置来源 CIDR 的放行/丢弃，在 Veer 核心之前执行，不影响 TC 连接缓存；解析 VLAN、PPPoE 会话和 L3 接口，IPv4/IPv6 都支持。规则写入不活动的一代后整体切换，应用后需页面确认，超时自动回滚到上一次确认的规则；策略可能挡住管理端口或出站连接的回包时，应用前要先确认提示。策略可以按来源前缀限制 TCP 新连接（SYN）并临时封禁超限来源，封禁可查看和手动解除；丢包按每 CPU 限速抽样进内存日志。需要执行 `build.sh` 生成 eBPF object。
 - [vpn_core](plugins/vpn_core/README.md)（lab）：把内核 WireGuard、Mihomo、sing-box 或外部 TUN 接入 WAN Core 与双向 TC 适配器；提供出口表单、WG 配置导入和核心版本管理，LAN/指定下游通过现有出向 NAT 选择出口，不默认安装。
 
@@ -1279,6 +1543,10 @@ VPN 的“拆除”保留配置，“删除”清理自有出口、配置和未�
 WAN 自愈仍会检查实际接口、地址、路由、策略规则、邻居和 offload 状态；状态一致时跳过重复写入及不变的恢复租约更新，发现漂移时再补回。已有的匹配策略规则不会先删除再添加。WAN Core 1.7.0 起不再定时巡检，而是按事件修复：宿主投递 `veer*` 接口的链路、地址、路由、邻居、策略规则和 offload 事件，以及本插件记录的变化。除动态邻居的状态变化外，任何网络事件（含 `resync`）约 250 ms 后都完整应用全部会话：接口被停用再启用时内核会清掉其 IPv4 路由而不发路由事件，所以链路事件也要重放路由。profile 变化只做轻检查，读取各会话的边界接口，核对存在与身份、MTU、启用与 ARP 状态、GSO 上限、地址和记录版本，不一致的会话完整应用。修复定时器只在第一个事件时设定，后续事件不会把它往后推。未达到目标状态的会话按各自的退避（2 秒到 60 秒）重试，另有每 5 分钟一次的完整核对兜底。拆除未完成时，status 仍记录驱动身份，驱动可以直接重试拆除。自身写入引起的事件最多再触发一次不写任何东西的核对。在 8 个外部 TUN 出口、无流量的测试中，1.6.3 把 veer 空闲 CPU 从单核的约 6.0% 降到约 2.0%（含当时读取 offload 的 ethtool 子进程）；宿主随后改用 ioctl 读写 offload，1.7.0 空闲时不再有巡检开销。
 
 LAN Core 1.5.3 起只在 bridge 及其成员口的链路、地址、offload 事件（含 `resync`）后完整应用，路由和邻居事件不再触发：这两样都不归它管，而 LAN 上终端的邻居表项一直在变（真实家庭网络里每秒都有）。它对 `veer*` 接口也有读权限，旧版因此还会跟着 WAN Core 自身写入引起的路由事件一起重放。
+
+LAN Core 1.5.5 起“LAN 流量”卡片的合计是各成员口计数之和（`traffic_stats` 结果的 `total`，`scope` 为 `member_ports`，`ports` 列出计入的成员口），不再是 bridge 设备自己的计数。bridge 只统计经过本机协议栈的包，而内核数据面在成员口上取走上行的包、把下行的包直接发到成员口（见 [README](README.md) Dataplane 一节的“网桥后面的下一跳”），这些都不在 bridge 的计数里。成员口收到的记为上行，发出的记为下行，方向与原先一致；LAN 内设备之间经 bridge 交换的帧在两个方向各计一次。一个成员口都读不到时用 bridge 的计数顶上（`scope` 为 `bridge`）；结果里的 `bridge` 和 `ports` 照旧返回。
+
+LAN Core 1.6.0 起 profile 的 `dns_mode` 可以是 `local`：DHCPv4 下发这个 LAN 的网关地址，RA 下发 dns_core 在网桥上监听的、落在分配的 /64 里的地址，由 [dns_core](plugins/dns_core/DESIGN.md) 应答。dns_core 没启用、监听接口里没有这个网桥或端口不是 53 时，和 `auto` 一样下发 WAN 的 DNS；它管这个网桥但还没绑上时先照样下发本机地址，30 秒后仍没绑上才退回。`dns_local_backup`（默认 `false`）在本机地址之外再下发 WAN 的 DNS。状态里的 `dns.local` 写着 `state`（`active` / `pending` / `fallback`）、`code`、`reason` 和下发的地址；只读动作 `dns_local_status`（payload `bridge` 或 `bridges`）回答 dns_core 管不管、绑没绑上某个网桥。为此 manifest 增加了对 `dns_core` `status` 的读权限（`resource_access`），dns_core 不必安装。其余三种模式的结果与 1.5.5 相同。已经拿到租约的终端到续租时才换 DNS。
 
 PPPoE 的 TC Hook 都设置了 `binding_required`：拨号成功后插件写入 `hook_bindings`（物理口和本地边界），记录出现之前 Hook 不挂载，不会以全局 Hook 跑在每个接口上（那会关掉所有接口的连接缓存，并让核心固定走 TC）。关闭 `sync_hook_bindings` 的 profile 需要自行维护这些记录。
 
@@ -1340,9 +1608,15 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 `command` 必须是可执行文件的绝对路径，`args` 最多 128 项，直接传给进程，不隐式启动 shell。可选 `stdin` 适合传递密钥等输入；请求最多 64 KiB。超时默认 5 秒、最大 15 秒，受当前 handler 剩余期限约束。返回 `stdout`、`stderr`、`exit_code`、`timed_out`、`cancelled`、`truncated`；非零退出码由插件处理，无法启动或参数无效时抛异常。stdout/stderr 合计最多 64 KiB，超限终止命令。工作目录为文件系统根目录，不继承 Veer 的环境变量或标准输入。停止插件实例会取消在途命令；Linux 使用独立进程组并在结束时清理同组子进程，不支持用该接口托管后台守护进程。
 
-常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
+命令需要读插件文件区里的文件时（例如用核心自己的 `check` 检查引用了本地规则集的配置），请求加 `work_dir: true`（feature `control.exec.work_dir.v1`，SDK 契约 37）：宿主为这一次调用新建私有目录（0700，Linux 上位于托管进程的私有根目录下，Veer 中途被强杀时下次启动清理），把 `files: [{name, file}]` 复制进去（规则与 `process.start` 的 `files` 相同：`file` 为 `<area>/<name>`，`name` 一到两段，最多 32 个，0600，复制时校验 SHA-256），命令的当前目录改为它，argv 中的 `{work_dir}` 替换为它的路径，例如 sing-box `["check", "-c", "stdin", "-D", "{work_dir}"]`、Mihomo `["-t", "-d", "{work_dir}", "-f", "/dev/stdin"]`。命令结束（包括超时、取消和输出超限）后宿主删除整个目录，命令在里面新建的文件和符号链接一并删除，链接不跟随。复制在命令计时之前完成，但计入 handler 期限；复制失败时不运行命令并抛异常。没有 `work_dir` 时 argv 不能含 `{work_dir}`，也不能带 `files`；不带这两项的请求与之前完全相同。审计记录多一个 `files`（文件个数），不记录文件名。
 
-进程 ID 按插件隔离；同代际同配置的 start 幂等，改变配置或代际需先 stop。`process.status(id)`、`list()` 返回状态、PID、启动次数、时间和退出码，不含配置和参数。`process.logs(id)` 显式读取 stdout/stderr 各自最多 64 KiB 的尾部，可能包含凭据，不能直接加入公开状态。restart 默认为 never；on-failure 按 1、2、4、8、16 秒退避，最多连续重启 max_restarts 次（0–10）。一次运行持续 10 分钟以上后，之前的重启不再计入预算，退避也从 1 秒重新开始，所以偶尔崩溃的程序每次都会被拉起，而启动即崩溃的程序仍会耗尽预算；耗尽后进程保持退出，相同 start 不重置预算。`process.restart(id)` 用于健康检查发现的故障，先优雅停止再退避重启，与失败退出共用同一重启预算。热重启交接进程时，已用的预算随进程一起交给新 daemon。每插件最多 8 项，全局最多 32 项。
+常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；按文件扩展名判断格式的程序（如 Xray）改用 `{config.json}`，文件名为 `config.json`（feature `control.process.config_json.v1`，SDK 契约 23；同一请求只能用其中一种）；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
+
+需要跨重启保留文件的程序（Mihomo 的 rule-providers、sing-box 的 rule_set 与 cache_file）在请求里加 `work_dir: true`（feature `control.process.work_dir.v1`，SDK 契约 30）：程序的当前目录改为持久工作目录 `<plugins_dir>.veer-state/processes/<plugin>/<id>/`，argv 中的 `{work_dir}` 替换为它的路径，例如 `["-d", "{work_dir}", "-f", "{config}"]`（Mihomo）或 `["run", "-c", "{config.json}", "-D", "{work_dir}"]`（sing-box）。目录权限 0700，按插件和进程 ID 隔离；进程重启、插件停用和升级、Veer 热重启和机器重启都保留它，只有清除数据的卸载才删除；备份不包含它，应只放可重建的缓存。配置文件仍写在私有临时目录，不进工作目录。每次启动和重启前宿主检查该插件所有工作目录合计不超过 1 GiB，超过时启动失败，重启失败的原因写进该进程的 stderr（`process.logs` 可读）；运行期间不限制写入。`process.clearWorkDir(id)` 删除这个目录并返回 `{id, bytes}`（删除前的字节数），进程运行、退避重启或等待认领时拒绝。没有 `work_dir` 时 argv 不能含 `{work_dir}`；不带该字段的请求与之前完全相同，热重启时照常认领。
+
+`work_dir` 的进程还可以带 `files: [{name, file}]`：`file` 为 `<area>/<name>`，指向插件文件区里的文件；`name` 是它在工作目录里的路径（一到两段，每段 `[A-Za-z0-9._-]`、最长 64 个字符）。每次 `start` 前宿主把这些文件复制进工作目录（0600，内容相同的已有文件不重写，其余原子替换），最多 32 个，名字不区分大小写不能重复。工作目录在重启时保留，复制只发生在 `start`；文件区里的文件之后变化，要再调用一次 `start`（规格不同会先停止旧进程）。没有 `work_dir` 时不能带 `files`。
+
+进程 ID 按插件隔离；同代际同配置的 start 幂等，改变配置或代际需先 stop。`process.status(id)`、`list()` 返回状态、PID、启动次数、时间和退出码，不含配置和参数。`process.logs(id)` 显式读取 stdout/stderr 各自最多 64 KiB 的尾部，可能包含凭据，不能直接加入公开状态。结果另带游标 `next`，界面轮询时把它传回 `process.logs(id, {since: next})`，只拿到这之后的新输出（feature `control.process.logs_cursor.v1`，SDK 契约 31）：`truncated` 表示游标之后有输出已被挤出 64 KiB 尾部、中间有缺口；`reset` 为 `true` 表示游标不属于这个进程（进程停止后重新启动，或 Veer 热重启后由新 daemon 接管），返回的是完整尾部，界面应清空后重新显示，而不是追加。游标格式不透明，无法解析时抛异常。流里尚未写完的 UTF-8 字符留到下一次随后续字节一起返回；同一进程的自动重启和 `process.restart` 不换游标，新一轮输出接在后面。restart 默认为 never；on-failure 按 1、2、4、8、16 秒退避，最多连续重启 max_restarts 次（0–10）。一次运行持续 10 分钟以上后，之前的重启不再计入预算，退避也从 1 秒重新开始，所以偶尔崩溃的程序每次都会被拉起，而启动即崩溃的程序仍会耗尽预算；耗尽后进程保持退出，相同 start 不重置预算。`process.restart(id)` 用于健康检查发现的故障，先优雅停止再退避重启，与失败退出共用同一重启预算。热重启交接进程时，已用的预算随进程一起交给新 daemon。每插件最多 8 项，全局最多 32 项。
 
 `process.stop(id)` 先 TERM，默认 1 秒后 KILL（可设 1–3000 ms），并清理同组子进程；这些后代退出（或超过 2 秒）后才返回，有 cgroup 时也等 cgroup 清空。插件实例停止、插件停用及运行时关闭都会停止所属进程。每个进程由一个 keeper 托管：keeper 是内嵌的插件 worker 程序以 `veer-process-keeper` 名义运行（进程名 `veer-keeper`，约 1 MB 内存），设置父进程死亡信号启动程序、转发输出并上报退出码；Veer 异常退出时 keeper 立即强杀程序，效果与原来的父进程死亡信号相同。旧版的 `veer --plugin-process-keeper` 仍可用，它直接转为这个 keeper，供升级时尚未交接的旧 Veer 使用。完整保护要求 cgroup 限额成功，并通过独立 cgroup 清理后代；keeper 与程序位于同一 cgroup，计入同一限额。CPU/内存/PID 复用插件配置；这些资源限制约束的是被托管的进程，不是插件库本身。
 
@@ -1350,7 +1624,11 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求本地 `exec` 权限和关闭远程插件安装。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
 
-安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
+安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`；宿主声明 feature `control.process_binaries.zip.v1` 时还可用 `zip`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 与 zip 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。zip 只接受 stored / deflate 成员，不支持 zip64 和加密，按中央目录的大小与 CRC-32 校验。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
+
+导入本地文件时（feature `control.files.v1`），请求用 `file: "<area>/<name>"` 代替下载来源，不能同时带 `url`、`release_url`、`asset` 或 `interface`。宿主在调用时打开文件区里的这个文件，必须给出 `version`；`sha256` 可选，给出时与文件比对。之后按 `format` 解包并做同样的 ELF 架构、大小和 `check_args` 检查；调用返回后插件可以立即删除该文件。导入时 `archive_path` 不含 `/` 则匹配包内任意目录下同名的成员，方便处理带版本号目录的官方包。
+
+宿主声明 `control.process_binaries.interface.v1`（仅 Linux）时，下载请求可带 `interface`（可选 `source_ip`）：GitHub API 请求和下载都绑定到这个接口发出，例如经已应用的 VPN 出口下载。带 `interface` 的请求要求该接口在插件 `net_access` 的 `http` 范围内；不带时仍走宿主网络，不经过 `net_access`。
 
 版本保存在 `<plugins_dir>.veer-state/cores/<plugin>/<id>/<os>-<arch>/<version>/`，重装代码包后保留。下载和可执行文件分别上限 256 MiB，每插件合计上限 1 GiB，最多 8 个二进制 ID，每 ID 最多 4 个版本。每插件最多一个下载，宿主最多四个，10 分钟超时；插件停用或运行时退出取消下载。`binaryStatus` 返回 `path/version/previous/versions/install`，安装阶段为 `resolving/downloading/verifying/ready/failed`。成功安装原子切换默认版本；正在运行的进程保持原文件，调用者决定何时重新应用。选择时重新校验可执行文件摘要；默认版本和被受管理进程引用的版本拒绝删除。回滚可将 `previous` 传给 `binarySelect`。下载残留按进程所有者清理，备份排除下载临时目录。
 

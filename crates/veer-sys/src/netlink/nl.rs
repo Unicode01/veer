@@ -13,6 +13,9 @@ pub const SIZEOF_RTMSG: usize = 12;
 pub const SIZEOF_RTNEXTHOP: usize = 8;
 pub const SIZEOF_NDMSG: usize = 12;
 pub const SIZEOF_GENLMSG: usize = 4;
+/// `struct tcmsg` (linux/rtnetlink.h): family, two pad fields, ifindex,
+/// handle, parent, info.
+pub const SIZEOF_TCMSG: usize = 20;
 
 // Netlink protocols.
 pub const NETLINK_ROUTE: i32 = 0;
@@ -53,6 +56,9 @@ pub const RTM_GETNEIGH: u16 = 30;
 pub const RTM_NEWRULE: u16 = 32;
 pub const RTM_DELRULE: u16 = 33;
 pub const RTM_GETRULE: u16 = 34;
+pub const RTM_NEWQDISC: u16 = 36;
+pub const RTM_DELQDISC: u16 = 37;
+pub const RTM_GETQDISC: u16 = 38;
 
 pub const NLA_F_NESTED: u16 = 0x8000;
 pub const NLA_F_NET_BYTEORDER: u16 = 0x4000;
@@ -61,6 +67,8 @@ pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | NLA_F_NET_BYTEORDER);
 // Multicast groups (RTNLGRP_*).
 pub const RTNLGRP_LINK: u32 = 1;
 pub const RTNLGRP_NEIGH: u32 = 3;
+/// Qdiscs, classes and filters (`RTM_*QDISC`, `RTM_*TCLASS`, `RTM_*TFILTER`).
+pub const RTNLGRP_TC: u32 = 4;
 pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
 pub const RTNLGRP_IPV4_RULE: u32 = 8;

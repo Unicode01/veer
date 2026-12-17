@@ -1,6 +1,9 @@
 //! Byte-for-byte comparison with Go: tests/fixtures/*.json were written by
 //! the Go package at riir-go-baseline (a generator test run against a
 //! `git archive` copy; see tests/fixtures/README.md).
+//! One thing differs from Go on purpose: DHCPv4 DNS servers keep the order
+//! they were configured in (Go sorted them), and the two plans in ipv4.json
+//! that show it were changed by hand.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;

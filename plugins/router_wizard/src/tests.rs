@@ -209,3 +209,73 @@ fn reconcile_without_a_config_reports_not_configured() {
     h.reconcile().unwrap();
     assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "not_configured");
 }
+
+#[test]
+fn read_only_mode_blocks_mutations_and_allows_refresh_status_without_writing() {
+    let (_, mut h) = orchestrated();
+    let run_ro = |h: &mut Harness<RouterWizard>, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    for action in ["apply_router", "teardown_router"] {
+        let err = run_ro(&mut h, action, json!({})).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{action}: {err}");
+    }
+    let out = run_ro(&mut h, "refresh_status", json!({})).unwrap();
+    match out {
+        Outcome::Value(val) => assert_eq!(val["phase"], "refreshed"),
+        other => panic!("expected refreshed status value, got {other:?}"),
+    }
+    assert!(h.fake.data("status", CONFIG_KEY).is_null(), "read-only refresh_status must not write status record");
+}
+
+#[test]
+fn pppoe_password_is_redacted_from_operations_journal_disconnect_and_failure_errors() {
+    let (d, mut h) = orchestrated();
+    d.lock().unwrap().fail_action = Some(("pppoe_client".to_string(), "dial".to_string()));
+    let secret = "super-secret-pppoe-pw";
+    // Make the downstream error echo the password to verify redaction.
+    let m = d.clone();
+    h.fake.adapter("plugins.services.call", move |args| {
+        let mut d = m.lock().unwrap();
+        let provider = args[0]["provider"].as_str().unwrap().to_string();
+        let action = args[0]["action"].as_str().unwrap().to_string();
+        d.calls.push((provider.clone(), action.clone(), args[0]["payload"].clone()));
+        if d.fail_action.as_ref() == Some(&(provider.clone(), action.clone())) {
+            return Err(format!("dial failed with password {secret}"));
+        }
+        Ok(json!({"phase": "applied"}))
+    });
+    let err = h
+        .action("apply_router", json!({"wan": {"mode": "pppoe", "pppoe": {"interface": "eth0", "username": "alice", "password": secret}}}))
+        .unwrap_err();
+    assert!(!err.to_string().contains(secret), "error must redact password: {err}");
+    assert!(err.to_string().contains("[redacted]"), "{err}");
+
+    let d = d.lock().unwrap();
+    // Operations journal must never store plaintext password.
+    assert_eq!(d.operations[0]["input"]["config"]["wan"]["pppoe"]["password"], "__redacted__");
+    // Disconnect compensation must not carry password.
+    let disconnect_call = d.calls.iter().find(|(p, a, _)| p == "pppoe_client" && a == "disconnect").expect("disconnect call");
+    assert!(disconnect_call.2.get("password").is_none());
+    let status = h.fake.data("status", CONFIG_KEY);
+    assert!(!status.to_string().contains(secret), "status record must never leak plaintext password");
+}
+
+#[test]
+fn validation_rejects_bad_cidrs_dns_nat_type_mtu_mac_and_interface_overlap() {
+    for bad in [
+        json!({"lan": {"nat_type": "cone"}}),
+        json!({"lan": {"addresses": ["192.168.100.1"]}}),
+        json!({"lan": {"dns_mode": "manual", "dns_servers": ["not-an-ip"]}}),
+        json!({"lan": {"mtu": 100}}),
+        json!({"wan": {"mtu": 70000}}),
+        json!({"wan": {"source_ip": "not-an-ip"}}),
+        json!({"lan": {"bridge": "br:bad"}}),
+        json!({"lan": {"bridge": "br-lan", "ports": ["br-lan"]}}),
+        json!({"wan": {"mode": "existing", "egress_interface": "eth0"}, "lan": {"bridge": "br-lan", "ports": ["eth0"]}}),
+        json!({"wan": {"mode": "pppoe", "pppoe": {"mac_mode": "manual", "mac_address": "ff:ff:ff:ff:ff:ff"}}}),
+    ] {
+        assert!(normalize_config(&bad).is_err(), "{bad}");
+    }
+}

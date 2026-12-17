@@ -78,6 +78,10 @@ impl PluginControlHost {
         // engine order, and whether active plugin hooks pin the core to TC.
         map.insert("kernel_engine_order".to_string(), strings_value(&pending::host_kernel_engine_order(cfg.as_deref())));
         map.insert("core_engine_pinned_to_tc".to_string(), GoValue::Bool(pending::host_core_engine_pinned_to_tc(self)));
+        // Not in Go (control.read_only_events.v1): read-only mode now.
+        let read_only = crate::api_read_only_watch::read_only_state(self.runtime().and_then(|rt| rt.read_only_mode()).as_deref());
+        map.insert("read_only".to_string(), GoValue::Bool(read_only.read_only));
+        map.insert("read_only_paused_until".to_string(), GoValue::Int(read_only.paused_until));
         Ok(hv::to_value(GoValue::Object(map)))
     }
 
@@ -288,6 +292,7 @@ impl PluginControlHost {
             interfaces: veer_gocompat::json::GoSlice::appended(spec.interfaces.to_vec()),
             binding_required: spec.binding_required,
             policy: veer_gocompat::json::GoSlice::appended(spec.policy.to_vec()),
+            flow_cache: spec.flow_cache.clone(),
             ..Default::default()
         };
         if hook.engine.is_empty() {

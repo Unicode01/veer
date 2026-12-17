@@ -37,7 +37,7 @@ pub use crate::plugin_resource_ownership::{
     plugin_control_rule_request_matches_state, plugin_owned_link_for_restore, plugin_owned_links, plugin_owned_resource_dependencies,
     plugin_owned_resource_views, release_plugin_owned_resource_refs, restore_plugin_owned_resource, valid_plugin_owned_resource_type,
     validate_plugin_control_route_family_ip, validate_plugin_control_route_request, PluginLinkMutationSnapshot, PluginOwnedResourceRef,
-    PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS, PLUGIN_OWNED_RESOURCE_TYPE_LINK, PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD, PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE,
+    PLUGIN_OWNED_RESOURCE_TYPE_ADDRESS, PLUGIN_OWNED_RESOURCE_TYPE_LINK, PLUGIN_OWNED_RESOURCE_TYPE_LINK_OFFLOAD, PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC, PLUGIN_OWNED_RESOURCE_TYPE_LINK_STATE,
     PLUGIN_OWNED_RESOURCE_TYPE_NAMESPACE, PLUGIN_OWNED_RESOURCE_TYPE_NEIGHBOR, PLUGIN_OWNED_RESOURCE_TYPE_ROUTE, PLUGIN_OWNED_RESOURCE_TYPE_RULE,
     PLUGIN_OWNED_RESOURCE_TYPE_TUN_TAP,
 };

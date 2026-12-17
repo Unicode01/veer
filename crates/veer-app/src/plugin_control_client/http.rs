@@ -275,13 +275,19 @@ pub fn run_http_request(
     let mut method = req.method.clone();
     let mut body = req.body.clone();
     let mut requests = 0i64;
+    let mut dns_failures: Vec<String> = Vec::new();
     loop {
         let url_text = url.to_go_string();
         let wrap = |err: anyhow::Error| anyhow!("{first_op} {}: {err:#}", veer_gocompat::fmt::quote(&url_text));
         if Instant::now() >= deadline {
             return Err(wrap(anyhow!("{TIMEOUT_AWAITING_HEADERS}")));
         }
-        let stream = broker.http_dial(req, &url.hostname(), plugin_control_http_remote_port(&url), deadline).map_err(|err| wrap(anyhow!("dial: {err:#}")))?;
+        let (stream, failures) = broker.http_dial(req, &url.hostname(), plugin_control_http_remote_port(&url), deadline).map_err(|err| wrap(anyhow!("dial: {err:#}")))?;
+        for failure in failures {
+            if !dns_failures.contains(&failure) {
+                dns_failures.push(failure);
+            }
+        }
         let https = url.scheme == "https";
         let response = runtime
             .block_on(send_one(stream, &tls, https, &url, &method, &req.headers, &body, req.max_response_bytes, deadline, handshake_timeout))
@@ -293,7 +299,7 @@ pub fn run_http_request(
                 .map(|reference| url.resolve_reference(&reference))
                 .map_err(|err| wrap(anyhow!("failed to parse Location header {}: {err:#}", veer_gocompat::fmt::quote(&location))))?;
             if !req.follow_redirects {
-                return finish(req, response, &url);
+                return finish(req, response, &url, dns_failures);
             }
             let redirect_err = |err: anyhow::Error| anyhow!("{first_op} {}: {err:#}", veer_gocompat::fmt::quote(&location));
             if requests > req.max_redirects {
@@ -314,11 +320,11 @@ pub fn run_http_request(
             url = next;
             continue;
         }
-        return finish(req, response, &url);
+        return finish(req, response, &url, dns_failures);
     }
 }
 
-fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl) -> Result<PluginControlHTTPResponse> {
+fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl, resolver_failures: Vec<String>) -> Result<PluginControlHTTPResponse> {
     if response.body.len() as i64 > req.max_response_bytes {
         return Err(anyhow!("HTTP response body exceeds {} bytes", req.max_response_bytes));
     }
@@ -329,5 +335,6 @@ fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl) ->
         headers: headers.into(),
         body: response.body,
         final_url: url.to_go_string(),
+        resolver_failures,
     })
 }

@@ -80,8 +80,18 @@ impl ProcessManager {
         self.begin_shutdown();
         self.mark_plugin_package_probations_clean_shutdown();
         self.stop_kernel_netlink_monitor();
+        if self.device_table.as_ref().is_some_and(|table| table.enabled()) {
+            // Before the kernel runtime closes: the counters are read from
+            // its maps.
+            log_shutdown_step("save device table", || self.save_device_table());
+        }
         if let Some(rt) = &self.ipv6_runtime {
             log_shutdown_step("stop ipv6 assignment runtime", || rt.close());
+        }
+        if self.managed_network_runtime.is_some() && self.db.is_some() {
+            // Before the managed network runtime closes: that stops the
+            // DHCPv4 servers, which hold the leases.
+            log_shutdown_step("save dhcpv4 leases", || self.save_dhcpv4_leases());
         }
         if let Some(rt) = &self.managed_network_runtime {
             log_shutdown_step("stop managed network runtime", || rt.close());

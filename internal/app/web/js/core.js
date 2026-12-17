@@ -290,14 +290,41 @@
     };
   };
 
+  // The warning is a quiet notice with a close button; closed, the same text
+  // stays away while the page lives (the form re-checks it on every input).
+  const closedTransparentWarnings = new Set();
   app.applyTransparentWarning = function applyTransparentWarning(node, warning) {
+    if (!node) return warning;
     if (!warning || !warning.text) {
-      node.className = 'transparent-warning';
-      node.textContent = '';
+      node.className = 'ui-notice transparent-warning';
+      node.hidden = true;
+      node.replaceChildren();
+      delete node.dataset.text;
       return warning;
     }
-    node.className = 'transparent-warning is-visible ' + (warning.level === 'warning' ? 'is-warning' : 'is-info');
-    node.textContent = warning.text;
+    const text = String(warning.text);
+    const tone = warning.level === 'warning' ? 'warn' : 'info';
+    if (node.dataset.text !== text || node.dataset.tone !== tone) {
+      const body = document.createElement('p');
+      body.className = 'ui-notice-body';
+      body.textContent = text;
+      const close = document.createElement('button');
+      const label = typeof app.t === 'function' ? app.t('common.dismiss') : 'Dismiss';
+      close.type = 'button';
+      close.className = 'ui-notice-close';
+      close.title = label;
+      close.setAttribute('aria-label', label);
+      close.addEventListener('click', () => {
+        closedTransparentWarnings.add(text);
+        node.hidden = true;
+      });
+      node.className = 'ui-notice transparent-warning';
+      node.setAttribute('role', 'status');
+      node.dataset.tone = tone;
+      node.dataset.text = text;
+      node.replaceChildren(body, close);
+    }
+    node.hidden = closedTransparentWarnings.has(text);
     return warning;
   };
 

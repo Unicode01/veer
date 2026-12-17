@@ -4,7 +4,7 @@
 //! RA servers and the plugins' `net.*` events, and opens a subscription
 //! that ended (ENOBUFS after a burst) again with backoff.
 //!
-//! The monitor is a tokio task selecting over the four subscriptions (the
+//! The monitor is a tokio task selecting over the five subscriptions (the
 //! veer-sys readers run on threads of their own); each event's handling
 //! looks links up and may take the manager's locks, so it runs on a
 //! blocking thread, one event at a time as in Go. The recovery loop
@@ -21,6 +21,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 use veer_sys::netlink::nl::{RTM_DELLINK, RTM_DELNEIGH, RTM_DELROUTE, RTM_NEWLINK, RTM_NEWROUTE};
 use veer_sys::netlink::subscribe::{self, LinkUpdate, SubscribeOptions, Subscription};
+use veer_sys::netlink::qdisc::QdiscUpdate;
 use veer_sys::netlink::{self, AddrUpdate, Link, NeighUpdate, RouteUpdate, AF_BRIDGE, AF_INET, AF_INET6};
 
 use crate::config::go_trim_space;
@@ -63,13 +64,15 @@ impl<T> KernelNetlinkFeed<T> {
 
 type Subscribe<T> = Box<dyn Fn(&Arc<Latch>) -> Option<KernelNetlinkFeed<T>> + Send + Sync>;
 
-/// Go `kernelNetlinkSubscriptions`: opens the monitor's four
-/// subscriptions; `None` means unavailable. Tests replace it.
+/// Go `kernelNetlinkSubscriptions`: opens the monitor's subscriptions;
+/// `None` means unavailable. Tests replace it. `qdisc` is not in Go: it
+/// lets the bridge port mirror see shaping put on a bridge at once.
 pub struct KernelNetlinkSubscriptions {
     pub link: Subscribe<LinkUpdate>,
     pub addr: Subscribe<AddrUpdate>,
     pub neigh: Subscribe<NeighUpdate>,
     pub route: Subscribe<RouteUpdate>,
+    pub qdisc: Subscribe<QdiscUpdate>,
 }
 
 /// Go `kernelNetlinkErrorCallback`: logs a subscription's errors unless the
@@ -115,6 +118,7 @@ pub fn kernel_netlink_subscribe() -> KernelNetlinkSubscriptions {
         addr: Box::new(|stop| open_feed("address", 16, stop, subscribe::addr_subscribe_with_options)),
         neigh: Box::new(|stop| open_feed("neighbor", 32, stop, subscribe::neigh_subscribe_with_options)),
         route: Box::new(|stop| open_feed("route", 32, stop, subscribe::route_subscribe_with_options)),
+        qdisc: Box::new(|stop| open_feed("qdisc", 16, stop, subscribe::qdisc_subscribe_with_options)),
     }
 }
 
@@ -133,6 +137,8 @@ impl Drop for WatchedReset<'_> {
     fn drop(&mut self) {
         self.0.netlink_inventory_watched.store(false, Ordering::SeqCst);
         set_netservice_interface_events(false);
+        // The drift check polls again: every 10 s, not every 5 minutes.
+        self.0.wake_monitor();
     }
 }
 
@@ -202,7 +208,8 @@ impl ProcessManager {
         let mut addr = (subscribe.addr)(&stop);
         let mut neigh = (subscribe.neigh)(&stop);
         let mut route = (subscribe.route)(&stop);
-        if link.is_none() && addr.is_none() && neigh.is_none() && route.is_none() {
+        let mut qdisc = (subscribe.qdisc)(&stop);
+        if link.is_none() && addr.is_none() && neigh.is_none() && route.is_none() && qdisc.is_none() {
             return;
         }
         // Checks that would otherwise poll the interface inventory trust the
@@ -210,6 +217,9 @@ impl ProcessManager {
         let watched = |pm: &ProcessManager, ok: bool| {
             pm.netlink_inventory_watched.store(ok, Ordering::SeqCst);
             set_netservice_interface_events(ok);
+            if !ok {
+                pm.wake_monitor();
+            }
         };
         watched(&self, link.is_some() && addr.is_some());
         let _reset = WatchedReset(&self);
@@ -265,6 +275,13 @@ impl ProcessManager {
                         route = (subscribe.route)(&stop);
                         if route.is_some() {
                             lost.remove("route");
+                            restored = true;
+                        }
+                    }
+                    if lost.contains("qdisc") {
+                        qdisc = (subscribe.qdisc)(&stop);
+                        if qdisc.is_some() {
+                            lost.remove("qdisc");
                             restored = true;
                         }
                     }
@@ -329,9 +346,26 @@ impl ProcessManager {
                         if update.ty == RTM_NEWROUTE || update.ty == RTM_DELROUTE {
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || {
+                                if route_update_concerns_egress_targets_v6(&update) {
+                                    pm.refresh_kernel_egress_routes_v6();
+                                }
                                 pm.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_ROUTE, || plugin_netlink_route_event_payload(&update));
                             })
                             .await;
+                        }
+                    }
+                },
+                update = recv_feed(&mut qdisc), if qdisc.is_some() => match update {
+                    None => {
+                        qdisc = None;
+                        ended!("qdisc");
+                    }
+                    Some(update) => {
+                        // Only a root qdisc can matter (to a bridge); the
+                        // check reads no kernel state.
+                        if update.is_root() {
+                            let pm = self.clone();
+                            let _ = tokio::task::spawn_blocking(move || pm.handle_kernel_netlink_qdisc_event(update)).await;
                         }
                     }
                 },
@@ -348,11 +382,25 @@ impl ProcessManager {
         self.note_managed_runtime_inputs_changed();
         note_netservice_interface_change();
         self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_LINK, || plugin_netlink_link_event_payload(&update));
+        if let Some(runtime) = self.kernel_runtime.as_deref() {
+            let bridge_or_vlan = matches!(update.link.kind, netlink::LinkKind::Bridge(_) | netlink::LinkKind::Vlan(_));
+            runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, bridge_or_vlan);
+        }
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;
         }
         self.handle_ipv6_assignment_link_update(&update);
         self.handle_kernel_netlink_recovery_trigger(kernel_netlink_recovery_trigger_from_link_update(&update));
+    }
+
+    /// A qdisc event, not in Go: the bridge port mirror makes a whole pass
+    /// when a root qdisc came or went on a bridge it knows (3.5 of
+    /// docs/plugins/qos/DESIGN.md). It blocks for that pass, never for a
+    /// reconcile.
+    fn handle_kernel_netlink_qdisc_event(&self, update: QdiscUpdate) {
+        if let Some(runtime) = self.kernel_runtime.as_deref() {
+            runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+        }
     }
 
     /// The address branch of Go's monitor loop. It blocks.
@@ -371,6 +419,18 @@ impl ProcessManager {
     /// The neighbour branch of Go's monitor loop. It blocks.
     fn handle_kernel_netlink_neigh_event(&self, update: NeighUpdate) {
         self.publish_plugin_system_event_for(PLUGIN_EVENT_TOPIC_NET_NEIGH, || plugin_netlink_neigh_event_payload(&update));
+        if let (Some(runtime), Some(entry)) =
+            (self.kernel_runtime.as_deref(), crate::kernel_tc_bridge_ports_linux::bridge_fdb_entry(&update.neigh))
+        {
+            runtime.note_bridge_fdb(update.ty == netlink::nl::RTM_DELNEIGH, &entry);
+        }
+        self.note_device_neighbour(
+            update.ty == netlink::nl::RTM_DELNEIGH,
+            update.neigh.link_index,
+            update.neigh.family,
+            update.neigh.state,
+            update.neigh.hardware_addr.as_deref(),
+        );
         let source = if update.neigh.family == AF_BRIDGE { "fdb" } else { "neighbor" };
         self.handle_kernel_netlink_recovery_trigger(kernel_netlink_recovery_trigger_from_neigh_update(source, &update));
     }
@@ -512,6 +572,17 @@ pub fn plugin_netlink_neigh_event_payload(update: &NeighUpdate) -> GoValue {
         payload.insert("interface".into(), name.into());
     }
     GoValue::Object(payload)
+}
+
+/// Whether a route change may move the next hop of an egress target that
+/// routes IPv6: an IPv6 default route of any table but the targets' own
+/// and the local one (crate::kernel_egress_route_v6_linux).
+pub fn route_update_concerns_egress_targets_v6(update: &RouteUpdate) -> bool {
+    let route = &update.route;
+    route.family == AF_INET6
+        && route.dst.is_none_or(|dst| dst.prefix_len == 0)
+        && route.table != veer_sys::netlink::route::RT_TABLE_LOCAL
+        && !crate::kernel_egress_route_v6_linux::is_egress_route_v6_table(route.table)
 }
 
 /// Go `pluginNetlinkRouteEventPayload`: the route, with the names of the

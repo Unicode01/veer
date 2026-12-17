@@ -31,13 +31,17 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.durable_events.v1",
     "control.event_schema.v1",
     "control.events.v1",
+    "control.files.v1",
     "control.hot_reload",
     "control.http_client.v1",
+    "control.http_large_response.v1",
     "control.metrics.v1",
     "control.net_admin",
     "control.net_offloads.v1",
     "control.dns_client.v1",
+    "control.dns_resolvers.v1",
     "control.net_events.v1",
+    "control.net_icmp.v1",
     "control.net_policy_events.v1",
     "control.net_leases.v1",
     "control.net_multipath.v1",
@@ -51,10 +55,18 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.typed_services.v1",
     "control.process_isolation.v1",
     "control.exec.v1",
+    "control.exec.work_dir.v1",
     "control.process.v1",
+    "control.process.config_json.v1",
+    "control.process.work_dir.v1",
+    "control.process.logs_cursor.v1",
     "control.process_events.v1",
     "control.process_binaries.v1",
+    "control.process_binaries.zip.v1",
+    "control.process_binaries.interface.v1",
     "control.raw_l2",
+    "control.read_only.v1",
+    "control.read_only_events.v1",
     "control.resource_schema.v1",
     "control.resource_limits.v1",
     "control.resource_transactions.v1",
@@ -62,9 +74,12 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.socket_events.v1",
     "control.sockets",
     "control.workers",
+    "control.worker_timers.v1",
     "dataplane.packet_metadata.v1",
     "dataplane.policy.v1",
     "dataplane.egress_targets.v1",
+    "dataplane.egress_targets.ipv6_route.v1",
+    "dataplane.egress_targets.ipv6_nptv6.v1",
     "dataplane.flow_evict.v1",
     "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",
@@ -117,7 +132,13 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                 || !matches!(
                     **feature,
                     "control.process_binaries.v1"
+                        | "control.process_binaries.zip.v1"
+                        | "control.process_binaries.interface.v1"
                         | "control.process.v1"
+                        | "control.process.config_json.v1"
+                        | "control.process.work_dir.v1"
+                        | "control.process.logs_cursor.v1"
+                        | "control.read_only_events.v1"
                         | "control.process_events.v1"
                         | "control.netns_provider.v1"
                         | "control.netns_scoped.v1"

@@ -56,7 +56,7 @@ use crate::plugin_hook_capacity::{
     PluginHookCapacityPlugin,
 };
 use crate::plugin_hook_order::{plugin_hook_order_key, resolve_plugin_hook_order, PluginHookOrderNode};
-use crate::plugin_manifest::{valid_plugin_hook_context, PLUGIN_HOOK_POLICY_ACCOUNTING, PLUGIN_HOOK_POLICY_EGRESS};
+use crate::plugin_manifest::{valid_plugin_hook_context, PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS, PLUGIN_HOOK_POLICY_ACCOUNTING, PLUGIN_HOOK_POLICY_EGRESS};
 use crate::plugin_object::{load_verified_plugin_object_collection_spec, parse_plugin_program_ref, plugin_object_program_by_ref, resolve_plugin_object_real_path};
 use crate::plugin_runtime::{
     external_plugin_runtime_state, BUILTIN_PLUGIN_PIPELINE_ID, PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V4, PLUGIN_HOOK_CONTEXT_TC_PLUGIN_CTX_V6,
@@ -104,7 +104,7 @@ pub const KERNEL_TC_PLUGIN_CONFIG_BANK_BASE_KEY: u32 = 1;
 pub const KERNEL_TC_PLUGIN_CONFIG_ENTRIES: u32 = 3;
 
 veer_ebpf::pod! {
-    /// Go `kernelTCPluginConfigV4` (struct tc_plugin_config_v4, 124 bytes).
+    /// Go `kernelTCPluginConfigV4` (struct tc_plugin_config_v4, 128 bytes).
     #[derive(Debug, PartialEq, Eq, Hash)]
     pub struct KernelTCPluginConfigV4 {
         pub pre_forward_count: u32,
@@ -138,6 +138,10 @@ veer_ebpf::pod! {
         pub pre_forward_egress_mask: u32,
         pub pre_reply_policy_mask: u32,
         pub post_reply_policy_mask: u32,
+        /// The pre_forward positions whose hook declares
+        /// `flow_cache: "new_flows"`: those hooks do not keep the flow
+        /// cache off. Not in Go.
+        pub pre_forward_new_flows_mask: u32,
     }
 }
 
@@ -219,6 +223,9 @@ pub struct KernelAttachmentRuleSets {
     /// The interfaces taken out of the sets because they no longer exist;
     /// see [`KernelAttachmentRuleSets::without_gone_links`].
     pub vanished: BTreeSet<i64>,
+    /// The exits of IPv6 egress targets in mode "nptv6", which run the
+    /// NPTv6 programs on both hooks: whether each has a link-layer header.
+    pub nptv6: BTreeMap<i64, bool>,
 }
 
 impl KernelAttachmentRuleSets {
@@ -230,7 +237,7 @@ impl KernelAttachmentRuleSets {
     pub fn without_gone_links(&self, gone: &dyn Fn(i64) -> bool) -> KernelAttachmentRuleSets {
         let mut checked: BTreeMap<i64, bool> = BTreeMap::new();
         let mut links: BTreeSet<i64> = BTreeSet::new();
-        for targets in [&self.forward_ingress, &self.reply_ingress, &self.forward_egress, &self.reply_egress] {
+        for targets in [&self.forward_ingress, &self.reply_ingress, &self.forward_egress, &self.reply_egress, &self.nptv6_targets()] {
             for ifindex in targets.keys() {
                 if checked.contains_key(ifindex) {
                     continue;
@@ -262,7 +269,13 @@ impl KernelAttachmentRuleSets {
             plugin_ingress_hooked: self.plugin_ingress_hooked.iter().filter(|ifindex| !links.contains(ifindex)).copied().collect(),
             plugin_ingress_hooked_all: self.plugin_ingress_hooked_all,
             vanished: self.vanished.iter().chain(links.iter()).copied().collect(),
+            nptv6: self.nptv6.iter().filter(|(ifindex, _)| !links.contains(ifindex)).map(|(ifindex, l2)| (*ifindex, *l2)).collect(),
         }
+    }
+
+    /// The NPTv6 exits in the shape of the other sets (no rules).
+    fn nptv6_targets(&self) -> BTreeMap<i64, Vec<i64>> {
+        self.nptv6.keys().map(|ifindex| (*ifindex, Vec::new())).collect()
     }
 
     /// Go `markVanishedReady`: the hooks on vanished interfaces count as
@@ -295,6 +308,7 @@ impl KernelAttachmentRuleSets {
             && same_kernel_attach_target_interfaces(&self.reply_ingress, &other.reply_ingress)
             && same_kernel_attach_target_interfaces(&self.forward_egress, &other.forward_egress)
             && same_kernel_attach_target_interfaces(&self.reply_egress, &other.reply_egress)
+            && self.nptv6 == other.nptv6
     }
 
     /// Go `rules(reply, attach)`.
@@ -374,6 +388,9 @@ pub struct KernelPluginPipelineHookPlan {
     /// The hook's policy declaration (dataplane.policy.v1), sorted:
     /// "accounting", "egress".
     pub policy: Vec<String>,
+    /// The hook's flow cache declaration: "" or "new_flows" (the hook
+    /// needs only the packets the flow cache does not serve). Not in Go.
+    pub flow_cache: String,
 }
 
 impl KernelPluginPipelineHookPlan {
@@ -385,6 +402,12 @@ impl KernelPluginPipelineHookPlan {
     /// Whether the hook may choose the packet's egress target.
     pub fn selects_egress(&self) -> bool {
         self.policy.iter().any(|item| item == PLUGIN_HOOK_POLICY_EGRESS)
+    }
+
+    /// Whether the hook needs only the packets the flow cache does not
+    /// serve, so it does not keep the cache off for its interfaces.
+    pub fn flow_cache_new_flows(&self) -> bool {
+        self.flow_cache == PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS
     }
 }
 
@@ -873,6 +896,7 @@ impl TcRuntimeState {
                 order: item.plan.order,
                 packet_metadata: plugin_packet_metadata_bindings_for_state(&item.plan.packet_metadata),
                 policy: go_slice(&item.plan.policy),
+                flow_cache: item.plan.flow_cache.clone(),
                 chain_slot: slot as i64,
                 status: "chained".to_string(),
                 ..Default::default()
@@ -1699,6 +1723,9 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
         if let Err(err) = validate_kernel_plugin_pipeline_hook_policy(&hook.policy, &stage, &attach) {
             return (item, plugin_runtime_error_state(&format!("hook {}: {err:#}", hook.id)));
         }
+        if let Err(err) = validate_kernel_plugin_pipeline_hook_flow_cache(&hook.flow_cache, &stage, &attach) {
+            return (item, plugin_runtime_error_state(&format!("hook {}: {err:#}", hook.id)));
+        }
         item.hooks.push(KernelPluginPipelineHookPlan {
             plugin_id: plugin.id().to_string(),
             hook_id: hook.id.clone(),
@@ -1720,6 +1747,7 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
             order: 0,
             packet_metadata: kernel_plugin_packet_metadata_bindings(&hook.packet_metadata),
             policy: hook.policy.to_vec(),
+            flow_cache: hook.flow_cache.clone(),
         });
     }
     if item.hooks.is_empty() {
@@ -1765,6 +1793,25 @@ pub fn validate_kernel_plugin_pipeline_hook_policy(policy: &[String], stage: &st
         }
     }
     Ok(())
+}
+
+/// Where a hook may declare `flow_cache: "new_flows"`: the core skips its
+/// flow cache record only for hooks before it on the forward path, so the
+/// hook must run in pre_forward and on ingress (`attach` ingress or both).
+pub fn validate_kernel_plugin_pipeline_hook_flow_cache(flow_cache: &str, stage: &str, attach: &str) -> Result<()> {
+    match flow_cache {
+        "" => Ok(()),
+        PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS => {
+            if stage == KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD && attach != "egress" {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "flow_cache new_flows needs a forward hook before Veer Core (priority below {PLUGIN_PIPELINE_CORE_PRIORITY}) on ingress, got stage {stage} attach {attach}"
+                ))
+            }
+        }
+        _ => Err(anyhow!("unknown flow_cache {}", quote(flow_cache))),
+    }
 }
 
 /// The object paths whose hooks write the policy record: those objects get
@@ -2111,7 +2158,7 @@ pub fn install_kernel_plugin_pipeline_programs(
     let egress = masks.global_by_attach.get(&KERNEL_PLUGIN_PIPELINE_ATTACH_EGRESS).copied().unwrap_or_default();
     let count = |stage: &str| by_stage[stage].len() as u32;
     let metadata = |stage: &str| kernel_plugin_stage_metadata_mask(&by_stage[stage]);
-    let next = KernelTCPluginConfigV4 {
+    let mut next = KernelTCPluginConfigV4 {
         pre_forward_count: count(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD),
         post_lookup_count: count(KERNEL_PLUGIN_PIPELINE_STAGE_POST_LOOKUP),
         pre_reply_count: count(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY),
@@ -2139,14 +2186,19 @@ pub fn install_kernel_plugin_pipeline_programs(
         pre_reply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY),
         post_reply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY),
         reply_apply_metadata_mask: metadata(KERNEL_PLUGIN_PIPELINE_STAGE_REPLY_APPLY),
-        pre_forward_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD], |plan| plan.writes_policy()),
-        pre_forward_egress_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD], |plan| plan.selects_egress()),
-        pre_reply_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY], |plan| plan.writes_policy()),
-        post_reply_policy_mask: kernel_plugin_stage_mask(&by_stage[KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY], |plan| plan.writes_policy()),
+        ..Default::default()
     };
+    let plans_of = |stage: &str| -> Vec<&KernelPluginPipelineHookPlan> { by_stage[stage].iter().map(|item| &item.plan).collect() };
+    set_kernel_plugin_config_plan_masks(
+        &mut next,
+        &plans_of(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD),
+        &plans_of(KERNEL_PLUGIN_PIPELINE_STAGE_PRE_REPLY),
+        &plans_of(KERNEL_PLUGIN_PIPELINE_STAGE_POST_REPLY),
+    );
     clear_kernel_plugin_metrics(Some(metrics)).map_err(|err| anyhow!("reset tc plugin metrics before chain switch: {err:#}"))?;
-    // Discard flow cache entries recorded for interfaces that gain hooks,
-    // including those a packet still reading the old config records.
+    // Discard flow cache entries recorded for interfaces that gain hooks
+    // (or whose hooks stop being new_flows hooks), including those a packet
+    // still reading the old config records.
     struct Settle<'a>(Option<&'a Map>);
     impl Drop for Settle<'_> {
         fn drop(&mut self) {
@@ -2169,7 +2221,31 @@ pub fn kernel_plugin_stage_metadata_mask(items: &[&LoadedKernelPluginPipelinePro
 
 /// The stage positions whose hook plan passes `test`.
 pub fn kernel_plugin_stage_mask(items: &[&LoadedKernelPluginPipelineProgram], test: impl Fn(&KernelPluginPipelineHookPlan) -> bool) -> u32 {
-    items.iter().take(32).enumerate().filter(|(_, item)| test(&item.plan)).fold(0u32, |mask, (index, _)| mask | (1u32 << index))
+    kernel_plugin_plan_stage_mask(items.iter().map(|item| &item.plan), test)
+}
+
+/// [`kernel_plugin_stage_mask`] over the plans of a stage, in stage order.
+pub fn kernel_plugin_plan_stage_mask<'a>(
+    plans: impl IntoIterator<Item = &'a KernelPluginPipelineHookPlan>,
+    test: impl Fn(&KernelPluginPipelineHookPlan) -> bool,
+) -> u32 {
+    plans.into_iter().take(32).enumerate().filter(|(_, plan)| test(plan)).fold(0u32, |mask, (index, _)| mask | (1u32 << index))
+}
+
+/// The config masks that follow from the hooks' declarations: the policy
+/// record (dataplane.policy.v1) and the pre_forward hooks that do not keep
+/// the flow cache off. Each list holds a stage's plans in stage order.
+pub fn set_kernel_plugin_config_plan_masks(
+    config: &mut KernelTCPluginConfigV4,
+    pre_forward: &[&KernelPluginPipelineHookPlan],
+    pre_reply: &[&KernelPluginPipelineHookPlan],
+    post_reply: &[&KernelPluginPipelineHookPlan],
+) {
+    config.pre_forward_policy_mask = kernel_plugin_plan_stage_mask(pre_forward.iter().copied(), |plan| plan.writes_policy());
+    config.pre_forward_egress_mask = kernel_plugin_plan_stage_mask(pre_forward.iter().copied(), |plan| plan.selects_egress());
+    config.pre_reply_policy_mask = kernel_plugin_plan_stage_mask(pre_reply.iter().copied(), |plan| plan.writes_policy());
+    config.post_reply_policy_mask = kernel_plugin_plan_stage_mask(post_reply.iter().copied(), |plan| plan.writes_policy());
+    config.pre_forward_new_flows_mask = kernel_plugin_plan_stage_mask(pre_forward.iter().copied(), |plan| plan.flow_cache_new_flows());
 }
 
 /// Go `buildKernelPluginPipelineInterfaceMasks`: per attach point the
@@ -2493,6 +2569,7 @@ veer_gocompat::go_json_struct! {
         order: i64 => "order" as "int",
         packet_metadata: Vec<KernelPluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         policy: Vec<String> => "policy" [omitempty],
+        flow_cache: String => "flow_cache" [omitempty],
     }
 }
 
@@ -2557,6 +2634,7 @@ pub fn kernel_plugin_pipeline_fingerprint(
             order: hook.order,
             packet_metadata: hook.packet_metadata.clone(),
             policy: hook.policy.clone(),
+            flow_cache: hook.flow_cache.clone(),
         });
     }
     for (id, state) in states {

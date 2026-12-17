@@ -224,6 +224,10 @@ impl PluginPackageManager<'_> {
         if request.purge_data {
             crate::plugin_blob_store::purge_plugin_blob_data_for_runtime(self.pm, &self.state_root, &plugin_id)
                 .map_err(|err| anyhow!("plugin uninstalled but blob purge failed: {err:#}"))?;
+            crate::plugin_control_process::purge_plugin_process_work_dirs(&self.state_root, &plugin_id)
+                .map_err(|err| anyhow!("plugin uninstalled but process work directory purge failed: {err:#}"))?;
+            crate::plugin_file_store::purge_plugin_file_data(&self.state_root, &plugin_id)
+                .map_err(|err| anyhow!("plugin uninstalled but file area purge failed: {err:#}"))?;
             veer_store::delete_plugin_data(self.db(), &plugin_id).map_err(|err| anyhow!("plugin uninstalled but data purge failed: {err:#}"))?;
         }
         remove_plugin_package_managed_path(&self.state_root, &tx_dir)?;

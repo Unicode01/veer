@@ -315,7 +315,18 @@ impl ProcessManager {
     /// Go `markKernelStatsDemand`: someone reads kernel stats; the monitor
     /// refreshes them for the next 15 s.
     pub fn mark_kernel_stats_demand(&self) {
-        self.state.lock().kernel_stats.kernel_stats_demand_at = GoTime::now();
+        let now = GoTime::now();
+        let idle = {
+            let mut st = self.state.lock();
+            let ks = &mut st.kernel_stats;
+            let idle = ks.kernel_stats_demand_at.is_zero() || now.sub(&ks.kernel_stats_demand_at) > KERNEL_STATS_DEMAND_WINDOW;
+            ks.kernel_stats_demand_at = now;
+            idle
+        };
+        // An idle monitor may be asleep for a while: start the refreshes.
+        if idle {
+            self.wake_monitor();
+        }
     }
 
     /// Go `beginKernelStatsRefresh`: (this caller refreshes, the refresh to

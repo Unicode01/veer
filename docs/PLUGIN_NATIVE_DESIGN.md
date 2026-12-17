@@ -5,7 +5,7 @@
 - 宿主测试仍用小型 JS 插件覆盖宿主 API（数百个用例），JS 引擎只编进测试二进制。
 - SDK 契约文件（`sdk/plugin/api-contract.json`）保留为语言无关的方法目录，契约版本升到 19。
 - `veer-plugin-test` 由 Rust SDK 的 `testing` feature（`FakeHost`、`Harness`）实现，不单独成包。
-- 只是系统调用的宿主方法（宿主命名空间内的链路读取、`net.l2.*`、`net.udp.*`、`crypto.md5/randomBytes`）由 worker 在插件进程内执行（contract 的 `worker_methods`，与宿主实现逐项对照测试）；定时器、事件、网络变更、eBPF map、托管进程、`net.socket`、`net.http/dns` 仍由宿主执行，理由见 [PLUGIN.md](PLUGIN.md) 的“宿主 API 的调用方式”。
+- 只是系统调用的宿主方法（宿主命名空间内的链路读取、`net.l2.*`、`net.udp.*`、宿主命名空间内的 `net.icmp.ping`、`crypto.md5/randomBytes`）由 worker 在插件进程内执行（contract 的 `worker_methods`，与宿主实现逐项对照测试）；定时器、事件、网络变更、eBPF map、托管进程、`net.socket`、`net.http/dns` 仍由宿主执行，理由见 [PLUGIN.md](PLUGIN.md) 的“宿主 API 的调用方式”。
 
 以下为原设计。
 
@@ -219,6 +219,7 @@ const veer_plugin_v1 *veer_plugin_entry(uint16_t host_abi_major);
 有些调用不需要往返宿主，worker 运行时自己处理：
 
 - `timer.*`：worker 用 timerfd 实现，到期后向插件投递 `VEER_MSG_TIMER`。定时器只在内存里，插件在 `RECONCILE` 时重新设定（现在的插件已经这样做）。
+  - 现状：`timer.*` 仍由宿主计时和投递（handler 的 timer journal、升级交接都依赖它）；另加了 worker 计时的 `timer.local.*`，到期调用 `onLocalTimer`，worker 用 poll 的超时计时，不另开 timerfd（见 PLUGIN.md“worker 定时器”）。
 - `log.*`、`metrics.*`：worker 先缓冲，批量发给宿主。
 - `crypto.*`：不再提供，插件使用语言自带或链接的库。
 
@@ -230,6 +231,7 @@ const veer_plugin_v1 *veer_plugin_entry(uint16_t host_abi_major);
 - 宿主保留一份 dup 和所有权记录，插件停用或 worker 退出时由宿主关闭和清理；宿主热重启时 FD 仍按现在的方式交接。
 - 现在的 `net.socket.watch` 及其事件不再需要。pppoe_client 的发现报文和 LCP 收发从此不经过宿主。
 - eBPF map 同理：第一版用 5.2 节的 `map_*` 快路径（仍经宿主）；以后可以把 map FD 也交给 worker，插件直接 `bpf()` 读写。
+  - 现状：`ebpf.mapOpen` 把 map FD 随调用结果（CALL_REPLY 的 SCM_RIGHTS）交给 worker，worker 只用它做 `onLocalTimer` 里的查询；写入仍经宿主。
 
 ### 5.7 插件之间的调用
 

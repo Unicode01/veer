@@ -66,6 +66,8 @@ pub struct PluginControlHostState {
     /// Go `l2Transport` and `udpTransport` (3c-7's; from the runtime).
     pub l2_transport: Option<Arc<dyn pending::PluginControlL2Transport>>,
     pub udp_transport: Option<Arc<dyn pending::PluginControlUDPTransport>>,
+    /// `net.icmp.ping`'s probes (from the runtime).
+    pub icmp_transport: Option<Arc<dyn crate::plugin_control_icmp::PluginControlICMPTransport>>,
     /// Go `netAdmin` (3c-6's; from the runtime).
     pub net_admin: Option<Arc<dyn crate::plugin_control_net::PluginControlNetAdmin>>,
 }
@@ -126,6 +128,7 @@ impl PluginControlHost {
                 controllers: runtime.map(|rt| rt.controllers.clone()).unwrap_or_default(),
                 l2_transport: runtime.and_then(|rt| rt.ext.l2_transport.lock().clone()),
                 udp_transport: runtime.and_then(|rt| rt.ext.udp_transport.lock().clone()),
+                icmp_transport: runtime.and_then(|rt| rt.ext.icmp_transport.lock().clone()),
                 net_admin: runtime.and_then(|rt| rt.ext.net_admin.lock().clone()),
             }),
         })
@@ -255,6 +258,7 @@ impl PluginControlHost {
             ("stop", Self::process_stop),
             ("restart", Self::process_restart),
             ("logs", Self::process_logs),
+            ("clearWorkDir", Self::process_clear_work_dir),
             ("binaryInstall", Self::process_binary_install),
             ("binaryStatus", Self::process_binary_status),
             ("binarySelect", Self::process_binary_select),
@@ -314,6 +318,7 @@ impl PluginControlHost {
             ("ringSubscribe", Self::ebpf_ring_subscribe),
             ("ringStats", Self::ebpf_ring_stats),
             ("monotonicMs", Self::ebpf_monotonic_ms),
+            ("mapOpen", Self::ebpf_map_open),
         ])?;
         let hooks = object(&[("attach", Self::hook_attach)])?;
         let ui = object(&[("register", Self::ui_register)])?;
@@ -332,6 +337,7 @@ impl PluginControlHost {
             ])?,
         )?;
         set(&net, "udp", object(&[("send", Self::udp_send), ("recv", Self::udp_recv), ("exchange", Self::udp_exchange)])?)?;
+        set(&net, "icmp", object(&[("ping", Self::net_icmp_ping)])?)?;
         set(
             &net,
             "socket",
@@ -428,6 +434,7 @@ impl PluginControlHost {
         let bridge = vm.new_object();
         set(&bridge, "fdb", object(&[("list", Self::net_bridge_fdb_list)])?)?;
         set(&net, "bridge", bridge)?;
+        set(&net, "qdisc", object(&[("list", Self::net_qdisc_list), ("replace", Self::net_qdisc_replace), ("delete", Self::net_qdisc_delete)])?)?;
 
         let timer = object(&[
             ("setTimeout", Self::timer_set_timeout),
@@ -435,6 +442,17 @@ impl PluginControlHost {
             ("clear", Self::timer_clear),
             ("list", Self::timer_list),
         ])?;
+        // The worker serves these (sdk/native/worker/src/local/timers.rs).
+        set(
+            &timer,
+            "local",
+            object(&[
+                ("setTimeout", Self::timer_local_unavailable),
+                ("setInterval", Self::timer_local_unavailable),
+                ("clear", Self::timer_local_unavailable),
+                ("list", Self::timer_local_unavailable),
+            ])?,
+        )?;
         let worker = object(&[
             ("call", Self::worker_call),
             ("dispatch", Self::worker_dispatch),
@@ -484,11 +502,19 @@ impl PluginControlHost {
             ("delete", Self::blob_delete),
             ("verify", Self::blob_verify),
         ])?;
+        let files = object(&[
+            ("list", Self::files_list),
+            ("stat", Self::files_stat),
+            ("read", Self::files_read),
+            ("put", Self::files_put),
+            ("delete", Self::files_delete),
+        ])?;
         let log = object(&[("info", Self::log_info), ("error", Self::log_error), ("warn", Self::log_warn), ("debug", Self::log_debug)])?;
         let dataplane = vm.new_object();
         set(&dataplane, "flows", object(&[("evict", Self::dataplane_flows_evict)])?)?;
         set(&dataplane, "accounting", object(&[("read", Self::dataplane_accounting_read)])?)?;
         set(&dataplane, "egressTargets", object(&[("list", Self::dataplane_egress_targets_list)])?)?;
+        let devices = object(&[("list", Self::devices_list)])?;
 
         vm.set("process", process);
         vm.set("plugin", plugin);
@@ -508,8 +534,10 @@ impl PluginControlHost {
         vm.set("crypto", crypto);
         vm.set("secret", secret);
         vm.set("blob", blob);
+        vm.set("files", files);
         vm.set("log", log);
         vm.set("dataplane", dataplane);
+        vm.set("devices", devices);
         Ok(())
     }
 
@@ -940,15 +968,31 @@ impl PluginControlHost {
         }
     }
 
-    /// Go `requiredStringObjectField`.
+    /// Go `requiredStringObjectField`: a required identifier (handle,
+    /// interface, id, version, key) of at most
+    /// [`PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES`] bytes. Fields with their own,
+    /// longer limit (a URL, a DNS name, a file name) use
+    /// [`Self::required_string_object_field_within`].
     pub fn required_string_object_field(&self, obj: &hv::Object, field: &str) -> HostResult<String> {
+        self.required_string_object_field_within(obj, field, PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES)
+    }
+
+    /// A required string field of at most `max_bytes` bytes after trimming:
+    /// missing or blank is "required", NUL and over-long values say so.
+    pub fn required_string_object_field_within(&self, obj: &hv::Object, field: &str, max_bytes: usize) -> HostResult<String> {
         let raw = object_field(obj, field);
         if raw.is_undefined() || raw.is_null() {
             throwf!("{field} is required");
         }
         let value = go_trim_space(&raw.string()).to_string();
-        if value.is_empty() || value.contains('\0') || value.len() > 64 {
+        if value.is_empty() {
             throwf!("{field} is required");
+        }
+        if value.contains('\0') {
+            throwf!("{field} contains a NUL character");
+        }
+        if value.len() > max_bytes {
+            throwf!("{field} exceeds {max_bytes} bytes");
         }
         Ok(value)
     }
@@ -1173,6 +1217,10 @@ fn record_object(record: &PluginRecord, data: &[u8]) -> GoValue {
     map.insert("updated_at".into(), GoValue::String(record.updated_at.clone()));
     GoValue::Object(map)
 }
+
+/// The byte limit of a required identifier field
+/// ([`PluginControlHost::required_string_object_field`]).
+pub const PLUGIN_CONTROL_STRING_FIELD_MAX_BYTES: usize = 64;
 
 /// Go `validPluginControlHandlerName`.
 pub fn valid_plugin_control_handler_name(value: &str) -> bool {

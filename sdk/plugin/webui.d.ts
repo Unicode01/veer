@@ -55,6 +55,26 @@ declare global {
     count(): number;
   }
 
+  interface VeerPluginFileInfo {
+    area: string;
+    name: string;
+    bytes: number;
+    sha256: string;
+    updated_at: string;
+  }
+
+  interface VeerPluginFileArea {
+    area: string;
+    description: string;
+    max_bytes: number;
+    max_files: number;
+    extensions: string[];
+    verified: boolean;
+    ui: string[];
+    bytes: number;
+    files: VeerPluginFileInfo[];
+  }
+
   interface VeerPluginHostBridge {
     readonly pluginId: string;
     readonly locale: string;
@@ -119,8 +139,10 @@ declare global {
     }): VeerPluginCollectionEditor<T>;
     t(messages: Record<string, Record<string, string>>, key: string, params?: Record<string, unknown>): string;
     onLocaleChange(callback: (locale: string) => void): () => void;
+    /** @deprecated Draws inside the iframe; use notify. */
     toast(message: string, timeout?: number): HTMLElement;
     errorText(error: unknown, fallback?: string): string;
+    /** @deprecated Draws inside the iframe; use notifyError. */
     toastError(error: unknown, timeout?: number): HTMLElement;
     /** Host notification. False when hidden or rate limited; never rejects. */
     notify(message: string, timeout?: number, tone?: 'info' | 'success' | 'error' | 'warning'): Promise<boolean>;
@@ -136,6 +158,35 @@ declare global {
     }): Promise<boolean>;
     requestResize(): void;
     /**
+     * A "?" button whose aria-label (`text`) the host shows in one tooltip on
+     * hover, focus or tap. Missing on older hosts: check before calling.
+     */
+    tip(text: string): HTMLButtonElement;
+    /**
+     * A quiet notice: `content` (text or nodes) on the page's own ground with
+     * a dot for the tone and a close button. A closed notice stays closed while
+     * the page lives, as long as `key` (by default its text) is the same, so a
+     * redraw does not bring it back; `remember: false` only hides this one
+     * (for an action error the page clears in `onClose`, so the next failure
+     * shows again). `dismissible: false` leaves out the close button (for a
+     * prompt that waits for a decision). Missing on older hosts: check before
+     * calling.
+     */
+    notice(content: string | Node | Array<string | Node>, options?: {
+      tone?: 'warn' | 'danger' | 'info' | 'ok';
+      key?: string;
+      dismissible?: boolean;
+      remember?: boolean;
+      className?: string;
+      onClose?: () => void;
+    }): HTMLDivElement;
+    /**
+     * Scrolls the dashboard (the frame is as tall as its page) by the least
+     * amount that shows `element` below the top bar; `block: "start"` aligns
+     * its top. Missing on older hosts: check before calling.
+     */
+    scrollIntoView(element: Element, options?: { block?: 'start' | 'nearest' }): void;
+    /**
      * Open a host page (`core:<page>`) or a plugin page (`plugin:<id>`) listed
      * in `ui.navigate` (ui.navigate.v1). Params (at most 16 string values) go
      * to the target plugin page only. Rejects when the target is not allowed,
@@ -146,6 +197,45 @@ declare global {
     onNavigate(callback: (params: Record<string, string>) => void): () => void;
     /** The params of the navigation that opened or last reached this page. */
     readonly navigation: { readonly params: Readonly<Record<string, string>> };
+    /**
+     * Read-only mode (contract 22): the panel cannot change anything, so
+     * writes through `data`, `plugins.resources` and actions answer 423
+     * unless the action is a runtime query or declares `read_only: "plugin"`.
+     * Disable editing controls while it is true.
+     */
+    readonly readOnly: boolean;
+    /** Called when read-only mode turns on or off. */
+    onReadOnlyChange(callback: (readOnly: boolean) => void): () => void;
+    /**
+     * File areas (control.files.v1) granted to this page by the manifest's
+     * `ui`. Data streams as a Blob to the host: no JSON, no Base64. A plugin
+     * that refuses a file (its verify action) rejects with its own reason.
+     * Missing on older hosts: check before calling.
+     */
+    files?: {
+      readonly areas: Array<{
+        area: string;
+        description: string;
+        max_bytes: number;
+        max_files: number;
+        extensions: string[];
+        verified: boolean;
+        methods: Array<'list' | 'get' | 'put' | 'delete'>;
+      }>;
+      list(area: string): Promise<VeerPluginFileArea>;
+      list(): Promise<{ plugin_id: string; bytes: number; limit_bytes: number; areas: VeerPluginFileArea[] }>;
+      /** A text file of at most 8 MiB. */
+      text(area: string, name: string): Promise<{ name: string; text: string; sha256: string; bytes: number }>;
+      get(area: string, name: string): Promise<{ name: string; blob: Blob; sha256: string; bytes: number }>;
+      /** Lets the browser save the file. */
+      download(area: string, name: string): Promise<unknown>;
+      /** Fails after 120 s without progress. */
+      put(area: string, name: string, data: Blob | File | ArrayBuffer | ArrayBufferView | string, options?: {
+        sha256?: string;
+        onProgress?: (progress: { loaded: number; total: number }) => void;
+      }): Promise<VeerPluginFileInfo>;
+      remove(area: string, name: string): Promise<{ deleted: boolean }>;
+    };
     data: {
       list<T = unknown>(resource: string, options?: { limit?: number; offset?: number }): Promise<{ records: VeerPluginUIRecord<T>[]; runtime_status?: unknown }>;
       get<T = unknown>(resource: string, key: string): Promise<VeerPluginUIRecord<T>>;

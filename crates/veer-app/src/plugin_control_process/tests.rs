@@ -162,6 +162,44 @@ fn config_ownership_and_cleanup() {
 
 use std::path::Path;
 
+/// `{config.json}` names the same private file config.json, for programs
+/// that take the format from the file name.
+#[test]
+fn config_json_placeholder_names_the_file_config_json() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let registry = PluginProcessRegistry::empty(None);
+    let mut req = managed_test_request("config");
+    req.args.as_vec_mut().push("{config.json}".into());
+    req.config = "{\"log\":{}}".into();
+    registry.start("one", "generation", req.clone(), None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let (output, _) = process.stdout.snapshot();
+    let parts: Vec<&str> = output.split('|').collect();
+    assert_eq!(parts.len(), 4, "config transport output {output:?}");
+    assert_eq!((parts[0], parts[2]), (req.config.as_str(), "600"), "config transport: {output:?}");
+    assert!(parts[1].ends_with("/config.json"), "config path {:?}", parts[1]);
+    registry.close_all();
+}
+
+#[test]
+fn config_placeholders_need_a_config_and_only_one_name() {
+    let mut req = managed_test_request("config");
+    req.args.as_vec_mut().push("{config.json}".into());
+    assert!(validate_plugin_process_request(&mut req.clone()).unwrap_err().to_string().contains("requires nonempty config"));
+    req.config = "{}".into();
+    validate_plugin_process_request(&mut req.clone()).unwrap();
+    req.args.as_vec_mut().push("{config}".into());
+    assert!(validate_plugin_process_request(&mut req).unwrap_err().to_string().contains("not both"));
+    let args: Vec<String> = vec!["-c".into(), "{config.json}".into(), "x{config}".into()];
+    assert_eq!(plugin_process_config_name(args.iter()), "config.json");
+    assert_eq!(plugin_process_config_args(args.iter(), "/d", None), ["-c", "/d/config.json", "x/d/config"]);
+    assert_eq!(plugin_process_config_name(args[2..].iter()), "config");
+}
+
 /// Go TestPluginManagedProcessOrphanDirectoryCleanup.
 #[test]
 fn orphan_directory_cleanup() {
@@ -510,4 +548,203 @@ fn full_resource_limits() {
     registry.stop("one", "core");
     assert!(std::fs::metadata(&group).is_err(), "managed cgroup remains");
     registry.close_all();
+}
+
+/// `{work_dir}` needs `work_dir`, and a request without it marshals (and
+/// so fingerprints) as before the field existed: a hot restart from an
+/// older daemon still hands its process over.
+#[test]
+fn work_dir_placeholder_and_fingerprint() {
+    let mut req = managed_test_request("sleep");
+    assert!(!String::from_utf8(json::marshal(&req).unwrap()).unwrap().contains("work_dir"));
+    req.args.as_vec_mut().push("{work_dir}/cache.db".into());
+    assert_eq!(validate_plugin_process_request(&mut req.clone()).unwrap_err().to_string(), "{work_dir} requires work_dir");
+    req.work_dir = true;
+    validate_plugin_process_request(&mut req.clone()).unwrap();
+    assert!(String::from_utf8(json::marshal(&req).unwrap()).unwrap().contains(r#""work_dir":true"#));
+    let args: Vec<String> = vec!["-d".into(), "{work_dir}".into(), "-f".into(), "{config}".into()];
+    assert_eq!(plugin_process_config_args(args.iter(), "/p", Some("/w/core")), ["-d", "/w/core", "-f", "/p/config"]);
+    assert_eq!(plugin_process_config_args(args.iter(), "/p", None), ["-d", "{work_dir}", "-f", "/p/config"]);
+}
+
+/// The layout under the state root, its modes, the per-plugin limit, and
+/// the purge of an uninstall.
+#[test]
+fn work_dir_layout_limit_and_purge() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new();
+    let state = temp.join("plugins.veer-state");
+    let dir = prepare_plugin_process_work_dir(&state, "one", "core").unwrap();
+    assert_eq!(dir, format!("{state}/processes/one/core"));
+    assert_eq!(dir, plugin_process_work_dir(&state, "one", "core"));
+    for path in [state.clone(), format!("{state}/processes"), format!("{state}/processes/one"), dir.clone()] {
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700, "{path}");
+    }
+    std::fs::write(format!("{dir}/cache.db"), b"12345").unwrap();
+    std::fs::create_dir(format!("{dir}/rules")).unwrap();
+    std::fs::write(format!("{dir}/rules/geo.srs"), b"123").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", format!("{dir}/link")).unwrap();
+    assert_eq!(prepare_plugin_process_work_dir(&state, "one", "core").unwrap(), dir, "not idempotent");
+    assert_eq!(plugin_process_work_dir_bytes(&format!("{state}/processes/one")).unwrap(), 8);
+    assert_eq!(plugin_process_work_dir_bytes(&format!("{state}/processes/none")).unwrap(), 0);
+
+    for (plugin, id) in [("../one", "core"), ("one", "../core"), ("One", "core"), ("one", "")] {
+        assert!(prepare_plugin_process_work_dir(&state, plugin, id).is_err(), "{plugin}/{id} accepted");
+    }
+    let outside = TempDir::new();
+    std::os::unix::fs::symlink(&outside.0, format!("{state}/processes/two")).unwrap();
+    let err = prepare_plugin_process_work_dir(&state, "two", "core").unwrap_err();
+    assert!(format!("{err:#}").contains("is not a regular directory"), "{err:#}");
+    assert!(std::fs::read_dir(&outside.0).unwrap().next().is_none(), "created through a symlink");
+
+    // Over 1 GiB together (a sparse file): no process of the plugin starts.
+    let big = std::fs::File::create(format!("{dir}/big")).unwrap();
+    big.set_len(PLUGIN_PROCESS_WORK_DIR_PLUGIN_BYTES).unwrap();
+    let err = prepare_plugin_process_work_dir(&state, "one", "other").unwrap_err();
+    assert_eq!(format!("{err:#}"), "the work directories of the plugin hold 1025 MiB, more than 1024 MiB; clear them with process.clearWorkDir");
+    prepare_plugin_process_work_dir(&state, "three", "core").unwrap();
+
+    purge_plugin_process_work_dirs(&state, "one").unwrap();
+    assert!(std::fs::symlink_metadata(format!("{state}/processes/one")).is_err());
+    purge_plugin_process_work_dirs(&state, "one").unwrap();
+    purge_plugin_process_work_dirs(&state, "two").unwrap();
+    assert!(std::fs::symlink_metadata(format!("{state}/processes/two")).is_err() && outside.0.exists());
+    assert!(std::fs::metadata(format!("{state}/processes/three/core")).is_ok());
+    assert!(purge_plugin_process_work_dirs(&state, "..").is_err());
+    assert!(crate::plugin_state_backup::plugin_state_backup_skip_volatile("processes/three/core/cache.db", false));
+    assert!(crate::plugin_state_backup::plugin_state_backup_skip_volatile("processes", true));
+    assert!(!crate::plugin_state_backup::plugin_state_backup_skip_volatile("processesx", true));
+}
+
+/// A process in its work directory: the directory outlives a restart,
+/// clearWorkDir is refused while it runs, and a restart over the limit
+/// fails with the reason in its stderr.
+#[test]
+fn work_dir_persists_across_restarts_and_clears() {
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let temp = TempDir::new();
+    // Sandbox level "none": no cgroup is required of the runs (the config
+    // is here for its plugins_dir).
+    let cfg = Arc::new(Config {
+        plugins_dir: temp.0.to_string_lossy().into_owned(),
+        plugins_min_sandbox_level: crate::plugin_runtime::PLUGIN_SANDBOX_LEVEL_NONE.into(),
+        ..Default::default()
+    });
+    let state = plugin_process_state_root(Some(&cfg)).unwrap();
+    let registry = PluginProcessRegistry::empty(Some(cfg));
+    let script = |body: &str| PluginProcessRequest {
+        id: "core".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".to_string(), body.to_string(), "veer-process-test".to_string(), "{work_dir}".to_string()].into(),
+        restart: "on-failure".into(),
+        max_restarts: 1,
+        stop_timeout_ms: 100,
+        work_dir: true,
+        ..Default::default()
+    };
+    let req = script(r#"echo "cwd=$(pwd) arg=$1"; echo run >> state.txt; echo "runs=$(wc -l < state.txt)"; exit 9"#);
+    registry.start("one", "v1", req, None).unwrap();
+    let process = registry.get("one", "core").unwrap();
+    wait_done(&process);
+    let dir = plugin_process_work_dir(&state, "one", "core");
+    let (out, _) = process.stdout.snapshot();
+    assert!(out.contains(&format!("cwd={dir} arg={dir}\n")), "{out:?}");
+    assert!(out.contains("runs=1\n") && out.contains("runs=2\n"), "the directory did not outlive the restart: {out:?}");
+    assert_eq!(process.snapshot().starts, 2);
+
+    let mut sleeper = script("sleep 60");
+    sleeper.id = "sleeper".into();
+    sleeper.restart = "never".into();
+    registry.start("one", "v1", sleeper, None).unwrap();
+    let err = registry.clear_work_dir("one", "sleeper").unwrap_err();
+    assert_eq!(format!("{err:#}"), "the process is running; stop it first");
+    registry.stop("one", "sleeper");
+    assert_eq!(registry.clear_work_dir("one", "sleeper").unwrap(), 0);
+    assert_eq!(registry.clear_work_dir("one", "core").unwrap(), 8);
+    assert!(std::fs::symlink_metadata(&dir).is_err(), "work directory remains");
+    assert_eq!(registry.clear_work_dir("one", "never-started").unwrap(), 0);
+
+    // The first run grows the directories past the limit: the restart fails.
+    let mut grow = script("truncate -s 1073741825 big; exit 9");
+    grow.id = "grow".into();
+    registry.start("one", "v1", grow, None).unwrap();
+    let process = registry.get("one", "grow").unwrap();
+    wait_done(&process);
+    assert_eq!(process.snapshot().state, "failed");
+    let (err, _) = process.stderr.snapshot();
+    assert!(err.contains("veer: restart failed: the work directories of the plugin hold 1025 MiB, more than 1024 MiB"), "{err:?}");
+    let mut other = script("exit 0");
+    other.id = "other".into();
+    let err = registry.start("one", "v1", other.clone(), None).unwrap_err();
+    assert!(format!("{err:#}").contains("clear them with process.clearWorkDir"), "{err:#}");
+    assert_eq!(registry.clear_work_dir("one", "grow").unwrap(), 1073741825);
+    registry.start("one", "v1", other, None).unwrap();
+    registry.close_all();
+}
+
+/// `process.logs(id, {since})` from a plugin: only what came after the
+/// cursor, nothing twice, a foreign cursor starts over, a bad one throws.
+#[test]
+fn logs_since_a_cursor_through_runtime() {
+    use crate::plugin_control_runtime::test_support::*;
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "process_logs",
+        r#"{"api_version":"v1","id":"process_logs","name":"Process Logs","version":"1.0.0","kind":"control","stability":"lab","actions":[{"id":"run","runtime_update":"runtime_apply"}],"control":{"main":"control.js","permissions":["exec","kv"]}}"#,
+    );
+    let mut req = managed_test_request("sleep");
+    req.args.as_vec_mut()[1] = "echo one; echo err >&2; sleep 0.3; echo two; sleep 60".into();
+    let data = String::from_utf8(json::marshal(&req).unwrap()).unwrap();
+    write_plugin_control_script(
+        &dir.0,
+        "process_logs",
+        &format!(
+            r#"exports.onAction=function(){{
+  process.start({data});
+  var t=Date.now(), a;
+  do {{ a=process.logs('core'); }} while((a.stdout.indexOf('one')<0 || a.stderr.indexOf('err')<0) && Date.now()-t<5000);
+  var b; t=Date.now();
+  do {{ b=process.logs('core',{{since:a.next}}); }} while(b.stdout.indexOf('two')<0 && Date.now()-t<5000);
+  var c=process.logs('core',{{since:b.next}});
+  var plain=process.logs('core',{{}});
+  var other=process.logs('core',{{since:'0000000000000000.0.0'}});
+  var bad=''; try {{ process.logs('core',{{since:'x'}}); }} catch(e) {{ bad=String(e); }}
+  kv.set('result',{{a:a,b:b,c:c,plain:plain,other:other,bad:bad}});
+}};"#
+        ),
+    );
+    let cfg = test_config(&dir.0);
+    let plugin = load_test_plugin_by_id(&cfg, "process_logs");
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
+    let record = kv_data(&db, "process_logs", "result").expect("result");
+    let value: GoValue = json::from_slice(record.as_bytes()).unwrap();
+    let get = |call: &str, key: &str| match &value {
+        GoValue::Object(map) => match map.get(call) {
+            Some(GoValue::Object(result)) => result.get(key).cloned().unwrap_or(GoValue::Nil),
+            other => panic!("{call}: {other:?}"),
+        },
+        _ => panic!("{record}"),
+    };
+    let text = |call: &str, key: &str| get(call, key).sprint();
+    assert_eq!((text("a", "stdout"), text("a", "stderr"), text("a", "reset")), ("one\n".into(), "err\n".into(), "false".into()), "{record}");
+    assert_eq!((text("b", "stdout"), text("b", "stderr"), text("b", "truncated")), ("two\n".into(), String::new(), "false".into()), "{record}");
+    assert_eq!((text("c", "stdout"), text("c", "stderr"), text("c", "next")), (String::new(), String::new(), text("b", "next")), "{record}");
+    assert!(text("b", "next").ends_with(".8.4"), "{record}");
+    assert_eq!((text("plain", "stdout"), text("plain", "next")), ("one\ntwo\n".into(), text("b", "next")), "{record}");
+    assert_eq!((text("other", "stdout"), text("other", "reset")), ("one\ntwo\n".into(), "true".into()), "{record}");
+    match &value {
+        GoValue::Object(map) => assert!(map.get("bad").map(GoValue::sprint).unwrap_or_default().contains("since is not a cursor from process.logs"), "{record}"),
+        _ => unreachable!(),
+    }
+    rt.close_runtime().unwrap();
 }

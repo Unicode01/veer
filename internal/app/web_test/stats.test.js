@@ -158,6 +158,8 @@ function createHarness() {
     'kernel.note.helperModuleMissing': 'No helper module for {{release}}',
     'kernel.note.helperModuleOtherReleases': 'installed for {{releases}}',
     'kernel.note.helperModuleRebuild': 'run {{command}}',
+    'kernel.note.helperModuleBuilding': 'building in the background',
+    'kernel.note.helperModuleBuildFailed': 'automatic build failed: {{reason}}',
     'kernel.note.helperModuleUnavailable': 'Helper module unavailable'
   };
 
@@ -490,6 +492,22 @@ test('kernel runtime notes flag a helper module missing after a kernel upgrade',
   // Release binaries carry helper support; a host that never installed a module is not nagged.
   assert.equal(helperNotes({compiled:true,loaded:false,available:false,module_installed:false,kernel_release:'6.12.74',
     other_module_releases:[],reason:'not installed'}).length,0);
+
+  // Registered with DKMS: Veer builds the module after booting a new kernel.
+  const dkms={compiled:true,loaded:false,available:false,module_installed:false,kernel_release:'6.12.80',
+    dkms_version:'1.3.0-0123abcd',rebuild_command:'/opt/veer/veer kfuncs build'};
+  const pending=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'boot',state:'building'}}));
+  assert.equal(pending.length,1);
+  assert.ok(pending[0].includes('No helper module for 6.12.80') && pending[0].includes('building in the background'),pending[0]);
+  assert.ok(!pending[0].includes('installed for') && !pending[0].includes('run /opt/veer'),pending[0]);
+  const broken=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'boot',state:'failed',
+    reason:'kernel headers for 6.12.80 not found in /lib/modules/6.12.80/build'}}));
+  assert.equal(broken.length,1);
+  assert.ok(broken[0].includes('automatic build failed: kernel headers for 6.12.80 not found') && broken[0].includes('run /opt/veer/veer kfuncs build'),broken[0]);
+  // A DKMS record (built before the kernel booted) says nothing more.
+  const checked=helperNotes(Object.assign({},dkms,{auto_build:{kernel_release:'6.12.80',origin:'dkms',state:'checked'}}));
+  assert.equal(checked.length,1);
+  assert.ok(!checked[0].includes('automatic') && !checked[0].includes('background'),checked[0]);
 });
 
 test('applyKernelFeatureVisibility hides egress nat surfaces when kernel dataplane is unavailable', () => {
@@ -721,4 +739,121 @@ test('runtime notes render as one list with a title, a time and their own dismis
   app.state.kernelRuntimeDismissedNotes = { 'kernel.note.lastRetry|kernel.note.lastRetry · 15:29:02 · tc attach vmbr2 port tap108i0: interface not found': true };
   app.renderKernelRuntime();
   assert.equal(collectKernelRuntimeNotes(app.el.kernelRuntimeSummary).length, 1);
+});
+
+function kernelMemoryData(overrides) {
+  return Object.assign({
+    kernel_release: '6.12.0-1-amd64',
+    accuracy: 'usage',
+    total_bytes: 81000000,
+    map_count: 12,
+    map_bytes: 80200000,
+    program_count: 40,
+    program_bytes: 800000,
+    program_translated_bytes: 500000,
+    program_jited_bytes: 300000,
+    maps: [
+      { name: 'flows_v4', id: 11, type: 'LRUHash', key_size: 16, value_size: 152, max_entries: 131072, bytes: 25200000, owner: 'tc' },
+      { name: 'nat_peers_v4', id: 12, type: 'Hash', key_size: 16, value_size: 64, max_entries: 131072, bytes: 13600000, owner: 'tc' },
+      { name: 'fw_conntrack', id: 40, type: 'LRUHash', key_size: 40, value_size: 16, max_entries: 65536, bytes: 4000000 }
+    ],
+    cpu: { bpf_stats_enabled: false }
+  }, overrides || {});
+}
+
+function activeKernelCard(app) {
+  return app.el.kernelRuntimeSummary.childNodes[1];
+}
+
+test('the kernel assignments card shows kernel memory and marks an estimate', () => {
+  const { app } = createHarness();
+  app.state.kernelRuntime.data = baseRuntimeData();
+  app.applyKernelMemory(kernelMemoryData());
+  app.renderKernelRuntime();
+  let text = collectText(activeKernelCard(app));
+  assert.ok(text.includes('kernel.memory.summary'), text);
+  assert.ok(text.includes('kernel.memory.details'), text);
+  assert.ok(!text.includes('kernel.memory.estimate'), 'actual usage is not an estimate: ' + text);
+
+  app.applyKernelMemory(kernelMemoryData({ accuracy: 'footprint', kernel_release: '5.15.0-203-generic' }));
+  app.renderKernelRuntime();
+  text = collectText(activeKernelCard(app));
+  assert.ok(text.includes('kernel.memory.estimate'), text);
+
+  // No data (an older daemon or a host without eBPF): no memory line, no CPU line.
+  app.applyKernelMemory({});
+  app.renderKernelRuntime();
+  text = collectText(activeKernelCard(app));
+  assert.ok(!text.includes('kernel.memory') && !text.includes('kernel.cpu'), text);
+});
+
+test('the memory panel lists the largest maps and folds the rest', () => {
+  const { app } = createHarness();
+  app.popoverSection = (opts) => makeNode('section', { className: opts.className, text: opts.title + (opts.summary ? ' ' + opts.summary : ''), children: opts.children, attrs: opts.open ? { open: true } : {} });
+  app.popoverRows = (rows) => makeNode('dl', { children: rows.filter(Boolean).map((row) => makeNode('div', { text: [row.label, row.value, row.hint].filter(Boolean).join(' | ') })) });
+  const maps = [];
+  for (let i = 0; i < 11; i++) maps.push({ name: 'map' + i, id: i + 1, max_entries: 1000 - i, bytes: 1000 - i, owner: i === 0 ? 'tc' : '' });
+  const sections = app.kernelMemoryPanelSections(kernelMemoryData({ maps: maps, accuracy: 'footprint' }));
+  assert.equal(sections.map((section) => section.className).join(' '), 'kernel-memory-totals kernel-memory-maps kernel-memory-other-maps');
+  const largest = sections[1].childNodes[0].childNodes.map((row) => row.textContent);
+  assert.equal(largest.length, 8);
+  assert.ok(largest[0].startsWith('map0 (TC) | 1000 | kernel.memory.capacity'), largest[0]);
+  const rest = sections[2];
+  assert.equal(rest.childNodes[0].childNodes.length, 3);
+  assert.ok(rest.textContent.includes('3 · '), rest.textContent);
+  assert.ok(!Object.prototype.hasOwnProperty.call(rest.attributes, 'open'), 'the rest starts folded');
+  assert.ok(collectText(sections[0]).includes('kernel.memory.accuracyFootprint'), collectText(sections[0]));
+});
+
+test('the CPU line follows the kernel statistic and two samples', () => {
+  const { app } = createHarness();
+  app.state.kernelRuntime.data = baseRuntimeData();
+  app.applyKernelMemory(kernelMemoryData());
+  app.renderKernelRuntime();
+  assert.ok(collectText(activeKernelCard(app)).includes('kernel.cpu.off'));
+
+  // The first sample with the statistic on: the average since it was switched on.
+  app.applyKernelMemory(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 2000000, run_count: 10000, sampled_at_ns: 1000000000 } }));
+  app.renderKernelRuntime();
+  let text = collectText(activeKernelCard(app));
+  assert.ok(text.includes('kernel.cpu.average') && !text.includes('kernel.cpu.off'), text);
+
+  // The next sample 5 s later: share of one CPU and runs per second.
+  app.applyKernelMemory(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 52000000, run_count: 260000, sampled_at_ns: 6000000000 } }));
+  assert.deepEqual(JSON.parse(JSON.stringify(app.state.kernelMemory.cpuRate)), { cpuShare: 0.01, runsPerSecond: 50000, averageNs: 200 });
+  app.renderKernelRuntime();
+  text = collectText(activeKernelCard(app));
+  assert.ok(text.includes('kernel.cpu.rate'), text);
+
+  // The same view served again keeps the rate; a restart of the counters drops it.
+  app.applyKernelMemory(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 52000000, run_count: 260000, sampled_at_ns: 6000000000 } }));
+  assert.ok(app.state.kernelMemory.cpuRate);
+  app.applyKernelMemory(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 10, run_count: 1, sampled_at_ns: 7000000000 } }));
+  assert.equal(app.state.kernelMemory.cpuRate, null);
+  app.applyKernelMemory(kernelMemoryData());
+  assert.equal(app.state.kernelMemory.cpuRate, null);
+
+  assert.equal(app.kernelMemoryCpuRate(null, { bpf_stats_enabled: true }), null);
+  assert.equal(app.kernelMemoryCpuRate({ bpf_stats_enabled: true, sampled_at_ns: 5 }, { bpf_stats_enabled: true, sampled_at_ns: 5 }), null);
+});
+
+test('the memory view is only fetched for the diagnostics page', async () => {
+  const { app } = createHarness();
+  const calls = [];
+  app.apiCall = async (method, path) => {
+    calls.push(path);
+    if (path === '/api/kernel/memory') return kernelMemoryData();
+    return baseRuntimeData();
+  };
+  app.state.activeTab = 'rules';
+  await app.loadKernelRuntime();
+  assert.deepEqual(calls, ['/api/kernel/runtime']);
+  assert.equal(app.state.kernelMemory ? app.state.kernelMemory.data : null, null);
+
+  calls.length = 0;
+  app.state.activeTab = 'diagnostics';
+  await app.loadKernelRuntime();
+  assert.deepEqual(calls.sort(), ['/api/kernel/memory', '/api/kernel/runtime']);
+  assert.equal(app.state.kernelMemory.data.total_bytes, 81000000);
+  assert.ok(collectText(activeKernelCard(app)).includes('kernel.memory.summary'));
 });

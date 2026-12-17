@@ -269,30 +269,9 @@
     margin-left: 0;
 }
 
+/* A .ui-notice (tables.css) once it has something to say. */
 .transparent-warning {
-    display: none;
     margin: -2px 0 14px;
-    padding: 12px 14px;
-    border-radius: var(--r-md);
-    font-size: var(--fs-md);
-    line-height: 1.6;
-    border: 1px solid transparent;
-}
-
-.transparent-warning.is-visible {
-    display: block;
-}
-
-.transparent-warning.is-info {
-    background: var(--warning-bg);
-    border-color: var(--warning-border);
-    color: var(--warning-text);
-}
-
-.transparent-warning.is-warning {
-    background: var(--danger-bg);
-    border-color: var(--danger-border);
-    color: var(--danger-text);
 }
 
 @keyframes spin {

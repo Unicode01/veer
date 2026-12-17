@@ -10,10 +10,22 @@
 //! loop runs on a thread of its own that sleeps between passes: one wakeup a
 //! pass, where a runtime timer that hands each pass to the blocking pool
 //! wakes several threads. The tokio task only waits for that thread.
+//!
+//! Not in Go: the loop sleeps until the earliest item is due (kernel
+//! maintenance every 10 s, the attachment check every 15 s, ...), at most
+//! [`MONITOR_IDLE_MAX`], instead of passing every 2 s. It keeps the 2 s
+//! pass while anything needs it: userspace workers, draining workers,
+//! kernel pressure, a plugin directory without a working watch. A change
+//! that may need a pass sooner wakes it ([`MonitorWake`]): a managed
+//! network input, a dataplane reconcile, a plugin directory event, a
+//! stats reader, the netlink monitor losing its subscription. Passes stay
+//! at least 2 s apart.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::gosync::{Condvar, Mutex};
 
 use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
@@ -28,11 +40,16 @@ use crate::kernel_runtime_recovery::{
     summarize_unhealthy_kernel_attachments,
 };
 use crate::kernel_runtime_view::snapshot_kernel_runtime_engines;
-use crate::plugin_package_probation::PLUGIN_PACKAGE_PROBATION_CHECK_EVERY;
+use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;
+use crate::plugin_hot_reload::PLUGIN_CATALOG_DRIFT_SAFETY_EVERY;
+use crate::plugin_package_probation::{plugin_package_probation_check_idle, PLUGIN_PACKAGE_PROBATION_CHECK_EVERY, PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY};
+use crate::plugin_package_trust::plugin_package_state_generation;
 use crate::procmgr::{
-    ProcessManager, WorkerInfo, KERNEL_ATTACHMENT_CHECK_EVERY, KERNEL_DEGRADED_REBUILD_COOLDOWN, KERNEL_FALLBACK_RETRY_INTERVAL, MANAGED_NETWORK_RELOAD_DEBOUNCE,
+    PmState, ProcessManager, WorkerInfo, KERNEL_ATTACHMENT_CHECK_EVERY, KERNEL_DEGRADED_REBUILD_COOLDOWN, KERNEL_FALLBACK_RETRY_INTERVAL,
+    KERNEL_STATS_REFRESH_INTERVAL, MANAGED_NETWORK_DRIFT_CHECK_EVERY, MANAGED_NETWORK_DRIFT_SAFETY_EVERY, MANAGED_NETWORK_RELOAD_DEBOUNCE,
     REDISTRIBUTE_RETRY_DELAY, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED,
 };
+use crate::plugin_catalog_watch::plugin_catalog_watch_healthy;
 use crate::procmgr_ipc::{mark_worker_config_ack_timeout, WorkerConn};
 use crate::procmgr_managed_network_reload::managed_runtime_drift_check_due;
 use crate::procmgr_redistribute::CloseOnDrop;
@@ -45,8 +62,120 @@ use crate::kernel_runtime_degraded_linux::kernel_runtime_idle_degraded_rebuild_r
 #[cfg(not(target_os = "linux"))]
 use crate::kernel_runtime_view::kernel_runtime_idle_degraded_rebuild_reason;
 
-/// The monitor's tick.
+/// The monitor's tick while something needs watching, and the shortest
+/// time between two passes.
 pub const MONITOR_INTERVAL: GoDuration = GoDuration::from_secs(2);
+
+/// The longest the monitor sleeps when nothing is due sooner: the pressure
+/// sampler's idle interval (20 s), which a pass refreshes.
+pub const MONITOR_IDLE_MAX: GoDuration = GoDuration::from_secs(20);
+
+/// Brings the monitor's next pass forward: a change that may need a pass
+/// before the earliest item it waited for. Shared (an Arc) with the plugin
+/// directory watch, which wakes it from its own thread.
+#[derive(Debug, Default)]
+pub struct MonitorWake {
+    generation: Mutex<u64>,
+    cond: Condvar,
+}
+
+impl MonitorWake {
+    pub fn wake(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.cond.notify_all();
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    /// Waits until `deadline` or a wake after `seen`; the generation then.
+    pub fn wait_until(&self, seen: u64, deadline: Instant) -> u64 {
+        let mut generation = self.generation.lock();
+        while *generation == seen {
+            let (next, timed_out) = self.cond.wait_until(generation, deadline);
+            generation = next;
+            if timed_out {
+                break;
+            }
+        }
+        *generation
+    }
+}
+
+/// When `at` plus `every` comes, from `now` (now when `at` is unset).
+fn due_after(at: &GoTime, every: GoDuration, now: &GoTime) -> GoDuration {
+    if at.is_zero() {
+        return GoDuration(0);
+    }
+    at.add(every).sub(now)
+}
+
+impl PmState {
+    /// How long the monitor may sleep after a pass at `now`: until the
+    /// earliest item its next pass would run is due, MONITOR_INTERVAL while
+    /// anything needs the 2 s pass, and never longer than
+    /// MONITOR_IDLE_MAX. `kernel_maintenance_every` is the manager's, None
+    /// without a kernel runtime; `plugins_enabled` says whether the plugin
+    /// directory is watched; `netlink_watched` and `drift_dirty` are the
+    /// manager's flags.
+    pub fn monitor_next_delay_locked(
+        &self,
+        now: &GoTime,
+        kernel_maintenance_every: Option<GoDuration>,
+        plugins_enabled: bool,
+        netlink_watched: bool,
+        drift_dirty: bool,
+    ) -> GoDuration {
+        let w = &self.workers;
+        let workers = w.rule_workers.values().any(|wi| !wi.rules.is_empty())
+            || w.range_workers.values().any(|wi| !wi.ranges.is_empty())
+            || w.shared_proxy.is_some()
+            || !w.draining_workers.is_empty();
+        let pressure = &self.kernel.kernel_pressure_snapshot;
+        let pressured = pressure.is_active() || pressure.level() != KernelRuntimePressureLevel::None || self.has_pressure_triggered_kernel_fallbacks_locked();
+        let catalog = &self.plugin_catalog;
+        let catalog_unwatched = plugins_enabled && (catalog.plugin_catalog_scan_running || !plugin_catalog_watch_healthy(catalog.plugin_catalog_watch.as_deref()));
+        if workers || pressured || catalog_unwatched {
+            return MONITOR_INTERVAL;
+        }
+        let mut due = vec![MONITOR_IDLE_MAX];
+        if let Some(maintenance_every) = kernel_maintenance_every {
+            let k = &self.kernel;
+            due.push(due_after(&k.kernel_maintenance_at, maintenance_every, now));
+            due.push(due_after(&k.kernel_attachment_check_at, KERNEL_ATTACHMENT_CHECK_EVERY, now));
+            due.push(due_after(&k.kernel_degraded_check_at, KERNEL_DEGRADED_REBUILD_COOLDOWN, now));
+            if !self.summarize_transient_kernel_fallbacks_locked().is_empty() {
+                due.push(due_after(&self.kernel_retry.kernel_retry_at, KERNEL_FALLBACK_RETRY_INTERVAL, now));
+            }
+            let ks = &self.kernel_stats;
+            let owners = !k.kernel_rules.is_empty() || !k.kernel_ranges.is_empty() || !k.kernel_egress_nats.is_empty();
+            if owners && !ks.kernel_stats_demand_at.is_zero() && now.sub(&ks.kernel_stats_demand_at) <= crate::procmgr::KERNEL_STATS_DEMAND_WINDOW {
+                due.push(due_after(&ks.kernel_stats_at, KERNEL_STATS_REFRESH_INTERVAL, now));
+            }
+        }
+        let drift_every = if !netlink_watched || drift_dirty { MANAGED_NETWORK_DRIFT_CHECK_EVERY } else { MANAGED_NETWORK_DRIFT_SAFETY_EVERY };
+        due.push(due_after(&self.managed.managed_runtime_drift_check_at, drift_every, now));
+        if plugins_enabled {
+            due.push(due_after(&catalog.plugin_catalog_check_at, PLUGIN_CATALOG_DRIFT_SAFETY_EVERY, now));
+        }
+        let pr = &self.plugin_reconcile;
+        let probation_idle = plugin_package_probation_check_idle(pr.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now);
+        let probation_every = if probation_idle { PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY } else { PLUGIN_PACKAGE_PROBATION_CHECK_EVERY };
+        due.push(due_after(&pr.plugin_probation_check_at, probation_every, now));
+        if !go_trim_space(&pr.plugin_reconcile_last_error).is_empty() {
+            due.push(if pr.plugin_reconcile_next_retry_at.is_zero() { GoDuration(0) } else { pr.plugin_reconcile_next_retry_at.sub(now) });
+        }
+        let recheck = &self.inventory.network_inventory_stable_recheck_at;
+        if !recheck.is_zero() {
+            due.push(recheck.sub(now));
+        }
+        let earliest = due.into_iter().min().unwrap_or(MONITOR_IDLE_MAX);
+        earliest.max(MONITOR_INTERVAL).min(MONITOR_IDLE_MAX)
+    }
+}
 
 /// Go `scheduleKernelDegradedIdleRebuildCheck`: (check now, next last
 /// check time), at most every 30 s and only with a kernel runtime.
@@ -143,23 +272,64 @@ impl ProcessManager {
         }
     }
 
-    /// The monitor's loop: a pass a period after the previous one started,
-    /// or right away after one that took longer (the ticker's Delay
-    /// behaviour). Blocks until shutdown.
+    /// The monitor's loop: the first pass MONITOR_INTERVAL in, each next
+    /// one when [`PmState::monitor_next_delay_locked`] says from the start
+    /// of the last (right away after one that took longer), or sooner on a
+    /// wake, but never within MONITOR_INTERVAL of the last. Blocks until
+    /// shutdown (which wakes it).
     fn run_monitor(self: &Arc<Self>) {
         let _done = CloseOnDrop(&self.monitor_done);
         let _watch = CloseWatchOnDrop(self);
         let period = MONITOR_INTERVAL.to_std();
+        let mut seen = self.monitor_wake.generation();
+        let mut last_pass: Option<Instant> = None;
         let mut next = Instant::now() + period;
         loop {
-            if self.shutdown.wait_blocking_timeout(next.saturating_duration_since(Instant::now())) {
-                return;
+            loop {
+                if self.shutdown.is_closed() {
+                    return;
+                }
+                if Instant::now() >= next {
+                    break;
+                }
+                let generation = self.monitor_wake.wait_until(seen, next);
+                if generation != seen {
+                    seen = generation;
+                    let now = Instant::now();
+                    let earliest = last_pass.map_or(now, |at| (at + period).max(now));
+                    next = next.min(earliest);
+                }
             }
-            next = Instant::now() + period;
+            let started = Instant::now();
+            last_pass = Some(started);
             if !self.monitor_pass() {
                 return;
             }
+            next = started + self.monitor_next_delay().to_std();
         }
+    }
+
+    /// See [`PmState::monitor_next_delay_locked`]. Also hands the plugin
+    /// directory watch (which a pass may have opened) the wake.
+    pub fn monitor_next_delay(&self) -> GoDuration {
+        let plugins_enabled = self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
+        let st = self.state.lock();
+        if let Some(watch) = &st.plugin_catalog.plugin_catalog_watch {
+            let wake = self.monitor_wake.clone();
+            watch.set_waker(Arc::new(move || wake.wake()));
+        }
+        st.monitor_next_delay_locked(
+            &GoTime::now(),
+            self.kernel_runtime.is_some().then_some(self.kernel_maintenance_every),
+            plugins_enabled,
+            self.netlink_inventory_watched.load(Ordering::SeqCst),
+            self.managed_runtime_drift_dirty.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Wakes the monitor for a pass sooner than its next due item.
+    pub fn wake_monitor(&self) {
+        self.monitor_wake.wake();
     }
 
     /// One pass of the monitor (the body of Go's loop); false once the
@@ -555,6 +725,8 @@ impl ProcessManager {
                 }
             }
         }
+        // Hourly, on a pass that runs anyway (docs/DEVICES.md 9.4).
+        self.auto_clean_devices(Instant::now());
         true
     }
 }

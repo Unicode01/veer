@@ -922,6 +922,10 @@ impl PluginControlNetAdmin for LinuxPluginControlNetAdmin {
         Some(self)
     }
 
+    fn qdisc_admin(&self) -> Option<&dyn crate::plugin_control_net_qdisc::PluginControlNetQdiscAdmin> {
+        Some(self)
+    }
+
     fn namespace_runner(&self) -> Option<&dyn PluginControlNetNamespaceRunner> {
         Some(self)
     }

@@ -7,6 +7,11 @@
 //! is killed on timeout, stop or truncation, and once more after the
 //! command exits so nothing it left behind survives.
 //!
+//! With `work_dir` (control.exec.work_dir.v1) the command runs instead in
+//! a new private directory holding the request's files, which `{work_dir}`
+//! in argv names and which is removed with everything in it when the
+//! command ends.
+//!
 //! Go's os/exec `WaitDelay` (100 ms) is kept: output pipes still held by a
 //! leftover child after the command exits (or after it was cancelled) are
 //! abandoned after that delay, which counts as truncated output when the
@@ -22,7 +27,8 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{self, Decoder, GoSlice, GoValue};
 
-use crate::model::Config;
+use crate::model::{Config, PluginFileInfo, PluginProcessFile};
+use crate::plugin_control_process::{materialize_plugin_process_files, platform, validate_plugin_work_dir_files, PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER};
 use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost};
 
 pub const PLUGIN_EXEC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,6 +46,41 @@ veer_gocompat::go_json_struct! {
         pub args: GoSlice<String> => "args",
         pub stdin: String => "stdin",
         pub timeout_ms: i64 => "timeout_ms" as "int64",
+        /// Run in a new private directory that is removed when the command
+        /// ends (control.exec.work_dir.v1); `{work_dir}` in args names it.
+        /// Left out of the JSON when false.
+        pub work_dir: bool => "work_dir" [omitempty],
+        /// Files of the plugin's file areas copied into that directory
+        /// first, as for process.start.
+        pub files: GoSlice<PluginProcessFile> => "files" [omitempty],
+    }
+}
+
+/// The private directory of one `process.exec` with `work_dir`: new for
+/// the call (0700; on Linux under the managed-process root, so a daemon
+/// killed mid-call leaves nothing for long), holding the request's files,
+/// and removed with everything in it when dropped. Symbolic links the
+/// command made there are removed, not followed.
+pub struct PluginExecWorkDir {
+    path: String,
+}
+
+impl PluginExecWorkDir {
+    pub fn create(files: &[PluginProcessFile], open: &dyn Fn(&str) -> Result<(PluginFileInfo, std::fs::File)>) -> Result<PluginExecWorkDir> {
+        let path = platform::new_plugin_managed_process_directory().map_err(|err| anyhow!("create private work directory: {err:#}"))?;
+        let dir = PluginExecWorkDir { path };
+        materialize_plugin_process_files(&dir.path, files, open)?;
+        Ok(dir)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl Drop for PluginExecWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -78,30 +119,41 @@ impl PluginControlHost {
             Ok(timeout) => timeout,
             Err(err) => throwf!("{API}: {err:#}"),
         };
-        let timeout = self.bounded_transport_timeout(timeout, API)?;
-        let stop = self.execution_stop.clone();
-        let stopped = move || stop.as_ref().and_then(|vm| vm.upgrade()).is_some_and(|vm| vm.stopped());
-        let (result, err) = run_plugin_exec(&request, timeout, &stopped);
-        let outcome = if err.is_some() || result.exit_code != 0 || result.timed_out || result.cancelled || result.truncated { "error" } else { "success" };
+        self.bounded_transport_timeout(timeout, API)?;
         // Arguments, stdin and output may hold credentials: only metadata
         // is audited.
-        pending::record_plugin_audit(
-            self.db().as_ref(),
-            self.plugin().id(),
-            API,
-            "control",
-            outcome,
-            [
+        let audit = |outcome: &str, result: &PluginExecResult| {
+            let mut details = vec![
                 ("command", GoValue::String(request.command.clone())),
                 ("exit_code", GoValue::Int(result.exit_code)),
                 ("timed_out", GoValue::Bool(result.timed_out)),
                 ("cancelled", GoValue::Bool(result.cancelled)),
                 ("truncated", GoValue::Bool(result.truncated)),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), value))
-            .collect(),
-        );
+            ];
+            if request.work_dir {
+                details.push(("files", GoValue::Int(request.files.len() as i64)));
+            }
+            pending::record_plugin_audit(self.db().as_ref(), self.plugin().id(), API, "control", outcome, details.into_iter().map(|(key, value)| (key.to_string(), value)).collect());
+        };
+        // The files are in place before the command's time starts.
+        let work = if request.work_dir {
+            match PluginExecWorkDir::create(&request.files, &|file| self.plugin_file_open(file)) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    audit("error", &PluginExecResult { exit_code: -1, ..Default::default() });
+                    throwf!("{API}: {err:#}");
+                }
+            }
+        } else {
+            None
+        };
+        let timeout = self.bounded_transport_timeout(timeout, API)?;
+        let stop = self.execution_stop.clone();
+        let stopped = move || stop.as_ref().and_then(|vm| vm.upgrade()).is_some_and(|vm| vm.stopped());
+        let (result, err) = run_plugin_exec_in(&request, work.as_ref().map(PluginExecWorkDir::path), timeout, &stopped);
+        drop(work);
+        let outcome = if err.is_some() || result.exit_code != 0 || result.timed_out || result.cancelled || result.truncated { "error" } else { "success" };
+        audit(outcome, &result);
         if let Some(err) = err {
             throwf!("{API}: {err:#}");
         }
@@ -136,9 +188,16 @@ pub fn validate_plugin_exec_request(request: &PluginExecRequest) -> Result<Durat
         }
         size += arg.len();
     }
+    for file in request.files.iter() {
+        size += file.name.len() + file.file.len();
+    }
     if size > PLUGIN_EXEC_MAX_INPUT_BYTES {
         return Err(anyhow!("input exceeds {PLUGIN_EXEC_MAX_INPUT_BYTES} bytes"));
     }
+    if !request.work_dir && request.args.iter().any(|arg| arg.contains(PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER)) {
+        return Err(anyhow!("{{work_dir}} requires work_dir"));
+    }
+    validate_plugin_work_dir_files(request.work_dir, &request.files)?;
     if request.timeout_ms == 0 {
         return Ok(PLUGIN_EXEC_DEFAULT_TIMEOUT);
     }
@@ -300,16 +359,26 @@ fn exit_code(status: &ExitStatus) -> i64 {
 /// the error (`execute command: ...`). `stopped` is Go's `executionStop`
 /// channel.
 pub fn run_plugin_exec(request: &PluginExecRequest, timeout: Duration, stopped: &dyn Fn() -> bool) -> (PluginExecResult, Option<anyhow::Error>) {
+    run_plugin_exec_in(request, None, timeout, stopped)
+}
+
+/// `run_plugin_exec` in `work_dir` (the current directory and `{work_dir}`
+/// of argv) when given.
+pub fn run_plugin_exec_in(request: &PluginExecRequest, work_dir: Option<&str>, timeout: Duration, stopped: &dyn Fn() -> bool) -> (PluginExecResult, Option<anyhow::Error>) {
     let deadline = Instant::now() + timeout;
     if stopped() {
         return (PluginExecResult::default(), Some(anyhow!("plugin execution stopped")));
     }
+    let args = request.args.iter().map(|arg| match work_dir {
+        Some(dir) => arg.replace(PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER, dir),
+        None => arg.clone(),
+    });
     let mut command = Command::new(&request.command);
     command
-        .args(request.args.iter())
+        .args(args)
         .env_clear()
         .envs(plugin_exec_environment())
-        .current_dir(plugin_exec_directory(&request.command))
+        .current_dir(work_dir.map(str::to_string).unwrap_or_else(|| plugin_exec_directory(&request.command)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

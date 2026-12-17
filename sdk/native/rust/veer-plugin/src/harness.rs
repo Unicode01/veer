@@ -24,7 +24,38 @@ struct FakeState {
     pending_applies: Vec<String>,
     dataplane_reconciles: u64,
     clock_ms: u64,
+    /// Worker timers (`timer.local.*`).
+    local_timers: BTreeMap<String, Value>,
+    /// Maps opened with `ebpf.mapOpen`, as "object/map".
+    open_maps: Vec<String>,
+    /// onLocalTimer runs: only the worker's methods answer.
+    local_handler: bool,
 }
+
+/// The methods a plugin worker serves itself in onLocalTimer
+/// (PLUGIN_NATIVE_WORKER_METHODS).
+const WORKER_LOCAL_METHODS: &[&str] = &[
+    "crypto.md5",
+    "crypto.randomBytes",
+    "ebpf.mapGet",
+    "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
+    "net.l2.exchange",
+    "net.l2.exchangeMany",
+    "net.l2.recv",
+    "net.l2.recvMany",
+    "net.l2.send",
+    "net.link.get",
+    "net.link.getOffloads",
+    "net.link.list",
+    "net.udp.exchange",
+    "net.udp.recv",
+    "net.udp.send",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout",
+];
 
 /// An in-memory host: resources, kv and timers behave like the real host's,
 /// every call is recorded, and adapters model the rest (the kernel, other
@@ -34,6 +65,8 @@ pub struct FakeHost {
     adapters: Mutex<HashMap<String, Adapter>>,
     runtime_updates: Mutex<HashMap<String, String>>,
     features: Mutex<Vec<String>>,
+    /// `plugin.host()`'s `read_only` and `read_only_paused_until`.
+    read_only: Mutex<(bool, i64)>,
 }
 
 impl FakeHost {
@@ -43,6 +76,7 @@ impl FakeHost {
             adapters: Mutex::new(HashMap::new()),
             runtime_updates: Mutex::new(HashMap::new()),
             features: Mutex::new(Vec::new()),
+            read_only: Mutex::new((false, 0)),
         })
     }
 
@@ -57,6 +91,13 @@ impl FakeHost {
 
     pub fn set_available_features(&self, features: &[&str]) {
         *self.features.lock().unwrap() = features.iter().map(|feature| feature.to_string()).collect();
+    }
+
+    /// Read-only mode as `plugin.host()` reports it (`paused_until`: Unix
+    /// seconds a `veer readonly off --for` pause ends, or 0). Deliver the
+    /// `readonly.changed` event with [`Harness::run`].
+    pub fn set_read_only(&self, read_only: bool, paused_until: i64) {
+        *self.read_only.lock().unwrap() = (read_only, paused_until);
     }
 
     pub fn calls(&self) -> Vec<(String, Value)> {
@@ -131,6 +172,27 @@ impl FakeHost {
 
     pub fn timers(&self) -> BTreeMap<String, Value> {
         self.state.lock().unwrap().timers.clone()
+    }
+
+    /// The worker timers (`timer.local.*`) the plugin has set.
+    pub fn local_timers(&self) -> BTreeMap<String, Value> {
+        self.state.lock().unwrap().local_timers.clone()
+    }
+
+    pub fn local_timer(&self, name: &str) -> Option<Value> {
+        self.state.lock().unwrap().local_timers.get(name).cloned()
+    }
+
+    /// The maps opened with `ebpf.mapOpen`, as "object/map".
+    pub fn open_maps(&self) -> Vec<String> {
+        self.state.lock().unwrap().open_maps.clone()
+    }
+
+    /// Drops the worker's timers and map handles, like a new instance.
+    pub fn reset_worker(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.local_timers.clear();
+        state.open_maps.clear();
     }
 
     pub fn timer(&self, name: &str) -> Option<Value> {
@@ -291,6 +353,8 @@ impl FakeHost {
                 Ok(Value::Null)
             }
             "timer.list" => Ok(Value::Array(state.timers.values().cloned().collect())),
+            // The map's shape; adapters model real maps.
+            "ebpf.mapOpen" => Ok(json!({"object": arg(0), "map": arg(1), "type": 1, "key_size": 4, "value_size": 8, "max_entries": 1, "per_cpu": false})),
             "log.info" | "log.warn" | "log.error" | "log.debug" => {
                 let level = match method {
                     "log.warn" => LogLevel::Warn,
@@ -304,9 +368,56 @@ impl FakeHost {
             "plugin.host" => {
                 drop(state);
                 let features = self.features.lock().unwrap().clone();
-                Ok(json!({"os": "linux", "arch": "amd64", "available_features": features, "features": []}))
+                let (read_only, paused_until) = *self.read_only.lock().unwrap();
+                Ok(json!({
+                    "os": "linux",
+                    "arch": "amd64",
+                    "available_features": features,
+                    "features": [],
+                    "read_only": read_only,
+                    "read_only_paused_until": paused_until
+                }))
             }
             _ => Err(format!("{method}: not modeled by the fake host")),
+        }
+    }
+}
+
+impl FakeHost {
+    /// The worker's side of a call: refuses host methods in onLocalTimer
+    /// and map reads without a handle there, and keeps worker timers and
+    /// map handles. Some(result) when the worker answered on its own.
+    fn worker_call(&self, method: &str, list: &[Value]) -> Option<Result<Value, String>> {
+        let arg = |index: usize| list.get(index).cloned().unwrap_or(Value::Null);
+        let mut state = self.state.lock().unwrap();
+        if state.local_handler && !WORKER_LOCAL_METHODS.contains(&method) {
+            return Some(Err(format!("{method} is not available in onLocalTimer, which runs in the plugin worker without the host; post a wake (host.post) and continue in onWake")));
+        }
+        match method {
+            "timer.local.setTimeout" | "timer.local.setInterval" => {
+                let name = js::token(&arg(0));
+                let delay = js::number(&arg(1));
+                if !(10.0..=86_400_000.0).contains(&delay) {
+                    return Some(Err("timer delay must be between 10 and 86400000 ms".to_string()));
+                }
+                let kind = if method == "timer.local.setInterval" { "interval" } else { "timeout" };
+                let payload = if arg(2).is_null() { json!({}) } else { arg(2) };
+                state.local_timers.insert(name.clone(), json!({"name": name, "kind": kind, "delay_ms": delay.trunc() as u64, "payload": payload}));
+                Some(Ok(Value::Null))
+            }
+            "timer.local.clear" => {
+                state.local_timers.remove(&js::token(&arg(0)));
+                Some(Ok(Value::Null))
+            }
+            "timer.local.list" => Some(Ok(Value::Array(state.local_timers.values().cloned().collect()))),
+            "ebpf.mapGet" | "ebpf.mapGetPerCPU" if state.local_handler => {
+                let (object, map) = if list.len() == 3 { (js::text(&arg(0)), js::text(&arg(1))) } else { (String::new(), js::text(&arg(0))) };
+                if !state.open_maps.contains(&format!("{object}/{map}")) {
+                    return Some(Err(format!("{method}: map {map} is not open in this worker; call ebpf.mapOpen in a host handler first")));
+                }
+                None
+            }
+            _ => None,
         }
     }
 }
@@ -319,6 +430,9 @@ impl HostBackend for FakeHost {
             _ => Vec::new(),
         };
         self.state.lock().unwrap().calls.push((method.to_string(), args));
+        if let Some(result) = self.worker_call(method, &list) {
+            return serde_json::to_vec(&result?).map_err(|err| err.to_string());
+        }
         // Take the adapter out while it runs, so it may call back into the
         // fake host (for example to read a resource).
         let adapter = self.adapters.lock().unwrap().remove(method);
@@ -330,6 +444,15 @@ impl HostBackend for FakeHost {
             }
             None => self.builtin(method, &list)?,
         };
+        // The worker keeps the handle a successful ebpf.mapOpen brought.
+        if method == "ebpf.mapOpen" {
+            let (object, map) = if list.len() >= 2 { (js::text(&list[0]), js::text(&list[1])) } else { (String::new(), js::text(list.first().unwrap_or(&Value::Null))) };
+            let key = format!("{object}/{map}");
+            let mut state = self.state.lock().unwrap();
+            if !state.open_maps.contains(&key) {
+                state.open_maps.push(key);
+            }
+        }
         serde_json::to_vec(&result).map_err(|err| err.to_string())
     }
 
@@ -456,6 +579,35 @@ impl<P: Plugin> Harness<P> {
         }
         let ctx = self.context("timer", json!({"timer": timer}));
         self.run(MsgKind::Timer, "onTimer", ctx)
+    }
+
+    /// Fires a worker timer as the plugin worker does: `onLocalTimer`, where
+    /// only the worker's own methods answer. A timeout is removed first.
+    pub fn fire_local_timer(&mut self, name: &str) -> crate::Result<Outcome> {
+        let timer = self.fake.local_timer(name).unwrap_or_else(|| panic!("worker timer {name} is not set"));
+        if js::text(js::get(&timer, "kind")) == "timeout" {
+            self.fake.state.lock().unwrap().local_timers.remove(name);
+        }
+        let mut info = timer.clone();
+        info["local"] = json!(true);
+        info["fired_at"] = json!(self.fake.state.lock().unwrap().clock_ms);
+        let ctx = self.context("timer", json!({"timer": info}));
+        self.fake.state.lock().unwrap().local_handler = true;
+        let outcome = self.run(MsgKind::Timer, "onLocalTimer", ctx);
+        self.fake.state.lock().unwrap().local_handler = false;
+        outcome
+    }
+
+    /// Delivers what the plugin posted (`host.post`) as `onWake` messages,
+    /// the way the host does, and clears the posts.
+    pub fn deliver_posts(&mut self) -> crate::Result<usize> {
+        let posts = std::mem::take(&mut self.fake.state.lock().unwrap().posts);
+        let count = posts.len();
+        for payload in posts {
+            let ctx = self.context("wake", json!({"payload": payload}));
+            self.run(MsgKind::Wake, "onWake", ctx)?;
+        }
+        Ok(count)
     }
 
     /// Delivers one batch of ring buffer records (hex) to a registered ring

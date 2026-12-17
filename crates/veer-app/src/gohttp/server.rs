@@ -126,6 +126,16 @@ pub struct Server {
     local_addr: SocketAddr,
 }
 
+/// The process at the other end of a Unix socket connection (its
+/// SO_PEERCRED), in the request context of [`Server::serve_unix`]
+/// requests (not in Go).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixPeer {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
 /// Go `net.TCPAddr.String()`: IPv4-mapped addresses print as IPv4.
 pub fn go_addr_string(addr: &SocketAddr) -> String {
     let ip = veer_sys::goip::ip_string(&addr.ip());
@@ -172,6 +182,29 @@ impl Server {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Serves plain HTTP/1.1 on a Unix socket (not in Go); each request
+    /// carries the connecting process's [`UnixPeer`]. `cfg.tls` is
+    /// ignored. `local_addr` is 0.0.0.0:0.
+    #[cfg(unix)]
+    pub fn serve_unix(listener: std::os::unix::net::UnixListener, cfg: ServerConfig) -> io::Result<Server> {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let (state, _) = watch::channel(STATE_RUNNING);
+        let shared = Arc::new(Shared {
+            cfg,
+            acceptor: None,
+            state,
+            active: AtomicUsize::new(0),
+            idle: Notify::new(),
+            next_id: AtomicU64::new(1),
+            accept_task: Mutex::new(None),
+            conns: Mutex::new(HashMap::new()),
+        });
+        let task = tokio::spawn(accept_loop_unix(Arc::clone(&shared), listener));
+        *shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        Ok(Server { shared, local_addr: SocketAddr::from(([0, 0, 0, 0], 0)) })
     }
 
     /// Go `srv.Shutdown(ctx)` with a deadline: Err("context deadline
@@ -252,6 +285,41 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+#[cfg(unix)]
+async fn accept_loop_unix(shared: Arc<Shared>, listener: tokio::net::UnixListener) {
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                delay = Duration::from_millis(5);
+                if *shared.state.borrow() != STATE_RUNNING {
+                    return;
+                }
+                // A connection whose peer cannot be named is not served.
+                let Ok(cred) = stream.peer_cred() else { continue };
+                let peer = UnixPeer { uid: cred.uid(), gid: cred.gid(), pid: cred.pid() };
+                let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+                shared.active.fetch_add(1, Ordering::SeqCst);
+                let guard = ConnGuard { shared: Arc::clone(&shared), id };
+                let task_shared = Arc::clone(&shared);
+                let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+                let handle = tokio::spawn(async move {
+                    let _guard = guard;
+                    let state = task_shared.state.subscribe();
+                    let handler = Arc::clone(&task_shared.cfg.plain_handler);
+                    serve_http1(&task_shared, stream, SocketAddr::from(([0, 0, 0, 0], 0)), Some(peer), None, None, handler, state).await;
+                });
+                conns.insert(id, handle.abort_handle());
+            }
+            Err(err) => {
+                veer_gocompat::log::printf!("http: Accept error: {}; retrying in {}", err, veer_gocompat::time::GoDuration::from_std(delay).go_string());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 /// Go `apiTLSRecordHandshake`.
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 /// Go `apiProtocolPeekWait`.
@@ -262,7 +330,7 @@ async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
     let mut state = shared.state.subscribe();
     let Some(acceptor) = shared.acceptor.clone() else {
         let handler = Arc::clone(&shared.cfg.plain_handler);
-        serve_http1(&shared, tcp, remote, local, None, handler, state).await;
+        serve_http1(&shared, tcp, remote, None, local, None, handler, state).await;
         return;
     };
     let mut first = [0u8; 1];
@@ -276,7 +344,7 @@ async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
     }
     if first[0] != TLS_RECORD_HANDSHAKE {
         let handler = Arc::clone(&shared.cfg.plain_handler);
-        serve_http1(&shared, tcp, remote, local, None, handler, state).await;
+        serve_http1(&shared, tcp, remote, None, local, None, handler, state).await;
         return;
     }
     let tls = shared.cfg.tls.as_ref().expect("tls setup");
@@ -310,7 +378,7 @@ async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
     if tls_state.negotiated_protocol == "h2" {
         serve_http2(&shared, stream, remote, local, tls_state, handler, state).await;
     } else {
-        serve_http1(&shared, stream, remote, local, Some(tls_state), handler, state).await;
+        serve_http1(&shared, stream, remote, None, local, Some(tls_state), handler, state).await;
     }
 }
 
@@ -505,6 +573,8 @@ impl StreamCount {
 
 struct ConnInfo {
     remote: SocketAddr,
+    /// The process on a Unix socket connection (not in Go).
+    peer: Option<UnixPeer>,
     local: Option<SocketAddr>,
     tls: Option<TlsState>,
     params: ServerParams,
@@ -631,13 +701,16 @@ fn build_request(
         proto_minor: minor,
         header,
         host,
-        remote_addr: go_addr_string(&info.remote),
+        remote_addr: if info.peer.is_some() { "unix".to_string() } else { go_addr_string(&info.remote) },
         local_addr: info.local,
         tls: info.tls.clone(),
         content_length,
         request_uri,
         body: Body::new(src, shared),
-        ctx: RequestContext::default(),
+        ctx: match &info.peer {
+            Some(peer) => RequestContext::default().with_value(Arc::new(peer.clone())),
+            None => RequestContext::default(),
+        },
     })
 }
 
@@ -768,10 +841,12 @@ async fn handle(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_http1<IO>(
     shared: &Arc<Shared>,
     io: IO,
     remote: SocketAddr,
+    peer: Option<UnixPeer>,
     local: Option<SocketAddr>,
     tls: Option<TlsState>,
     handler: BoxHandler,
@@ -781,7 +856,7 @@ async fn serve_http1<IO>(
 {
     let params = shared.cfg.params;
     let timers = ConnTimers::new();
-    let info = Arc::new(ConnInfo { remote, local, tls, params, handler, h2: false });
+    let info = Arc::new(ConnInfo { remote, peer, local, tls, params, handler, h2: false });
     let svc_timers = Arc::clone(&timers);
     let service = hyper::service::service_fn(move |req| {
         let start = svc_timers.request_start();
@@ -854,7 +929,7 @@ async fn serve_http2<IO>(
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let params = shared.cfg.params;
-    let info = Arc::new(ConnInfo { remote, local, tls: Some(tls), params, handler, h2: true });
+    let info = Arc::new(ConnInfo { remote, peer: None, local, tls: Some(tls), params, handler, h2: true });
     let streams = Arc::new(StreamCount { active: Mutex::new((0, Instant::now())), changed: Notify::new() });
     let svc_streams = Arc::clone(&streams);
     let service = hyper::service::service_fn(move |req| {

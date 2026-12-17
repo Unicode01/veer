@@ -9,6 +9,8 @@ use crate::codec::*;
 use crate::{error_message, flag, num, s, Ctx, ETH_P_PPP_DISC, ETH_P_PPP_SESS, MAX_L2_RECV_TIMEOUT_MS};
 
 const LCP_OPTION_AUTH_PROTOCOL: u64 = 3;
+/// RFC 1661 Max-Configure: Configure-Requests sent before giving up.
+const LCP_MAX_CONFIGURE: u64 = 10;
 const CHAP_ALGORITHM_MD5: u8 = 5;
 const IPCP_OPTION_IP_ADDRESS: u64 = 3;
 const IPCP_OPTION_PRIMARY_DNS: u64 = 129;
@@ -136,7 +138,10 @@ impl<'a> Ctx<'a> {
     fn exchange_discovery(&self, profile: &Value, dst: &str, payload: &str, want_code: u64, host_uniq: &str, peer: &str) -> Result<Option<Value>> {
         let timeout = num(profile, "timeout_ms");
         let deadline = crate::now() + timeout;
-        let frame_limit = (num(profile, "max_frames") * 4.0).max(8.0).min(32.0);
+        // Several concentrators may answer a PADI, but only the chosen one
+        // answers a PADR: return on its PADS at once, since it may send its
+        // first LCP request right after, before any session receive is open.
+        let frame_limit = if want_code == CODE_PADS { 1.0 } else { (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0) };
         let ac_name = if want_code == CODE_PADO { s(profile, "ac_name") } else { String::new() };
         let req = self.discovery_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_DISC, "dst_mac": dst, "payload": payload, "timeout_ms": js::num(timeout),
@@ -179,24 +184,8 @@ impl<'a> Ctx<'a> {
         let mut out = json!({"items": [], "lcp_ack": false, "peer_lcp_ack_sent": false, "auth_required": false, "peer_auth_method": "",
             "auth_sent": false, "auth_method": "", "auth_ok": false, "ipcp": null, "ipv6cp": null, "dhcpv6_pd": null,
             "lcp_magic": profile["lcp_magic"], "peer_cp_acked": {}});
-        let timeout = num(profile, "timeout_ms");
-        let max_frames = num(profile, "max_frames");
-        let first = self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, &lcp_request, timeout, max_frames)?;
-        if first.is_empty() {
-            push(&mut out, "items", json!({"protocol": "lcp", "event": "timeout"}));
+        if !self.negotiate_lcp(profile, peer, session_id, identifier, &lcp_request, &mut out)? {
             return Ok(out);
-        }
-        self.process_session_frames(profile, peer, session_id, &first, identifier, &mut out)?;
-        for _ in 1..max_frames as u64 {
-            if lcp_ready_for_network_cp(&out) {
-                break;
-            }
-            let frames = self.recv_ppp_session_frames(profile, timeout, 1.0, peer, session_id)?;
-            let Some(frame) = frames.into_iter().next() else {
-                push(&mut out, "items", json!({"event": "timeout"}));
-                break;
-            };
-            self.process_session_frame(profile, peer, session_id, &frame, identifier, &mut out)?;
         }
         if lcp_ready_for_network_cp(&out) && flag(profile, "negotiate_ipv4") {
             self.drain_peer_control_after_auth(profile, peer, session_id, &mut out)?;
@@ -239,6 +228,88 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
+    /// LCP and authentication; false when the peer never answered.
+    ///
+    /// Each receive opens a new socket, so a frame that comes between two
+    /// receives is lost. Our request goes again until the peer acks it, on
+    /// RFC 1661's restart timer: timeout_ms after it was last sent, whatever
+    /// the peer sent meanwhile, or at once after a silent window. Waiting for
+    /// a silent window alone left a request the peer had missed (accel-ppp
+    /// drops one that comes right after PADS) unanswered until the deadline
+    /// when the peer resent its own request more often than timeout_ms (every
+    /// 3 s against 4 s windows). A lost peer request comes again on the
+    /// peer's restart timer (3 s by default, RFC 1661), so the phase lasts at
+    /// least peer_configure_wait_ms instead of giving up on the first silent
+    /// window. Once our request is acked nothing of ours waits for a
+    /// window's end, so one receive runs to the deadline: it returns with the
+    /// first frame, and the resend cannot fall between two receives, as it
+    /// did with accel-ppp whenever four windows ended near its 3 s timer.
+    /// Authentication gets max_frames windows from when it was sent.
+    fn negotiate_lcp(&self, profile: &Value, peer: &str, session_id: u64, identifier: u64, request: &str, out: &mut Value) -> Result<bool> {
+        let timeout = num(profile, "timeout_ms");
+        let max_frames = num(profile, "max_frames");
+        let started = crate::now();
+        let auth_budget = timeout * max_frames;
+        let budget = timeout.max(num(profile, "peer_configure_wait_ms")).max(auth_budget);
+        let mut deadline = started + budget;
+        // Bounds the loop when receives return at once.
+        let max_polls = 1.0 + (budget / timeout).ceil() + max_frames * 2.0;
+        let mut frames = self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, request, timeout, max_frames)?;
+        let mut sent_at = started;
+        let (mut answered, mut requests, mut silent, mut polls) = (false, 1u64, 0u64, 0.0);
+        let mut auth_deadline_set = false;
+        loop {
+            if frames.is_empty() {
+                silent += 1;
+            } else {
+                answered = true;
+                self.process_session_frames(profile, peer, session_id, &frames, identifier, out)?;
+            }
+            if lcp_ready_for_network_cp(out) || flag(out, "auth_failed") || flag(out, "peer_terminated") {
+                break;
+            }
+            if flag(out, "auth_sent") && !auth_deadline_set {
+                auth_deadline_set = true;
+                deadline = deadline.max(crate::now() + auth_budget);
+            }
+            let now = crate::now();
+            polls += 1.0;
+            if polls >= max_polls || now >= deadline {
+                break;
+            }
+            let acked = flag(out, "lcp_ack");
+            let resend = !acked && requests < LCP_MAX_CONFIGURE && (frames.is_empty() || now >= sent_at + timeout);
+            // Without a resend the receive ends when the restart timer fires.
+            let window = if acked {
+                MAX_L2_RECV_TIMEOUT_MS
+            } else if resend || requests >= LCP_MAX_CONFIGURE {
+                timeout
+            } else {
+                sent_at + timeout - now
+            };
+            let window = window.min(deadline - now).max(1.0);
+            frames = if resend {
+                requests += 1;
+                sent_at = now;
+                self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, request, window, max_frames)?
+            } else {
+                self.recv_ppp_session_frames(profile, window, max_frames, peer, session_id)?
+            };
+        }
+        if requests > 1 || silent > 0 {
+            push(out, "items", json!({"protocol": "lcp", "event": "retransmissions", "requests": requests, "silent_windows": silent,
+                "waited_ms": js::num(crate::now() - started)}));
+        }
+        if !answered {
+            push(out, "items", json!({"protocol": "lcp", "event": "timeout"}));
+            return Ok(false);
+        }
+        if !lcp_ready_for_network_cp(out) && !flag(out, "auth_failed") && !flag(out, "peer_terminated") {
+            push(out, "items", json!({"event": "timeout"}));
+        }
+        Ok(true)
+    }
+
     fn process_session_frame(&self, profile: &Value, peer: &str, session_id: u64, frame: &Value, our_lcp_id: u64, out: &mut Value) -> Result<()> {
         let parsed = parse_session_frame(frame)?;
         if parsed.session_id != session_id {
@@ -257,7 +328,6 @@ impl<'a> Ctx<'a> {
     }
 
     fn handle_ppp_frame(&self, profile: &Value, peer: &str, session_id: u64, parsed: &SessionFrame, our_lcp_id: u64, out: &mut Value) -> Result<()> {
-        let timeout = num(profile, "timeout_ms");
         let max_frames = num(profile, "max_frames");
         match parsed.protocol {
             PPP_LCP => {
@@ -265,7 +335,11 @@ impl<'a> Ctx<'a> {
                 push(out, "items", json!({"protocol": "lcp", "code": lcp.code, "identifier": lcp.identifier, "length": lcp.length}));
                 if lcp.code == 1 {
                     self.record_peer_authentication_requirement(profile, &lcp, out)?;
-                    let next = self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, &cp_packet(2, lcp.identifier, &lcp.data_hex), timeout, max_frames)?;
+                    // A short wait: once both sides are acked the peer sends
+                    // nothing until we authenticate, so a full timeout window
+                    // here would only delay the PAP request.
+                    let next = self.exchange_ppp_control_frames(profile, peer, session_id, PPP_LCP, &cp_packet(2, lcp.identifier, &lcp.data_hex),
+                        num(profile, "control_ack_timeout_ms"), max_frames)?;
                     out["peer_lcp_ack_sent"] = json!(true);
                     push(out, "items", json!({"protocol": "lcp", "event": "configure_ack_sent", "identifier": lcp.identifier}));
                     if !next.is_empty() {
@@ -276,6 +350,10 @@ impl<'a> Ctx<'a> {
                     out["lcp_ack"] = json!(true);
                     push(out, "items", json!({"protocol": "lcp", "event": "local_configure_ack"}));
                     self.maybe_send_pap(profile, peer, session_id, our_lcp_id, out)?;
+                } else if lcp.code == 5 {
+                    self.send_ppp_control(profile, peer, session_id, PPP_LCP, &cp_packet(6, lcp.identifier, ""))?;
+                    out["peer_terminated"] = json!(true);
+                    push(out, "items", json!({"protocol": "lcp", "event": "terminate_ack_sent", "identifier": lcp.identifier}));
                 }
             }
             PPP_CHAP => {
@@ -294,6 +372,8 @@ impl<'a> Ctx<'a> {
                 } else if chap.code == 3 {
                     out["auth_ok"] = json!(true);
                     out["auth_method"] = json!("chap");
+                } else if chap.code == 4 {
+                    out["auth_failed"] = json!(true);
                 }
             }
             PPP_PAP => {
@@ -302,6 +382,8 @@ impl<'a> Ctx<'a> {
                 if pap.code == 2 {
                     out["auth_ok"] = json!(true);
                     out["auth_method"] = json!("pap");
+                } else if pap.code == 3 {
+                    out["auth_failed"] = json!(true);
                 }
             }
             PPP_IPCP | PPP_IPV6CP => self.handle_peer_network_control(profile, peer, session_id, parsed, out)?,
@@ -528,7 +610,7 @@ impl<'a> Ctx<'a> {
         let timeout = clamp_int(g(profile, "ipv6_ra_timeout_ms"), 500.0, 30000.0, 5000.0);
         let exchange_timeout = timeout.min(MAX_L2_RECV_TIMEOUT_MS);
         let deadline = crate::now() + timeout;
-        let limit = (num(profile, "max_frames") * 4.0).max(8.0).min(32.0);
+        let limit = (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0);
         let req = self.session_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_SESS, "dst_mac": peer, "payload": payload, "timeout_ms": js::num(exchange_timeout),
                 "max_bytes": 1500, "max_frames": js::num(limit), "idle_timeout_ms": profile["control_idle_timeout_ms"]}),
@@ -644,12 +726,13 @@ impl<'a> Ctx<'a> {
         Ok(bound)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn exchange_dhcpv6(&self, profile: &Value, peer: &str, session_id: u64, src: &str, dst: &str, dhcp: &str, xid: &str) -> Result<Option<Value>> {
         let payload = pppoe_session(session_id, &(u16hex(PPP_IPV6) + &ipv6_udp(src, dst, 546, 547, dhcp)?));
         let timeout = clamp_int(g(profile, "dhcpv6_timeout_ms"), 500.0, 30000.0, num(profile, "timeout_ms").max(5000.0));
         let exchange_timeout = timeout.min(MAX_L2_RECV_TIMEOUT_MS);
         let deadline = crate::now() + timeout;
-        let limit = (num(profile, "max_frames") * 4.0).max(8.0).min(32.0);
+        let limit = (num(profile, "max_frames") * 4.0).clamp(8.0, 32.0);
         let req = self.session_filter(
             json!({"interface": profile["interface"], "ethertype": ETH_P_PPP_SESS, "dst_mac": peer, "payload": payload, "timeout_ms": js::num(exchange_timeout),
                 "max_bytes": 1500, "max_frames": js::num(limit), "idle_timeout_ms": profile["control_idle_timeout_ms"]}),
@@ -942,6 +1025,7 @@ impl<'a> Ctx<'a> {
         self.l2_one("net.l2.exchange", &req)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn exchange_ppp_control_frames(&self, profile: &Value, peer: &str, session_id: u64, protocol: u64, cp_payload: &str, timeout_ms: f64, max_frames: f64) -> Result<Vec<Value>> {
         let timeout = clamp_int(&js::num(timeout_ms), 1.0, 5000.0, num(profile, "timeout_ms"));
         let limit = clamp_int(&js::num(max_frames), 1.0, 64.0, num(profile, "max_frames"));
@@ -972,6 +1056,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// (protocol, packet) of the answer to our request, or None on timeout.
+    #[allow(clippy::too_many_arguments)]
     fn complete_cp_negotiation(&self, profile: &Value, peer: &str, session_id: u64, protocol: u64, identifier: u64, first: Option<Value>, acked: &mut Value) -> Result<Option<(u64, Cp)>> {
         let mut frame = first;
         for _ in 0..num(profile, "max_frames") as u64 {

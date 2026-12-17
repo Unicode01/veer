@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.13.1",
+  "version": "0.18.2",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -24,9 +24,14 @@
       "ui.capabilities.v1",
       "control.process.v1",
       "control.process_binaries.v1",
+      "control.files.v1",
       "control.http_client.v1",
       "control.durable_operations.v1",
-      "control.workers"
+      "control.workers",
+      "control.read_only.v1",
+      "dataplane.policy.v1",
+      "dataplane.egress_targets.v1",
+      "dataplane.flow_evict.v1"
     ],
     "tc_pipeline_abi": 2
   },
@@ -64,8 +69,49 @@
       "resource",
       "kv",
       "secret",
+      "crypto",
       "timer",
-      "ui"
+      "ui",
+      "files",
+      "dataplane.flow_evict"
+    ],
+    "files": [
+      {
+        "area": "cores",
+        "description": "A core uploaded from the page, kept until it is imported.",
+        "max_bytes": 268435456,
+        "max_files": 4,
+        "verify_action": "file_verify",
+        "ui": [
+          "list",
+          "put",
+          "delete"
+        ]
+      },
+      {
+        "area": "rulesets",
+        "description": "Rule sets and geodata the managed cores read.",
+        "max_bytes": 134217728,
+        "max_files": 128,
+        "extensions": [
+          ".mrs",
+          ".yaml",
+          ".yml",
+          ".txt",
+          ".list",
+          ".srs",
+          ".json",
+          ".dat",
+          ".mmdb"
+        ],
+        "verify_action": "file_verify",
+        "ui": [
+          "list",
+          "get",
+          "put",
+          "delete"
+        ]
+      }
     ],
     "net_access": [
       {
@@ -88,6 +134,77 @@
         "remote_cidrs": [
           "0.0.0.0/0",
           "::/0"
+        ]
+      },
+      {
+        "interfaces": [
+          "eth*",
+          "en*",
+          "wan*",
+          "ppp*",
+          "vlan*",
+          "bond*",
+          "br*",
+          "vmbr*",
+          "team*",
+          "wl*",
+          "wwan*",
+          "usb*",
+          "pppoe*",
+          "veerwan*",
+          "veerlocal*"
+        ],
+        "operations": [
+          "http"
+        ],
+        "remote_cidrs": [
+          "0.0.0.0/0",
+          "::/0"
+        ]
+      },
+      {
+        "interfaces": [
+          "lo"
+        ],
+        "operations": [
+          "http"
+        ],
+        "remote_cidrs": [
+          "127.0.0.1/32"
+        ],
+        "remote_ports": [
+          39090,
+          39091,
+          39092,
+          39093,
+          39094,
+          39095,
+          39096,
+          39097,
+          39098,
+          39099,
+          39100,
+          39101,
+          39102,
+          39103,
+          39104,
+          39105,
+          39106,
+          39107,
+          39108,
+          39109,
+          39110,
+          39111,
+          39112,
+          39113,
+          39114,
+          39115,
+          39116,
+          39117,
+          39118,
+          39119,
+          39120,
+          39121
         ]
       }
     ],
@@ -177,6 +294,17 @@
           "when": {
             "feature": "dataplane.kfuncs.handoff_ingress.v1"
           }
+        },
+        {
+          "id": "vpn_steer",
+          "path": "vpn_steer.o",
+          "programs": [
+            {
+              "id": "tc_steer",
+              "section": "tc/veer/pre_forward",
+              "type": "tc"
+            }
+          ]
         }
       ],
       "pipeline_attach": [
@@ -197,6 +325,19 @@
           "program": "tunnel_adapter:tc_adapter",
           "mode": "rewrite",
           "binding_required": true
+        },
+        {
+          "id": "steer",
+          "direction": "forward",
+          "attach": "ingress",
+          "priority": 150,
+          "program": "vpn_steer:tc_steer",
+          "mode": "drop",
+          "binding_required": true,
+          "policy": [
+            "egress"
+          ],
+          "flow_cache": "new_flows"
         }
       ],
       "resources": [
@@ -214,12 +355,12 @@
             "delete"
           ],
           "runtime_update": "plugin_reconcile",
-          "max_records": 2,
+          "max_records": 4,
           "max_record_bytes": 4096
         },
         {
           "id": "profiles",
-          "schema_version": 3,
+          "schema_version": 4,
           "methods": [
             "list",
             "get",
@@ -234,7 +375,7 @@
             "delete"
           ],
           "runtime_update": "manual",
-          "max_records": 8,
+          "max_records": 16,
           "max_record_bytes": 16384,
           "schema": {
             "type": "object",
@@ -246,8 +387,20 @@
                   "wireguard",
                   "mihomo",
                   "sing_box",
+                  "xray",
                   "tun"
                 ]
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "exit",
+                  "service",
+                  "server"
+                ]
+              },
+              "controller": {
+                "type": "boolean"
               },
               "core_path": {
                 "type": "string"
@@ -300,6 +453,9 @@
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
+                    "name": {
+                      "type": "string"
+                    },
                     "public_key": {
                       "type": "string"
                     },
@@ -317,9 +473,30 @@
                     },
                     "preshared_key_secret": {
                       "type": "string"
+                    },
+                    "key_secret": {
+                      "type": "string"
                     }
                   }
                 }
+              },
+              "endpoint_host": {
+                "type": "string"
+              },
+              "client_dns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "client_allowed_ips": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "masquerade": {
+                "type": "boolean"
               }
             }
           }
@@ -338,8 +515,83 @@
             "delete"
           ],
           "runtime_update": "manual",
-          "max_records": 8,
+          "max_records": 16,
           "max_record_bytes": 32768
+        },
+        {
+          "id": "steering",
+          "description": "Steering plan: LAN interfaces, bypassed destinations and rules that pull devices into VPN exits.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 131072
+        },
+        {
+          "id": "egress_target_plans",
+          "description": "One Veer egress target per applied VPN exit (egress_id 64000 + slot).",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 8,
+          "max_record_bytes": 4096
+        },
+        {
+          "id": "subscriptions",
+          "description": "Subscription metadata, traffic userinfo and redacted node summaries; URLs and node credentials live in encrypted secrets.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 32,
+          "max_record_bytes": 32768
+        },
+        {
+          "id": "ruleset_sources",
+          "description": "Remote sources of rule-set files: URL (encrypted), download route, update interval and the last result.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 64,
+          "max_record_bytes": 8192,
+          "secret_fields": [
+            "url"
+          ]
         }
       ],
       "actions": [
@@ -377,6 +629,7 @@
           "id": "health_check",
           "description": "Queue a bounded asynchronous request through the applied VPN WAN.",
           "runtime_update": "runtime_apply",
+          "read_only": "plugin",
           "max_payload_bytes": 2048
         },
         {
@@ -404,8 +657,50 @@
           "max_payload_bytes": 2048
         },
         {
+          "id": "wg_peer_add",
+          "description": "Add a client to a WireGuard server, generating its key pair unless a public key is given, and apply the server.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "wg_peer_remove",
+          "description": "Remove a client from a WireGuard server and delete its stored key.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "wg_peer_config",
+          "description": "Explicitly read a client's configuration; it contains the client's private key when the plugin keeps it.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "wg_peer_forget_key",
+          "description": "Delete the stored private key of a client.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
           "id": "upstream_interfaces",
           "description": "List interfaces a proxy core can use as its uplink.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "steering_get",
+          "description": "Read the steering plan, the exits' egress targets and the interfaces rules can use.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "steering_apply",
+          "description": "Validate and apply the steering plan; moves the connections of devices whose exit changed.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 131072
+        },
+        {
+          "id": "steering_stats",
+          "description": "Read per-rule and per-exit traffic counters.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
         },
@@ -416,6 +711,25 @@
           "max_payload_bytes": 2048
         },
         {
+          "id": "core_check",
+          "description": "Run the installed core's own check on the configuration an apply would start; changes nothing.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "core_api",
+          "description": "Read the core's control API (whitelisted GET requests and delay tests) over loopback.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "core_api_call",
+          "description": "Change the core's selection or connections through its control API; read-only mode allows reads and delay tests only.",
+          "runtime_update": "runtime_apply",
+          "read_only": "plugin",
+          "max_payload_bytes": 4096
+        },
+        {
           "id": "core_status",
           "description": "List persistent core versions and installation progress.",
           "runtime_update": "runtime_query",
@@ -423,8 +737,20 @@
         },
         {
           "id": "core_install",
-          "description": "Download and verify an official core release in the background.",
+          "description": "Download and verify an official core release in the background, directly or through an applied exit.",
           "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "core_import",
+          "description": "Install a core uploaded from the page as a new version.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "file_verify",
+          "description": "Check an uploaded core or rule set, or a delete, before it takes effect.",
+          "runtime_update": "runtime_query",
           "max_payload_bytes": 2048
         },
         {
@@ -444,6 +770,54 @@
           "description": "Remove an unused installed core version.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 2048
+        },
+        {
+          "id": "sub_list",
+          "description": "List subscriptions with traffic userinfo and redacted node summaries.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "sub_save",
+          "description": "Create or update a subscription, keeping its URL in encrypted secret storage.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 8192
+        },
+        {
+          "id": "sub_refresh",
+          "description": "Fetch and parse a subscription over its configured uplink or VPN exit.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "sub_delete",
+          "description": "Delete a subscription and its encrypted URL and node library secrets.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "sub_apply_to_profile",
+          "description": "Bind filtered nodes and optional strategy groups from a subscription into a profile configuration.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 16384
+        },
+        {
+          "id": "ruleset_source_save",
+          "description": "Set the URL, download route and update interval a rule-set file downloads from.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "ruleset_source_delete",
+          "description": "Forget a rule set's remote source; the file stays.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "ruleset_update",
+          "description": "Download a remote rule set now, check it, replace the file and restart the cores that read it.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
         }
       ],
       "subscriptions": [
@@ -483,6 +857,19 @@
             "methods": [
               "list"
             ]
+          },
+          {
+            "resource": "subscriptions",
+            "methods": [
+              "list",
+              "get"
+            ]
+          },
+          {
+            "resource": "ruleset_sources",
+            "methods": [
+              "list"
+            ]
           }
         ],
         "actions": [
@@ -496,13 +883,32 @@
           "teardown",
           "delete_profile",
           "inspect",
+          "wg_peer_add",
+          "wg_peer_remove",
+          "wg_peer_config",
+          "wg_peer_forget_key",
           "upstream_interfaces",
+          "steering_get",
+          "steering_apply",
+          "steering_stats",
           "core_logs",
+          "core_check",
+          "core_api",
+          "core_api_call",
           "core_status",
           "core_install",
+          "core_import",
           "core_select",
           "core_rollback",
-          "core_remove"
+          "core_remove",
+          "sub_list",
+          "sub_save",
+          "sub_refresh",
+          "sub_delete",
+          "sub_apply_to_profile",
+          "ruleset_source_save",
+          "ruleset_source_delete",
+          "ruleset_update"
         ]
       }
     }

@@ -506,13 +506,18 @@ function attachPluginHostChildFrame(app) {
   childDocumentElement.scrollHeight = 0;
   childDocumentElement.offsetHeight = 0;
 
+  const childDocumentListeners = {};
   const childContext = vm.createContext({
     window: childWindow,
     document: {
       head: childHead,
       body: childBody,
       documentElement: childDocumentElement,
-      addEventListener() {},
+      activeElement: childBody,
+      addEventListener(type, handler) {
+        if (!childDocumentListeners[type]) childDocumentListeners[type] = [];
+        childDocumentListeners[type].push(handler);
+      },
       createElement(tagName) {
         return makeNode(tagName);
       },
@@ -524,12 +529,25 @@ function attachPluginHostChildFrame(app) {
       }
     },
     Node: function TestNode() {},
+    // One Blob class for both sides, as a real postMessage keeps a Blob.
+    Blob: app.__context.Blob,
     btoa(value) {
       return Buffer.from(String(value), 'binary').toString('base64');
     },
     console
   });
   vm.runInContext(extractVeerPluginHostScript(app.el.pluginUIFrame.srcdoc), childContext, { filename: 'veer-plugin-host.js' });
+  app.__child = {
+    document: childContext.document,
+    fire(type) {
+      (childDocumentListeners[type] || []).forEach((handler) => handler({ target: childContext.document.activeElement }));
+    },
+    runTimers() {
+      const due = Array.from(timers.entries());
+      timers.clear();
+      due.forEach(([, fn]) => fn());
+    }
+  };
   return childContext.window.VeerPluginHost;
 }
 
@@ -2006,6 +2024,52 @@ test('plugin pages navigate only to allowlisted targets and hand params to the t
   await assert.rejects(host.navigate('core:egress-nats'), (error) => error.status === 409 && error.payload.code === 'plugin_ui_hidden');
 });
 
+test('plugin pages report a field, list or popup in use; the panel reads it only for the frame in focus', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('steer');
+  attachPluginHostChildFrame(app);
+  const frame = app.el.pluginUIFrame;
+  const child = app.__child;
+  const sent = [];
+  const handlers = app.__windowListeners.message;
+  app.__windowListeners.message = [(event) => { sent.push(event.data); handlers.forEach((handler) => handler(event)); }];
+  const interactions = () => sent.filter((message) => message.type === 'veer-plugin-ui-interaction').map((message) => message.active);
+
+  // A list opened in the page: reported once, on change.
+  child.document.activeElement = makeNode('select');
+  child.fire('focusin');
+  child.fire('focusin');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true]);
+  assert.equal(frame.dataset.interacting, '1');
+  app.__context.document.activeElement = frame;
+  assert.equal(app.pluginFrameInteracting(), true);
+  // The panel's focus elsewhere: the frame's report does not hold it.
+  app.__context.document.activeElement = makeNode('button');
+  assert.equal(app.pluginFrameInteracting(), false);
+  app.__context.document.activeElement = frame;
+
+  // A button or checkbox is not in use; an open menu is.
+  child.document.activeElement = makeNode('input');
+  child.document.activeElement.type = 'checkbox';
+  child.fire('focusout');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true, false]);
+  assert.equal(app.pluginFrameInteracting(), false);
+  child.document.querySelector = (selector) => (/\[role="menu"\]:not\(\[hidden\]\)/.test(selector) ? {} : null);
+  child.fire('focusin');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true, false, true]);
+  assert.equal(app.pluginFrameInteracting(), true);
+
+  // A reload starts from nothing in use.
+  await app.openPluginUI('steer');
+  assert.equal(frame.dataset.interacting, '');
+  assert.equal(app.pluginFrameInteracting(), false);
+});
+
 test('plugin pages receive navigation params through onNavigate and VeerPluginHost.navigation', async () => {
   const app = createHarness();
   app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
@@ -2022,6 +2086,28 @@ test('plugin pages receive navigation params through onNavigate and VeerPluginHo
   unsubscribe();
   app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-navigate', pluginId: 'steer', params: {} });
   assert.equal(seen.length, 1);
+});
+
+test('plugin pages see read-only mode through VeerPluginHost.readOnly and onReadOnlyChange', async () => {
+  const app = createHarness();
+  app.state.readOnly = true;
+  app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('steer');
+  const host = attachPluginHostChildFrame(app);
+  assert.equal(host.readOnly, true);
+  const seen = [];
+  const unsubscribe = host.onReadOnlyChange((value) => seen.push(value));
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'other', locale: 'zh-CN', readOnly: false });
+  assert.equal(host.readOnly, true);
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: false });
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: false });
+  assert.equal(host.readOnly, false);
+  assert.deepEqual(seen, [false]);
+  unsubscribe();
+  app.el.pluginUIFrame.contentWindow.postMessage({ type: 'veer-plugin-locale', pluginId: 'steer', locale: 'zh-CN', readOnly: true });
+  assert.equal(host.readOnly, true);
+  assert.deepEqual(seen, [false]);
 });
 
 test('overview widgets show active plugin summaries as text and refresh on their own schedule', async () => {
@@ -2100,4 +2186,99 @@ test('overview widgets show active plugin summaries as text and refresh on their
   app.__renderPluginDashboardWidgetsForTest();
   assert.equal(container.hidden, true);
   assert.equal(container.childNodes.length, 0);
+});
+
+test('plugin file bridge streams a Blob upload with progress and enforces area grants', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{
+    id: 'vpn_core',
+    name: 'VPN',
+    asset_base_path: '/api/plugins/vpn_core/assets/',
+    control: {
+      files: [
+        { area: 'cores', max_bytes: 64, max_files: 4, ui: ['list', 'put', 'delete'] },
+        { area: 'private', max_bytes: 64, max_files: 4 }
+      ]
+    },
+    ui: { entry: 'index.html' }
+  }];
+  app.__context.fetch = async function fetch(url) {
+    if (url.endsWith('index.html')) {
+      return { ok: true, status: 200, headers: { get(name) { return String(name).toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : ''; } }, text: async () => '<!doctype html><title>VPN</title>' };
+    }
+    return { ok: false, status: 404, statusText: 'not found', headers: { get() { return ''; } }, text: async () => '', json: async () => ({}) };
+  };
+  const uploads = [];
+  app.authHeaders = (method, extra) => Object.assign({ 'X-Veer-CSRF': 'csrf-token' }, extra || {});
+  app.setReadOnly = (value) => { app.readOnlySeen = value; };
+  app.__context.XMLHttpRequest = class TestXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 0;
+      this.responseText = '';
+    }
+    open(method, url) {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(key, value) {
+      this.headers[key] = value;
+    }
+    getResponseHeader(key) {
+      return key === 'X-Veer-Read-Only' ? '0' : null;
+    }
+    send(body) {
+      uploads.push(this);
+      this.body = body;
+      this.upload.onprogress({ loaded: 32, total: 64, lengthComputable: true });
+      this.upload.onprogress({ loaded: 64, total: 64, lengthComputable: true });
+      this.status = 200;
+      this.responseText = JSON.stringify({ area: 'cores', name: 'sing-box.tar.gz', bytes: 64, sha256: 'a'.repeat(64) });
+      this.onload();
+    }
+  };
+  const apiCalls = [];
+  app.apiCall = async function apiCall(method, reqPath) {
+    apiCalls.push(method + ' ' + reqPath);
+    if (reqPath === '/api/plugins/vpn_core/files') {
+      return { areas: [{ area: 'cores', files: [] }, { area: 'private', files: [{ name: 'secret' }] }] };
+    }
+    return { deleted: true };
+  };
+
+  await app.openPluginUI('vpn_core');
+  const host = attachPluginHostChildFrame(app);
+  assert.deepEqual(JSON.parse(JSON.stringify(host.files.areas.map((area) => area.area))), ['cores'], 'an area without page grants is not offered');
+
+  const progress = [];
+  const data = new app.__context.Blob(['core bytes'], { type: 'application/gzip' });
+  data.size = 64;
+  const info = await host.files.put('cores', 'sing-box.tar.gz', data, { onProgress: (event) => progress.push(event.loaded) });
+  assert.equal(info.name, 'sing-box.tar.gz');
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].method, 'PUT');
+  assert.equal(uploads[0].url, '/api/plugins/vpn_core/files/cores/sing-box.tar.gz');
+  assert.equal(uploads[0].body, data, 'the Blob itself is the request body (no JSON, no Base64)');
+  assert.equal(uploads[0].headers['Content-Type'], 'application/octet-stream');
+  assert.equal(uploads[0].headers['X-Veer-CSRF'], 'csrf-token');
+  assert.equal(uploads[0].withCredentials, true);
+  assert.deepEqual(progress, [32, 64]);
+  assert.equal(app.readOnlySeen, false);
+
+  // Listing hides areas the page was not granted.
+  const listed = await host.files.list();
+  assert.deepEqual(JSON.parse(JSON.stringify(listed.areas.map((area) => area.area))), ['cores']);
+  assert.deepEqual(JSON.parse(JSON.stringify(await host.files.remove('cores', 'sing-box.tar.gz'))), { deleted: true });
+  assert.ok(apiCalls.includes('DELETE /api/plugins/vpn_core/files/cores/sing-box.tar.gz'), apiCalls.join(', '));
+
+  // Grants, names and sizes are checked before anything is sent.
+  await assert.rejects(host.files.put('private', 'x.bin', data), (error) => error.status === 403);
+  await assert.rejects(host.files.text('cores', 'sing-box.tar.gz'), (error) => error.status === 403, 'cores grants no get');
+  await assert.rejects(host.files.put('cores', '../x', data), (error) => error.status === 400);
+  const big = new app.__context.Blob(['x']);
+  big.size = 65;
+  await assert.rejects(host.files.put('cores', 'big.bin', big), (error) => error.status === 413);
+  await assert.rejects(host.files.put('cores', 'x.bin', { not: 'a blob' }), (error) => error.status === 400);
+  assert.equal(uploads.length, 1, 'a refused upload reached the network');
 });

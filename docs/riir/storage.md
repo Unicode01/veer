@@ -367,7 +367,8 @@ Notes:
 - `plugin_owned_resources` are leases on host network objects;
   `resource_type` ∈ `net.link`, `net.link.state`, `net.link.offload`,
   `net.addr`, `net.route`, `net.rule`, `net.neigh`, `net.tuntap`,
-  `net.namespace` (`internal/app/plugin_resource_ownership.go:18-26`).
+  `net.namespace` (`internal/app/plugin_resource_ownership.go:18-26`), and
+  in Rust only `net.link.qdisc` (the root qdisc of `net.qdisc.replace`).
   `metadata_json` shapes are per type (e.g. `pluginOwnedNeighMutation`,
   `:113-122`) and carry a `boot_id` from `/proc/sys/kernel/random/boot_id`
   (`:124-135`).

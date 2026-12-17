@@ -87,7 +87,8 @@ veer_ebpf::pod! {
         pub dmac: [u8; 6],
         pub smac: [u8; 6],
         pub in_dmac: [u8; 6],
-        pub pad: [u8; 2],
+        /// See `TcFlowFastV4::vlan`.
+        pub vlan: u16,
         pub dst_addr: [u8; 16],
         pub pad2: u32,
     }

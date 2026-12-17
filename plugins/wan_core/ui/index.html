@@ -15,6 +15,12 @@
     .wan-effective { display: grid; gap: 8px; }
     .wan-effective-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .wan-addresses { display: flex; flex-wrap: wrap; gap: 8px; }
+    .wan-error-list { margin: 0; padding-left: 18px; display: grid; gap: 2px; overflow-wrap: anywhere; }
+    /* A title or stat label with its "?" help beside it. */
+    .wan-title-row, .wan-stat-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .wan-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .wan-addresses .veer-badge { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+    .wan-page .veer-stat-value { overflow-wrap: anywhere; }
     .wan-route-wrap { overflow-x: auto; }
     /* Route rows hold addresses and interface names. */
     .veer-collection-row .veer-input { font-family: var(--veer-mono); }
@@ -28,12 +34,12 @@
   <script>
     (function () {
       const F = window.VeerPluginHost;
-      const notify = F.notify || F.toast;
-      const notifyError = F.notifyError || F.toastError;
       if (!F) {
         document.body.textContent = 'VeerPluginHost is not available.';
         return;
       }
+      const notify = F.notify;
+      const notifyError = F.notifyError;
 
       const messages = {
         'zh-CN': {
@@ -48,6 +54,10 @@
           'status.deleting': '拆除中',
           'status.deleted': '已拆除',
           'status.deleteFailed': '拆除失败',
+          'status.unsaved': '有未保存的更改',
+          'confirm.discardTitle': '放弃未保存的更改？',
+          'confirm.discardMessage': '表单里的修改还没有保存，继续会用已保存的配置替换它们。',
+          'action.discard': '放弃更改',
           'title': 'WAN Core',
           'desc': '将协议插件发布的 WAN 会话映射到本机与 Veer 共用的 Linux L3 边界。',
           'badge.netAdmin': 'net.admin',
@@ -95,6 +105,7 @@
           'action.cancel': '取消',
           'action.refresh': '刷新',
           'hint.noRuntime': '当前 WAN 边界尚未应用，无需拆除。',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除 WAN 边界',
           'confirm.teardownMessage': '将停止当前 WAN 边界并移除其托管的接口、地址和路由，是否继续？',
           'toast.saved': 'WAN 配置已保存。',
@@ -103,9 +114,15 @@
           'toast.deleted': 'WAN 边界已拆除。',
           'empty.status': '当前配置还没有运行时状态。',
           'error.keyRequired': '请输入新配置名。',
+          'error.localInterfaceInvalid': '本地 WAN 接口名无效（1-15 个字符，不能包含空格、冒号或斜杠）。',
+          'error.mtuRange': 'MTU 必须是 576 到 65535 之间的整数。',
+          'error.metricRange': '路由 Metric 必须是 0 到 2147483647 之间的整数。',
+          'error.addressInvalid': '额外本地地址必须使用 CIDR 格式（如 198.51.100.2/32）。',
+          'error.readOnly': '当前为只读模式，无法修改 WAN 配置。',
           'error.routeDestination': '每条静态路由都必须填写目标 CIDR。',
           'stat.phase': '阶段',
           'stat.driver': 'Driver',
+          'stat.handoffMode': '边界模式',
           'stat.usable': '可用',
           'stat.physical': '物理接口',
           'stat.local': '本地接口',
@@ -117,6 +134,7 @@
           'stat.updated': '更新时间',
           'effective.addresses': '实际地址',
           'effective.routes': '实际路由',
+          'effective.errors': '错误与清理提示',
           'value.yes': '是',
           'value.no': '否'
         },
@@ -132,6 +150,10 @@
           'status.deleting': 'Tearing down',
           'status.deleted': 'Removed',
           'status.deleteFailed': 'Teardown failed',
+          'status.unsaved': 'Unsaved changes',
+          'confirm.discardTitle': 'Discard unsaved changes?',
+          'confirm.discardMessage': 'The changes in the form are not saved; going on replaces them with the saved configuration.',
+          'action.discard': 'Discard Changes',
           'title': 'WAN Core',
           'desc': 'Maps protocol-driver WAN sessions to a Linux L3 boundary shared by the host and Veer.',
           'badge.netAdmin': 'net.admin',
@@ -179,6 +201,7 @@
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh',
           'hint.noRuntime': 'This WAN boundary is not applied, so there is nothing to tear down.',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown WAN boundary?',
           'confirm.teardownMessage': 'This stops the current WAN boundary and removes its managed interfaces, addresses, and routes.',
           'toast.saved': 'WAN profile saved.',
@@ -187,9 +210,15 @@
           'toast.deleted': 'WAN boundary removed.',
           'empty.status': 'This profile has no runtime state yet.',
           'error.keyRequired': 'Enter a new profile name.',
+          'error.localInterfaceInvalid': 'Invalid local WAN interface name (1-15 characters, no spaces, colons, or slashes).',
+          'error.mtuRange': 'MTU must be an integer between 576 and 65535.',
+          'error.metricRange': 'Route metric must be an integer between 0 and 2147483647.',
+          'error.addressInvalid': 'Additional local addresses must use CIDR notation (for example 198.51.100.2/32).',
+          'error.readOnly': 'Read-only mode is active; WAN changes are disabled.',
           'error.routeDestination': 'Every static route requires a destination CIDR.',
           'stat.phase': 'Phase',
           'stat.driver': 'Driver',
+          'stat.handoffMode': 'Handoff Mode',
           'stat.usable': 'Usable',
           'stat.physical': 'Physical Interface',
           'stat.local': 'Local Interface',
@@ -201,6 +230,7 @@
           'stat.updated': 'Updated',
           'effective.addresses': 'Effective Addresses',
           'effective.routes': 'Effective Routes',
+          'effective.errors': 'Errors and Cleanup Notes',
           'value.yes': 'yes',
           'value.no': 'no'
         }
@@ -261,13 +291,28 @@
       function field(labelKey, control) {
         return F.h('label', { className: F.classes.field }, [textNode('span', null, labelKey), control]);
       }
+      // Help behind a "?": the host's tip, or a title on older hosts.
+      function tip(key) {
+        const node = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
+        return bindAttr(node, F.tip ? 'aria-label' : 'title', key);
+      }
       function i18nStat(labelKey, valueKey, detailKey) {
-        const node = F.h('div', { className: F.classes.stat }, [
-          textNode('span', { className: F.classes.statLabel }, labelKey),
+        return F.h('div', { className: F.classes.stat }, [
+          F.h('span', { className: F.classes.statLabel + ' wan-stat-label' }, [textNode('span', null, labelKey), detailKey ? tip(detailKey) : null]),
           textNode('span', { className: F.classes.statValue }, valueKey)
         ]);
-        if (detailKey) bindAttr(node, 'title', detailKey);
-        return node;
+      }
+      // Edits not saved yet: shown in the status; another session or Reload asks before dropping them.
+      let dirty = false;
+      function markDirty() {
+        if (dirty) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
+      async function keepEdits() {
+        if (!dirty) return false;
+        const discard = await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true });
+        return !discard;
       }
       function toggleField(labelKey, control) {
         return F.h('label', { className: 'wan-toggle' }, [control, textNode('span', null, labelKey)]);
@@ -287,35 +332,48 @@
         if (lastStatusData) {
           return {
             applied: phase === 'applied',
-            removable: !['', 'deleted', 'disabled', 'skipped'].includes(phase)
+            removable: phase !== '' && phase !== 'deleted'
           };
         }
         return {
           applied: data.usable === true || ['up', 'ready', 'active'].includes(phase),
-          removable: !!lastSessionData && !['', 'deleted', 'disabled', 'down'].includes(phase)
+          removable: !!lastSessionData && !['', 'deleted', 'down'].includes(phase)
         };
       }
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change from the panel, so the buttons that make one are off.
+      function readOnly() { return F.readOnly === true; }
+      function syncFormControls() {
+        const locked = readOnly() || !!pendingButton;
+        [localInterface, mtu, addresses, installDefaultV4, installDefaultV6, metricV4, metricV6, redirectMode].forEach(function (control) {
+          control.disabled = locked;
+        });
+      }
       function syncActionButtons() {
+        syncFormControls();
         if (!applyButton) return;
         const runtime = runtimeActionState();
         [saveButton, loadButton, refreshButton].forEach(function (button) {
+          const writes = button === saveButton;
           F.setButtonState(button, {
             label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
             busy: button === pendingButton,
-            disabled: !!pendingButton && button !== pendingButton
+            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+            title: writes && readOnly() ? T('hint.readOnly') : ''
           });
         });
         F.setButtonState(applyButton, {
           label: applyButton === pendingButton ? pendingLabel : T(runtime.applied ? 'action.update' : 'action.apply'),
           busy: applyButton === pendingButton,
-          disabled: !!pendingButton && applyButton !== pendingButton
+          disabled: readOnly() || (!!pendingButton && applyButton !== pendingButton),
+          title: readOnly() ? T('hint.readOnly') : ''
         });
         F.setButtonState(teardownButton, {
           label: teardownButton === pendingButton ? pendingLabel : T('action.teardown'),
           busy: teardownButton === pendingButton,
-          disabled: !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
+          disabled: readOnly() || !runtime.removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
-          title: runtime.removable ? '' : T('hint.noRuntime')
+          title: readOnly() ? T('hint.readOnly') : (runtime.removable ? '' : T('hint.noRuntime'))
         });
       }
       async function runButtonTask(button, busyText, task) {
@@ -330,7 +388,8 @@
       }
       function recordData(resource, key) {
         const record = records[resource].find(function (item) { return item && item.key === key; });
-        return record && record.data ? Object.assign({ updated_at: record.updated_at || '' }, record.data) : null;
+        if (!record || !record.data) return null;
+        return Object.assign({}, record.data, { updated_at: record.data.updated_at || record.updated_at || '' });
       }
       function selectedKey() {
         const key = profilePicker.value();
@@ -346,15 +405,15 @@
         defaultKey: 'default'
       });
       const localInterface = mono(input('veerlocal0', 'veerlocal0'));
-      const mtu = input('1492', '1492', 'number');
+      const mtu = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '1492', placeholder: '1492', min: '576', max: '65535', step: '1' } });
       const addresses = F.h('textarea', {
         className: F.classes.input + ' veer-mono',
         attrs: { rows: '3', placeholder: '198.51.100.2/32\n2001:db8::2/128' }
       });
       const installDefaultV4 = checkbox(false);
       const installDefaultV6 = checkbox(false);
-      const metricV4 = input('0', '0', 'number');
-      const metricV6 = input('0', '0', 'number');
+      const metricV4 = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '0', placeholder: '0', min: '0', max: '2147483647', step: '1' } });
+      const metricV6 = F.h('input', { className: F.classes.input, attrs: { type: 'number', value: '0', placeholder: '0', min: '0', max: '2147483647', step: '1' } });
       const redirectMode = F.h('select', { className: F.classes.input }, [
         F.h('option', { text: 'TC', attrs: { value: '' } }),
         F.h('option', { text: 'prepared_l2', attrs: { value: 'prepared_l2' } })
@@ -383,25 +442,55 @@
         F.requestResize();
       }
       F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
+
+      function wholeNumberInRange(control, fallback, min, max, errorKey) {
+        if (control.validity && control.validity.badInput) throw new Error(T(errorKey));
+        const raw = String(control.value == null ? '' : control.value).trim();
+        if (!raw) return fallback;
+        if (!/^-?\d+$/.test(raw)) throw new Error(T(errorKey));
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new Error(T(errorKey));
+        return parsed;
+      }
 
       function profilePayload() {
+        const key = selectedKey();
+        const iface = localInterface.value.trim() || 'veerlocal0';
+        if (iface.length > 15 || iface === '.' || iface === '..' || /[\s/:]/.test(iface)) {
+          throw new Error(T('error.localInterfaceInvalid'));
+        }
+        const parsedMtu = wholeNumberInRange(mtu, 1492, 576, 65535, 'error.mtuRange');
+        const parsedMetricV4 = wholeNumberInRange(metricV4, 0, 0, 2147483647, 'error.metricRange');
+        const parsedMetricV6 = wholeNumberInRange(metricV6, 0, 0, 2147483647, 'error.metricRange');
+        const addrList = addresses.value.split(/[\s,]+/).map(function (item) { return item.trim(); }).filter(Boolean);
+        if (addrList.some(function (cidr) { return !/^[^\s/]+\/\d{1,3}$/.test(cidr); })) {
+          throw new Error(T('error.addressInvalid'));
+        }
         const routes = routeEditor.values();
         if (routes.some(function (route) { return !route.dst; })) throw new Error(T('error.routeDestination'));
-        return {
-          wan_id: selectedKey(),
-          profile_key: selectedKey(),
-          local_interface: localInterface.value.trim() || 'veerlocal0',
-          mtu: Number(mtu.value || 1492),
-          addresses: addresses.value.split(/[\s,]+/).map(function (item) { return item.trim(); }).filter(Boolean),
+        const existing = profilePicker.isNew() ? {} : (recordData('profiles', key) || {});
+        const preserved = {};
+        ['handoff_mode', 'pipeline_interface', 'interface_preparation', 'rules', 'neighbors', 'ipv6_route_table', 'ipv6_rule_priority'].forEach(function (name) {
+          if (existing[name] !== undefined) preserved[name] = existing[name];
+        });
+        return Object.assign(preserved, {
+          wan_id: key,
+          profile_key: key,
+          local_interface: iface,
+          mtu: parsedMtu,
+          addresses: addrList,
           routes: routes,
           install_default_route: installDefaultV4.checked,
           install_default_route_v6: installDefaultV6.checked,
-          route_metric: Number(metricV4.value || 0),
-          route_metric_v6: Number(metricV6.value || 0),
+          route_metric: parsedMetricV4,
+          route_metric_v6: parsedMetricV6,
           egress_nat_redirect_mode: redirectMode.value
-        };
+        });
       }
 
+      // The session or profile the form shows, to go back to when a switch is cancelled.
+      let shown = { key: 'default', isNew: true };
       function resetForm(key) {
         localInterface.value = 'veerlocal0';
         mtu.value = '1492';
@@ -414,6 +503,8 @@
         routeEditor.setValues([]);
         lastSessionData = key ? recordData('sessions', key) : null;
         lastStatusData = key ? recordData('status', key) : null;
+        dirty = false;
+        shown = { key: profilePicker.value(), isNew: true };
       }
 
       function fillForm(key) {
@@ -430,6 +521,8 @@
         routeEditor.setValues(Array.isArray(profile.routes) ? profile.routes : []);
         lastSessionData = recordData('sessions', key);
         lastStatusData = recordData('status', key);
+        dirty = false;
+        shown = { key, isNew: false };
       }
 
       async function listResource(resource) {
@@ -476,13 +569,17 @@
         setStatus('status.loading');
         try {
           const key = await refreshRecords(options.key || (profilePicker.isNew() ? '' : profilePicker.value()));
-          if (profilePicker.isNew()) {
+          // Refresh and teardown read the state again but keep edits that are not saved.
+          if (options.keepEdits && dirty) {
+            lastSessionData = profilePicker.isNew() ? null : recordData('sessions', key);
+            lastStatusData = profilePicker.isNew() ? null : recordData('status', key);
+          } else if (profilePicker.isNew()) {
             resetForm('');
           } else {
             fillForm(key);
           }
           renderStatus();
-          setStatus('status.idle');
+          setStatus(dirty ? 'status.unsaved' : 'status.idle');
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
           setStatus('status.idle');
@@ -495,6 +592,11 @@
 
       async function saveProfile(options) {
         options = options || {};
+        if (readOnly()) {
+          const err = new Error(T('error.readOnly'));
+          if (!options.silent) notifyError(err);
+          throw err;
+        }
         setStatus('status.saving');
         try {
           const data = profilePayload();
@@ -514,6 +616,7 @@
       }
 
       async function apply(button) {
+        if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
@@ -533,6 +636,14 @@
       }
 
       async function teardown(button) {
+        if (readOnly() || pendingButton) return;
+        let key;
+        try {
+          key = selectedKey();
+        } catch (e) {
+          notifyError(e);
+          return;
+        }
         try {
           const confirmed = await F.confirm({
             title: T('confirm.teardownTitle'),
@@ -541,7 +652,7 @@
             cancelText: T('action.cancel'),
             danger: true
           });
-          if (!confirmed) return;
+          if (!confirmed || readOnly() || pendingButton) return;
         } catch (e) {
           notifyError(e);
           return;
@@ -549,9 +660,8 @@
         setBusy(button, true, T('status.deleting'));
         setStatus('status.deleting');
         try {
-          const data = profilePayload();
-          await F.action('teardown', data);
-          await loadSelection({ key: data.profile_key, silent: true });
+          await F.action('teardown', { key: key, wan_id: key, profile_key: key });
+          await loadSelection({ key: key, silent: true, keepEdits: true });
           setStatus('status.deleted');
           notify(T('toast.deleted'));
         } catch (e) {
@@ -567,7 +677,7 @@
         values = Array.isArray(values) ? values.filter(Boolean) : [];
         if (!values.length) return null;
         return F.h('div', { className: 'wan-effective' }, [
-          textNode('h3', { className: 'wan-effective-title' }, titleKey),
+          F.h('h3', { className: 'wan-effective-title', text: T(titleKey) }),
           F.h('div', { className: 'wan-addresses' }, values.map(function (value) { return F.badge(value); }))
         ]);
       }
@@ -576,7 +686,7 @@
         routes = Array.isArray(routes) ? routes : [];
         if (!routes.length) return null;
         return F.h('div', { className: 'wan-effective' }, [
-          textNode('h3', { className: 'wan-effective-title' }, 'effective.routes'),
+          F.h('h3', { className: 'wan-effective-title', text: T('effective.routes') }),
           F.h('div', { className: 'wan-route-wrap' }, [F.table(
             [T('route.dst'), T('route.gateway'), T('route.dev'), T('route.src'), T('route.table'), T('route.metric')],
             routes.map(function (route) {
@@ -584,6 +694,24 @@
             })
           )])
         ]);
+      }
+
+      function renderErrors(data) {
+        const items = [];
+        function push(value) {
+          const text = String(value || '').trim();
+          if (text && !items.includes(text)) items.push(text);
+        }
+        push(data.last_error);
+        push(data.reason);
+        push(data.link_delete_skip_reason);
+        if (Array.isArray(data.cleanup_errors)) data.cleanup_errors.forEach(push);
+        if (!items.length) return null;
+        const list = F.h('ul', { className: 'wan-error-list' }, items.map(function (item) { return F.h('li', { text: item }); }));
+        // A notice (F.notice) that closes with its own button and stays closed while the
+        // errors are the same; an older host shows the title and the list.
+        if (F.notice) return F.notice([F.h('strong', { text: T('effective.errors') }), list], { tone: 'danger', className: 'wan-errors' });
+        return F.h('div', { className: 'wan-effective wan-errors' }, [F.h('h3', { className: 'wan-effective-title', text: T('effective.errors') }), list]);
       }
 
       function renderStatus() {
@@ -598,6 +726,7 @@
         stateBody.appendChild(F.h('div', { className: F.classes.grid }, [
           F.stat(T('stat.phase'), data.phase || data.state || '—'),
           F.stat(T('stat.driver'), data.driver || '—'),
+          F.stat(T('stat.handoffMode'), data.handoff_mode || veerCore.mode || '—'),
           F.stat(T('stat.usable'), data.usable === true ? T('value.yes') : T('value.no')),
           F.stat(T('stat.physical'), data.real_interface || data.physical_interface || '—'),
           F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
@@ -608,14 +737,22 @@
           F.stat(T('stat.routes'), Array.isArray(data.routes) ? data.routes.length : (data.route_count == null ? '—' : data.route_count)),
           timeStat(T('stat.updated'), data.updated_at)
         ]));
+        const errorBlock = renderErrors(data);
         const addressBlock = renderEffectiveList('effective.addresses', data.addresses || [data.ipv4, data.ipv6, data.ipv6_link_local]);
         const routeBlock = renderRoutes(data.routes);
+        if (errorBlock) stateBody.appendChild(errorBlock);
         if (addressBlock) stateBody.appendChild(addressBlock);
         if (routeBlock) stateBody.appendChild(routeBlock);
         syncActionButtons();
       }
 
-      profilePicker.onChange(function (selection) {
+      profilePicker.onChange(async function (selection) {
+        // Typing the name of a new profile keeps the form.
+        if (selection.isNew && shown.isNew) return;
+        if (await keepEdits()) {
+          if (shown.isNew) profilePicker.resetNew(shown.key); else profilePicker.selectKey(shown.key);
+          return;
+        }
         if (selection.isNew) {
           resetForm('');
           renderStatus();
@@ -629,16 +766,22 @@
         F.requestResize();
       });
 
+      [localInterface, mtu, addresses, metricV4, metricV6].forEach(function (control) { control.addEventListener('input', markDirty); });
+      [installDefaultV4, installDefaultV6, redirectMode].forEach(function (control) { control.addEventListener('change', markDirty); });
+      routeEditor.element.addEventListener('input', markDirty);
+      routeEditor.element.addEventListener('click', function (event) { if (event.target.closest && event.target.closest('button')) markDirty(); });
+
       saveButton = i18nButton('action.save', function () {
         runButtonTask(saveButton, T('status.saving'), function () { return saveProfile(); }).catch(function () {});
       }, true);
-      loadButton = i18nButton('action.load', function () {
+      loadButton = i18nButton('action.load', async function () {
+        if (pendingButton || await keepEdits()) return;
         runButtonTask(loadButton, T('status.loading'), function () { return loadSelection({ silent: false }); }).catch(function () {});
       }, true);
       applyButton = i18nButton('action.apply', function () { apply(applyButton); });
       teardownButton = i18nButton('action.teardown', function () { teardown(teardownButton); }, true);
       refreshButton = i18nButton('action.refresh', function () {
-        runButtonTask(refreshButton, T('status.loading'), function () { return loadSelection({ silent: true }); }).catch(function (e) { notifyError(e); });
+        runButtonTask(refreshButton, T('status.loading'), function () { return loadSelection({ silent: true, keepEdits: true }); }).catch(function (e) { notifyError(e); });
       }, true);
       syncActionButtons();
       wanProfileField = field('field.wanID', profilePicker.element);
@@ -663,17 +806,15 @@
             i18nStat('stat.core', 'stat.core.value', 'stat.core.detail')
           ]),
           F.card([
-            textNode('h2', { className: F.classes.title }, 'profile.title'),
-            textNode('p', { className: F.classes.description }, 'profile.desc'),
+            F.h('div', { className: 'wan-title-row' }, [textNode('h2', { className: F.classes.title }, 'profile.title'), tip('profile.desc')]),
             F.h('div', { className: 'wan-config-grid' }, [
               wanProfileField,
               field('field.localInterface', localInterface),
               field('field.mtu', mtu)
             ]),
             F.h('details', { className: 'wan-advanced' }, [
-              textNode('summary', null, 'advanced.title'),
+              F.h('summary', null, [textNode('span', null, 'advanced.title'), tip('advanced.desc')]),
               F.h('div', { className: 'wan-advanced-body' }, [
-                textNode('p', { className: F.classes.description }, 'advanced.desc'),
                 field('field.addresses', addresses),
                 F.h('div', { className: 'wan-toggle-grid' }, [
                   toggleField('field.defaultV4', installDefaultV4),

@@ -33,6 +33,9 @@ object = { version = "0.36", default-features = false, features = ["read_core", 
 # internal/unixcrypt (3d-2a): the system account password hashes of the web
 # login (system_accounts.rs).
 veer-unixcrypt = { path = "../veer-unixcrypt" }
+# net.icmp.ping (plugin_control_icmp.rs): the probes the plugin worker runs
+# too.
+veer-icmp = { path = "../veer-icmp" }
 # internal/netservice: the IPv6 assignment runtime (ipv6_assignment_runtime.rs,
 # all platforms: Go aliases its types), and on Linux the netlink monitor
 # (procmgr_kernel_netlink_linux.rs) tells the DHCP and RA servers when

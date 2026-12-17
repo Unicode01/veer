@@ -719,7 +719,8 @@
     else if (target === 'ipv6-assignments') {
       appendDashboardLoader(tasks, 'loadIPv6Assignments');
       if (opts.includeContext) appendDashboardLoader(tasks, 'loadHostNetwork');
-    } else if (target === 'plugins' || target.indexOf('plugin-') === 0) {
+    } else if (target === 'devices') appendDashboardLoader(tasks, 'loadDevices');
+    else if (target === 'plugins' || target.indexOf('plugin-') === 0) {
       appendDashboardLoader(tasks, 'loadPlugins');
     } else if (target === 'diagnostics') {
       appendDashboardLoader(tasks, 'loadWorkers');
@@ -759,6 +760,7 @@
     appendDashboardLoader(tasks, 'loadManagedNetworkReservations');
     appendDashboardLoader(tasks, 'loadEgressNATs');
     appendDashboardLoader(tasks, 'loadIPv6Assignments');
+    appendDashboardLoader(tasks, 'loadDeviceCount');
     if (opts.includePlugins) appendDashboardLoader(tasks, 'loadPlugins');
     if (opts.includeWorkers) appendDashboardLoader(tasks, 'loadWorkers');
     if (opts.includeStats) appendDashboardLoader(tasks, 'loadAllStats');
@@ -1160,6 +1162,7 @@
       managedNetworkReservations: { meta: app.el.managedNetworkReservationsFilterMeta, clear: app.el.clearManagedNetworkReservationsFilter },
       egressNATs: { meta: app.el.egressNATsFilterMeta, clear: app.el.clearEgressNATsFilter },
       ipv6Assignments: { meta: app.el.ipv6AssignmentsFilterMeta, clear: app.el.clearIPv6AssignmentsFilter },
+      devices: { meta: app.el.devicesFilterMeta, clear: app.el.clearDevicesFilter },
       workers: { meta: app.el.workersFilterMeta, clear: null },
       plugins: { meta: app.el.pluginsFilterMeta, clear: null }
     };

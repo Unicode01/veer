@@ -86,6 +86,34 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     manager.close().unwrap();
 }
 
+/// Saved leases wait for their bridge's server and are in it before the
+/// server's thread starts; the manager lists them like its own.
+#[test]
+fn manager_restores_saved_leases_when_the_server_is_created() {
+    use crate::dhcpv4::{unix_now, DHCPv4LeaseRecord};
+    let manager = crate::DHCPv4Manager::new();
+    let bridge = "veerdhcp-nonexist";
+    let record = DHCPv4LeaseRecord {
+        bridge: bridge.into(),
+        client_key: b"id:client-a".to_vec(),
+        mac: "aa:bb:cc:dd:ee:01".into(),
+        ip: "192.0.2.100".into(),
+        hostname: "laptop".into(),
+        expires_at: unix_now() + 3600,
+    };
+    manager.restore(vec![record.clone()]);
+    assert!(manager.leases().is_empty(), "no server yet");
+    let config = DHCPv4Config { bridge: bridge.into(), pool_start: "192.0.2.100".into(), pool_end: "192.0.2.100".into(), ..Default::default() };
+    manager.ensure(&config).unwrap();
+    let server = manager.server(bridge).expect("server");
+    assert_eq!(server.lock().ip_owners.get("192.0.2.100").map(Vec::as_slice), Some(b"id:client-a".as_slice()));
+    let leases = manager.leases();
+    assert_eq!(leases.len(), 1);
+    assert!((record.expires_at - 2..=record.expires_at).contains(&leases[0].expires_at), "{leases:?}");
+    assert_eq!(DHCPv4LeaseRecord { expires_at: record.expires_at, ..leases[0].clone() }, record);
+    manager.close().unwrap();
+}
+
 /// The context switches of this process's threads with these names.
 fn thread_switches(names: &[&str]) -> u64 {
     let mut total = 0;
@@ -304,4 +332,59 @@ fn services_stop_promptly_without_closing_foreign_descriptors() {
     for name in [target, port, bridge] {
         let _ = std::process::Command::new("ip").args(["link", "del", name]).output();
     }
+}
+
+/// A listener hears what its interface receives and nothing the interface
+/// sends: every frame it would hear on the way out is one the kernel has to
+/// copy for it, forwarded traffic included.
+#[test]
+#[ignore = "needs root in a scratch network namespace (unshare --net); VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1"]
+fn packet_listener_hears_only_what_its_interface_receives() {
+    if std::env::var("VEER_RUN_NETSERVICE_PRIVILEGED_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use std::os::fd::AsRawFd;
+    let (near, far) = ("veerlsn0", "veerlsn1");
+    let ip = |args: &[&str]| live::run("ip", args);
+    let _ = std::process::Command::new("ip").args(["link", "del", near]).output();
+    ip(&["link", "add", near, "type", "veth", "peer", "name", far]);
+    for name in [near, far] {
+        ip(&["link", "set", name, "up"]);
+    }
+    let (near_iface, _) = crate::packet::net_interface_by_name(near).unwrap();
+    let (far_iface, _) = crate::packet::net_interface_by_name(far).unwrap();
+    let listener = crate::sys::open_packet_listener(near_iface.index, Duration::from_millis(100), &[]).unwrap();
+
+    // An experimental ethertype, so the links' own chatter is told apart.
+    const ETHER_TYPE: u16 = 0x88b5;
+    let frame = |tag: u8| {
+        let mut frame = vec![0xffu8; 6];
+        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, tag]);
+        frame.extend_from_slice(&ETHER_TYPE.to_be_bytes());
+        frame.extend_from_slice(&[tag; 46]);
+        frame
+    };
+    let (sent_by_near, sent_by_far) = (frame(1), frame(2));
+    // The sent frame first: a listener that heard it would have it queued
+    // ahead of the received one.
+    crate::sys::send_packet_frame(ETHER_TYPE, near_iface.index, &sent_by_near[0..6], &sent_by_near).unwrap();
+    crate::sys::send_packet_frame(ETHER_TYPE, far_iface.index, &sent_by_far[0..6], &sent_by_far).unwrap();
+
+    let mut heard = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !heard.contains(&sent_by_far) {
+        assert!(Instant::now() < deadline, "the listener never heard the frame its interface received");
+        let mut fds = [libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        if crate::sys::poll(&mut fds, 100).unwrap_or(0) == 0 {
+            continue;
+        }
+        while let Ok(n) = crate::sys::recv_dontwait(listener.as_raw_fd(), &mut buf) {
+            if n >= 14 && buf[12..14] == ETHER_TYPE.to_be_bytes() {
+                heard.push(buf[..n].to_vec());
+            }
+        }
+    }
+    assert_eq!(heard, [sent_by_far], "the listener heard a frame its own interface sent");
+    let _ = std::process::Command::new("ip").args(["link", "del", near]).output();
 }

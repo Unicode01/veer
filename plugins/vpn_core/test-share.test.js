@@ -15,6 +15,7 @@ const samples=[ss,
   'anytls://p%40ss%3Aword%2B%E5%AF%86%E7%A0%81@node.example/?sni=example.com&alpn=h2,http%2F1.1&fp=chrome#AnyTLS'
 ];
 
+const XRAY_EXPECTED="{\"log\":{\"loglevel\":\"warning\"},\"outbounds\":[{\"tag\":\"veer-node\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"node.example\",\"port\":443,\"users\":[{\"id\":\"ID\",\"encryption\":\"none\",\"flow\":\"xtls-rprx-vision\"}]}]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"example.com\",\"fingerprint\":\"chrome\",\"publicKey\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"shortId\":\"ab12\"},\"sockopt\":{\"dialerProxy\":\"veer-hop-2\"}}},{\"tag\":\"direct\",\"protocol\":\"freedom\"},{\"tag\":\"veer-hop-1\",\"protocol\":\"shadowsocks\",\"settings\":{\"servers\":[{\"address\":\"192.0.2.2\",\"port\":8388,\"method\":\"aes-128-gcm\",\"password\":\"p@ss:word\"}]},\"streamSettings\":{\"network\":\"tcp\"}},{\"tag\":\"veer-hop-2\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"2001:db8::1\",\"port\":443,\"password\":\"p@ss:word\"}]},\"streamSettings\":{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"proxy\"},\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"example.com\"},\"sockopt\":{\"dialerProxy\":\"veer-hop-1\"}}},{\"tag\":\"dns-out\",\"protocol\":\"dns\"}],\"dns\":{\"servers\":[\"1.1.1.1\"],\"queryStrategy\":\"UseIPv4\",\"tag\":\"veer-dns\"},\"inbounds\":[{\"tag\":\"veer-vpn\",\"protocol\":\"tun\",\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":true}}],\"routing\":{\"domainStrategy\":\"AsIs\",\"rules\":[{\"inboundTag\":[\"veer-dns\"],\"outboundTag\":\"veer-node\"},{\"port\":\"53\",\"outboundTag\":\"dns-out\"},{\"ip\":[\"10.0.0.0/8\"],\"outboundTag\":\"direct\"},{\"domain\":[\"domain:example.com\"],\"outboundTag\":\"direct\"}]}}";
 for(const driver of ['mihomo','sing_box']) {
   test(driver+' parses plain, URL-safe Base64 and wrapped lists without losing UTF-8 or credentials',()=>{
     const nodes=S.parse(samples.join('\r\n'),driver);
@@ -122,3 +123,45 @@ for(const driver of ['mihomo','sing_box']) {
     assert.throws(()=>S.create(driver,Array(128).fill(ss.split('#')[0]+'#'+'<'.repeat(128)).join('\n')),/摘要过大/);
   });
 }
+
+test('xray imports share links as outbounds with chains, direct rules and the DNS hijack',()=>{
+  const source=samples.slice(0,4).join('\n');
+  assert.equal(S.parse(source,'xray').length,4);
+  for(const bad of [samples[4],samples[5],'vless://'+id+'@node.example:443?security=tls&type=h2&sni=example.com','ss://'+b64('aes-192-gcm:private-password')+'@host:443'])
+    assert.throws(()=>S.parse(bad,'xray'),e=>/Xray/.test(e.message) && !e.message.includes('private-password'));
+  // The same expectation as src/tests.rs: both sides generate the same configuration.
+  const want=JSON.parse(XRAY_EXPECTED.replace(/ID/g,id));
+  assert.deepEqual(S.generate(S.create('xray',source,2,{dns_hijack:true,direct_domains:'example.com',direct_cidrs:['10.0.0.0/8']},[0,3])),want);
+  const plain=S.generate(S.create('xray',samples[1]));
+  assert.deepEqual(plain.outbounds,[{tag:'veer-node',protocol:'vmess',settings:{vnext:[{address:'node.example',port:443,users:[{id,security:'auto'}]}]},
+    streamSettings:{network:'ws',wsSettings:{path:'/proxy',host:'cdn.example'},security:'tls',tlsSettings:{serverName:'cdn.example',alpn:['h2','http/1.1'],fingerprint:'chrome'}}},{tag:'direct',protocol:'freedom'}]);
+  assert.deepEqual(plain.dns.servers,['223.5.5.5']);assert.deepEqual(plain.routing.rules,[{inboundTag:['veer-dns'],outboundTag:'direct'}]);
+  assert.equal(plain.inbounds,undefined);
+});
+
+// The transparent-proxy options; the same expectations as src/tproxy.rs.
+test('transparent-proxy options normalize like the plugin and stay out of older settings',()=>{
+  assert.deepEqual(S.options({}),{direct_cidrs:[],direct_domains:[],dns_hijack:false,bootstrap_dns:'223.5.5.5',proxy_dns:'1.1.1.1'});
+  const o=S.options({dns_direct:' .Example.CN \n*.foo.example\nrule-set:CN.mrs\ngeosite:CN\nexample.cn',ipv6_block:'',block_quic:'1'});
+  assert.deepEqual(o.dns_direct,['example.cn','foo.example','rule-set:CN.mrs','geosite:cn']);
+  assert.equal(o.block_quic,true);assert.equal(o.direct_dns,'223.5.5.5');assert.equal(o.ipv6_block,undefined);
+  assert.equal(S.options({proxy_dns:'https://dns.alidns.com:443/dns-query'}).proxy_dns,'https://dns.alidns.com:443/dns-query');
+  assert.equal(S.options({persist_selection:false,ipv6_mode:''}).persist_selection,undefined);
+  for(const bad of [{ipv6_mode:'both'},{ipv6_mode:'block_listed'},{dns_direct:['10.0.0.1']},{dns_direct:['rule-set:../x.mrs']},{dns_direct:['rule-set:GeoSite.dat']},
+    {dns_direct:['geosite:']},{dns_direct:['a b']},{direct_dns:'host.example',dns_direct:['example.cn']},{proxy_dns:'http://dns.google/dns-query'},
+    {proxy_dns:'https://dns.google/dns-query?x=1'},{proxy_dns:'https://dns.google:99999/dns-query'},{persist_selection:'perhaps'}])
+    assert.throws(()=>S.options(bad),JSON.stringify(bad));
+  assert.deepEqual(S.options({dns_hijack:true,ipv6_mode:'block_listed',ipv6_block:'netflix.com'}).ipv6_block,['netflix.com']);
+});
+
+test('the proxy DNS may be DoH for sing-box and Mihomo, never for Xray',()=>{
+  const sing=S.generate(S.create('sing_box',samples[0],0,{dns_hijack:true,proxy_dns:'https://dns.google:8443/dns-query'}));
+  assert.deepEqual(sing.dns.servers[1],{type:'https',tag:'remote',server:'dns.google',server_port:8443,path:'/dns-query',domain_resolver:'bootstrap',detour:'veer-node'});
+  const ip=S.generate(S.create('sing_box',samples[0],0,{dns_hijack:true,proxy_dns:'https://1.1.1.1/dns-query'}));
+  assert.deepEqual(ip.dns.servers[1],{type:'https',tag:'remote',server:'1.1.1.1',path:'/dns-query',detour:'veer-node'});
+  const mihomo=S.generate(S.create('mihomo',samples[0],0,{dns_hijack:true,proxy_dns:'https://dns.google/dns-query'}));
+  assert.deepEqual(mihomo.dns.nameserver,['https://dns.google/dns-query#veer-node']);
+  for(const o of [{proxy_dns:'https://1.1.1.1/dns-query'},{block_quic:true},{dns_hijack:true,ipv6_mode:'block_listed'},{ipv6_mode:'ipv4_only'}])
+    assert.throws(()=>S.create('xray',samples[0],0,o),/Xray/);
+  assert.doesNotThrow(()=>S.create('xray',samples[0],0,{dns_hijack:true}));
+});

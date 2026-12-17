@@ -1084,3 +1084,926 @@ fn egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream(global: bool, legacy
     stream.wait();
     true
 }
+
+// ---- hooks that only need new flows (flow_cache: "new_flows") ----
+
+/// The packets the packet_observer hook ran on (IPv4, every slot of its
+/// one program), from the plugin metrics map.
+fn packet_observer_hook_packets(rt: &Tc) -> u64 {
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    state
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.program == "packet_observer:tc_pre_forward")
+        .filter_map(|attachment| attachment.metrics.as_ref())
+        .map(|metrics| metrics.i_pv4.packets)
+        .sum()
+}
+
+// A pre_forward hook that declares flow_cache "new_flows" leaves its
+// interface in the flow cache: an established egress NAT connection gets
+// its fast-path records in both directions and most packets leave from
+// them, as on an interface without hooks
+// (root_egress_nat_tc_flow_cache_serves_established_tcp). The hook still
+// runs, on the packets the cache does not serve: far fewer than the flow
+// carries. The hook is scoped to the child alone, so its count (per slot,
+// over every interface it runs on) compares with the packets entering the
+// child.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_serves_an_interface_with_a_new_flows_hook() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    assert!(
+        state.attachments.iter().any(|attachment| attachment.flow_cache == "new_flows"),
+        "packet_observer attachments = {:?}, want the hook shown with flow_cache new_flows",
+        state.attachments
+    );
+    let coll = rt.coll();
+    let (Some(flows), Some(diag)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_DIAG_MAP_NAME)) else {
+        panic!("flow or diag map is unavailable");
+    };
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+
+    let stream = start_egress_nat_tc_stream(&topology, 240);
+    if !wait_until(Duration::from_secs(3), || {
+        let records = flow_fast_tcp_records(flows);
+        count(&records, child) > 0 && count(&records, uplink) > 0
+    }) {
+        panic!(
+            "fast-path records per key ifindex = {:?}, want both {} (new_flows hook) and {}\n{}",
+            flow_fast_tcp_records(flows),
+            topology.child_host_if,
+            topology.uplink_host_if,
+            stream.logs()
+        );
+    }
+
+    let hook_before = packet_observer_hook_packets(&rt);
+    let sent = open_ipv4_tcp_flow_counter(&topology.child_host_if, EGRESS_NAT_CLIENT_ADDR, EGRESS_NAT_BACKEND_ADDR);
+    let replied = open_ipv4_tcp_flow_counter(&topology.uplink_host_if, EGRESS_NAT_BACKEND_ADDR, EGRESS_NAT_UPLINK_ADDR);
+    let hits_before = flow_cache_hits_for_test(diag);
+    std::thread::sleep(Duration::from_secs(1));
+    let hits = flow_cache_hits_for_test(diag) - hits_before;
+    let (forward_packets, reply_packets) = (sent.close(), replied.close());
+    let hook_total = packet_observer_hook_packets(&rt);
+    let hook_seen = hook_total - hook_before;
+    let packets = forward_packets + reply_packets;
+    eprintln!(
+        "within one second the stream sent {forward_packets} forward and {reply_packets} reply packets, {hits} left from fast-path records; the new_flows hook saw {hook_seen} ({hook_total} since the chain was installed)"
+    );
+    // The bounds of root_egress_nat_tc_flow_cache_serves_established_tcp:
+    // each direction takes the full path for the first packet of a window
+    // and the next one, which records; everything else leaves from the
+    // records.
+    assert!(!(packets < 50 || hits > packets || hits * 3 < packets * 2), "{hits} of {packets} stream packets left from fast-path records, want most of them");
+    // The hook ran (at least on the connection's SYN, which never takes the
+    // cache) and, within the second, on those few full-path packets only:
+    // the hook's window is the counters' and more, so the bound holds
+    // however the two reads fall.
+    assert!(hook_total >= 1, "the new_flows hook never ran");
+    assert!(
+        forward_packets >= 20 && hook_seen * 2 < forward_packets,
+        "the new_flows hook saw {hook_seen} packets while {} received {forward_packets} forwarded packets, want fewer than half",
+        topology.child_host_if
+    );
+
+    stream.wait();
+    if !wait_until(Duration::from_secs(3), || flow_fast_tcp_records(flows).is_empty()) {
+        panic!("fast-path records outlived the connection: {:?}", flow_fast_tcp_records(flows));
+    }
+}
+
+// The cache stays off for an interface where any hook needs every packet:
+// a new_flows hook next to a plain one on the same interface still leaves
+// no record for packets entering it (the assertions of
+// root_egress_nat_tc_flow_cache_skips_plugin_hooked_interface).
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_stays_off_next_to_a_hook_that_needs_every_packet() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if, &topology.bridge_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    // A second entry for the same program and interfaces, without the
+    // declaration, after the first one in the stage.
+    edit_pipeline_attach(&plugin_dir, |entries| {
+        let Some(mut every) = entries.first().cloned() else { return false };
+        let Some(object) = every.as_object_mut() else { return false };
+        object.insert("id".into(), serde_json::json!("observe-every"));
+        object.insert("priority".into(), serde_json::json!(20));
+        object.remove("flow_cache");
+        entries.push(every);
+        true
+    });
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let state = rt.state_for("packet_observer").expect("packet_observer has no runtime state");
+    let chained: Vec<(&str, &str)> = state.attachments.iter().map(|attachment| (attachment.hook_id.as_str(), attachment.flow_cache.as_str())).collect();
+    assert!(
+        chained.contains(&("observe-ingress", "new_flows")) && chained.contains(&("observe-every", "")),
+        "packet_observer attachments (hook, flow_cache) = {chained:?}, want both hooks"
+    );
+    let coll = rt.coll();
+    let flows = map(&coll, KERNEL_FLOWS_MAP_NAME_V4).expect("flow map is unavailable");
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+
+    let stream = start_egress_nat_tc_stream(&topology, 240);
+    let hooked = || {
+        let n = count(&flow_fast_tcp_records(flows), child);
+        assert_eq!(n, 0, "flow cache recorded {n} entries for {}, where a hook that needs every packet runs", topology.child_host_if);
+    };
+    if !wait_until(Duration::from_secs(3), || {
+        hooked();
+        count(&flow_fast_tcp_records(flows), uplink) > 0
+    }) {
+        panic!(
+            "fast-path records per key ifindex = {:?}, want the reply direction on {} recorded\n{}",
+            flow_fast_tcp_records(flows),
+            topology.uplink_host_if,
+            stream.logs()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    hooked();
+    stream.wait();
+}
+
+// A hook that stops declaring new_flows takes its interface out of the
+// cache mid-stream: the reload settles the cache, so the records made for
+// the interface go stale at once and none are made while the hook stays
+// plain, and the hook sees every later packet entering it (the assertions
+// of root_egress_nat_tc_flow_cache_yields_to_hook_added_mid_stream).
+// Declaring it again brings the cache back.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_yields_when_a_new_flows_hook_turns_plain() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    // 360 cycles of 25 ms: the stream outlives both reloads.
+    const STREAM_CYCLES: u32 = 360;
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+
+    let plugins_root = TempDir::new();
+    let plugin_dir = copy_packet_observer_plugin(&plugins_root.0);
+    set_pipeline_attach_interfaces(&plugin_dir, &[&topology.child_host_if]);
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    if !compile_bpf_object_from_source(&plugin_dir.join("packet_observer.bpf.c"), &plugin_dir.join("packet_observer.o")) {
+        return;
+    }
+    let cfg = Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let reconcile = |stage: &str| {
+        let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile({stage}) error = {err:#}"));
+        assert_running_tc(&results, rule.id, &format!("egress NAT result after {stage}"));
+    };
+    reconcile("initial");
+    assert_eq!(rt.mode(), KernelTCAttachmentProgramMode::PipelineV4, "attachmentMode; plugin snapshot = {:?}", rt.plugin_snapshot());
+    let coll = rt.coll();
+    let (Some(flows), Some(state_map)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME)) else {
+        panic!("flow map or flow cache state is unavailable");
+    };
+    let child = link_index(&topology.child_host_if);
+    // The child's front entries whose fast-path record is current: an
+    // invalidation only bumps the generation.
+    let child_records = || -> usize {
+        let state: TcFlowCacheStateV4 = state_map.lookup(&0u32).unwrap_or_else(|err| panic!("read flow cache state: {err}"));
+        let mut current = 0;
+        let mut iter = flows.iterate();
+        while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+            if key.if_index == child && key.proto == IPPROTO_TCP && value.fast.stamp == flow_fast_stamp_for_test(value.last_seen_ns, state.generation) {
+                current += 1;
+            }
+        }
+        if let Some(err) = iter.into_err() {
+            panic!("read flow entries: {err}");
+        }
+        current
+    };
+    let wait_for_child_records = |stage: &str, stream: &EgressNATTCStream| {
+        if !wait_until(Duration::from_secs(3), || child_records() != 0) {
+            panic!("{stage}: no current fast-path record for {}\n{}", topology.child_host_if, stream.logs());
+        }
+    };
+
+    let stream = start_egress_nat_tc_stream(&topology, STREAM_CYCLES);
+    wait_for_child_records("with the new_flows hook", &stream);
+
+    set_pipeline_attach_flow_cache(&plugin_dir, None);
+    reconcile("the hook turning plain");
+    // The second invalidation runs one grace period after the reload.
+    std::thread::sleep(2 * KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE);
+    let hook_before = packet_observer_hook_packets(&rt);
+    // The counter starts after the hook's count is read, and is read before
+    // the hook's count is read again, so it covers no packet the hook could
+    // not have counted.
+    let forwarded = open_ipv4_tcp_flow_counter(&topology.child_host_if, EGRESS_NAT_CLIENT_ADDR, EGRESS_NAT_BACKEND_ADDR);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let n = child_records();
+        assert_eq!(n, 0, "flow cache holds {n} current records for {} after its hook turned plain", topology.child_host_if);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let received = forwarded.close();
+    let hook_seen = packet_observer_hook_packets(&rt) - hook_before;
+    eprintln!("in one second with the plain hook, {} received {received} forwarded IPv4 packets and the hook saw {hook_seen} IPv4 packets", topology.child_host_if);
+    assert!(
+        !(received < 20 || hook_seen < received),
+        "hook saw {hook_seen} IPv4 packets while {} received {received} forwarded IPv4 packets, want the hook to see all of them",
+        topology.child_host_if
+    );
+
+    set_pipeline_attach_flow_cache(&plugin_dir, Some("new_flows"));
+    reconcile("the hook declaring new_flows again");
+    wait_for_child_records("after the hook declared new_flows again", &stream);
+    stream.wait();
+}
+
+// ---- the member ports of a bridge (kernel_tc_bridge_ports_linux.rs) ----
+
+/// Per key ifindex of the TCP flow entries that hold a fast-path record,
+/// the interface each record sends on.
+fn flow_fast_tcp_out_interfaces(m: &Map) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut iter = m.iterate();
+    while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+        if key.proto == IPPROTO_TCP && value.fast.stamp != 0 {
+            out.entry(key.if_index).or_default().insert(value.fast.out_if_index);
+        }
+    }
+    if let Some(err) = iter.into_err() {
+        panic!("read flow entries: {err}");
+    }
+    out
+}
+
+// The replies of an egress NAT flow go to a guest behind the LAN bridge,
+// which is what the FIB names for it. Their fast-path record names the
+// member port the bridge learned the guest on, for as long as a packet sent
+// there misses nothing the bridge would have done: a bridge that starts
+// filtering VLANs gets its packets back at once, and the port is used again
+// when it stops. With the veer_kfuncs module loaded the kernel resolves the
+// VLAN filtering bridge instead, and the replies stay on the port.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_egress_nat_tc_flow_cache_sends_replies_straight_to_the_bridge_port() {
+    use crate::kernel_tc_bridge_ports_linux::{bridge_fdb_entry, TcBridgePortKey, KERNEL_TC_BRIDGE_PORTS_MAP_NAME};
+    if !require_commands(&["ip", "bridge"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    // The dataplane takes the client's packets at the port, so the bridge
+    // only learns the client from what else it sends; the test does not
+    // wait for that.
+    let client_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &topology.child_host_if, "master", "static"]);
+    let client_mac: [u8; 6] = client_mac
+        .split(':')
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("client MAC {client_mac:?}"));
+
+    let rt = Tc::new(&flow_cache_config());
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    let coll = rt.coll();
+    let (Some(flows), Some(ports)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_TC_BRIDGE_PORTS_MAP_NAME)) else {
+        panic!("flow map or bridge port map is unavailable");
+    };
+    let bridge = link_index(&topology.bridge_if);
+    let child = link_index(&topology.child_host_if);
+    let uplink = link_index(&topology.uplink_host_if);
+    let key = TcBridgePortKey::new(bridge as i32, client_mac);
+    let port_of_client = || ports.lookup::<TcBridgePortKey, u32>(&key).ok();
+    assert_eq!(port_of_client(), Some(child), "the reconcile mirrors the client's forwarding database entry");
+
+    // Replies are keyed by the uplink they arrive on.
+    let reply_out = |want: u32| {
+        wait_until(Duration::from_secs(4), || flow_fast_tcp_out_interfaces(flows).get(&uplink) == Some(&BTreeSet::from([want])))
+    };
+    // Five changes of interface, each within a fast-path window, inside
+    // the helpers' ten seconds.
+    let stream = start_egress_nat_tc_stream(&topology, 320);
+    assert!(
+        reply_out(child),
+        "reply records send on {:?}, want the port {}={child} (bridge {}={bridge})\n{}",
+        flow_fast_tcp_out_interfaces(flows),
+        topology.child_host_if,
+        topology.bridge_if,
+        stream.logs()
+    );
+
+    // The bridge starts filtering VLANs: its packets must pass it again,
+    // unless the kernel resolves it.
+    let kfunc = crate::kernel_runtime_linux::kernel_bridge_kfunc_available();
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &topology.bridge_if, "type", "bridge", "vlan_filtering", "1"]);
+    rt.note_bridge_link(bridge as i32, false, 0, true);
+    assert_eq!(port_of_client(), None, "a VLAN filtering bridge is not mirrored");
+    let filtering_out = if kfunc { child } else { bridge };
+    assert!(
+        reply_out(filtering_out),
+        "reply records send on {:?}, want {filtering_out} once the bridge {bridge} filters VLANs (bridge path kfunc: {kfunc})",
+        flow_fast_tcp_out_interfaces(flows)
+    );
+
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &topology.bridge_if, "type", "bridge", "vlan_filtering", "0"]);
+    rt.note_bridge_link(bridge as i32, false, 0, true);
+    assert_eq!(port_of_client(), Some(child), "the bridge is mirrored again");
+    assert!(reply_out(child), "reply records send on {:?}, want the port {child} again", flow_fast_tcp_out_interfaces(flows));
+
+    // The forwarding database events: a forgotten station is reached
+    // through the bridge when its records' window ends, a learned one
+    // through its port.
+    let entry = veer_sys::netlink::Neigh {
+        link_index: child as i32,
+        family: veer_sys::netlink::AF_BRIDGE,
+        state: veer_sys::netlink::neigh::NUD_REACHABLE,
+        flags: veer_sys::netlink::neigh::NTF_MASTER,
+        hardware_addr: Some(client_mac.to_vec()),
+        master_index: bridge as i32,
+        ..Default::default()
+    };
+    let entry = bridge_fdb_entry(&entry).expect("a station's entry");
+    rt.note_bridge_fdb(true, &entry);
+    assert_eq!(port_of_client(), None, "a deleted entry leaves the map");
+    assert!(reply_out(bridge), "reply records send on {:?}, want the bridge {bridge} for a station it forgot", flow_fast_tcp_out_interfaces(flows));
+    rt.note_bridge_fdb(false, &entry);
+    assert_eq!(port_of_client(), Some(child), "a learned entry enters the map");
+    assert!(reply_out(child), "reply records send on {:?}, want the port {child} for a station it learned", flow_fast_tcp_out_interfaces(flows));
+
+    // Whatever the records named, the stream got through.
+    stream.wait();
+}
+
+// ---- the bridge path kfunc (docs/KERNEL.md) ----
+
+/// The bridge path kfunc's root tests need the matching veer_kfuncs module
+/// loaded (VEER_RUN_KFUNCS_TESTS=1).
+fn bridge_kfunc_loaded() -> bool {
+    if std::env::var("VEER_RUN_KFUNCS_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set VEER_RUN_KFUNCS_TESTS=1 with the matching veer_kfuncs module loaded");
+        return false;
+    }
+    let status = crate::kernel_module_status::optional_kernel_module_bridge_feature_status();
+    assert!(status.available, "the bridge path kfunc is unavailable: {status:?}");
+    true
+}
+
+fn parse_mac(mac: &str) -> [u8; 6] {
+    mac.split(':')
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap_or_else(|_| panic!("MAC {mac:?}")))
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("MAC {mac:?}"))
+}
+
+/// The (out interface, VLAN tag) of the TCP fast-path records, by the
+/// interface they are keyed by.
+fn flow_fast_tcp_hops(m: &Map) -> BTreeMap<u32, BTreeSet<(u32, u16)>> {
+    let mut out: BTreeMap<u32, BTreeSet<(u32, u16)>> = BTreeMap::new();
+    let mut iter = m.iterate();
+    while let Some((key, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+        if key.proto == IPPROTO_TCP && value.fast.stamp != 0 {
+            out.entry(key.if_index).or_default().insert((value.fast.out_if_index, value.fast.vlan));
+        }
+    }
+    if let Some(err) = iter.into_err() {
+        panic!("read flow entries: {err}");
+    }
+    out
+}
+
+fn bridge_port_state(name: &str) -> Option<u8> {
+    veer_sys::netlink::link_by_name(name).ok().and_then(|link| link.attrs().bridge_port_state)
+}
+
+/// The forwarding database event the netlink monitor passes on for a
+/// station on `port`.
+fn bridge_station_event(port: &str, bridge: &str, mac: [u8; 6], vlan: i32) -> crate::kernel_runtime::BridgeFdbEntry {
+    let entry = veer_sys::netlink::Neigh {
+        link_index: link_index(port) as i32,
+        family: veer_sys::netlink::AF_BRIDGE,
+        state: veer_sys::netlink::neigh::NUD_NOARP,
+        flags: veer_sys::netlink::neigh::NTF_MASTER,
+        hardware_addr: Some(mac.to_vec()),
+        master_index: link_index(bridge) as i32,
+        vlan,
+        ..Default::default()
+    };
+    crate::kernel_tc_bridge_ports_linux::bridge_fdb_entry(&entry).expect("a station's entry")
+}
+
+/// One second of an egress NAT exchange's replies toward a client behind
+/// a bridge.
+struct BridgedReplySample {
+    /// Packets toward the client entering the uplink.
+    replies: u64,
+    /// Packets the bridge device (and a VLAN device on it) sent.
+    bridge_tx: u64,
+    /// Packets each member port sent, in the order asked for.
+    port_tx: Vec<u64>,
+}
+
+impl std::fmt::Display for BridgedReplySample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} replies, the bridge sent {} and the ports {:?}", self.replies, self.bridge_tx, self.port_tx)
+    }
+}
+
+fn sample_bridged_replies(uplink: &str, bridges: &[&str], ports: &[&str]) -> BridgedReplySample {
+    let replies = open_ipv4_tcp_flow_counter(uplink, EGRESS_NAT_BACKEND_ADDR, EGRESS_NAT_UPLINK_ADDR);
+    let bridge_tx = || bridges.iter().map(|name| link_tx_packets(name)).sum::<u64>();
+    let port_tx = || ports.iter().map(|name| link_tx_packets(name)).collect::<Vec<u64>>();
+    let (bridge_before, ports_before) = (bridge_tx(), port_tx());
+    std::thread::sleep(Duration::from_secs(1));
+    BridgedReplySample {
+        bridge_tx: bridge_tx() - bridge_before,
+        port_tx: port_tx().iter().zip(ports_before).map(|(after, before)| after - before).collect(),
+        replies: replies.close(),
+    }
+}
+
+const BRIDGE_KFUNC_ECHO_PORT: u16 = 19020;
+
+// With the veer_kfuncs module the kernel resolves the next hops behind a
+// VLAN filtering, spanning tree bridge (dev_fill_forward_path): an egress
+// NAT exchange's replies leave from the member port with the tag the port
+// wants (none for its untagged PVID), and only from a port in the
+// forwarding state. A port still learning is not used, nor one the
+// spanning tree blocks (a loop of two ports); a station that moves takes
+// its replies to the new port, and a port disabled by hand stops sending,
+// each within a second, while the bridge stays resolved by the kernel. The
+// ports learn nothing: the kernel moves even a static entry to the port it
+// learns a MAC on, and the test has no netlink monitor to follow that.
+// (Without the spanning tree the kernel puts a port set to blocking back
+// to forwarding at once; disabled stays.)
+#[test]
+#[ignore = "root: the matching veer_kfuncs module loaded (VEER_RUN_KFUNCS_TESTS=1); the egress NAT topology"]
+fn root_bridge_kfunc_follows_vlan_filtering_and_spanning_tree_ports() {
+    use crate::kernel_tc_bridge_ports_linux::{
+        TcBridgePortKey, KERNEL_TC_BRIDGE_LINKS_MAP_NAME, KERNEL_TC_BRIDGE_PORTS_MAP_NAME, TC_BRIDGE_LINK_PORT, TC_BRIDGE_LINK_RESOLVE,
+    };
+    if !require_commands(&["ip", "bridge"]) || !bridge_kfunc_loaded() {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let (br, p1) = (topology.bridge_if.clone(), topology.child_host_if.clone());
+    // A second port into the client's namespace, whose interface there has
+    // the client's MAC: a station that moves.
+    let p2 = truncate_if_name(format!("{p1}b"));
+    let p2_peer = truncate_if_name(format!("{}b", topology.client_ns_if));
+    let _p2_cleanup = scopeguard_link(&p2);
+    let client_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &br, "type", "bridge", "vlan_filtering", "1", "stp_state", "1", "forward_delay", "200"]);
+    must_run_dataplane_perf_cmd(&["bridge", "link", "set", "dev", &p1, "learning", "off"]);
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &p1, "master", "static", "vlan", "1"]);
+    let client = parse_mac(&client_mac);
+    assert!(
+        wait_until(Duration::from_secs(10), || bridge_port_state(&p1) == Some(veer_sys::netlink::link::BR_STATE_FORWARDING)),
+        "{p1} did not reach the forwarding state: {:?}",
+        bridge_port_state(&p1)
+    );
+    let backend = start_tcp_echo_backend(&topology.backend_ns, &format!("{EGRESS_NAT_BACKEND_ADDR}:{BRIDGE_KFUNC_ECHO_PORT}"));
+    let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{BRIDGE_KFUNC_ECHO_PORT}");
+
+    let rt = Tc::new(&flow_cache_config());
+    let rule = egress_nat_rule(&topology, &topology.uplink_host_if, EGRESS_NAT_TYPE_SYMMETRIC);
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    let coll = rt.coll();
+    let (Some(flows), Some(ports), Some(links), Some(diag)) = (
+        map(&coll, KERNEL_FLOWS_MAP_NAME_V4),
+        map(&coll, KERNEL_TC_BRIDGE_PORTS_MAP_NAME),
+        map(&coll, KERNEL_TC_BRIDGE_LINKS_MAP_NAME),
+        map(&coll, KERNEL_DIAG_MAP_NAME),
+    ) else {
+        panic!("flow, bridge port, bridge link or diag map is unavailable");
+    };
+    let (bridge, port1, uplink) = (link_index(&br), link_index(&p1), link_index(&topology.uplink_host_if));
+    let role = |ifindex: u32| links.lookup::<u32, u32>(&ifindex).ok();
+    assert_eq!(role(bridge), Some(TC_BRIDGE_LINK_RESOLVE), "the kernel resolves the bridge");
+    assert_eq!(role(port1), Some(TC_BRIDGE_LINK_PORT), "a forwarding port may be sent on");
+    assert_eq!(ports.lookup::<TcBridgePortKey, u32>(&TcBridgePortKey::new(bridge as i32, client)).ok(), None, "the bridge's stations are not mirrored");
+    let replies_out = |want: u32, within: Duration| -> Option<Duration> {
+        let started = Instant::now();
+        wait_until(within, || flow_fast_tcp_hops(flows).get(&uplink) == Some(&BTreeSet::from([(want, 0)]))).then(|| started.elapsed())
+    };
+    let mut failures = Vec::new();
+
+    // Replies leave from the port, untagged.
+    let exchange = start_tc_rule_mutation_steady_client_with_duration(&topology.client_ns, &target, Duration::from_secs(4));
+    exchange.wait_ready();
+    assert!(
+        replies_out(port1, Duration::from_secs(2)).is_some(),
+        "reply records send on {:?}, want the port {p1}={port1} untagged",
+        flow_fast_tcp_hops(flows)
+    );
+    let hits_before = flow_cache_hits_for_test(diag);
+    let sample = sample_bridged_replies(&topology.uplink_host_if, &[&br], &[&p1]);
+    let hits = flow_cache_hits_for_test(diag) - hits_before;
+    eprintln!("spanning tree + VLAN filtering, PVID untagged: {sample}; {hits} fast-path hits");
+    if sample.replies < 50 || sample.bridge_tx * 10 > sample.replies || sample.port_tx[0] * 10 < sample.replies * 9 {
+        failures.push(format!("PVID untagged: {sample}; want the replies sent by the port"));
+    }
+    exchange.wait().unwrap_or_else(|err| panic!("steady client failed: {err}\nbackend logs:\n{}", backend.logs()));
+
+    // A new port is not used while the spanning tree has it learning.
+    must_run_dataplane_perf_cmd(&["ip", "link", "add", &p2, "type", "veth", "peer", "name", &p2_peer]);
+    // The port's own IPv6 (router solicitations, MLD reports) would count as
+    // packets the bridge sent on it once it is blocked.
+    std::fs::write(format!("/proc/sys/net/ipv6/conf/{p2}/disable_ipv6"), "1").unwrap_or_else(|err| panic!("disable IPv6 on {p2}: {err}"));
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &p2_peer, "netns", &topology.client_ns]);
+    must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &topology.client_ns, "ip", "link", "set", &p2_peer, "address", &client_mac, "up"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &p2, "master", &br]);
+    must_run_dataplane_perf_cmd(&["bridge", "link", "set", "dev", &p2, "learning", "off"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &p2, "up"]);
+    let port2 = link_index(&p2);
+    rt.note_bridge_link(port2 as i32, false, bridge as i32, false);
+    assert_ne!(bridge_port_state(&p2), Some(veer_sys::netlink::link::BR_STATE_FORWARDING), "{p2} forwards at once");
+    assert_eq!(role(port2), None, "a port the spanning tree has not opened yet is not sent on");
+    assert!(wait_until(Duration::from_secs(10), || bridge_port_state(&p2) == Some(veer_sys::netlink::link::BR_STATE_FORWARDING)), "{p2} did not reach the forwarding state");
+    rt.note_bridge_link(port2 as i32, false, bridge as i32, false);
+    assert_eq!(role(port2), Some(TC_BRIDGE_LINK_PORT), "a port the spanning tree opened is sent on");
+
+    // A loop of two ports: the spanning tree blocks one of them.
+    let (loop_a, loop_b) = (truncate_if_name(format!("{p1}la")), truncate_if_name(format!("{p1}lb")));
+    let _loop_cleanup = scopeguard_link(&loop_a);
+    must_run_dataplane_perf_cmd(&["ip", "link", "add", &loop_a, "type", "veth", "peer", "name", &loop_b]);
+    for end in [&loop_a, &loop_b] {
+        must_run_dataplane_perf_cmd(&["ip", "link", "set", end, "master", &br, "up"]);
+    }
+    let settled = || {
+        let mut states = [bridge_port_state(&loop_a), bridge_port_state(&loop_b)];
+        states.sort();
+        states == [Some(veer_sys::netlink::link::BR_STATE_FORWARDING), Some(veer_sys::netlink::link::BR_STATE_BLOCKING)]
+    };
+    assert!(
+        wait_until(Duration::from_secs(15), settled),
+        "the loop did not settle into a forwarding and a blocking port: {:?} {:?}",
+        bridge_port_state(&loop_a),
+        bridge_port_state(&loop_b)
+    );
+    for end in [&loop_a, &loop_b] {
+        rt.note_bridge_link(link_index(end) as i32, false, bridge as i32, false);
+    }
+    for end in [&loop_a, &loop_b] {
+        let want = (bridge_port_state(end) == Some(veer_sys::netlink::link::BR_STATE_FORWARDING)).then_some(TC_BRIDGE_LINK_PORT);
+        assert_eq!(role(link_index(end)), want, "{end} in state {:?}", bridge_port_state(end));
+    }
+    let loop_ends = [link_index(&loop_a), link_index(&loop_b)];
+    drop(_loop_cleanup);
+    for end in loop_ends {
+        rt.note_bridge_link(end as i32, true, bridge as i32, false);
+    }
+    assert!(loop_ends.iter().all(|end| role(*end).is_none()), "the loop's ports left tc_bridge_links");
+
+    // The station moves to the new port.
+    let exchange = start_tc_rule_mutation_steady_client_with_duration(&topology.client_ns, &target, Duration::from_secs(4));
+    exchange.wait_ready();
+    assert!(replies_out(port1, Duration::from_secs(2)).is_some(), "reply records send on {:?} before the move", flow_fast_tcp_hops(flows));
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &p2, "master", "static", "vlan", "1"]);
+    rt.note_bridge_fdb(false, &bridge_station_event(&p2, &br, client, 1));
+    match replies_out(port2, Duration::from_secs(1)) {
+        Some(took) => eprintln!("station moved: replies on the new port after {took:?}"),
+        None => failures.push(format!("station moved: reply records send on {:?} after 1 s, want the port {p2}={port2}", flow_fast_tcp_hops(flows))),
+    }
+    let sample = sample_bridged_replies(&topology.uplink_host_if, &[&br], &[&p1, &p2]);
+    eprintln!("station moved: {sample}");
+    if sample.replies < 50 || sample.bridge_tx * 10 > sample.replies || sample.port_tx[0] > 3 || sample.port_tx[1] * 10 < sample.replies * 9 {
+        failures.push(format!("station moved: {sample}; want the replies sent by {p2}"));
+    }
+    exchange.wait().unwrap_or_else(|err| panic!("steady client failed after the move: {err}\nbackend logs:\n{}", backend.logs()));
+
+    // Without the spanning tree a port can be disabled by hand: the bridge
+    // stays resolved by the kernel, the disabled port is not sent on.
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &br, "type", "bridge", "stp_state", "0"]);
+    rt.note_bridge_link(bridge as i32, false, 0, true);
+    assert_eq!(role(bridge), Some(TC_BRIDGE_LINK_RESOLVE), "a VLAN filtering bridge without the spanning tree");
+    let exchange = start_tc_rule_mutation_steady_client_with_duration(&topology.client_ns, &target, Duration::from_secs(3));
+    exchange.wait_ready();
+    assert!(replies_out(port2, Duration::from_secs(2)).is_some(), "reply records send on {:?} before the block", flow_fast_tcp_hops(flows));
+    must_run_dataplane_perf_cmd(&["bridge", "link", "set", "dev", &p2, "state", "0"]);
+    let blocked_at = Instant::now();
+    rt.note_bridge_link(port2 as i32, false, bridge as i32, false);
+    assert_eq!(bridge_port_state(&p2), Some(veer_sys::netlink::link::BR_STATE_DISABLED));
+    assert_eq!(role(port2), None, "a disabled port is not sent on");
+    let named = |hops: &BTreeMap<u32, BTreeSet<(u32, u16)>>| hops.get(&uplink).is_some_and(|hops| hops.iter().any(|(out, _)| *out == port2));
+    if !wait_until(Duration::from_secs(1), || !named(&flow_fast_tcp_hops(flows))) {
+        failures.push(format!("blocked: reply records still send on {p2} after 1 s: {:?}", flow_fast_tcp_hops(flows)));
+    }
+    std::thread::sleep(Duration::from_millis(1000).saturating_sub(blocked_at.elapsed()));
+    let blocked_tx = link_tx_packets(&p2);
+    std::thread::sleep(Duration::from_secs(1));
+    let blocked_tx = link_tx_packets(&p2) - blocked_tx;
+    eprintln!("blocked: {p2} sent {blocked_tx} packets in the second after the first");
+    if blocked_tx != 0 {
+        failures.push(format!("blocked: {p2} sent {blocked_tx} packets a second after it was blocked"));
+    }
+    // The exchange stalls with its replies dropped at the blocked port.
+    drop(exchange);
+    // The station back on the first port: replies follow it.
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &p1, "master", "static", "vlan", "1"]);
+    rt.note_bridge_fdb(false, &bridge_station_event(&p1, &br, client, 1));
+    let exchange = start_tc_rule_mutation_steady_client_with_duration(&topology.client_ns, &target, Duration::from_secs(3));
+    exchange.wait_ready();
+    if replies_out(port1, Duration::from_secs(2)).is_none() {
+        failures.push(format!("station back: reply records send on {:?}, want the port {p1}={port1}", flow_fast_tcp_hops(flows)));
+    }
+    exchange.wait().unwrap_or_else(|err| panic!("steady client failed with the station back: {err}\nbackend logs:\n{}", backend.logs()));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Deletes a link when dropped.
+struct LinkCleanup(String);
+
+impl Drop for LinkCleanup {
+    fn drop(&mut self) {
+        run_dataplane_perf_cmd(&["ip", "link", "del", &self.0]);
+    }
+}
+
+fn scopeguard_link(name: &str) -> LinkCleanup {
+    run_dataplane_perf_cmd(&["ip", "link", "del", name]);
+    LinkCleanup(name.to_string())
+}
+
+// A client on VLAN 7 behind a VLAN filtering bridge, the router's address
+// on an 802.1Q device on the bridge: the replies of its egress NAT exchange
+// leave from the member port tagged 7, past both the VLAN device and the
+// bridge.
+#[test]
+#[ignore = "root: the matching veer_kfuncs module loaded (VEER_RUN_KFUNCS_TESTS=1); the egress NAT topology"]
+fn root_bridge_kfunc_tags_replies_for_a_vlan_device_on_the_bridge() {
+    use crate::kernel_tc_bridge_ports_linux::{KERNEL_TC_BRIDGE_LINKS_MAP_NAME, TC_BRIDGE_LINK_PORT, TC_BRIDGE_LINK_RESOLVE};
+    if !require_commands(&["ip", "bridge"]) || !bridge_kfunc_loaded() {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    let (br, p1) = (topology.bridge_if.clone(), topology.child_host_if.clone());
+    let vlan_if = truncate_if_name(format!("{br}v"));
+    let _vlan_cleanup = scopeguard_link(&vlan_if);
+    let client_vlan_if = truncate_if_name(format!("{}v", topology.client_ns_if));
+    let client_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    // The client moves onto VLAN 7.
+    let ns = |args: &[&str]| {
+        let mut cmd = vec!["ip", "netns", "exec", topology.client_ns.as_str()];
+        cmd.extend_from_slice(args);
+        must_run_dataplane_perf_cmd(&cmd);
+    };
+    let client_cidr = format!("{EGRESS_NAT_CLIENT_ADDR}/24");
+    ns(&["ip", "addr", "del", &client_cidr, "dev", &topology.client_ns_if]);
+    ns(&["ip", "link", "add", "link", &topology.client_ns_if, "name", &client_vlan_if, "type", "vlan", "id", "7"]);
+    ns(&["ip", "addr", "add", &client_cidr, "dev", &client_vlan_if]);
+    ns(&["ip", "link", "set", &client_vlan_if, "up"]);
+    ns(&["ip", "route", "replace", "default", "via", EGRESS_NAT_BRIDGE_ADDR, "dev", &client_vlan_if]);
+    // The bridge carries VLAN 7 tagged to the port and to itself; the
+    // router's address is on the VLAN device.
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &br, "type", "bridge", "vlan_filtering", "1"]);
+    must_run_dataplane_perf_cmd(&["bridge", "vlan", "add", "dev", &p1, "vid", "7"]);
+    must_run_dataplane_perf_cmd(&["bridge", "vlan", "add", "dev", &br, "vid", "7", "self"]);
+    must_run_dataplane_perf_cmd(&["ip", "addr", "del", &format!("{EGRESS_NAT_BRIDGE_ADDR}/24"), "dev", &br]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "add", "link", &br, "name", &vlan_if, "type", "vlan", "id", "7"]);
+    must_run_dataplane_perf_cmd(&["ip", "addr", "add", &format!("{EGRESS_NAT_BRIDGE_ADDR}/24"), "dev", &vlan_if]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &vlan_if, "up"]);
+    must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &client_mac, "dev", &p1, "master", "static", "vlan", "7"]);
+    let vlan_mac = must_read_host_interface_mac(&vlan_if);
+    ns(&["ip", "neigh", "replace", EGRESS_NAT_BRIDGE_ADDR, "lladdr", &vlan_mac, "dev", &client_vlan_if, "nud", "permanent"]);
+    must_run_dataplane_perf_cmd(&["ip", "route", "replace", &format!("{EGRESS_NAT_CLIENT_ADDR}/32"), "dev", &vlan_if, "src", EGRESS_NAT_BRIDGE_ADDR]);
+    must_run_dataplane_perf_cmd(&["ip", "neigh", "replace", EGRESS_NAT_CLIENT_ADDR, "lladdr", &client_mac, "dev", &vlan_if, "nud", "permanent"]);
+    let uplink_mac = must_read_host_interface_mac(&topology.uplink_host_if);
+    let backend_mac = must_read_dataplane_perf_netns_mac(&topology.backend_ns, &topology.backend_ns_if);
+    must_run_dataplane_perf_cmd(&["ip", "neigh", "replace", EGRESS_NAT_BACKEND_ADDR, "lladdr", &backend_mac, "dev", &topology.uplink_host_if, "nud", "permanent"]);
+    must_run_dataplane_perf_cmd(&[
+        "ip", "netns", "exec", &topology.backend_ns, "ip", "neigh", "replace", EGRESS_NAT_UPLINK_ADDR, "lladdr", &uplink_mac, "dev", &topology.backend_ns_if, "nud", "permanent",
+    ]);
+    let backend = start_tcp_echo_backend(&topology.backend_ns, &format!("{EGRESS_NAT_BACKEND_ADDR}:{BRIDGE_KFUNC_ECHO_PORT}"));
+
+    let rt = Tc::new(&flow_cache_config());
+    // The client's packets arrive on the VLAN device.
+    let rule = build_egress_nat_synthetic_rule(
+        &EgressNAT {
+            id: 1,
+            parent_interface: vlan_if.clone(),
+            out_interface: topology.uplink_host_if.clone(),
+            out_source_ip: EGRESS_NAT_UPLINK_ADDR.into(),
+            protocol: "tcp".into(),
+            nat_type: EGRESS_NAT_TYPE_SYMMETRIC.into(),
+            enabled: true,
+            ..Default::default()
+        },
+        &vlan_if,
+        1,
+        "tcp",
+    );
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "egress NAT result");
+    let coll = rt.coll();
+    let (Some(flows), Some(links)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_TC_BRIDGE_LINKS_MAP_NAME)) else {
+        panic!("flow or bridge link map is unavailable");
+    };
+    let (vlan_index, port1, uplink) = (link_index(&vlan_if), link_index(&p1), link_index(&topology.uplink_host_if));
+    let role = |ifindex: u32| links.lookup::<u32, u32>(&ifindex).ok();
+    assert_eq!(role(vlan_index), Some(TC_BRIDGE_LINK_RESOLVE), "the kernel resolves the VLAN device");
+    assert_eq!(role(port1), Some(TC_BRIDGE_LINK_PORT));
+
+    let target = format!("{EGRESS_NAT_BACKEND_ADDR}:{BRIDGE_KFUNC_ECHO_PORT}");
+    let exchange = start_tc_rule_mutation_steady_client_with_duration(&topology.client_ns, &target, Duration::from_secs(4));
+    exchange.wait_ready();
+    assert!(
+        wait_until(Duration::from_secs(2), || flow_fast_tcp_hops(flows).get(&uplink) == Some(&BTreeSet::from([(port1, 7)]))),
+        "reply records send on {:?}, want the port {p1}={port1} tagged 7",
+        flow_fast_tcp_hops(flows)
+    );
+    let sample = sample_bridged_replies(&topology.uplink_host_if, &[&br, &vlan_if], &[&p1]);
+    eprintln!("VLAN device on the bridge, tagged 7: {sample}");
+    // The client only answers what arrives tagged 7 on its VLAN device.
+    exchange.wait().unwrap_or_else(|err| panic!("steady client failed: {err}\nbackend logs:\n{}", backend.logs()));
+    assert!(
+        sample.replies >= 50 && sample.bridge_tx * 10 <= sample.replies && sample.port_tx[0] * 10 >= sample.replies * 9,
+        "{sample}; want the replies sent by the port"
+    );
+}
+
+// ---- port forwards to a backend behind a bridge (docs/README.md) ----
+
+const PORT_FORWARD_BRIDGE_FRONT_PORT: i64 = 18090;
+const PORT_FORWARD_BRIDGE_BACKEND_PORT: i64 = 19010;
+
+fn link_tx_packets(name: &str) -> u64 {
+    let link = veer_sys::netlink::link_by_name(name).unwrap_or_else(|err| panic!("resolve {name}: {err:#}"));
+    link.attrs().statistics.unwrap_or_else(|| panic!("{name} has no statistics")).tx_packets
+}
+
+/// One second of a port forward's traffic toward a backend behind a bridge.
+struct BridgedForwardSample {
+    /// Packets toward the backend entering the uplink.
+    forward: u64,
+    /// Packets the bridge device sent (its transmit path, which a packet
+    /// sent straight to the port skips).
+    bridge_tx: u64,
+    /// Packets the member port sent.
+    port_tx: u64,
+    /// Packets that left from fast-path records, both directions.
+    hits: u64,
+    /// Fast-path records keyed by the uplink: the forward direction's.
+    forward_records: usize,
+}
+
+impl std::fmt::Display for BridgedForwardSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} packets toward the guest, the bridge sent {} and the port {}; {} left from fast-path records; {} forward records",
+            self.forward, self.bridge_tx, self.port_tx, self.hits, self.forward_records
+        )
+    }
+}
+
+// A port forward toward a guest behind the LAN bridge sends the guest's
+// packets through the member port the bridge learned it on, not through
+// the bridge, for full NAT and transparent rules alike. A rule applied
+// while the bridge knows the guest names the port itself (its member path,
+// KERNEL_RULE_FLAG_BRIDGE_L2); one applied before keeps the bridge as its
+// out interface (its bridge path) until it is applied again. Each case
+// counts, over one second of a steady exchange, the packets toward the
+// guest that went through the bridge's transmit path and those the port
+// sent.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_port_forward_sends_straight_to_the_bridge_port() {
+    if !require_commands(&["ip", "bridge"]) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for transparent in [false, true] {
+        for member_path in [true, false] {
+            let case = format!("{} rule on its {} path", if transparent { "transparent" } else { "full NAT" }, if member_path { "member" } else { "bridge" });
+            let sample = port_forward_to_bridged_guest(transparent, member_path);
+            eprintln!("{case}: {sample}");
+            // Each fast-path window's first packets take the full path,
+            // which sends through the bridge on a bridge path.
+            if sample.forward < 50 || sample.bridge_tx * 10 > sample.forward || sample.port_tx * 10 < sample.forward * 9 {
+                failures.push(format!("{case}: {sample}; want the packets toward the guest sent by the port, not the bridge"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn port_forward_to_bridged_guest(transparent: bool, member_path: bool) -> BridgedForwardSample {
+    use crate::kernel_tc_bridge_ports_linux::bridge_fdb_entry;
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    // A host keeps its neighbour entry for a guest on the bridge, and the
+    // bridge's forwarding database names the port. The port learns nothing
+    // by itself, so only the static entry the test adds says where the
+    // guest is.
+    run_dataplane_perf_cmd(&["ip", "neigh", "del", EGRESS_NAT_CLIENT_ADDR, "dev", &topology.child_host_if]);
+    must_run_dataplane_perf_cmd(&["bridge", "link", "set", "dev", &topology.child_host_if, "learning", "off"]);
+    let guest_mac = must_read_dataplane_perf_netns_mac(&topology.client_ns, &topology.client_ns_if);
+    run_dataplane_perf_cmd(&["bridge", "fdb", "del", &guest_mac, "dev", &topology.child_host_if, "master"]);
+    let learn = || must_run_dataplane_perf_cmd(&["bridge", "fdb", "replace", &guest_mac, "dev", &topology.child_host_if, "master", "static"]);
+    if member_path {
+        learn();
+    }
+    let backend = start_tcp_echo_backend(&topology.client_ns, &format!("{EGRESS_NAT_CLIENT_ADDR}:{PORT_FORWARD_BRIDGE_BACKEND_PORT}"));
+
+    let rt = Tc::new(&flow_cache_config());
+    let rule = Rule {
+        id: 1,
+        in_interface: topology.uplink_host_if.clone(),
+        in_ip: EGRESS_NAT_UPLINK_ADDR.into(),
+        in_port: PORT_FORWARD_BRIDGE_FRONT_PORT,
+        out_interface: topology.bridge_if.clone(),
+        out_ip: EGRESS_NAT_CLIENT_ADDR.into(),
+        out_port: PORT_FORWARD_BRIDGE_BACKEND_PORT,
+        protocol: "tcp".into(),
+        transparent,
+        enabled: true,
+        engine_preference: RULE_ENGINE_KERNEL.into(),
+        ..Default::default()
+    };
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "port forward result");
+    if !member_path {
+        // The bridge learns the guest after the rule was applied: the
+        // daemon's forwarding database event, as the netlink monitor
+        // passes it on.
+        learn();
+        let entry = veer_sys::netlink::Neigh {
+            link_index: link_index(&topology.child_host_if) as i32,
+            family: veer_sys::netlink::AF_BRIDGE,
+            state: veer_sys::netlink::neigh::NUD_NOARP,
+            flags: veer_sys::netlink::neigh::NTF_MASTER,
+            hardware_addr: Some(guest_mac.split(':').map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()),
+            master_index: link_index(&topology.bridge_if) as i32,
+            ..Default::default()
+        };
+        rt.note_bridge_fdb(false, &bridge_fdb_entry(&entry).expect("the guest's entry"));
+    }
+    let coll = rt.coll();
+    let (Some(flows), Some(diag)) = (map(&coll, KERNEL_FLOWS_MAP_NAME_V4), map(&coll, KERNEL_DIAG_MAP_NAME)) else {
+        panic!("flow or diag map is unavailable");
+    };
+
+    let target = format!("{EGRESS_NAT_UPLINK_ADDR}:{PORT_FORWARD_BRIDGE_FRONT_PORT}");
+    let client = start_tc_rule_mutation_steady_client_with_duration(&topology.backend_ns, &target, Duration::from_secs(3));
+    client.wait_ready();
+    // The first window's records.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let forward = open_ipv4_tcp_flow_counter(&topology.uplink_host_if, EGRESS_NAT_BACKEND_ADDR, EGRESS_NAT_UPLINK_ADDR);
+    let (bridge_before, port_before, hits_before) = (link_tx_packets(&topology.bridge_if), link_tx_packets(&topology.child_host_if), flow_cache_hits_for_test(diag));
+    std::thread::sleep(Duration::from_secs(1));
+    let sample = BridgedForwardSample {
+        bridge_tx: link_tx_packets(&topology.bridge_if) - bridge_before,
+        port_tx: link_tx_packets(&topology.child_host_if) - port_before,
+        hits: flow_cache_hits_for_test(diag) - hits_before,
+        forward: forward.close(),
+        forward_records: count(&flow_fast_tcp_records(flows), link_index(&topology.uplink_host_if)),
+    };
+    if let Err(err) = client.wait() {
+        panic!("steady client failed: {err}\nbackend logs:\n{}", backend.logs());
+    }
+    sample
+}

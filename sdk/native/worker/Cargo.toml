@@ -8,6 +8,8 @@ description = "Loads Veer native plugins and connects them to the Veer host"
 
 [dependencies]
 veer-plugin = { path = "../rust/veer-plugin" }
+# net.icmp.ping, the same probes as the host's.
+veer-icmp = { path = "../../../crates/veer-icmp" }
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -108,7 +108,7 @@ fn expired_dhcpv6_lease(lease: &Value, message: &str) -> Value {
 
 fn dhcpv6_retry_delay_ms(attempt: &Value) -> f64 {
     let attempt = clamp_int(attempt, 0.0, 30.0, 0.0);
-    let exponent = attempt.min(8.0).max(0.0);
+    let exponent = attempt.clamp(0.0, 8.0);
     DHCPV6_RETRY_MAX_MS.min(DHCPV6_RETRY_MIN_MS * 2f64.powf(exponent))
 }
 
@@ -118,6 +118,17 @@ fn keepalive_failure_started_ms(payload: &Value, now_ms: f64) -> f64 {
         return now_ms;
     }
     started
+}
+
+/// Sets (or, when empty, drops) the peer mark of a keepalive timer payload.
+fn set_rx_mark(payload: &mut Value, mark: &str) {
+    if let Some(map) = payload.as_object_mut() {
+        if mark.is_empty() {
+            map.remove("keepalive_rx_mark");
+        } else {
+            map.insert("keepalive_rx_mark".into(), json!(mark));
+        }
+    }
 }
 
 pub fn keepalive_timer_payload(profile: &Value, session: &Value, failures: f64, failure_started_ms: f64) -> Value {
@@ -215,6 +226,10 @@ pub fn keepalive_record_plan(payload: &Value, result: &Value, now_ms: f64) -> (b
 /// A session that lasted less than this before the AC ended it again
 /// counts as a kick in a row: each one doubles the wait before the redial.
 const PEER_KICK_WINDOW_MS: f64 = 120000.0;
+
+/// A wake that reached the instance sooner than this did not wait behind
+/// another handler: the worker timer it sets keeps the full interval.
+const WAKE_LAG_FLOOR_MS: f64 = 20.0;
 
 fn u64le_at(hex: &str, index: usize) -> f64 {
     hex.get(index * 16..index * 16 + 16).map(u64le_number).unwrap_or(0.0)
@@ -362,11 +377,202 @@ impl<'a> Ctx<'a> {
             return self.timer_clear("lcp_echo");
         }
         self.timer_clear(REDIAL_RETRY_TIMER)?;
+        if self.worker_timers {
+            // The worker sends with the payload as it is, where the host
+            // path resolves the L2 identity before each echo: give it the
+            // session's effective one (a random or manual MAC).
+            let mut effective = profile.clone();
+            if self.resolve_l2_identity(&mut effective).is_err() {
+                effective = profile.clone();
+            }
+            let mut payload = keepalive_timer_payload(&effective, session, failures, failure_started_ms);
+            set_rx_mark(&mut payload, mark);
+            return self.arm_worker_keepalive(&payload);
+        }
         let mut payload = keepalive_timer_payload(profile, session, failures, failure_started_ms);
         if !mark.is_empty() {
             payload["keepalive_rx_mark"] = json!(mark);
         }
         self.timer_interval("lcp_echo", num(profile, "keepalive_interval_ms"), &payload)
+    }
+
+    /// The keepalive timer in the plugin worker, with `payload` (a keepalive
+    /// timer payload): the worker reads the tunnel counters through
+    /// handles opened here. Without them it echoes every interval.
+    fn arm_worker_keepalive(&self, payload: &Value) -> Result<()> {
+        if !self.worker.maps_open.get() {
+            let opened = self
+                .host
+                .ebpf_map_open("pppoe_tunnel", "pppoe_traffic_stats")
+                .and_then(|_| self.host.ebpf_map_open("pppoe_tunnel", crate::SESSION_EVENTS_MAP));
+            if opened.is_ok() {
+                self.worker.maps_open.set(true);
+            }
+        }
+        // An older version kept the keepalive in a host timer, which an
+        // upgrade hands to this instance.
+        if !self.worker.host_timer_cleared.get() {
+            self.host.timer_clear("lcp_echo")?;
+            self.worker.host_timer_cleared.set(true);
+        }
+        let interval = crate::timer_delay(num(payload, "keepalive_interval_ms"));
+        // A tick handed over through onWake that waited behind another
+        // handler (a post-session control slice, up to 500 ms) would push
+        // every later tick back by that wait; a host tick sets its next one
+        // when its own echo ends. The worker's next steady tick sets the
+        // full interval again.
+        let lag = self.worker.wake_lag_ms.replace(0.0);
+        let delay = if lag > 0.0 { (interval - lag).max(interval / 2.0).max(10.0) } else { interval };
+        self.host.timer_local_set_interval("lcp_echo", delay as u64, payload)
+    }
+
+    /// The worker's keepalive timer lives as long as the instance: a
+    /// session without one (the worker restarted) gets a host tick, which
+    /// sets it again. Runs with the fallback repair check.
+    pub fn ensure_worker_keepalive(&self) -> Result<()> {
+        if !self.worker_timers {
+            return Ok(());
+        }
+        if self.host.timer_local_list()?.iter().any(|timer| s(timer, "name") == "lcp_echo") {
+            return Ok(());
+        }
+        if self.host.timer_pending("lcp_echo")? || self.host.timer_pending(REDIAL_RETRY_TIMER)? {
+            return Ok(());
+        }
+        let Some(last) = self.stored_last_session()? else {
+            return Ok(());
+        };
+        let key = token(js::first(&[g(&last, "profile_key"), g(&last, "wan_id"), &json!("default")]));
+        if self.active_stored_session(&key)?.is_none() {
+            return Ok(());
+        }
+        let profile = self.load_profile(&json!({"profile_key": key}))?;
+        let interval = num(&profile, "keepalive_interval_ms");
+        if interval <= 0.0 {
+            return Ok(());
+        }
+        self.timer_timeout("lcp_echo", interval.min(250.0), &keepalive_timer_payload(&profile, &last, 0.0, 0.0))
+    }
+
+    /// A worker tick of the keepalive (onLocalTimer `lcp_echo`), with only
+    /// what the worker serves itself. A healthy tick with nothing to record
+    /// ends here; anything else goes to the host path through onWake.
+    pub fn on_local_timer(&self, c: &Value) -> Result<()> {
+        let timer = g(c, "timer");
+        if s(timer, "name") != "lcp_echo" {
+            return Ok(());
+        }
+        let payload = js::or(g(timer, "payload"), &json!({})).clone();
+        let outcome = match self.worker_keepalive_tick(&payload) {
+            Ok(None) => return Ok(()),
+            Ok(Some(outcome)) => outcome,
+            Err(err) => json!({"local_error": error_message(&err)}),
+        };
+        let mut post = json!({"kind": "lcp_echo", "payload": payload, "posted_ms": crate::now()});
+        if let (Some(target), Value::Object(fields)) = (post.as_object_mut(), outcome) {
+            target.extend(fields);
+        }
+        self.host.post(&post)
+    }
+
+    /// The tick itself: None when it ended in the worker, else what the
+    /// host path needs (the echo's result and the peer mark).
+    fn worker_keepalive_tick(&self, payload: &Value) -> Result<Option<Value>> {
+        let session_id = clamp_int(g(payload, "session_id"), 1.0, 65535.0, 0.0) as u64;
+        let peer = mac_text(js::first(&[g(payload, "ac_mac"), g(payload, "peer_mac"), &json!("")]))?;
+        if session_id == 0 || peer.is_empty() {
+            bail!("lcp_echo timer requires session_id and ac_mac");
+        }
+        self.check_worker_l2_identity(payload)?;
+        let adaptive = flag(payload, "keepalive_adaptive");
+        let mut liveness = None;
+        if adaptive {
+            let previous = s(payload, "keepalive_rx_mark");
+            if let Some(mark) = self.peer_activity_mark() {
+                if !previous.is_empty() && previous != mark {
+                    let result = crate::base_result(payload, "keepalive_ok", json!({"session_id": session_id, "ac_mac": peer, "liveness": "peer_traffic"}));
+                    liveness = Some((result, mark));
+                }
+            }
+        }
+        let (mut result, mark) = match liveness {
+            Some(found) => found,
+            None => {
+                let result = match self.send_lcp_echo(payload, &peer, session_id) {
+                    Ok(result) => result,
+                    Err(err) => crate::base_result(payload, "keepalive_error", json!({"session_id": session_id, "ac_mac": peer, "message": error_message(&err)})),
+                };
+                // After the exchange, as on the host path.
+                let mark = if adaptive { self.peer_activity_mark().unwrap_or_default() } else { String::new() };
+                (result, mark)
+            }
+        };
+        if s(&result, "phase") == "keepalive_ok" && clamp_int(g(payload, "keepalive_failures"), 0.0, 1000000.0, 0.0) == 0.0 {
+            result["keepalive_failures"] = json!(0);
+            result["keepalive_failure_threshold"] = payload["keepalive_failure_threshold"].clone();
+            result["keepalive_failure_grace_ms"] = payload["keepalive_failure_grace_ms"].clone();
+            let (write, mut next) = keepalive_record_plan(payload, &result, now());
+            if !write {
+                set_rx_mark(&mut next, &mark);
+                let interval = crate::timer_delay(num(payload, "keepalive_interval_ms"));
+                self.host.timer_local_set_interval("lcp_echo", interval as u64, &next)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(json!({"result": result, "mark": mark})))
+    }
+
+    /// The identity the host checked when it set the timer still holds:
+    /// the interface keeps its MAC, and a custom MAC keeps it promiscuous.
+    /// Anything else is for the host path (prepare_l2_identity).
+    fn check_worker_l2_identity(&self, payload: &Value) -> Result<()> {
+        let iface = iface_name(g(payload, "interface"), "interface")?;
+        let link = self.link_get(&iface)?;
+        let interface_mac = crate::unicast_mac_text(js::or(g(&link, "mac"), &json!("")))?.to_lowercase();
+        let mac = mac_text(js::or(g(payload, "mac_address"), &json!("")))?.to_lowercase();
+        let custom = !mac.is_empty() && mac != interface_mac;
+        let mode = s(payload, "mac_mode");
+        if custom && mode != "random" && mode != "manual" {
+            bail!("interface {iface} changed its MAC address");
+        }
+        if custom && !flag(&link, "promiscuous") {
+            bail!("interface {iface} is no longer promiscuous");
+        }
+        Ok(())
+    }
+
+    /// onWake: what the worker's keepalive tick handed the host.
+    pub fn on_wake(&self, c: &Value) -> Result<()> {
+        let post = g(c, "payload");
+        if s(post, "kind") != "lcp_echo" {
+            return Ok(());
+        }
+        let payload = js::or(g(post, "payload"), &json!({})).clone();
+        let posted = num(post, "posted_ms");
+        let lag = if posted > 0.0 { crate::now() - posted } else { 0.0 };
+        self.worker.wake_lag_ms.set(if lag >= WAKE_LAG_FLOOR_MS { lag } else { 0.0 });
+        let local_error = s(post, "local_error");
+        if !local_error.is_empty() {
+            self.info(&format!("pppoe keepalive worker tick handed to the host: {local_error}"));
+        }
+        let outcome = self.service_lcp_echo(&payload, Some(post));
+        self.worker.wake_lag_ms.set(0.0);
+        outcome
+    }
+
+    /// A worker tick of a session that is no longer current: stop its
+    /// timer, unless a newer session already set its own.
+    fn drop_stale_worker_keepalive(&self, payload: &Value) -> Result<()> {
+        let armed = self.host.timer_local_list()?.into_iter().find(|timer| s(timer, "name") == "lcp_echo");
+        let Some(armed) = armed else {
+            return Ok(());
+        };
+        let current = g(&armed, "payload");
+        let same = |key: &str| js::string(g(current, key)) == js::string(g(payload, key));
+        if same("session_id") && same("ac_mac") && timer_generation(g(current, "session_generation")) == timer_generation(g(payload, "session_generation")) {
+            self.host.timer_local_clear("lcp_echo")?;
+        }
+        Ok(())
     }
 
     /// The tunnel's session event counters: (control frames, Terminate-Requests, PADTs).
@@ -688,8 +894,30 @@ impl<'a> Ctx<'a> {
     // -------------------------------------------------------- keepalive
 
     pub fn service_lcp_echo_timer(&self, payload: &Value) -> Result<()> {
+        self.service_lcp_echo(payload, None)
+    }
+
+    /// One keepalive tick on the host. `local` is what a worker tick handed
+    /// over (onWake): its echo result, if it got one, stands for this
+    /// tick's echo.
+    fn service_lcp_echo(&self, payload: &Value, local: Option<&Value>) -> Result<()> {
         if !self.session_timer_is_current(payload)? {
+            if local.is_some() {
+                self.drop_stale_worker_keepalive(payload)?;
+            }
             return Ok(());
+        }
+        let local_result = local.map(|outcome| g(outcome, "result")).filter(|result| truthy(result)).cloned();
+        let local_mark = local.map(|outcome| s(outcome, "mark")).unwrap_or_default();
+        if let Some(result) = &local_result {
+            // A healthy worker tick whose record is due: write it and set
+            // the worker timer again, from the payload it ran with.
+            if s(result, "phase") == "keepalive_ok" && clamp_int(g(payload, "keepalive_failures"), 0.0, 1000000.0, 0.0) == 0.0 {
+                let (write, mut next) = keepalive_record_plan(payload, result, now());
+                set_rx_mark(&mut next, &local_mark);
+                self.arm_worker_keepalive(&next)?;
+                return if write { self.res_set("sessions", "keepalive", result) } else { Ok(()) };
+            }
         }
         let mut profile = self.load_profile(payload)?;
         let session_id = clamp_int(g(payload, "session_id"), 1.0, 65535.0, 0.0) as u64;
@@ -698,7 +926,7 @@ impl<'a> Ctx<'a> {
             bail!("lcp_echo timer requires session_id and ac_mac");
         }
         let adaptive = flag(&profile, "keepalive_adaptive");
-        if adaptive {
+        if adaptive && local_result.is_none() {
             // Anything the peer sent since the last tick shows the link is up:
             // no echo, which a full uplink would delay into a false failure.
             let previous = s(payload, "keepalive_rx_mark");
@@ -713,16 +941,22 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let mut result = match self.prepare_l2_identity(&mut profile).and_then(|_| self.send_lcp_echo(&profile, &peer, session_id)) {
-            Ok(result) => result,
-            Err(err) => crate::base_result(&profile, "keepalive_error", json!({"session_id": session_id, "ac_mac": peer, "message": error_message(&err)})),
+        let (mut result, mark) = match local_result {
+            Some(result) => (result, local_mark),
+            None => {
+                let result = match self.prepare_l2_identity(&mut profile).and_then(|_| self.send_lcp_echo(&profile, &peer, session_id)) {
+                    Ok(result) => result,
+                    Err(err) => crate::base_result(&profile, "keepalive_error", json!({"session_id": session_id, "ac_mac": peer, "message": error_message(&err)})),
+                };
+                if !self.session_timer_is_current(payload)? {
+                    return Ok(());
+                }
+                // Taken after the exchange, so our own echo's reply does not
+                // count as traffic at the next tick.
+                let mark = if adaptive { self.peer_activity_mark().unwrap_or_default() } else { String::new() };
+                (result, mark)
+            }
         };
-        if !self.session_timer_is_current(payload)? {
-            return Ok(());
-        }
-        // Taken after the exchange, so our own echo's reply does not count
-        // as traffic at the next tick.
-        let mark = if adaptive { self.peer_activity_mark().unwrap_or_default() } else { String::new() };
         let mut failures = clamp_int(g(payload, "keepalive_failures"), 0.0, 1000000.0, 0.0);
         let threshold = num(&profile, "keepalive_failure_threshold");
         let grace = num(&profile, "keepalive_failure_grace_ms");
@@ -879,7 +1113,7 @@ impl<'a> Ctx<'a> {
         let generation = timer_generation(g(result, "redial_generation"));
         let result = merge(if truthy(result) { result } else { &Value::Null }, &json!({"desired_state": "up",
             "redial_generation": if generation.is_empty() { self.new_timer_generation()? } else { generation }}));
-        let exponent = (attempt - 1.0).max(0.0).min(16.0);
+        let exponent = (attempt - 1.0).clamp(0.0, 16.0);
         let delay = num(profile, "redial_retry_max_ms").min(num(profile, "redial_retry_initial_ms") * 2f64.powf(exponent));
         let mut payload = keepalive_timer_payload(profile, &json!({}), 0.0, 0.0);
         payload["redial_attempt"] = js::num(attempt);

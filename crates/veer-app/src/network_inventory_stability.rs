@@ -47,7 +47,12 @@ pub fn network_interface_topology_temporarily_missing(previous: &InterfaceInfo, 
 
 impl ProcessManager {
     pub fn stabilize_network_interface_snapshot(&self, snapshot: EgressNATInterfaceSnapshot) -> EgressNATInterfaceSnapshot {
-        self.stabilize_network_interface_snapshot_at(snapshot, GoTime::now())
+        let stable = self.stabilize_network_interface_snapshot_at(snapshot, GoTime::now());
+        // The recheck it scheduled is the monitor's to run.
+        if !self.state.lock().inventory.network_inventory_stable_recheck_at.is_zero() {
+            self.wake_monitor();
+        }
+        stable
     }
 
     /// Go `stabilizeNetworkInterfaceSnapshotAt`: merges a fresh read into

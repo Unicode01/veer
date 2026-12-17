@@ -274,6 +274,10 @@ pub struct MapCapacities {
     pub rules: i64,
     pub flows: i64,
     pub nat_ports: i64,
+    /// The IPv6 rule, flow and NAT maps (rules_v6, flows_v6, nat_ports_v6,
+    /// nat_peers_v6) take the capacities above; false: they hold one entry
+    /// each, because no IPv6 rule needs them (config `kernel_ipv6_maps`).
+    pub ipv6: bool,
 }
 
 /// Go `kernelcap.CountSnapshot`.
@@ -332,6 +336,7 @@ pub fn desired_map_capacities_with_occupancy(
     include_nat: bool,
     adaptive_flows: bool,
     adaptive_nat: bool,
+    ipv6_maps: bool,
     profile: AdaptiveMapProfile,
 ) -> MapCapacities {
     let profile = normalize_adaptive_map_profile(profile);
@@ -339,6 +344,7 @@ pub fn desired_map_capacities_with_occupancy(
         rules: effective_rules_map_limit(rules_configured_limit, requested_entries),
         flows: effective_flows_map_limit(flows_configured_limit, requested_entries, profile),
         nat_ports: 0,
+        ipv6: ipv6_maps,
     };
     if adaptive_flows {
         capacities.flows = capacities.flows.max(adaptive_map_limit_for_live_entries(counts.flows_entries, profile.flows_base_limit, FLOWS_MAP_ADAPTIVE_MAX_LIMIT));
@@ -353,7 +359,8 @@ pub fn desired_map_capacities_with_occupancy(
 }
 
 /// Go `ApplyMapCapacitiesWithOccupancy`: sizes the maps of `spec`; the
-/// old-bank maps (and the NAT maps without NAT) get placeholder sizes.
+/// old-bank maps, the NAT maps without NAT and the IPv6 rule, flow and NAT
+/// maps without `ipv6_maps` get placeholder sizes.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_map_capacities_with_occupancy(
     spec: &mut dyn MapSpecs,
@@ -365,6 +372,7 @@ pub fn apply_map_capacities_with_occupancy(
     include_nat: bool,
     adaptive_flows: bool,
     adaptive_nat: bool,
+    ipv6_maps: bool,
     profile: AdaptiveMapProfile,
     names: &MapNames,
 ) -> Result<MapCapacities> {
@@ -377,15 +385,17 @@ pub fn apply_map_capacities_with_occupancy(
         include_nat,
         adaptive_flows,
         adaptive_nat,
+        ipv6_maps,
         profile,
     );
     const OLD: i64 = OLD_BANK_PLACEHOLDER_ENTRIES;
+    let v6 = |capacity: i64| if c.ipv6 { capacity } else { OLD };
     let mut plan: Vec<(&str, i64, bool, &str)> = vec![
         (&names.rules, c.rules, true, "kernel rules"),
         (&names.stats, c.rules, true, "kernel rules"),
-        (&names.rules_v6, c.rules, false, "kernel IPv6 rules"),
+        (&names.rules_v6, v6(c.rules), false, "kernel IPv6 rules"),
         (&names.flows, c.flows, true, "kernel flows"),
-        (&names.flows_v6, c.flows, false, "kernel IPv6 flows"),
+        (&names.flows_v6, v6(c.flows), false, "kernel IPv6 flows"),
         (&names.tc_flows_old_v4, OLD, false, "tc old IPv4 flows"),
         (&names.tc_flows_old_v6, OLD, false, "tc old IPv6 flows"),
         (&names.xdp_flows_old_v4, OLD, false, "xdp old IPv4 flows"),
@@ -394,9 +404,9 @@ pub fn apply_map_capacities_with_occupancy(
     if include_nat {
         plan.extend([
             (names.nat_ports.as_str(), c.nat_ports, true, "kernel nat ports"),
-            (&names.nat_ports_v6, c.nat_ports, false, "kernel IPv6 nat ports"),
+            (&names.nat_ports_v6, v6(c.nat_ports), false, "kernel IPv6 nat ports"),
             (&names.nat_peers, c.nat_ports, false, "kernel nat peers"),
-            (&names.nat_peers_v6, c.nat_ports, false, "kernel IPv6 nat peers"),
+            (&names.nat_peers_v6, v6(c.nat_ports), false, "kernel IPv6 nat peers"),
             (&names.tc_nat_ports_old_v4, OLD, false, "tc old IPv4 nat ports"),
             (&names.tc_nat_ports_old_v6, OLD, false, "tc old IPv6 nat ports"),
             (&names.tc_nat_peers_old_v4, OLD, false, "tc old IPv4 nat peers"),
@@ -493,19 +503,81 @@ mod tests {
             ..Default::default()
         };
         let counts = CountSnapshot { flows_entries: 300000, nat_entries: 0 };
-        let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, true, true, default_adaptive_map_profile(), &names).unwrap();
-        assert_eq!(c, MapCapacities { rules: 16384, flows: 524288, nat_ports: 262144 });
+        let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, true, true, true, default_adaptive_map_profile(), &names).unwrap();
+        assert_eq!(c, MapCapacities { rules: 16384, flows: 524288, nat_ports: 262144, ipv6: true });
         assert_eq!((spec["rules"], spec["stats"], spec["flows"], spec["nat_peers"], spec["flows_old_v4"]), (16384, 16384, 524288, 262144, 1));
-        apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, default_adaptive_map_profile(), &names).unwrap();
+        apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, true, default_adaptive_map_profile(), &names).unwrap();
         assert_eq!((spec["nat_ports"], spec["nat_peers"]), (1, 1));
         let missing = MapNames { rules: "nope".into(), ..names };
         assert_eq!(
-            apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, default_adaptive_map_profile(), &missing).unwrap_err().to_string(),
+            apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, true, true, true, default_adaptive_map_profile(), &missing).unwrap_err().to_string(),
             "kernel collection spec is missing map \"nope\""
         );
         assert_eq!(set_collection_map_capacity(&mut spec, "rules", 1 << 33, true, "").unwrap_err().to_string(), "kernel map capacity 8589934592 exceeds uint32 limit");
         assert_eq!(egress_nat_auto_map_floors(0, 5, true, adaptive_map_profile_for_total_memory(1 << 30)), (65536, 5));
         assert_eq!(rules_capacity_reason(10, 20), "kernel rules map capacity 10 is lower than requested entries 20");
         assert!(map_reusable_with_capacity(Some(100), 100) && !map_reusable_with_capacity(None, 0));
+    }
+
+    fn dual_stack_names() -> MapNames {
+        MapNames {
+            rules: "rules_v4".into(),
+            stats: "stats_v4".into(),
+            rules_v6: "rules_v6".into(),
+            flows: "flows_v4".into(),
+            flows_v6: "flows_v6".into(),
+            tc_flows_old_v6: "flows_old_v6".into(),
+            nat_ports: "nat_ports_v4".into(),
+            nat_ports_v6: "nat_ports_v6".into(),
+            nat_peers: "nat_peers_v4".into(),
+            nat_peers_v6: "nat_peers_v6".into(),
+            ..Default::default()
+        }
+    }
+
+    fn dual_stack_spec() -> std::collections::HashMap<String, u32> {
+        ["rules_v4", "stats_v4", "rules_v6", "flows_v4", "flows_v6", "flows_old_v6", "nat_ports_v4", "nat_ports_v6", "nat_peers_v4", "nat_peers_v6"]
+            .iter()
+            .map(|n| (n.to_string(), 0))
+            .collect()
+    }
+
+    const V6_MAPS: [&str; 4] = ["rules_v6", "flows_v6", "nat_ports_v6", "nat_peers_v6"];
+
+    #[test]
+    fn ipv6_maps_are_placeholders_until_wanted() {
+        let names = dual_stack_names();
+        let counts = CountSnapshot::default();
+        let profile = default_adaptive_map_profile();
+        // Off (no IPv6 rule, kernel_ipv6_maps off): the four IPv6 maps hold
+        // one entry, the IPv4 maps keep their sizes.
+        let mut spec = dual_stack_spec();
+        let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, false, false, false, profile, &names).unwrap();
+        assert_eq!(c, MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144, ipv6: false });
+        for name in V6_MAPS {
+            assert_eq!(spec[name], 1, "{name}");
+        }
+        assert_eq!((spec["rules_v4"], spec["flows_v4"], spec["nat_ports_v4"], spec["nat_peers_v4"]), (16384, 262144, 262144, 262144));
+        assert_eq!(spec["flows_old_v6"], 1);
+        // Wanted (an IPv6 rule, or the setting on): sized like IPv4.
+        let mut spec = dual_stack_spec();
+        let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, false, false, true, profile, &names).unwrap();
+        assert!(c.ipv6);
+        assert_eq!((spec["rules_v6"], spec["flows_v6"], spec["nat_ports_v6"], spec["nat_peers_v6"]), (16384, 262144, 262144, 262144));
+        assert_eq!(spec["flows_old_v6"], 1, "the old bank stays a placeholder");
+        // The NAT maps follow include_nat as before, IPv6 wanted or not.
+        for ipv6 in [false, true] {
+            let mut spec = dual_stack_spec();
+            let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, false, false, false, ipv6, profile, &names).unwrap();
+            assert_eq!(c.nat_ports, 0);
+            assert_eq!((spec["nat_ports_v6"], spec["nat_peers_v6"], spec["nat_ports_v4"]), (1, 1, 1), "ipv6={ipv6}");
+            let want = if ipv6 { (16384, 262144) } else { (1, 1) };
+            assert_eq!((spec["rules_v6"], spec["flows_v6"]), want, "ipv6={ipv6}");
+        }
+        // The decision does not change the IPv4 capacities.
+        let a = desired_map_capacities_with_occupancy(0, 0, 0, 10, counts, true, true, true, false, profile);
+        let b = desired_map_capacities_with_occupancy(0, 0, 0, 10, counts, true, true, true, true, profile);
+        assert_eq!((a.rules, a.flows, a.nat_ports), (b.rules, b.flows, b.nat_ports));
+        assert!(!a.ipv6 && b.ipv6);
     }
 }

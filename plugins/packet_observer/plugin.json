@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "packet_observer",
   "name": "Packet Observer",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Example runtime plugin. Its manifest declares resources, actions, UI, eBPF objects and hooks; a small native control side records apply requests.",
@@ -12,6 +12,7 @@
     "tc_pipeline_abi": 2,
     "features": [
       "control.native.v1",
+      "control.read_only.v1",
       "dataplane.tc_pipeline.v2",
       "ui.capabilities.v1"
     ]

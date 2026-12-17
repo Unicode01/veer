@@ -32,6 +32,7 @@
 
 pub mod js;
 pub mod netconf;
+pub mod service;
 pub mod sys;
 
 mod api;
@@ -122,6 +123,22 @@ pub struct Message {
 impl Message {
     pub fn new(kind: MsgKind, handler: impl Into<String>, ctx: Value) -> Self {
         Message { kind, handler: handler.into(), sequence: 0, ctx }
+    }
+
+    /// Who asked for an action: `ctx.request.source`, "api" (the panel or
+    /// an API client over the network), "cli" (`veer` on the host) or
+    /// "internal" (the daemon or another plugin). Empty outside `onAction`
+    /// and on hosts before contract 22.
+    pub fn request_source(&self) -> &str {
+        self.ctx.get("request").and_then(|r| r.get("source")).and_then(Value::as_str).unwrap_or("")
+    }
+
+    /// Read-only mode applies to this action (`ctx.request.read_only`,
+    /// contract 22): the host lets a runtime query or an action declared
+    /// `read_only: "plugin"` through, and the plugin must not change
+    /// anything for it.
+    pub fn request_read_only(&self) -> bool {
+        self.ctx.get("request").and_then(|r| r.get("read_only")).and_then(Value::as_bool).unwrap_or(false)
     }
 }
 
@@ -305,4 +322,29 @@ macro_rules! export_plugin {
             &TABLE
         }
     };
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn request_fields_read_ctx_request() {
+        let msg = Message::new(MsgKind::Action, "onAction", json!({"request": {"source": "api", "read_only": true}}));
+        assert_eq!(msg.request_source(), "api");
+        assert!(msg.request_read_only());
+        let old = Message::new(MsgKind::Action, "onAction", json!({"payload": {}}));
+        assert_eq!(old.request_source(), "");
+        assert!(!old.request_read_only());
+    }
+
+    #[test]
+    fn fake_host_reports_read_only_mode() {
+        let fake = crate::testing::FakeHost::new();
+        let host = fake.call_builtin("plugin.host", &[]).unwrap();
+        assert_eq!((host["read_only"].as_bool(), host["read_only_paused_until"].as_i64()), (Some(false), Some(0)));
+        fake.set_read_only(false, 1_700_000_600);
+        let host = fake.call_builtin("plugin.host", &[]).unwrap();
+        assert_eq!((host["read_only"].as_bool(), host["read_only_paused_until"].as_i64()), (Some(false), Some(1_700_000_600)));
+    }
 }

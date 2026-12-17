@@ -96,14 +96,17 @@ export VEER_PLUGIN_WORKER="${VEER_PLUGIN_WORKER:-$ROOT_DIR/internal/app/pluginwo
 # install included) and TestVPNMultiExitTCAttachmentRollback, ported: the
 # process keeper and binary store tests, the managed-process hand-off and
 # the TC attachment rollback. The interop and network-only tests are left
-# out, as Go's pattern had none of them. They run in the private-namespace
-# wrapper (the rollback test makes a dummy link; Go re-ran itself under
-# unshare --net for it).
+# out, as Go's pattern had none of them (the private namespace has no
+# network: the real Xray release test runs by hand with
+# VEER_TEST_XRAY_RELEASES). They run in the private-namespace wrapper (the
+# rollback test makes a dummy link; Go re-ran itself under unshare --net
+# for it).
 sh "$ROOT_DIR/crates/veer-app/tests/gocompat/netns_wrap.sh" --tag vpn-cores --mask-udev -- \
     env VEER_RUN_VPN_CORE_TESTS=1 "$APP_TEST" --include-ignored --test-threads=1 \
     plugin_control_process::tests:: plugin_process_handoff_linux::tests:: plugin_process_binaries::tests:: \
     kernel_runtime_linux::tests::root_vpn_multi_exit_tc_attachment_rollback \
-    --skip process_handoff_interop --skip https_fetcher_follows_a_real_release
+    --skip process_handoff_interop --skip https_fetcher_follows_a_real_release \
+    --skip xray_release_installs_switches_and_rolls_back
 # The tests that drive a daemon: the Rust veer through its API.
 (
     cd "$ROOT_DIR/internal/app"

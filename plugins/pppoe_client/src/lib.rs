@@ -8,6 +8,12 @@
 //! and link events of the tunnel's interfaces trigger its repair; a check
 //! every 5 minutes covers anything an event missed, and a failed repair
 //! retries with backoff until it works.
+//!
+//! During a session the LCP keepalive runs in the plugin worker
+//! (`control.worker_timers.v1`): a worker timer reads the tunnel's
+//! counters and sends the echo there, and only a tick that has something
+//! to record or a failure to count reaches the host (`host.post`, then
+//! onWake), so an idle session does not wake the daemon every interval.
 
 #![recursion_limit = "256"]
 
@@ -61,6 +67,20 @@ const TUNNEL_STATS_BUILD_NOTE: &str =
     "Per-packet tunnel counters are compiled out in the default object. Rebuild with PPPOE_TUNNEL_DIAG=1 to enable non-zero diagnostic counters.";
 const KFUNCS_FEATURE: &str = "dataplane.kfuncs.handoff.v1";
 const DIRECT_FEATURE: &str = "dataplane.kfuncs.wan.v1";
+const WORKER_TIMERS_FEATURE: &str = "control.worker_timers.v1";
+
+/// What the instance keeps for the worker's keepalive: whether it opened
+/// the tunnel counters for the worker, and whether it cleared a keepalive
+/// timer a host timer may still hold (from an older version).
+#[derive(Default)]
+pub(crate) struct WorkerKeepalive {
+    pub maps_open: std::cell::Cell<bool>,
+    pub host_timer_cleared: std::cell::Cell<bool>,
+    /// How long the wake being handled waited for this instance (ms, 0
+    /// below the noise floor): the worker timer set from it comes that
+    /// much sooner, so the tick keeps the cadence of a host tick.
+    pub wake_lag_ms: std::cell::Cell<f64>,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -76,6 +96,18 @@ pub(crate) fn now() -> f64 {
     base
 }
 
+/// The host's shortest timer (PLUGIN_CONTROL_MIN_TIMER_DELAY); it refuses
+/// shorter ones, and counts whole milliseconds.
+const MIN_TIMER_DELAY_MS: f64 = 10.0;
+
+/// A delay the host takes: whole milliseconds, rounded up so that the timer
+/// does not fire early, and no less than its minimum. A window with a few
+/// milliseconds left asks for less, and the host's refusal failed the
+/// handler.
+fn timer_delay(delay: f64) -> f64 {
+    delay.ceil().max(MIN_TIMER_DELAY_MS)
+}
+
 pub(crate) fn iso_now() -> String {
     js::iso_time(now() as u64)
 }
@@ -85,27 +117,36 @@ pub(crate) fn iso_at(ms: f64) -> String {
 }
 
 pub struct PppoeClient {
-    /// (kfuncs, direct), learned on the first message. They hold for the
-    /// life of the instance: the host chose the tunnel object for them, and
-    /// when the kernel module comes or goes it registers a new instance,
-    /// which takes over the session like an upgrade.
-    features: Option<(bool, bool)>,
+    /// (kfuncs, direct, worker timers), learned on the first message. They
+    /// hold for the life of the instance: the host chose the tunnel object
+    /// for them, and when the kernel module comes or goes it registers a
+    /// new instance, which takes over the session like an upgrade.
+    features: Option<(bool, bool, bool)>,
+    worker: WorkerKeepalive,
 }
 
 impl Plugin for PppoeClient {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(PppoeClient { features: None })
+        Ok(PppoeClient { features: None, worker: WorkerKeepalive::default() })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
-        if self.features.is_none() {
+        // A worker timer is only set by a host message, which came first.
+        // Upgrade snapshot/restore only allow log.*, so defer feature probing
+        // until the first normal message on the restored instance.
+        if self.features.is_none() && !matches!(msg.handler.as_str(), "onLocalTimer" | "onUpgradeSnapshot" | "onUpgradeRestore") {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
             let has = |name: &str| js::array(g(&info, "available_features")).iter().any(|f| f.as_str() == Some(name));
             let kfuncs = has(KFUNCS_FEATURE);
-            self.features = Some((kfuncs, kfuncs && has(DIRECT_FEATURE)));
+            self.features = Some((kfuncs, kfuncs && has(DIRECT_FEATURE), has(WORKER_TIMERS_FEATURE)));
         }
-        let (kfuncs, direct) = self.features.unwrap();
-        let ctx = Ctx { host, kfuncs, direct };
+        let (kfuncs, direct, worker_timers) = self.features.unwrap_or((false, false, true));
+        if msg.handler == "onReconcile" {
+            // The tunnel object may have been loaded again: open its
+            // counters for the worker anew.
+            self.worker.maps_open.set(false);
+        }
+        let ctx = Ctx { host, kfuncs, direct, worker_timers, worker: &self.worker };
         let c = &msg.ctx;
         match msg.handler.as_str() {
             "onUpgradeSnapshot" => {
@@ -137,6 +178,14 @@ impl Plugin for PppoeClient {
                 ctx.on_timer(c)?;
                 Ok(Outcome::Done)
             }
+            "onLocalTimer" => {
+                ctx.on_local_timer(c)?;
+                Ok(Outcome::Done)
+            }
+            "onWake" => {
+                ctx.on_wake(c)?;
+                Ok(Outcome::Done)
+            }
             "onSessionEnd" => {
                 ctx.on_session_end();
                 Ok(Outcome::Done)
@@ -145,7 +194,7 @@ impl Plugin for PppoeClient {
                 ctx.on_net_event(c)?;
                 Ok(Outcome::Done)
             }
-            "onAction" => match ctx.on_action(c)? {
+            "onAction" => match ctx.on_action(c, msg.request_read_only())? {
                 Some(value) => Ok(Outcome::Value(value)),
                 None => Ok(Outcome::Done),
             },
@@ -160,6 +209,9 @@ pub(crate) struct Ctx<'a> {
     pub host: &'a Host,
     pub kfuncs: bool,
     pub direct: bool,
+    /// The worker keeps the keepalive timer (control.worker_timers.v1).
+    pub worker_timers: bool,
+    pub worker: &'a WorkerKeepalive,
 }
 
 /// The local boundary of the tunnel: a veth pair, or the direct helper netdev.
@@ -222,16 +274,19 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn timer_clear(&self, name: &str) -> Result<()> {
+        if name == "lcp_echo" && self.worker_timers {
+            self.host.timer_local_clear(name)?;
+        }
         self.host.timer_clear(name)
     }
 
     pub fn timer_timeout(&self, name: &str, delay: f64, payload: &Value) -> Result<()> {
-        self.host.call("timer.setTimeout", json!([name, js::num(delay), payload]))?;
+        self.host.call("timer.setTimeout", json!([name, js::num(timer_delay(delay)), payload]))?;
         Ok(())
     }
 
     pub fn timer_interval(&self, name: &str, delay: f64, payload: &Value) -> Result<()> {
-        self.host.call("timer.setInterval", json!([name, js::num(delay), payload]))?;
+        self.host.call("timer.setInterval", json!([name, js::num(timer_delay(delay)), payload]))?;
         Ok(())
     }
 
@@ -359,6 +414,9 @@ impl<'a> Ctx<'a> {
                 if let Err(err) = self.check_peer_termination() {
                     self.info(&format!("pppoe peer termination check deferred: {}", error_message(&err)));
                 }
+                if let Err(err) = self.ensure_worker_keepalive() {
+                    self.info(&format!("pppoe keepalive check deferred: {}", error_message(&err)));
+                }
                 self.arm_tunnel_repair()
             }
             TUNNEL_EVENT_TIMER => self.repair_tunnel(0.0),
@@ -404,9 +462,23 @@ impl<'a> Ctx<'a> {
         self.timer_timeout(TUNNEL_EVENT_TIMER, TUNNEL_EVENT_DELAY_MS, &json!({}))
     }
 
-    fn on_action(&self, c: &Value) -> Result<Option<Value>> {
+    fn on_action(&self, c: &Value, read_only: bool) -> Result<Option<Value>> {
         let action = s(g(c, "action"), "id");
         let payload = js::or(g(c, "payload"), &json!({})).clone();
+        if action == "traffic_stats" {
+            return Ok(Some(self.read_traffic_stats(&payload)?));
+        }
+        if action == "debug_stats" {
+            let snapshot = json!({"phase": "debug_stats", "stats": self.read_tunnel_stats()});
+            if read_only {
+                return Ok(Some(snapshot));
+            }
+            self.res_set("sessions", "debug_stats", &snapshot)?;
+            return Ok(None);
+        }
+        if read_only && matches!(action.as_str(), "clear_state" | "discover" | "probe_session" | "traffic_probe" | "dial" | "disconnect") {
+            bail!("read-only mode: {action} is disabled");
+        }
         if action == "clear_state" {
             let key = token(js::first(&[g(&payload, "profile_key"), g(&payload, "profile"), &json!("default")]));
             self.fail_close_wan_core_from_stored(&key, &payload, "cleared")?;
@@ -420,13 +492,6 @@ impl<'a> Ctx<'a> {
             self.clear_tunnel_config()?;
             self.cleanup_l2_identity(&key, true)?;
             return Ok(None);
-        }
-        if action == "debug_stats" {
-            self.res_set("sessions", "debug_stats", &json!({"phase": "debug_stats", "stats": self.read_tunnel_stats()}))?;
-            return Ok(None);
-        }
-        if action == "traffic_stats" {
-            return Ok(Some(self.read_traffic_stats(&payload)?));
         }
         let mut profile = self.load_profile(&payload)?;
         if action == "disconnect" {
@@ -609,7 +674,7 @@ impl<'a> Ctx<'a> {
     fn resolve_profile_password(&self, profile: &Value) -> String {
         let key = format!("pppoe-password-{}", token(js::or(g(profile, "profile_key"), &json!("default"))));
         let password = s(profile, "password");
-        if !password.is_empty() {
+        if !password.is_empty() && password != "__redacted__" {
             // Every keepalive and lease timer loads the profile, so store the
             // password only when it differs from the stored one: each store
             // is an encrypted database write. A transient secret-store
@@ -938,13 +1003,13 @@ impl<'a> Ctx<'a> {
         // The session belongs to the AC that sent PADS. A redial can reach a
         // different AC, so never reuse the previous session's peer here.
         let wan_dst_mac = pick_text(&[g(pads_frame, "src_mac"), &json!("")]);
-        if !(local_ifindex > 0.0) {
+        if !local_ifindex.is_finite() || local_ifindex <= 0.0 {
             bail!("local_ifindex or local_interface is required to install the TC tunnel");
         }
-        if !(pipeline_ifindex > 0.0) {
+        if !pipeline_ifindex.is_finite() || pipeline_ifindex <= 0.0 {
             bail!("pipeline_ifindex or pipeline_interface is required to install the TC tunnel");
         }
-        if !(wan_ifindex > 0.0) {
+        if !wan_ifindex.is_finite() || wan_ifindex <= 0.0 {
             bail!("wan_ifindex is required to install the TC tunnel");
         }
         if local_src_mac.is_empty() {
@@ -1233,7 +1298,7 @@ impl<'a> Ctx<'a> {
     /// records carry a revision: apply the tunnel config as it is stored
     /// now. Records without a revision were supplied by the caller as is.
     fn current_tunnel_config_records(&self, records: Vec<Value>) -> Result<Vec<Value>> {
-        if records.iter().any(|r| truthy(r) && !(num(r, "revision") > 0.0)) {
+        if records.iter().any(|r| truthy(r) && { let rev = num(r, "revision"); !rev.is_finite() || rev <= 0.0 }) {
             return Ok(records);
         }
         self.res_list(TUNNEL_CONFIG_RESOURCE)
@@ -1427,7 +1492,8 @@ impl<'a> Ctx<'a> {
             let generation = lease::timer_generation(g(&session, "session_generation"));
             session["session_generation"] = json!(if generation.is_empty() { self.new_timer_generation()? } else { generation });
             session["desired_state"] = json!("up");
-            if !(num(&session, "established_at_ms") > 0.0) {
+            let established = num(&session, "established_at_ms");
+            if !established.is_finite() || established <= 0.0 {
                 session["established_at_ms"] = js::num(now());
             }
         }
@@ -1533,6 +1599,7 @@ impl<'a> Ctx<'a> {
         let ipv6 = js::first(&[g(pd, "address"), &first_address, g(ra, "address"), &json!("")]).clone();
         let first_prefix = prefixes.first().map(|p| p["prefix"].clone()).unwrap_or(Value::Null);
         let pd_prefix = js::first(&[g(pd, "prefix"), &first_prefix, &json!("")]).clone();
+        let ipv6_gateway = js::first(&[g(ra, "router"), g(ipv6cp, "peer_link_local"), &json!("")]).clone();
         let mut dns: Vec<Value> = js::array(g(ipcp, "dns_servers"));
         dns.extend(js::array(g(pd, "dns_servers")));
         dns.extend(js::array(g(ra, "dns_servers")));
@@ -1550,9 +1617,9 @@ impl<'a> Ctx<'a> {
             "ipv4": js::or(g(ipcp, "address"), &json!("")), "ipv4_peer": js::or(g(ipcp, "peer_address"), &json!("")),
             "ipv6": ipv6, "ipv6_address": ipv6, "ipv6_addresses": addresses,
             "ipv6_link_local": js::or(g(ipv6cp, "link_local"), &json!("")), "ipv6_peer_link_local": js::or(g(ipv6cp, "peer_link_local"), &json!("")),
-            "ipv6_gateway": js::first(&[g(ra, "router"), g(ipv6cp, "peer_link_local"), &json!("")]), "ipv6_prefix": js::or(g(ra, "prefix"), &json!("")),
+            "ipv6_gateway": ipv6_gateway, "ipv6_prefix": js::or(g(ra, "prefix"), &json!("")),
             "pd_prefix": pd_prefix, "pd_prefixes": prefixes,
-            "install_default_route_v6": truthy(&pd_prefix) || truthy(g(session, "ipv6")),
+            "install_default_route_v6": truthy(&pd_prefix) || (truthy(&ipv6) && truthy(&ipv6_gateway)) || truthy(g(session, "ipv6")),
             "dns_servers": unique_text_values(&dns), "tunnel": if truthy(tunnel) { tunnel.clone() } else { Value::Null },
             "handoff": {"preferred_mode": mode, "local_interface": local, "pipeline_interface": pipeline, "veer_core_parent_interface": local,
                 "segmentation_ready": truthy(&pipeline), "requires_kernel_tc_prepared_l2": false},
@@ -1610,31 +1677,44 @@ impl<'a> Ctx<'a> {
         }
         let started = now();
         let drain = num(profile, "disconnect_drain_ms");
-        let frames = self.send_padt(profile, &peer, session_id, drain)?;
         let mut control = session::new_control_window_result(drain);
         let expected = json!({"terminate_request": true});
-        self.consume_ppp_control_frames(profile, &peer, session_id, frames, &expected, &mut control)?;
-        if drain > 0.0 && num(&control, "terminate_acks_sent") == 0.0 {
-            let outcome = (|| -> Result<()> {
-                let remaining = (drain - (now() - started)).max(0.0);
-                if remaining > 0.0 {
-                    let window = self.service_ppp_control_window(profile, &peer, session_id, remaining, &expected)?;
-                    control = session::merge_control_window_result(Some(&control), &window);
-                } else {
-                    session::finish_control_window_result(&mut control, &expected);
+        let (padt_sent, padt_error) = match self.send_padt(profile, &peer, session_id, drain) {
+            Ok(frames) => {
+                self.consume_ppp_control_frames(profile, &peer, session_id, frames, &expected, &mut control)?;
+                if drain > 0.0 && num(&control, "terminate_acks_sent") == 0.0 {
+                    let outcome = (|| -> Result<()> {
+                        let remaining = (drain - (now() - started)).max(0.0);
+                        if remaining > 0.0 {
+                            let window = self.service_ppp_control_window(profile, &peer, session_id, remaining, &expected)?;
+                            control = session::merge_control_window_result(Some(&control), &window);
+                        } else {
+                            session::finish_control_window_result(&mut control, &expected);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = outcome {
+                        control["phase"] = json!("error");
+                        control["error"] = json!(error_message(&err));
+                    }
                 }
-                Ok(())
-            })();
-            if let Err(err) = outcome {
-                control["phase"] = json!("error");
-                control["error"] = json!(error_message(&err));
+                (true, String::new())
             }
-        }
+            Err(err) => {
+                let msg = error_message(&err);
+                control["phase"] = json!("error");
+                control["error"] = json!(msg);
+                (false, msg)
+            }
+        };
         self.clear_tunnel_config()?;
         let cleanup = self.cleanup_l2_identity(&key, false)?;
-        let disconnected = merge(&disconnecting, &json!({"phase": "disconnected", "padt_sent": true,
+        let mut disconnected = merge(&disconnecting, &json!({"phase": "disconnected", "padt_sent": padt_sent,
             "lcp_terminate_ack_sent": num(&control, "terminate_acks_sent") > 0.0, "disconnect_control": control,
             "l2_identity_cleanup": cleanup, "updated_at": iso_now()}));
+        if !padt_error.is_empty() {
+            disconnected["padt_error"] = json!(padt_error);
+        }
         self.res_set("sessions", "last", &disconnected)?;
         self.mark_wan_link_down(profile, &disconnected, "disconnected")?;
         Ok(disconnected)
@@ -1717,10 +1797,13 @@ fn zero_tunnel_config_hex() -> String {
 pub(crate) fn normalize_lcp_magic_hex(value: &Value) -> Result<String> {
     let raw = lower(if truthy(value) { value } else { &Value::Null });
     let raw = raw.strip_prefix("0x").unwrap_or(&raw);
-    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex.is_empty() {
+    if raw.is_empty() {
         return Ok(repeat_hex("00", 4));
     }
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-' | b'.')) {
+        bail!("LCP magic must be 4 hex bytes");
+    }
+    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if hex.len() != 8 {
         bail!("LCP magic must be 4 bytes");
     }

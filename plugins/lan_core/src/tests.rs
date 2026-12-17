@@ -219,9 +219,9 @@ fn a_lower_mtu_wan_without_segmentation_turns_member_gro_off_and_teardown_restor
     let (net, mut h) = fixture(Some(wan));
     h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "mtu": 1500})).unwrap();
     assert_eq!(h.fake.data("status", "default")["member_gro"]["required"], true);
-    assert_eq!(net.lock().unwrap().gro["lanp0"], false);
+    assert!(!net.lock().unwrap().gro["lanp0"]);
     h.action("teardown", json!({"lan_id": "default"})).unwrap();
-    assert_eq!(net.lock().unwrap().gro["lanp0"], true);
+    assert!(net.lock().unwrap().gro["lanp0"]);
     let status = h.fake.data("status", "default");
     assert_eq!(status["phase"], "deleted");
     assert!(!net.lock().unwrap().links.contains_key("brlan0"), "a bridge this plugin created is deleted");
@@ -302,7 +302,7 @@ fn a_failed_first_apply_still_owns_the_bridge_ports_and_gro_it_changed() {
     assert_eq!(status["phase"], "error", "{status}");
     assert_eq!(status["bridge_created"], true, "{status}");
     assert_eq!(status["managed_ports"], json!(["lanp0"]), "{status}");
-    assert_eq!(net.lock().unwrap().gro["lanp0"], true, "GRO this attempt turned off is restored");
+    assert!(net.lock().unwrap().gro["lanp0"], "GRO this attempt turned off is restored");
 
     *fail.lock().unwrap() = false;
     h.action("teardown", json!({"lan_id": "default"})).unwrap();
@@ -366,4 +366,506 @@ fn traffic_stats_reads_bridge_and_member_counters() {
     assert_eq!(stats["bridge"]["statistics"]["rx_packets"], 5);
     assert_eq!(stats["bridge"]["statistics"]["tx_bytes"], 0);
     assert_eq!(stats["ports"][0]["name"], "lanp0");
+}
+
+/// The bridge counts only what its own stack handled: the kernel dataplane
+/// moves packets between the ports and the uplink without it. The LAN's total
+/// is what the member ports counted.
+#[test]
+fn traffic_stats_total_adds_up_the_member_ports() {
+    let (net, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0", "lanp1"]})).unwrap();
+    {
+        let mut n = net.lock().unwrap();
+        n.links.get_mut("brlan0").unwrap()["statistics"] = json!({"rx_packets": 5, "rx_bytes": 500, "tx_bytes": 7});
+        n.links.get_mut("lanp0").unwrap()["statistics"] = json!({"rx_packets": 10, "tx_packets": 20, "rx_bytes": 1000, "tx_bytes": 30000});
+        n.links.get_mut("lanp1").unwrap()["statistics"] = json!({"rx_packets": 1, "tx_packets": 2, "rx_bytes": 100, "tx_bytes": 3000, "tx_dropped": 4});
+    }
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["available"], true);
+    assert_eq!(stats["bridge"]["statistics"]["tx_bytes"], 7, "the bridge's own counters are still reported");
+    assert_eq!(stats["total"]["scope"], "member_ports");
+    assert_eq!(stats["total"]["ports"], json!(["lanp0", "lanp1"]));
+    assert_eq!(
+        stats["total"]["statistics"],
+        json!({"rx_packets": 11, "tx_packets": 22, "rx_bytes": 1100, "tx_bytes": 33000, "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 4})
+    );
+
+    // A port that cannot be read is left out of the total and of its list.
+    net.lock().unwrap().links.remove("lanp1");
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["total"]["ports"], json!(["lanp0"]));
+    assert_eq!(stats["total"]["statistics"]["tx_bytes"], 30000);
+}
+
+#[test]
+fn traffic_stats_total_is_the_bridge_when_no_port_can_be_read() {
+    let (net, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"]})).unwrap();
+    {
+        let mut n = net.lock().unwrap();
+        n.links.get_mut("brlan0").unwrap()["statistics"] = json!({"rx_packets": 5, "rx_bytes": 500, "tx_bytes": 7});
+        n.links.remove("lanp0");
+    }
+    let stats = h.query("traffic_stats", json!({"lan_id": "default"}));
+    assert_eq!(stats["available"], true);
+    assert_eq!(stats["total"]["scope"], "bridge");
+    assert_eq!(stats["total"]["ports"], json!([]));
+    assert_eq!(stats["total"]["statistics"], stats["bridge"]["statistics"]);
+    assert_eq!(stats["total"]["statistics"]["rx_bytes"], 500);
+}
+
+// dns_mode "local": the LAN's DNS server is this router when DNS Core serves
+// the bridge (docs/plugins/dns_core/DESIGN.md section 11).
+
+/// What the fake host knows of DNS Core: whether it provides `dns.resolver`
+/// and the data of its status record.
+#[derive(Default)]
+struct DnsCoreFake {
+    installed: bool,
+    status: Option<Value>,
+}
+
+type Dns = Arc<Mutex<DnsCoreFake>>;
+
+const WAN_DNS4: &str = "10.0.0.53";
+const WAN_DNS6: &str = "2001:db8:53::53";
+
+fn wan_with_dns() -> Value {
+    json!({"enabled": true, "data": {"phase": "applied", "egress_nat_parent_interface": "wan0", "segmentation_ready": true,
+        "pd_prefix": "2001:db8:60::/56", "dns_servers": [WAN_DNS4, WAN_DNS6], "ipv4": "198.51.100.2"}})
+}
+
+/// The fixture with a WAN that publishes DNS servers and a delegated prefix
+/// whose /64 for the LAN is 2001:db8:60::/64, and DNS Core as `dns` says.
+fn local_fixture() -> (Arc<Mutex<Net>>, Harness<LanCore>, Dns) {
+    let wan = wan_with_dns();
+    let (net, h) = fixture(Some(wan.clone()));
+    let dns: Dns = Arc::new(Mutex::new(DnsCoreFake::default()));
+    let d = dns.clone();
+    h.fake.adapter("plugins.services.resolve", move |args| {
+        if args[0]["service"] != "dns.resolver" {
+            return Ok(json!({"service": {"id": "wan.adapter", "resources": ["profiles", "sessions", "status"]}}));
+        }
+        if !d.lock().unwrap().installed {
+            return Err("plugins.services.resolve: no authorized provider satisfies service dns.resolver ^1.0.0".to_string());
+        }
+        Ok(json!({"plugin_id": "dns_core", "service": {"id": "dns.resolver", "version": "1.0.0", "resources": ["status"]}}))
+    });
+    let d = dns.clone();
+    h.fake.adapter("plugins.resources.get", move |args| {
+        if args[0] == "dns_core" {
+            let status = d.lock().unwrap().status.clone();
+            return Ok(status.map(|data| json!({"key": "default", "data": data, "enabled": true})).unwrap_or(Value::Null));
+        }
+        Ok(wan.clone())
+    });
+    h.fake.adapter("net.prefix.subnet", |_| Ok(json!("2001:db8:60::/64")));
+    (net, h, dns)
+}
+
+fn listener(address: &str, listening: bool, error: &str) -> Value {
+    json!({"interface": "br-t", "address": address, "port": 53, "listening": listening, "error": error})
+}
+
+/// DNS Core serving br-t on port 53 with these listeners.
+fn serve(dns: &Dns, listeners: Value) {
+    let mut d = dns.lock().unwrap();
+    d.installed = true;
+    d.status = Some(json!({"state": "running", "interfaces": ["br-t"], "port": 53, "listeners": listeners}));
+}
+
+fn listening_everywhere() -> Value {
+    json!([listener("192.168.60.1", true, ""), listener("fe80::1", true, ""), listener("2001:db8:99::1", true, ""), listener("2001:db8:60::1", true, "")])
+}
+
+fn lan_profile(mode: &str) -> Value {
+    json!({"lan_id": "default", "bridge": "br-t", "ports": ["lanp0"], "addresses": ["192.168.60.1/24"], "dhcpv4_enabled": true, "dns_mode": mode})
+}
+
+/// The DNS servers of the DHCPv4 and the IPv6 plan.
+fn handed_out(h: &Harness<LanCore>) -> (Value, Value) {
+    (h.fake.data("dhcpv4_plans", "default")["dns_servers"].clone(), h.fake.data("ipv6_assignment_plans", "default")["dns_servers"].clone())
+}
+
+fn local_status(h: &Harness<LanCore>) -> Value {
+    h.fake.data("status", "default")["dns"]["local"].clone()
+}
+
+fn shift_clock(ms: u64) {
+    CLOCK_SHIFT.with(|shift| shift.set(shift.get() + ms));
+}
+
+fn dns_core_calls(h: &Harness<LanCore>) -> usize {
+    let resolves = h.fake.calls_to("plugins.services.resolve").iter().filter(|args| args[0]["service"] == "dns.resolver").count();
+    let reads = h.fake.calls_to("plugins.resources.get").iter().filter(|args| args[0] == "dns_core").count();
+    resolves + reads
+}
+
+#[test]
+fn local_mode_is_a_profile_dns_mode_and_backup_defaults_off() {
+    let profile = normalize_profile("lan", &json!({"dns_mode": "LOCAL"})).unwrap();
+    assert_eq!(profile["dns_mode"], "local");
+    assert_eq!(profile["dns_local_backup"], false);
+    assert_eq!(normalize_profile("lan", &json!({"dns_mode": "local", "dns_local_backup": true})).unwrap()["dns_local_backup"], true);
+    // The other modes' records stay as they were.
+    assert!(normalize_profile("lan", &json!({"dns_mode": "auto"})).unwrap().get("dns_local_backup").is_none());
+    assert!(normalize_profile("lan", &json!({"dns_mode": "nope"})).unwrap_err().to_string().contains("local"));
+}
+
+#[test]
+fn local_mode_hands_out_the_gateway_and_the_address_inside_the_lan_prefix_when_dns_core_listens() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, listening_everywhere());
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1"]), json!(["2001:db8:60::1"])));
+    let status = h.fake.data("status", "default");
+    assert_eq!(status["dns"]["mode"], "local");
+    assert_eq!(status["dns"]["source"], "dns_core");
+    assert_eq!(
+        status["dns"]["local"],
+        json!({"state": "active", "code": "", "reason": "", "ipv4": ["192.168.60.1"], "ipv6": ["2001:db8:60::1"], "backup": false, "pending_since_ms": null})
+    );
+    assert_eq!(h.fake.data("dhcpv4_plans", "default")["dns_mode"], "local");
+    assert_eq!(h.fake.data("ipv6_assignment_plans", "default")["dns_mode"], "local");
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none());
+}
+
+#[test]
+fn the_ipv6_address_is_never_link_local_and_none_means_no_ipv6_dns_without_backup() {
+    let (_, mut h, dns) = local_fixture();
+    // Outside the /64 when nothing inside listens; one that does not listen
+    // is not handed out.
+    serve(&dns, json!([listener("192.168.60.1", true, ""), listener("fe80::1", true, ""), listener("2001:db8:60::1", false, "bind: cannot assign requested address"), listener("fd00::1", true, "")]));
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1"]), json!(["fd00::1"])));
+
+    // Only link-local: no IPv6 DNS at all, not the WAN's either.
+    serve(&dns, json!([listener("192.168.60.1", true, ""), listener("fe80::1", true, "")]));
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1"]), json!([])));
+    assert_eq!(local_status(&h)["ipv6"], json!([]));
+
+    // With backup the WAN's IPv6 servers are the ones.
+    let mut profile = lan_profile("local");
+    profile["dns_local_backup"] = json!(true);
+    h.action("apply_network", profile).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1", WAN_DNS4]), json!([WAN_DNS6])));
+}
+
+#[test]
+fn backup_puts_the_wan_servers_after_the_routers_own_in_both_families() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, listening_everywhere());
+    let mut profile = lan_profile("local");
+    profile["dns_local_backup"] = json!(true);
+    h.action("apply_network", profile).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1", WAN_DNS4]), json!(["2001:db8:60::1", WAN_DNS6])));
+    assert_eq!(local_status(&h)["backup"], true);
+    assert_eq!(h.fake.data("status", "default")["dns"]["servers"], json!(["192.168.60.1", WAN_DNS4, "2001:db8:60::1", WAN_DNS6]));
+}
+
+#[test]
+fn a_lan_dns_core_does_not_serve_gets_the_wan_servers_as_auto_does_and_says_why() {
+    let (_, mut h, dns) = local_fixture();
+    h.action("apply_network", lan_profile("auto")).unwrap();
+    let auto = handed_out(&h);
+    let auto_source = h.fake.data("status", "default")["dns"]["source"].clone();
+    assert_eq!(auto, (json!([WAN_DNS4]), json!([WAN_DNS6])));
+
+    let running = |interfaces: Value, port: u64| json!({"state": "running", "interfaces": interfaces, "port": port, "listeners": [listener("192.168.60.1", true, "")]});
+    let cases = [
+        ("not_installed", false, None),
+        ("not_installed", true, None),
+        ("disabled", true, Some(json!({"state": "disabled", "interfaces": ["br-t"], "port": 53, "listeners": []}))),
+        ("not_listed", true, Some(running(json!(["br-lan"]), 53))),
+        ("port", true, Some(running(json!(["br-t"]), 5353))),
+    ];
+    for (code, installed, status) in cases {
+        *dns.lock().unwrap() = DnsCoreFake { installed, status };
+        h.action("apply_network", lan_profile("local")).unwrap();
+        assert_eq!(handed_out(&h), auto, "{code}");
+        let state = h.fake.data("status", "default")["dns"].clone();
+        assert_eq!(state["source"], auto_source, "{code}");
+        assert_eq!(state["local"]["state"], "fallback", "{code}");
+        assert_eq!(state["local"]["code"], code, "{state}");
+        assert!(!js::text(&state["local"]["reason"]).is_empty(), "{state}");
+        assert_eq!(state["local"]["pending_since_ms"], Value::Null);
+        assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none(), "{code}: nothing to wait for");
+    }
+}
+
+#[test]
+fn an_unbound_gateway_keeps_the_local_address_for_thirty_seconds_then_falls_back() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, json!([listener("192.168.60.1", false, "bind: address already in use")]));
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(handed_out(&h), (json!(["192.168.60.1"]), json!([])));
+    let local = local_status(&h);
+    assert_eq!(local["state"], "pending", "{local}");
+    let since = local["pending_since_ms"].as_u64().expect("the wait is remembered");
+    let timer = h.fake.timer(dns_local::GRACE_TIMER).expect("the grace timer is armed");
+    assert!((30_000..=30_050).contains(&timer["delay_ms"].as_u64().unwrap()), "{timer}");
+    assert_eq!(timer["kind"], "timeout");
+
+    // Before the end, a repair keeps waiting from the same moment.
+    shift_clock(20_000);
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert_eq!(local_status(&h)["state"], "pending");
+    assert_eq!(local_status(&h)["pending_since_ms"], since);
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).unwrap()["delay_ms"].as_u64().unwrap() <= 10_050);
+
+    shift_clock(10_100);
+    h.fire_timer(dns_local::GRACE_TIMER).unwrap();
+    let local = local_status(&h);
+    assert_eq!(local["state"], "fallback", "{local}");
+    assert_eq!(local["code"], "not_bound");
+    assert!(js::text(&local["reason"]).contains("address already in use"), "{local}");
+    assert_eq!(handed_out(&h), (json!([WAN_DNS4]), json!([WAN_DNS6])));
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none());
+
+    // The wait does not start over on the next repair.
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert_eq!(local_status(&h)["state"], "fallback");
+    assert_eq!(local_status(&h)["pending_since_ms"], since);
+
+    // Once DNS Core binds, its status change brings the router back.
+    serve(&dns, json!([listener("192.168.60.1", true, "")]));
+    h.emit("resource.changed", json!({"plugin_id": "dns_core", "resource_id": "status", "operation": "set", "key": "default"})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(local_status(&h)["state"], "active");
+    assert_eq!(local_status(&h)["pending_since_ms"], Value::Null);
+    assert_eq!(handed_out(&h).0, json!(["192.168.60.1"]));
+}
+
+#[test]
+fn a_bridge_dns_core_has_no_listener_on_yet_waits_too() {
+    let (_, mut h, dns) = local_fixture();
+    // Booting: the bridge is listed, its address not bound yet.
+    serve(&dns, json!([]));
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(local_status(&h)["state"], "pending");
+    assert_eq!(handed_out(&h).0, json!(["192.168.60.1"]));
+    shift_clock(30_100);
+    h.fire_timer(dns_local::GRACE_TIMER).unwrap();
+    let local = local_status(&h);
+    assert_eq!((local["state"].clone(), local["code"].clone()), (json!("fallback"), json!("not_bound")));
+    assert!(js::text(&local["reason"]).contains("no listener"), "{local}");
+}
+
+#[test]
+fn without_a_dhcpv4_gateway_any_listener_on_the_bridge_decides() {
+    let (_, mut h, dns) = local_fixture();
+    let mut profile = lan_profile("local");
+    profile["dhcpv4_enabled"] = json!(false);
+    serve(&dns, json!([listener("192.168.60.1", true, ""), listener("2001:db8:60::1", true, "")]));
+    h.action("apply_network", profile.clone()).unwrap();
+    let local = local_status(&h);
+    assert_eq!(local["state"], "active", "{local}");
+    assert_eq!(local["ipv4"], json!(["192.168.60.1"]));
+    assert_eq!(h.fake.data("ipv6_assignment_plans", "default")["dns_servers"], json!(["2001:db8:60::1"]));
+
+    serve(&dns, json!([listener("192.168.60.1", false, "bind: address already in use")]));
+    h.action("apply_network", profile).unwrap();
+    assert_eq!(local_status(&h)["state"], "pending");
+    assert_eq!(local_status(&h)["ipv4"], json!(["192.168.60.1"]));
+}
+
+#[test]
+fn the_other_modes_make_no_dns_core_call_and_hand_out_what_they_did() {
+    for (mode, extra) in [("auto", json!({})), ("manual", json!({"dns_servers": ["9.9.9.9", "2620:fe::fe"]})), ("disabled", json!({}))] {
+        let mut profile = lan_profile(mode);
+        for (key, value) in extra.as_object().unwrap() {
+            profile[key] = value.clone();
+        }
+        // The same steps without DNS Core and with DNS Core serving.
+        let steps = |h: &mut Harness<LanCore>| {
+            h.action("apply_network", profile.clone()).unwrap();
+            h.reconcile().unwrap();
+            h.fire_timer(REPAIR_TIMER).unwrap();
+            // DNS Core's status is not news to a LAN in one of these modes.
+            h.emit("resource.changed", json!({"plugin_id": "dns_core", "resource_id": "status", "operation": "set", "key": "default"})).unwrap();
+            assert!(h.fake.timer(EVENT_TIMER).is_none());
+        };
+        let (_, mut old, _) = local_fixture();
+        steps(&mut old);
+        let (_, mut h, dns) = local_fixture();
+        serve(&dns, listening_everywhere());
+        steps(&mut h);
+        assert_eq!(dns_core_calls(&h), 0, "{mode}: {:?}", h.fake.call_names());
+        assert_eq!(h.fake.call_names(), old.fake.call_names(), "{mode}: the same host calls");
+        assert!(!h.fake.calls().iter().any(|(_, args)| args[0] == dns_local::GRACE_TIMER), "{mode} touches the grace timer");
+        for resource in ["dhcpv4_plans", "ipv6_assignment_plans", "status", "profiles"] {
+            assert_eq!(h.fake.data(resource, "default"), old.fake.data(resource, "default"), "{mode} {resource}");
+        }
+        let status = h.fake.data("status", "default");
+        assert!(status["dns"].get("local").is_none(), "{mode}: {status}");
+        assert!(h.fake.data("profiles", "default").get("dns_local_backup").is_none());
+    }
+    // Manual still hands out its own servers.
+    let (_, mut h, _) = local_fixture();
+    let mut profile = lan_profile("manual");
+    profile["dns_servers"] = json!(["9.9.9.9", "2620:fe::fe"]);
+    h.action("apply_network", profile).unwrap();
+    assert_eq!(handed_out(&h), (json!(["9.9.9.9"]), json!(["2620:fe::fe"])));
+}
+
+/// lan_core is in the stable bundle, dns_core is not: lan_core must load and
+/// work with no dns_core at all. The host reads `resource_access` and
+/// optional dependencies only as grants and hints, never as requirements.
+#[test]
+fn lan_core_works_without_dns_core_installed() {
+    let manifest: Value = include_str!("../plugin.json").parse().unwrap();
+    let dependencies = js::array(&manifest["dependencies"]);
+    assert!(!dependencies.iter().any(|dependency| dependency["id"] == "dns_core" && dependency["optional"] != true), "{dependencies:?}");
+    let access = js::array(&manifest["control"]["resource_access"]);
+    assert!(access.contains(&json!({"plugin": "dns_core", "resource": "status", "methods": ["get"]})), "{access:?}");
+
+    let (_, mut h, _) = local_fixture();
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "applied");
+    assert_eq!(local_status(&h)["code"], "not_installed");
+    assert_eq!(handed_out(&h), (json!([WAN_DNS4]), json!([WAN_DNS6])));
+    let answer = h.query("dns_local_status", json!({"bridge": "br-t"}));
+    assert_eq!(answer["provider"], false);
+    assert_eq!(answer["state"], "not_installed");
+    assert_eq!(answer["bridges"]["br-t"]["available"], false);
+}
+
+#[test]
+fn dns_local_status_says_per_bridge_whether_the_router_can_be_the_dns_server() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, json!([listener("192.168.60.1", true, ""), listener("fe80::1", true, ""), listener("2001:db8:60::1", true, ""), listener("2001:db8:61::1", false, "busy")]));
+    let answer = h.query("dns_local_status", json!({"bridges": ["br-t", "br-guest"]}));
+    assert_eq!(answer["provider"], true);
+    assert_eq!(answer["state"], "running");
+    assert_eq!(
+        answer["bridges"]["br-t"],
+        json!({"available": true, "managed": true, "bound": true, "code": "", "reason": "", "ipv4": ["192.168.60.1"], "ipv6": ["2001:db8:60::1"]})
+    );
+    let guest = &answer["bridges"]["br-guest"];
+    assert_eq!((guest["available"].clone(), guest["managed"].clone(), guest["code"].clone()), (json!(false), json!(false), json!("not_listed")));
+    assert!(js::text(&guest["reason"]).contains("br-guest"));
+
+    // Listed but nothing bound: managed, not available.
+    serve(&dns, json!([listener("192.168.60.1", false, "bind: address already in use")]));
+    let tee = h.query("dns_local_status", json!({"bridge": "br-t"}))["bridges"]["br-t"].clone();
+    assert_eq!((tee["available"].clone(), tee["managed"].clone(), tee["bound"].clone()), (json!(false), json!(true), json!(false)));
+    assert_eq!(tee["code"], "not_bound");
+    assert!(js::text(&tee["reason"]).contains("address already in use"), "{tee}");
+
+    dns.lock().unwrap().status = Some(json!({"state": "disabled", "interfaces": ["br-t"], "port": 53, "listeners": []}));
+    let answer = h.query("dns_local_status", json!({"bridge": "br-t"}));
+    assert_eq!(answer["state"], "disabled");
+    assert_eq!(answer["bridges"]["br-t"]["code"], "disabled");
+
+    // Names are checked like every other interface name here.
+    assert!(h.action("dns_local_status", json!({})).is_err());
+    assert!(h.action("dns_local_status", json!({"bridge": "br t"})).is_err());
+    assert!(h.action("dns_local_status", json!({"bridges": "br-t"})).is_err());
+    let many: Vec<String> = (0..33).map(|i| format!("br{i}")).collect();
+    assert!(h.action("dns_local_status", json!({"bridges": many})).is_err());
+    // It reads, it writes nothing.
+    h.fake.clear_calls();
+    h.query("dns_local_status", json!({"bridge": "br-t"}));
+    assert!(h.fake.calls_to("resources.set").is_empty());
+}
+
+#[test]
+fn a_dns_core_status_change_arms_one_repair() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, listening_everywhere());
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none());
+    assert_eq!(h.emit("resource.changed", json!({"plugin_id": "dns_core", "resource_id": "status", "operation": "set", "key": "default"})).unwrap(), 1);
+    assert!(h.fake.timer(EVENT_TIMER).is_some());
+}
+
+#[test]
+fn a_dns_core_status_change_is_not_news_while_no_profile_is_in_local_mode() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, listening_everywhere());
+    h.action("apply_network", lan_profile("auto")).unwrap();
+    h.emit("resource.changed", json!({"plugin_id": "dns_core", "resource_id": "status", "operation": "set", "key": "default"})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none(), "an auto LAN does not read DNS Core, so its status does not re-apply it");
+    // WAN Core's status still does.
+    h.emit("resource.changed", json!({"plugin_id": "wan_core", "resource_id": "status", "operation": "set", "key": "t"})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_some());
+}
+
+#[test]
+fn turning_dns_core_off_moves_a_local_lan_to_the_wan_servers_on_its_status_change() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, listening_everywhere());
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert_eq!(handed_out(&h).0, json!(["192.168.60.1"]));
+    dns.lock().unwrap().status = Some(json!({"state": "disabled", "interfaces": ["br-t"], "port": 53, "listeners": []}));
+    h.emit("resource.changed", json!({"plugin_id": "dns_core", "resource_id": "status", "operation": "set", "key": "default"})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(handed_out(&h), (json!([WAN_DNS4]), json!([WAN_DNS6])));
+    assert_eq!(local_status(&h)["code"], "disabled");
+}
+
+#[test]
+fn the_grace_timer_goes_when_no_profile_waits_and_on_deactivate() {
+    let (_, mut h, dns) = local_fixture();
+    serve(&dns, json!([listener("192.168.60.1", false, "")]));
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_some());
+    // Switching the profile to auto clears the timer this instance armed.
+    h.action("apply_network", lan_profile("auto")).unwrap();
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none());
+
+    h.action("apply_network", lan_profile("local")).unwrap();
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_some());
+    h.deactivate().unwrap();
+    assert!(h.fake.timer(dns_local::GRACE_TIMER).is_none());
+}
+
+#[test]
+fn hardening_validation_read_only_dns_local_and_disabled_error_isolation() {
+    // Profile validation rejects invalid CIDRs, DNS IPs, nat_type, wan_egress collisions, bad ifaces.
+    for bad in [
+        json!({"bridge": "br-lan", "addresses": ["not-a-cidr"]}),
+        json!({"bridge": "br-lan", "dns_mode": "manual", "dns_servers": ["1.1.1.1:53"]}),
+        json!({"bridge": "br-lan", "nat_type": "cone"}),
+        json!({"bridge": "br-lan", "wan_egress_interface": "br-lan"}),
+        json!({"bridge": "br-lan", "ports": ["eth1"], "wan_egress_interface": "eth1"}),
+        json!({"bridge": "br-lan", "wan_egress_source_ip": "not-an-ip"}),
+        json!({"bridge": "br:bad"}),
+    ] {
+        assert!(normalize_profile("default", &bad).is_err(), "{bad}");
+    }
+    // Resetting ipv6_subnet_id to 0 overrides legacy pd_subnet_id.
+    let reset = normalize_profile("default", &json!({"bridge": "br-lan", "ipv6_subnet_id": 0, "pd_subnet_id": 5})).unwrap();
+    assert_eq!(reset["ipv6_subnet_id"], 0);
+
+    // Unrelated plugin status events must not arm LAN repair.
+    let (_, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0"})).unwrap();
+    h.emit("resource.changed", json!({"plugin_id": "firewall", "resource_id": "status", "operation": "update", "key": "default"})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none());
+
+    // Read-only mode blocks apply_network & teardown while allowing traffic_stats & dns_local_status.
+    let run_ro = |h: &mut Harness<LanCore>, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    assert!(run_ro(&mut h, "apply_network", json!({"lan_id": "default"})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut h, "teardown", json!({"lan_id": "default"})).unwrap_err().to_string().contains("read-only"));
+    assert!(run_ro(&mut h, "traffic_stats", json!({"lan_id": "default"})).is_ok());
+
+    // Link-local-only DNS listener must NOT falsely mark local DNS as available/bound.
+    let (_, mut lh, dns) = local_fixture();
+    serve(&dns, json!([listener("fe80::1", true, "")]));
+    let st = lh.query("dns_local_status", json!({"bridges": ["br-t"]}));
+    assert_eq!(st["bridges"]["br-t"]["available"], false);
+    assert_eq!(st["bridges"]["br-t"]["bound"], false);
+
+    // Teardown clears GRACE_TIMER for a pending local profile.
+    serve(&dns, json!([listener("192.168.60.1", false, "")]));
+    lh.action("apply_network", lan_profile("local")).unwrap();
+    assert!(lh.fake.timer(dns_local::GRACE_TIMER).is_some());
+    lh.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert!(lh.fake.timer(dns_local::GRACE_TIMER).is_none());
 }

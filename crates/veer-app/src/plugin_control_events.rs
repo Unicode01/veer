@@ -86,6 +86,10 @@ pub const PLUGIN_EVENT_TOPIC_PROCESS_STATE: &str = "process.state";
 pub const PLUGIN_EVENT_NET_RESYNC: &str = "resync";
 pub const PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED: &str = "resource.changed";
 pub const PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE: &str = "plugin.lifecycle";
+/// Not in Go: read-only mode turned on or off, or a pause began or ended
+/// (`{"read_only": bool, "paused_until": unix seconds or 0}`), for every
+/// plugin.
+pub const PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED: &str = "readonly.changed";
 /// Go `pluginEventMaxBatch`: how many queued events one native message carries.
 pub const PLUGIN_EVENT_MAX_BATCH: usize = 64;
 
@@ -711,7 +715,7 @@ pub fn valid_plugin_event_topic(value: &str) -> bool {
 
 /// Go `validPluginSystemEventSubscriptionTopic`.
 pub fn valid_plugin_system_event_subscription_topic(topic: &str, r#match: &str) -> bool {
-    if r#match == PLUGIN_EVENT_MATCH_PREFIX && matches!(topic, "net" | "resource" | "plugin" | "process") {
+    if r#match == PLUGIN_EVENT_MATCH_PREFIX && matches!(topic, "net" | "resource" | "plugin" | "process" | "readonly") {
         return true;
     }
     matches!(
@@ -725,6 +729,7 @@ pub fn valid_plugin_system_event_subscription_topic(topic: &str, r#match: &str) 
             | PLUGIN_EVENT_TOPIC_PROCESS_STATE
             | PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED
             | PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE
+            | PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED
     )
 }
 
@@ -811,6 +816,8 @@ pub fn plugin_event_delivery_allowed(plugin: &LoadedPlugin, event: &PluginContro
         }
         // A managed process belongs to the plugin that started it.
         PLUGIN_EVENT_TOPIC_PROCESS_STATE => return !event.target_plugin.is_empty() && event.target_plugin == plugin.id(),
+        // The host's own state, the same for every plugin.
+        PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED => return true,
         _ => {}
     }
     if plugin_event_topic_requires_net_admin(&event.topic) {

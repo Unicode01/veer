@@ -272,6 +272,15 @@ veer_gocompat::go_json_struct! {
         pub kernel_nat_port_max: i64 => "kernel_nat_port_max" as "int",
         pub kernel_tc_flow_cache_setting: Option<Box<bool>> => "kernel_tc_flow_cache" [omitempty],
         pub xdp_generic_setting: Option<Box<bool>> => "xdp_generic" [omitempty],
+        /// The terminal table: per-device counters, rate limits and
+        /// blocking on the TC engine (docs/DEVICES.md). Read at start. Not
+        /// in Go.
+        pub device_table: bool => "device_table" [omitempty],
+        /// The kernel engines' IPv6 rule, flow and NAT maps are sized from
+        /// the start. Off (the default), they are one-entry placeholders
+        /// until an engine has an IPv6 rule (docs/KERNEL.md). Read at
+        /// start. Not in Go.
+        pub kernel_ipv6_maps: bool => "kernel_ipv6_maps" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -380,6 +389,44 @@ veer_gocompat::go_json_struct! {
         pub loaded_src_version: String => "loaded_srcversion" [omitempty],
         pub loaded_matches_installed: Option<Box<bool>> => "loaded_matches_installed" [omitempty],
         pub next_step: String => "next_step" [omitempty],
+        pub dkms_version: String => "dkms_version" [omitempty],
+        pub auto_build: Option<Box<KernelHelperAutoBuildStatus>> => "auto_build" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The last automatic build of the optional module for one kernel,
+    /// `<install dir>/kernel/<release>/auto-build.json` (docs/KERNEL.md
+    /// "内核升级后自动重编"). `origin` is `boot` (the daemon, once ready on a
+    /// kernel without a module) or `dkms` (when the kernel was installed).
+    /// `state`: `queued`, `building`, `built` or `failed` at boot; `built`
+    /// (with BTF, installed), `checked` (compiled without the kernel's BTF,
+    /// the boot build finishes it) or `failed` from DKMS. `source` is the
+    /// first 8 hex digits of the module source's SHA-256; `output` the end of
+    /// a failed build's output.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct KernelHelperAutoBuildStatus ["app.KernelHelperAutoBuildStatus"] {
+        pub kernel_release: String => "kernel_release",
+        pub origin: String => "origin",
+        pub state: String => "state",
+        pub reason: String => "reason" [omitempty],
+        pub source: String => "source" [omitempty],
+        pub headers_missing: bool => "headers_missing" [omitempty],
+        pub started_at: String => "started_at" [omitempty],
+        pub finished_at: String => "finished_at" [omitempty],
+        pub output: String => "output" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// `<install dir>/kernel/dkms.json`, written by `veer kfuncs dkms
+    /// install`: the module source registered with DKMS, which also turns
+    /// on the daemon's build after a kernel upgrade.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct KernelHelperDkmsRegistration ["app.KernelHelperDkmsRegistration"] {
+        pub package: String => "package",
+        pub version: String => "version",
+        pub source_dir: String => "source_dir",
     }
 }
 
@@ -403,6 +450,8 @@ veer_gocompat::go_json_struct! {
         pub installed_src_version: String => "installed_srcversion" [omitempty],
         pub loaded_matches_installed: Option<Box<bool>> => "loaded_matches_installed" [omitempty],
         pub reload_hint: String => "reload_hint" [omitempty],
+        pub dkms_version: String => "dkms_version" [omitempty],
+        pub auto_build: Option<Box<KernelHelperAutoBuildStatus>> => "auto_build" [omitempty],
     }
 }
 
@@ -796,6 +845,19 @@ veer_gocompat::go_json_struct! {
         pub degraded_reason: String => "degraded_reason" [omitempty],
         pub degraded_since: GoTime => "degraded_since" [omitzero],
         pub loaded: bool => "loaded",
+        /// Whether the engine's IPv6 rule, flow and NAT maps are sized
+        /// (false: one-entry placeholders, no IPv6 rule needs them). Not in
+        /// Go.
+        pub ipv6_maps: bool => "ipv6_maps" [omitempty],
+        /// The engine has IPv6 rules, still runs with placeholder IPv6
+        /// maps because its old IPv6 bank held flows at the last rebuild,
+        /// and that bank is empty now: the monitor asks for the rebuild
+        /// that sizes them. Not in Go.
+        pub ipv6_maps_growth_ready: bool => "ipv6_maps_growth_ready" [omitempty],
+        /// A rebuild that was only to give this engine's maps the wanted
+        /// capacity left them short, and the next one waits (10 minutes).
+        /// Not in Go.
+        pub map_growth_backoff: bool => "map_growth_backoff" [omitempty],
         pub active_entries: i64 => "active_entries" as "int",
         pub attachments: i64 => "attachments" as "int",
         pub attachments_healthy: bool => "attachments_healthy",
@@ -903,6 +965,12 @@ veer_gocompat::go_json_struct! {
         pub tc_diagnostics: bool => "tc_diagnostics",
         pub tc_diagnostics_verbose: bool => "tc_diagnostics_verbose",
         pub kernel_tc_flow_cache: bool => "kernel_tc_flow_cache",
+        /// Whether the TC dataplane runs with the terminal table
+        /// (docs/DEVICES.md). Not in Go.
+        pub device_table: bool => "device_table" [omitempty],
+        /// Whether an engine runs with sized IPv6 rule, flow and NAT maps
+        /// (each engine's `ipv6_maps` says which). Not in Go.
+        pub ipv6_maps: bool => "ipv6_maps" [omitempty],
         pub kernel_map_profile: String => "kernel_map_profile" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",
@@ -969,6 +1037,71 @@ veer_gocompat::go_json_struct! {
         pub last_stats_snapshot_ms: i64 => "last_stats_snapshot_ms" [omitempty] as "int64",
         pub last_stats_snapshot_error: String => "last_stats_snapshot_error" [omitempty],
         pub engines: GoSlice<KernelEngineRuntimeView> => "engines",
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The kernel memory of the daemon's eBPF maps and programs and their
+    /// run time when the kernel counts it (`GET /api/kernel/memory`,
+    /// crate::kernel_memory). Every field is omitted where there is no data
+    /// (a host without eBPF). Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryResponse ["app.KernelMemoryResponse"] {
+        pub kernel_release: String => "kernel_release" [omitempty],
+        /// What the map bytes mean on this kernel: "usage" (6.4 and later,
+        /// the maps' real usage) or "footprint" (older kernels, the
+        /// capacity the map was created with, an estimate).
+        pub accuracy: String => "accuracy" [omitempty],
+        /// Map bytes plus program bytes.
+        pub total_bytes: u64 => "total_bytes" [omitempty] as "uint64",
+        pub map_count: i64 => "map_count" [omitempty] as "int",
+        pub map_bytes: u64 => "map_bytes" [omitempty] as "uint64",
+        pub program_count: i64 => "program_count" [omitempty] as "int",
+        /// Translated plus machine code bytes.
+        pub program_bytes: u64 => "program_bytes" [omitempty] as "uint64",
+        /// The program structures with their translated instructions.
+        pub program_translated_bytes: u64 => "program_translated_bytes" [omitempty] as "uint64",
+        /// The JIT images, each rounded up to whole pages.
+        pub program_jited_bytes: u64 => "program_jited_bytes" [omitempty] as "uint64",
+        /// The descriptors the daemon held when the view was taken.
+        pub scanned_fds: i64 => "scanned_fds" [omitempty] as "int",
+        /// Every map, the largest first.
+        pub maps: GoSlice<KernelMemoryMap> => "maps" [omitempty],
+        pub cpu: Option<KernelMemoryCpu> => "cpu" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// One eBPF map of the daemon in KernelMemoryResponse. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryMap ["app.KernelMemoryMap"] {
+        pub name: String => "name",
+        pub id: u32 => "id" as "uint32",
+        pub map_type: String => "type",
+        pub key_size: u32 => "key_size" as "uint32",
+        pub value_size: u32 => "value_size" as "uint32",
+        pub max_entries: u32 => "max_entries" as "uint32",
+        pub bytes: u64 => "bytes" as "uint64",
+        /// "tc" or "xdp" for a map of that engine's loaded objects, empty
+        /// for the others (plugin pipelines, listeners).
+        pub owner: String => "owner" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The run time of the daemon's eBPF programs in KernelMemoryResponse:
+    /// the kernel counts it only while `kernel.bpf_stats_enabled` is 1,
+    /// which Veer never switches on. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct KernelMemoryCpu ["app.KernelMemoryCpu"] {
+        pub bpf_stats_enabled: bool => "bpf_stats_enabled",
+        /// The sums over the programs (tail calls count to the entry
+        /// program); zero and omitted while the statistic is off.
+        pub run_time_ns: u64 => "run_time_ns" [omitempty] as "uint64",
+        pub run_count: u64 => "run_count" [omitempty] as "uint64",
+        /// CLOCK_MONOTONIC when the sums were read, for rates between two
+        /// views.
+        pub sampled_at_ns: u64 => "sampled_at_ns" [omitempty] as "uint64",
     }
 }
 
@@ -2110,6 +2243,25 @@ veer_gocompat::go_json_struct! {
         pub restart: String => "restart",
         pub max_restarts: i64 => "max_restarts" as "int",
         pub stop_timeout_ms: i64 => "stop_timeout_ms" as "int",
+        /// Run in the process's persistent work directory
+        /// (control.process.work_dir.v1). Left out of the JSON when false,
+        /// so the fingerprint of a request without it is unchanged and a
+        /// hot restart still hands its process over.
+        pub work_dir: bool => "work_dir" [omitempty],
+        /// Files of the plugin's file areas copied into the work directory
+        /// before the start (control.files.v1).
+        pub files: GoSlice<PluginProcessFile> => "files" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file of `process.start`: file `file` (`<area>/<name>`) of the
+    /// plugin's file areas at `name` (one optional directory level) in the
+    /// work directory.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginProcessFile ["app.pluginProcessFile"] {
+        pub name: String => "name",
+        pub file: String => "file",
     }
 }
 
@@ -2235,6 +2387,9 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces" [omitempty],
         pub binding_required: bool => "binding_required" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the hook needs only the packets the TC flow cache
+        /// does not serve. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
     }
 }
 
@@ -3057,6 +3212,17 @@ veer_gocompat::go_json_struct! {
         pub format: String => "format",
         pub archive_path: String => "archive_path" [omitempty],
         pub check_args: GoSlice<String> => "check_args" [omitempty],
+        /// Download through this interface, from `source_ip` when set
+        /// (control.process_binaries.interface.v1).
+        pub interface: String => "interface" [omitempty],
+        pub source_ip: String => "source_ip" [omitempty],
+        /// DNS servers asked in order for the source's name through
+        /// `interface` (`ip`, `ip:port`; control.dns_resolvers.v1).
+        pub resolvers: GoSlice<String> => "resolvers" [omitempty],
+        /// Install from this file of the plugin's file areas,
+        /// `<area>/<name>`, instead of a download
+        /// (control.files.v1).
+        pub file: String => "file" [omitempty],
     }
 }
 
@@ -3513,6 +3679,8 @@ veer_gocompat::go_json_struct! {
         pub blob_object_mb: i64 => "blob_object_mb" [omitempty] as "int",
         pub plugin_blob_mb: i64 => "plugin_blob_mb" [omitempty] as "int",
         pub global_blob_mb: i64 => "global_blob_mb" [omitempty] as "int",
+        pub plugin_file_mb: i64 => "plugin_file_mb" [omitempty] as "int",
+        pub global_file_mb: i64 => "global_file_mb" [omitempty] as "int",
         pub control_memory_mb: i64 => "control_memory_mb" [omitempty] as "int",
         pub global_control_memory_mb: i64 => "global_control_memory_mb" [omitempty] as "int",
         pub control_process_memory_mb: i64 => "control_process_memory_mb" [omitempty] as "int",
@@ -3546,6 +3714,8 @@ veer_gocompat::go_json_struct! {
         pub blob_object_bytes: i64 => "blob_object_bytes" as "int64",
         pub plugin_blob_bytes: i64 => "plugin_blob_bytes" as "int64",
         pub global_blob_bytes: i64 => "global_blob_bytes" as "int64",
+        pub plugin_file_bytes: i64 => "plugin_file_bytes" as "int64",
+        pub global_file_bytes: i64 => "global_file_bytes" as "int64",
         pub control_memory_bytes: i64 => "control_memory_bytes" as "int64",
         pub global_control_memory_bytes: i64 => "global_control_memory_bytes" as "int64",
         pub control_process_memory_bytes: u64 => "control_process_memory_bytes" as "uint64",
@@ -3812,6 +3982,10 @@ veer_gocompat::go_json_struct! {
         pub response_schema_version: i64 => "response_schema_version" [omitempty] as "int",
         pub response_schema: RawJson => "response_schema" [omitempty],
         pub response_schema_digest: String => "response_schema_digest" [omitempty],
+        /// In read-only mode (not in Go): "" (the host refuses the action
+        /// unless it is a runtime query) or "plugin" (a runtime_apply action
+        /// the plugin runs with `ctx.request.read_only` and decides itself).
+        pub read_only: String => "read_only" [omitempty],
     }
 }
 
@@ -3852,6 +4026,8 @@ veer_gocompat::go_json_struct! {
         pub context: GoSlice<String> => "context" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// The hook's flow cache declaration ("new_flows"). Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub priority: i64 => "priority" [omitempty] as "int",
         pub before: GoSlice<String> => "before" [omitempty],
         pub after: GoSlice<String> => "after" [omitempty],
@@ -3961,6 +4137,43 @@ veer_gocompat::go_json_struct! {
         pub worker: String => "worker" [omitempty],
         pub upgrade_state: bool => "upgrade_state" [omitempty],
         pub register: Option<Box<PluginNativeRegistration>> => "register" [omitempty],
+        /// The plugin's file areas (control.files.v1).
+        pub files: GoSlice<PluginFileArea> => "files" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file area a plugin declares (`control.files`, control.files.v1):
+    /// plain files under `<plugins_dir>.veer-state/files/<plugin>/<area>/`,
+    /// uploaded and read as raw HTTP bodies. The plugin sets the business
+    /// limits; config.json's plugins_resource_limits caps the total.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginFileArea ["app.PluginFileArea"] {
+        pub area: String => "area",
+        pub description: String => "description" [omitempty],
+        /// The largest file, in bytes.
+        pub max_bytes: i64 => "max_bytes" as "int64",
+        /// The most files in the area.
+        pub max_files: i64 => "max_files" as "int",
+        /// Allowed name suffixes (case-insensitive); empty allows any.
+        pub extensions: GoSlice<String> => "extensions" [omitempty],
+        /// A runtime_query action of the plugin that accepts or refuses an
+        /// upload (and a delete) before it takes effect.
+        pub verify_action: String => "verify_action" [omitempty],
+        /// What the plugin's own page may do: list, get, put, delete.
+        pub ui: GoSlice<String> => "ui" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A file of a plugin file area.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct PluginFileInfo ["app.PluginFileInfo"] {
+        pub area: String => "area",
+        pub name: String => "name",
+        pub bytes: i64 => "bytes" as "int64",
+        pub sha256: String => "sha256",
+        pub updated_at: String => "updated_at",
     }
 }
 
@@ -4047,6 +4260,9 @@ veer_gocompat::go_json_struct! {
         pub binding_required: bool => "binding_required" [omitempty],
         pub packet_metadata: GoSlice<PluginPacketMetadataBinding> => "packet_metadata" [omitempty],
         pub policy: GoSlice<String> => "policy" [omitempty],
+        /// "new_flows": the TC hook needs only the packets the flow cache
+        /// does not serve, so it does not keep the cache off. Not in Go.
+        pub flow_cache: String => "flow_cache" [omitempty],
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
     }
@@ -4984,6 +5200,9 @@ veer_gocompat::go_json_struct! {
         pub refused: String => "refused" [omitempty],
         pub methods: WebAuthMethodsView => "methods",
         pub transport: WebTransportView => "transport",
+        /// The panel and the API cannot change anything (read-only mode;
+        /// not in Go).
+        pub read_only: bool => "read_only" [omitempty],
     }
 }
 

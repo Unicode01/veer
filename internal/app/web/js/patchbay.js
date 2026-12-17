@@ -228,7 +228,7 @@
   }
   function groupKey(tab) {
     if (['rules', 'sites', 'ranges'].includes(tab)) return 'patchbay.nav.entry';
-    if (['managed-networks', 'egress-nats', 'ipv6-assignments'].includes(tab)) return 'patchbay.nav.network';
+    if (['managed-networks', 'egress-nats', 'ipv6-assignments', 'devices'].includes(tab)) return 'patchbay.nav.network';
     return tab === 'diagnostics' ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
   }
 
@@ -246,6 +246,7 @@
 
   const ICON_EDIT = 'M4 20h4L19 9l-4-4L4 16v4Z M13.5 6.5l4 4';
   const ICON_REFRESH = 'M20 12a8 8 0 1 1-2.34-5.66 M20 4v4.5h-4.5';
+  const ICON_LOCK = 'M7 11h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z M8.5 11V8a3.5 3.5 0 0 1 7 0v3 M12 14.5v2';
 
   function iconOnly(button, path, label) {
     button.replaceChildren(icon(path, '16'));
@@ -274,8 +275,16 @@
     shell.localeButton.textContent = app.state.locale === 'en-US' ? '中文' : 'EN';
     shell.localeButton.title = app.state.locale === 'en-US' ? '切换为简体中文' : 'Switch to English';
     shell.localeButton.setAttribute('aria-label', shell.localeButton.title);
+    shell.readOnlyBadge.setAttribute('aria-label', text('readonly.badge'));
+    shell.readOnlyBadge.title = text('readonly.title');
+    renderReadOnly();
     if (app.el.refreshNowBtn) iconOnly(app.el.refreshNowBtn, ICON_REFRESH, text('common.refresh'));
   }
+
+  function renderReadOnly() {
+    if (shell.readOnlyBadge) shell.readOnlyBadge.hidden = app.state.readOnly !== true;
+  }
+  app.renderReadOnly = renderReadOnly;
 
   function buildSettings(actions) {
     actions.className = 'sidebar-settings';
@@ -325,7 +334,10 @@
     const logout = actions.querySelector('#logoutBtn');
     logout.className = 'sidebar-tool sidebar-logout';
     logout.addEventListener('click', () => closeThemeMenu(false));
-    const tools = node('div', { className: 'sidebar-tools', children: [shell.themeButton, shell.localeButton] });
+    // Read-only mode: a lock at the end of the row, drawn like the tools
+    // beside it; nothing otherwise.
+    shell.readOnlyBadge = node('span', { className: 'sidebar-readonly', attrs: { id: 'readOnlyBadge', role: 'img', hidden: '' }, children: [icon(ICON_LOCK, '16')] });
+    const tools = node('div', { className: 'sidebar-tools', children: [shell.themeButton, shell.localeButton, shell.readOnlyBadge] });
     const account = node('div', { className: 'sidebar-account', children: [actions.querySelector('#sessionIdentity'), logout] });
     actions.append(shell.themeMenu, tools, account);
     document.addEventListener('pointerdown', (event) => { if (!actions.contains(event.target)) closeThemeMenu(false); });
@@ -379,7 +391,10 @@
     shell.create.addEventListener('click', () => startCreate(configForTab(app.state.activeTab)));
     // Page-level actions sit in the header; managed networks add their runtime tools beside "create".
     shell.networkTools = node('div', { className: 'page-heading-tools', children: ['managedNetworkRuntimeStatusBtn', 'repairManagedNetworkRuntimeBtn', 'reloadManagedNetworkRuntimeBtn'].map((id) => app.$(id)).filter(Boolean) });
-    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.create] }));
+    // The devices page's cleanup (docs/DEVICES.md 9.5) likewise.
+    shell.deviceTools = app.$('devicesTools') || node('div');
+    shell.deviceTools.classList.add('page-heading-tools');
+    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.create] }));
     shell.content.appendChild(shell.heading);
     Array.from(root.children).forEach((child) => {
       if (child === shell.sidebar || child === oldHeader) return;
@@ -401,15 +416,20 @@
     });
   }
 
+  // Closing the phone sidebar closes the theme menu in it. A call that finds
+  // the sidebar closed (every tab change does it) leaves the menu and focus
+  // alone: on a wide screen the menu stays open until a click or focus
+  // elsewhere.
   function setSidebar(open) {
-    if (!open) closeThemeMenu(false);
+    const wasOpen = sidebarOpen;
+    if (!open && wasOpen) closeThemeMenu(false);
     sidebarOpen = !!open;
     shell.sidebar.classList.toggle('is-open', sidebarOpen);
     shell.navBackdrop.hidden = !sidebarOpen;
     app.$('sidebarToggle').setAttribute('aria-expanded', String(sidebarOpen));
     syncInert();
     if (sidebarOpen) (shell.sidebar.querySelector('.tab.active') || shell.sidebar.querySelector('button')).focus();
-    else if (document.activeElement && shell.sidebar.contains(document.activeElement) && window.innerWidth < 860) app.$('sidebarToggle').focus();
+    else if (wasOpen && document.activeElement && shell.sidebar.contains(document.activeElement) && window.innerWidth < 860) app.$('sidebarToggle').focus();
   }
 
   function syncInert() {
@@ -418,6 +438,39 @@
     shell.sidebar.inert = modal || (window.innerWidth < 860 && !sidebarOpen);
     document.body.classList.toggle('overlay-open', modal || sidebarOpen);
   }
+
+  // The sidebar badge: a resource's rows, the plugins, and the devices the
+  // router knows (devices.js keeps their count).
+  function navCount(id, resource) {
+    if (resource) return (app.state[resource.state].data || []).length;
+    if (id === 'plugins') return (app.state.plugins.data || []).length;
+    if (id === 'devices') {
+      const devices = app.state.devices;
+      return devices && Number.isFinite(devices.count) ? devices.count : null;
+    }
+    return null;
+  }
+
+  function renderNav() {
+    const tab = app.state.activeTab || 'rules';
+    document.querySelectorAll('.tabs .tab').forEach((button) => {
+      const id = button.dataset.tab;
+      const resource = configForTab(id);
+      button.setAttribute('aria-current', id === tab ? 'page' : 'false');
+      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
+        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
+      }
+      if (resource) button.dataset.resourceColor = resource.color;
+      if (id.startsWith('plugin-')) {
+        const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
+        button.dataset.pluginStatus = plugin ? plugin.status : '';
+      }
+      const count = navCount(id, resource);
+      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
+      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
+    });
+  }
+  app.renderNavCounts = function renderNavCounts() { if (shell.heading) renderNav(); };
 
   function renderShell() {
     if (!shell.heading) return;
@@ -434,30 +487,16 @@
     app.documentTitlePage = app.$('pageTitle').textContent;
     if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
     app.$('pageEyebrow').textContent = network ? title : text(groupKey(tab));
-    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : tab === 'diagnostics' ? 'diagnostics' : 'plugins'));
+    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices'].includes(tab) ? tab : 'plugins'));
     app.$('pageDescription').classList.toggle('mono', !!network);
     shell.kpis.hidden = !!network;
     shell.heading.className = 'page-heading' + (cfg ? ' resource-' + cfg.color : '');
     shell.heading.hidden = tab.startsWith('plugin-');
     shell.create.hidden = !cfg || (tab === 'managed-networks' && selectedNetworkID > 0);
     shell.networkTools.hidden = tab !== 'managed-networks' || selectedNetworkID > 0;
+    shell.deviceTools.hidden = tab !== 'devices';
     if (cfg) shell.create.textContent = text('patchbay.create.' + cfg.state);
-    document.querySelectorAll('.tabs .tab').forEach((button) => {
-      const id = button.dataset.tab;
-      const resource = configForTab(id);
-      button.setAttribute('aria-current', id === tab ? 'page' : 'false');
-      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : id === 'plugins' ? text('tab.plugins') : id === 'diagnostics' ? text('tab.diagnostics') : button.textContent;
-      }
-      if (resource) button.dataset.resourceColor = resource.color;
-      if (id.startsWith('plugin-')) {
-        const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
-        button.dataset.pluginStatus = plugin ? plugin.status : '';
-      }
-      const count = resource ? (app.state[resource.state].data || []).length : id === 'plugins' ? (app.state.plugins.data || []).length : null;
-      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
-      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
-    });
+    renderNav();
     if (cfg) {
       renderKPIs(cfg);
       sampleTraffic(cfg);
@@ -973,7 +1012,7 @@
     else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab('plugins', { persist: false }); }
     renderShell();
   });
-  wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); setSidebar(false); });
+  wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); closeThemeMenu(false); setSidebar(false); });
   window.addEventListener('hashchange', () => {
     const tab = tabFromHash();
     if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false });
@@ -1012,7 +1051,7 @@
     }
   });
   const requested = tabFromHash();
-  if (requested && (configForTab(requested) || ['diagnostics', 'plugins'].includes(requested))) app.state.activeTab = requested;
+  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices'].includes(requested))) app.state.activeTab = requested;
   else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
   else if (!app.$('tab-' + app.state.activeTab)) app.state.activeTab = 'rules';
   app.patchbay = { configs, tone, routeParts, openDrawer, requestCloseDrawer, activeDrawer: () => activeDrawer };

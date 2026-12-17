@@ -2758,6 +2758,25 @@ test('shouldPauseAutoRefresh returns true while a floating detail layer is open'
   assert.equal(app.shouldPauseAutoRefresh(), true);
 });
 
+test('shouldPauseAutoRefresh holds the refresh for the theme menu, the command palette and every modal', () => {
+  for (const open of ['#themeMenu:not([hidden])', '#commandPalette:not([hidden])', '.modal.active']) {
+    const { app, documentRef } = createHarness();
+    documentRef.activeElement = null;
+    documentRef.querySelector = (selector) => (selector === open ? {} : null);
+    assert.equal(app.shouldPauseAutoRefresh(), true, open);
+  }
+});
+
+test('shouldPauseAutoRefresh holds the refresh while the plugin page in focus reports a control in use', () => {
+  const { app, documentRef } = createHarness();
+  let inUse = true;
+  app.pluginFrameInteracting = () => inUse;
+  documentRef.activeElement = { tagName: 'IFRAME' };
+  assert.equal(app.shouldPauseAutoRefresh(), true);
+  inUse = false;
+  assert.equal(app.shouldPauseAutoRefresh(), false);
+});
+
 test('shouldPauseAutoRefresh returns false when no transient interaction is active', () => {
   const { app, documentRef } = createHarness();
   documentRef.activeElement = null;

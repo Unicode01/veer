@@ -83,6 +83,123 @@ fn monitor_pass_retries_drops_stale_controls_and_stops_drained_workers() {
     assert!(!pm.monitor_pass(), "a pass after shutdown stops the loop");
 }
 
+/// A manager state where every periodic item just ran at `now` and nothing
+/// needs the 2 s pass.
+fn settled_state(now: &GoTime) -> PmState {
+    let mut st = PmState::default();
+    st.kernel.kernel_maintenance_at = now.clone();
+    st.kernel.kernel_attachment_check_at = now.clone();
+    st.kernel.kernel_degraded_check_at = now.clone();
+    st.managed.managed_runtime_drift_check_at = now.clone();
+    st.plugin_catalog.plugin_catalog_check_at = now.clone();
+    st.plugin_reconcile.plugin_probation_check_at = now.clone();
+    st.plugin_reconcile.plugin_probation_idle = Some((crate::plugin_package_trust::plugin_package_state_generation(), now.clone()));
+    st
+}
+
+const MAINTENANCE: Option<GoDuration> = Some(GoDuration::from_secs(10));
+
+#[test]
+fn an_idle_monitor_sleeps_until_the_next_item_is_due() {
+    let now = GoTime::now();
+    let st = settled_state(&now);
+    assert_eq!(st.monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), GoDuration::from_secs(10), "kernel maintenance is next");
+    assert_eq!(st.monitor_next_delay_locked(&now, None, false, true, false), MONITOR_IDLE_MAX, "without a kernel runtime only the cap is left");
+    // Halfway to the attachment check it is the next item.
+    let mut st = settled_state(&now);
+    st.kernel.kernel_maintenance_at = now.add(GoDuration::from_secs(-9));
+    st.kernel.kernel_attachment_check_at = now.add(GoDuration::from_secs(-11));
+    assert_eq!(st.monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), MONITOR_INTERVAL, "a due item never brings passes closer than 2 s");
+    st.kernel.kernel_maintenance_at = now.clone();
+    assert_eq!(st.monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), GoDuration::from_secs(4));
+    // Every item that was never run is due at once.
+    assert_eq!(PmState::default().monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), MONITOR_INTERVAL);
+}
+
+#[test]
+fn the_monitor_keeps_the_2s_pass_while_something_needs_it() {
+    let now = GoTime::now();
+    let fast = |st: &PmState, plugins: bool| st.monitor_next_delay_locked(&now, MAINTENANCE, plugins, true, false) == MONITOR_INTERVAL;
+    let mut st = settled_state(&now);
+    st.workers.rule_workers.insert(0, WorkerInfo { rules: vec![Rule { id: 1, ..Default::default() }], ..Default::default() });
+    assert!(fast(&st, false), "rule workers");
+    let mut st = settled_state(&now);
+    st.workers.rule_workers.insert(0, WorkerInfo::default());
+    assert!(!fast(&st, false), "an empty rule slot is not watched");
+    let mut st = settled_state(&now);
+    st.workers.shared_proxy = Some(WorkerInfo::default());
+    assert!(fast(&st, false), "the shared proxy");
+    let mut st = settled_state(&now);
+    st.workers.draining_workers.push(WorkerInfo { kind: WORKER_KIND_RULE.into(), draining: true, ..Default::default() });
+    assert!(fast(&st, false), "draining workers");
+    let mut st = settled_state(&now);
+    st.kernel.kernel_pressure_snapshot.active = true;
+    assert!(fast(&st, false), "kernel pressure");
+    let mut st = settled_state(&now);
+    st.kernel.kernel_pressure_snapshot.level = crate::kernel_runtime_pressure::KernelRuntimePressureLevel::Hold;
+    assert!(fast(&st, false), "a pressure level");
+    let st = settled_state(&now);
+    assert!(fast(&st, true), "a plugin directory without a watch is scanned every 2 s");
+    let mut st = settled_state(&now);
+    st.plugin_catalog.plugin_catalog_scan_running = true;
+    assert!(fast(&st, true), "a scan in flight");
+}
+
+#[test]
+fn the_monitor_wakes_for_retries_rechecks_and_stats() {
+    let now = GoTime::now();
+    let delay = |st: &PmState, watched: bool, dirty: bool| st.monitor_next_delay_locked(&now, None, false, watched, dirty);
+    // Without netlink events, or after a change, the drift check is every 10 s.
+    let mut st = settled_state(&now);
+    st.managed.managed_runtime_drift_check_at = now.add(GoDuration::from_secs(-3));
+    assert_eq!(delay(&st, true, false), MONITOR_IDLE_MAX);
+    assert_eq!(delay(&st, false, false), GoDuration::from_secs(7));
+    assert_eq!(delay(&st, true, true), GoDuration::from_secs(7));
+    // A failed plugin reconcile is retried when its delay ends.
+    let mut st = settled_state(&now);
+    st.plugin_reconcile.plugin_reconcile_last_error = "plugin failed".into();
+    st.plugin_reconcile.plugin_reconcile_next_retry_at = now.add(GoDuration::from_secs(6));
+    assert_eq!(delay(&st, true, false), GoDuration::from_secs(6));
+    // A scheduled inventory recheck.
+    let mut st = settled_state(&now);
+    st.inventory.network_inventory_stable_recheck_at = now.add(GoDuration::from_secs(5));
+    assert_eq!(delay(&st, true, false), GoDuration::from_secs(5));
+    // A probation in progress is checked every 5 s.
+    let mut st = settled_state(&now);
+    st.plugin_reconcile.plugin_probation_idle = None;
+    assert_eq!(delay(&st, true, false), GoDuration::from_secs(5));
+    // Kernel stats refresh every 5 s while someone reads them.
+    let mut st = settled_state(&now);
+    st.kernel.kernel_rules.insert(1, true);
+    st.kernel_stats.kernel_stats_demand_at = now.clone();
+    st.kernel_stats.kernel_stats_at = now.add(GoDuration::from_secs(-2));
+    assert_eq!(st.monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), GoDuration::from_secs(3));
+    st.kernel_stats.kernel_stats_demand_at = now.add(-crate::procmgr::KERNEL_STATS_DEMAND_WINDOW - GoDuration::SECOND);
+    assert_eq!(st.monitor_next_delay_locked(&now, MAINTENANCE, false, true, false), GoDuration::from_secs(10), "no reader, no refresh");
+}
+
+#[test]
+fn a_monitor_wake_ends_the_wait() {
+    let wake = Arc::new(MonitorWake::default());
+    let seen = wake.generation();
+    let start = Instant::now();
+    assert_eq!(wake.wait_until(seen, start + Duration::from_millis(30)), seen, "no wake: the wait times out");
+    assert!(start.elapsed() >= Duration::from_millis(30));
+    let waker = wake.clone();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        waker.wake();
+    });
+    let start = Instant::now();
+    assert_ne!(wake.wait_until(seen, start + Duration::from_secs(10)), seen);
+    assert!(start.elapsed() < Duration::from_secs(5), "the wake did not end the wait");
+    thread.join().unwrap();
+    // A wake before the wait counts too.
+    let seen = wake.generation();
+    wake.wake();
+    assert_ne!(wake.wait_until(seen, Instant::now() + Duration::from_secs(10)), seen);
+}
+
 #[test]
 fn monitor_loop_ends_on_shutdown() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();

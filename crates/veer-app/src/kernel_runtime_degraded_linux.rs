@@ -4,22 +4,27 @@
 //! reason it reports, and when an idle engine may rebuild with fresh,
 //! larger maps.
 
+use veer_ebpf::Collection;
 use veer_gocompat::log;
-use veer_gocompat::time::GoTime;
+use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::kernel_capacity::{
-    desired_kernel_map_capacities_with_occupancy, kernel_egress_nat_auto_map_floors, normalize_kernel_flows_map_limit,
-    normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities,
+    desired_kernel_map_capacities_with_occupancy, kernel_egress_nat_auto_map_floors, kernel_ipv6_maps_wanted, normalize_kernel_flows_map_limit,
+    normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities, KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES,
 };
 use crate::kernel_runtime_linux::{
-    is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule, PreparedKernelRule, TcRuntimeState, KERNEL_FLOWS_MAP_NAME,
-    KERNEL_NAT_PORTS_MAP_NAME, KERNEL_RULES_MAP_NAME,
+    is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule, kernel_prepared_rules_include_ipv6, PreparedKernelRule, TcRuntimeState,
+    KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, KERNEL_RULES_MAP_NAME,
 };
+use crate::kernel_dualstack_maps_linux::KERNEL_FLOWS_MAP_NAME_V6;
 use crate::kernel_runtime_view_linux::{
-    count_kernel_runtime_flow_entries_exact, count_kernel_runtime_nat_entries_exact, kernel_runtime_map_refs_from_collection,
-    KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs,
+    count_kernel_runtime_flow_entries_exact, count_kernel_runtime_nat_entries_exact, kernel_collection_ipv6_maps_sized,
+    kernel_runtime_map_refs_from_collection, KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefs,
 };
-use crate::kernel_runtime_xdp_linux::XdpRuntimeState;
+use crate::kernel_runtime_xdp_linux::{
+    prepared_xdp_kernel_rules_include_ipv6, prepared_xdp_kernel_rules_need_nat_map, xdp_exact_nat_entries_for_preservation, PreparedXDPKernelRule,
+    XdpRuntimeState,
+};
 use crate::model::KernelEngineRuntimeView;
 
 /// Go `kernelRuntimeDegradedState`.
@@ -36,12 +41,25 @@ pub const KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART: &str = "hot_restart";
 /// Go `kernelRuntimeDegradedSourceLivePreserve`.
 pub const KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE: &str = "live_preserve";
 
+/// How long an engine waits after a rebuild that was only to grow its maps
+/// left them short. Such a rebuild loads every program again, and the
+/// monitor asks for one every 30 s while the engine is degraded and idle.
+pub const KERNEL_MAP_GROWTH_RETRY_DELAY: GoDuration = GoDuration::from_secs(600);
+
+/// Whether a rebuild to grow the maps still waits after one that fell
+/// short.
+pub fn kernel_map_growth_waits(retry_at: Option<&GoTime>, now: &GoTime) -> bool {
+    retry_at.is_some_and(|at| now.before(at))
+}
+
 impl XdpRuntimeState {
     /// Go `currentMapCapacitiesLocked`: the capacities of the loaded maps,
     /// else the recorded ones.
     pub fn current_map_capacities_locked(&self) -> KernelMapCapacities {
-        let mut capacities = KernelMapCapacities { rules: self.rules_map_capacity, flows: self.flows_map_capacity, nat_ports: self.nat_map_capacity };
+        let mut capacities =
+            KernelMapCapacities { rules: self.rules_map_capacity, flows: self.flows_map_capacity, nat_ports: self.nat_map_capacity, ipv6: true };
         let Some(coll) = self.coll.as_deref() else { return capacities };
+        capacities.ipv6 = kernel_collection_ipv6_maps_sized(coll).unwrap_or(true);
         if let Some(m) = coll.maps.get(KERNEL_RULES_MAP_NAME) {
             capacities.rules = m.max_entries() as i64;
         }
@@ -74,6 +92,93 @@ impl XdpRuntimeState {
         }
         kernel_runtime_can_grow_maps_when_idle(&actual, desired, &counts, include_nat)
     }
+
+    /// The entry counts a rebuild works from and whether it has NAT maps:
+    /// the NAT count is exact when the cache says none, and the NAT maps are
+    /// there for entries that need them and while NAT entries are left.
+    pub fn rebuild_counts_locked(&mut self, prepared: &[PreparedXDPKernelRule]) -> (KernelRuntimeMapCountSnapshot, bool) {
+        let mut counts = self.current_runtime_map_counts_locked(&GoTime::now());
+        if let Some(coll) = self.coll.clone() {
+            counts.nat_entries = xdp_exact_nat_entries_for_preservation(
+                &kernel_runtime_map_refs_from_collection(Some(&coll)),
+                counts.nat_entries,
+                "xdp dataplane reconcile",
+            );
+        }
+        let use_nat_maps = prepared_xdp_kernel_rules_need_nat_map(prepared) || counts.nat_entries > 0;
+        (counts, use_nat_maps)
+    }
+
+    /// The capacities the engine wants for these entries at this occupancy.
+    pub fn desired_map_capacities_locked(
+        &self,
+        prepared: &[PreparedXDPKernelRule],
+        counts: &KernelRuntimeMapCountSnapshot,
+        use_nat_maps: bool,
+    ) -> KernelMapCapacities {
+        let conf = &self.conf;
+        desired_kernel_map_capacities_with_occupancy(
+            conf.rules_map_limit,
+            conf.flows_map_limit,
+            conf.nat_map_limit,
+            prepared.len() as i64,
+            to_kernel_cap_count_snapshot(counts),
+            use_nat_maps,
+            normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
+            use_nat_maps && normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
+            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(prepared)),
+        )
+    }
+
+    /// Whether a rebuild of an unchanged entry set would now give the maps
+    /// the capacity the engine wants: placeholder IPv6 maps whose old bank
+    /// has drained, or flow and NAT maps below the wanted capacity with no
+    /// entry left in any bank. Not while an earlier such rebuild that fell
+    /// short is waited out. Not in Go.
+    pub fn map_growth_due_locked(&mut self, prepared: &[PreparedXDPKernelRule]) -> bool {
+        if kernel_map_growth_waits(self.map_growth_retry_at.as_ref(), &GoTime::now()) {
+            return false;
+        }
+        let actual = self.current_map_capacities_locked();
+        let ipv6_wanted = kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(prepared));
+        if kernel_runtime_ipv6_maps_growth_ready(self.coll.as_deref(), &actual, ipv6_wanted) {
+            return true;
+        }
+        // Nearly every engine has what an idle engine wants: no count then.
+        let idle =
+            self.desired_map_capacities_locked(prepared, &KernelRuntimeMapCountSnapshot::default(), prepared_xdp_kernel_rules_need_nat_map(prepared));
+        if !kernel_runtime_needs_map_growth(&actual, &idle, idle.nat_ports > 0) {
+            return false;
+        }
+        let (counts, use_nat_maps) = self.rebuild_counts_locked(prepared);
+        let desired = self.desired_map_capacities_locked(prepared, &counts, use_nat_maps);
+        self.should_prefer_fresh_map_growth_locked(&desired)
+    }
+
+    /// map_growth_due_locked for the reconcile that then rebuilds: the next
+    /// such rebuild waits from here on, whatever way this one ends, until
+    /// end_map_growth_rebuild_locked finds the maps grown.
+    pub fn begin_map_growth_rebuild_locked(&mut self, prepared: &[PreparedXDPKernelRule]) -> bool {
+        if !self.map_growth_due_locked(prepared) {
+            return false;
+        }
+        self.map_growth_retry_at = Some(GoTime::now().add(KERNEL_MAP_GROWTH_RETRY_DELAY));
+        true
+    }
+
+    /// After the rebuild that was only to grow the maps: the wait ends when
+    /// they have the wanted capacity and goes on when they are still short.
+    pub fn end_map_growth_rebuild_locked(&mut self, prepared: &[PreparedXDPKernelRule]) {
+        let retry_at = self.map_growth_retry_at.take();
+        if !self.map_growth_due_locked(prepared) {
+            return;
+        }
+        self.map_growth_retry_at = retry_at;
+        log::printf!(
+            "xdp dataplane reconcile: the rebuild left the maps below the wanted capacity; next attempt in {}",
+            KERNEL_MAP_GROWTH_RETRY_DELAY.go_string()
+        );
+    }
 }
 
 impl TcRuntimeState {
@@ -93,6 +198,78 @@ impl TcRuntimeState {
             );
         }
         kernel_runtime_can_grow_maps_when_idle(&actual, desired, &counts, true)
+    }
+
+    /// The capacities the engine wants for these entries at this occupancy:
+    /// the configured limits with the egress NAT floors.
+    pub fn desired_map_capacities_locked(&self, prepared: &[PreparedKernelRule], counts: &KernelRuntimeMapCountSnapshot) -> KernelMapCapacities {
+        let conf = &self.conf;
+        let (rules_map_limit, flows_map_limit, nat_map_limit) = tc_kernel_runtime_configured_map_limits(
+            conf.rules_map_limit,
+            conf.flows_map_limit,
+            conf.nat_map_limit,
+            prepared_kernel_rules_need_egress_nat_auto_map_floors(prepared),
+        );
+        desired_kernel_map_capacities_with_occupancy(
+            rules_map_limit,
+            flows_map_limit,
+            nat_map_limit,
+            prepared.len() as i64,
+            to_kernel_cap_count_snapshot(counts),
+            true,
+            normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
+            normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
+            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(prepared)),
+        )
+    }
+
+    /// Whether a rebuild of an unchanged entry set would now give the maps
+    /// the capacity the engine wants: placeholder IPv6 maps whose old bank
+    /// has drained, or flow and NAT maps below the wanted capacity with no
+    /// entry left in any bank. Not while an earlier such rebuild that fell
+    /// short is waited out. Not in Go.
+    pub fn map_growth_due_locked(&mut self, prepared: &[PreparedKernelRule]) -> bool {
+        if kernel_map_growth_waits(self.map_growth_retry_at.as_ref(), &GoTime::now()) {
+            return false;
+        }
+        let actual = self.current_map_capacities_locked();
+        let ipv6_wanted = kernel_ipv6_maps_wanted(self.conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(prepared));
+        if kernel_runtime_ipv6_maps_growth_ready(self.coll.as_deref(), &actual, ipv6_wanted) {
+            return true;
+        }
+        // Nearly every engine has what an idle engine wants: no count then.
+        let idle = self.desired_map_capacities_locked(prepared, &KernelRuntimeMapCountSnapshot::default());
+        if !kernel_runtime_needs_map_growth(&actual, &idle, true) {
+            return false;
+        }
+        let counts = self.current_runtime_map_counts_locked(&GoTime::now());
+        let desired = self.desired_map_capacities_locked(prepared, &counts);
+        self.should_prefer_fresh_map_growth_locked(&desired)
+    }
+
+    /// map_growth_due_locked for the reconcile that then rebuilds: the next
+    /// such rebuild waits from here on, whatever way this one ends, until
+    /// end_map_growth_rebuild_locked finds the maps grown.
+    pub fn begin_map_growth_rebuild_locked(&mut self, prepared: &[PreparedKernelRule]) -> bool {
+        if !self.map_growth_due_locked(prepared) {
+            return false;
+        }
+        self.map_growth_retry_at = Some(GoTime::now().add(KERNEL_MAP_GROWTH_RETRY_DELAY));
+        true
+    }
+
+    /// After the rebuild that was only to grow the maps: the wait ends when
+    /// they have the wanted capacity and goes on when they are still short.
+    pub fn end_map_growth_rebuild_locked(&mut self, prepared: &[PreparedKernelRule]) {
+        let retry_at = self.map_growth_retry_at.take();
+        if !self.map_growth_due_locked(prepared) {
+            return;
+        }
+        self.map_growth_retry_at = retry_at;
+        log::printf!(
+            "kernel dataplane reconcile: the rebuild left the maps below the wanted capacity; next attempt in {}",
+            KERNEL_MAP_GROWTH_RETRY_DELAY.go_string()
+        );
     }
 }
 
@@ -114,7 +291,8 @@ pub fn tc_kernel_runtime_configured_map_limits(
     (rules_configured_limit, flows_configured_limit, nat_configured_limit)
 }
 
-/// Go `tcKernelRuntimeDegradedState`.
+/// Go `tcKernelRuntimeDegradedState`. `ipv6_maps`: the engine wants its
+/// IPv6 maps sized (crate::kernel_capacity::kernel_ipv6_maps_wanted).
 #[allow(clippy::too_many_arguments)]
 pub fn tc_kernel_runtime_degraded_state(
     prepared_entries: i64,
@@ -124,8 +302,16 @@ pub fn tc_kernel_runtime_degraded_state(
     flows_configured_limit: i64,
     nat_configured_limit: i64,
     use_egress_nat_auto_floors: bool,
+    ipv6_maps: bool,
     source: &str,
 ) -> KernelRuntimeDegradedState {
+    // A map grows with its entries only when no limit is configured, as in
+    // the reconcile (desired_map_capacities_locked). Go also let a
+    // configured limit grow whenever the egress NAT floors were in use, so
+    // an engine with configured limits, egress NAT and live flows showed
+    // as degraded against a capacity no rebuild would give it.
+    let adaptive_flows = normalize_kernel_flows_map_limit(flows_configured_limit) == 0;
+    let adaptive_nat = normalize_kernel_nat_map_limit(nat_configured_limit) == 0;
     let (rules_configured_limit, flows_configured_limit, nat_configured_limit) =
         tc_kernel_runtime_configured_map_limits(rules_configured_limit, flows_configured_limit, nat_configured_limit, use_egress_nat_auto_floors);
     let desired = desired_kernel_map_capacities_with_occupancy(
@@ -135,8 +321,9 @@ pub fn tc_kernel_runtime_degraded_state(
         prepared_entries,
         to_kernel_cap_count_snapshot(counts),
         true,
-        normalize_kernel_flows_map_limit(flows_configured_limit) == 0 || use_egress_nat_auto_floors,
-        normalize_kernel_nat_map_limit(nat_configured_limit) == 0 || use_egress_nat_auto_floors,
+        adaptive_flows,
+        adaptive_nat,
+        ipv6_maps,
     );
     build_kernel_runtime_degraded_state(prepared_entries, actual, &desired, true, source)
 }
@@ -151,6 +338,7 @@ pub fn xdp_kernel_runtime_degraded_state(
     flows_configured_limit: i64,
     nat_configured_limit: i64,
     include_nat: bool,
+    ipv6_maps: bool,
     source: &str,
 ) -> KernelRuntimeDegradedState {
     let desired = desired_kernel_map_capacities_with_occupancy(
@@ -162,6 +350,7 @@ pub fn xdp_kernel_runtime_degraded_state(
         include_nat,
         normalize_kernel_flows_map_limit(flows_configured_limit) == 0,
         include_nat && normalize_kernel_nat_map_limit(nat_configured_limit) == 0,
+        ipv6_maps,
     );
     build_kernel_runtime_degraded_state(prepared_entries, actual, &desired, include_nat, source)
 }
@@ -193,16 +382,41 @@ pub fn build_kernel_runtime_degraded_state(
     KernelRuntimeDegradedState { active: true, reason: format!("degraded: {}; {suffix}", parts.join(", ")) }
 }
 
-/// Go `kernelRuntimeMapGrowthDetails`.
+/// Go `kernelRuntimeMapGrowthDetails`, and the IPv6 maps that are still
+/// placeholders while IPv6 rules need them (not in Go).
 pub fn kernel_runtime_map_growth_details(actual: &KernelMapCapacities, desired: &KernelMapCapacities, include_nat: bool) -> Vec<String> {
-    let mut parts = Vec::with_capacity(2);
+    let mut parts = Vec::with_capacity(3);
     if actual.flows > 0 && desired.flows > actual.flows {
         parts.push(format!("{KERNEL_FLOWS_MAP_NAME} capacity={} below desired={}", actual.flows, desired.flows));
     }
     if include_nat && actual.nat_ports > 0 && desired.nat_ports > actual.nat_ports {
         parts.push(format!("{KERNEL_NAT_PORTS_MAP_NAME} capacity={} below desired={}", actual.nat_ports, desired.nat_ports));
     }
+    if kernel_runtime_ipv6_maps_need_growth(actual, desired) {
+        parts.push(format!("{KERNEL_FLOWS_MAP_NAME_V6} capacity={KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES} below desired={}", desired.flows));
+    }
     parts
+}
+
+/// The engine runs with IPv6 placeholders while it wants its IPv6 maps
+/// sized (unknown capacities never need growth).
+pub fn kernel_runtime_ipv6_maps_need_growth(actual: &KernelMapCapacities, desired: &KernelMapCapacities) -> bool {
+    actual.flows > 0 && desired.ipv6 && !actual.ipv6
+}
+
+/// The engine wants sized IPv6 maps, runs with placeholders it kept while
+/// its old IPv6 bank held flows, and that bank holds none now: a rebuild
+/// sizes the IPv6 maps, whatever the IPv4 banks hold (the old bank is what
+/// the rebuild itself looks at). A bank that cannot be read is not ready.
+pub fn kernel_runtime_ipv6_maps_growth_ready(coll: Option<&Collection>, actual: &KernelMapCapacities, ipv6_wanted: bool) -> bool {
+    let Some(coll) = coll else { return false };
+    if !ipv6_wanted || actual.flows <= 0 || actual.ipv6 {
+        return false;
+    }
+    match kernel_runtime_map_refs_from_collection(Some(coll)).flows_old_v6 {
+        None => true,
+        Some(old) => matches!(old.next_key_bytes(None), Ok(None)),
+    }
 }
 
 /// Go `kernelRuntimeNeedsMapGrowth`.
@@ -219,13 +433,15 @@ pub fn kernel_runtime_can_grow_maps_when_idle(
 ) -> bool {
     let flows_need_growth = actual.flows > 0 && desired.flows > actual.flows;
     let nat_need_growth = include_nat && actual.nat_ports > 0 && desired.nat_ports > actual.nat_ports;
-    if !flows_need_growth && !nat_need_growth {
+    // Fresh IPv6 maps come with fresh IPv4 maps: only when both are empty.
+    let ipv6_need_growth = kernel_runtime_ipv6_maps_need_growth(actual, desired);
+    if !flows_need_growth && !nat_need_growth && !ipv6_need_growth {
         return false;
     }
-    if flows_need_growth && counts.flows_entries > 0 {
+    if (flows_need_growth || ipv6_need_growth) && counts.flows_entries > 0 {
         return false;
     }
-    if nat_need_growth && counts.nat_entries > 0 {
+    if (nat_need_growth || (ipv6_need_growth && include_nat)) && counts.nat_entries > 0 {
         return false;
     }
     true
@@ -256,8 +472,13 @@ pub fn kernel_runtime_counts_for_idle_growth_decision(
 
 /// Go `kernelRuntimeIdleDegradedRebuildReason`.
 pub fn kernel_runtime_idle_degraded_rebuild_reason(view: &KernelEngineRuntimeView) -> String {
-    if !view.degraded || !view.loaded || view.active_entries <= 0 || view.pressure_active {
+    if !view.degraded || !view.loaded || view.active_entries <= 0 || view.pressure_active || view.map_growth_backoff {
         return String::new();
+    }
+    // Sized IPv6 maps do not wait for the IPv4 banks: the rebuild keeps
+    // those (not in Go).
+    if view.ipv6_maps_growth_ready {
+        return format!("{} degraded runtime's old IPv6 bank is empty and its IPv6 maps can be sized", view.name);
     }
     if view.flows_map_entries > 0 || view.nat_map_entries > 0 {
         return String::new();

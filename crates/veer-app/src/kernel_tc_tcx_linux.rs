@@ -347,6 +347,7 @@ mod tests {
             prog: Some(prog),
             reply: false,
             attach: 0,
+            nptv6: false,
         }
     }
 

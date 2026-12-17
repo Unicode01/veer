@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use veer_sys::goip::{self, IpNet};
 
-pub use veer_netservice::{DHCPv4Config, DHCPv4Reservation, DHCPv4RuntimeState, MAX_DHCPV4_POOL_ADDRESSES};
+pub use veer_netservice::{DHCPv4Config, DHCPv4LeaseRecord, DHCPv4Reservation, DHCPv4RuntimeState, MAX_DHCPV4_POOL_ADDRESSES};
 
 use crate::reservation_ipv4::{normalize_managed_network_ipv4_cidr, normalize_managed_network_ipv4_gateway, normalize_managed_network_ipv4_literal, normalize_managed_network_ipv4_pool, Subnet};
 use crate::types::{normalize_managed_network, ManagedNetwork, ManagedNetworkReservation};
@@ -21,6 +21,13 @@ pub trait Runtime: Send + Sync {
     fn reconcile(&self, items: &[ManagedNetwork], reservations: &[ManagedNetworkReservation]) -> Result<()>;
     fn snapshot_status(&self) -> HashMap<i64, RuntimeStatus>;
     fn close(&self) -> Result<()>;
+    /// The ACKed, unexpired DHCPv4 leases of every bridge. Not in Go.
+    fn dhcpv4_leases(&self) -> Vec<DHCPv4LeaseRecord>;
+    /// Saved DHCPv4 leases, each bridge's loaded into its server when the
+    /// server is created. Not in Go.
+    fn restore_dhcpv4_leases(&self, records: Vec<DHCPv4LeaseRecord>);
+    /// The DHCPv4 configs the last reconcile applied, by bridge. Not in Go.
+    fn dhcpv4_configs(&self) -> Vec<DHCPv4Config>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +61,10 @@ pub trait NetOps: Send + Sync {
     fn ensure_managed_network_dhcpv4(&self, config: &DHCPv4Config) -> Result<()>;
     fn delete_managed_network_dhcpv4(&self, bridge: &str) -> Result<()>;
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, DHCPv4RuntimeState>;
+    /// The ACKed, unexpired leases of every DHCPv4 server. Not in Go.
+    fn snapshot_managed_network_dhcpv4_leases(&self) -> Vec<DHCPv4LeaseRecord>;
+    /// Saved leases for servers created later. Not in Go.
+    fn restore_managed_network_dhcpv4_leases(&self, records: Vec<DHCPv4LeaseRecord>);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -447,6 +458,18 @@ impl Runtime for IPv4Runtime {
         errs.sort();
         Err(anyhow!("{}", errs.join("; ")))
     }
+
+    fn dhcpv4_leases(&self) -> Vec<DHCPv4LeaseRecord> {
+        self.ops.snapshot_managed_network_dhcpv4_leases()
+    }
+
+    fn restore_dhcpv4_leases(&self, records: Vec<DHCPv4LeaseRecord>) {
+        self.ops.restore_managed_network_dhcpv4_leases(records);
+    }
+
+    fn dhcpv4_configs(&self) -> Vec<DHCPv4Config> {
+        self.mu.lock().unwrap_or_else(|e| e.into_inner()).dhcpv4.values().cloned().collect()
+    }
 }
 
 fn build_managed_network_dhcpv4_reservations(items: &[ManagedNetworkReservation]) -> Vec<DHCPv4Reservation> {
@@ -465,8 +488,9 @@ fn build_managed_network_dhcpv4_reservations(items: &[ManagedNetworkReservation]
     out
 }
 
-/// Go `normalizeManagedNetworkIPv4DNSServers`: split on `, ; \n \r \t` and
-/// space, IPv4 only, deduplicated, at most 8, sorted as strings.
+/// Split on `, ; \n \r \t` and space, IPv4 only, deduplicated, at most 8,
+/// in the order given: clients ask the first server first, so the order is
+/// the caller's to choose (the Go daemon sorted them as strings).
 pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<Vec<String>> {
     let value = value.trim();
     if value.is_empty() {
@@ -489,7 +513,6 @@ pub(crate) fn normalize_managed_network_ipv4_dns_servers(value: &str) -> Result<
             return Err(anyhow!("ipv4_dns_servers cannot contain more than {} addresses", MANAGED_NETWORK_MAX_IPV4_DNS_SERVERS));
         }
     }
-    out.sort();
     Ok(out)
 }
 

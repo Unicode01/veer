@@ -17,6 +17,8 @@ use crate::plugin_control_net::{
     PluginControlNetVLANResult, PluginControlNetVRFRequest, PluginControlNetVRFResult, PluginControlNetVethRequest, PluginControlNetVethResult,
 };
 
+use crate::plugin_control_net_qdisc::{PluginControlNetQdiscAdmin, PluginControlNetQdiscInfo, PluginControlNetQdiscRequest};
+
 const UNSUPPORTED: &str = "net.admin is supported only on linux";
 
 /// Go `newPluginControlNetAdmin`.
@@ -169,6 +171,24 @@ impl PluginControlNetAdmin for UnsupportedPluginControlNetAdmin {
     fn read_admin(&self) -> Option<&dyn PluginControlNetReadAdmin> {
         Some(self)
     }
+
+    fn qdisc_admin(&self) -> Option<&dyn PluginControlNetQdiscAdmin> {
+        Some(self)
+    }
+}
+
+impl PluginControlNetQdiscAdmin for UnsupportedPluginControlNetAdmin {
+    fn qdisc_list(&self, _interface: &str) -> Result<Vec<PluginControlNetQdiscInfo>> {
+        Err(anyhow!(UNSUPPORTED))
+    }
+
+    fn qdisc_replace(&self, _req: &PluginControlNetQdiscRequest) -> Result<()> {
+        Err(anyhow!(UNSUPPORTED))
+    }
+
+    fn qdisc_delete(&self, _interface: &str, _handle: u32) -> Result<bool> {
+        Err(anyhow!(UNSUPPORTED))
+    }
 }
 
 impl PluginControlNetReadAdmin for UnsupportedPluginControlNetAdmin {
@@ -191,6 +211,10 @@ mod tests {
         assert_eq!(format!("{:#}", admin.link_get("eth0").unwrap_err()), UNSUPPORTED);
         assert_eq!(format!("{:#}", admin.route_restore(&[]).unwrap_err()), UNSUPPORTED);
         assert_eq!(format!("{:#}", admin.read_admin().unwrap().bridge_fdb_list(&PluginControlNetReadRequest::default()).unwrap_err()), UNSUPPORTED);
+        let qdisc = admin.qdisc_admin().unwrap();
+        assert_eq!(format!("{:#}", qdisc.qdisc_list("").unwrap_err()), UNSUPPORTED);
+        assert_eq!(format!("{:#}", qdisc.qdisc_replace(&PluginControlNetQdiscRequest::default()).unwrap_err()), UNSUPPORTED);
+        assert_eq!(format!("{:#}", qdisc.qdisc_delete("eth0", 0x8001_0000).unwrap_err()), UNSUPPORTED);
         assert!(!admin.worker_can_replace());
         assert!(admin.namespace_runner().is_none() && admin.network_provider().is_none());
     }

@@ -37,17 +37,41 @@ pub const API_PLAIN_REFUSAL_LOG_GAP: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct ApiServer {
     server: Server,
+    /// The local API socket (crate::api_local), when it started.
+    local: Option<Server>,
 }
 
 impl ApiServer {
-    /// Go `Shutdown(ctx)` with the context's deadline.
+    /// Go `Shutdown(ctx)` with the context's deadline; the local socket
+    /// shuts down with it.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), String> {
-        self.server.shutdown(timeout).await
+        let local = async {
+            match &self.local {
+                Some(local) => local.shutdown(timeout).await,
+                None => Ok(()),
+            }
+        };
+        let (tcp, local) = tokio::join!(self.server.shutdown(timeout), local);
+        tcp.and(local)
     }
 
     /// Go `Close`.
     pub fn close(&self) {
         self.server.close();
+        if let Some(local) = &self.local {
+            local.close();
+        }
+    }
+
+    /// Adds the local API socket's server.
+    pub fn with_local(mut self, local: Option<Server>) -> ApiServer {
+        self.local = local;
+        self
+    }
+
+    /// Whether the local API socket is served.
+    pub fn serves_local(&self) -> bool {
+        self.local.is_some()
     }
 
     pub fn local_addr(&self) -> std::net::SocketAddr {
@@ -89,7 +113,7 @@ pub fn serve_api_listener(
         }
     };
     let server = Server::serve(listener, cfg)?;
-    Ok(ApiServer { server })
+    Ok(ApiServer { server, local: None })
 }
 
 type LocalOverride = Arc<dyn Fn(&Request) -> bool + Send + Sync>;

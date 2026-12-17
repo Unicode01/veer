@@ -1,0 +1,781 @@
+//! Comprehensive unit tests for `plugins/multiwan` (v28 `net.icmp.ping`,
+//! v33 IPv6 `route`, v34 IPv6 `nptv6` + `wan_core` `pd_prefix` tracking).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use veer_plugin::js;
+use veer_plugin::testing::{FakeHost, Harness};
+use veer_plugin::{json, MsgKind, Outcome, Value};
+
+use crate::compile::{
+    allocate_ring_counts, build_weighted_ring, compile, encode_choice_v1, encode_lpm_v4_key, encode_lpm_v6_key,
+    encode_mac_key, u32_le_hex, LanLink, ResolvedWan, CHOICE_DIRECT, CHOICE_EGRESS, CONFIG_MAP, HOOK,
+    OBJECT, RING_MAP,
+};
+use crate::config::{
+    normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan, parse_ipv4_cidr, parse_ipv6_cidr,
+    parse_tcp_target, validate_nptv6_pair, EGRESS_BLACKHOLE, RING_SLOTS,
+};
+use crate::probe::{ProbeOutcome, WanHealth};
+use crate::MultiWanPlugin;
+
+#[derive(Default)]
+struct MockEbpf {
+    loaded: bool,
+    maps: BTreeMap<(String, String), BTreeMap<String, String>>,
+    evictions: Vec<Value>,
+    dispatched: Vec<(String, String, Value)>,
+}
+
+fn setup_harness(links: Value, ebpf: Arc<Mutex<MockEbpf>>) -> (Arc<FakeHost>, Harness<MultiWanPlugin>) {
+    let fake = FakeHost::new();
+
+    let links_clone = links.clone();
+    fake.adapter("net.link.list", move |_| Ok(links_clone.clone()));
+    let links_get = links.clone();
+    fake.adapter("net.link.get", move |args| {
+        let name = args
+            .first()
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for item in js::array(&links_get) {
+            if item.get("name").and_then(Value::as_str) == Some(name) {
+                return Ok(item);
+            }
+        }
+        Err(format!("link {name} not found"))
+    });
+    fake.adapter("plugins.services.resolve", |_| {
+        Ok(json!({"provider": "wan_core", "service": {"id": "wan.adapter", "resources": ["profiles", "sessions", "status"]}}))
+    });
+    fake.adapter("plugins.resources.list", |_| Ok(json!([])));
+    fake.adapter("dataplane.egressTargets.list", |_| {
+        Ok(json!([
+            {"plugin_id": "multiwan", "egress_id": 63001, "out_interface": "eth0", "state": "running", "bytes": 123456},
+            {"plugin_id": "multiwan", "egress_id": 63002, "out_interface": "eth1", "state": "running", "bytes": 45678}
+        ]))
+    });
+
+    let e_scan = ebpf.clone();
+    fake.adapter("ebpf.mapScan", move |args| {
+        let st = e_scan.lock().unwrap();
+        if !st.loaded {
+            return Err("object not loaded".to_string());
+        }
+        let obj = args.first().and_then(Value::as_str).unwrap_or("").to_string();
+        let map = args.get(1).and_then(Value::as_str).unwrap_or("").to_string();
+        let entries: Vec<Value> = st
+            .maps
+            .get(&(obj, map))
+            .map(|m| m.iter().map(|(k, v)| json!({"key": k, "value": v})).collect())
+            .unwrap_or_default();
+        Ok(json!({"entries": entries, "cursor": "", "done": true}))
+    });
+
+    let e_get = ebpf.clone();
+    fake.adapter("ebpf.mapGet", move |args| {
+        let st = e_get.lock().unwrap();
+        if !st.loaded {
+            return Err("object not loaded".to_string());
+        }
+        let obj = args.first().and_then(Value::as_str).unwrap_or("").to_string();
+        let map = args.get(1).and_then(Value::as_str).unwrap_or("").to_string();
+        let key = args.get(2).and_then(Value::as_str).unwrap_or("").to_lowercase();
+        Ok(st
+            .maps
+            .get(&(obj, map))
+            .and_then(|m| m.get(&key))
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null))
+    });
+
+    let e_tx = ebpf.clone();
+    fake.adapter("ebpf.mapTransaction", move |args| {
+        let mut st = e_tx.lock().unwrap();
+        if !st.loaded {
+            return Err("object not loaded".to_string());
+        }
+        let ops = args
+            .first()
+            .and_then(|v| v.get("operations"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for op in ops {
+            let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+            let obj = op.get("object").and_then(Value::as_str).unwrap_or("").to_string();
+            let map = op.get("map").and_then(Value::as_str).unwrap_or("").to_string();
+            let key = op.get("key").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let entry = st.maps.entry((obj, map)).or_default();
+            if kind == "put" {
+                let val = op.get("value").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                entry.insert(key, val);
+            } else if kind == "delete" {
+                entry.remove(&key);
+            }
+        }
+        Ok(json!({"ok": true}))
+    });
+
+    let e_evict = ebpf.clone();
+    fake.adapter("dataplane.flows.evict", move |args| {
+        e_evict
+            .lock()
+            .unwrap()
+            .evictions
+            .push(args.first().cloned().unwrap_or(Value::Null));
+        Ok(json!({"evicted": 1}))
+    });
+
+    let e_disp = ebpf.clone();
+    fake.adapter("worker.dispatch", move |args| {
+        let name = args.first().and_then(Value::as_str).unwrap_or("").to_string();
+        let handler = args.get(1).and_then(Value::as_str).unwrap_or("").to_string();
+        let payload = args.get(2).cloned().unwrap_or(Value::Null);
+        e_disp.lock().unwrap().dispatched.push((name, handler, payload));
+        Ok(json!({"queued": true}))
+    });
+
+    let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json");
+    let harness = Harness::load(manifest_path, fake.clone());
+    (fake, harness)
+}
+
+fn default_links() -> Value {
+    json!([
+        {"name": "lo", "index": 1, "kind": "loopback", "up": true},
+        {"name": "eth0", "index": 2, "kind": "device", "up": true},
+        {"name": "eth1", "index": 3, "kind": "device", "up": true},
+        {"name": "eth2", "index": 4, "kind": "device", "up": true},
+        {"name": "br-lan", "index": 10, "kind": "bridge", "up": true, "mac": "02:aa:bb:cc:dd:ee"},
+        {"name": "lan1", "index": 11, "kind": "device", "up": true, "master_index": 10},
+        {"name": "lan2", "index": 12, "kind": "device", "up": true, "master_index": 10}
+    ])
+}
+
+#[test]
+fn config_validation_rejects_invalid_inputs_and_normalizes_ipv4_ipv6() {
+    assert!(normalize_settings(&json!({"enabled": true, "lan_interfaces": []})).is_err());
+    assert!(normalize_settings(&json!({"sticky_mode": "random"})).is_err());
+    assert!(normalize_settings(&json!({"fail_policy": "drop"})).is_err());
+    assert!(normalize_settings(&json!({"probe_interval_seconds": 2})).is_err());
+    assert!(normalize_settings(&json!({"ipv6_lan_prefix": "auto"})).is_err());
+    assert!(normalize_settings(&json!({"ipv6_lan_prefix": "2001:db8::/80"})).is_err());
+    assert!(normalize_settings(&json!({"unknown_key": 1})).is_err());
+
+    let ok_settings = normalize_settings(&json!({
+        "enabled": true,
+        "lan_interfaces": ["br-lan", "br-lan"],
+        "ipv6_lan_prefix": "2001:db8:1::1234/64",
+        "sticky_mode": "src_ip",
+        "probe_rise": 2,
+        "probe_fall": 3
+    }))
+    .unwrap();
+    assert_eq!(ok_settings["lan_interfaces"], json!(["br-lan"]));
+    assert_eq!(ok_settings["ipv6_lan_prefix"], json!("2001:db8:1::/64"));
+
+    // NPTv6 prefix validation rules (SDK v34)
+    assert!(normalize_nptv6_prefix("auto", false, "prefix").is_err());
+    assert_eq!(
+        validate_nptv6_pair("2001:db8:1::/64", "2001:db8:aa00::/56").unwrap(),
+        ("2001:db8:1::/64".to_string(), "2001:db8:aa00::/56".to_string())
+    );
+    // Line prefix longer than LAN prefix rejected
+    assert!(validate_nptv6_pair("2001:db8:1::/48", "2001:db8:aa00::/56").is_err());
+    // Line prefix containing LAN prefix rejected (2001:db8:aa00:0001::/64 lies inside 2001:db8:aa00::/56)
+    assert!(validate_nptv6_pair("2001:db8:aa00:0001::/64", "2001:db8:aa00::/56").is_err());
+
+    // WAN validation & slot conflict
+    let mut used = BTreeSet::new();
+    let w1 = normalize_wan(
+        "wan1",
+        &json!({
+            "interface": "eth0",
+            "slot": 1,
+            "weight": 30,
+            "tier": 1,
+            "ipv6_mode": "route",
+            "probe_mode": "ping",
+            "probe_targets": ["223.5.5.5", "2001:4860:4860::8888"]
+        }),
+        &used,
+        None,
+    )
+    .unwrap();
+    assert_eq!(w1["slot"], json!(1));
+    assert_eq!(w1["ipv6_mode"], json!("route"));
+    used.insert(1);
+    assert!(normalize_wan(
+        "wan2",
+        &json!({"interface": "eth1", "slot": 1, "probe_mode": "link"}),
+        &used,
+        None
+    )
+    .is_err());
+    // NPTv6 without explicit ipv6_prefix AND without wan_id rejected
+    assert!(normalize_wan(
+        "wan2",
+        &json!({"interface": "eth1", "slot": 2, "ipv6_mode": "nptv6", "probe_mode": "link"}),
+        &used,
+        None
+    )
+    .is_err());
+    // NPTv6 with "auto" rejected explicitly
+    assert!(normalize_wan(
+        "wan2",
+        &json!({"interface": "eth1", "slot": 2, "ipv6_mode": "nptv6", "ipv6_prefix": "auto", "probe_mode": "link"}),
+        &used,
+        None
+    )
+    .is_err());
+    // NPTv6 tracking wan_core pd_prefix via wan_id is allowed with empty ipv6_prefix
+    let w_npt = normalize_wan(
+        "wan2",
+        &json!({"interface": "eth1", "wan_id": "isp2", "slot": 2, "ipv6_mode": "nptv6", "probe_mode": "link"}),
+        &used,
+        None,
+    )
+    .unwrap();
+    assert_eq!(w_npt["ipv6_mode"], json!("nptv6"));
+    assert_eq!(w_npt["ipv6_prefix"], json!(""));
+
+    // CIDR & TCP parsing (IPv4 + IPv6)
+    assert_eq!(parse_ipv4_cidr("192.168.1.55/24").unwrap().text, "192.168.1.0/24");
+    assert_eq!(parse_ipv6_cidr("2001:db8:1::99/64").unwrap().text, "2001:db8:1::/64");
+    assert_eq!(parse_tcp_target("[2606:4700:4700::1111]:443", 80).unwrap().port, 443);
+
+    // Policy rules accept IPv4 and IPv6 CIDRs
+    let known: BTreeSet<String> = ["wan1".to_string(), "wan2".to_string()].into_iter().collect();
+    let r_v6 = normalize_rule(
+        "r_v6",
+        &json!({"match_type": "dest_cidr", "match_value": "2606:4700::1/32", "action": "wan", "target_wan": "wan2"}),
+        &known,
+    )
+    .unwrap();
+    assert_eq!(r_v6["match_value"], json!("2606:4700::/32"));
+}
+
+#[test]
+fn weighted_ring_exact_quotas_and_minimal_churn_on_failover() {
+    let counts = allocate_ring_counts(&[(63001, 75), (63002, 25)]);
+    assert_eq!(counts, vec![(63001, 192), (63002, 64)]);
+
+    let ring_both = build_weighted_ring(&[(63001, 75), (63002, 25)], 0, None);
+    assert_eq!(ring_both.iter().filter(|&&id| id == 63001).count(), 192);
+    assert_eq!(ring_both.iter().filter(|&&id| id == 63002).count(), 64);
+
+    let ring_after = build_weighted_ring(&[(63001, 75), (63003, 25)], 0, Some(&ring_both));
+    assert_eq!(ring_after.iter().filter(|&&id| id == 63001).count(), 192);
+    assert_eq!(ring_after.iter().filter(|&&id| id == 63003).count(), 64);
+    for (i, &old_id) in ring_both.iter().enumerate() {
+        if old_id == 63001 {
+            assert_eq!(ring_after[i], 63001, "healthy WAN1 slot {i} shifted unnecessarily");
+        }
+    }
+
+    let ring_bh = build_weighted_ring(&[], EGRESS_BLACKHOLE as u32, Some(&ring_both));
+    assert!(ring_bh.iter().all(|&id| id == EGRESS_BLACKHOLE as u32));
+}
+
+#[test]
+fn health_hysteresis_rise_fall_and_ewma_latency() {
+    let mut h = WanHealth::default();
+    assert!(h.effective_healthy(true));
+    assert!(!h.effective_healthy(false));
+
+    let fail_out = ProbeOutcome {
+        ok: false,
+        rtt_ms: None,
+        target: "1.1.1.1".to_string(),
+        reason: "timeout".to_string(),
+        error: "icmp echo timeout".to_string(),
+        checked_at: 1000,
+    };
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None);
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), None);
+    assert_eq!(h.apply_outcome(&fail_out, 2, 3), Some(("unknown".to_string(), "down".to_string())));
+    assert!(!h.effective_healthy(true));
+
+    let ok_1 = ProbeOutcome {
+        ok: true,
+        rtt_ms: Some(20),
+        target: "1.1.1.1".to_string(),
+        reason: "ok".to_string(),
+        error: String::new(),
+        checked_at: 2000,
+    };
+    assert_eq!(h.apply_outcome(&ok_1, 2, 3), None);
+    assert!(!h.effective_healthy(true));
+
+    let ok_2 = ProbeOutcome { rtt_ms: Some(30), checked_at: 3000, ..ok_1 };
+    assert_eq!(h.apply_outcome(&ok_2, 2, 3), Some(("down".to_string(), "up".to_string())));
+    assert!(h.effective_healthy(true));
+    assert_eq!(h.ewma_rtt_ms, Some(23.0));
+}
+
+#[test]
+fn compile_bridge_ports_ipv4_ipv6_policy_rules_and_egress_ipv6_modes() {
+    let settings = normalize_settings(&json!({
+        "enabled": true,
+        "lan_interfaces": ["br-lan"],
+        "ipv6_lan_prefix": "2001:db8:1::/64",
+        "sticky_mode": "src_ip"
+    }))
+    .unwrap();
+
+    let w1 = ResolvedWan {
+        key: "wan1".to_string(),
+        name: "Primary".to_string(),
+        enabled: true,
+        interface: "eth0".to_string(),
+        source_ip: String::new(),
+        slot: 1,
+        egress_id: 63001,
+        weight: 30,
+        tier: 1,
+        healthy: true,
+        ipv6_mode: "route".to_string(),
+        ipv6_lan_prefix: "2001:db8:1::/64".to_string(),
+        ipv6_prefix: String::new(),
+        pd_prefix: String::new(),
+        remark: String::new(),
+    };
+    let w2 = ResolvedWan {
+        key: "wan2".to_string(),
+        name: "Secondary".to_string(),
+        enabled: true,
+        interface: "eth1".to_string(),
+        source_ip: String::new(),
+        slot: 2,
+        egress_id: 63002,
+        weight: 10,
+        tier: 1,
+        healthy: true,
+        ipv6_mode: "nptv6".to_string(),
+        ipv6_lan_prefix: "2001:db8:1::/64".to_string(),
+        ipv6_prefix: "2001:db8:aa00::/56".to_string(),
+        pd_prefix: "2001:db8:aa00::/56".to_string(),
+        remark: String::new(),
+    };
+
+    let known: BTreeSet<String> = ["wan1", "wan2"].into_iter().map(String::from).collect();
+    let rules = vec![
+        (
+            "r_dst4".to_string(),
+            normalize_rule(
+                "r_dst4",
+                &json!({"match_type": "dest_cidr", "match_value": "10.0.0.0/8", "action": "direct"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+        (
+            "r_dst6".to_string(),
+            normalize_rule(
+                "r_dst6",
+                &json!({"match_type": "dest_cidr", "match_value": "2606:4700::/32", "action": "wan", "target_wan": "wan2"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+        (
+            "r_src6".to_string(),
+            normalize_rule(
+                "r_src6",
+                &json!({"match_type": "source_cidr", "match_value": "2001:db8:1::50/128", "action": "wan", "target_wan": "wan1"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+        (
+            "r_mac".to_string(),
+            normalize_rule(
+                "r_mac",
+                &json!({"match_type": "mac", "match_value": "aa:bb:cc:dd:ee:02", "action": "wan", "target_wan": "wan2", "fallback": "blackhole"}),
+                &known,
+            )
+            .unwrap(),
+        ),
+    ];
+
+    let lookup = |name: &str| -> Option<LanLink> {
+        if name == "br-lan" {
+            Some(LanLink {
+                ifindex: 10,
+                mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+                ports: vec![("lan1".to_string(), 11), ("lan2".to_string(), 12)],
+            })
+        } else {
+            None
+        }
+    };
+
+    let c1 = compile(&settings, &[w1, w2], &rules, &BTreeMap::new(), &lookup);
+    assert!(c1.active);
+    assert_eq!(c1.egress_targets["wan1"]["ipv6"], json!({"mode": "route"}));
+    assert_eq!(
+        c1.egress_targets["wan2"]["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"})
+    );
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_dst_v4".to_string(), encode_lpm_v4_key(8, [10, 0, 0, 0]))),
+        Some(&encode_choice_v1(CHOICE_DIRECT, 0, 0))
+    );
+    let dst6 = parse_ipv6_cidr("2606:4700::/32").unwrap();
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_dst_v6".to_string(), encode_lpm_v6_key(dst6.prefix_len, dst6.addr))),
+        Some(&encode_choice_v1(CHOICE_EGRESS, 63002, 0))
+    );
+    let src6 = parse_ipv6_cidr("2001:db8:1::50/128").unwrap();
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_src_v6".to_string(), encode_lpm_v6_key(src6.prefix_len, src6.addr))),
+        Some(&encode_choice_v1(CHOICE_EGRESS, 63001, 0))
+    );
+    assert_eq!(
+        c1.policy_entries.get(&("mwan_macs".to_string(), encode_mac_key([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]))),
+        Some(&encode_choice_v1(CHOICE_EGRESS, 63002, 0))
+    );
+    assert_eq!(c1.steer_interfaces, vec!["lan1".to_string(), "lan2".to_string()]);
+    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(11))));
+    assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(12))));
+}
+
+#[test]
+fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
+    let ebpf = Arc::new(Mutex::new(MockEbpf {
+        loaded: true,
+        ..Default::default()
+    }));
+    let (fake, mut h) = setup_harness(default_links(), ebpf.clone());
+
+    let ping_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let ping_fail = Arc::new(Mutex::new(false));
+    let pc = ping_calls.clone();
+    let pf = ping_fail.clone();
+    fake.adapter("net.icmp.ping", move |args| {
+        let req = args.first().cloned().unwrap_or(Value::Null);
+        pc.lock().unwrap().push(req.clone());
+        if *pf.lock().unwrap() && req["interface"] == "eth0" {
+            Ok(json!({
+                "interface": "eth0",
+                "remote_ip": req["remote_ip"],
+                "count": 1,
+                "sent": 1,
+                "received": 0,
+                "lost": 1,
+                "error": "timeout"
+            }))
+        } else {
+            Ok(json!({
+                "interface": req["interface"],
+                "remote_ip": req["remote_ip"],
+                "count": 1,
+                "sent": 1,
+                "received": 1,
+                "lost": 0,
+                "rtt_avg_us": 14600
+            }))
+        }
+    });
+    fake.adapter("net.http.request", |_| Ok(json!({"status": 204, "elapsed_ms": 33})));
+
+    fake.put_record(
+        "settings",
+        "default",
+        json!({
+            "enabled": true,
+            "lan_interfaces": ["br-lan"],
+            "sticky_mode": "src_ip",
+            "evict_on_failover": true,
+            "probe_interval_seconds": 15,
+            "probe_timeout_ms": 2000,
+            "probe_rise": 1,
+            "probe_fall": 2
+        }),
+        true,
+    );
+    fake.put_record(
+        "wans",
+        "wan1",
+        json!({
+            "name": "ISP A",
+            "enabled": true,
+            "interface": "eth0",
+            "source_ip": "198.51.100.10",
+            "slot": 1,
+            "weight": 20,
+            "tier": 1,
+            "ipv6_mode": "route",
+            "probe_mode": "ping",
+            "probe_targets": ["2001:4860:4860::8888"]
+        }),
+        true,
+    );
+    fake.put_record(
+        "wans",
+        "wan2",
+        json!({
+            "name": "ISP B",
+            "enabled": true,
+            "interface": "eth1",
+            "slot": 2,
+            "weight": 10,
+            "tier": 2,
+            "probe_mode": "http",
+            "probe_targets": ["https://www.gstatic.com/generate_204"],
+            "expected_status": 204
+        }),
+        true,
+    );
+
+    h.reconcile().unwrap();
+    assert_eq!(fake.data("egress_target_plans", "wan1")["ipv6"], json!({"mode": "route"}));
+    assert_eq!(fake.data("hook_bindings", HOOK)["interfaces"], json!(["lan1", "lan2"]));
+
+    // Run 1 passing IPv6 ping probe on wan1: must call net.icmp.ping WITHOUT mismatched IPv4 local_ip!
+    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
+    let job_ok = ebpf.lock().unwrap().dispatched.pop().unwrap();
+    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job_ok.2})).unwrap();
+    h.fire_timer("mwan_probe_done").unwrap();
+    {
+        let calls = ping_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["interface"], json!("eth0"));
+        assert_eq!(calls[0]["remote_ip"], json!("2001:4860:4860::8888"));
+        assert!(calls[0]["local_ip"].is_null(), "IPv4 source_ip must not be passed for IPv6 ping target");
+    }
+    let st_ok = h.query("status", json!({}));
+    assert_eq!(st_ok["wans"][0]["health"]["last_rtt_ms"], json!(15)); // 14600 us -> 15 ms
+
+    // Read-only mode blocks write actions while allowing status queries
+    let ro_status = h
+        .run(
+            MsgKind::Action,
+            "onAction",
+            json!({"action": {"id": "status"}, "payload": {}, "request": {"source": "api", "read_only": true}}),
+        )
+        .unwrap();
+    match ro_status {
+        Outcome::Value(v) => assert_eq!(v["read_only"], json!(true)),
+        _ => panic!("expected status value"),
+    }
+    for blocked in ["apply", "probe_now", "force_state", "evict_flows", "reset_health"] {
+        let err = h
+            .run(
+                MsgKind::Action,
+                "onAction",
+                json!({"action": {"id": blocked}, "payload": {}, "request": {"source": "api", "read_only": true}}),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("read_only"));
+    }
+
+    // Fail 2 consecutive net.icmp.ping probes on wan1 -> failover to Tier-2 wan2 + flow eviction!
+    *ping_fail.lock().unwrap() = true;
+    for _ in 0..2 {
+        let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
+        let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
+        h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
+        h.fire_timer("mwan_probe_done").unwrap();
+    }
+    let after_fail = h.query("status", json!({}));
+    assert_eq!(after_fail["active_tier"], json!(2));
+    assert_eq!(after_fail["active_wans"], json!(["wan2"]));
+    assert_eq!(ebpf.lock().unwrap().evictions, vec![json!({"egress_id": 63001})]);
+
+    // Map wipe self-repair + deactivate cleanup
+    ebpf.lock().unwrap().maps.clear();
+    h.fire_timer("mwan_map_check").unwrap();
+    assert!(ebpf
+        .lock()
+        .unwrap()
+        .maps
+        .get(&(OBJECT.to_string(), CONFIG_MAP.to_string()))
+        .and_then(|m| m.get(&u32_le_hex(0)))
+        .is_some());
+    assert_eq!(
+        ebpf.lock().unwrap().maps.get(&(OBJECT.to_string(), RING_MAP.to_string())).unwrap().len(),
+        RING_SLOTS
+    );
+
+    h.deactivate().unwrap();
+    assert!(fake.records("egress_target_plans").is_empty());
+    assert_eq!(fake.record("hook_bindings", HOOK).unwrap()["enabled"], json!(false));
+    assert!(fake.timers().is_empty());
+}
+
+#[test]
+fn nptv6_tracks_wan_core_pd_prefix_changes_and_lan_core_prefix() {
+    let ebpf = Arc::new(Mutex::new(MockEbpf {
+        loaded: true,
+        ..Default::default()
+    }));
+    let (fake, mut h) = setup_harness(default_links(), ebpf);
+
+    let pd_state = Arc::new(Mutex::new("".to_string()));
+    let pd_read = pd_state.clone();
+    fake.adapter("plugins.resources.list", move |args| {
+        let plugin = args.first().and_then(Value::as_str).unwrap_or("");
+        if plugin == "wan_core" {
+            let pd = pd_read.lock().unwrap().clone();
+            Ok(json!([
+                {"key": "isp2", "enabled": true, "data": {"egress_nat_parent_interface": "eth1", "ipv4": "203.0.113.20", "pd_prefix": pd}}
+            ]))
+        } else if plugin == "lan_core" {
+            Ok(json!([
+                {"key": "default", "enabled": true, "data": {"bridge": "br-lan", "ipv6_assignment_plan": {"assigned_prefix": "2001:db8:1::/64"}}}
+            ]))
+        } else {
+            Ok(json!([]))
+        }
+    });
+
+    fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]}), true);
+    fake.put_record(
+        "wans",
+        "wan2",
+        json!({
+            "name": "ISP2",
+            "wan_id": "isp2",
+            "slot": 2,
+            "ipv6_mode": "nptv6",
+            "probe_mode": "link"
+        }),
+        true,
+    );
+
+    // 1. Before pd_prefix arrives: egress target is published for IPv4 without invalid "auto" ipv6 field, with warning!
+    h.reconcile().unwrap();
+    let t0 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(t0["out_interface"], json!("eth1"));
+    assert!(t0["ipv6"].is_null(), "must not publish ipv6 before pd_prefix arrives");
+    let st0 = h.query("status", json!({}));
+    assert!(st0["wans"][0]["ipv6_note"].as_str().unwrap().contains("pd_prefix"));
+
+    // 2. wan_core delegates 2001:db8:aa00::/56 and emits resource.changed -> explicit NPTv6 published!
+    *pd_state.lock().unwrap() = "2001:db8:aa00::/56".to_string();
+    h.run(
+        MsgKind::Event,
+        "onRecordEvent",
+        json!({"events": [{"plugin_id": "wan_core", "resource": "status", "key": "isp2"}]}),
+    )
+    .unwrap();
+    h.fire_timer("mwan_reconcile").unwrap();
+    let t1 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(
+        t1["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:aa00::/56"})
+    );
+
+    // 3. ISP rotates PD prefix to 2001:db8:bb00::/56 -> egress_target_plans updated explicitly!
+    *pd_state.lock().unwrap() = "2001:db8:bb00::/56".to_string();
+    h.run(
+        MsgKind::Event,
+        "onRecordEvent",
+        json!({"events": [{"plugin_id": "wan_core", "resource": "status", "key": "isp2"}]}),
+    )
+    .unwrap();
+    h.fire_timer("mwan_reconcile").unwrap();
+    let t2 = fake.data("egress_target_plans", "wan2");
+    assert_eq!(
+        t2["ipv6"],
+        json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:bb00::/56"})
+    );
+}
+
+#[test]
+fn tcp_probe_opens_and_closes_socket_cleanly() {
+    let ebpf = Arc::new(Mutex::new(MockEbpf {
+        loaded: true,
+        ..Default::default()
+    }));
+    let (fake, mut h) = setup_harness(default_links(), ebpf.clone());
+
+    let closed = Arc::new(Mutex::new(Vec::<String>::new()));
+    fake.adapter("net.dns.lookup", |_| Ok(json!({"addresses": ["1.1.1.1"]})));
+    fake.adapter("net.socket.open", |args| {
+        assert_eq!(args[0]["network"], json!("tcp4"));
+        assert_eq!(args[0]["interface"], json!("eth0"));
+        assert_eq!(args[0]["remote_ip"], json!("1.1.1.1"));
+        assert_eq!(args[0]["remote_port"], json!(443));
+        Ok(json!({"handle": "sock-42"}))
+    });
+    let closed_c = closed.clone();
+    fake.adapter("net.socket.close", move |args| {
+        closed_c
+            .lock()
+            .unwrap()
+            .push(args[0]["handle"].as_str().unwrap_or("").to_string());
+        Ok(json!({"ok": true}))
+    });
+
+    fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]}), true);
+    fake.put_record(
+        "wans",
+        "wan1",
+        json!({
+            "interface": "eth0",
+            "slot": 1,
+            "probe_mode": "tcp",
+            "probe_targets": ["cloudflare.com:443"]
+        }),
+        true,
+    );
+    h.reconcile().unwrap();
+    let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
+    let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
+    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
+    h.fire_timer("mwan_probe_done").unwrap();
+
+    assert_eq!(*closed.lock().unwrap(), vec!["sock-42".to_string()]);
+    let st = h.query("status", json!({}));
+    assert_eq!(st["wans"][0]["health"]["state"], json!("up"));
+}
+
+#[test]
+fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
+    let ebpf = Arc::new(Mutex::new(MockEbpf {
+        loaded: true,
+        ..Default::default()
+    }));
+    let (fake, mut h) = setup_harness(default_links(), ebpf);
+
+    fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]}), true);
+    fake.put_record("wans", "wan1", json!({"interface": "eth0", "slot": 1, "probe_mode": "link"}), true);
+    fake.put_record("wans", "wan2", json!({"interface": "eth1", "slot": 1, "probe_mode": "link"}), true);
+
+    let err = h
+        .run(MsgKind::ResourceApply, "onResourceApply", json!({"resource": {"id": "wans"}}))
+        .unwrap_err();
+    assert!(err.to_string().contains("multiwan_slot_conflict"));
+
+    fake.put_record("wans", "wan2", json!({"interface": "eth1", "slot": 2, "probe_mode": "link"}), true);
+    fake.put_record(
+        "rules",
+        "r1",
+        json!({"match_type": "source_cidr", "match_value": "192.168.1.50/32", "action": "wan", "target_wan": "wan1"}),
+        true,
+    );
+    fake.put_record(
+        "rules",
+        "r2",
+        json!({"match_type": "source_cidr", "match_value": "192.168.1.50", "action": "wan", "target_wan": "wan2"}),
+        true,
+    );
+    let dup = h
+        .run(MsgKind::ResourceApply, "onResourceApply", json!({"resource": {"id": "rules"}}))
+        .unwrap_err();
+    assert!(dup.to_string().contains("multiwan_duplicate_rule"));
+
+    let ro = h
+        .run(
+            MsgKind::ResourceApply,
+            "onResourceApply",
+            json!({"resource": {"id": "rules"}, "request": {"read_only": true}}),
+        )
+        .unwrap_err();
+    assert!(ro.to_string().contains("read_only"));
+}

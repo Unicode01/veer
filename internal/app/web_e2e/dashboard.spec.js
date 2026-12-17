@@ -4,216 +4,51 @@ const path = require('node:path');
 const vpnShares = require('../../../plugins/vpn_core/ui/share');
 const { contrastIssues, brightDarkSurfaces } = require('./contrast.cjs');
 
-const pluginPageHTML = `<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Firewall fixture</title></head>
-<body>
-  <main class="veer-page">
-    <section class="veer-card">
-      <h1 class="veer-title">Firewall fixture</h1>
-      <div class="veer-actions">
-        <button id="shrink" type="button">Shrink</button>
-        <button id="grow" type="button">Grow</button>
-        <button id="confirm" type="button">Confirm</button>
-      </div>
-      <div id="resizable" style="height: 480px"></div>
-    </section>
-  </main>
-  <script>
-    document.getElementById('shrink').addEventListener('click', function () {
-      document.getElementById('resizable').style.height = '20px';
-      if (window.VeerPluginHost) window.VeerPluginHost.requestResize();
-    });
-    document.getElementById('grow').addEventListener('click', function () {
-      document.getElementById('resizable').style.height = '480px';
-      if (window.VeerPluginHost) window.VeerPluginHost.requestResize();
-    });
-    document.getElementById('confirm').addEventListener('click', function () {
-      window.fixtureConfirmResult = 'pending';
-      window.VeerPluginHost.confirm({
-        title: 'Plugin confirmation',
-        message: 'Confirm from sandbox',
-        confirmText: 'Proceed',
-        cancelText: 'Cancel',
-        danger: true
-      }).then(function (confirmed) {
-        window.fixtureConfirmResult = confirmed;
-      });
-    });
-    var hostAction = window.VeerPluginHost.button('Fixture action', function () {
-      window.fixtureHeaderClicks = (window.fixtureHeaderClicks || 0) + 1;
-      window.VeerPluginHost.notify('Header action completed');
-    });
-    hostAction.id = 'fixtureHeaderAction';
-    document.body.appendChild(hostAction);
-    window.VeerPluginHost.headerActions([hostAction]);
-  </script>
-</body>
-</html>`;
+const {
+  pluginPageHTML,
+  netfilterDropper,
+  netfilterCounter,
+  pluginCatalog,
+  signedInView,
+  signedOutView,
+  apiFixtures,
+  browserErrors,
+  installDashboardFixtures,
+  openDashboard,
+  expectReadableThemes,
+  expectNoPageOverflow,
+  countPluginFrameRequests,
+  pacePluginFrameRequests,
+  staleLocaleStrings,
+  navigatePage,
+  bundledPluginEntry
+} = require('./fixtures.cjs');
 
-const netfilterDropper = {
-  id: 'nf_dropper',
-  name: 'Netfilter Dropper',
-  kind: 'pipeline',
-  stability: 'stable',
-  version: '1.0.0',
-  status: 'active',
-  enabled: true,
-  runtime: {
-    mode: 'dataplane',
-    attachable: true,
-    attached: true,
-    attachment_count: 1,
-    attachments: [{
-      hook_id: 'drop',
-      engine: 'netfilter',
-      family: 'ipv4',
-      netfilter_hook: 'forward',
-      phase: 'filter',
-      namespace: 'host',
-      attach: 'forward',
-      stage: 'filter',
-      interface: 'host',
-      priority: 10,
-      order: 0,
-      program: 'dropper:nf_drop',
-      filter_handle: 'bpf_link:priority=4',
-      status: 'attached'
-    }]
-  }
-};
-
-const netfilterCounter = {
-  id: 'nf_counter',
-  name: 'Netfilter Counter',
-  description: 'Counts packets at the native Netfilter forward hook.',
-  kind: 'pipeline',
-  stability: 'stable',
-  version: '1.0.0',
-  status: 'active',
-  enabled: true,
-  capabilities: ['netfilter', 'observe'],
-  hooks: [{
-    id: 'count',
-    engine: 'netfilter',
-    family: 'inet',
-    hook: 'forward',
-    phase: 'filter',
-    namespace: 'host',
-    priority: 20,
-    program: 'counter:nf_count'
-  }],
-  ui: { entry: 'index.html', page: 'firewall', page_title: 'Firewall' },
-  asset_base_path: '/api/plugins/nf_counter/assets/',
-  runtime: {
-    mode: 'dataplane',
-    attachable: true,
-    attached: true,
-    attachment_count: 1,
-    attachments: [{
-      hook_id: 'count',
-      engine: 'netfilter',
-      family: 'ipv4',
-      netfilter_hook: 'forward',
-      phase: 'filter',
-      namespace: 'host',
-      attach: 'forward',
-      stage: 'filter',
-      interface: 'host',
-      priority: 20,
-      order: 1,
-      program: 'counter:nf_count',
-      filter_handle: 'bpf_link:priority=5',
-      status: 'attached'
-    }]
-  }
-};
-
-const pluginCatalog = {
-  external_plugins_enabled: true,
-  directory: 'plugins',
-  runtime: {
-    control_enabled: true,
-    external_dataplane_attach: true,
-    core_priority: 1000
-  },
-  hot_reload: {
-    enabled: true,
-    update_available: false,
-    last_check_result: 'unchanged',
-    updates: []
-  },
-  plugins: [
-    {
-      id: 'veer_core',
-      name: 'Veer Core',
-      kind: 'builtin',
-      stability: 'stable',
-      version: '1.0.0',
-      status: 'builtin',
-      builtin: true,
-      enabled: true,
-      runtime: { mode: 'builtin', attachable: true, attached: true, attachment_count: 0, attachments: [] }
-    },
-    netfilterDropper,
-    netfilterCounter
-  ]
-};
-
-function signedInView(name, realm) {
-  return {
-    authenticated: true,
-    identity: { realm, user: realm === 'system' ? name.split('@')[0] : '', name, via: 'session' },
-    csrf_token: 'e2e-csrf',
-    session: { issued_at: '2026-11-20T08:00:00Z', expires_at: '2026-11-20T20:00:00Z', idle_timeout_seconds: 1800 },
-    methods: {
-      realms: ['system', 'token'],
-      system: { enabled: true, available: true, default_user: 'root' },
-      token: { enabled: true, available: true }
-    },
-    transport: { secure: true, loopback: false }
-  };
+// A block's buttons sit right under its own fields and start at the same left edge.
+async function expectActionsFollowFields(block) {
+  const box = await block.evaluate((el) => {
+    const shown = (list) => [...list].filter((n) => n.getClientRects().length);
+    const fields = shown(el.querySelectorAll('.veer-field')).map((f) => f.getBoundingClientRect());
+    const button = shown(el.querySelectorAll('.vpn-actions button'))[0].getBoundingClientRect();
+    return {left:button.left - Math.min(...fields.map((f) => f.left)), gap:button.top - Math.max(...fields.map((f) => f.bottom))};
+  });
+  expect(Math.abs(box.left), 'buttons start where the fields start').toBeLessThanOrEqual(1);
+  expect(box.gap, 'buttons follow their fields').toBeGreaterThanOrEqual(0);
+  expect(box.gap, 'buttons follow their fields').toBeLessThanOrEqual(48);
 }
 
-function signedOutView(overrides) {
-  return Object.assign({
-    authenticated: false,
-    methods: {
-      realms: ['system', 'token'],
-      system: { enabled: true, available: true, default_user: 'root' },
-      token: { enabled: true, available: true }
-    },
-    transport: { secure: true, loopback: false }
-  }, overrides || {});
+// A plugin page's one-shot feedback is a host notification. The host keeps at most five
+// at once and refuses more, so a check clears the stack for the next one.
+async function seeToast(page, ...parts) {
+  for (const part of parts) await expect(page.locator('#toastStack')).toContainText(part);
+  await page.evaluate(() => document.getElementById('toastStack').replaceChildren());
 }
-
-const apiFixtures = new Map([
-  ['/api/auth/session', signedInView('root@system', 'system')],
-  ['/api/tags', []],
-  ['/api/interfaces', []],
-  ['/api/host-network', { interfaces: [], host: { name: 'pve-node-03', os: 'linux', arch: 'amd64', kernel_release: '6.8.12-pve', uptime_seconds: 3564000 } }],
-  ['/api/rules', []],
-  ['/api/rules/stats', { items: [], page: 1, page_size: 500, total: 0 }],
-  ['/api/sites', []],
-  ['/api/sites/stats', []],
-  ['/api/ranges', []],
-  ['/api/ranges/stats', { items: [], page: 1, page_size: 500, total: 0 }],
-  ['/api/egress-nats/stats', { items: [], page: 1, page_size: 500, total: 0 }],
-  ['/api/managed-networks', []],
-  ['/api/managed-networks/runtime-status', {}],
-  ['/api/managed-network-reservation-candidates', []],
-  ['/api/managed-network-reservations', []],
-  ['/api/egress-nats', []],
-  ['/api/ipv6-assignments', []],
-  ['/api/plugins', pluginCatalog],
-  ['/api/workers', { binary_hash: '0123456789abcdef', workers: [] }]
-]);
-
-const browserErrors = new WeakMap();
 
 test('VPN WAN saves drafts and encrypted core configurations through the real UI bridge', async ({ page }, testInfo) => {
-  test.setTimeout(60000);
+  test.setTimeout(90000);
   await openDashboard(page, testInfo);
+  // About 140 frame requests: the steps between two pauses send fewer than 50.
+  await countPluginFrameRequests(page);
   // This walk-through finds controls by their Chinese names; the English page has its own test.
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const profile = {slot:2, addresses:['10.77.0.1/32'], peers:[{public_key:Buffer.alloc(32,2).toString('base64'), allowed_ips:['0.0.0.0/0']}],
@@ -232,16 +67,16 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   let installationPolls=0;
   const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.6.1', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}],
-    actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs',...coreActions,...healthActions].map(id => ({id})),
+    actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','steering_get',...coreActions,...healthActions].map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}],
-      actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs',...coreActions,...healthActions]}, asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+      actions:['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','steering_get',...coreActions,...healthActions]}, asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
   await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
   await page.route('**/api/plugins/vpn_core/**', async route => {
     const url = new URL(route.request().url());
     const endpoint = url.pathname.split('/vpn_core/')[1];
     if (endpoint.startsWith('assets/')) {
       const asset=endpoint.slice('assets/'.length);
-      if (!['index.html','app.js','i18n.js','model.js','share.js','style.css'].includes(asset)) return route.fulfill({status:404});
+      if (!['index.html','app.js','i18n.js','model.js','share.js','qr.js','style.css'].includes(asset)) return route.fulfill({status:404});
       return route.fulfill({contentType:asset.endsWith('.css')?'text/css':asset.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(path.resolve(__dirname, '../../../plugins/vpn_core/ui',asset), 'utf8')});
     }
     // The saved outlet is applied: its card shows runtime facts and offers a health check.
@@ -261,6 +96,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
       if(id==='upstream_interfaces') return route.fulfill({json:{result:{items:[{name:'vmbr0',kind:'bridge',up:true,addresses:['192.168.10.1/24']},
         {name:'ppp0',kind:'ppp',up:true,addresses:['192.0.2.9/32','2001:db8::9/128']},
         {name:'veerwg2',kind:'vpn',up:true,addresses:['10.77.0.1/32'],exit:'saved',driver:'wireguard'}]}}});
+      // The applied exit is an egress target of the dataplane: its card shows the target's state.
+      if(id==='steering_get') return route.fulfill({json:{result:{plan:{interfaces:[],bypass:[],rules:[]},exits:savedApplied?[{key:'saved',egress_id:64002,interface:'veerwg2'}]:[],
+        targets:savedApplied?[{egress_id:64002,record_key:'saved',out_interface:'veerwg2',status:'running',bytes_in:0,bytes_out:0,active_flows:3}]:[],interfaces:[],missing:[],active:false,steer_interfaces:[]}}});
       if(id==='inspect') return route.fulfill({json:{result:payload.key==='saved'?{phase:'configured', driver:'wireguard', interface:'vwgsaved', local_interface:'veerwg2',
         wan_id:'wg_saved', handoff_mode:'segmented_veth', dataplane:'bpf', boundary_gso:true, traffic:{rx_bytes:3221225472, tx_bytes:1048576, rx_packets:1, tx_packets:1},
         public_key:profile.peers[0].public_key, peers:[{public_key:profile.peers[0].public_key, endpoint:'192.0.2.7:51820', latest_handshake:Math.floor(Date.now()/1000)-30, rx_bytes:3221225472, tx_bytes:1048576}]}:{phase:'down'}}});
@@ -321,6 +159,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   // The card reads runtime facts, not just the saved draft.
   await expect(frame.locator('.vpn-outlet')).toContainText('发送 1.0 MiB · 接收 3.0 GiB');
   await expect(frame.locator('.vpn-outlet')).toContainText(/\d+秒钟前/);
+  await expect(frame.locator('.vpn-target-line')).toContainText('出口目标运行中3 个活动连接');
   await frame.getByRole('button',{name:'详情',exact:true}).click();
   await expect(frame.locator('.vpn-details')).toContainText('192.0.2.7:51820');
   await expect(frame.locator('.vpn-details pre')).toBeHidden();
@@ -368,7 +207,8 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('WireGuard 私钥', {exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址', {exact:true})).toBeHidden();
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeVisible();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true})).toBeHidden();
+  await pacePluginFrameRequests(page);
   // The uplink field suggests the host's interfaces but still accepts any name.
   // The applied exits are offered too, but never the exit being edited.
   await expect(frame.getByLabel('实际出站接口', {exact:true})).toHaveAttribute('list','vpn-upstreams');
@@ -379,9 +219,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByLabel('核心配置方式').selectOption('native');
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeHidden();
   const coreJSON=JSON.stringify({proxies:[{password:'core-secret'}],rules:['MATCH,DIRECT']});
-  await frame.getByLabel('Mihomo 配置（JSON）', {exact:true}).fill(coreJSON);
+  await frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true}).fill(coreJSON);
   await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）', {exact:true})).toHaveValue('');
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）', {exact:true})).toHaveValue('');
   expect(actions.at(-1)).toEqual({id:'set_core_config',payload:{key:'saved',name:'core_mihomo_saved',value:coreJSON}});
   await expect.poll(()=>records.saved.data.driver).toBe('mihomo');
   expect(records.saved.data.upstream_interface).toBe('vmbr0');
@@ -392,11 +232,19 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect.poll(() => actions.map(a => a.id)).toEqual(['set_key','apply','set_core_config','apply']);
   await frame.getByRole('tab',{name:'核心管理',exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
+  // Nothing installed: the card says so, and there is no version list or version buttons.
+  await expect(frame.locator('.vpn-core-options .vpn-type').first()).toContainText('未安装');
+  await expect(frame.getByRole('combobox',{name:'已安装核心版本'})).toBeHidden();
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(frame.getByRole('button',{name,exact:true})).toHaveCount(0);
   await frame.getByRole('button',{name:'安装 / 更新',exact:true}).click();
   await expect(frame.getByRole('combobox',{name:'已安装核心版本'})).toHaveValue('v1.19.33');
   expect(actions.at(-1)).toEqual({id:'core_install',payload:{driver:'mihomo',version:'',sha256:''}});
   await expect(frame.locator('body')).toContainText('安装成功');
+  await expect(frame.locator('.vpn-core-options .vpn-type').first()).toContainText('v1.19.33');
+  // Rollback shows only once there is a version to go back to.
+  await expect(frame.getByRole('button',{name:'回滚上一版本',exact:true})).toHaveCount(0);
   cores.previous='v1.19.32';cores.versions.push({version:cores.previous});
+  await frame.locator('.vpn-core-summary').getByRole('button',{name:'刷新',exact:true}).click();
   await frame.getByRole('button',{name:'回滚上一版本',exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('v1.19.32');
   expect(actions.at(-1).id).toBe('core_rollback');
@@ -412,12 +260,12 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await page.locator('#tab-plugin-vpn .plugin-header-actions').getByRole('button',{name:'新建出口',exact:true}).click();
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveValue('');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('WireGuard 地址');
+  await seeToast(page, 'WireGuard 地址');
   await frame.getByText('导入 WireGuard 配置',{exact:true}).click();
   const beforeImport=actions.length;
   await frame.getByLabel('WireGuard 配置文件').fill('[Interface]\nPostUp = touch /tmp/untrusted');
   await frame.getByRole('button',{name:'导入到表单',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('脚本钩子');
+  await seeToast(page, '脚本钩子');
   expect(actions.length).toBe(beforeImport);
   const privateKey=Buffer.alloc(32,1).toString('base64'),psk=Buffer.alloc(32,3).toString('base64');
   await frame.getByLabel('WireGuard 配置文件').fill('[Interface]\nPrivateKey = '+privateKey+'\nAddress = 10.77.1.1/32\n[Peer]\nPublicKey = '+Buffer.alloc(32,2).toString('base64')+'\nPresharedKey = '+psk+'\nEndpoint = 192.0.2.1:51820\nAllowedIPs = 0.0.0.0/0\n');
@@ -436,7 +284,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByRole('button',{name:'sing-box',exact:true}).click();
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址',{exact:true})).toBeHidden();
-  await expect(frame.getByLabel('Mihomo 配置（JSON）',{exact:true})).toHaveCount(0);
+  await expect(frame.getByLabel('Mihomo 配置（JSON 或 YAML）',{exact:true})).toHaveCount(0);
   // Another applied exit is offered last: picking it chains this exit behind it.
   await expect(frame.locator('#vpn-upstreams option')).toHaveCount(3);
   await expect(frame.locator('#vpn-upstreams option').last()).toHaveAttribute('label','veerwg2 · VPN 出口 saved · 10.77.0.1/32 · 已启用');
@@ -449,14 +297,14 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   if(testInfo.project.name.startsWith('desktop')) expect(Math.abs(interfaceBox.y-ipBox.y)).toBeLessThan(2);
   await frame.getByLabel('出站 IP',{exact:true}).fill('192.0.2.9/24');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('出站 IP');
+  await seeToast(page, '出站 IP');
   await frame.getByLabel('出站 IP',{exact:true}).fill('192.0.2.9');
   await expect(frame.getByLabel('sing-box 配置（JSON）',{exact:true})).toBeHidden();
   await expect(frame.getByLabel('直连网段')).toBeHidden();
   await frame.getByLabel('节点分享链接或 Base64').fill('trojan://test-secret@host.example:0');
   const beforeInvalid=actions.length;
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('端口');expect(actions.length).toBe(beforeInvalid);
+  await seeToast(page, '端口');expect(actions.length).toBe(beforeInvalid);
   const shareList='ss://'+Buffer.from('aes-128-gcm:share-secret').toString('base64url')+'@192.0.2.2:8388#first\n'+
     'anytls://second-secret@node.example?security=tls&sni=example.com&insecure=0&allowInsecure=0&type=tcp&headerType=none#second';
   await frame.getByLabel('节点分享链接或 Base64').fill(Buffer.from(shareList).toString('base64'));
@@ -469,12 +317,30 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(firstHop.locator('option[value="1"]')).toHaveJSProperty('disabled',true);
   await firstHop.selectOption('0');
   await expect(frame.locator('.vpn-via-path')).toHaveText('连接顺序：ppp0 → first → second → 目标');
+  await pacePluginFrameRequests(page);
   // Two nodes leave no candidate for a second hop.
   await expect(secondHop).toBeHidden();
   await frame.getByText('分流与高级配置',{exact:true}).click();
   await frame.getByLabel('直连网段').fill('10.0.0.0/8');
   await frame.getByLabel('直连域名').fill('example.com');
+  // Transparent-proxy switches: the DNS split and the IPv6 list show only when they apply.
+  const tproxy=frame.locator('.vpn-tproxy'), split=tproxy.locator('.vpn-dns-split');
+  await expect(tproxy.getByText('透明代理',{exact:true})).toBeVisible();
+  await expect(split).toBeHidden();
+  await expect(tproxy.getByLabel('IPv6',{exact:true}).locator('option[value="block_listed"]')).toHaveJSProperty('disabled',true);
+  await expect(tproxy.getByLabel('IPv6 屏蔽名单',{exact:true})).toBeHidden();
   await frame.getByLabel('下游 DNS').selectOption('on');
+  await expect(split).toBeVisible();
+  await tproxy.getByLabel('IPv6',{exact:true}).selectOption('block_listed');
+  await tproxy.getByLabel('IPv6 屏蔽名单',{exact:true}).fill('netflix.com');
+  await tproxy.getByRole('checkbox',{name:'屏蔽 QUIC（UDP 443）',exact:true}).check();
+  await tproxy.getByRole('checkbox',{name:'记住节点选择',exact:true}).check();
+  await split.getByLabel('直连解析名单',{exact:true}).fill('example.cn');
+  await expect(split.getByLabel('直连 DNS',{exact:true})).toHaveAttribute('placeholder','223.5.5.5');
+  await split.getByLabel('直连 DNS',{exact:true}).fill('119.29.29.29');
+  await frame.locator('.vpn-proxy-advanced').getByLabel('代理 DNS',{exact:true}).fill('https://dns.google/dns-query');
+  await expectNoPageOverflow(page);
+  await frame.locator('.vpn-tproxy').screenshot({path:testInfo.outputPath('vpn-tproxy.png')});
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>records.vpn1.data.driver).toBe('sing_box');
   expect(records.vpn1.data.upstream_interface).toBe('ppp0');
@@ -484,6 +350,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   expect(actions.at(-1).payload.via).toEqual([0]);expect(coreConfigs.core_sing_box_vpn1.via).toEqual([0]);
   expect(actions.at(-1).payload.options.direct_cidrs).toEqual(['10.0.0.0/8']);
   expect(actions.at(-1).payload.options.dns_hijack).toBe(true);
+  expect(actions.at(-1).payload.options).toMatchObject({block_quic:true,persist_selection:true,ipv6_mode:'block_listed',ipv6_block:['netflix.com'],
+    dns_direct:['example.cn'],direct_dns:'119.29.29.29',proxy_dns:'https://dns.google/dns-query'});
+  expect(actions.at(-1).payload.options.dns_follow_rules).toBeUndefined();
   await expect(frame.getByLabel('节点分享链接或 Base64')).toHaveValue('');
   await expect(frame.locator('body')).not.toContainText('share-secret');
   await expect(frame.locator('body')).not.toContainText('second-secret');
@@ -499,10 +368,17 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('直连网段')).toBeHidden();
   await frame.getByText('分流与高级配置',{exact:true}).click();
   await expect(frame.getByLabel('直连网段')).toHaveValue('10.0.0.0/8');
+  // The switches read back from the saved form.
+  await expect(tproxy.getByRole('checkbox',{name:'屏蔽 QUIC（UDP 443）',exact:true})).toBeChecked();
+  await expect(tproxy.getByLabel('IPv6 屏蔽名单',{exact:true})).toHaveValue('netflix.com');
+  await expect(split.getByLabel('直连 DNS',{exact:true})).toHaveValue('119.29.29.29');
+  await pacePluginFrameRequests(page);
   // Selecting the front node itself drops it from the chain.
   await frame.getByLabel('使用节点').selectOption('0');
   await expect(frame.getByLabel('链式代理：第一跳',{exact:true})).toHaveValue('');
-  await expect(frame.locator('.vpn-via-path')).toContainText('第一跳直接从实际出站接口连接');
+  // No chain, no path line; how a chain dials is behind the "?" of its first hop.
+  await expect(frame.locator('.vpn-via-path')).toBeHidden();
+  await expect(frame.locator('.vpn-via .veer-tip')).toHaveAttribute('aria-label', /第一跳直接从实际出站接口连接/);
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>coreConfigs.core_sing_box_vpn1.selected).toBe(0);
   expect(actions.at(-1).payload.value).toBe('');expect(actions.at(-1).payload.via).toEqual([]);
@@ -515,7 +391,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('内部 WAN 地址',{exact:true})).toBeVisible();
   await frame.getByLabel('内部 WAN 地址',{exact:true}).fill('10.90.0.1/24');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
-  await expect(frame.locator('.vpn-notice')).toContainText('/32 或 /128');
+  await seeToast(page, '/32 或 /128');
   await frame.getByLabel('内部 WAN 地址',{exact:true}).fill('10.90.0.1/32');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>records.vpn1.data.addresses).toEqual(['10.90.0.1/32']);
@@ -555,11 +431,955 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await page.screenshot({path:testInfo.outputPath('vpn-chained-card.png'),fullPage:true});
 });
 
+test('VPN page edits listeners, drives the control API, serves WireGuard clients and steers devices', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  await openDashboard(page, testInfo);
+  // About 135 frame requests: each section below sends fewer than 50.
+  await countPluginFrameRequests(page);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const vpnQR = require('../../../plugins/vpn_core/ui/qr');
+  const key = (n) => Buffer.alloc(32, n).toString('base64');
+  const records = {
+    hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:true}},
+    srv:{key:'srv', revision:1, enabled:true, data:{driver:'wireguard', role:'server', listen_port:51820, mtu:1420, addresses:['10.66.0.1/24'], endpoint_host:'vpn.example.com',
+      client_dns:[], client_allowed_ips:['0.0.0.0/0','::/0'], masquerade:true, peers:[]}},
+    svc:{key:'svc', revision:1, enabled:true, data:{driver:'sing_box', role:'service', config_secret:'core_sing_box_svc', controller:false}}
+  };
+  // A subscription with Proxy/Auto groups resets the applied node to the first one.
+  const statuses = {hk:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true, node:{name:'hk-1', type:'ss'}},
+    srv:{phase:'applied', role:'server', driver:'wireguard', interface:'vwgsrv', listen_port:51820, profile_revision:1},
+    svc:{phase:'applied', role:'service', driver:'sing_box', controller:false, profile_revision:1}};
+  // What core_form returns: listeners come back without their credentials, which only show as has_*.
+  const forms = {};
+  forms.hk = {mode:'links', driver:'mihomo', nodes:[{name:'hk-1', type:'ss'}, {name:'hk-2', type:'trojan'}], selected:0, via:[], options:{},
+    inbounds:[{tag:'socks-in-1', type:'socks', listen:'192.168.1.1', port:1080, users:[{name:'alice', has_password:true}], udp:true}], overlay_bytes:0};
+  const redact = (list) => list.map((item) => {
+    const out = JSON.parse(JSON.stringify(item));
+    if (out.password) {delete out.password;out.has_password = true;}
+    (out.users || []).forEach((u) => ['uuid','password'].forEach((f) => {if (u[f]) {delete u[f];u['has_' + f] = true;}}));
+    // A blank credential keeps the saved one, as the plugin does.
+    (out.users || []).forEach((u) => {if (u.name === 'alice') u.has_password = true;});
+    ['tls','wireguard'].forEach((section) => ['key','private_key'].forEach((f) => {if (out[section] && out[section][f]) {delete out[section][f];out[section]['has_' + f] = true;}}));
+    return out;
+  });
+  let groups = [{name:'PROXY', type:'Selector', now:'AUTO', all:['AUTO','hk-1','hk-2']}, {name:'AUTO', type:'URLTest', now:'hk-2', all:['hk-1','hk-2']}];
+  // What inspect reports for a core with strategy groups: PROXY's choice, through AUTO, down to the node.
+  const liveNode = () => {
+    const types = {'hk-1':'ss', 'hk-2':'trojan'}, path = [];
+    let name = 'PROXY';
+    while (groups.some(g => g.name === name)) {path.push(name);name = groups.find(g => g.name === name).now;}
+    return {name, type:types[name], group:'PROXY', path, live:true};
+  };
+  let connections = [{id:'c1', upload:100, download:200, chains:['hk-1','PROXY'], metadata:{network:'tcp', sourceIP:'192.168.1.20', sourcePort:'50000', host:'example.com', destinationPort:'443'}},
+    {id:'c2', upload:300, download:400, chains:['hk-2','PROXY'], metadata:{network:'udp', sourceIP:'192.168.1.21', sourcePort:'50001', destinationIP:'1.1.1.1', destinationPort:'53'}}];
+  let plan = {interfaces:[], bypass:[], rules:[]};
+  const target = {egress_id:64001, record_key:'hk', out_interface:'veervpn1', status:'running', bytes_in:2048, bytes_out:4096, active_flows:3};
+  const steeringView = () => ({plan, exits:[{key:'hk', egress_id:64001, interface:'veervpn1'}], targets:[target], interfaces:[{name:'br-lan', kind:'bridge', up:true}, {name:'eth1', kind:'ether', up:false}],
+    missing:[], active:plan.rules.length>0, steer_interfaces:plan.interfaces});
+  const clientKey = key(9), clientConfig = '[Interface]\nPrivateKey = ' + key(8) + '\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = ' + key(7) + '\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:51820\n';
+  let readOnly = '0';
+  const actions = [];
+  const ids = ['set_key','set_core_config','core_form','apply','teardown','delete_profile','inspect','upstream_interfaces','core_logs','health_status','health_check',
+    'wg_peer_add','wg_peer_remove','wg_peer_config','wg_peer_forget_key','steering_get','steering_apply','steering_stats','core_check','core_api','core_api_call','core_status','core_install'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.14.0', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const url = new URL(route.request().url()), endpoint = url.pathname.split('/vpn_core/')[1], headers = {'X-Veer-Read-Only':readOnly};
+    const reply = (json) => route.fulfill({json, headers});
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/status') return reply({records:Object.keys(statuses).map(key => ({key, data:statuses[key]}))});
+    if (endpoint === 'resources/profiles') return reply({records:Object.values(records)});
+    if (endpoint.startsWith('resources/profiles/')) {
+      const k = endpoint.split('/').pop();
+      if (route.request().method() === 'PUT') {
+        actions.push({id:'put', key:k});records[k] = {key:k, revision:(records[k]?.revision || 0) + 1, ...route.request().postDataJSON()};
+        if (statuses[k]) statuses[k].profile_revision = records[k].revision;
+      }
+      return reply(records[k]);
+    }
+    const id = endpoint.split('/').pop(), payload = route.request().postDataJSON().payload;
+    const reads = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_api','wg_peer_config','core_status'];
+    if (!reads.includes(id)) actions.push({id, payload});
+    // Like the host, return the plugin's result for runtime_query actions only.
+    const queries = [...reads, 'core_check', 'core_logs'], answer = (json) => reply(queries.includes(id) ? json : {...json, result:undefined});
+    switch (id) {
+      case 'health_status': return answer({result:{items:[]}});
+      case 'upstream_interfaces': return answer({result:{items:[{name:'eth0', kind:'ether', up:true, addresses:['192.0.2.9/24']}]}});
+      case 'core_status': return answer({result:{versions:[]}});
+      // A host without zip core packages cannot install Xray.
+      case 'core_install': return route.fulfill({status:400, json:{error:'[core_format_unsupported] This host cannot unpack zip core packages; update Veer'}, headers});
+      case 'core_form': return answer({result:forms[payload.key] || {mode:'empty'}});
+      case 'set_core_config': {
+        const before = forms[payload.key] || {mode:'links', driver:payload.driver, nodes:[], selected:0, via:[], options:{}, inbounds:[], overlay_bytes:0};
+        forms[payload.key] = {...before, inbounds:redact(payload.inbounds || before.inbounds), overlay_bytes:payload.overlay == null ? before.overlay_bytes : payload.overlay.length};
+        return answer({result:{stored:true, form:forms[payload.key]}});
+      }
+      case 'core_check': return answer({result:{checked:true, ok:false, driver:'mihomo', message:'proxy hk-1: unsupported cipher', checked_at:Date.now()}});
+      case 'inspect':
+        if (payload.key === 'srv') return answer({result:{role:'server', driver:'wireguard', interface:'vwgsrv', listen_port:51820, addresses:['10.66.0.1/24'], masquerade:true,
+          endpoint_host:'vpn.example.com', phase:'applied', public_key:key(7), traffic:{rx_bytes:4096, tx_bytes:8192},
+          peers:records.srv.data.peers.map(p => ({public_key:p.public_key, endpoint:'198.51.100.7:40000', latest_handshake:Math.floor(Date.now()/1000) - 20, rx_bytes:1024, tx_bytes:2048, name:p.name, allowed_ips:p.allowed_ips, has_key:!!p.key_secret}))}});
+        if (payload.key === 'svc') return answer({result:{phase:'applied', role:'service', driver:'sing_box', controller:false, process:{state:'running', pid:4242, starts:1, started_at:Date.now() - 60000}}});
+        return answer({result:{phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', handoff_mode:'direct', dataplane:'bpf', boundary_gso:true, process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}, node:liveNode()}});
+      case 'core_api': case 'core_api_call': {
+        const route = payload.path.join('/');
+        if (payload.method === 'GET' && route === 'version') return answer({result:{status:200, data:{version:'v1.19.33', meta:true}, truncated:false}});
+        if (payload.method === 'GET' && route === 'group') return answer({result:{status:200, data:{proxies:groups}, truncated:false}});
+        if (payload.method === 'GET' && route === 'connections') return answer({result:{status:200, data:{downloadTotal:1048576, uploadTotal:2048, connections}, truncated:false}});
+        if (payload.method === 'GET' && /^proxies\/[^/]+\/delay$/.test(route)) return answer({result:{status:200, data:{delay:87}, truncated:false}});
+        if (payload.method === 'PUT' && route === 'proxies/PROXY') {groups = groups.map(g => g.name === 'PROXY' ? {...g, now:payload.body.name} : g);return answer({result:{status:204, data:null, truncated:false}});}
+        if (payload.method === 'DELETE' && route.startsWith('connections')) {connections = route === 'connections' ? [] : connections.filter(c => 'connections/' + c.id !== route);return answer({result:{status:204, data:null, truncated:false}});}
+        // A change the core refuses comes back as an error, as the plugin reports it.
+        if (id === 'core_api_call') return route.fulfill({status:500, json:{error:'[core_api_failed] Control API answered HTTP 404'}, headers});
+        return answer({result:{status:404, data:null, truncated:false}});
+      }
+      case 'wg_peer_add': {
+        const peer = {name:payload.name, public_key:clientKey, allowed_ips:['10.66.0.2/32'], keepalive:0, preshared_key_secret:'', key_secret:'wgc_srv_1'};
+        records.srv.data.peers.push(peer);records.srv.revision++;statuses.srv.profile_revision = records.srv.revision;
+        return answer({result:{peer:{name:peer.name, public_key:peer.public_key, allowed_ips:peer.allowed_ips, has_key:true}, applied:true}});
+      }
+      case 'wg_peer_config': return answer({result:{name:'phone', config:clientConfig, has_private_key:true, complete:true}});
+      case 'wg_peer_forget_key': records.srv.data.peers.forEach(p => {if (p.public_key === payload.public_key) p.key_secret = '';});return answer({result:{forgotten:true, applied:true}});
+      case 'wg_peer_remove': records.srv.data.peers = records.srv.data.peers.filter(p => p.public_key !== payload.public_key);return answer({result:{removed:true, applied:true}});
+      case 'steering_get': return answer({result:steeringView()});
+      case 'steering_apply':
+        plan = {...payload.plan, rules:payload.plan.rules.map((r, i) => ({...r, id:r.id || 'r' + (i + 1), group:i + 1, remark:r.remark || ''})), next_group:payload.plan.rules.length + 1};
+        return answer({result:steeringView()});
+      case 'steering_stats': return answer({result:{rules:plan.rules.map(r => ({id:r.id, group:r.group, forward_packets:10, forward_bytes:1500, reply_packets:8, reply_bytes:9000})), targets:[target], at:Date.now()}});
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  const card = (name) => frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading', {name, exact:true})});
+  await expect(frame.locator('.vpn-outlet')).toHaveCount(3);
+  // An applied exit shows the dataplane's egress target; a service and a server show their own facts.
+  await expect(card('hk').locator('.vpn-target-line')).toHaveText('出口目标运行中3 个活动连接');
+  await expect(card('svc')).toContainText('sing-box · 仅服务');
+  await expect(card('svc')).toContainText('按本机路由');
+  await expect(card('svc').locator('.vpn-target-line')).toHaveCount(0);
+  await expect(card('srv')).toContainText('vwgsrv');
+  await expect(card('srv')).toContainText('51820');
+  await expect(card('svc').getByRole('button', {name:'控制 API', exact:true})).toHaveCount(0);
+  // The node is the one the strategy groups chose, not the first node of the apply.
+  const nodeCell = card('hk').locator('.vpn-metadata > div').filter({has:frame.locator('dt', {hasText:/^节点$/})}).locator('dd');
+  await expect(nodeCell).toHaveText('hk-2 · trojan · 策略组 PROXY → AUTO');
+
+  await pacePluginFrameRequests(page);
+  // Listeners: saved credentials stay blank and are kept; a new VLESS REALITY listener gets generated keys.
+  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'Xray', exact:true})).toBeVisible();
+  await expect(frame.getByRole('button', {name:'仅服务', exact:true})).toHaveAttribute('aria-pressed', 'false');
+  await expect(frame.getByLabel('控制 API', {exact:true})).toBeChecked();
+  const listeners = frame.locator('.vpn-inbound');
+  await expect(listeners).toHaveCount(1);
+  await expect(listeners.first().getByLabel('用户名', {exact:true})).toHaveValue('alice');
+  await expect(listeners.first().getByLabel('密码', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  await expect(listeners.first().getByLabel('密码', {exact:true})).toHaveValue('');
+  await frame.getByRole('button', {name:'添加监听', exact:true}).click();
+  const vless = listeners.nth(1);
+  await vless.getByLabel('协议', {exact:true}).selectOption('vless');
+  await vless.getByLabel('端口', {exact:true}).fill('8443');
+  await vless.locator('.vpn-user').getByRole('button', {name:'生成', exact:true}).click();
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  await vless.getByLabel('传输加密', {exact:true}).selectOption('reality');
+  await expect(vless.getByLabel('传输方式', {exact:true})).toHaveCount(0);
+  await vless.getByLabel('服务器名（SNI）', {exact:true}).fill('www.example.com');
+  await vless.getByLabel('REALITY 私钥', {exact:true}).locator('..').getByRole('button', {name:'生成', exact:true}).click();
+  await expect(vless.getByLabel('REALITY 私钥', {exact:true})).toHaveValue(/^[A-Za-z0-9_-]{43}$/);
+  await expect(vless.locator('.vpn-public')).toContainText(/公钥（填入客户端）：[A-Za-z0-9_-]{43}$/);
+  const uuid = await vless.getByLabel('UUID', {exact:true}).inputValue(), realityKey = await vless.getByLabel('REALITY 私钥', {exact:true}).inputValue();
+  const publicKey = await vless.locator('.vpn-public').textContent();
+  await frame.getByText('分流与高级配置', {exact:true}).click();
+  const overlay = '{"log":{"level":"warning"}}';
+  await frame.getByLabel('专家覆盖（JSON）', {exact:true}).fill(overlay);
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'set_core_config').length).toBe(1);
+  const saved = actions.find(a => a.id === 'set_core_config').payload;
+  expect(saved).toEqual({key:'hk', name:'core_mihomo_hk', format:'links', driver:'mihomo', value:'', selected:0, via:[], options:saved.options, overlay,
+    inbounds:[{type:'socks', listen:'192.168.1.1', port:1080, tag:'socks-in-1', users:[{name:'alice'}], udp:true},
+      {type:'vless', listen:'', port:8443, users:[{name:'user1', uuid}], tls:{mode:'reality', server_name:'www.example.com', handshake:'', short_ids:[], private_key:realityKey}}]});
+  await expect.poll(() => records.hk.data.controller).toBe(true);
+  // The saved form comes back redacted: the new credentials are kept too.
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue('');
+  await expect(vless.getByLabel('UUID', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  await expect(vless.getByLabel('REALITY 私钥', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
+  // The public key shown at generation stays for the clients until the page closes.
+  await expect(vless.locator('.vpn-public')).toHaveText(publicKey);
+  // Skipped optional parts leave nothing behind.
+  await expect(frame.locator('.vpn-page')).not.toContainText('null');
+  await expect(frame.locator('.vpn-proxy-advanced')).toContainText('已保存 ' + overlay.length + ' 字节的覆盖');
+  await expect(frame.locator('body')).not.toContainText(realityKey);
+  // The core's own check runs on the saved configuration.
+  await frame.getByRole('button', {name:'检查配置', exact:true}).click();
+  await seeToast(page, '配置检查未通过：proxy hk-1: unsupported cipher');
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-listeners.png')});
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+
+  await pacePluginFrameRequests(page);
+  // Control API: groups with their choice, switching a selector, a delay test and connections.
+  await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
+  const api = frame.locator('.vpn-api');
+  await expect(api).toContainText('v1.19.33');
+  // PROXY lists AUTO among its choices: tell the groups apart by type.
+  const proxy = api.locator('.vpn-api-group').filter({hasText:'Selector'}), auto = api.locator('.vpn-api-group').filter({hasText:'URLTest'});
+  await expect(proxy).toContainText('Selector · 当前 AUTO');
+  await expect(auto.getByRole('button', {name:'切换', exact:true})).toBeHidden();
+  await expect(api).toContainText('2 个连接 · 累计上传 2.0 KiB · 下载 1.0 MiB');
+  await proxy.getByLabel('PROXY 的节点', {exact:true}).selectOption('hk-1');
+  await proxy.getByRole('button', {name:'切换', exact:true}).click();
+  await expect(proxy).toContainText('Selector · 当前 hk-1');
+  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'PUT', path:['proxies','PROXY'], body:{name:'hk-1'}}});
+  // The card follows the switch at once, not at the next 15 s refresh.
+  await expect(nodeCell).toHaveText('hk-1 · ss · 策略组 PROXY');
+  await proxy.getByRole('button', {name:'测延迟', exact:true}).click();
+  await expect(proxy.locator('.vpn-api-delay')).toHaveText('87 ms');
+  await api.locator('.vpn-api-conn').filter({hasText:'example.com:443'}).getByRole('button', {name:'断开', exact:true}).click();
+  await expect(api).toContainText('1 个连接');
+  expect(actions.at(-1)).toEqual({id:'core_api_call', payload:{key:'hk', method:'DELETE', path:['connections','c1']}});
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await api.screenshot({path:testInfo.outputPath('vpn-control-api.png')});
+
+  await pacePluginFrameRequests(page);
+  // WireGuard server clients: add one, show its configuration and QR code, forget its key, remove it.
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
+  const details = frame.locator('.vpn-details').filter({hasText:'srv 的客户端'});
+  await expect(details).toContainText('还没有客户端。');
+  await details.getByLabel('客户端名称', {exact:true}).fill('phone');
+  await details.getByRole('button', {name:'添加客户端', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'wg_peer_add').map(a => a.payload)).toEqual([{key:'srv', name:'phone'}]);
+  const shown = details.locator('.vpn-client-config');
+  await expect(shown.locator('pre')).toHaveText(clientConfig);
+  await expect(shown).toContainText('配置包含客户端私钥');
+  await expect(details).not.toContainText('null');
+  // The QR code is the symbol qr.js encodes for this configuration.
+  await expect(shown.locator('svg.vpn-qr path')).toHaveAttribute('d', vpnQR.path(vpnQR.encode(clientConfig).modules));
+  const qrBox = await shown.locator('svg.vpn-qr').boundingBox();
+  expect(qrBox.width).toBeGreaterThan(150);
+  const phone = details.locator('.vpn-client').filter({hasText:'phone'});
+  await expect(phone).toContainText('10.66.0.2/32');
+  await expect(phone).toContainText('私钥由本机保存');
+  await expect(card('srv')).toContainText('1 个');
+  await details.screenshot({path:testInfo.outputPath('vpn-wireguard-clients.png')});
+  // The server's editor shows only server fields and keeps the clients its actions added; it takes the place of the clients.
+  await card('srv').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(details).toBeHidden();
+  await expect(frame.getByRole('button', {name:'WireGuard 服务端', exact:true})).toHaveAttribute('aria-pressed', 'true');
+  await expect(frame.getByLabel('监听端口（UDP）', {exact:true})).toHaveValue('51820');
+  await expect(frame.getByLabel('服务端地址', {exact:true})).toHaveValue('10.66.0.1/24');
+  await expect(frame.getByLabel('客户端连接地址', {exact:true})).toHaveValue('vpn.example.com');
+  await expect(frame.getByLabel('出口位置', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('本机 WireGuard 地址', {exact:true})).toHaveCount(0);
+  await frame.getByLabel('客户端 DNS', {exact:true}).fill('1.1.1.1, 2606:4700:4700::1111');
+  const beforeServer = actions.length;
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => records.srv.data.client_dns).toEqual(['1.1.1.1','2606:4700:4700::1111']);
+  expect(actions.slice(beforeServer).map(a => a.id)).toEqual(['put']);
+  expect(records.srv.data).toMatchObject({role:'server', listen_port:51820, masquerade:true, peers:[{name:'phone', public_key:clientKey, key_secret:'wgc_srv_1'}]});
+  expect(records.srv.data.slot).toBeUndefined();
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await expect(frame.locator('.vpn-editor')).toBeHidden();
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
+  await expect(phone).toContainText('私钥由本机保存');
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await phone.getByRole('button', {name:'忘记私钥', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(phone).toContainText('客户端自带私钥');
+  await expect(shown).toBeHidden();
+  expect(actions.at(-1)).toEqual({id:'wg_peer_forget_key', payload:{key:'srv', public_key:clientKey}});
+  await phone.getByRole('button', {name:'删除客户端', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(details).toContainText('还没有客户端。');
+  expect(actions.at(-1)).toEqual({id:'wg_peer_remove', payload:{key:'srv', public_key:clientKey}});
+
+  await pacePluginFrameRequests(page);
+  // Steering: LAN interfaces, a MAC rule to the exit, bypass destinations, then per-rule and per-exit counters.
+  await frame.getByRole('tab', {name:'分流', exact:true}).click();
+  await expect(frame.getByRole('checkbox', {name:'eth1', exact:true})).not.toBeChecked();
+  await frame.getByRole('checkbox', {name:'br-lan', exact:true}).check();
+  await frame.getByRole('button', {name:'添加规则', exact:true}).click();
+  const rule = frame.locator('.vpn-steer-rule').first();
+  await expect(rule.getByLabel('出口', {exact:true})).toHaveValue('hk');
+  await rule.getByLabel('值', {exact:true}).fill('aa:bb:cc:dd:ee:ff');
+  await rule.getByLabel('备注', {exact:true}).fill('laptop');
+  await frame.getByLabel('直连目标', {exact:true}).fill('192.168.0.0/16\n10.0.0.0/8');
+  await frame.getByRole('button', {name:'应用分流', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'steering_apply').map(a => a.payload)).toEqual([{plan:{interfaces:['br-lan'], bypass:['192.168.0.0/16','10.0.0.0/8'],
+    rules:[{match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', enabled:true, exit:'hk', ipv6:'block', remark:'laptop'}]}}]);
+  const stats = frame.locator('.vpn-stats');
+  await expect(stats.locator('table').first()).toContainText('laptop · aa:bb:cc:dd:ee:ff');
+  await expect(stats.locator('table').first()).toContainText('1.5 KiB · 10 包');
+  await expect(stats.locator('table').last()).toContainText('hk');
+  await expect(stats.locator('table').last()).toContainText('4.0 KiB');
+  await expect(frame.locator('.vpn-page')).toContainText('分流在这些接口上生效：br-lan');
+  await expect(frame.locator('.vpn-page')).not.toContainText('null');
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+  await frame.locator('.vpn-flow').first().screenshot({path:testInfo.outputPath('vpn-steering.png')});
+  await stats.screenshot({path:testInfo.outputPath('vpn-steering-stats.png')});
+
+  await pacePluginFrameRequests(page);
+  // Xray is offered in the core panel; an old host explains why it cannot install it.
+  await frame.getByRole('tab', {name:'核心管理', exact:true}).click();
+  await frame.locator('.vpn-core-options .vpn-type').filter({hasText:'Xray'}).click();
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('Xray');
+  await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
+  await seeToast(page, '主机不支持安装此核心', '更新 Veer 后再安装 Xray');
+  expect(actions.at(-1)).toEqual({id:'core_install', payload:{driver:'xray', version:'', sha256:''}});
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
+
+  await pacePluginFrameRequests(page);
+  // A new Xray service: listeners only, no slot, no WAN and no control API.
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await page.locator('#tab-plugin-vpn .plugin-header-actions').getByRole('button', {name:'新建出口', exact:true}).click();
+  await frame.getByRole('button', {name:'Xray', exact:true}).click();
+  await frame.getByRole('button', {name:'仅服务', exact:true}).click();
+  await expect(frame.getByLabel('出口位置', {exact:true})).toBeHidden();
+  await expect(frame.getByLabel('控制 API', {exact:true})).toHaveCount(0);
+  await expect(frame.locator('.vpn-editor')).toContainText('实际出站接口（可选）');
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await seeToast(page, '请导入节点或添加至少一个监听');
+  await frame.getByRole('button', {name:'添加监听', exact:true}).click();
+  const mixed = frame.locator('.vpn-inbound').first();
+  await expect(mixed.getByLabel('协议', {exact:true})).toHaveValue('mixed');
+  await expect(mixed.getByLabel('协议', {exact:true}).locator('option')).toHaveText(['SOCKS5','HTTP','Mixed (SOCKS5 + HTTP)','Shadowsocks','VMess','VLESS','Trojan','WireGuard']);
+  await mixed.getByLabel('端口', {exact:true}).fill('1080');
+  const password = await mixed.getByLabel('密码', {exact:true}).inputValue();
+  expect(password).toMatch(/^[A-Za-z0-9_-]{24}$/);
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => records.vpn2?.data).toEqual({driver:'xray', role:'service', config_secret:'core_xray_vpn2'});
+  expect(actions.filter(a => a.id === 'set_core_config').at(-1).payload).toMatchObject({key:'vpn2', name:'core_xray_vpn2', format:'links', driver:'xray', value:'',
+    inbounds:[{type:'mixed', listen:'', port:1080, users:[{name:'user1', password}], udp:true}]});
+  await expect(card('vpn2')).toContainText('Xray · 仅服务');
+  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+
+  // Read-only mode: every write control locks with the hint; reads, checks and control API reads stay.
+  await pacePluginFrameRequests(page);
+  readOnly = '1';
+  await page.route('**/api/tags', route => route.fulfill({json:[], headers:{'X-Veer-Read-Only':'1'}}));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const writes = actions.length;
+  await frame.getByRole('tab', {name:'分流', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'应用分流', exact:true})).toBeDisabled();
+  await expect(frame.getByRole('button', {name:'应用分流', exact:true})).toHaveAttribute('title', /veer readonly off/);
+  await expect(frame.getByRole('button', {name:'添加规则', exact:true})).toBeEnabled();
+  await frame.getByRole('button', {name:'刷新统计', exact:true}).click();
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await card('hk').getByRole('button', {name:'控制 API', exact:true}).click();
+  await expect(proxy.getByRole('button', {name:'切换', exact:true})).toBeDisabled();
+  await expect(api.getByRole('button', {name:'断开全部连接', exact:true})).toBeDisabled();
+  await expect(api.getByRole('button', {name:'断开', exact:true})).toBeDisabled();
+  await expect(proxy.getByRole('button', {name:'测延迟', exact:true})).toBeEnabled();
+  await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
+  await expect(details.getByRole('button', {name:'添加客户端', exact:true})).toBeDisabled();
+  await card('hk').getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'保存草稿', exact:true})).toBeDisabled();
+  await expect(frame.getByRole('button', {name:'添加监听', exact:true})).toBeEnabled();
+  await frame.getByRole('button', {name:'检查配置', exact:true}).click();
+  await seeToast(page, '配置检查未通过');
+  // Only the configuration check went out, and the host lets it through in read-only mode.
+  expect(actions.slice(writes).map(a => a.id)).toEqual(['core_check']);
+  await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-read-only-editor.png')});
+});
+
+
+test('VPN control API refreshes connections in place, shows automatic groups read-only and backs off', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.16.0', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const profile = {key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:true}};
+  const groups = [{name:'PROXY', type:'Selector', now:'hk-1', all:['hk-1','hk-2','hk-3']}, {name:'AUTO', type:'URLTest', now:'hk-2', all:['hk-1','hk-2']}];
+  const connections = [{id:'c1', upload:100, download:200, chains:['hk-1','PROXY'], metadata:{network:'tcp', sourceIP:'192.168.1.20', sourcePort:'50000', host:'example.com', destinationPort:'443'}}];
+  let connectionCalls = 0, connectionsFail = false, lastPage = null;
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const endpoint = new URL(route.request().url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:[profile]}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true}}]}});
+    const id = endpoint.split('/').pop(), payload = route.request().postDataJSON().payload;
+    const answer = (result) => route.fulfill({json:{result}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer({versions:[]});
+      case 'upstream_interfaces': return answer({items:[{name:'eth0', kind:'ether', up:true, addresses:['192.0.2.9/24']}]});
+      case 'core_form': return answer({mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'core_api': case 'core_api_call': {
+        const target = payload.path.join('/');
+        if (target === 'version') return answer({status:200, data:{version:'v1.19.33'}, truncated:false});
+        if (target === 'group') return answer({status:200, data:{proxies:groups}, truncated:false});
+        if (target === 'rules') return answer({status:200, data:{rules:[{type:'Match', payload:'', proxy:'PROXY'}], total:1, matched:1, offset:0, partial:false}, truncated:false});
+        if (target === 'connections') {
+          connectionCalls++;lastPage = payload;
+          // What the plugin reports when the core stops answering.
+          if (connectionsFail) return route.fulfill({status:500, json:{error:'[core_api_timeout] The core\'s control API did not answer in time'}});
+          return answer({status:200, data:{uploadTotal:2048, downloadTotal:1048576, connections, total:1200, matched:1200, offset:0, partial:false}, truncated:false});
+        }
+        if (/^proxies\/[^/]+\/delay$/.test(target)) return answer({status:200, data:{delay:target.includes('hk-2') ? 42 : 87}, truncated:false});
+        return answer({status:404, data:null, truncated:false});
+      }
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  await frame.locator('.vpn-outlet').getByRole('button', {name:'控制 API', exact:true}).click();
+  const api = frame.locator('.vpn-api');
+  await expect(api).toContainText('v1.19.33');
+  const proxy = api.locator('.vpn-api-group').filter({hasText:'PROXY'}), auto = api.locator('.vpn-api-group').filter({hasText:'AUTO'});
+
+  // An automatic group is the core's choice: no select, no switch, chips that are
+  // labels, and an explicit test of its current node.
+  await expect(proxy.locator('.vpn-api-mode')).toHaveText('手动选择');
+  await expect(auto.locator('.vpn-api-mode')).toHaveText('自动选择 · 只读');
+  await expect(auto.getByRole('combobox')).toHaveCount(0);
+  await expect(auto.getByRole('button', {name:'切换', exact:true})).toHaveCount(0);
+  await expect(auto.locator('.vpn-chip')).toHaveCount(2);
+  await expect(auto.locator('button.vpn-chip')).toHaveCount(0);
+  await expect(proxy.locator('button.vpn-chip')).toHaveCount(3);
+  await expect(auto).toContainText('核心当前选用 hk-2');
+  await auto.getByRole('button', {name:'测当前节点', exact:true}).click();
+  await expect(auto.locator('.vpn-api-delay')).toHaveText('42 ms');
+  await expect(auto.locator('.vpn-chip').filter({hasText:'hk-2'}).locator('.vpn-chip-delay')).toHaveText('42 ms');
+
+  // The plugin pages the core's list; the page says how much it shows.
+  await expect(api).toContainText('1200 个连接');
+  await expect(api).toContainText('只显示前 1 个（共 1200 个）');
+  expect(lastPage).toMatchObject({limit:50, filter:'', sort:'traffic'});
+
+  // The 2 s refresh rebuilds the connection list only: a picked node, the
+  // groups and the filter being typed (with its focus) survive it.
+  const select = proxy.getByLabel('PROXY 的节点', {exact:true}), filter = api.getByLabel('筛选', {exact:true});
+  await select.selectOption('hk-3');
+  const selectEl = await select.elementHandle(), groupsEl = await api.locator('.vpn-api-groups').elementHandle(), filterEl = await filter.elementHandle();
+  await filter.click();
+  await filter.pressSequentially('exa');
+  const before = connectionCalls;
+  await expect.poll(() => connectionCalls, {timeout:10000}).toBeGreaterThanOrEqual(before + 2);
+  expect(await selectEl.evaluate((el) => el.isConnected && el.value)).toBe('hk-3');
+  expect(await groupsEl.evaluate((el) => el.isConnected)).toBe(true);
+  expect(await filterEl.evaluate((el) => el.isConnected && el === el.ownerDocument.activeElement && el.value)).toBe('exa');
+  expect(lastPage.filter).toBe('exa');
+  await expect(api).toContainText('1200 个连接匹配筛选');
+  // A delay result lands in place too.
+  await proxy.getByRole('button', {name:'测延迟', exact:true}).click();
+  await expect(proxy.locator('.vpn-api-delay')).toHaveText('87 ms');
+  expect(await selectEl.evaluate((el) => el.isConnected && el.value)).toBe('hk-3');
+
+  // Failed refreshes back off (2 s, then 4 s, then 8 s) and say so; the groups stay.
+  await pacePluginFrameRequests(page);
+  connectionsFail = true;
+  const note = api.locator('.vpn-api-poll');
+  await expect(note).toHaveText('刷新失败（连续 1 次），4 秒后重试。', {timeout:5000});
+  const failedAt = connectionCalls;
+  await expect(api).toContainText('核心控制 API 没有及时应答');
+  await expect(note).toHaveText('刷新失败（连续 2 次），8 秒后重试。', {timeout:7000});
+  expect(connectionCalls).toBe(failedAt + 1);
+  expect(await selectEl.evaluate((el) => el.isConnected && el.value)).toBe('hk-3');
+  await expectReadableThemes(page, frame.locator('body'));
+  await api.screenshot({path:testInfo.outputPath('vpn-control-api-backoff.png')});
+  // An explicit refresh that works resumes the 2 s refresh.
+  connectionsFail = false;
+  await api.getByRole('button', {name:'刷新', exact:true}).click();
+  await expect(note).toBeHidden();
+  await expect(api).toContainText('1200 个连接');
+  await expectNoPageOverflow(page);
+  // The two refused refreshes above.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+test('VPN connection list rounds rates and lines up its columns across rows', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const profile = {key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:true}};
+  // Real-looking rows of different lengths; each refresh adds bytes that do not
+  // divide by the ~2 s between refreshes, so every rate is a fraction.
+  const rows = [
+    {id:'c1', step:[215, 333], chains:['DIRECT'], rule:'Match', payload:'', metadata:{network:'udp', sourceIP:'192.168.1.20', sourcePort:'5353', destinationIP:'1.1.1.1', destinationPort:'53'}},
+    {id:'c2', step:[3171, 1048573], chains:['🇭🇰 香港 IEPL 专线 01', '🚀 节点选择', 'PROXY'], rule:'RuleSet', payload:'geosite-geolocation-!cn-very-long-rule-provider-name-for-wrapping-checks',
+      metadata:{network:'tcp', sourceIP:'192.168.1.101', sourcePort:'51234', host:'rr4---sn-a5mekn6s.googlevideo.example.com', destinationPort:'443'}},
+    {id:'c3', step:[0, 7], chains:['hk-2', 'AUTO'], rule:'DomainSuffix', payload:'example.com', metadata:{network:'tcp', sourceIP:'192.168.1.7', sourcePort:'40000', host:'example.com', destinationPort:'443'}},
+    {id:'c4', step:[99999, 555555], chains:['hk-1', 'PROXY'], rule:'GeoIP', payload:'CN', metadata:{network:'tcp', sourceIP:'fd00::1234', sourcePort:'60001', destinationIP:'2400:3200::1', destinationPort:'8443'}}];
+  let polls = 0;
+  const connections = () => rows.map((r) => ({id:r.id, upload:1000 + r.step[0] * polls, download:5000 + r.step[1] * polls, chains:r.chains, rule:r.rule, rulePayload:r.payload, metadata:r.metadata}));
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const endpoint = new URL(route.request().url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:[profile]}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1, controller:true}}]}});
+    const id = endpoint.split('/').pop(), payload = route.request().postDataJSON().payload;
+    const answer = (result) => route.fulfill({json:{result}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer({versions:[]});
+      case 'upstream_interfaces': return answer({items:[]});
+      case 'core_form': return answer({mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'core_api': case 'core_api_call': {
+        const target = payload.path.join('/');
+        if (target === 'version') return answer({status:200, data:{version:'v1.19.33'}, truncated:false});
+        if (target === 'group') return answer({status:200, data:{proxies:[{name:'PROXY', type:'Selector', now:'hk-1', all:['hk-1','hk-2']}]}, truncated:false});
+        if (target === 'rules') return answer({status:200, data:{rules:[], total:0, matched:0, offset:0, partial:false}, truncated:false});
+        if (target === 'connections') {
+          polls++;
+          const open = connections(), sum = (k) => open.reduce((n, c) => n + c[k], 0);
+          return answer({status:200, data:{uploadTotal:sum('upload'), downloadTotal:sum('download'), connections:open, total:open.length, matched:open.length, offset:0, partial:false}, truncated:false});
+        }
+        return answer({status:404, data:null, truncated:false});
+      }
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  await frame.locator('.vpn-outlet').getByRole('button', {name:'控制 API', exact:true}).click();
+  const table = frame.getByRole('table', {name:'连接', exact:true});
+  await expect(table.locator('.vpn-api-conn')).toHaveCount(4);
+  // A phone stacks each row: the header row is only shown with the columns.
+  const desktop = testInfo.project.name.startsWith('desktop');
+  if (desktop) await expect(table.getByRole('columnheader')).toHaveText(['目标', '来源、链路与规则', '流量与速率', '操作']);
+  else await expect(table.locator('.vpn-api-conn-head')).toBeHidden();
+  // The first refresh after opening has a previous reading: every row shows its rate.
+  await expect(table.locator('.vpn-api-traffic')).toHaveText(Array(4).fill(/速率 ↑/), {timeout:10000});
+  const traffic = await table.locator('.vpn-api-traffic').allInnerTexts(), text = traffic.join('\n');
+  // Whole bytes per second, at most one decimal above; never a raw float.
+  for (const cell of traffic) expect(cell).not.toMatch(/\d\.\d{2,}/);
+  expect(text).toMatch(/速率 ↑ \d{2,3} B\/s ↓ \d{2,3} B\/s/);
+  expect(text).toMatch(/速率 ↑ \d+\.\d KiB\/s ↓ \d+\.\d KiB\/s/);
+  expect(text).toMatch(/速率 ↑ 0 B\/s ↓ \d B\/s/);
+  await expect(frame.locator('.vpn-api').getByText(/个连接 · 累计上传/)).toHaveText(/速率 ↑ \d+(\.\d)? (B|KiB)\/s ↓ \d+(\.\d)? (B|KiB|MiB)\/s$/);
+  await expect(frame.locator('.vpn-api').getByText(/个连接 · 累计上传/)).not.toHaveText(/\d\.\d{2,}/);
+  // Every column starts at the same x in the header and in every row, and a
+  // long route wraps inside its column instead of pushing the traffic out.
+  const layout = await table.evaluate((el) => {
+    const rows = [...el.querySelectorAll('.vpn-api-conn-head, .vpn-api-conn')].filter((row) => row.getClientRects().length);
+    const lefts = [0, 1, 2, 3].map((i) => rows.map((row) => row.children[i].getBoundingClientRect().left));
+    const widths = rows.map((row) => row.children[2].getBoundingClientRect().width);
+    const route = el.querySelector('[role=row]:nth-child(3) .vpn-api-route').getBoundingClientRect();
+    return {lefts, widths, overflow:el.scrollWidth - el.clientWidth, routeHeight:route.height, rowCount:rows.length};
+  });
+  expect(layout.rowCount).toBe(desktop ? 5 : 4);
+  for (const column of layout.lefts) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
+  expect(Math.max(...layout.widths) - Math.min(...layout.widths)).toBeLessThan(1);
+  expect(layout.overflow).toBeLessThanOrEqual(1);
+  expect(layout.routeHeight).toBeGreaterThan(30);
+  await expect(table.locator('.vpn-api-traffic').first()).toHaveCSS('font-variant-numeric', 'tabular-nums');
+  await table.screenshot({path:testInfo.outputPath('vpn-connections-aligned.png')});
+  await expectNoPageOverflow(page);
+});
+
+test('VPN rule sets and local cores go through the plugin file areas', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['set_key','set_core_config','core_form','apply','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_install','core_import',
+    'ruleset_source_save','ruleset_source_delete','ruleset_update'];
+  const methods = ['list','get','create','update'];
+  const areas = [
+    {area:'cores', description:'core uploads', max_bytes:268435456, max_files:4, extensions:[], verify_action:'file_verify', ui:['list','put','delete']},
+    {area:'rulesets', description:'rule sets', max_bytes:134217728, max_files:128, extensions:['.mrs','.yaml','.yml','.txt','.list','.srs','.json','.dat','.mmdb'], verify_action:'file_verify', ui:['list','get','put','delete']}];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.17.0', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}, {id:'ruleset_sources', methods:['list','get']}], actions:ids.map(id => ({id})), control:{files:areas},
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}, {resource:'ruleset_sources', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const records = {hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:false}}};
+  const forms = {hk:{mode:'links', driver:'mihomo', nodes:[{name:'hk-1', type:'ss'}, {name:'hk-2', type:'trojan'}], selected:0, via:[], options:{}, inbounds:[], overlay_bytes:0,
+    groups:[{name:'AUTO', type:'url-test', proxies:['hk-1','hk-2']}], rule_sets:[{file:'cn.mrs', target:'DIRECT', behavior:'domain'}]}};
+  const now = '2026-12-16T08:00:00.123456789Z';
+  const stored = {rulesets:new Map([['cn.mrs', Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3])], ['GeoSite.dat', Buffer.from([0x0a, 1, 2])]]), cores:new Map()};
+  const info = (area, name) => ({area, name, bytes:stored[area].get(name).length, sha256:'ab'.repeat(32), updated_at:now});
+  const actions = [], uploads = [];
+  // GeoSite.dat comes from a URL whose last download failed.
+  const sources = {'GeoSite.dat':{name:'GeoSite.dat', url_display:'https://rules.example/geosite.dat', via_exit:'', interval_hours:24, state:'error',
+    last_checked_at:Date.now() - 3600e3, last_updated_at:Date.now() - 2 * 86400e3, last_error:'[ruleset_fetch_failed] Download failed: i/o timeout', restarted:[]}};
+  // sing-box is installed with an older version kept; Mihomo is not; Xray's install failed.
+  const coreStates = {sing_box:{version:'1.14.9', previous:'1.14.8', versions:[{version:'1.14.9'}, {version:'1.14.8'}]},
+    xray:{versions:[], install:{state:'failed', error:'no asset for linux-amd64'}}};
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const request = route.request(), endpoint = new URL(request.url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:Object.values(records)}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1}}]}});
+    if (endpoint === 'resources/ruleset_sources') return route.fulfill({json:{records:Object.values(sources).map(data => ({key:data.name.toLowerCase(), data:{...data, url:'__redacted__'}}))}});
+    if (endpoint.startsWith('resources/profiles/')) {
+      const k = endpoint.split('/').pop();
+      if (request.method() === 'PUT') records[k] = {key:k, revision:records[k].revision + 1, ...request.postDataJSON()};
+      return route.fulfill({json:records[k]});
+    }
+    if (endpoint.startsWith('files/')) {
+      const [, area, name] = endpoint.split('/').map(decodeURIComponent), def = areas.find(a => a.area === area);
+      if (!name) {
+        const files = [...stored[area].keys()].sort().map(n => info(area, n));
+        return route.fulfill({json:{...def, verified:true, bytes:files.reduce((sum, f) => sum + f.bytes, 0), files}});
+      }
+      const reject = (error) => route.fulfill({status:422, json:{error, code:'plugin_file_rejected'}});
+      if (request.method() === 'PUT') {
+        const body = request.postDataBuffer() || Buffer.alloc(0);
+        uploads.push({area, name, text:body.toString('utf8')});
+        // What file_verify answers for content that does not match its name.
+        if (name.endsWith('.srs') && !body.subarray(0, 3).equals(Buffer.from('SRS'))) return reject('[ruleset_invalid] bad.srs is not a sing-box binary rule set');
+        stored[area].set(name, body);
+        return route.fulfill({json:info(area, name)});
+      }
+      if (request.method() === 'DELETE') {
+        if (name === 'cn.mrs') return reject('[ruleset_in_use] cn.mrs is used by outlet hk');
+        stored[area].delete(name);
+        return route.fulfill({status:204, body:''});
+      }
+      const body = stored[area].get(name);
+      return body ? route.fulfill({body, contentType:'application/octet-stream', headers:{'X-Veer-File-Sha256':'ab'.repeat(32)}}) : route.fulfill({status:404, json:{error:'file not found'}});
+    }
+    const id = endpoint.split('/').pop(), payload = request.postDataJSON().payload;
+    const reads = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status'];
+    if (!reads.includes(id)) actions.push({id, payload});
+    const answer = (result) => route.fulfill({json:{result:reads.includes(id) ? result : undefined}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer(coreStates[payload.driver] || {versions:[]});
+      case 'upstream_interfaces': return answer({items:[{name:'eth0', kind:'ether', up:true, addresses:['192.0.2.9/24']}]});
+      case 'core_form': return answer(forms[payload.key] || {mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'set_core_config': case 'core_install': case 'core_import': case 'set_key': case 'apply': return answer({});
+      case 'ruleset_source_save': {
+        const prev = sources[payload.name] || {state:'never', last_checked_at:0, last_updated_at:0, restarted:[]};
+        const url = payload.url || prev.url;
+        sources[payload.name] = {...prev, name:payload.name, url, url_display:url.split('?')[0] + (url.includes('?') ? '?…' : ''), via_exit:payload.via_exit, interval_hours:payload.interval_hours};
+        return answer({});
+      }
+      case 'ruleset_update': {
+        // The first download is new content and restarts hk; later ones find the same file.
+        const at = Date.now(), changed = !stored.rulesets.has(payload.name);
+        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, changed, last_error:''}, changed ? {last_updated_at:at, restarted:['hk']} : {});
+        stored.rulesets.set(payload.name, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 9]));
+        return answer({});
+      }
+      case 'ruleset_source_delete': delete sources[payload.name]; return answer({});
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+
+  // The rule-set tab lists what the area holds; nothing polls it.
+  await frame.getByRole('tab', {name:'规则集', exact:true}).click();
+  const panel = frame.locator('section.vpn-panel').filter({has:frame.getByRole('heading', {name:'规则集与地理数据', exact:true})});
+  const item = (name) => panel.locator('.vpn-ruleset-item').filter({hasText:name});
+  await expect(item('cn.mrs')).toContainText('Mihomo 二进制规则集');
+  await expect(item('GeoSite.dat')).toContainText('GeoSite 域名库');
+  await expect(panel).toContainText('2 / 128 个文件');
+  // A local file streams up under a name the area accepts.
+  await panel.locator('input[type=file]').setInputFiles({name:'my rules.list', mimeType:'text/plain', buffer:Buffer.from('+.example.com\n')});
+  await expect(item('my-rules.list')).toContainText('Mihomo 文本规则集');
+  expect(uploads.at(-1)).toEqual({area:'rulesets', name:'my-rules.list', text:'+.example.com\n'});
+  await seeToast(page, '已上传 my-rules.list');
+  // The plugin's verdict on a file is shown in the page's words.
+  await panel.locator('input[type=file]').setInputFiles({name:'bad.srs', mimeType:'application/octet-stream', buffer:Buffer.from('nope')});
+  await seeToast(page, '文件内容和扩展名不符');
+  await expect(item('bad.srs')).toHaveCount(0);
+  // Online editing reads the text and writes it back whole.
+  await item('my-rules.list').getByRole('button', {name:'编辑', exact:true}).click();
+  const content = panel.getByLabel('内容', {exact:true});
+  await expect(content).toHaveValue('+.example.com\n');
+  await content.fill('+.example.com\n+.example.org\n');
+  await panel.getByRole('button', {name:'保存', exact:true}).click();
+  await expect.poll(() => uploads.at(-1)).toEqual({area:'rulesets', name:'my-rules.list', text:'+.example.com\n+.example.org\n'});
+  await expect(content).toBeHidden();
+  // A binary rule set has no editor, but shows where the core finds it.
+  await expect(item('cn.mrs').getByRole('button', {name:'编辑', exact:true})).toHaveCount(0);
+  await item('cn.mrs').getByRole('button', {name:'如何引用', exact:true}).click();
+  await expect(panel.locator('.vpn-ruleset-path code')).toHaveText('./veer-rulesets/cn.mrs');
+  await expect(panel.locator('.vpn-snippet')).toContainText('RULE-SET,cn.mrs,DIRECT');
+  await panel.getByRole('button', {name:'关闭', exact:true}).click();
+  // A remote rule set shows where it comes from and how its last download went.
+  await expect(item('GeoSite.dat').locator('.vpn-ruleset-source')).toContainText('更新失败');
+  await expect(item('GeoSite.dat')).toContainText('https://rules.example/geosite.dat');
+  await expect(item('GeoSite.dat')).toContainText('本机路由（直连） · 每 24 小时更新');
+  await expect(item('GeoSite.dat').locator('.vpn-error')).toContainText('下载规则集失败');
+  await expect(item('GeoSite.dat').getByRole('button', {name:'远端设置', exact:true})).toBeVisible();
+  await expect(item('my-rules.list').getByRole('button', {name:'设置远端', exact:true})).toBeVisible();
+  // A new remote rule set downloads through an outlet, on a schedule; saving can update at once.
+  await panel.getByRole('button', {name:'添加远端规则集', exact:true}).click();
+  const source = panel.locator('.vpn-ruleset-source-editor');
+  await expect(source).toContainText('添加远端规则集');
+  await expectActionsFollowFields(source);
+  await source.getByLabel('文件名', {exact:true}).fill('cn-ip.mrs');
+  await source.getByLabel('下载地址', {exact:true}).fill('https://rules.example/cn-ip.mrs?token=s3cret');
+  await expect(source.getByLabel('下载线路', {exact:true}).locator('option')).toHaveText(['本机路由（直连）', '经出口 hk']);
+  await source.getByLabel('下载线路', {exact:true}).selectOption('hk');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('200');
+  await source.getByRole('button', {name:'保存并立即更新', exact:true}).click();
+  await seeToast(page, '更新间隔请填 0–168');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('12');
+  await expectNoPageOverflow(page);
+  await source.screenshot({path:testInfo.outputPath('vpn-rule-set-source.png')});
+  await source.getByRole('button', {name:'保存并立即更新', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id.startsWith('ruleset_')).map(a => [a.id, a.payload])).toEqual([
+    ['ruleset_source_save', {name:'cn-ip.mrs', url:'https://rules.example/cn-ip.mrs?token=s3cret', via_exit:'hk', interval_hours:12}],
+    ['ruleset_update', {name:'cn-ip.mrs'}]]);
+  await expect(source).toBeHidden();
+  await seeToast(page, '出口 hk 已重启');
+  await expect(item('cn-ip.mrs').locator('.vpn-ruleset-source')).toContainText('已同步');
+  await expect(item('cn-ip.mrs')).toContainText('https://rules.example/cn-ip.mrs?…');
+  await expect(item('cn-ip.mrs')).not.toContainText('s3cret');
+  await expect(item('cn-ip.mrs')).toContainText('经出口 hk · 每 12 小时更新');
+  await expect(item('cn-ip.mrs')).toContainText('这次更新重启了出口 hk');
+  // The same content again: the toast says so and nothing restarted.
+  await item('cn-ip.mrs').getByRole('button', {name:'立即更新', exact:true}).click();
+  await seeToast(page, 'cn-ip.mrs 已检查，内容没有变化，未重启。');
+  await expect(item('cn-ip.mrs')).not.toContainText('这次更新重启了出口 hk');
+  // Its settings keep the stored URL when the field stays empty.
+  await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
+  await expect(source.getByLabel('文件名', {exact:true})).toHaveJSProperty('readOnly', true);
+  await expect(source.getByLabel('下载地址', {exact:true})).toHaveAttribute('placeholder', '留空保持 https://rules.example/cn-ip.mrs?…');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('0');
+  await source.getByRole('button', {name:'仅保存', exact:true}).click();
+  await expect.poll(() => actions.at(-1)).toEqual({id:'ruleset_source_save', payload:{name:'cn-ip.mrs', url:'', via_exit:'hk', interval_hours:0}});
+  await expect(item('cn-ip.mrs')).toContainText('仅手动更新');
+  await pacePluginFrameRequests(page);
+  // Deleting asks first; a rule set in use stays, with the reason.
+  await item('cn.mrs').getByRole('button', {name:'删除', exact:true}).click();
+  await expect(page.locator('#confirmMessage')).toContainText('cn.mrs');
+  await page.locator('#confirmSubmitBtn').click();
+  await seeToast(page, '规则集正在使用');
+  await expect(item('cn.mrs')).toHaveCount(1);
+  await expectNoPageOverflow(page);
+  await panel.screenshot({path:testInfo.outputPath('vpn-rule-sets.png')});
+  await pacePluginFrameRequests(page);
+
+  // Cores: each card shows its state and default version; the page opens on an installed core.
+  await frame.getByRole('tab', {name:'核心管理', exact:true}).click();
+  const coreCards = frame.locator('.vpn-core-options .vpn-type');
+  await expect(coreCards.nth(0)).toContainText('未安装');
+  await expect(coreCards.nth(1).locator('.vpn-core-option-state')).toHaveText(/^已安装\s*1\.14\.9$/);
+  await expect(coreCards.nth(2)).toContainText('安装失败');
+  await expect(coreCards.nth(1)).toHaveAttribute('aria-pressed', 'true');
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('sing-box');
+  await expect(frame.locator('.vpn-core-version')).toHaveText('1.14.9');
+  // Installed versions are a block of their own, with their buttons right under the list.
+  const versionsBlock = frame.locator('.vpn-core-versions');
+  await expect(versionsBlock.getByRole('combobox', {name:'已安装核心版本', exact:true})).toHaveValue('1.14.9');
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(versionsBlock.getByRole('button',{name,exact:true})).toBeVisible();
+  await expectActionsFollowFields(versionsBlock);
+  // Install online and upload are two equal choices; neither is folded away.
+  const installBlock = frame.locator('.vpn-core-install');
+  await expect(installBlock.getByRole('tab', {name:'在线安装', exact:true})).toHaveAttribute('aria-selected', 'true');
+  await expect(installBlock.getByRole('tab', {name:'上传本地核心', exact:true})).toBeVisible();
+  await expectActionsFollowFields(installBlock);
+  await expectNoPageOverflow(page);
+  await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-installed.png')});
+  // A core with nothing installed has no version list and no version buttons.
+  await coreCards.nth(0).click();
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('Mihomo');
+  await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
+  await expect(versionsBlock).toBeHidden();
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(frame.getByRole('button',{name,exact:true})).toHaveCount(0);
+  await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-empty.png')});
+  // A download may leave through an applied outlet; a local core uploads and installs.
+  const via = installBlock.getByLabel('下载线路', {exact:true});
+  await expect(via.locator('option')).toHaveText(['本机路由（直连）', '经出口 hk']);
+  await via.selectOption('hk');
+  await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'core_install').at(-1)?.payload).toEqual({driver:'mihomo', version:'', sha256:'', via_exit:'hk'});
+  await installBlock.getByRole('tab', {name:'上传本地核心', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'安装 / 更新', exact:true})).toBeHidden();
+  await expectActionsFollowFields(installBlock);
+  await frame.getByLabel('核心文件', {exact:true}).setInputFiles({name:'mihomo-linux-amd64-v1.19.33.gz', mimeType:'application/gzip', buffer:Buffer.from([0x1f, 0x8b, 8, 0])});
+  await frame.getByLabel('版本号', {exact:true}).fill('v1.19.33-local');
+  await frame.getByRole('button', {name:'上传并安装', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'core_import').at(-1)?.payload).toEqual({driver:'mihomo', name:'mihomo-linux-amd64-v1.19.33.gz', version:'v1.19.33-local', member:''});
+  expect(uploads.at(-1)).toMatchObject({area:'cores', name:'mihomo-linux-amd64-v1.19.33.gz'});
+  await seeToast(page, 'mihomo-linux-amd64-v1.19.33.gz 已上传');
+  await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-upload.png')});
+  await pacePluginFrameRequests(page);
+
+  // The outlet editor picks uploaded files for rule-set routing; no paths to type.
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await frame.locator('.vpn-outlet').getByRole('button', {name:'编辑', exact:true}).click();
+  // The editor rebuilds its sections while it loads the outlet: open one once it has loaded.
+  await expect(frame.locator('.vpn-editor h2')).toHaveText('编辑出口 · hk');
+  await frame.getByText('分流与高级配置', {exact:true}).click();
+  const rules = frame.locator('.vpn-ruleset-rules'), rows = rules.locator('.vpn-ruleset-rule');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first().getByLabel('规则集', {exact:true})).toHaveValue('cn.mrs');
+  await expect(rows.first().getByLabel('内容类型', {exact:true}).locator('option')).toHaveText(['域名 (domain)', 'IP 网段 (ipcidr)']);
+  // Mihomo reads Mihomo files only; strategy groups and their nodes are targets.
+  await expect(rows.first().getByLabel('规则集', {exact:true}).locator('option')).toHaveText(['GeoSite.dat', 'cn-ip.mrs', 'cn.mrs', 'my-rules.list']);
+  await expect(rows.first().getByLabel('去向', {exact:true}).locator('option')).toHaveText(['代理（默认去向）', '直连', '拒绝', '策略组 AUTO', '节点 hk-1', '节点 hk-2']);
+  await rules.getByRole('button', {name:'添加规则', exact:true}).click();
+  const geo = rows.nth(1);
+  await geo.getByLabel('规则集', {exact:true}).selectOption('GeoSite.dat');
+  await geo.getByLabel('分类 / 代码', {exact:true}).fill('category-ads-all');
+  await geo.getByLabel('去向', {exact:true}).selectOption('REJECT');
+  // DNS lists take uploaded rule sets of this core by name, once.
+  await frame.getByLabel('下游 DNS').selectOption('on');
+  const split = frame.locator('.vpn-dns-split'), insert = split.getByLabel('插入规则集…', {exact:true});
+  await expect(insert.locator('option')).toHaveText(['插入规则集…', 'cn-ip.mrs', 'cn.mrs', 'my-rules.list']);
+  await insert.selectOption('cn.mrs');
+  await insert.selectOption('cn.mrs');
+  await expect(split.getByLabel('直连解析名单', {exact:true})).toHaveValue('rule-set:cn.mrs');
+  await expect(insert).toHaveValue('');
+  await split.getByRole('checkbox', {name:'直连规则的域名也用直连 DNS', exact:true}).check();
+  await expectNoPageOverflow(page);
+  await rules.screenshot({path:testInfo.outputPath('vpn-rule-set-routing.png')});
+  await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'set_core_config').length).toBe(1);
+  expect(actions.find(a => a.id === 'set_core_config').payload.rule_sets).toEqual([
+    {file:'cn.mrs', target:'DIRECT', behavior:'domain'}, {file:'GeoSite.dat', target:'REJECT', value:'category-ads-all'}]);
+  expect(actions.find(a => a.id === 'set_core_config').payload.options).toMatchObject({dns_hijack:true, dns_direct:['rule-set:cn.mrs'], dns_follow_rules:true, direct_dns:'223.5.5.5'});
+  await expectReadableThemes(page, frame.locator('body'));
+  // The rejected upload and the refused delete above.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 422/.test(entry)));
+});
+
+test('VPN subscription refresh says what it rebuilt; a list that fails to load keeps a banner with a retry', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','sub_list','sub_save','sub_refresh','sub_delete','sub_apply_to_profile'];
+  const methods = ['list','get','create','update'];
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
+  const records = {hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:false}}};
+  const sub = {key:'corp', name:'Corp', node_count:2, format:'links', state:'ready', has_url:true, last_error:''};
+  // The refreshes: new nodes that restart hk, nothing new, then a DNS failure through the exit.
+  const outcomes = [{nodes_changed:true, restarted:['hk'], updated:['hk'], unchanged:[]}, {nodes_changed:false, restarted:[], updated:[], unchanged:['hk']}, null];
+  const dnsError = 'dial: lookup sub.example.test: 1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout';
+  // The list fails on the first load and again when its tab is opened a second time.
+  let listFailures = 2;
+  await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
+  await page.route('**/api/plugins/vpn_core/**', route => {
+    const request = route.request(), endpoint = new URL(request.url()).pathname.split('/vpn_core/')[1];
+    if (endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins/vpn_core/ui', endpoint.slice('assets/'.length));
+      return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
+    }
+    if (endpoint === 'resources/profiles') return route.fulfill({json:{records:Object.values(records)}});
+    if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1}}]}});
+    const id = endpoint.split('/').pop();
+    const answer = (result) => route.fulfill({json:{result}});
+    switch (id) {
+      case 'health_status': return answer({items:[]});
+      case 'core_status': return answer({versions:[]});
+      case 'upstream_interfaces': return answer({items:[]});
+      case 'core_form': return answer({mode:'empty'});
+      case 'inspect': return answer({phase:'applied', driver:'mihomo'});
+      case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
+      case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
+      case 'sub_list':
+        // The host wraps the plugin's error; the page still explains its code.
+        if (listFailures-- > 0) return route.fulfill({status:500, json:{error:'control handler onAction failed: [sub_not_found] subscription store is busy'}});
+        return answer({items:[sub]});
+      case 'sub_refresh': {
+        const outcome = outcomes.shift();
+        if (!outcome) {
+          sub.last_error = '[sub_fetch_failed] ' + dnsError;
+          return route.fulfill({status:500, json:{error:'control handler onAction failed: [sub_fetch_failed] ' + dnsError}});
+        }
+        sub.last_sync = {at:Date.now(), ...outcome};
+        return route.fulfill({json:{}});
+      }
+    }
+    return route.fulfill({status:404, json:{error:'unknown fixture'}});
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugin-vpn');
+  const frame = page.frameLocator('#tab-plugin-vpn .plugin-page-frame');
+  const toasts = page.locator('#toastStack');
+  await expect(frame.locator('.vpn-outlet')).toHaveCount(1);
+  // The list fails: a lasting banner on that tab, explained, with a retry; no toast for it.
+  await frame.getByRole('tab', {name:'订阅', exact:true}).click();
+  const banner = frame.locator('.vpn-notice');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('找不到订阅或尚未拉取节点');
+  await expect(banner).toContainText('原始信息：subscription store is busy');
+  await expect(banner).not.toContainText('control handler');
+  await expect(toasts).not.toContainText('subscription store is busy');
+  // It belongs to its tab: other tabs do not show it.
+  await frame.getByRole('tab', {name:/^出口/}).click();
+  await expect(banner).toBeHidden();
+  await frame.getByRole('tab', {name:'订阅', exact:true}).click();
+  await expect(banner).toBeVisible();
+  await expectReadableThemes(page, banner);
+  await banner.getByRole('button', {name:'重试', exact:true}).click();
+  await expect(banner).toBeHidden();
+  const card = frame.locator('.vpn-sub-card:visible');
+  await expect(card).toHaveCount(1);
+  // Each refresh says what it did to the outlets, and the card keeps the last result.
+  const refresh = card.getByRole('button', {name:'刷新订阅', exact:true});
+  await refresh.click();
+  await seeToast(page, '订阅已更新并重建，出口 hk 已重启。');
+  await expect(card).toContainText('订阅已更新并重建，出口 hk 已重启。');
+  await refresh.click();
+  await seeToast(page, '订阅内容无变化，未重建、未重启。');
+  await expect(card).toContainText('上次刷新');
+  await expect(card).toContainText('订阅内容无变化，未重建、未重启。');
+  // A failed refresh is a toast with the explanation and the real upstream errors; the card keeps its lasting error.
+  await refresh.click();
+  for (const part of ['拉取订阅失败', 'SERVFAIL, EDE 10 RRSIGs Missing', '8.8.8.8:53: i/o timeout']) await expect(toasts).toContainText(part);
+  await expect(toasts).not.toContainText('control handler');
+  await seeToast(page);
+  await expect(card.locator('.vpn-error')).toContainText('拉取订阅失败');
+  await expect(banner).toBeHidden();
+  await expectNoPageOverflow(page);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
 
 test('VPN page follows the host locale without losing edits', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.evaluate(() => window.VeerApp.setLocale('en-US'));
-  const methods = ['list','get','create','update'], actions = ['core_form','health_status','health_check','core_status'];
+  const methods = ['list','get','create','update'], actions = ['core_form','health_status','health_check','core_status','steering_get','steering_stats'];
   const profile = {slot:1, addresses:['10.77.0.1/32'], peers:[{public_key:Buffer.alloc(32,2).toString('base64'), allowed_ips:['0.0.0.0/0']}], remote_routes:[]};
   const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.9.0', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:actions.map(id => ({id})),
@@ -578,6 +1398,10 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
     if (endpoint === 'actions/health_status') return route.fulfill({json:{result:{items:[{key:'home', settings:{enabled:false}, state:'unhealthy',
       result:{reason:'http_status', status_code:503, message:'检测目标返回 HTTP 503', latency_ms:12, checked_at:Date.now(), consecutive_failures:2}}]}}});
     if (endpoint === 'actions/core_status') return route.fulfill({json:{result:{versions:[]}}});
+    if (endpoint === 'actions/steering_get') return route.fulfill({json:{result:{plan:{interfaces:['br-lan'], bypass:[], rules:[{id:'r1', match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', exit:'home', ipv6:'block', enabled:true, group:1}]},
+      exits:[{key:'home', egress_id:64001, interface:'veerwg1'}], targets:[{egress_id:64001, record_key:'home', status:'pending', bytes_in:0, bytes_out:0, active_flows:0}],
+      interfaces:[{name:'br-lan', kind:'bridge', up:true}], missing:['lan9'], active:true, steer_interfaces:['br-lan']}}});
+    if (endpoint === 'actions/steering_stats') return route.fulfill({json:{result:{rules:[{id:'r1', group:1, forward_packets:2, forward_bytes:100, reply_packets:1, reply_bytes:60}], targets:[], at:Date.now()}}});
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
   await page.evaluate(() => window.VeerApp.loadPlugins());
@@ -620,7 +1444,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   expect(await chinese()).toEqual([]);
   await frame.getByRole('tab', {name:'Cores', exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('Not installed');
-  await expect(frame.locator('.vpn-status-line')).toHaveText('Install a core from the official releases, or use one already on this host.');
+  await expect(frame.locator('.vpn-status-line')).toHaveText('No version is installed yet. Install an official release online, or upload a local core file.');
   expect(await chinese()).toEqual([]);
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));
@@ -628,6 +1452,33 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
   await expect(frame.getByRole('tab', {name:'核心管理', exact:true})).toBeVisible();
+
+  // The new panels speak English too: server role, listeners, steering and the egress target.
+  await page.evaluate(() => window.VeerApp.setLocale('en-US'));
+  await frame.getByRole('tab', {name:/^Outlets/}).click();
+  await expect(frame.locator('.vpn-target-line')).toHaveText('Egress targetPending0 active flows');
+  // An applied exit changes its role only after a teardown: the other roles are off and the editor says why.
+  await expect(frame.getByRole('button', {name:'WireGuard server', exact:true})).toBeDisabled();
+  await expect(frame.locator('.vpn-type-lock')).toContainText('tear it down');
+  await header.getByRole('button', {name:'New outlet', exact:true}).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await frame.getByRole('button', {name:'WireGuard server', exact:true}).click();
+  await expect(frame.getByLabel('Listen port (UDP)', {exact:true})).toHaveValue('51820');
+  expect(await chinese()).toEqual([]);
+  // Only defaults so far: another type replaces them without asking.
+  await frame.getByRole('button', {name:'Mihomo', exact:true}).click();
+  await expect(page.locator('#confirmMessage')).toBeHidden();
+  await frame.getByRole('button', {name:'Add listener', exact:true}).click();
+  await frame.locator('.vpn-inbound').getByLabel('Protocol', {exact:true}).selectOption('trojan');
+  await expect(frame.locator('.vpn-inbound')).toContainText('Server name (SNI)');
+  expect(await chinese()).toEqual([]);
+  await frame.getByRole('tab', {name:'Steering', exact:true}).click();
+  await expect(frame.locator('.vpn-flow').first()).toContainText('These interfaces do not exist: lan9');
+  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 packets');
+  expect(await chinese()).toEqual([]);
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 包');
+  await expect(frame.locator('.vpn-inbound')).toContainText('服务器名（SNI）');
 });
 
 test('plugin installation controls follow the host policy while plugin pages remain accessible', async ({ page }, testInfo) => {
@@ -663,100 +1514,6 @@ test('plugin installation controls follow the host policy while plugin pages rem
   await expect(page.locator('#addPluginBtn')).toBeHidden();
 });
 
-async function installDashboardFixtures(page, locale) {
-  const errors = [];
-  browserErrors.set(page, errors);
-  page.on('pageerror', (error) => errors.push('pageerror: ' + error.message));
-  page.on('console', (message) => {
-    if (message.type() === 'error') errors.push('console: ' + message.text());
-  });
-
-  await page.addInitScript((selectedLocale) => {
-    if (window !== window.top) return;
-    localStorage.setItem('veer_locale', selectedLocale);
-    localStorage.setItem('veer_theme', 'light');
-  }, locale);
-
-  await page.route('**/api/**', async (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname === '/api/plugins/nf_counter/assets/index.html') {
-      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: pluginPageHTML });
-      return;
-    }
-    if (route.request().method() === 'GET' && apiFixtures.has(url.pathname)) {
-      await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(apiFixtures.get(url.pathname)) });
-      return;
-    }
-    await route.fulfill({
-      status: 404,
-      contentType: 'application/json; charset=utf-8',
-      body: JSON.stringify({ error: 'missing E2E fixture: ' + route.request().method() + ' ' + url.pathname })
-    });
-  });
-}
-
-async function openDashboard(page, testInfo) {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  const locale = testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
-  await installDashboardFixtures(page, locale);
-  await page.goto('/');
-  await expect(page.locator('#app')).toBeVisible();
-  await expect(page.locator('#masterVersion')).toHaveText('01234567');
-  await page.evaluate(() => document.fonts.ready);
-}
-
-async function expectReadableThemes(page, scope) {
-  for (const theme of ['light', 'dark']) {
-    await page.evaluate((theme) => window.VeerApp.setTheme(theme), theme);
-    await expect.poll(() => scope.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
-    expect(await contrastIssues(scope), theme).toEqual([]);
-    if (theme === 'dark') expect(await brightDarkSurfaces(scope)).toEqual([]);
-  }
-}
-
-async function expectNoPageOverflow(page) {
-  const overflow = await page.evaluate(() => Array.from(document.querySelectorAll('body *')).filter((el) => {
-    const box = el.getBoundingClientRect();
-    return box.width > 0 && box.left >= 0 && box.right > window.innerWidth + 1;
-  }).slice(0, 15).map((el) => ({ element: el.tagName + '#' + el.id + '.' + el.className, width: el.getBoundingClientRect().width, right: el.getBoundingClientRect().right, minWidth: getComputedStyle(el).minWidth, display: getComputedStyle(el).display })));
-  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)) console.log('Overflow elements:', overflow);
-  await expect.poll(() => page.evaluate(() => (
-    document.documentElement.scrollWidth - document.documentElement.clientWidth
-  )), { message: 'page-level horizontal overflow' }).toBeLessThanOrEqual(1);
-}
-
-// Labels built once (aria-label, placeholder, title) must follow a locale switch,
-// so no element may keep a string that only the other locale uses. A plugin frame's
-// title is the plugin's name, not a translation.
-async function staleLocaleStrings(page) {
-  return page.evaluate(() => {
-    const app = window.VeerApp;
-    const current = app.translations[app.state.locale];
-    const previous = app.translations[app.state.locale === 'en-US' ? 'zh-CN' : 'en-US'];
-    const currentValues = new Set(Object.values(current));
-    const stale = new Set(Object.keys(previous).map((key) => previous[key]).filter((value) => !/\{\{/.test(value) && !currentValues.has(value)));
-    const found = [];
-    // Attributes are checked everywhere: hidden palettes and drawers keep theirs when shown.
-    // Text is checked where visible: hidden tabs re-render when they are opened.
-    document.querySelectorAll('body *').forEach((el) => {
-      const name = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '');
-      ['aria-label', 'placeholder', 'title'].forEach((attr) => {
-        if (stale.has(el.getAttribute(attr)) && !(el.tagName === 'IFRAME' && attr === 'title')) found.push(name + '@' + attr + ': ' + el.getAttribute(attr));
-      });
-      if (el.closest('script, style, option') || !el.checkVisibility()) return;
-      el.childNodes.forEach((child) => {
-        if (child.nodeType === Node.TEXT_NODE && stale.has(child.textContent.trim())) found.push(name + ': ' + child.textContent.trim());
-      });
-    });
-    return found;
-  });
-}
-
-async function navigatePage(page, tab) {
-  if (page.viewportSize().width < 860) await page.locator('#sidebarToggle').click();
-  await page.locator('[data-tab="' + tab + '"]').click();
-}
-
 test('Patchbay resource lists, drawers, filtering and hash navigation work without losing edits', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const rules = [
@@ -782,6 +1539,9 @@ test('Patchbay resource lists, drawers, filtering and hash navigation work witho
   await expect(page.locator('#rulesBody .patch-route')).toHaveCount(3);
   await expect(page.locator('#rulesBody')).toContainText('Port 587 is already in use');
   await expectNoPageOverflow(page);
+  // The count line sits the toolbar's 10 px gap below the search box, as on the other lists.
+  const searchGap = await page.evaluate(() => document.querySelector('#tab-rules .table-meta-row').getBoundingClientRect().top - document.querySelector('#rulesSearchInput').getBoundingClientRect().bottom);
+  expect(Math.abs(searchGap - 10)).toBeLessThan(0.5);
   await page.screenshot({ path: testInfo.outputPath('patchbay-list-light.png'), fullPage: true });
   await page.evaluate(() => window.VeerApp.setTheme('dark'));
   expect(await contrastIssues(page.locator('body'))).toEqual([]);
@@ -802,6 +1562,28 @@ test('Patchbay resource lists, drawers, filtering and hash navigation work witho
   await expect(page.locator('#confirmModal')).toBeVisible();
   await page.locator('#confirmCancelBtn').click();
   await expect(page.locator('#ruleRemark')).toHaveValue('web-updated');
+  // The transparent-source warning is a quiet notice with a close cross; closed, the
+  // same warning stays away while the form re-checks it, and comes back on a new one.
+  await page.evaluate(() => document.querySelectorAll('#resourceDrawer details').forEach((el) => { el.open = true; }));
+  const transparent = page.locator('#ruleTransparent');
+  const transparentWarning = page.locator('#ruleTransparentWarning');
+  await expect(transparentWarning).toBeHidden();
+  await transparent.check();
+  await expect(transparentWarning).toBeVisible();
+  await expect(transparentWarning).toHaveAttribute('data-tone', 'info');
+  await expect(transparentWarning.locator('.ui-notice-body')).not.toHaveText('');
+  await expectReadableThemes(page, page.locator('#resourceDrawer'));
+  await transparentWarning.getByRole('button', { name: /关闭提示|Dismiss/ }).click();
+  await expect(transparentWarning).toBeHidden();
+  await transparent.uncheck();
+  await transparent.check();
+  await expect(transparentWarning).toBeHidden();
+  await page.locator('#outIP').fill('198.51.100.7');
+  await expect(transparentWarning).toBeVisible();
+  await expect(transparentWarning).toHaveAttribute('data-tone', 'warn');
+  await page.locator('#outIP').fill('10.0.0.12');
+  await transparent.uncheck();
+  await expect(transparentWarning).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath('patchbay-edit-drawer.png'), fullPage: true });
   await page.locator('#ruleSubmitBtn').click();
   await expect(page.locator('#resourceDrawer')).toBeHidden();
@@ -884,7 +1666,8 @@ test('Patchbay preserves every resource editor and isolates network leases and d
 });
 
 test('bundled plugin pages share host actions and themes at desktop and 375px', async ({ page }, testInfo) => {
-  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer'].map((id) => {
+  test.slow();
+  const plugins = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'dns_core', 'qos', 'multiwan', 'ddns', 'upnp'].map((id) => {
     const root = path.resolve(__dirname, '../../../plugins', id);
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
     const ui = manifest.control.register.ui;
@@ -927,6 +1710,838 @@ test('bundled plugin pages share host actions and themes at desktop and 375px', 
   await expect(page.locator('.sidebar-brand')).toBeInViewport();
   expect(await page.locator('.sidebar nav').evaluate((nav) => nav.scrollHeight > nav.clientHeight)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('sidebar-short.png'), fullPage: true });
+});
+
+test('LAN traffic card totals the member ports and starts over when the port set changes', async ({ page }, testInfo) => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  // Each answer is 5 s after the one before and every port has moved on at
+  // its own rate, so it does not matter how often the page asks. The bridge
+  // device stands still: the dataplane takes packets from the ports and
+  // sends to them without it.
+  const KiB = 1024;
+  const start = { lanp0: [1024 * KiB, 30720 * KiB], lanp1: [512 * KiB, 2048 * KiB], tap100: [7 * 1024 * 1024 * KiB, 9 * 1024 * 1024 * KiB] };
+  const rate = { lanp0: [256 * KiB, 1536 * KiB], lanp1: [128 * KiB, 256 * KiB], tap100: [0, 1024 * KiB] };
+  const link = (name, rx, tx) => ({ name, ifindex: 1, up: true, oper_state: 'up', statistics: { rx_packets: Math.floor(rx / 1000), tx_packets: Math.floor(tx / 1000), rx_bytes: rx, tx_bytes: tx, rx_errors: 0, tx_errors: 0, rx_dropped: 0, tx_dropped: 0 } });
+  const members = ['lanp0', 'lanp1'];
+  let asked = 0;
+  let last = null;
+  const trafficStats = () => {
+    const tick = asked++;
+    const ports = members.map((name) => link(name, start[name][0] + tick * 5 * rate[name][0], start[name][1] + tick * 5 * rate[name][1]));
+    const statistics = {};
+    for (const field of Object.keys(ports[0].statistics)) statistics[field] = ports.reduce((sum, port) => sum + port.statistics[field], 0);
+    last = { available: true, profile_key: 'default', sampled_at_ms: 1700000000000 + tick * 5000, counter_scope: 'linux_link', bridge: link('br-lan', 4096, 8192), ports, total: { scope: 'member_ports', ports: members.slice(), statistics } };
+    return last;
+  };
+  const bytes = (value) => {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+    return value.toFixed(index === 0 || value >= 100 ? 0 : (value >= 10 ? 1 : 2)) + ' ' + units[index];
+  };
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const parts = new URL(route.request().url()).pathname.split('/');
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[4] === 'actions' && parts[5] === 'traffic_stats') return route.fulfill({ json: { result: trafficStats(), status: 'completed' } });
+    const profile = { key: 'default', data: { lan_id: 'default', bridge: 'br-lan', ports: ['lanp0', 'lanp1'], addresses: ['192.168.50.1/24'] }, enabled: true };
+    if (parts.length > 6) return route.fulfill({ json: parts[5] === 'profiles' ? profile : { key: parts[6], data: {}, enabled: true } });
+    return route.fulfill({ json: { records: parts[3] === 'lan_core' && parts[5] === 'profiles' ? [profile] : [], result: {}, status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-lan');
+  const iframe = page.frameLocator('#tab-plugin-lan iframe');
+  await expect(iframe.locator('main')).toBeVisible();
+  const tile = (label) => iframe.locator('.veer-stat', { hasText: label }).locator('span').nth(1);
+  const upload = tile(/（RX）|\(RX\)/);
+  const download = tile(/（TX）|\(TX\)/);
+  const sent = tile(/累计发送|Transmitted/);
+  const shown = () => expect.poll(async () => (await sent.textContent()) === bytes(last.total.statistics.tx_bytes)).toBe(true);
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  await shown();
+  // From here the page samples only when the test says so: its 5 s timer
+  // skips a hidden document, and becoming visible is what makes it ask.
+  const body = iframe.locator('body');
+  await body.evaluate(() => Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.__lanShown ? 'visible' : 'hidden') }));
+  const sample = async () => {
+    const before = asked;
+    await body.evaluate(() => { window.__lanShown = true; document.dispatchEvent(new Event('visibilitychange')); window.__lanShown = false; });
+    await expect.poll(() => asked).toBeGreaterThan(before);
+    await shown();
+  };
+  await sample();
+  await sample();
+  // 256 + 128 KiB/s up and 1536 + 256 KiB/s down: neither is one port's
+  // rate, and the bridge's would be 0 B/s.
+  await expect(upload).toHaveText('384 KiB/s');
+  await expect(download).toHaveText('1.75 MiB/s');
+  await expect(tile(/累计接收|Received/)).toHaveText(bytes(last.total.statistics.rx_bytes));
+  await expect(iframe.locator('.lan-traffic-table tbody tr')).toHaveCount(2);
+
+  // A port that joins brings counters of gigabytes with it. They are no
+  // traffic of the last 5 s: the total starts a new series.
+  members.push('tap100');
+  await sample();
+  await expect(sent).toHaveText(/GiB$/);
+  await expect(upload).toHaveText('—');
+  await expect(download).toHaveText('—');
+  await expect(iframe.locator('.lan-traffic-table tbody tr')).toHaveCount(3);
+  await sample();
+  await expect(upload).toHaveText('384 KiB/s');
+  await expect(download).toHaveText('2.75 MiB/s');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('lan-traffic.png'), fullPage: true });
+});
+
+test('LAN page offers this router as DNS only where DNS Core serves the bridge and shows the local DNS state', async ({ page }, testInfo) => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  // What dns_local_status answers for br-lan; the other bridges are not served.
+  const unlisted = (name) => ({ available: false, managed: false, bound: false, code: 'not_listed', reason: name + " is not one of DNS Core's listen interfaces.", ipv4: [], ipv6: [] });
+  let served = unlisted('br-lan');
+  const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['lanp0'], addresses: ['192.168.50.1/24'], dhcpv4_enabled: true, dns_mode: 'auto', dns_servers: [] } };
+  const wanDNS = { mode: 'auto', source: 'wan_core', servers: ['10.0.0.53', '2001:db8:53::53'] };
+  const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.50.1/24'], dns: wanDNS } };
+  // The local state the next apply_network reports.
+  let localAfterApply = { state: 'active', code: '', reason: '', ipv4: ['192.168.50.1'], ipv6: ['2001:db8:60::1'], backup: false, pending_since_ms: null };
+  const asked = [];
+  const applied = [];
+  const saved = [];
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').map(decodeURIComponent);
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[4] === 'actions') {
+      const payload = (request.postDataJSON() || {}).payload || {};
+      if (parts[5] === 'dns_local_status') {
+        asked.push(payload);
+        const bridges = {};
+        for (const name of payload.bridges || [payload.bridge]) bridges[name] = name === 'br-lan' ? served : unlisted(name);
+        return route.fulfill({ json: { result: { provider: true, state: 'running', bridges }, status: 'completed' } });
+      }
+      if (parts[5] === 'apply_network') {
+        applied.push(payload);
+        profile.data = { ...payload };
+        status.data.dns = payload.dns_mode === 'local'
+          ? { mode: 'local', source: localAfterApply.state === 'fallback' ? 'wan_core' : 'dns_core', servers: localAfterApply.state === 'fallback' ? wanDNS.servers : localAfterApply.ipv4.concat(localAfterApply.ipv6), local: localAfterApply }
+          : wanDNS;
+        return route.fulfill({ json: { result: {}, status: 'completed' } });
+      }
+      return route.fulfill({ json: { result: { available: false }, status: 'completed' } });
+    }
+    if (request.method() === 'PUT' || request.method() === 'POST') {
+      const body = request.postDataJSON();
+      saved.push(body.data);
+      profile.data = { ...body.data };
+      return route.fulfill({ json: { key: 'default', data: profile.data, enabled: true } });
+    }
+    if (parts.length > 6) return route.fulfill({ json: parts[5] === 'profiles' ? profile : (parts[5] === 'status' ? status : { key: parts[6], data: {}, enabled: true }) });
+    const list = parts[3] !== 'lan_core' ? [] : (parts[5] === 'profiles' ? [profile] : (parts[5] === 'status' ? [status] : []));
+    return route.fulfill({ json: { records: list, result: {}, status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-lan');
+  const iframe = page.frameLocator('#tab-plugin-lan iframe');
+  await expect(iframe.locator('main')).toBeVisible();
+  const dnsMode = iframe.locator('.lan-service-section select');
+  const option = dnsMode.locator('option[value="local"]');
+  const note = iframe.locator('.lan-dns-note');
+  const cardButton = iframe.locator('.lan-dns-local-button');
+
+  // DNS Core does not listen on br-lan: the option is off, the form and the
+  // card say why and where to fix it.
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  expect(asked[0].bridges).toContain('br-lan');
+  await expect(option).toHaveJSProperty('disabled', true);
+  await expect(note).toContainText(/br-lan/);
+  await expect(note).toContainText(/DNS 页|DNS page/);
+  await expect(cardButton).toBeDisabled();
+  await expect(iframe.locator('.lan-dns-local-row')).toContainText(/br-lan/);
+
+  // A bridge name typed into the form is asked about once it settles.
+  const before = asked.length;
+  const bridgeInput = iframe.locator('input[placeholder="br-lan"]');
+  await bridgeInput.fill('br-guest');
+  await expect.poll(() => asked.length).toBe(before + 1);
+  expect(asked[asked.length - 1].bridges).toEqual(['br-guest', 'br-lan']);
+  await expect(note).toContainText(/br-guest/);
+
+  // Once it does, the option can be picked and is saved as local, with the
+  // backup switch and the notes on renewal and bypassing.
+  served = { available: true, managed: true, bound: true, code: '', reason: '', ipv4: ['192.168.50.1'], ipv6: ['2001:db8:60::1'] };
+  await bridgeInput.fill('br-lan');
+  await expect(option).toHaveJSProperty('disabled', false);
+  await expect(cardButton).toBeEnabled();
+  await dnsMode.selectOption('local');
+  const backup = iframe.locator('.lan-check-field', { hasText: /同时下发上游 DNS 作为备用|upstream DNS as a backup/ });
+  await expect(backup).toBeVisible();
+  await expect(note).toContainText(/续租|renew/);
+  await backup.locator('input').check();
+  await expect(note).toContainText(/绕过|拦截和本地名称|blocking and local names/);
+  await pacePluginFrameRequests(page);
+  const header = page.locator('#tab-plugin-lan .plugin-header-actions button');
+  await header.filter({ hasText: /保存配置|Save Profile/ }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].dns_mode).toBe('local');
+  expect(saved[0].dns_local_backup).toBe(true);
+
+  // Back to auto in the form; the card button applies local in one click.
+  await dnsMode.selectOption('auto');
+  await expect(backup).toBeHidden();
+  await pacePluginFrameRequests(page);
+  await cardButton.click();
+  await expect.poll(() => applied.length).toBe(1);
+  expect(applied[0].dns_mode).toBe('local');
+  expect(applied[0].bridge).toBe('br-lan');
+  const card = iframe.locator('.lan-output-card').first();
+  await expect(card.locator('.lan-dns-local-stat')).toContainText(/生效中|Active/);
+  await expect(card).toContainText('2001:db8:60::1');
+  await expect(cardButton).toHaveCount(0);
+  await expect(dnsMode).toHaveValue('local');
+
+  // The other two states, as the plugin reports them.
+  for (const [state, label, reason] of [
+    ['pending', /等待 DNS Core|Waiting for DNS Core/, 'Waiting for DNS Core to listen on 192.168.50.1 port 53 on br-lan.'],
+    ['fallback', /已退回上游|Fell back to upstream/, 'DNS Core is not listening on 192.168.50.1 port 53 on br-lan after 30 s: bind: address already in use.']
+  ]) {
+    localAfterApply = { state, code: 'not_bound', reason, ipv4: state === 'pending' ? ['192.168.50.1'] : [], ipv6: [], backup: false, pending_since_ms: 1700000000000 };
+    const applies = applied.length;
+    await pacePluginFrameRequests(page);
+    await header.filter({ hasText: /更新网络|Update Network|应用网络|Apply Network/ }).click();
+    await expect.poll(() => applied.length).toBe(applies + 1);
+    await expect(card.locator('.lan-dns-local-stat')).toContainText(label);
+    await expect(card.locator('.lan-dns-local-state')).toContainText(label);
+    await expect(card.locator('.lan-dns-local-state')).toContainText(state === 'fallback' ? 'address already in use' : 'br-lan');
+  }
+  // A stored local profile keeps the option even when DNS Core stops serving.
+  served = unlisted('br-lan');
+  const asks = asked.length;
+  await pacePluginFrameRequests(page);
+  await iframe.locator('.lan-actions button', { hasText: /刷新状态|Refresh Status/ }).click();
+  await expect.poll(() => asked.length).toBeGreaterThan(asks);
+  await expect(note).toContainText(/br-lan/);
+  await expect(option).toHaveJSProperty('disabled', false);
+  await expect(dnsMode).toHaveValue('local');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('lan-local-dns.png'), fullPage: true });
+});
+
+test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
+  // Ten pages, each with every enabled button clicked: about 35 s on a phone viewport.
+  test.setTimeout(70000);
+  const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core', 'dns_core', 'qos'];
+  // What the host still runs in read-only mode: runtime queries and actions
+  // that declare read_only "plugin". Anything else is a refused write.
+  const allowed = {};
+  const plugins = ids.map((id) => {
+    const root = path.resolve(__dirname, '../../../plugins', id);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+    const ui = manifest.control.register.ui;
+    const actions = manifest.control.register.actions || [];
+    allowed[id] = new Set(actions.filter((action) => action.runtime_update === 'runtime_query' || action.read_only === 'plugin').map((action) => action.id));
+    const byId = new Map(actions.map((action) => [action.id, action]));
+    return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((actionId) => ({ id: actionId, runtime_update: (byId.get(actionId) || {}).runtime_update || '', read_only: (byId.get(actionId) || {}).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + id + '/assets/', runtime: { mode: 'control' } };
+  });
+  expect([...allowed.router_wizard]).toContain('refresh_status');
+  expect([...allowed.vpn_core]).toContain('health_check');
+  expect([...allowed.pppoe_client]).toContain('debug_stats');
+  let flag = '1';
+  const refused = [];
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins }, headers: { 'X-Veer-Read-Only': flag } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const parts = url.pathname.split('/');
+    if (parts[4] === 'assets') {
+      const file = path.resolve(__dirname, '../../../plugins', parts[3], 'ui', ...parts.slice(5));
+      return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
+    }
+    if (request.method() !== 'GET' && !(parts[4] === 'actions' && allowed[parts[3]] && allowed[parts[3]].has(parts[5]))) {
+      refused.push(request.method() + ' ' + url.pathname);
+      return route.fulfill({ status: 423, json: { code: 'read_only', error: 'read-only' }, headers: { 'X-Veer-Read-Only': flag } });
+    }
+    // The firewall page reads list results (interfaces, events): no result at all suits it.
+    const result = parts[3] === 'firewall' ? null : {};
+    return route.fulfill({ json: parts.length > 6 ? { key: parts[6], data: {}, enabled: true } : { records: [], result, status: 'completed' }, headers: { 'X-Veer-Read-Only': flag } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const hint = /veer readonly off/;
+  const disabledOn = {};
+  for (const plugin of plugins) {
+    const tab = 'plugin-' + plugin.ui.page;
+    await navigatePage(page, tab);
+    const panel = page.locator('#tab-' + tab);
+    const iframe = page.frameLocator('#tab-' + tab + ' iframe');
+    await expect(iframe.locator('button:visible').first()).toBeVisible();
+    // Each page turns off at least one write button and says why.
+    await expect.poll(() => iframe.locator('button:disabled[title*="veer readonly off"]').count(), plugin.id).toBeGreaterThan(0);
+    // The page header mirrors the disabled write action with its hint.
+    const header = panel.locator('.plugin-header-actions button');
+    if (plugin.id !== 'firewall') await expect(header.filter({ hasText: /./ }).and(page.locator('[title*="veer readonly off"]')).first(), plugin.id).toBeDisabled();
+    for (let i = 0; i < await header.count(); i++) {
+      const title = await header.nth(i).getAttribute('title') || '';
+      if (hint.test(title)) await expect(header.nth(i), plugin.id).toBeDisabled();
+    }
+    disabledOn[plugin.id] = await iframe.locator('button:disabled').count();
+    // Every button still enabled reads or edits a draft: clicking each one
+    // sends nothing the host would refuse. The "?" tips only show help.
+    const buttons = iframe.locator('button:enabled:not(.veer-tip)');
+    const count = await buttons.count();
+    for (let i = 0; i < count; i++) {
+      const button = buttons.nth(i);
+      if (!await button.isVisible().catch(() => false) || !await button.isEnabled().catch(() => false)) continue;
+      await button.click({ timeout: 2000 }).catch(() => {});
+      if (await page.locator('#confirmModal').isVisible()) await page.locator('#confirmCancelBtn').click();
+    }
+    for (let i = 0; i < await header.count(); i++) {
+      if (await header.nth(i).isEnabled() && await header.nth(i).isVisible()) await header.nth(i).click();
+      if (await page.locator('#confirmModal').isVisible()) await page.locator('#confirmCancelBtn').click();
+    }
+    await page.waitForTimeout(300);
+    expect(refused, plugin.id).toEqual([]);
+    if (plugin.id === 'vtolocal' || plugin.id === 'vpn_core') await page.screenshot({ path: testInfo.outputPath(plugin.id + '-read-only.png'), fullPage: true });
+  }
+  // Turning read-only mode off gives the buttons back without a reload.
+  flag = '0';
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(false);
+  for (const plugin of plugins) {
+    const tab = 'plugin-' + plugin.ui.page;
+    await navigatePage(page, tab);
+    const panel = page.locator('#tab-' + tab);
+    const iframe = page.frameLocator('#tab-' + tab + ' iframe');
+    await expect.poll(() => iframe.locator('[title*="veer readonly off"]').count(), plugin.id).toBe(0);
+    await expect(panel.locator('.plugin-header-actions button[title*="veer readonly off"]')).toHaveCount(0);
+    expect(await iframe.locator('button:disabled').count(), plugin.id).toBeLessThan(disabledOn[plugin.id]);
+  }
+});
+
+// The DNS page against a mocked plugin API: records live in `records`,
+// the status action answers from `dnsStatus`, every write is logged.
+function dnsPluginEntry() {
+  return bundledPluginEntry('dns_core');
+}
+
+const dnsStatus = {
+  status: {
+    state: 'running',
+    listeners: [
+      { interface: 'br-lan', address: '192.168.1.1', port: 53, listening: true, error: '' },
+      { interface: 'br-lan', address: 'fd00:1::1', port: 53, listening: true, error: '' },
+      { interface: 'br-guest', address: '192.168.20.1', port: 53, listening: true, error: '' }
+    ],
+    upstreams: ['223.5.5.5:53', '119.29.29.29:53'],
+    strategy: 'order',
+    groups: [],
+    rules: 1,
+    hosts: 2,
+    problems: [],
+    restarts: 0
+  },
+  stats: {
+    uptime_ms: 86400000, queries: 18432, udp: 18300, tcp: 132, local: 1210, cache_hits: 14022, cache_misses: 3200,
+    forwarded: 3200, coalesced: 41, failed: 3, timeouts: 7, malformed: 0, dropped: 0, bogus: 0, tcp_retries: 2, inflight: 0, clients: 0,
+    cache: { entries: 2841, capacity: 10000, evictions: 0 },
+    blocked: 1204,
+    upstreams: [
+      { server: '223.5.5.5:53', sent: 3200, answered: 3150, failed: 2, timeouts: 4, average_ms: 11.6, last_ms: 9.8, demoted: true },
+      { server: '119.29.29.29:53', sent: 3200, answered: 3180, failed: 1, timeouts: 3, average_ms: 18.4, last_ms: 21.2, demoted: false }
+    ],
+    rules: [{ key: 'ads', action: 'block', entries: 120002, hits: 1204 }]
+  },
+  lists: {
+    ads: { state: 'error', entries: 120001, exceptions: 1, skipped: 2, bytes: 3200000, fetched_at: 1765500000000, checked_at: 1765590000000, next_at: 1765590300000, error: 'HTTP 503', failures: 1, etag: '"v1"', last_modified: '', url_hash: '0', revision: 3 }
+  }
+};
+dnsStatus.stats.groups = [
+  { key: 'default', strategy: 'order', interface: '', upstreams: dnsStatus.stats.upstreams },
+  { key: 'office', strategy: 'race', interface: 'wg0', upstreams: [{ server: '10.8.0.1:53', sent: 40, answered: 40, failed: 0, timeouts: 0, average_ms: 31.2, last_ms: 30.1, demoted: false }] }
+];
+
+test('DNS page shows the server, saves settings and local names and runs lookups', async ({ page }, testInfo) => {
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const records = {
+    settings: { default: { key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest'], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60 } } },
+    upstreams: {
+      default: { key: 'default', enabled: true, data: { servers: ['223.5.5.5', '119.29.29.29:53'], strategy: 'order', timeout_ms: 2000 } },
+      office: { key: 'office', enabled: true, data: { servers: ['10.8.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg0' } }
+    },
+    rules: {
+      ads: { key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example'], url: 'https://lists.example/hosts.txt', interval_hours: 24, interface: '' } }
+    },
+    hosts: {
+      'nas.lan': { key: 'nas.lan', enabled: true, data: { name: 'nas.lan', addresses: ['192.168.1.10', 'fd00:1::10'], enabled: true } },
+      'printer.lan': { key: 'printer.lan', enabled: false, data: { name: 'printer.lan', addresses: ['192.168.1.20'], enabled: false } }
+    }
+  };
+  const writes = [];
+  const actions = [];
+  const lookups = {
+    'nas.lan': { name: 'nas.lan', type: 'A', source: 'hosts', server: null, rcode: 'NOERROR', answers: [{ type: 'A', ttl: 60, data: '192.168.1.10' }], elapsed_ms: 0 },
+    'example.com': { name: 'example.com', type: 'AAAA', source: 'upstream', server: '223.5.5.5:53', upstream: 'default', rcode: 'NOERROR', answers: [{ type: 'AAAA', ttl: 300, data: '2606:2800:21f:cb07:6820:80da:af6b:8b2c' }], elapsed_ms: 12.4 },
+    'ads.example': { name: 'ads.example', type: 'A', source: 'blocked', server: null, rule: 'ads', rcode: 'NOERROR', answers: [{ type: 'A', ttl: 60, data: '0.0.0.0' }], elapsed_ms: 0 }
+  };
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, dnsPluginEntry()] } }));
+  await page.route('**/api/plugins/dns_core/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').slice(4).map(decodeURIComponent);
+    if (parts[0] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins/dns_core/ui', ...parts.slice(1)), 'utf8') });
+    if (parts[0] === 'resources') {
+      const [, resource, key] = parts;
+      const method = request.method();
+      if (method === 'GET') return route.fulfill({ json: { records: Object.values(records[resource] || {}) } });
+      const body = method === 'DELETE' ? null : request.postDataJSON();
+      writes.push({ method, resource, key: key || body.key, body });
+      if (method === 'DELETE') {
+        delete records[resource][key];
+        return route.fulfill({ json: {} });
+      }
+      const recordKey = key || body.key;
+      records[resource][recordKey] = { key: recordKey, enabled: body.enabled !== false, data: body.data };
+      return route.fulfill({ json: records[resource][recordKey] });
+    }
+    const id = parts[1];
+    const payload = request.postDataJSON().payload;
+    if (id !== 'status') actions.push({ id, payload });
+    if (id === 'status') return route.fulfill({ json: { result: dnsStatus } });
+    if (id === 'lookup') {
+      if (!lookups[payload.name]) return route.fulfill({ status: 400, json: { error: '"' + payload.name + '" is not a host name' } });
+      return route.fulfill({ json: { result: lookups[payload.name] } });
+    }
+    // An apply action answers without a result.
+    return route.fulfill({ json: { status: 'completed' } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-dns');
+  const panel = page.locator('#tab-plugin-dns');
+  const frame = page.frameLocator('#tab-plugin-dns iframe');
+
+  // The KPI strip and the status cards come from the status action.
+  const kpis = frame.locator('main > .veer-stack > .veer-grid');
+  await expect(kpis.locator('.veer-status')).toHaveText(text('运行', 'Running'));
+  await expect(kpis.locator('.veer-status')).toHaveAttribute('data-tone', 'live');
+  await expect(kpis).toContainText('18,432');
+  await expect(kpis).toContainText('81.4%');
+  await expect(kpis).toContainText('2,841 / 10,000');
+  // Weighted over every group's upstreams: default 15.0 ms plus office's 31.2 ms.
+  await expect(kpis).toContainText('15.1 ms');
+  await expect(kpis).toContainText('1,204');
+  const listening = frame.locator('section').filter({ hasText: text('监听', 'Listening') }).filter({ has: frame.locator('table') }).first();
+  await expect(listening).toContainText('fd00:1::1');
+  await expect(listening).toContainText('192.168.20.1');
+  const upstreamStats = frame.locator('section').filter({ hasText: text('上游统计', 'Upstream Statistics') });
+  await expect(upstreamStats).toContainText('119.29.29.29:53');
+  await expect(upstreamStats).toContainText('18.4 ms');
+  await expect(upstreamStats).toContainText('3,180');
+  // A server that kept queries waiting is tagged as moved back.
+  const demotedTag = upstreamStats.locator('.dns-demoted');
+  await expect(demotedTag).toHaveCount(1);
+  await expect(demotedTag).toHaveText(text('暂时排后', 'Moved back'));
+  await expect(demotedTag).toHaveAttribute('title', text('这台服务器没有及时回答，所以一段时间内先问其他服务器。', 'This server did not answer in time, so the other servers are asked first for a while.'));
+  await expect(upstreamStats.locator('tr').filter({ hasText: '223.5.5.5:53' }).locator('.dns-demoted')).toHaveCount(1);
+  await expect(upstreamStats.getByRole('button', { name: text('刷新状态', 'Refresh Status') })).toBeVisible();
+  // Every group has a table of its own.
+  await expect(upstreamStats.locator('table')).toHaveCount(2);
+  await expect(upstreamStats).toContainText(text('组 office · wg0', 'Group office · wg0'));
+  await expect(upstreamStats).toContainText('31.2 ms');
+  // The listening card only shows state: no buttons but its "?".
+  await expect(listening.locator('button:not(.veer-tip)')).toHaveCount(0);
+
+  // Settings: the form starts from the record; a value out of range is
+  // refused before anything is sent.
+  const settings = frame.locator('section').filter({ hasText: text('监听接口', 'Listen Interfaces') });
+  const interfaces = settings.getByLabel(text('监听接口', 'Listen Interfaces'));
+  await expect(interfaces).toHaveValue('br-lan, br-guest');
+  await expect(settings.getByLabel(text('端口', 'Port'), { exact: true })).toHaveValue('53');
+  const saveSettings = panel.locator('.plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings') });
+  await settings.getByLabel(text('端口', 'Port'), { exact: true }).fill('70000');
+  await saveSettings.click();
+  await expect(page.locator('#toastStack')).toContainText(text('端口必须是 1 到 65535 之间的整数。', 'Port must be a whole number from 1 to 65535.'));
+  expect(writes).toEqual([]);
+  await interfaces.fill('br-lan br-guest,br-iot');
+  await settings.getByLabel(text('端口', 'Port'), { exact: true }).fill('5353');
+  await settings.getByLabel(text('缓存条数', 'Cache Entries')).fill('20000');
+  await settings.getByLabel(text('最小 TTL（秒）', 'Min TTL (s)')).fill('30');
+  await settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)')).fill('');
+  await saveSettings.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' }, enabled: true } });
+  await expect(settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)'))).toHaveValue('60');
+
+  // Local names: the table lists the records; a new one is saved under a
+  // key made from its name.
+  await pacePluginFrameRequests(page);
+  const hosts = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加名称', 'Add Name'), exact: true }) });
+  await expect(hosts.locator('tbody tr')).toHaveCount(2);
+  await expect(hosts.locator('tbody tr').nth(1)).toContainText(text('停用', 'Disabled'));
+  await hosts.getByRole('button', { name: text('添加名称', 'Add Name') }).click();
+  await hosts.getByLabel(text('名称', 'Name'), { exact: true }).fill('*.dev.lan');
+  await hosts.getByLabel(text('地址（逗号或空格分隔）', 'Addresses (comma or space separated)')).fill('192.168.1.30, fd00:1::30');
+  await hosts.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ method: 'PUT', resource: 'hosts', key: 'wildcard.dev.lan', body: { data: { name: '*.dev.lan', addresses: ['192.168.1.30', 'fd00:1::30'], enabled: true }, enabled: true } });
+  await expect(hosts.locator('tbody tr')).toHaveCount(3);
+  await expect(hosts.locator('tbody')).toContainText('*.dev.lan');
+
+  // Rule sets: the table shows the subscription's state and hits; a new
+  // forward rule set names its group; a list can be updated at once.
+  await pacePluginFrameRequests(page);
+  const rules = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }) });
+  const adsRow = rules.locator('tbody tr').filter({ hasText: 'Ads' });
+  await expect(adsRow).toContainText('1 + 120,001');
+  await expect(adsRow).toContainText(text('失败：HTTP 503', 'Failed: HTTP 503'));
+  await expect(adsRow).toContainText('1,204');
+  await adsRow.getByRole('button', { name: text('立即更新', 'Update Now') }).click();
+  await expect.poll(() => actions.filter((action) => action.id === 'refresh_lists').map((action) => action.payload)).toEqual([{ key: 'ads' }]);
+  await rules.getByRole('button', { name: text('添加规则集', 'Add Rule Set') }).click();
+  const groupLabel = text('上游组', 'Upstream Group');
+  await expect(rules.getByLabel(groupLabel)).toBeHidden();
+  await rules.getByLabel(text('名称', 'Name'), { exact: true }).fill('Corp');
+  await rules.getByLabel(text('动作', 'Action')).selectOption('forward');
+  await expect(rules.getByLabel(groupLabel)).toHaveValue('office');
+  await rules.getByLabel(text('域名（每行一个）', 'Domains (one per line)')).fill('corp.example\n=git.corp.example\n');
+  await rules.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(3);
+  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', interval_hours: 24, interface: '', enabled: true, upstream: 'office' }, enabled: true } });
+  await expect(rules.locator('tbody tr')).toHaveCount(2);
+  await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
+
+  // Upstream groups besides default.
+  const groups = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加上游组', 'Add Group'), exact: true }) });
+  await expect(groups.locator('tbody tr')).toHaveCount(1);
+  await groups.getByRole('button', { name: text('添加上游组', 'Add Group') }).click();
+  await groups.getByLabel(text('组名', 'Group Key')).fill('default');
+  await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(groups.locator('.dns-note.is-error')).toContainText('default');
+  await groups.getByLabel(text('组名', 'Group Key')).fill('lab');
+  await groups.getByLabel(text('服务器（每行一个）', 'Servers (one per line)')).fill('10.9.0.1');
+  await groups.getByLabel(text('出口接口（可空）', 'Interface (optional)')).fill('wg1');
+  await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(4);
+  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1' }, enabled: true } });
+  await expect(groups.locator('tbody tr')).toHaveCount(2);
+
+  // Lookups say where the answer came from; an error stays in the card.
+  await pacePluginFrameRequests(page);
+  const lookup = frame.locator('section').filter({ hasText: text('解析测试', 'Lookup Test') });
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('nas.lan');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  await expect(lookup).toContainText(text('本地名称', 'Local names'));
+  await expect(lookup).toContainText('NOERROR');
+  await expect(lookup.locator('tbody')).toContainText('192.168.1.10');
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('example.com');
+  await lookup.getByLabel(text('类型', 'Type')).selectOption('AAAA');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  await expect(lookup).toContainText(text('上游 · 223.5.5.5:53', 'Upstream · 223.5.5.5:53'));
+  await expect(lookup.locator('tbody')).toContainText('2606:2800:21f:cb07:6820:80da:af6b:8b2c');
+  await expect(lookup).toContainText('12.4 ms');
+  // A blocked name names its rule set.
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('ads.example');
+  await lookup.getByLabel(text('类型', 'Type')).selectOption('A');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  await expect(lookup).toContainText(text('已拦截 · ads', 'Blocked · ads'));
+  await expect(lookup.locator('tbody')).toContainText('0.0.0.0');
+  expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }, { name: 'ads.example', type: 'A' }]);
+  // A viewport as tall as the page paints all of the frame at once.
+  await expect(page.locator('#toastStack > *')).toHaveCount(0, { timeout: 10000 });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: viewport.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+  await page.screenshot({ path: testInfo.outputPath('dns-core.png'), fullPage: true });
+  await page.setViewportSize(viewport);
+  await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('bad..name');
+  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  await expect(lookup.locator('.dns-note.is-error')).toHaveText('"bad..name" is not a host name');
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
+
+  // Flushing the cache sends the apply action.
+  await upstreamStats.getByRole('button', { name: text('清空缓存', 'Flush Cache') }).click();
+  await expect.poll(() => actions.filter((action) => action.id === 'flush_cache').length).toBe(1);
+
+  await expect.poll(() => frame.locator('body').evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
+});
+
+// The QoS page against a mocked plugin API: WAN Core and LAN Core status
+// records for the form, the stats action answers from `qosReading`.
+test('Multi-WAN, DDNS and UPnP pages read query results and write through the host', async ({ page }, testInfo) => {
+  test.slow();
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const writes = [];
+  const actions = [];
+  const fiber = { name: 'Fiber', enabled: true, interface: 'eth1', wan_id: '', source_ip: '', slot: 1, weight: 10, tier: 1, ipv6_mode: 'off', ipv6_lan_prefix: '', ipv6_prefix: '', probe_mode: 'ping', probe_targets: ['223.5.5.5'], probe_port: 443, expected_status: 0, resolver_ip: '', remark: '' };
+  const records = {
+    multiwan: { settings: {}, rules: {}, wans: { fiber: { key: 'fiber', enabled: true, data: fiber } } },
+    ddns: { profiles: { home: { key: 'home', enabled: true, data: { name: 'Home', provider: 'cloudflare', domain: 'home.example.com', ip_version: 'ipv4', source_mode: 'interface', interface: 'eth1', wan_id: '' } } } },
+    upnp: { settings: {} }
+  };
+  // Query actions answer with a result; apply actions answer without one.
+  const results = {
+    multiwan: {
+      status: { enabled: true, active: true, healthy_wans: 1, enabled_wans: 1, active_tier: 1, active_rules: 0, total_rules: 0, steer_interfaces: ['br-lan'], warnings: [], events: [],
+        wans: [{ key: 'fiber', name: 'Fiber', interface: 'eth1', egress_id: 63001, tier: 1, weight: 10, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'], health: { ewma_rtt_ms: 12 } }] }
+    },
+    ddns: {
+      status: { summary: { total: 7, enabled: 7, synced: 5, error: 2, waiting: 0 }, profiles: [{ key: 'home', state: 'synced', fqdn: 'home.example.com', credential_configured: true, current_ipv4: '203.0.113.7', last_ipv4: '203.0.113.7', resolved_interface: 'eth1', last_update_at: 1765590000000, last_error: '' }], history: [] },
+      interfaces: { wans: [], interfaces: [] }
+    },
+    upnp: {
+      status: { status: { state: 'running', wan_ip: '203.0.113.7', max_mappings: 64, warnings: [] }, stats: { soap_requests: 9, mappings_rejected: 1 },
+        mappings: [{ key: 'tcp-51413', protocol: 'TCP', external_port: 51413, internal_ip: '192.168.1.20', internal_port: 51413, description: 'qBittorrent', permanent: true, remaining_seconds: 0, lan_interface: 'br-lan' }] }
+    }
+  };
+  const ids = Object.keys(records);
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, ...ids.map(bundledPluginEntry)] } }));
+  for (const pluginId of ids) {
+    await page.route('**/api/plugins/' + pluginId + '/**', (route) => {
+      const request = route.request();
+      const parts = new URL(request.url()).pathname.split('/').slice(4).map(decodeURIComponent);
+      if (parts[0] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(__dirname, '../../../plugins', pluginId, 'ui', ...parts.slice(1)), 'utf8') });
+      if (parts[0] === 'resources') {
+        const [, resource, key] = parts;
+        const method = request.method();
+        if (method === 'GET') return route.fulfill({ json: { records: Object.values(records[pluginId][resource] || {}) } });
+        const body = method === 'DELETE' ? null : request.postDataJSON();
+        writes.push({ plugin: pluginId, method, resource, key: key || body.key, body });
+        if (method === 'DELETE') {
+          delete records[pluginId][resource][key];
+          return route.fulfill({ json: {} });
+        }
+        const recordKey = key || body.key;
+        records[pluginId][resource][recordKey] = { key: recordKey, enabled: body.enabled !== false, data: body.data };
+        return route.fulfill({ json: records[pluginId][resource][recordKey] });
+      }
+      const id = parts[1];
+      const payload = request.postDataJSON().payload;
+      if (results[pluginId][id]) return route.fulfill({ json: { plugin_id: pluginId, action_id: id, status: 'completed', runtime_update: 'runtime_query', result: results[pluginId][id] } });
+      actions.push({ plugin: pluginId, id, payload });
+      return route.fulfill({ json: { plugin_id: pluginId, action_id: id, status: 'completed', runtime_update: 'runtime_apply' } });
+    });
+  }
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+
+  // Multi-WAN: the status result fills the KPI strip and the member table.
+  await navigatePage(page, 'plugin-multiwan');
+  const mwan = page.frameLocator('#tab-plugin-multiwan iframe');
+  const mwanKpis = mwan.locator('main > .veer-stack > .veer-grid');
+  await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('运行状态', 'Status') }).locator('.veer-stat-value')).toHaveText(text('运行中', 'Active'));
+  await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('健康 / 启用 WAN', 'Healthy / Enabled WANs') }).locator('.veer-stat-value')).toHaveText('1 / 1');
+  await expect(mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' })).toHaveCount(1);
+  await expect(mwan.locator('main')).not.toContainText('[object ');
+  // The editors stay closed until asked for; the switches are checkboxes and
+  // the choices send their codes, not their labels.
+  const editors = mwan.locator('.mwan-editor');
+  await expect(editors).toHaveCount(2);
+  await expect(editors.nth(0)).toBeHidden();
+  await expect(editors.nth(1)).toBeHidden();
+  await mwan.getByRole('button', { name: text('添加 WAN', 'Add WAN') }).click();
+  const wanEditor = editors.nth(0);
+  await expect(wanEditor).toBeVisible();
+  await expect(wanEditor.locator('input[type="checkbox"]')).toBeChecked();
+  const wanField = (zh, en) => wanEditor.locator('.veer-field').filter({ hasText: text(zh, en) }).locator('input, select');
+  await wanField('成员标识', 'Member Key').fill('wan2');
+  await wanField('出口网卡', 'Egress Interface').fill('eth2');
+  await wanField('出口槽位', 'Egress Slot').fill('2');
+  await wanField('IPv6 出口模式', 'IPv6 Egress Mode').selectOption('route');
+  await wanField('探测目标', 'Probe Targets').fill('1.1.1.1, 8.8.8.8');
+  await wanEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ plugin: 'multiwan', method: 'PUT', resource: 'wans', key: 'wan2', body: { enabled: true, data: { name: 'wan2', enabled: true, interface: 'eth2', slot: 2, ipv6_mode: 'route', probe_mode: 'ping', probe_targets: ['1.1.1.1', '8.8.8.8'] } } });
+  await expect(wanEditor).toBeHidden();
+  await mwan.getByRole('button', { name: text('立即全部探测', 'Probe All Now') }).click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toEqual({ plugin: 'multiwan', id: 'probe_now', payload: {} });
+  await expect(page.locator('#toastStack')).toContainText(text('已下发健康探测任务。', 'Health probes dispatched.'));
+  // Deleting asks through the host dialog first.
+  await mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' }).getByRole('button', { name: text('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('fiber');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ plugin: 'multiwan', method: 'DELETE', resource: 'wans', key: 'fiber', body: null });
+  await pacePluginFrameRequests(page);
+
+  // DDNS: the summary comes from the status result.
+  await navigatePage(page, 'plugin-ddns');
+  const ddns = page.frameLocator('#tab-plugin-ddns iframe');
+  await expect(ddns.locator('.veer-stat').filter({ hasText: text('配置数', 'Profiles') }).locator('.veer-stat-value')).toHaveText('7');
+  await expect(ddns.locator('.veer-stat').filter({ hasText: text('已同步', 'Synced') }).locator('.veer-stat-value')).toHaveText('5');
+  // Table cells that hold pills and buttons render them, not their names.
+  await expect(ddns.locator('tr').filter({ hasText: 'home.example.com' }).locator('.veer-status').first()).toBeVisible();
+  await expect(ddns.locator('main')).not.toContainText('[object ');
+  await pacePluginFrameRequests(page);
+
+  // UPnP: state, address and mappings come from the status result; revoking
+  // asks through the host dialog and sends the mapping's key.
+  await navigatePage(page, 'plugin-upnp');
+  const upnp = page.frameLocator('#tab-plugin-upnp iframe');
+  await expect(upnp.locator('main')).toContainText(text('运行中', 'Running'));
+  await expect(upnp.locator('main')).toContainText('203.0.113.7');
+  const mapping = upnp.locator('tr').filter({ hasText: 'qBittorrent' });
+  await expect(mapping).toContainText('192.168.1.20:51413');
+  await expect(upnp.locator('main')).not.toContainText('[object ');
+  await mapping.getByRole('button', { name: text('撤销', 'Revoke') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('51413');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => actions.length).toBe(2);
+  expect(actions[1]).toEqual({ plugin: 'upnp', id: 'revoke_mapping', payload: { key: 'tcp-51413' } });
+});
+
+test('QoS page shows the shapers and live counters and saves the lines', async ({ page }, testInfo) => {
+  const english = testInfo.project.name.startsWith('mobile');
+  const text = (zh, en) => english ? en : zh;
+  const root = path.resolve(__dirname, '../../../plugins/qos');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+  const ui = manifest.control.register.ui;
+  const byId = new Map(manifest.control.register.actions.map((action) => [action.id, action]));
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/qos/assets/', runtime: { mode: 'control' } };
+  const settings = { key: 'default', enabled: true, data: { enabled: true, lines: [{ wan: 'wan', interface: null, upload_kbps: 19000, download_kbps: 95000, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' }], lan_shares: {} } };
+  const wanStatus = [
+    { key: 'wan', enabled: true, data: { usable: true, real_interface: 'eth0', driver: 'pppoe' } },
+    { key: 'wan2', enabled: true, data: { usable: false, real_interface: 'eth1', driver: 'dhcp' } }
+  ];
+  const lanStatus = [
+    { key: 'guest', enabled: true, data: { phase: 'applied', bridge: 'br-guest' } },
+    { key: 'lan', enabled: true, data: { phase: 'applied', bridge: 'br-lan' } }
+  ];
+  const status = {
+    enabled: true,
+    interfaces: [
+      { interface: 'eth0', role: 'upload', line: 'wan', lines: ['wan'], state: 'active', bandwidth_kbps: 19000, link: 'pppoe', message: '' },
+      { interface: 'br-lan', role: 'download', lan: 'lan', state: 'active', bandwidth_kbps: 47500, link: 'pppoe', message: '' },
+      { interface: 'br-guest', role: 'download', lan: 'guest', state: 'conflict', bandwidth_kbps: 47500, link: 'pppoe', message: 'net.qdisc.replace: br-guest has a root qdisc fq_codel 8001: that this plugin did not set; refusing to replace it' }
+    ],
+    warnings: [{ code: 'xdp_engine', message: 'the XDP forwarding engine is in kernel_engine_order' }]
+  };
+  // Each reading adds 2.5 MB on eth0 and 5 MB on br-lan over 2 s: 10 and 20 Mbit/s.
+  let reading = 0;
+  const qosReading = () => {
+    reading += 1;
+    const item = (name, bytes, drops) => ({ interface: name, kind: 'cake', handle: '8001:', options: {}, stats: { bytes: bytes * reading, packets: 100 * reading, drops: drops * reading, backlog_bytes: 3000, cake: { tins: [{ avg_delay_us: 1200, peak_delay_us: 4800, ecn_marked_packets: 2 * reading }] } } });
+    return { status, interfaces: [item('br-lan', 5000000, 4), item('eth0', 2500000, 0)], sampled_at_ms: 1765600000000 + 2000 * reading };
+  };
+  const writes = [];
+  await openDashboard(page, testInfo);
+  await countPluginFrameRequests(page);
+  // The page lists WAN Core's and LAN Core's status: the catalog must have them.
+  const provider = (id, name) => ({ id, name, version: '1.8.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...pluginCatalog.plugins, provider('wan_core', 'WAN Core'), provider('lan_core', 'LAN Core'), plugin] } }));
+  await page.route('**/api/plugins/*/**', (route) => {
+    const request = route.request();
+    const parts = new URL(request.url()).pathname.split('/').map(decodeURIComponent);
+    if (parts[4] === 'assets') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.resolve(root, 'ui', ...parts.slice(5)), 'utf8') });
+    if (parts[3] === 'qos' && parts[4] === 'actions') return route.fulfill({ json: { result: qosReading(), status: 'completed' } });
+    if (request.method() === 'PUT' || request.method() === 'POST') {
+      const body = request.postDataJSON();
+      writes.push({ method: request.method(), path: parts.slice(3).join('/'), body });
+      settings.data = body.data;
+      return route.fulfill({ json: settings });
+    }
+    const list = parts[3] === 'wan_core' ? wanStatus : (parts[3] === 'lan_core' ? lanStatus : (parts[5] === 'settings' ? [settings] : []));
+    return route.fulfill({ json: { records: list } });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-qos');
+  const panel = page.locator('#tab-plugin-qos');
+  const frame = page.frameLocator('#tab-plugin-qos iframe');
+
+  // Status: one row per interface, the conflict and the XDP engine called out.
+  const shapers = frame.locator('section').filter({ hasText: text('整形器', 'Shapers') }).filter({ has: frame.locator('table') }).first();
+  await expect(shapers.locator('tbody tr')).toHaveCount(3);
+  await expect(shapers.locator('tbody tr').first()).toContainText('eth0');
+  await expect(shapers.locator('tbody tr').first()).toContainText('19.0 Mbit/s');
+  await expect(shapers.locator('tbody tr').nth(2).locator('.veer-status')).toHaveAttribute('data-tone', 'error');
+  await expect(shapers).toContainText('refusing to replace it');
+  await expect(frame.locator('.qos-note')).toHaveCount(2);
+  await expect(frame.locator('.qos-note').first()).toContainText('XDP');
+  await expect(frame.locator('.qos-note.is-error')).toContainText('br-guest');
+  // Notices are quiet lines: the tone is a dot, the colours are the page's own in
+  // both themes, and a closed one stays closed while the status redraws.
+  const xdpNote = frame.locator('.qos-note').filter({ hasText: 'XDP' });
+  await expect(xdpNote).toHaveAttribute('data-tone', 'warn');
+  await expect(frame.locator('.qos-note.is-error')).toHaveAttribute('data-tone', 'danger');
+  const noteLook = await xdpNote.evaluate((el) => {
+    const probe = document.createElement('div');
+    probe.style.cssText = 'color: var(--veer-muted); background: var(--veer-surface-soft)';
+    document.body.appendChild(probe);
+    const want = getComputedStyle(probe), got = getComputedStyle(el);
+    const out = [got.color, got.backgroundColor, want.color, want.backgroundColor];
+    probe.remove();
+    return out;
+  });
+  expect(noteLook.slice(0, 2)).toEqual(noteLook.slice(2));
+  await expectReadableThemes(page, frame.locator('body'));
+  await xdpNote.getByRole('button', { name: text('关闭提示', 'Dismiss'), exact: true }).click();
+  await expect(xdpNote).toBeHidden();
+  // Live: rates from two readings of the counters.
+  const live = frame.locator('section').filter({ hasText: text('实时', 'Live') }).filter({ has: frame.locator('table') }).first();
+  await expect(live.locator('tbody tr').filter({ hasText: 'br-lan' })).toContainText('20.0 Mbit/s', { timeout: 10000 });
+  await expect(live.locator('tbody tr').filter({ hasText: 'eth0' })).toContainText('10.0 Mbit/s');
+  await expect(live.locator('tbody tr').filter({ hasText: 'br-lan' })).toContainText('1.2 ms');
+  await expect(xdpNote).toBeHidden();
+  await expect(frame.locator('.qos-note.is-error')).toBeVisible();
+  await expect(frame.locator('main > .veer-stack > .veer-grid')).toContainText('30.0 Mbit/s');
+
+  // Settings: a row per WAN Core line, shares for the two LANs.
+  const form = frame.locator('section').filter({ has: frame.locator('.qos-line') }).first();
+  const lines = form.locator('.qos-line');
+  await expect(lines).toHaveCount(2);
+  await expect(lines.nth(0).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)'))).toHaveValue('19');
+  await expect(lines.nth(0).getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)'))).toHaveValue('95');
+  await expect(lines.nth(1)).toContainText(text('当前不可用', 'Not usable now'));
+  await expect(form.locator('.qos-title-row').filter({ has: frame.locator('h3') }).first().locator('.veer-tip')).toHaveAttribute('aria-label', text(/填实测速率的 90%–95%/, /Enter 90%–95% of the measured rate/));
+  const save = panel.locator('.plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings') });
+  // Out of range: refused before anything is sent.
+  await lines.nth(1).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('0.01');
+  await save.click();
+  await expect(page.locator('#toastStack')).toContainText(text('必须是 0.1 到 10000 之间的数', 'must be a number from 0.1 to 10000'));
+  expect(writes).toEqual([]);
+  await lines.nth(1).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('5');
+  await lines.nth(1).getByLabel(text('下行（Mbit/s）', 'Download (Mbit/s)')).fill('50');
+  await lines.nth(1).locator('.qos-line-grid select').selectOption('vdsl2');
+  await lines.nth(1).locator('summary').click();
+  await lines.nth(1).getByLabel(text('开销（字节）', 'Overhead (bytes)')).fill('26');
+  await lines.nth(1).getByLabel(text('ACK 过滤', 'ACK Filter')).selectOption('on');
+  await form.getByLabel('lan · br-lan (%)').fill('70');
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ method: 'PUT', path: 'qos/resources/settings/default', body: { data: { enabled: true, lines: [
+    { wan: 'wan', interface: null, upload_kbps: 19000, download_kbps: 95000, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' },
+    { wan: 'wan2', interface: null, upload_kbps: 5000, download_kbps: 50000, link: 'vdsl2', overhead: 26, mpu: null, link_layer: null, ack_filter: 'on' }
+  ], lan_shares: { lan: 70 } }, enabled: true } });
+  // An interface line for a deployment without WAN Core.
+  await pacePluginFrameRequests(page);
+  await form.getByRole('button', { name: text('添加接口线路', 'Add Interface Line') }).click();
+  await expect(lines).toHaveCount(3);
+  await lines.nth(2).getByLabel(text('出口接口', 'Egress Interface')).fill('eth2');
+  await lines.nth(2).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)')).fill('8');
+  await save.click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1].body.data.lines[2]).toEqual({ wan: null, interface: 'eth2', upload_kbps: 8000, download_kbps: 0, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' });
+
+  await expect(page.locator('#toastStack > *')).toHaveCount(0, { timeout: 10000 });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: viewport.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+  await page.screenshot({ path: testInfo.outputPath('qos.png'), fullPage: true });
+  await page.setViewportSize(viewport);
+  await expect.poll(() => frame.locator('body').evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  await expectNoPageOverflow(page);
+  await expectReadableThemes(page, frame.locator('body'));
 });
 
 test('sidebar tools preserve theme, language and logout behavior with keyboard and system changes', async ({ page }, testInfo) => {
@@ -973,6 +2588,47 @@ test('sidebar tools preserve theme, language and logout behavior with keyboard a
   await page.locator('#confirmCancelBtn').click();
   await expect(page.locator('#app')).toBeVisible();
   await expect(page.locator('#tokenModal')).toBeHidden();
+});
+
+test('read-only mode shows only a lock beside the theme and language tools', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  if (page.viewportSize().width < 860) await page.locator('#sidebarToggle').click();
+  const badge = page.locator('#readOnlyBadge');
+  await expect(badge).toBeHidden();
+  // An API response says read-only mode is on.
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '1' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect(badge).toBeVisible();
+  // Icon only, named for assistive technology and explained on hover.
+  await expect(badge).toHaveText('');
+  await expect(badge.locator('svg')).toHaveCount(1);
+  await expect(badge).toHaveAttribute('role', 'img');
+  await expect(badge).toHaveAttribute('aria-label', testInfo.project.name.startsWith('mobile') ? 'Read-only' : '只读');
+  expect(await badge.getAttribute('title')).toContain('veer readonly off');
+  const row = await page.locator('.sidebar-tools').boundingBox();
+  const box = await badge.boundingBox();
+  const locale = await page.locator('#localeToggle').boundingBox();
+  expect(box.x).toBeGreaterThan(locale.x + locale.width);
+  expect(box.x + box.width).toBeLessThanOrEqual(row.x + row.width + 1);
+  expect(Math.abs((box.y + box.height / 2) - (locale.y + locale.height / 2))).toBeLessThanOrEqual(2);
+  // Drawn like the tools beside it: their size and ink, no fill of its own.
+  expect(Math.round(box.width)).toBe(28);
+  expect(Math.round(box.height)).toBe(Math.round(locale.height));
+  const look = await page.evaluate(() => {
+    const style = (id) => getComputedStyle(document.getElementById(id));
+    return { color: style('readOnlyBadge').color, toolColor: style('localeToggle').color, background: style('readOnlyBadge').backgroundColor };
+  });
+  expect(look.color).toBe(look.toolColor);
+  expect(look.background).toBe('rgba(0, 0, 0, 0)');
+  await expectReadableThemes(page, page.locator('.sidebar-settings'));
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  await page.locator('.sidebar-settings').screenshot({ path: testInfo.outputPath('sidebar-read-only.png') });
+  await page.evaluate(() => window.VeerApp.setTheme('dark'));
+  await page.locator('.sidebar-settings').screenshot({ path: testInfo.outputPath('sidebar-read-only-dark.png') });
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect(badge).toBeHidden();
 });
 
 test('dashboard shell localizes cleanly and plugin details stay usable', async ({ page }, testInfo) => {
@@ -1048,6 +2704,533 @@ test('manual dashboard refresh reports successful completion', async ({ page }, 
   }));
   await expect(page.locator('#toastStack')).toContainText(message);
   await expect(refreshButton).toBeEnabled();
+});
+
+test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assignments card', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const runtime = {
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 2, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: []
+  };
+  const maps = [
+    ['flows_v4', 25200000, 'tc'], ['nat_peers_v4', 13600000, 'tc'], ['nat_ports_v4', 12600000, 'tc'], ['rules_v4', 6200000, 'tc'],
+    ['flows_v6', 4096, 'tc'], ['nat_ports_v6', 4096, 'tc'], ['fw_conntrack', 3100000, ''], ['dns_cache', 1100000, ''],
+    ['tc_prog_chain', 584, 'tc'], ['stats', 300000, 'tc']
+  ].sort((a, b) => b[1] - a[1]).map(([name, bytes, owner], i) => ({ name, id: i + 1, type: 'Hash', key_size: 16, value_size: 64, max_entries: 131072, bytes, owner }));
+  let cpu = { bpf_stats_enabled: true, run_time_ns: 2000000000, run_count: 10000000, sampled_at_ns: 5000000000 };
+  const memory = () => ({
+    kernel_release: '6.12.0-1-amd64', accuracy: 'usage', total_bytes: 63000000, map_count: maps.length, map_bytes: 62200000,
+    program_count: 40, program_bytes: 800000, program_translated_bytes: 500000, program_jited_bytes: 300000, scanned_fds: 180, maps, cpu
+  });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: memory() }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const card = page.locator('#kernelRuntimeSummary .kernel-runtime-card').nth(1);
+  const zh = testInfo.project.name.startsWith('desktop');
+  await expect(card).toContainText(zh ? '内核内存' : 'Kernel memory');
+  await expect(card.locator('.kernel-memory-estimate')).toHaveCount(0);
+  await expect(card.locator('.kernel-cpu-rate')).toContainText(zh ? 'eBPF 平均 200 ns' : 'eBPF average 200 ns/run');
+
+  // A second sample 5 s later gives the share of one CPU and the run rate.
+  cpu = { bpf_stats_enabled: true, run_time_ns: 2050000000, run_count: 10250000, sampled_at_ns: 10000000000 };
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(card.locator('.kernel-cpu-rate')).toContainText('1.00%');
+  await expect(card.locator('.kernel-cpu-rate')).toContainText('50.0k');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-card.png') });
+
+  await card.locator('.kernel-memory-trigger').click();
+  const panel = page.locator('.popover-sections').filter({ has: page.locator('.kernel-memory-maps') });
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.kernel-memory-maps dt')).toHaveCount(8);
+  await expect(panel.locator('.kernel-memory-maps dt').first()).toContainText('flows_v4');
+  await expect(panel.locator('.kernel-memory-other-maps')).not.toHaveAttribute('open', /.*/);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel.png') });
+  await page.keyboard.press('Escape');
+
+  // An older kernel with the statistic off: the estimate mark and the line naming the sysctl.
+  cpu = { bpf_stats_enabled: false };
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: Object.assign(memory(), { accuracy: 'footprint', kernel_release: '5.15.0-203-generic' }) }));
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(card.locator('.kernel-memory-estimate')).toBeVisible();
+  await expect(card.locator('.kernel-cpu-off')).toContainText('kernel.bpf_stats_enabled');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
+});
+
+test('diagnostics notes the module build Veer runs after a kernel upgrade', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const release = '7.0.14-29-pve';
+  const headers = `kernel headers for ${release} not found in /lib/modules/${release}/build (install proxmox-headers-${release})`;
+  let helper = {
+    name: 'veer_kfuncs', compiled: true, loaded: false, available: false, module_installed: false, kernel_release: release,
+    module_path: `/opt/veer/kernel/${release}/veer_kfuncs.ko`, other_module_releases: ['6.17.13-3-pve'], dkms_version: '1.3.0-5c1e9a07',
+    reason: `no veer_kfuncs.ko for running kernel ${release}; Veer is building it in the background`,
+    rebuild_command: '/opt/veer/veer kfuncs build',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'building', source: '5c1e9a07' }
+  };
+  const runtime = () => ({
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 0, active_range_count: 0, kernel_fallback_rule_count: 0, kernel_fallback_range_count: 0,
+    transient_fallback_rule_count: 0, transient_fallback_range_count: 0, retry_pending: false, kernel_retry_count: 0,
+    kernel_incremental_retry_count: 0, kernel_incremental_retry_fallback_count: 0, engines: [],
+    kernel_capabilities: { os: 'linux', arch: 'amd64', kernel_release: release },
+    kernel_helper_module: helper
+  });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime() }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {
+    kernel_release: release, accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0,
+    scanned_fds: 0, maps: [], cpu: { bpf_stats_enabled: false }
+  } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const zh = testInfo.project.name.startsWith('desktop');
+  const note = page.locator('#kernelRuntimeSummary .kernel-runtime-note').filter({ hasText: release });
+  await expect(note).toHaveCount(1);
+  await expect(note).toContainText(zh ? '正在后台编译' : 'building it in the background');
+  await expect(note).not.toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-building.png') });
+
+  // Failed for want of headers: the reason and the command to run by hand,
+  // also with no module installed for any other kernel (DKMS opted in).
+  helper = Object.assign({}, helper, {
+    other_module_releases: [], reason: `no veer_kfuncs.ko for running kernel ${release}; the automatic build failed: ${headers}`,
+    auto_build: { kernel_release: release, origin: 'boot', state: 'failed', source: '5c1e9a07', headers_missing: true, reason: headers }
+  });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toContainText(headers);
+  await expect(note).toContainText('/opt/veer/veer kfuncs build');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-helper-failed.png') });
+
+  // Loaded after the hot restart: no note.
+  helper = Object.assign({}, helper, { loaded: true, available: true, module_installed: true, reason: '',
+    auto_build: { kernel_release: release, origin: 'boot', state: 'built', source: '5c1e9a07' } });
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  await expect(note).toHaveCount(0);
+});
+
+test('devices page shows rates from two samples, connections and host names as text', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const MiB = 1024 * 1024;
+  const hostile = '<img src=x onerror="window.devicePwned=1">phone';
+  let sample = 0;
+  const list = () => {
+    const at = 1765000000000 + sample * 5000;
+    const grow = sample;
+    return {
+      enabled: true, capacity: 4095, sampled_at_ms: at, connections_sampled_at_ms: at,
+      devices: [
+        { mac: '02:00:00:00:00:0b', hostname: '', reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, sources: ['table', 'reservation'], upload_bytes: 4096 + grow * 5 * 2048, download_bytes: 8192 + grow * 5 * 10240, connections: 3 },
+        { mac: '02:00:00:00:00:0c', hostname: 'tv', addresses: [], interface: 'br-lan', port: '', online: false, sources: ['lease'], upload_bytes: 0, download_bytes: 0 },
+        { mac: '02:00:00:00:00:0a', hostname: hostile, addresses: ['192.168.1.10', '2001:db8:1::a', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table', 'lease', 'neighbour'], upload_bytes: 6 * MiB + grow * 5 * 2 * MiB, download_bytes: 9 * MiB + grow * 5 * 3 * MiB, connections: 12 }
+      ]
+    };
+  };
+  let off = false;
+  const countReads = [];
+  // The sidebar badge: the fixture's empty list on the first load.
+  const navCount = page.locator('#tab-devices-button .nav-count');
+  await expect(navCount).toHaveText('0');
+  await page.route(/\/api\/devices(\?|$)/, (route) => {
+    const connections = new URL(route.request().url()).searchParams.get('connections');
+    // Only the badge's read on another page skips the connection scan.
+    if (connections === null) { countReads.push(route.request().url()); return route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1, devices: list().devices.slice(0, 2) } }); }
+    expect(connections).toBe('1');
+    return route.fulfill({ json: off ? { enabled: false, capacity: 0, sampled_at_ms: 0, devices: list().devices.map((d) => Object.assign({}, d, { upload_bytes: 0, download_bytes: 0, connections: undefined })) } : list() });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const panel = page.locator('#tab-devices');
+  await expect(panel).toBeVisible();
+  await expect(page).toHaveURL(/#devices$/);
+  await expect(page.locator('#pageTitle')).toHaveText(zh ? '终端' : 'Devices');
+  const rows = page.locator('#devicesBody tr');
+  await expect(rows).toHaveCount(3);
+  await expect(navCount).toHaveText('3');
+  // One sample: no rate yet.
+  await expect(rows.first().locator('td.device-rate').first()).toHaveText('-');
+
+  sample = 1;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  // The fastest device first; the host name is text, never markup.
+  const first = rows.first();
+  await expect(first).toHaveAttribute('data-mac', '02:00:00:00:00:0a');
+  await expect(first.locator('.device-name')).toHaveText(hostile);
+  await expect(page.locator('#devicesBody img')).toHaveCount(0);
+  expect(await page.evaluate(() => window.devicePwned)).toBeUndefined();
+  await expect(first.locator('td.device-rate').nth(0)).toHaveText('2.0 MB/s');
+  await expect(first.locator('td.device-rate').nth(1)).toHaveText('3.0 MB/s');
+  await expect(first.locator('.device-more')).toHaveText('+2');
+  await expect(first.locator('td.device-connections')).toHaveText('12');
+  const printer = rows.nth(1);
+  await expect(printer.locator('.device-name')).toHaveText('printer');
+  await expect(printer.locator('td.device-rate').nth(0)).toHaveText('2.0 KB/s');
+  await expect(printer.locator('td.device-connections')).toHaveText('3');
+  // A lease-only device is not counted.
+  const tv = rows.nth(2);
+  await expect(tv.locator('td.device-rate').nth(0)).toHaveText('-');
+  await expect(tv.locator('td.device-connections')).toHaveText('-');
+  await expect(tv.locator('.badge')).toHaveText(zh ? '离线' : 'Offline');
+  const kpis = page.locator('#devicesKpis .kpi-value');
+  await expect(kpis.nth(0)).toHaveText('2 / 3');
+  await expect(kpis.nth(3)).toHaveText('15');
+  await expect(page.locator('#devicesNotice')).toBeHidden();
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page.png'), fullPage: true });
+
+  // Search and a column sort.
+  await page.locator('#devicesSearchInput').fill('lan1');
+  await expect(rows).toHaveCount(1);
+  await page.locator('#clearDevicesFilter').click();
+  await expect(rows).toHaveCount(3);
+  await page.locator('#devicesTable th[data-sort="connections"]').click();
+  await expect(rows.first()).toHaveAttribute('data-mac', '02:00:00:00:00:0c');
+
+  // The table off: the notice, and no rate, total or connection.
+  off = true;
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  const notice = page.locator('#devicesNotice');
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText(zh ? '终端表未开启，速率、累计流量和连接数暂不可用；在配置文件中开启终端表并重启后即可查看。' : 'The device table is off, so rates, totals and connections are unavailable. Turn it on in the configuration file and restart to see them.');
+  await expect(notice).not.toContainText('device_table');
+  // A quiet hint: as wide as its text, in the page's neutral colours.
+  const look = await notice.evaluate((el) => {
+    const style = getComputedStyle(el);
+    const probe = document.createElement('div');
+    probe.style.cssText = 'color: var(--ink-2); background: var(--surface-2)';
+    document.body.appendChild(probe);
+    const want = getComputedStyle(probe);
+    const out = { color: style.color, background: style.backgroundColor, wantColor: want.color, wantBackground: want.backgroundColor, width: el.getBoundingClientRect().width, parent: el.parentElement.getBoundingClientRect().width };
+    probe.remove();
+    return out;
+  });
+  expect([look.color, look.background]).toEqual([look.wantColor, look.wantBackground]);
+  if (testInfo.project.name.startsWith('desktop')) expect(look.width).toBeLessThan(look.parent);
+  await expectReadableThemes(page, page.locator('#tab-devices'));
+  await page.screenshot({ path: testInfo.outputPath('devices-page-table-off-dark.png'), fullPage: true });
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  await expect(page.locator('#devicesBody td.device-connections')).toHaveText(['-', '-', '-']);
+  await expect(kpis.nth(1)).toHaveText('-');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-page-table-off.png'), fullPage: true });
+  // The cross puts the notice away, and it stays away when the page refreshes.
+  const closeNotice = notice.getByRole('button', { name: zh ? '关闭提示' : 'Dismiss', exact: true });
+  await expect(closeNotice).toHaveText('');
+  await closeNotice.click();
+  await expect(notice).toBeHidden();
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(kpis.nth(1)).toHaveText('-');
+  await expect(notice).toBeHidden();
+
+  // The page has its own address.
+  await page.evaluate(() => { window.location.hash = '#rules'; });
+  await expect(page.locator('#tab-rules')).toBeVisible();
+  // Elsewhere a full refresh reads the badge without the connection scan.
+  await page.evaluate(() => window.VeerApp.refreshDashboard({}));
+  await expect(navCount).toHaveText('2');
+  expect(countReads.length).toBeGreaterThan(0);
+  await page.evaluate(() => { window.location.hash = '#devices'; });
+  await expect(panel).toBeVisible();
+});
+
+test('devices page limits, blocks, unblocks, clears and reserves, and turns off in read-only mode', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const L = (cn, en) => (zh ? cn : en);
+  const devices = {
+    '02:00:00:00:00:0a': { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, lease: { interface: 'br-lan', address: '192.168.1.10', expires_at: '2027-01-15T08:00:00Z' }, sources: ['table', 'neighbour', 'lease'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 4 },
+    '02:00:00:00:00:0b': { mac: '02:00:00:00:00:0b', hostname: 'printer', addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, sources: ['table', 'neighbour', 'reservation'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 0 },
+    '02:00:00:00:00:0d': { mac: '02:00:00:00:00:0d', hostname: 'iot', addresses: ['10.10.0.5'], interface: 'br-guest', port: '', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
+  };
+  let readOnly = '0';
+  let sample = 0;
+  const writes = [];
+  await page.route('**/api/managed-networks', (route) => route.fulfill({ json: [{ id: 3, name: 'LAN', bridge: 'br-lan', enabled: true, ipv4_enabled: true }] }));
+  await page.route(/\/api\/devices(\?|$)/, (route) => {
+    sample += 1;
+    return route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000 + sample * 5000, devices: Object.values(devices) }, headers: { 'X-Veer-Read-Only': readOnly } });
+  });
+  await page.route(/\/api\/devices\/[^/]+\/policy$/, (route) => {
+    const request = route.request();
+    const mac = decodeURIComponent(new URL(request.url()).pathname.split('/')[3]);
+    const device = devices[mac];
+    const body = request.method() === 'PUT' ? request.postDataJSON() : null;
+    writes.push({ method: request.method(), mac, body });
+    const wasBlocked = device.blocked;
+    Object.assign(device, body || { upload_kbps: 0, download_kbps: 0, blocked: false });
+    return route.fulfill({ json: Object.assign({}, device, body && body.blocked && !wasBlocked ? { evicted: 5 } : {}) });
+  });
+  await page.route('**/api/managed-network-reservations', (route) => {
+    writes.push({ method: route.request().method(), body: route.request().postDataJSON() });
+    devices['02:00:00:00:00:0a'].reservation = { interface: 'br-lan', address: '192.168.1.10', remark: 'laptop' };
+    return route.fulfill({ status: 201, json: { id: 9 } });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
+  const laptop = row('02:00:00:00:00:0a');
+  await expect(laptop).toBeVisible();
+  const menuOf = async (target) => {
+    await target.locator('.action-dropdown-trigger').click();
+    const items = target.locator('.action-dropdown-menu button');
+    await expect(items.first()).toBeVisible();
+    return items;
+  };
+  const closeMenu = () => page.keyboard.press('Escape');
+
+  // The actions: reservation only on a core managed network, none when one exists.
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('固定 IP…', 'Reserve IP…')]);
+  await closeMenu();
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+
+  // A limit in Mbit/s goes out as kbit/s; a bad value stays in the dialog.
+  const dialog = page.locator('#deviceLimitModal');
+  await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('#deviceLimitTarget')).toHaveText('laptop');
+  await expect(page.locator('#deviceLimitUpload')).toBeFocused();
+  await page.locator('#deviceLimitUpload').fill('abc');
+  await page.locator('#deviceLimitSubmitBtn').click();
+  await expect(page.locator('#deviceLimitError')).toHaveText(L('请输入数字', 'Enter a number'));
+  expect(writes).toHaveLength(0);
+  await page.locator('#deviceLimitUpload').fill('2.5');
+  await expect(page.locator('#deviceLimitError')).toBeHidden();
+  await page.locator('#deviceLimitDownload').fill('10');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-limit-dialog.png') });
+  await page.locator('#deviceLimitDownload').press('Enter');
+  await expect(dialog).toBeHidden();
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: false } });
+  await expect(laptop.locator('.device-status .badge-warning')).toHaveText(L('限速 ↑2.5 ↓10', 'Limited ↑2.5 ↓10'));
+  // Escape closes the dialog without a write.
+  await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
+  await expect(page.locator('#deviceLimitUpload')).toHaveValue('2.5');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(writes).toHaveLength(0);
+
+  // Block: a confirmation that names the scope, the limits kept, the eviction reported.
+  await (await menuOf(laptop)).filter({ hasText: L('断流', 'Block') }).click();
+  await expect(page.locator('#confirmModal')).toBeVisible();
+  await expect(page.locator('#confirmMessage')).toContainText('IPv6');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: true } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('移除 5 个连接条目', 'removed 5 connection entries'));
+  await expect(laptop.locator('.device-status .badge-error')).toHaveText(L('已断流', 'Blocked'));
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP…', 'Reserve IP…')]);
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-blocked.png'), fullPage: true });
+
+  // Unblock keeps the limits; clear deletes the policy.
+  await laptop.locator('.action-dropdown-menu button').filter({ hasText: L('恢复', 'Unblock') }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: false } });
+  await expect(laptop.locator('.device-status .badge-error')).toHaveCount(0);
+  await (await menuOf(laptop)).filter({ hasText: L('清除策略', 'Clear policy') }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'DELETE', mac: '02:00:00:00:00:0a', body: null });
+  await expect(laptop.locator('.device-status .badge')).toHaveCount(1);
+
+  // Reserve the lease address on the managed network.
+  await (await menuOf(laptop)).filter({ hasText: L('固定 IP', 'Reserve IP') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText('192.168.1.10');
+  await expect(page.locator('#confirmMessage')).toContainText('LAN');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'POST', body: { managed_network_id: 3, mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.1.10', remark: 'laptop' } });
+  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+
+  // Read-only: every menu off, with the reason.
+  readOnly = '1';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  const triggers = page.locator('#devicesBody .action-dropdown-trigger');
+  await expect(triggers).toHaveCount(3);
+  for (let i = 0; i < 3; i += 1) {
+    await expect(triggers.nth(i)).toBeDisabled();
+    await expect(triggers.nth(i)).toHaveAttribute('title', L('只读模式下不能修改', 'Read-only mode: changes are off'));
+  }
+  readOnly = '0';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(triggers.first()).toBeEnabled();
+});
+
+test('devices page deletes an offline record, cleans up offline devices and sets the automatic cleanup', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  const L = (cn, en) => (zh ? cn : en);
+  const base = { interface: 'br-lan', port: '', upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false };
+  let devices = [
+    Object.assign({}, base, { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10'], port: 'lan0', online: true, sources: ['table', 'neighbour'], connections: 4, removable: false }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0b', hostname: 'guest-phone', addresses: [], online: false, sources: ['table'], removable: true }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0c', hostname: 'tablet', addresses: [], online: false, sources: ['table', 'lease'], lease: { interface: 'br-lan', address: '192.168.1.50', expires_at: '2027-01-15T08:00:00Z' }, removable: true }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0d', hostname: 'tv', addresses: [], online: false, sources: ['table'], blocked: true, removable: false }),
+    Object.assign({}, base, { mac: '02:00:00:00:00:0e', hostname: 'random', addresses: [], online: false, sources: ['table'], removable: true })
+  ];
+  let days = 30;
+  let readOnly = '0';
+  let failSettings = false;
+  const writes = [];
+  const listJSON = () => ({ enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, devices, cleanup: { auto_cleanup_days: days, removable: devices.filter((d) => d.removable).length } });
+  await page.route('**/api/managed-networks', (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: listJSON(), headers: { 'X-Veer-Read-Only': readOnly } }));
+  await page.route(/\/api\/devices\/[^/?]+$/, (route) => {
+    const request = route.request();
+    const name = decodeURIComponent(new URL(request.url()).pathname.split('/')[3]);
+    const body = request.method() === 'GET' ? null : request.postDataJSON();
+    writes.push({ method: request.method(), name, body });
+    if (name === 'settings') {
+      if (failSettings) return route.fulfill({ status: 500, json: { error: 'store device settings: disk I/O error' } });
+      days = body.auto_cleanup_days;
+      return route.fulfill({ json: { auto_cleanup_days: days } });
+    }
+    if (name === 'cleanup') {
+      const removed = devices.filter((d) => d.removable).map((d) => d.mac);
+      devices = devices.filter((d) => !d.removable);
+      return route.fulfill({ json: { removed, count: removed.length } });
+    }
+    devices = devices.filter((d) => d.mac !== name);
+    return route.fulfill({ json: { removed: [name], count: 1 } });
+  });
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'devices');
+  const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
+  await expect(row('02:00:00:00:00:0a')).toBeVisible();
+  const menuOf = async (target) => {
+    await target.locator('.action-dropdown-trigger').click();
+    const items = target.locator('.action-dropdown-menu button');
+    await expect(items.first()).toBeVisible();
+    return items;
+  };
+
+  // The tools sit in the page header: a labelled select and one quiet button.
+  const heading = page.locator('.page-heading-actions');
+  const setting = heading.locator('#devicesAutoCleanup');
+  const clean = heading.getByRole('button', { name: L('清理离线', 'Clean Up Offline'), exact: true });
+  await expect(clean).toBeVisible();
+  await expect(clean).toBeEnabled();
+  await expect(setting).toHaveValue('30');
+  await expect(setting).toHaveAccessibleName(new RegExp('^' + L('离线自动清理', 'Auto clean-up')));
+  await expect(setting.locator('option')).toHaveText([L('关闭', 'Off'), L('7 天', '7 days'), L('14 天', '14 days'), L('30 天', '30 days'), L('60 天', '60 days'), L('90 天', '90 days'), L('180 天', '180 days'), L('365 天', '365 days')]);
+  const look = await page.evaluate(() => {
+    const button = document.getElementById('cleanOfflineDevicesBtn');
+    const select = document.getElementById('devicesAutoCleanup');
+    const style = (el) => { const s = getComputedStyle(el); return { height: el.getBoundingClientRect().height, background: s.backgroundColor, radius: s.borderTopLeftRadius }; };
+    return { button: style(button), select: style(select) };
+  });
+  expect(look.select.height).toBe(look.button.height);
+  expect(look.select.radius).toBe(look.button.radius);
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-cleanup-tools.png'), fullPage: true });
+
+  // Delete sits last in the menu, only on removable rows, and keeps the row height.
+  const heights = async () => page.locator('#devicesBody tr').evaluateAll((rows) => Object.fromEntries(rows.map((r) => [r.dataset.mac, Math.round(r.getBoundingClientRect().height)])));
+  const before = await heights();
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('删除', 'Delete')]);
+  await page.keyboard.press('Escape');
+  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await page.keyboard.press('Escape');
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
+  await page.keyboard.press('Escape');
+
+  // A cancelled confirmation writes nothing; a confirmed one deletes the record.
+  const remove = (await menuOf(row('02:00:00:00:00:0b'))).filter({ hasText: L('删除', 'Delete') });
+  await expect(remove).toHaveCSS('color', await page.evaluate(() => { const p = document.createElement('i'); p.style.color = 'var(--danger)'; document.body.appendChild(p); const c = getComputedStyle(p).color; p.remove(); return c; }));
+  await remove.click();
+  await expect(page.locator('#confirmModal')).toBeVisible();
+  await expect(page.locator('#confirmTitle')).toHaveText(L('删除终端记录', 'Delete device record'));
+  await expect(page.locator('#confirmMessage')).toContainText('guest-phone');
+  await expect(page.locator('#confirmMessage')).not.toContainText(L('租约', 'lease'));
+  await page.locator('#confirmCancelBtn').click();
+  await expect(page.locator('#confirmModal')).toBeHidden();
+  expect(writes).toHaveLength(0);
+  await (await menuOf(row('02:00:00:00:00:0b'))).filter({ hasText: L('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(L('删除', 'Delete'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'DELETE', name: '02:00:00:00:00:0b', body: null });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已删除 guest-phone 的记录', 'Deleted the record of guest-phone'));
+  await expect(row('02:00:00:00:00:0b')).toHaveCount(0);
+  const after = await heights();
+  delete before['02:00:00:00:00:0b'];
+  expect(after).toEqual(before);
+  // A device still holding a lease says it stays listed until the lease ends.
+  await (await menuOf(row('02:00:00:00:00:0c'))).filter({ hasText: L('删除', 'Delete') }).click();
+  await expect(page.locator('#confirmMessage')).toContainText(L('DHCP 租约到期前', 'DHCP lease expires'));
+  await page.locator('#confirmCancelBtn').click();
+  expect(writes).toHaveLength(0);
+
+  // Clean up offline: the count of the last list, the lease note, one write.
+  await clean.click();
+  await expect(page.locator('#confirmTitle')).toHaveText(L('清理离线终端', 'Clean up offline devices'));
+  await expect(page.locator('#confirmMessage')).toContainText(L('删除 2 台离线终端', 'records of 2 offline devices'));
+  await expect(page.locator('#confirmMessage')).toContainText(L('其中 1 台', '1 of them'));
+  await expect(page.locator('#confirmSubmitBtn')).toHaveText(L('清理', 'Clean Up'));
+  await page.screenshot({ path: testInfo.outputPath('devices-cleanup-confirm.png') });
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'POST', name: 'cleanup', body: {} });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已清理 2 台离线终端的记录', 'Cleaned up the records of 2 offline devices'));
+  await expect(page.locator('#devicesBody tr')).toHaveCount(2);
+  // Nothing left to clean: the button goes, the setting stays.
+  await expect(clean).toBeHidden();
+  await expect(setting).toBeVisible();
+
+  // The setting saves on change; "off" is 0.
+  await setting.selectOption('7');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 7 } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('离线超过 7 天', 'offline for more than 7 days'));
+  // A failed save says so and puts the stored value back.
+  failSettings = true;
+  await setting.selectOption('90');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 90 } });
+  await expect(page.locator('.toast-error').last()).toContainText('disk I/O error');
+  await expect(setting).toHaveValue('7');
+  failSettings = false;
+  // The browser logs that 500; nothing else.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  await setting.selectOption('0');
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'PUT', name: 'settings', body: { auto_cleanup_days: 0 } });
+  await expect(page.locator('.toast-success').last()).toContainText(L('已关闭离线自动清理', 'Auto clean-up is off'));
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(setting).toHaveValue('0');
+
+  // Read-only: both tools off with the reason; nothing is written.
+  devices.push(Object.assign({}, base, { mac: '02:00:00:00:00:0f', hostname: 'old', addresses: [], online: false, sources: ['table'], removable: true }));
+  readOnly = '1';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  await expect(clean).toBeVisible();
+  await expect(clean).toBeDisabled();
+  await expect(clean).toHaveAttribute('title', L('只读模式下不能修改', 'Read-only mode: changes are off'));
+  await expect(setting).toBeDisabled();
+  await expectReadableThemes(page, page.locator('.page-heading'));
+  await page.evaluate(() => window.VeerApp.setTheme('light'));
+  readOnly = '0';
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(clean).toBeEnabled();
+  await expect(setting).toBeEnabled();
+  expect(writes).toHaveLength(0);
+
+  // Only the devices page shows them.
+  await navigatePage(page, 'rules');
+  await expect(page.locator('#devicesTools')).toBeHidden();
+  await navigatePage(page, 'devices');
+  await expect(page.locator('#devicesTools')).toBeVisible();
 });
 
 test('background load failures stay visible and recover outside the active tab', async ({ page }, testInfo) => {
@@ -1229,6 +3412,184 @@ test('in-flight polling waits for an opened floating layer before applying data'
   await page.unroute('**/api/plugins');
 });
 
+// The 5 s refresh holds while a person uses a menu, popover, modal or field,
+// and a response already under way waits for them; what a refresh redraws
+// once it runs leaves them open. Polling is stopped and driven by hand.
+async function holdPolling(page) {
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+}
+const pollPaused = (page) => page.evaluate(() => window.VeerApp.runAutoRefresh() === null);
+const pollRuns = (page) => page.evaluate(async () => {
+  const refresh = window.VeerApp.runAutoRefresh();
+  if (!refresh) return false;
+  await refresh;
+  return true;
+});
+// What a refresh does once it runs, past the pause: the active page's data
+// and the plugin list (which redraws the plugin tabs).
+const redrawLikeAPoll = (page) => page.evaluate(async () => {
+  const app = window.VeerApp;
+  await app.refreshDashboard({ activeTabOnly: true, activeTab: app.state.activeTab });
+  await app.loadPlugins();
+});
+async function openThemeMenu(page) {
+  if (page.viewportSize().width < 860 && await page.locator('#mainSidebar').getAttribute('inert') !== null) await page.locator('#sidebarToggle').click();
+  await page.locator('#themeMenuButton').click();
+  await expect(page.locator('#themeMenu')).toBeVisible();
+}
+async function closeThemeMenu(page) {
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#themeMenu')).toBeHidden();
+  if (page.viewportSize().width < 860) {
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#mainSidebar')).toHaveAttribute('inert', '');
+  }
+}
+
+test('background polling keeps menus, the palette, modals and fields open on host tabs', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const rules = [{ id: 1, remark: 'web-production', in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 443, out_interface: 'br0', out_ip: '10.0.0.12', out_port: 8443, protocol: 'tcp', enabled: true, status: 'running' }];
+  await page.route('**/api/rules', (route) => route.fulfill({ json: rules }));
+  await page.evaluate(() => window.VeerApp.loadRules());
+  await expect(page.locator('#rulesBody tr')).toHaveCount(1);
+  await holdPolling(page);
+  const themeMenu = page.locator('#themeMenu');
+
+  // The theme menu over the rules page.
+  await openThemeMenu(page);
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(themeMenu).toBeVisible();
+  await closeThemeMenu(page);
+  expect(await pollRuns(page)).toBe(true);
+
+  // A row's action menu.
+  await page.locator('#rulesBody .action-dropdown-trigger').first().click();
+  const rowMenu = page.locator('#rulesBody .action-dropdown.open .action-dropdown-menu');
+  await expect(rowMenu).toBeVisible();
+  expect(await pollPaused(page)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(rowMenu).toHaveCount(0);
+
+  // A list on the page (the table redraw rebuilds it, so the refresh waits).
+  const pageSize = page.locator('#tab-rules .pagination-size-select');
+  await pageSize.focus();
+  expect(await pollPaused(page)).toBe(true);
+  await expect(pageSize).toBeFocused();
+  await pageSize.blur();
+  expect(await pollRuns(page)).toBe(true);
+
+  // The command palette.
+  await page.locator('body').click({ position: { x: 1, y: 1 } });
+  await page.keyboard.press('Control+K');
+  const palette = page.locator('#commandPalette');
+  await expect(palette).toBeVisible();
+  await page.locator('#commandPalette input').blur();
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(palette).toBeVisible();
+  await page.keyboard.press('Escape');
+  if (await palette.isVisible()) await page.locator('#commandPalette').click({ position: { x: 2, y: 2 } });
+  await expect(palette).toBeHidden();
+
+  // A modal: the plugin manager.
+  await page.route('**/api/plugins', async (route) => {
+    const catalog = JSON.parse(JSON.stringify(pluginCatalog));
+    catalog.runtime.remote_install_enabled = true;
+    catalog.runtime.exec_enabled = false;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(catalog) });
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugins');
+  await page.locator('#addPluginBtn').click();
+  const manager = page.locator('#pluginManagerModal');
+  await expect(manager).toBeVisible();
+  await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(manager).toBeVisible();
+  await page.locator('#closePluginManagerBtn').click();
+  await expect(manager).toBeHidden();
+  await page.unroute('**/api/plugins');
+
+  // A refresh under way when the theme menu opens: its answer waits.
+  let releaseResponse;
+  let markRequestStarted;
+  const requestStarted = new Promise((resolve) => { markRequestStarted = resolve; });
+  await page.route('**/api/plugins', async (route) => {
+    markRequestStarted();
+    await new Promise((resolve) => { releaseResponse = resolve; });
+    await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(pluginCatalog) });
+  });
+  await page.evaluate(() => { window.__inflightPoll = window.VeerApp.runAutoRefresh(); });
+  await requestStarted;
+  await openThemeMenu(page);
+  releaseResponse();
+  await page.waitForTimeout(250);
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight !== null)).toBe(true);
+  await expect(themeMenu).toBeVisible();
+  await closeThemeMenu(page);
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+  await page.unroute('**/api/plugins');
+});
+
+test('background polling on a plugin tab keeps the theme menu, the page\'s lists and menus, and modals open', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await holdPolling(page);
+  await navigatePage(page, 'plugin-firewall');
+  const panel = page.locator('#tab-plugin-firewall');
+  const frameElement = panel.locator('iframe.plugin-page-frame');
+  const frame = page.frameLocator('#tab-plugin-firewall iframe.plugin-page-frame');
+  await expect(frame.locator('#fixtureSelect')).toBeVisible();
+
+  // The theme menu: a plugin-list redraw used to activate the tab again and
+  // close it (and the phone sidebar).
+  await openThemeMenu(page);
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(page.locator('#themeMenu')).toBeVisible();
+  await expect(panel).toBeVisible();
+  await closeThemeMenu(page);
+  expect(await pollRuns(page)).toBe(true);
+
+  // A list in the page: the frame reports it in use; the redraw leaves the
+  // page as it is (no reload), focus and value included.
+  const select = frame.locator('#fixtureSelect');
+  await select.selectOption('b');
+  await select.focus();
+  await expect(frameElement).toHaveAttribute('data-interacting', '1');
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(select).toBeFocused();
+  await expect(select).toHaveValue('b');
+
+  // A menu open in the page, with focus on its button.
+  const menuButton = frame.locator('#fixtureMenuButton');
+  await menuButton.click();
+  await expect(frame.locator('#fixtureMenu')).toBeVisible();
+  await expect(frameElement).toHaveAttribute('data-interacting', '1');
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(frame.locator('#fixtureMenu')).toBeVisible();
+  await menuButton.click();
+  await expect(frame.locator('#fixtureMenu')).toBeHidden();
+  await expect(frameElement).toHaveAttribute('data-interacting', '');
+  expect(await pollRuns(page)).toBe(true);
+
+  // A modal the page asked for.
+  await frame.locator('#confirm').click();
+  const confirm = page.locator('#confirmModal');
+  await expect(confirm).toBeVisible();
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(confirm).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(confirm).toBeHidden();
+  expect(await pollRuns(page)).toBe(true);
+  await expect(panel).toBeVisible();
+});
+
 test('plugin page renders Netfilter placement and resizes in both directions', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugin-firewall');
@@ -1240,6 +3601,18 @@ test('plugin page renders Netfilter placement and resizes in both directions', a
   await expect(panel.locator('.plugin-link-step')).toHaveCount(2);
   await expect(panel.locator('.plugin-link-path')).toContainText('nf_dropper');
   await expect(panel.locator('.plugin-link-path')).toContainText('nf_counter');
+  // Rows of different kinds share the columns: a second row with a longer kind
+  // label keeps the names and paths where the first row has them.
+  const linkColumns = await panel.locator('.plugin-link-list').evaluate((list) => {
+    const extra = list.querySelector('.plugin-link-row').cloneNode(true);
+    extra.querySelector('.plugin-link-kind').textContent = 'Interface Chain · ingress / egress';
+    list.appendChild(extra);
+    const rows = [...list.querySelectorAll('.plugin-link-row')];
+    const lefts = [1, 2].map((i) => rows.map((row) => row.children[i].getBoundingClientRect().left));
+    extra.remove();
+    return lefts;
+  });
+  for (const column of linkColumns) expect(Math.max(...column) - Math.min(...column)).toBeLessThan(1);
   await expectNoPageOverflow(page);
 
   const frame = panel.locator('.plugin-page-frame');
@@ -1687,7 +4060,7 @@ test('firewall page edits ICMP and catch-all policies, sets and connection track
 
   // Settings keep tracking, the blocklist and the baseline.
   await expect(frame.getByText('连接跟踪', { exact: true })).toBeVisible();
-  await frame.getByRole('combobox', { name: '反向路径检查（Veer 转发绕过了内核 rp_filter）', exact: true }).selectOption('strict');
+  await frame.getByRole('combobox', { name: '反向路径检查', exact: true }).selectOption('strict');
   await frame.getByRole('button', { name: '保存设置', exact: true }).click();
   await expect.poll(() => writes.filter((w) => w.resource === 'settings').length).toBe(1);
   expect(writes.find((w) => w.resource === 'settings').data).toMatchObject({

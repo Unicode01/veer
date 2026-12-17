@@ -46,7 +46,7 @@ pub struct PluginNativeSocket {
 }
 
 impl PluginNativeSocket {
-    fn new(stream: UnixStream) -> PluginNativeSocket {
+    pub(crate) fn new(stream: UnixStream) -> PluginNativeSocket {
         PluginNativeSocket { stream }
     }
 }
@@ -77,6 +77,10 @@ impl PluginNativeConn for PluginNativeSocket {
 
     fn write_all(&self, data: &[u8]) -> io::Result<()> {
         io::Write::write_all(&mut &self.stream, data)
+    }
+
+    fn write_all_with_fd(&self, data: &[u8], fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+        send_plugin_native_frame_with_fd(self, data, fd)
     }
 
     fn close(&self) {
@@ -220,8 +224,14 @@ pub fn plugin_native_socket_pair() -> Result<(Arc<dyn PluginNativeConn>, PluginN
 /// Go `sendPluginNativeFrameWithFile`: one frame with `file` attached as
 /// SCM_RIGHTS ancillary data on its first byte.
 pub fn send_plugin_native_frame_with_file(conn: &PluginNativeSocket, data: &[u8], file: &PluginNativeFile) -> io::Result<()> {
+    send_plugin_native_frame_with_fd(conn, data, file.as_fd())
+}
+
+/// One frame with `fd` attached as SCM_RIGHTS ancillary data on its first
+/// byte.
+fn send_plugin_native_frame_with_fd(conn: &PluginNativeSocket, data: &[u8], fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
     use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-    let fds = [file.as_fd()];
+    let fds = [fd];
     let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     if !control.push(SendAncillaryMessage::ScmRights(&fds)) {

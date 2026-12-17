@@ -630,7 +630,7 @@ fn root_load_tc_kernel_hot_restart_state_promotes_active_maps_to_old_bank() {
     let meta = kernel_hot_restart_metadata_with_abi(kernel_hot_restart_tc_metadata(&[], "old-object"), kernel_tc_hot_restart_compat_token(false));
     write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
 
-    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128 };
+    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
     let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
         .unwrap()
         .expect("promoted old-bank state");
@@ -668,7 +668,7 @@ fn root_load_tc_kernel_hot_restart_state_keeps_existing_tc_banks() {
     let meta = kernel_hot_restart_metadata_with_abi(kernel_hot_restart_tc_metadata(&[], "old-object"), kernel_tc_hot_restart_compat_token(false));
     write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
 
-    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128 };
+    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
     let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
         .unwrap()
         .expect("preserved dual-bank state");
@@ -683,6 +683,185 @@ fn root_load_tc_kernel_hot_restart_state_keeps_existing_tc_banks() {
     let err = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", true)).unwrap_err();
     assert_incompatible(&err);
     assert!(format!("{err:#}").starts_with("validate tc hot restart metadata: metadata compat token=tc:base:v1"));
+}
+
+// The successor's IPv6 maps follow what it wants (not in Go): a successor
+// without IPv6 rules takes its own placeholders instead of a predecessor's
+// empty IPv6 maps; one with IPv6 rules moves a predecessor's placeholders to
+// the old IPv6 bank, also while the IPv4 banks drain, and keeps them only
+// while the old IPv6 bank is in use; IPv6 maps that hold flows are adopted
+// as before.
+#[test]
+#[ignore = "needs root"]
+fn root_load_tc_kernel_hot_restart_state_settles_the_ipv6_maps() {
+    use crate::kernel_dualstack_maps_linux::KERNEL_NAT_PORTS_MAP_NAME_V6 as NAT_V6;
+    use crate::kernel_runtime_linux::{
+        KERNEL_TC_FLOWS_OLD_MAP_NAME_V6 as FLOWS_OLD_V6, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4 as NAT_OLD_V4,
+        KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6 as NAT_OLD_V6,
+    };
+    use veer_ebpf::UpdateFlags;
+    const FLOWS_V6: &str = KERNEL_FLOWS_MAP_NAME_V6;
+    const FLOWS_OLD_V4: &str = KERNEL_TC_FLOWS_OLD_MAP_NAME_V4;
+    const BOTH: u32 = TC_FLOW_MIGRATION_FLAG_V4_OLD | TC_FLOW_MIGRATION_FLAG_V6_OLD;
+    struct Case {
+        name: &'static str,
+        /// The predecessor's active IPv6 maps: capacity, and whether flows_v6 holds a flow.
+        v6_capacity: u32,
+        v6_flow: bool,
+        /// The predecessor pinned its old IPv4 bank / old IPv6 bank (they hold flows).
+        old_v4: bool,
+        old_v6: bool,
+        /// The successor wants sized IPv6 maps.
+        ipv6: bool,
+        want_flags: u32,
+        want: &'static [&'static str],
+        want_not: &'static [&'static str],
+        want_actual_ipv6: bool,
+    }
+    let cases = [
+        Case {
+            name: "empty-sized-unwanted",
+            v6_capacity: 64,
+            v6_flow: false,
+            old_v4: false,
+            old_v6: false,
+            ipv6: false,
+            want_flags: TC_FLOW_MIGRATION_FLAG_V4_OLD,
+            want: &[FLOWS_OLD_V4, NAT_OLD_V4],
+            want_not: &[FLOWS_V6, NAT_V6, FLOWS_OLD_V6, NAT_OLD_V6, KERNEL_FLOWS_MAP_NAME],
+            want_actual_ipv6: false,
+        },
+        Case {
+            name: "flows-sized-unwanted",
+            v6_capacity: 64,
+            v6_flow: true,
+            old_v4: false,
+            old_v6: false,
+            ipv6: false,
+            want_flags: BOTH,
+            want: &[FLOWS_OLD_V4, NAT_OLD_V4, FLOWS_OLD_V6, NAT_OLD_V6],
+            want_not: &[FLOWS_V6, NAT_V6],
+            want_actual_ipv6: false,
+        },
+        Case {
+            name: "placeholders-wanted",
+            v6_capacity: 1,
+            v6_flow: false,
+            old_v4: false,
+            old_v6: false,
+            ipv6: true,
+            want_flags: BOTH,
+            want: &[FLOWS_OLD_V4, NAT_OLD_V4, FLOWS_OLD_V6, NAT_OLD_V6],
+            want_not: &[FLOWS_V6, NAT_V6],
+            want_actual_ipv6: true,
+        },
+        Case {
+            name: "placeholders-wanted-draining",
+            v6_capacity: 1,
+            v6_flow: false,
+            old_v4: true,
+            old_v6: false,
+            ipv6: true,
+            want_flags: BOTH,
+            want: &[KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, FLOWS_OLD_V4, NAT_OLD_V4, FLOWS_OLD_V6, NAT_OLD_V6],
+            want_not: &[FLOWS_V6, NAT_V6],
+            want_actual_ipv6: true,
+        },
+        Case {
+            name: "placeholders-unwanted-draining",
+            v6_capacity: 1,
+            v6_flow: false,
+            old_v4: true,
+            old_v6: false,
+            ipv6: false,
+            want_flags: TC_FLOW_MIGRATION_FLAG_V4_OLD,
+            want: &[KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, FLOWS_OLD_V4, NAT_OLD_V4],
+            want_not: &[FLOWS_V6, NAT_V6, FLOWS_OLD_V6, NAT_OLD_V6],
+            want_actual_ipv6: false,
+        },
+        Case {
+            name: "placeholders-wanted-old-ipv6-busy",
+            v6_capacity: 1,
+            v6_flow: false,
+            old_v4: true,
+            old_v6: true,
+            ipv6: true,
+            want_flags: BOTH,
+            want: &[KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, FLOWS_OLD_V4, NAT_OLD_V4, FLOWS_V6, NAT_V6, FLOWS_OLD_V6, NAT_OLD_V6],
+            want_not: &[],
+            want_actual_ipv6: false,
+        },
+        Case {
+            name: "sized-wanted-draining",
+            v6_capacity: 64,
+            v6_flow: true,
+            old_v4: true,
+            old_v6: false,
+            ipv6: true,
+            want_flags: TC_FLOW_MIGRATION_FLAG_V4_OLD,
+            want: &[KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME, FLOWS_OLD_V4, NAT_OLD_V4, FLOWS_V6, NAT_V6],
+            want_not: &[FLOWS_OLD_V6, NAT_OLD_V6],
+            want_actual_ipv6: true,
+        },
+    ];
+    let _lock = ENV_LOCK.lock();
+    for case in cases {
+        let Some(bpf) = test_bpf_state_root(&format!("tc-v6-{}", case.name)) else { return };
+        let _env = HotRestartTestEnv::new(&bpf, &temp_dir(&format!("tc-v6-{}", case.name)));
+        let flow_v6 = |name: &str, capacity: u32| new_test_map(name, MapType::HASH, size::<TcFlowKeyV6>(), size::<TcFlowValueV6>(), capacity);
+        let nat_v6 = |name: &str, capacity: u32| new_test_map(name, MapType::HASH, size::<TcNATPortKeyV6>(), size::<TcNATPortValue>(), capacity);
+        let mut flows = new_test_map(KERNEL_FLOWS_MAP_NAME, MapType::HASH, size::<TcFlowKeyV4>(), size::<TcFlowValueV4>(), 64);
+        let mut nat = new_test_map(KERNEL_NAT_PORTS_MAP_NAME, MapType::HASH, size::<TcNATPortKeyV4>(), size::<TcNATPortValue>(), 64);
+        let mut flows_v6 = flow_v6(FLOWS_V6, case.v6_capacity);
+        let mut nats_v6 = nat_v6(NAT_V6, case.v6_capacity);
+        if case.v6_flow {
+            let (key, value) = (vec![0u8; size::<TcFlowKeyV6>() as usize], vec![0u8; size::<TcFlowValueV6>() as usize]);
+            flows_v6.update_raw(&key, &value, UpdateFlags::ANY).expect("put an IPv6 flow");
+        }
+        let mut flows_old = new_test_map(FLOWS_OLD_V4, MapType::HASH, size::<TcFlowKeyV4>(), size::<TcFlowValueV4>(), 64);
+        let mut nat_old = new_test_map(NAT_OLD_V4, MapType::HASH, size::<TcNATPortKeyV4>(), size::<TcNATPortValue>(), 64);
+        let mut flows_old_v6 = flow_v6(FLOWS_OLD_V6, 32);
+        let mut nat_old_v6 = nat_v6(NAT_OLD_V6, 32);
+        let mut stats = new_test_map(KERNEL_STATS_MAP_NAME, MapType::PER_CPU_HASH, 4, size::<KernelStatsValueV4>(), 128);
+        let mut pins: Vec<(&str, &mut Map)> = vec![
+            (KERNEL_FLOWS_MAP_NAME, &mut flows),
+            (KERNEL_NAT_PORTS_MAP_NAME, &mut nat),
+            (FLOWS_V6, &mut flows_v6),
+            (NAT_V6, &mut nats_v6),
+            (KERNEL_STATS_MAP_NAME, &mut stats),
+        ];
+        if case.old_v4 {
+            pins.push((FLOWS_OLD_V4, &mut flows_old));
+            pins.push((NAT_OLD_V4, &mut nat_old));
+        }
+        if case.old_v6 {
+            pins.push((FLOWS_OLD_V6, &mut flows_old_v6));
+            pins.push((NAT_OLD_V6, &mut nat_old_v6));
+        }
+        pin(KERNEL_ENGINE_TC, &mut pins);
+        let meta = kernel_hot_restart_metadata_with_abi(kernel_hot_restart_tc_metadata(&[], "old-object"), kernel_tc_hot_restart_compat_token(false));
+        write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
+
+        let desired = KernelMapCapacities { rules: 128, flows: 64, nat_ports: 64, ipv6: case.ipv6 };
+        let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
+            .unwrap_or_else(|err| panic!("{}: {err:#}", case.name))
+            .unwrap_or_else(|| panic!("{}: no preserved state", case.name));
+        let names = state.replacement_map_names();
+        assert_eq!(state.tc_flow_migration_flags, case.want_flags, "{}: flags, maps {names:?}", case.name);
+        for name in case.want {
+            assert!(names.contains(&name.to_string()), "{}: {names:?} lacks {name}", case.name);
+        }
+        for name in case.want_not {
+            assert!(!names.contains(&name.to_string()), "{}: {names:?} holds {name}", case.name);
+        }
+        assert_eq!(state.actual_capacities.ipv6, case.want_actual_ipv6, "{}: actual capacities {:?}", case.name, state.actual_capacities);
+        assert_eq!((state.actual_capacities.flows, state.actual_capacities.nat_ports), (64, 64), "{}: placeholders are no smaller bank", case.name);
+        // A placeholder that moved to the old IPv6 bank is the predecessor's map.
+        if case.v6_capacity == 1 && case.ipv6 && !case.old_v6 {
+            assert_eq!(state.replacements[FLOWS_OLD_V6].max_entries(), 1, "{}: the old IPv6 bank is the placeholder", case.name);
+        }
+        state.close();
+    }
 }
 
 // TestKernelCollectionSpecWithReplacementMapCapacitiesUsesExactMapSizes and
@@ -822,7 +1001,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     let (mut flows, mut stats_map) = (flows_v4(), stats(128));
     pin(KERNEL_ENGINE_XDP, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_STATS_MAP_NAME, &mut stats_map)]);
     write_meta();
-    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0 };
+    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0, ipv6: true };
     let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("promoted state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V4_OLD);
     assert!(state.replacements.contains_key(KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4) && !state.replacements.contains_key(KERNEL_FLOWS_MAP_NAME));
@@ -840,7 +1019,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
         &mut [(KERNEL_FLOWS_MAP_NAME_V6, &mut flows6), (crate::kernel_dualstack_maps_linux::KERNEL_NAT_PORTS_MAP_NAME_V6, &mut nat6), (KERNEL_STATS_MAP_NAME, &mut stats_map)],
     );
     write_meta();
-    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128 };
+    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
     let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("promoted IPv6 state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V6_OLD);
     assert!(state.replacements.contains_key(KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6) && state.replacements.contains_key(KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6));
@@ -854,7 +1033,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     let mut stats_map = stats(256);
     pin(KERNEL_ENGINE_XDP, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, &mut flows_old), (KERNEL_STATS_MAP_NAME, &mut stats_map)]);
     write_meta();
-    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0 };
+    let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0, ipv6: true };
     let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("dual-bank state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V4_OLD);
     for name in [KERNEL_FLOWS_MAP_NAME, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_STATS_MAP_NAME] {

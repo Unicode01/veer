@@ -228,6 +228,44 @@ pub struct PluginControlEvent {
     pub bypass_upgrade_gate: bool,
     pub inherit_upgrade_gate: bool,
     pub resource_mutation_transaction: String,
+    /// Who asked for an action (not in Go): `ctx.request` of `onAction`.
+    pub request: Option<PluginCallRequest>,
+}
+
+/// Who asked for a plugin action (not in Go), passed to `onAction` as
+/// `ctx.request`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginCallRequest {
+    /// "api" (the panel or an API client over the network), "cli" (the
+    /// local API socket) or "internal" (the daemon or another plugin).
+    pub source: String,
+    /// Read-only mode applies to this call: the plugin must not change
+    /// anything.
+    pub read_only: bool,
+}
+
+thread_local! {
+    static PLUGIN_CALL_REQUEST: std::cell::RefCell<Option<PluginCallRequest>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `request` as the request of the plugin actions it starts
+/// on this thread (the API handlers call the runtime synchronously).
+pub fn with_plugin_call_request<R>(request: PluginCallRequest, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PluginCallRequest>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            PLUGIN_CALL_REQUEST.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+    let previous = PLUGIN_CALL_REQUEST.with(|cell| cell.borrow_mut().replace(request));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The request [`with_plugin_call_request`] set on this thread.
+pub fn current_plugin_call_request() -> Option<PluginCallRequest> {
+    PLUGIN_CALL_REQUEST.with(|cell| cell.borrow().clone())
 }
 
 impl PluginControlEvent {
@@ -413,6 +451,8 @@ pub struct PluginControlControllers {
     pub per_cpu: Option<Arc<dyn PluginEBPFPerCPUMapController>>,
     pub scan: Option<Arc<dyn pending::PluginEBPFMapScanController>>,
     pub ring_read: Option<Arc<dyn pending::PluginEBPFRingReadController>>,
+    /// Not in Go: opens plugin maps for `ebpf.mapOpen`.
+    pub open: Option<Arc<dyn crate::plugin_ebpf_maps::PluginEBPFMapOpenController>>,
     pub transaction: Option<Arc<dyn pending::PluginEBPFMapTransactionController>>,
     pub data_applier_provider: Option<Arc<dyn PluginRuntimeDataApplierProvider>>,
     pub update_provider: Option<Arc<dyn PluginResourceRuntimeUpdateProvider>>,
@@ -426,6 +466,8 @@ pub struct PluginControlControllers {
     /// Flow eviction, policy accounting and egress targets
     /// (crate::dataplane_policy).
     pub dataplane_policy: Option<Arc<dyn crate::dataplane_policy::DataplanePolicyController>>,
+    /// The device inventory (crate::plugin_control_devices).
+    pub devices: Option<Arc<dyn crate::plugin_control_devices::DeviceInventoryController>>,
 }
 
 // ---- the manager ----
@@ -486,6 +528,15 @@ pub struct PluginControlManager {
     /// The parts of the manager other groups own (transports, registries,
     /// stores, events, logs, metrics, circuits, native worker pool).
     pub ext: pending::PluginControlManagerExt,
+    /// Read-only mode, once the daemon wires it ([`Self::set_read_only_mode`]).
+    read_only: Mutex<PluginControlReadOnly>,
+}
+
+/// Not in Go: read-only mode as plugins see it.
+#[derive(Default)]
+struct PluginControlReadOnly {
+    mode: Option<Arc<crate::api_read_only::ReadOnlyMode>>,
+    watcher: Option<crate::api_read_only_watch::ReadOnlyWatcher>,
 }
 
 impl std::fmt::Debug for PluginControlManager {
@@ -537,6 +588,7 @@ pub fn new_plugin_control_manager(db: Option<Db>, cfg: Option<Arc<Config>>, cont
         enabled_mu: Mutex::new(HashMap::new()),
         migration_mu: Mutex::new(PluginControlMigrationState::default()),
         ext,
+        read_only: Mutex::new(PluginControlReadOnly::default()),
     });
     pending::install_plugin_control_manager_ext(&manager);
     Some(manager)
@@ -872,7 +924,47 @@ impl PluginControlManager {
         stop_plugin_control_vms(vms);
         pending::close_native_pool(self);
         *self.queue_mu.lock() = None;
+        let watcher = self.read_only.lock().watcher.take();
+        drop(watcher);
         Ok(())
+    }
+
+    /// Not in Go: wires the daemon's read-only mode. `plugin.host()`
+    /// reports it, and on Linux a change is published as
+    /// `readonly.changed` (a watch that cannot start is logged; plugins
+    /// then see the mode only in `plugin.host()`).
+    pub fn set_read_only_mode(&self, mode: Arc<crate::api_read_only::ReadOnlyMode>) {
+        let rt = self.self_ref.clone();
+        let on_change: crate::api_read_only_watch::ReadOnlyChangeFn = Arc::new(move |state| {
+            if let Some(rt) = rt.upgrade() {
+                rt.publish_read_only_changed(state);
+            }
+        });
+        let watcher = match crate::api_read_only_watch::ReadOnlyWatcher::start(Arc::clone(&mode), on_change) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                log::printf!("readonly.changed events unavailable: {err:#}");
+                None
+            }
+        };
+        let previous = {
+            let mut slot = self.read_only.lock();
+            slot.mode = Some(mode);
+            std::mem::replace(&mut slot.watcher, watcher)
+        };
+        drop(previous);
+    }
+
+    /// The read-only mode [`Self::set_read_only_mode`] wired.
+    pub fn read_only_mode(&self) -> Option<Arc<crate::api_read_only::ReadOnlyMode>> {
+        self.read_only.lock().mode.clone()
+    }
+
+    /// Publishes `readonly.changed` to every subscriber.
+    pub fn publish_read_only_changed(&self, state: crate::api_read_only_watch::ReadOnlyState) {
+        let payload: BTreeMap<String, GoValue> =
+            [("read_only".to_string(), GoValue::Bool(state.read_only)), ("paused_until".to_string(), GoValue::Int(state.paused_until))].into_iter().collect();
+        self.publish_plugin_system_event(crate::plugin_control_events::PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED, "", "", &GoValue::Object(payload));
     }
 
     /// Go `ApplyPluginResourceData`.
@@ -902,7 +994,7 @@ impl PluginControlManager {
         pending::validate_plugin_action_request(action, &payload)?;
         self.run_plugin_control(
             &plugin,
-            PluginControlEvent { action: Some(action.clone()), payload, ..PluginControlEvent::kind("action") },
+            PluginControlEvent { action: Some(action.clone()), payload, request: current_plugin_call_request(), ..PluginControlEvent::kind("action") },
             false,
         )
     }
@@ -922,7 +1014,7 @@ impl PluginControlManager {
         pending::validate_plugin_action_request(action, &payload)?;
         let result = self.run_plugin_control_result(
             &plugin,
-            PluginControlEvent { action: Some(action.clone()), payload, ..PluginControlEvent::kind("action") },
+            PluginControlEvent { action: Some(action.clone()), payload, request: current_plugin_call_request(), ..PluginControlEvent::kind("action") },
             false,
         )?;
         pending::validate_plugin_action_response(action, &result.value)?;
@@ -1601,6 +1693,9 @@ pub fn plugin_control_context_with(plugin: &LoadedPlugin, event: &PluginControlE
             ]),
         );
         ctx.insert("payload".into(), decode(&event.payload));
+        let request = event.request.clone().unwrap_or_default();
+        let source = if request.source.is_empty() { "internal" } else { request.source.as_str() };
+        ctx.insert("request".into(), object(vec![("source", s(source)), ("read_only", GoValue::Bool(request.read_only))]));
     }
     if let Some(timer) = &event.timer {
         ctx.insert(

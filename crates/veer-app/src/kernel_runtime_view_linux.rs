@@ -37,7 +37,10 @@ use veer_sys::netlink;
 
 use crate::config::go_trim_space;
 use crate::gosync::Mutex;
-use crate::kernel_capacity::{KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6};
+use crate::kernel_capacity::{
+    kernel_ipv6_maps_are_placeholders, kernel_ipv6_maps_sized, kernel_ipv6_maps_wanted, kernel_map_is_placeholder, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4,
+    KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6,
+};
 use crate::kernel_dualstack_maps_linux::{
     TcFlowKeyV6, TcFlowValueV6, TcNATPortKeyV6, TcRuleKeyV6, TcRuleValueV6, XdpFlowValueV6, XdpRuleValueV4, XdpRuleValueV6,
     KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V6,
@@ -47,7 +50,7 @@ use crate::kernel_dualstack_maps_linux::{
 use crate::kernel_map_abi_linux::KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME;
 use crate::kernel_runtime::KERNEL_ENGINE_TC;
 use crate::kernel_runtime_linux::{
-    desired_kernel_attachment_plans_for_rule_sets, kernel_attachment_programs_for_prepared_rules, kernel_program_id,
+    desired_kernel_attachment_plans_for_rule_sets, kernel_attachment_programs_for_prepared_rules, kernel_prepared_rules_include_ipv6, kernel_program_id,
     prepared_kernel_rules_need_egress_nat_auto_map_floors, tc_effective_old_flow_migration_flags_from_runtime_map_refs,
     tc_old_flow_migration_flags_from_runtime_map_refs, KernelAttachment, KernelAttachmentKey, KernelAttachmentPlan, KernelAttachmentPrograms,
     KernelAttachmentRuleSets, KernelRuntimePressureState, KernelTCAttachmentProgramMode, LinuxKernelRuleRuntime, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4,
@@ -215,6 +218,30 @@ impl<'a> KernelRuntimeMapRefs<'a> {
         .any(Option::is_some)
     }
 
+    /// The refs without the IPv6 maps while those are the placeholders of
+    /// a runtime without IPv6 rules (crate::kernel_capacity::kernel_ipv6_maps_are_placeholders):
+    /// the counts, the maintenance walks, the pressure, the stats
+    /// corrections and the flow purges then leave them out, and the
+    /// maintenance budget goes to the IPv4 banks. rules_v6 goes only while
+    /// it is a placeholder too.
+    pub fn without_ipv6_placeholders(mut self) -> Self {
+        let cap = |m: Option<&Map>| m.map(Map::max_entries);
+        let others = [cap(self.flows_old_v6), cap(self.nat_v6), cap(self.nat_old_v6), cap(self.nat_peers_v6), cap(self.nat_peers_old_v6)];
+        if !kernel_ipv6_maps_are_placeholders(cap(self.flows_v4), cap(self.flows_v6), &others) {
+            return self;
+        }
+        if cap(self.rules_v6).is_some_and(kernel_map_is_placeholder) {
+            self.rules_v6 = None;
+        }
+        self.flows_v6 = None;
+        self.flows_old_v6 = None;
+        self.nat_v6 = None;
+        self.nat_old_v6 = None;
+        self.nat_peers_v6 = None;
+        self.nat_peers_old_v6 = None;
+        self
+    }
+
     /// Go `migrationEngine`: the engine, else the one whose migration
     /// state map is the only one present.
     pub fn migration_engine(&self) -> KernelRuntimeMapEngine {
@@ -369,6 +396,7 @@ impl LinuxKernelRuleRuntime {
         let actual = st.current_map_capacities_locked();
         let counts = st.current_runtime_map_counts_locked_with_force(&now, force);
         let conf = st.conf.clone();
+        let ipv6_wanted = kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, kernel_prepared_rules_include_ipv6(&st.prepared_rules));
         let degraded = tc_kernel_runtime_degraded_state(
             st.prepared_rules.len() as i64,
             &actual,
@@ -377,6 +405,7 @@ impl LinuxKernelRuleRuntime {
             conf.flows_map_limit,
             conf.nat_map_limit,
             prepared_kernel_rules_need_egress_nat_auto_map_floors(&st.prepared_rules),
+            ipv6_wanted,
             &st.degraded_source,
         );
         st.observability.update_degraded(degraded.active, &now);
@@ -389,6 +418,9 @@ impl LinuxKernelRuleRuntime {
             degraded: degraded.active,
             degraded_reason: degraded.reason,
             loaded: st.coll.is_some(),
+            ipv6_maps: st.coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
+            ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(st.coll.as_deref(), &actual, ipv6_wanted),
+            map_growth_backoff: kernel_map_growth_waits(st.map_growth_retry_at.as_ref(), &now),
             active_entries: st.prepared_rules.len() as i64,
             attachments: st.attachments.len() as i64,
             rules_map_capacity: actual.rules,
@@ -722,6 +754,8 @@ pub fn kernel_attachment_program_label(handle: u32, priority: u16) -> String {
     let h = |minor: u16| tcnl::make_handle(0, minor);
     if handle == h(KERNEL_FLOW_CACHE_FILTER_HANDLE) && priority == KERNEL_FLOW_CACHE_FILTER_PRIO {
         "flow_cache".to_string()
+    } else if handle == h(crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_HANDLE) && priority == crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_PRIO {
+        "nptv6".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE) || priority == KERNEL_FORWARD_FILTER_PRIO {
         "forward".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE_V6) || priority == KERNEL_FORWARD_FILTER_PRIO_V6 {
@@ -1058,6 +1092,50 @@ pub fn count_kernel_flow_map_entries(m: &Map) -> Result<i64> {
         |m| count_iterate::<TcFlowKeyV4, TcFlowValueV4>(Some(m)),
         "kernel flow map",
     )
+}
+
+/// Adds the live flows of a TC IPv4 flow map to `out` by terminal-table
+/// index: the entries that carry a terminal and count toward the rules'
+/// live connections (docs/DEVICES.md 7.4). A batch walk where the kernel
+/// has batch lookups, else a key-by-key walk.
+pub fn count_tc_flows_by_terminal(m: &Map, out: &mut BTreeMap<u32, u64>) -> Result<()> {
+    fn note(out: &mut BTreeMap<u32, u64>, value: &TcFlowValueV4) {
+        if value.terminal != 0 && crate::kernel_runtime_stats_linux::kernel_flow_counts_toward_live_gauge(value) {
+            *out.entry(value.terminal).or_default() += 1;
+        }
+    }
+    let mut batch_err = None;
+    let (supported, known) = kernel_runtime_batch_lookup_support_for_type(m.map_type());
+    if !known || supported {
+        let mut counted = BTreeMap::new();
+        let (_, supported, result) = visit_kernel_runtime_map_values_batch::<TcFlowKeyV4, TcFlowValueV4>(m, |value| note(&mut counted, value));
+        match result {
+            Ok(()) if supported => {
+                store_batch_lookup_support(m.map_type(), true);
+                for (terminal, count) in counted {
+                    *out.entry(terminal).or_default() += count;
+                }
+                return Ok(());
+            }
+            Ok(()) => store_batch_lookup_support(m.map_type(), false),
+            Err(err) => batch_err = Some(err),
+        }
+    }
+    let mut counted = BTreeMap::new();
+    let mut iter = m.iterate();
+    while let Some((_, value)) = iter.next::<TcFlowKeyV4, TcFlowValueV4>() {
+        note(&mut counted, &value);
+    }
+    if let Some(err) = iter.into_err() {
+        return Err(match batch_err {
+            Some(batch_err) => anyhow!("count flows by terminal: batch lookup failed: {batch_err:#}; iterate fallback failed: {err:#}"),
+            None => anyhow::Error::from(err).context("count flows by terminal"),
+        });
+    }
+    for (terminal, count) in counted {
+        *out.entry(terminal).or_default() += count;
+    }
+    Ok(())
 }
 
 /// Go `countKernelFlowMapEntriesV6`: IPv6 flows of either object's layout.
@@ -1504,11 +1582,12 @@ pub fn kernel_runtime_map_engine_from_names(has_map: &dyn Fn(&str) -> bool, has_
     }
 }
 
-/// Go `kernelRuntimeMapRefsFromCollection`.
+/// Go `kernelRuntimeMapRefsFromCollection`, without the IPv6 maps while
+/// they are placeholders ([`KernelRuntimeMapRefs::without_ipv6_placeholders`]).
 pub fn kernel_runtime_map_refs_from_collection(coll: Option<&Collection>) -> KernelRuntimeMapRefs<'_> {
     let Some(c) = coll else { return KernelRuntimeMapRefs::default() };
     let m = |name: &str| c.maps.get(name);
-    KernelRuntimeMapRefs {
+    let refs = KernelRuntimeMapRefs {
         engine: kernel_runtime_map_engine_from_collection(coll),
         rules_v4: m(KERNEL_RULES_MAP_NAME_V4),
         rules_v6: m(KERNEL_RULES_MAP_NAME_V6),
@@ -1527,7 +1606,16 @@ pub fn kernel_runtime_map_refs_from_collection(coll: Option<&Collection>) -> Ker
         occupancy: m(KERNEL_OCCUPANCY_MAP_NAME),
         tc_flow_migration_state: m(KERNEL_TC_FLOW_MIGRATION_STATE_MAP_NAME),
         xdp_flow_migration_state: m(KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME),
-    }
+    };
+    refs.without_ipv6_placeholders()
+}
+
+/// Whether the collection's IPv6 rule, flow and NAT maps are sized for
+/// IPv6 rules (crate::kernel_capacity::kernel_ipv6_maps_sized); None for an
+/// object without IPv6 maps.
+pub fn kernel_collection_ipv6_maps_sized(coll: &Collection) -> Option<bool> {
+    let cap = |name: &str| coll.maps.get(name).map(Map::max_entries);
+    kernel_ipv6_maps_sized(cap(KERNEL_RULES_MAP_NAME_V6), cap(KERNEL_FLOWS_MAP_NAME_V6), cap(KERNEL_NAT_PORTS_MAP_NAME_V4), cap(KERNEL_NAT_PORTS_MAP_NAME_V6))
 }
 
 // ---- the runtime's cached counts ----
@@ -1685,7 +1773,9 @@ pub mod pending {
 
     // ---- 3b-5: pressure, degraded state, diagnostics (ported; re-exported here) ----
 
-    pub use crate::kernel_runtime_degraded_linux::{tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState};
+    pub use crate::kernel_runtime_degraded_linux::{
+        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
+    };
     pub use crate::kernel_runtime_diag_linux::{apply_kernel_runtime_diag_view, snapshot_kernel_runtime_diag_from_map, KernelRuntimeDiagSnapshot};
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;
     pub use crate::kernel_runtime_pressure_linux::{

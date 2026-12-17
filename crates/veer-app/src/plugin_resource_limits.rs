@@ -32,6 +32,10 @@ pub const PLUGIN_DEFAULT_MAX_BLOB_OBJECTS_PER_PLUGIN: i64 = 1024;
 pub const PLUGIN_DEFAULT_MAX_BLOB_OBJECT_MB: i64 = 64;
 pub const PLUGIN_DEFAULT_MAX_PLUGIN_BLOB_MB: i64 = 256;
 pub const PLUGIN_DEFAULT_MAX_GLOBAL_BLOB_MB: i64 = 2048;
+/// The backstop of a plugin's file areas (control.files.v1): plugins set
+/// their own per-file limits in the manifest.
+pub const PLUGIN_DEFAULT_MAX_PLUGIN_FILE_MB: i64 = 4096;
+pub const PLUGIN_DEFAULT_MAX_GLOBAL_FILE_MB: i64 = 16384;
 pub const PLUGIN_DEFAULT_CONTROL_MEMORY_MB: i64 = 512;
 pub const PLUGIN_DEFAULT_GLOBAL_CONTROL_MEMORY_MB: i64 = 2048;
 pub const PLUGIN_DEFAULT_CONTROL_PROCESS_MEMORY_MB: i64 = 224;
@@ -63,6 +67,8 @@ pub fn normalize_plugin_resource_limit_config(mut cfg: PluginResourceLimitConfig
     cfg.blob_object_mb = n(cfg.blob_object_mb, PLUGIN_DEFAULT_MAX_BLOB_OBJECT_MB, 1, 4096);
     cfg.plugin_blob_mb = n(cfg.plugin_blob_mb, PLUGIN_DEFAULT_MAX_PLUGIN_BLOB_MB, 1, 65536);
     cfg.global_blob_mb = n(cfg.global_blob_mb, PLUGIN_DEFAULT_MAX_GLOBAL_BLOB_MB, 1, 262144);
+    cfg.plugin_file_mb = n(cfg.plugin_file_mb, PLUGIN_DEFAULT_MAX_PLUGIN_FILE_MB, 1, 1 << 20);
+    cfg.global_file_mb = n(cfg.global_file_mb, PLUGIN_DEFAULT_MAX_GLOBAL_FILE_MB, 1, 1 << 22);
     cfg.control_memory_mb = n(cfg.control_memory_mb, PLUGIN_DEFAULT_CONTROL_MEMORY_MB, 32, 16384);
     cfg.global_control_memory_mb = n(cfg.global_control_memory_mb, PLUGIN_DEFAULT_GLOBAL_CONTROL_MEMORY_MB, 32, 65536);
     cfg.control_process_memory_mb = n(cfg.control_process_memory_mb, PLUGIN_DEFAULT_CONTROL_PROCESS_MEMORY_MB, 16, 16384);
@@ -76,6 +82,7 @@ pub fn normalize_plugin_resource_limit_config(mut cfg: PluginResourceLimitConfig
         (cfg.plugin_database_mb > cfg.global_database_mb, "plugin_database_mb cannot exceed global_database_mb"),
         (cfg.blob_object_mb > cfg.plugin_blob_mb, "blob_object_mb cannot exceed plugin_blob_mb"),
         (cfg.plugin_blob_mb > cfg.global_blob_mb, "plugin_blob_mb cannot exceed global_blob_mb"),
+        (cfg.plugin_file_mb > cfg.global_file_mb, "plugin_file_mb cannot exceed global_file_mb"),
         (cfg.control_memory_mb > cfg.global_control_memory_mb, "control_memory_mb cannot exceed global_control_memory_mb"),
         (cfg.control_process_memory_mb > cfg.control_memory_mb, "control_process_memory_mb cannot exceed control_memory_mb"),
         (cfg.control_pids > cfg.global_control_pids, "control_pids cannot exceed global_control_pids"),
@@ -117,6 +124,8 @@ pub fn plugin_resource_limits_from_config(cfg: Option<&Config>) -> PluginResourc
         blob_object_bytes: values.blob_object_mb << 20,
         plugin_blob_bytes: values.plugin_blob_mb << 20,
         global_blob_bytes: values.global_blob_mb << 20,
+        plugin_file_bytes: values.plugin_file_mb << 20,
+        global_file_bytes: values.global_file_mb << 20,
         control_memory_bytes: values.control_memory_mb << 20,
         global_control_memory_bytes: values.global_control_memory_mb << 20,
         control_process_memory_bytes: (values.control_process_memory_mb as u64) << 20,

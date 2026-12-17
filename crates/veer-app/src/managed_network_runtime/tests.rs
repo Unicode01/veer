@@ -330,6 +330,10 @@ impl ManagedNetworkNetOps for FakeNetOps {
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, ManagedNetworkDHCPv4RuntimeState> {
         self.st().snapshot_states.clone()
     }
+    fn snapshot_managed_network_dhcpv4_leases(&self) -> Vec<veer_managednet::DHCPv4LeaseRecord> {
+        Vec::new()
+    }
+    fn restore_managed_network_dhcpv4_leases(&self, _records: Vec<veer_managednet::DHCPv4LeaseRecord>) {}
 }
 
 fn ipv4_runtime() -> (Arc<FakeNetOps>, ManagedNetworkRuntimeAdapter) {

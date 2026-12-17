@@ -125,6 +125,24 @@ pub trait PluginEBPFRingReadController: Send + Sync {
     fn read_plugin_ring_buffer(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFRingReadRequest) -> Result<PluginEBPFRingReadResult>;
 }
 
+/// A plugin map opened for `ebpf.mapOpen`: a descriptor of its own (the
+/// native worker reads the map through it) and the map's shape.
+#[derive(Debug)]
+pub struct PluginEBPFMapHandle {
+    #[cfg(unix)]
+    pub fd: std::os::fd::OwnedFd,
+    pub map_type: u32,
+    pub key_size: u32,
+    pub value_size: u32,
+    pub max_entries: u32,
+    pub per_cpu: bool,
+}
+
+/// Not in Go: opens one of a plugin's maps for `ebpf.mapOpen`.
+pub trait PluginEBPFMapOpenController: Send + Sync {
+    fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle>;
+}
+
 /// The controllers a runtime implements (Go's interface assertions on the
 /// candidate).
 #[derive(Clone, Copy, Default)]
@@ -134,6 +152,7 @@ pub struct PluginEBPFMapControllers<'a> {
     pub transaction: Option<&'a dyn PluginEBPFMapTransactionController>,
     pub scan: Option<&'a dyn PluginEBPFMapScanController>,
     pub ring_read: Option<&'a dyn PluginEBPFRingReadController>,
+    pub open: Option<&'a dyn PluginEBPFMapOpenController>,
 }
 
 impl ProcessManager {
@@ -182,6 +201,11 @@ impl ProcessManager {
     /// Go `ReadPluginRingBuffer`.
     pub fn read_plugin_ring_buffer(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFRingReadRequest) -> Result<PluginEBPFRingReadResult> {
         self.first_plugin_map_controller(|c| c.ring_read.map(|m| m.read_plugin_ring_buffer(plugin_id, object_id, map_name, request)))
+    }
+
+    /// Opens a plugin map for `ebpf.mapOpen`.
+    pub fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle> {
+        self.first_plugin_map_controller(|c| c.open.map(|m| m.open_plugin_map(plugin_id, object_id, map_name)))
     }
 
     /// Go `PutPluginMapValue`.
@@ -246,6 +270,12 @@ impl PluginEBPFMapTransactionController for ProcessManagerController {
 impl PluginEBPFMapScanController for ProcessManagerController {
     fn scan_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str, request: &PluginEBPFMapScanRequest) -> Result<PluginEBPFMapScanResult> {
         self.pm()?.scan_plugin_map(plugin_id, object_id, map_name, request)
+    }
+}
+
+impl PluginEBPFMapOpenController for ProcessManagerController {
+    fn open_plugin_map(&self, plugin_id: &str, object_id: &str, map_name: &str) -> Result<PluginEBPFMapHandle> {
+        self.pm()?.open_plugin_map(plugin_id, object_id, map_name)
     }
 }
 

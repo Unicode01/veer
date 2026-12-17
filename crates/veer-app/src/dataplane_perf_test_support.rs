@@ -558,12 +558,18 @@ impl Drop for DataplanePerfBackend {
 }
 
 pub fn start_dataplane_perf_backend(t: &DataplanePerfTopology) -> DataplanePerfBackend {
+    start_tcp_echo_backend(&t.backend_ns, &format!("{DATAPLANE_PERF_BACKEND_ADDR}:{DATAPLANE_PERF_BACKEND_PORT}"))
+}
+
+/// The echo server of [`start_dataplane_perf_backend`] at `listen` in
+/// `namespace`.
+pub fn start_tcp_echo_backend(namespace: &str, listen: &str) -> DataplanePerfBackend {
     let stop = Arc::new(AtomicBool::new(false));
     let logs = Arc::new(Mutex::new(String::new()));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (thread_stop, thread_logs) = (stop.clone(), logs.clone());
-    let listen = format!("{DATAPLANE_PERF_BACKEND_ADDR}:{DATAPLANE_PERF_BACKEND_PORT}");
-    let handle = spawn_in_named_netns(&t.backend_ns, move || {
+    let listen = listen.to_string();
+    let handle = spawn_in_named_netns(namespace, move || {
         let ln = match TcpListener::bind(&listen).and_then(|ln| ln.set_nonblocking(true).map(|_| ln)) {
             Ok(ln) => ln,
             Err(err) => {
@@ -876,6 +882,21 @@ pub fn set_pipeline_attach_interfaces(plugin_dir: &std::path::Path, names: &[&st
     edit_pipeline_attach(plugin_dir, |entries| match entries.first_mut().and_then(|entry| entry.as_object_mut()) {
         Some(entry) => {
             entry.insert("interfaces".into(), serde_json::json!(names));
+            true
+        }
+        None => false,
+    });
+}
+
+/// Sets (or, with `None`, removes) `flow_cache` on the first
+/// pipeline_attach entry. Not in Go.
+pub fn set_pipeline_attach_flow_cache(plugin_dir: &std::path::Path, flow_cache: Option<&str>) {
+    edit_pipeline_attach(plugin_dir, |entries| match entries.first_mut().and_then(|entry| entry.as_object_mut()) {
+        Some(entry) => {
+            match flow_cache {
+                Some(value) => entry.insert("flow_cache".into(), serde_json::json!(value)),
+                None => entry.remove("flow_cache"),
+            };
             true
         }
         None => false,

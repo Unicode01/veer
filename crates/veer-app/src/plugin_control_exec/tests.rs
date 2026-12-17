@@ -168,12 +168,44 @@ fn validates_request() {
         Box::new(|r| r.timeout_ms = 1 << 62),
         Box::new(|r| r.args = vec![String::new(); 129].into()),
         Box::new(|r| r.stdin = "x".repeat(PLUGIN_EXEC_MAX_INPUT_BYTES + 1)),
+        // {work_dir} and files need work_dir; files follow process.start.
+        Box::new(|r| r.args = vec!["{work_dir}/x".to_string()].into()),
+        Box::new(|r| r.files = vec![PluginProcessFile { name: "a.srs".into(), file: "rulesets/a.srs".into() }].into()),
+        Box::new(|r| {
+            r.work_dir = true;
+            r.files = vec![PluginProcessFile { name: "../a.srs".into(), file: "rulesets/a.srs".into() }].into();
+        }),
+        Box::new(|r| {
+            r.work_dir = true;
+            r.files = vec![PluginProcessFile { name: "a.srs".into(), file: "a.srs".into() }].into();
+        }),
+        Box::new(|r| {
+            r.work_dir = true;
+            r.files = vec![PluginProcessFile { name: "A.srs".into(), file: "rulesets/a.srs".into() }, PluginProcessFile { name: "a.srs".into(), file: "rulesets/b.srs".into() }].into();
+        }),
+        Box::new(|r| {
+            r.work_dir = true;
+            r.files = (0..33).map(|i| PluginProcessFile { name: format!("f{i}"), file: format!("rulesets/f{i}") }).collect::<Vec<_>>().into();
+        }),
     ];
     for mutate in mutations {
         let mut request = valid.clone();
         mutate(&mut request);
         assert!(validate_plugin_exec_request(&request).is_err(), "invalid request accepted: {request:?}");
     }
+    let mut request = valid.clone();
+    request.work_dir = true;
+    request.args = vec!["-D".to_string(), "{work_dir}".to_string()].into();
+    request.files = vec![PluginProcessFile { name: "veer-rulesets/a.srs".into(), file: "rulesets/a.srs".into() }].into();
+    assert!(validate_plugin_exec_request(&request).is_ok());
+    // process.start checks its command and argv with these rules; its own
+    // work_dir lets `{work_dir}` through.
+    let mut start = crate::model::PluginProcessRequest { id: "core".into(), command: valid.command.clone(), args: vec!["-D".to_string(), "{work_dir}".to_string()].into(), ..Default::default() };
+    assert_eq!(crate::plugin_control_process::validate_plugin_process_request(&mut start.clone()).unwrap_err().to_string(), "{work_dir} requires work_dir");
+    start.work_dir = true;
+    crate::plugin_control_process::validate_plugin_process_request(&mut start).unwrap();
+    // A request without them marshals as before.
+    assert!(!String::from_utf8(json::marshal(&valid).unwrap()).unwrap().contains("work_dir"));
     let mut request = valid.clone();
     request.timeout_ms = 15000;
     assert_eq!(validate_plugin_exec_request(&request).unwrap(), Duration::from_secs(15));
@@ -223,4 +255,81 @@ fn exec_through_runtime() {
         )]
     );
     runtime.close_runtime().unwrap();
+}
+
+/// A work directory (control.exec.work_dir.v1) holds the request's files
+/// at their names, checked against the source's SHA-256, and goes away
+/// with everything in it; a file that fails its check leaves nothing.
+#[test]
+fn exec_work_dir_holds_files_and_is_removed() {
+    use sha2::{Digest, Sha256};
+    let src = crate::db::test_support::TempDir::new();
+    let data = b"rule-set bytes";
+    std::fs::write(src.join("a.srs"), data).unwrap();
+    let sum: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let open = |file: &str| -> anyhow::Result<(PluginFileInfo, std::fs::File)> {
+        let name = file.strip_prefix("rulesets/").ok_or_else(|| anyhow!("file area is not declared"))?;
+        let info = PluginFileInfo { area: "rulesets".into(), name: name.into(), bytes: data.len() as i64, sha256: if name == "bad.srs" { "0".repeat(64) } else { sum.clone() }, ..Default::default() };
+        Ok((info, std::fs::File::open(src.join("a.srs"))?))
+    };
+    let files = [PluginProcessFile { name: "veer-rulesets/a.srs".into(), file: "rulesets/a.srs".into() }, PluginProcessFile { name: "GeoSite.dat".into(), file: "rulesets/geo.dat".into() }];
+    let work = PluginExecWorkDir::create(&files, &open).unwrap();
+    let path = work.path().to_string();
+    assert_eq!(std::fs::read(std::path::Path::new(&path).join("veer-rulesets").join("a.srs")).unwrap(), data);
+    assert_eq!(std::fs::read(std::path::Path::new(&path).join("GeoSite.dat")).unwrap(), data);
+    std::fs::write(std::path::Path::new(&path).join("cache.db"), b"left by the command").unwrap();
+    drop(work);
+    assert!(std::fs::symlink_metadata(&path).is_err(), "the work directory stayed");
+    let bad = [PluginProcessFile { name: "bad.srs".into(), file: "rulesets/bad.srs".into() }];
+    let err = PluginExecWorkDir::create(&bad, &open).err().expect("a damaged file was accepted");
+    assert!(format!("{err:#}").contains("SHA256"), "{err:#}");
+}
+
+/// process.exec with work_dir through the broker: the command runs in the
+/// new directory with the plugin's file at its name, `{work_dir}` names
+/// the same directory, the directory and what the command made there are
+/// gone afterwards, and the audit row counts the files.
+#[cfg(unix)]
+#[test]
+fn exec_work_dir_through_the_broker() {
+    use crate::model::PluginFileArea;
+    let dir = crate::db::test_support::TempDir::new();
+    let cfg = Config { plugins_dir: dir.join("plugins"), ..Default::default() };
+    let area = PluginFileArea { area: "rulesets".into(), max_bytes: 1 << 20, max_files: 4, ..Default::default() };
+    crate::plugin_file_store::plugin_file_store(Some(&cfg)).unwrap().put("exec_probe", &area, "google.srs", b"google rules").unwrap();
+    let mut plugin = LoadedPlugin::default();
+    plugin.plugin_manifest_id = "exec_probe".into();
+    plugin.plugin_manifest__control = Some(Box::new(PluginControl { permissions: vec!["exec".to_string(), "files".to_string()].into(), files: vec![area].into(), ..Default::default() }));
+    let host = PluginControlHost::new_unbound(plugin);
+    host.set_cfg(Some(Arc::new(cfg)));
+    host.install().unwrap();
+    let outside = crate::db::test_support::TempDir::new();
+    std::fs::write(outside.join("keep"), b"outside").unwrap();
+    let script = r#"printf '%s\n' "$(pwd -P)" "$(cd "$1" && pwd -P)"; cat veer-rulesets/google.srs; echo; touch made; ln -s "$2" escape"#;
+    let file = |name: &str, file: &str| GoValue::Object([("name".to_string(), GoValue::String(name.into())), ("file".to_string(), GoValue::String(file.into()))].into_iter().collect());
+    let request = |files: Vec<GoValue>| {
+        GoValue::Object(
+            [
+                ("command".to_string(), GoValue::String("/bin/sh".into())),
+                ("args".to_string(), GoValue::Array(["-c", script, "exec-test", "{work_dir}", &outside.join("")].iter().map(|a| GoValue::String(a.to_string())).collect())),
+                ("work_dir".to_string(), GoValue::Bool(true)),
+                ("files".to_string(), GoValue::Array(files)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    };
+    let (value, _) = host.call_plugin_host_method("process.exec", vec![request(vec![file("veer-rulesets/google.srs", "rulesets/google.srs")])]).unwrap();
+    let text = String::from_utf8(veer_gocompat::json::marshal(&value).unwrap()).unwrap();
+    let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["exit_code"], 0, "{text}");
+    let lines: Vec<&str> = out["stdout"].as_str().unwrap().lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0], lines[1], "cwd and {{work_dir}} differ");
+    assert_eq!(lines[2], "google rules");
+    assert!(std::fs::symlink_metadata(lines[0]).is_err(), "the work directory stayed");
+    assert!(std::fs::metadata(outside.join("keep")).is_ok(), "the link was followed");
+    // A file that is not in the area runs nothing.
+    let err = host.call_plugin_host_method("process.exec", vec![request(vec![file("x.srs", "rulesets/missing.srs")])]).unwrap_err();
+    assert!(format!("{err:#}").contains("file not found"), "{err:#}");
 }

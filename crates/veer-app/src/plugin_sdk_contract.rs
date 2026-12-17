@@ -17,8 +17,45 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// 19: native plugins only; the goja and module features are gone.
 /// 20: worker_methods. 21: dataplane policy (egress targets, flow
 /// eviction, accounting groups) and the WebUI navigate allowlist and
-/// dashboard widgets.
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 21;
+/// dashboard widgets. 22: read-only mode (`ctx.request` of actions, the
+/// action `read_only` field, `VeerPluginHost.readOnly` and
+/// `onReadOnlyChange`). 23: zip archives for process binaries
+/// (`control.process_binaries.zip.v1`) and the `{config.json}` process
+/// argument (`control.process.config_json.v1`). 24: `net.qdisc.list`,
+/// `net.qdisc.replace`, `net.qdisc.delete` and the `net_access`
+/// operations `qdisc.read` and `qdisc.write`. 25: the hook field
+/// `flow_cache` (`"new_flows"`: a TC pre_forward hook that needs only the
+/// packets the flow cache does not serve keeps the cache on). 26:
+/// `devices.list` and the `devices.read` permission. 27: worker timers
+/// (`timer.local.*`, `onLocalTimer`) and `ebpf.mapOpen`, with
+/// `ebpf.mapGet`/`ebpf.mapGetPerCPU` served by the worker in onLocalTimer
+/// (`control.worker_timers.v1`). 28: `net.icmp.ping`, the `net.icmp`
+/// permission and the `net_access` operation `icmp`
+/// (`control.net_icmp.v1`). 29: `net.http.request` bodies up to 8 MiB
+/// and `response_body` (`control.http_large_response.v1`). 30: persistent
+/// work directories of managed processes (`work_dir`, `{work_dir}`) and
+/// `process.clearWorkDir` (`control.process.work_dir.v1`). 31:
+/// `process.logs(id, {since})` cursors (`control.process.logs_cursor.v1`).
+/// 32: `plugin.host().read_only` and the `readonly.changed` event
+/// (`control.read_only_events.v1`). 33: the `ipv6` field of
+/// `egress_target_plans` records (`{"mode": "route"}`) and the `ipv6`
+/// status of `dataplane.egressTargets.list()`
+/// (`dataplane.egress_targets.ipv6_route.v1`). 34: mode "nptv6" of that
+/// field, stateless prefix translation (RFC 6296) on the exit
+/// (`dataplane.egress_targets.ipv6_nptv6.v1`). 35: plugin file areas
+/// (`control.files`, `files.*`, raw streaming `/api/plugins/{id}/files`;
+/// `process.binaryInstall` and `process.start` take files of them;
+/// `control.files.v1`) and `process.binaryInstall` downloads through an
+/// `interface` (`control.process_binaries.interface.v1`). 36: the
+/// `resolvers` list of `net.http.request` and `net.dns.lookup` (DNS
+/// servers asked in order, the next one on SERVFAIL, timeout or a network
+/// error), their `resolver_failures` result field, and DNS errors that
+/// name every failed server with its RCODE and extended DNS errors
+/// (`control.dns_resolvers.v1`). 37: `process.exec` with `work_dir` runs
+/// in a new private directory, removed when the command ends, holding the
+/// request's `files` of the plugin's file areas; `{work_dir}` in args
+/// names it (`control.exec.work_dir.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 37;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -30,7 +67,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
         version: PLUGIN_SDK_CONTRACT_VERSION,
         web_ui: PluginSDKWebUIContract {
             version: 1,
-            host_methods: strings(&["notify", "notifyError", "headerActions", "navigate"]),
+            host_methods: strings(&["notify", "notifyError", "headerActions", "navigate", "onReadOnlyChange"]),
             max_header_actions: 2,
             max_primary_actions: 1,
             max_notification_chars: 2000,
@@ -68,6 +105,7 @@ pub fn current_plugin_sdk_api_contract() -> PluginSDKAPIContract {
                 PLUGIN_EVENT_TOPIC_PROCESS_STATE,
                 PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED,
                 PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE,
+                PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED,
             ]),
         },
         schemas: PluginSDKSchemaContract {
@@ -183,7 +221,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 179);
+        assert_eq!(decoded.control.capabilities.len(), 195);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

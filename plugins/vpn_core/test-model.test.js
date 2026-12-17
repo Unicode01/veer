@@ -1,5 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
 const M=require('./ui/model.js');
 const key=Buffer.alloc(32,1).toString('base64');
 
@@ -47,4 +48,91 @@ test('WG import separates credentials from profile data and reports unsupported 
 });
 test('WG import rejects executable hooks, malformed sections and oversize input',()=>{
   for(const text of ['[Interface]\nPostUp = ip route add default dev wg0','[Interface]\nTable = 123','[Interface]\n[Interface]','Endpoint = 1.2.3.4:5','x'.repeat(131073)]) assert.throws(()=>M.importWG(text));
+});
+
+test('Xray is a core driver with exit and service roles but no control API',()=>{
+  assert.deepEqual(M.cores,['mihomo','sing_box','xray']);assert.deepEqual(M.controllers,['mihomo','sing_box']);
+  assert.deepEqual(M.roles('xray'),['exit','service']);assert.deepEqual(M.roles('wireguard'),['exit','server']);assert.deepEqual(M.roles('tun'),['exit']);
+  const p=M.profile({driver:'xray',slot:1,mtu:1420,upstream_interface:'eth0',upstream_ip:'192.0.2.9',controller:true},{config_secret:'core_xray_home'},[],'home');
+  assert.deepEqual(p,{config_secret:'core_xray_home',driver:'xray',slot:1,mtu:1420,upstream_interface:'eth0'});
+  for(const driver of ['mihomo','sing_box']) {
+    assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0'},{},[],'home').controller,true);
+    assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',controller:false},{},[],'home').controller,false);
+  }
+  assert.throws(()=>M.profile({driver:'tun',role:'service'},{},[],'home'),/角色/);
+  assert.throws(()=>M.profile({driver:'wireguard',role:'service'},{},[],'home'),/角色/);
+});
+
+test('service profiles keep only core fields and take an optional uplink',()=>{
+  const original={slot:3,mtu:1500,addresses:['10.78.0.3/32'],config_secret:'core_mihomo_svc',max_restarts:4,peers:[{}]};
+  const p=M.profile({driver:'mihomo',role:'service',slot:3,mtu:1500,upstream_interface:'',controller:false},original,[],'svc');
+  assert.deepEqual(p,{config_secret:'core_mihomo_svc',max_restarts:4,driver:'mihomo',role:'service',controller:false});
+  assert.equal(M.profile({driver:'xray',role:'service',upstream_interface:' eth0 '},{},[],'svc').upstream_interface,'eth0');
+  assert.equal(M.profile({driver:'sing_box',role:'service',upstream_interface:'eth0',upstream_ip:'192.0.2.9'},{},[],'svc').upstream_ip,'192.0.2.9');
+  assert.throws(()=>M.profile({driver:'sing_box',role:'service',upstream_ip:'192.0.2.9'},{},[],'svc'),/出站接口/);
+  // A service holds no slot: exits may reuse it, and new exits are allocated around exits only.
+  const records=[{key:'svc',data:{driver:'mihomo',role:'service',slot:1}},{key:'srv',data:{driver:'wireguard',role:'server'}}];
+  assert.equal(M.profile({driver:'sing_box',slot:1,mtu:1420,upstream_interface:'eth0'},{},records,'home').slot,1);
+  assert.deepEqual(M.allocation(records),{key:'vpn1',slot:1});
+  // Back to an exit: the role goes, the exit fields come back.
+  const exit=M.profile({driver:'mihomo',slot:2,mtu:1420,upstream_interface:'eth0'},p,[],'svc');
+  assert.equal(Object.hasOwn(exit,'role'),false);assert.equal(exit.slot,2);
+});
+
+test('WireGuard server profiles validate their fields and keep their clients',()=>{
+  const fields={driver:'wireguard',role:'server',listen_port:'51820',mtu:'1420',addresses:'10.66.0.1/24, fd66::1/64',endpoint_host:'vpn.example.com',client_dns:'1.1.1.1',client_allowed_ips:'',masquerade:true};
+  const clients=[{name:'phone',public_key:key,allowed_ips:['10.66.0.2/32'],key_secret:'wgc_home_1'}];
+  const original={driver:'wireguard',role:'server',peers:clients,slot:1,remote_routes:['10.0.0.0/8']};
+  const p=M.profile(fields,original,[],'home');
+  assert.deepEqual(p,{driver:'wireguard',role:'server',peers:clients,listen_port:51820,mtu:1420,addresses:['10.66.0.1/24','fd66::1/64'],
+    endpoint_host:'vpn.example.com',client_dns:['1.1.1.1'],client_allowed_ips:['0.0.0.0/0','::/0'],masquerade:true});
+  // The page passes the clients it read last, newer than the editor's copy.
+  assert.deepEqual(M.profile({...fields,server_peers:[]},original,[],'home').peers,[]);
+  // An exit turned into a server starts without clients.
+  assert.deepEqual(M.profile(fields,{driver:'wireguard',peers:[{public_key:key}]},[],'home').peers,[]);
+  assert.equal(M.profile({...fields,endpoint_host:'[2001:db8::1]'},original,[],'home').endpoint_host,'2001:db8::1');
+  assert.throws(()=>M.profile({...fields,listen_port:'0'},original,[],'home'),/监听端口/);
+  for(const addresses of ['','10.66.0.1/32','fd66::1/127','10.66.0.1/24,10.67.0.1/24,10.68.0.1/24,10.69.0.1/24,10.70.0.1/24'])
+    assert.throws(()=>M.profile({...fields,addresses},original,[],'home'),/服务端地址/);
+  assert.throws(()=>M.profile({...fields,endpoint_host:'bad host'},original,[],'home'),/客户端连接地址/);
+  assert.throws(()=>M.profile({...fields,client_dns:'dns.example'},original,[],'home'),/DNS/);
+  assert.throws(()=>M.profile({...fields,client_allowed_ips:'10.0.0.0/33'},original,[],'home'),/客户端路由/);
+});
+
+test('uploaded rule sets are recognised by name like the plugin does and get usable names and snippets',()=>{
+  assert.deepEqual(M.ruleFile('cn.mrs'),{kind:'provider',format:'mrs',driver:'mihomo',text:false});
+  assert.deepEqual(M.ruleFile('Ads.YML'),{kind:'provider',format:'yaml',driver:'mihomo',text:true});
+  assert.deepEqual(M.ruleFile('direct.list'),{kind:'provider',format:'text',driver:'mihomo',text:true});
+  assert.deepEqual(M.ruleFile('geosite-cn.srs'),{kind:'ruleset',format:'binary',driver:'sing_box',text:false});
+  assert.deepEqual(M.ruleFile('mine.json'),{kind:'ruleset',format:'source',driver:'sing_box',text:true});
+  assert.deepEqual(M.ruleFile('geosite.dat'),{kind:'geo',name:'GeoSite.dat',driver:'mihomo',text:false});
+  assert.equal(M.ruleFile('custom.dat'),null);
+  assert.equal(M.ruleFile('.mrs'),null);
+  assert.equal(M.fileName('中国 域名 (2025).mrs'),'2025-.mrs');
+  assert.equal(M.fileName('../../etc/passwd'),'etc-passwd');
+  assert.equal(M.fileName('a..b.yaml'),'a.b.yaml');
+  const long=M.fileName('x'.repeat(100)+'.tar.gz');
+  assert.ok(long.length<=64 && long.endsWith('.tar.gz'),long);
+  assert.equal(M.rulesetPath('cn.mrs','mihomo'),'./veer-rulesets/cn.mrs');
+  assert.equal(M.rulesetPath('ads.srs','sing_box'),'veer-rulesets/ads.srs');
+  assert.match(M.rulesetSnippet('cn.mrs'),/path: \.\/veer-rulesets\/cn\.mrs\nrules:\n  - RULE-SET,cn\.mrs,DIRECT$/);
+  assert.equal(JSON.parse(M.rulesetSnippet('ads.srs')).route.rule_set[0].path,'veer-rulesets/ads.srs');
+  assert.match(M.rulesetSnippet('GeoIP.dat'),/^geodata-mode: true\n/);
+  assert.equal(M.rulesetSnippet('nothing.bin'),'');
+});
+
+test('the card names the live node of strategy groups and keeps the applied one otherwise', () => {
+  const t=(key,params)=>key+':'+params.path;
+  // A single node, a chain: as applied.
+  assert.equal(M.nodeLabel({name:'second',type:'trojan'},t),'second · trojan');
+  assert.equal(M.nodeLabel({name:'exit',type:'trojan',via:[{name:'front',type:'ss'}]},t),'exit · trojan · list.via:front');
+  // Strategy groups: the node the core uses now and the groups that chose it.
+  assert.equal(M.nodeLabel({name:'second #2',type:'trojan',group:'Proxy',path:['Proxy','Auto'],live:true},t),'second #2 · trojan · list.byGroup:Proxy → Auto');
+  assert.equal(M.nodeLabel({name:'Balance',type:'load-balance',group:'Proxy',path:['Proxy'],live:true},t),'Balance · load-balance · list.byGroup:Proxy');
+  assert.equal(M.nodeLabel(null,t),'');
+  assert.equal(M.nodeLabel({name:'n'},t),'n');
+  // The page reads it from inspect, in place, and again right after a switch.
+  const app=fs.readFileSync(path.join(__dirname,'ui','app.js'),'utf8');
+  assert.match(app,/if \(slot\.node && view && view\.node\) \{const text=nodeText\(view\.node\);if\(slot\.node\.textContent!==text\)slot\.node\.textContent=text;\}/);
+  assert.match(app,/say\('api\.switched',\{group,node:name\}\);await reloadApiGroups\(key\);\n\s+\/\/[^\n]*\n\s+refreshRuntime\(\)\.catch\(\(\)=>\{\}\);/);
 });

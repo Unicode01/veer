@@ -1,5 +1,5 @@
 {
-  "version": 21,
+  "version": 37,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -27,6 +27,8 @@
       "blob_object_bytes": 67108864,
       "plugin_blob_bytes": 268435456,
       "global_blob_bytes": 2147483648,
+      "plugin_file_bytes": 4294967296,
+      "global_file_bytes": 17179869184,
       "control_memory_bytes": 536870912,
       "global_control_memory_bytes": 2147483648,
       "control_process_memory_bytes": 234881024,
@@ -43,13 +45,17 @@
       "control.durable_events.v1",
       "control.event_schema.v1",
       "control.events.v1",
+      "control.files.v1",
       "control.hot_reload",
       "control.http_client.v1",
+      "control.http_large_response.v1",
       "control.metrics.v1",
       "control.net_admin",
       "control.net_offloads.v1",
       "control.dns_client.v1",
+      "control.dns_resolvers.v1",
       "control.net_events.v1",
+      "control.net_icmp.v1",
       "control.net_policy_events.v1",
       "control.net_leases.v1",
       "control.net_multipath.v1",
@@ -63,10 +69,18 @@
       "control.typed_services.v1",
       "control.process_isolation.v1",
       "control.exec.v1",
+      "control.exec.work_dir.v1",
       "control.process.v1",
+      "control.process.config_json.v1",
+      "control.process.work_dir.v1",
+      "control.process.logs_cursor.v1",
       "control.process_events.v1",
       "control.process_binaries.v1",
+      "control.process_binaries.zip.v1",
+      "control.process_binaries.interface.v1",
       "control.raw_l2",
+      "control.read_only.v1",
+      "control.read_only_events.v1",
       "control.resource_schema.v1",
       "control.resource_limits.v1",
       "control.resource_transactions.v1",
@@ -74,9 +88,12 @@
       "control.socket_events.v1",
       "control.sockets",
       "control.workers",
+      "control.worker_timers.v1",
       "dataplane.packet_metadata.v1",
       "dataplane.policy.v1",
       "dataplane.egress_targets.v1",
+      "dataplane.egress_targets.ipv6_route.v1",
+      "dataplane.egress_targets.ipv6_nptv6.v1",
       "dataplane.flow_evict.v1",
       "dataplane.accounting.v1",
       "dataplane.kfuncs.handoff.v1",
@@ -209,7 +226,8 @@
       "net.offload",
       "process.state",
       "resource.changed",
-      "plugin.lifecycle"
+      "plugin.lifecycle",
+      "readonly.changed"
     ]
   },
   "schemas": {
@@ -495,6 +513,21 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "devices.list",
+        "permissions": [
+          "devices.read"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "ebpf.loadObject",
         "permissions": [
           "ebpf.load"
@@ -565,6 +598,21 @@
         "phases": [
           "runtime",
           "dataplane_migration"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "ebpf.mapOpen",
+        "permissions": [
+          "ebpf.map_read"
+        ],
+        "phases": [
+          "runtime"
         ],
         "contexts": [
           "main",
@@ -767,6 +815,81 @@
         ],
         "phases": [
           "registration"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.delete",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.list",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.put",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.read",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "files.stat",
+        "permissions": [
+          "files"
+        ],
+        "phases": [
+          "runtime"
         ],
         "contexts": [
           "main",
@@ -1068,6 +1191,24 @@
         ],
         "conditional_permissions": [
           "net.dns",
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.icmp.ping",
+        "permissions": [
+          "net.icmp"
+        ],
+        "conditional_permissions": [
           "net.namespace"
         ],
         "phases": [
@@ -1746,6 +1887,60 @@
           "registration",
           "runtime",
           "migration"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.qdisc.delete",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.qdisc.list",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "net.qdisc.replace",
+        "permissions": [
+          "net.admin"
+        ],
+        "conditional_permissions": [
+          "net.namespace"
+        ],
+        "phases": [
+          "runtime"
         ],
         "contexts": [
           "main",
@@ -2782,6 +2977,20 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "process.clearWorkDir",
+        "permissions": [
+          "exec"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "process.exec",
         "permissions": [
           "exec"
@@ -3031,6 +3240,66 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "timer.local.clear",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.list",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.setInterval",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "timer.local.setTimeout",
+        "permissions": [
+          "timer"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "timer.setInterval",
         "permissions": [
           "timer"
@@ -3152,11 +3421,13 @@
     "dataplane.accounting.read",
     "dataplane.egressTargets.list",
     "dataplane.flows.evict",
+    "devices.list",
     "ebpf.loadObject",
     "ebpf.mapClear",
     "ebpf.mapDelete",
     "ebpf.mapGet",
     "ebpf.mapGetPerCPU",
+    "ebpf.mapOpen",
     "ebpf.mapPut",
     "ebpf.mapScan",
     "ebpf.mapTransaction",
@@ -3170,6 +3441,11 @@
     "events.retry",
     "events.stats",
     "events.subscribe",
+    "files.delete",
+    "files.list",
+    "files.put",
+    "files.read",
+    "files.stat",
     "hooks.attach",
     "kv.delete",
     "kv.get",
@@ -3189,6 +3465,7 @@
     "net.bridge.fdb.list",
     "net.dns.lookup",
     "net.http.request",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -3228,6 +3505,9 @@
     "net.neigh.replace",
     "net.neigh.transaction",
     "net.prefix.subnet",
+    "net.qdisc.delete",
+    "net.qdisc.list",
+    "net.qdisc.replace",
     "net.route.delete",
     "net.route.replace",
     "net.route.transaction",
@@ -3291,6 +3571,7 @@
     "process.binaryRemove",
     "process.binarySelect",
     "process.binaryStatus",
+    "process.clearWorkDir",
     "process.exec",
     "process.list",
     "process.logs",
@@ -3308,6 +3589,10 @@
     "secret.set",
     "timer.clear",
     "timer.list",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout",
     "timer.setInterval",
     "timer.setTimeout",
     "ui.register",
@@ -3319,6 +3604,9 @@
   "worker_methods": [
     "crypto.md5",
     "crypto.randomBytes",
+    "ebpf.mapGet",
+    "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -3329,7 +3617,11 @@
     "net.link.list",
     "net.udp.exchange",
     "net.udp.recv",
-    "net.udp.send"
+    "net.udp.send",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout"
   ],
   "webui": {
     "version": 1,
@@ -3337,7 +3629,8 @@
       "notify",
       "notifyError",
       "headerActions",
-      "navigate"
+      "navigate",
+      "onReadOnlyChange"
     ],
     "max_header_actions": 2,
     "max_primary_actions": 1,

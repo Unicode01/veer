@@ -124,11 +124,25 @@
     if (busyText || idleText) button.textContent = busy ? busyText : idleText;
   }
 
+  // Notices are quiet lines with a drawn close cross. A closed note or warning
+  // stays closed while its text is the same; an error shows again next time.
+  const closedManagerNotices = new Set();
   function managerNotice(text, tone) {
-    return app.createNode('div', {
-      className: 'plugin-manager-notice' + (tone ? ' is-' + tone : ''),
-      text
+    const message = String(text == null ? '' : text);
+    const label = app.t('common.dismiss');
+    const notice = app.createNode('div', {
+      className: 'ui-notice plugin-manager-notice' + (tone ? ' is-' + tone : ''),
+      attrs: { 'data-tone': tone === 'danger' ? 'danger' : tone === 'warning' ? 'warn' : 'info', role: tone === 'danger' ? 'alert' : 'status' }
     });
+    notice.appendChild(app.createNode('p', { className: 'ui-notice-body', text: message }));
+    const close = app.createNode('button', { className: 'ui-notice-close', attrs: { type: 'button', 'aria-label': label, title: label } });
+    close.addEventListener('click', () => {
+      if (tone !== 'danger') closedManagerNotices.add(message);
+      notice.hidden = true;
+    });
+    notice.appendChild(close);
+    notice.hidden = tone !== 'danger' && closedManagerNotices.has(message);
+    return notice;
   }
 
   function managerEmpty(text) {

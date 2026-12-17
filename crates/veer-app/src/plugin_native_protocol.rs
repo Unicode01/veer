@@ -120,6 +120,12 @@ pub trait PluginNativeConn: Send + Sync {
     fn read(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize>;
     /// Writes all of `data` (Go's `Write` of one frame).
     fn write_all(&self, data: &[u8]) -> io::Result<()>;
+    /// Not in Go: writes all of `data` with `fd` passed along (SCM_RIGHTS
+    /// on its first byte). Only a unix socket can.
+    #[cfg(unix)]
+    fn write_all_with_fd(&self, _data: &[u8], _fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this connection cannot pass descriptors"))
+    }
     /// Closes the connection (Go `Close`).
     fn close(&self);
 }

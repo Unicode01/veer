@@ -4,7 +4,7 @@
 //! outside the replaceable package, the same layout as Go. An install
 //! runs in the background: resolve (a GitHub release when asked), download
 //! over HTTPS with the SHA256 checked, extract the one executable (raw,
-//! gzip or one regular tar.gz member), check it is an ELF of this host,
+//! gzip, or one regular tar.gz or zip member), check it is an ELF of this host,
 //! optionally run its version check, and select it. At most 4 versions,
 //! 8 ids and 1 GiB per plugin; selecting keeps the previous default for a
 //! rollback; changing the default never restarts a running process.
@@ -93,12 +93,38 @@ pub fn validate_plugin_binary_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where a download leaves the host: the host's routes, or one interface
+/// (and source address) such as a VPN exit's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginBinaryRoute {
+    pub interface: String,
+    pub source_ip: Option<std::net::IpAddr>,
+    /// The DNS servers asked through `interface`, in order; empty asks
+    /// the system's.
+    pub resolvers: Vec<(std::net::IpAddr, i64)>,
+}
+
+impl PluginBinaryRoute {
+    /// The route of a validated request.
+    pub fn of(req: &PluginBinaryRequest) -> PluginBinaryRoute {
+        PluginBinaryRoute {
+            interface: req.interface.clone(),
+            source_ip: veer_sys::goip::parse_ip(&req.source_ip),
+            resolvers: req.resolvers.iter().filter_map(|server| crate::plugin_control_client::parse_plugin_control_resolver(server).ok()).collect(),
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.interface.is_empty()
+    }
+}
+
 /// Go `validatePluginBinaryRequest`.
 pub fn validate_plugin_binary_request(req: &PluginBinaryRequest) -> Result<()> {
     if !plugin_process_id_matches(&req.id) || !plugin_binary_executable_matches(&req.executable) {
         return Err(anyhow!("invalid binary id or executable name"));
     }
-    if !matches!(req.format.as_str(), "raw" | "gzip" | "tar.gz") {
+    if !matches!(req.format.as_str(), "raw" | "gzip" | "tar.gz" | "zip") {
         return Err(anyhow!("unsupported binary format"));
     }
     if req.check_args.len() > 16 {
@@ -107,7 +133,48 @@ pub fn validate_plugin_binary_request(req: &PluginBinaryRequest) -> Result<()> {
     if req.check_args.iter().any(|arg| arg.len() > 256 || arg.contains('\0')) {
         return Err(anyhow!("invalid binary check argument"));
     }
-    if !req.release_url.is_empty() {
+    if !req.interface.is_empty() {
+        crate::plugin_control_net::validate_plugin_control_interface_name(&req.interface, "interface")?;
+        if req.interface == "lo" {
+            return Err(anyhow!("interface lo cannot reach a binary source"));
+        }
+    }
+    if !req.source_ip.is_empty() && (req.interface.is_empty() || veer_sys::goip::parse_ip(&req.source_ip).is_none()) {
+        return Err(anyhow!("source_ip must be an IP address and needs interface"));
+    }
+    if !req.resolvers.is_empty() {
+        if req.interface.is_empty() {
+            return Err(anyhow!("resolvers need interface"));
+        }
+        if req.resolvers.len() > crate::plugin_control_client::PLUGIN_CONTROL_MAX_RESOLVERS {
+            return Err(anyhow!("resolvers may list at most {} servers", crate::plugin_control_client::PLUGIN_CONTROL_MAX_RESOLVERS));
+        }
+        let mut seen = Vec::new();
+        for server in req.resolvers.iter() {
+            let parsed = crate::plugin_control_client::parse_plugin_control_resolver(server)?;
+            if seen.contains(&parsed) {
+                return Err(anyhow!("resolver {server} is listed twice"));
+            }
+            seen.push(parsed);
+        }
+    }
+    if !req.file.is_empty() {
+        let valid = crate::plugin_file_store::parse_plugin_file_ref(&req.file).is_ok()
+            && req.url.is_empty()
+            && req.release_url.is_empty()
+            && req.asset.is_empty()
+            && req.interface.is_empty()
+            && req.source_ip.is_empty();
+        if !valid {
+            return Err(anyhow!("file must name <area>/<name> of the plugin's file areas and cannot be combined with download fields"));
+        }
+        if !valid_plugin_binary_version(&req.version) {
+            return Err(anyhow!("invalid binary version"));
+        }
+        if !req.sha256.is_empty() {
+            normalize_plugin_blob_digest(&req.sha256)?;
+        }
+    } else if !req.release_url.is_empty() {
         let parsed = crate::plugin_control_client::url::parse_go_url(&req.release_url);
         let valid = parsed.is_ok_and(|url| {
             validate_plugin_binary_url(&req.release_url).is_ok() && url.host == "api.github.com" && plugin_binary_release_path_matches(&url.path) && url.raw_query.is_empty()
@@ -148,6 +215,15 @@ pub trait PluginBinaryFetcher: Send + Sync {
     /// Go's texts (`binary source request failed`, `binary source returned
     /// HTTP <code>`).
     fn get(&self, url: &str, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload>;
+
+    /// `get` over `route`; a fetcher that cannot bind an interface refuses
+    /// anything but the host's routes.
+    fn get_via(&self, url: &str, route: &PluginBinaryRoute, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
+        if !route.is_direct() {
+            return Err(anyhow!("binary source request failed: this fetcher cannot bind an interface"));
+        }
+        self.get(url, cancel, deadline)
+    }
 }
 
 /// Go `pluginBinaryJob`.
@@ -156,6 +232,8 @@ pub struct PluginBinaryJob {
     pub progress: Mutex<PluginBinaryProgress>,
     pub cancel: Arc<AtomicBool>,
     pub done: Latch,
+    /// The opened source of an install from a file, taken by the install.
+    pub source: Mutex<Option<PluginBinaryDownload>>,
 }
 
 #[derive(Default)]
@@ -399,7 +477,16 @@ impl PluginBinaryStore {
     /// Go `Install`: starts a background install (one per plugin, four in
     /// all at a time).
     pub fn install(&self, owner: &str, req: PluginBinaryRequest) -> Result<PluginBinaryStatus> {
+        self.install_from(owner, req, None)
+    }
+
+    /// `install`, from an opened source for a request with `file` (its
+    /// `sha256` is the file's).
+    pub fn install_from(&self, owner: &str, req: PluginBinaryRequest, source: Option<PluginBinaryDownload>) -> Result<PluginBinaryStatus> {
         validate_plugin_binary_request(&req)?;
+        if req.file.is_empty() != source.is_none() || (source.is_some() && req.sha256.is_empty()) {
+            return Err(anyhow!("a file install needs the opened file and its SHA256"));
+        }
         let mut st = self.mu.lock();
         if st.closed {
             return Err(anyhow!("binary store is closed"));
@@ -424,6 +511,7 @@ impl PluginBinaryStore {
             progress: Mutex::new(PluginBinaryProgress { state: "resolving".into(), version: req.version.clone(), ..Default::default() }),
             cancel: Arc::new(AtomicBool::new(false)),
             done: Latch::default(),
+            source: Mutex::new(source),
         });
         st.jobs.insert(format!("{owner}/{}", req.id), job.clone());
         status.install = Some(Box::new(job.progress.lock().clone()));
@@ -468,7 +556,7 @@ impl PluginBinaryStore {
             req.sha256 = veer_gocompat::strings::to_lower(&req.sha256);
             return Ok(req);
         }
-        let mut download = self.get(&req.release_url, cancel, deadline)?;
+        let mut download = self.get(&req.release_url, &PluginBinaryRoute::of(&req), cancel, deadline)?;
         let mut data = Vec::new();
         let read = (&mut download.body).take((2 << 20) + 1).read_to_end(&mut data);
         if read.is_err() || data.len() > 2 << 20 {
@@ -520,10 +608,10 @@ impl PluginBinaryStore {
     }
 
     /// Go `get`.
-    fn get(&self, raw: &str, cancel: &Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
+    fn get(&self, raw: &str, route: &PluginBinaryRoute, cancel: &Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
         validate_plugin_binary_url(raw)?;
         let fetcher = self.fetcher.lock().clone();
-        fetcher.get(raw, cancel.clone(), deadline)
+        fetcher.get_via(raw, route, cancel.clone(), deadline)
     }
 
     fn update(&self, job: &PluginBinaryJob, update: impl FnOnce(&mut PluginBinaryProgress)) {
@@ -559,7 +647,11 @@ impl PluginBinaryStore {
             options.mode(0o600);
         }
         let mut archive = options.open(&archive_path).map_err(|err| path_error("open", &archive_path, err))?;
-        let mut download = self.get(&req.url, &job.cancel, deadline)?;
+        let opened = job.source.lock().take();
+        let mut download = match opened {
+            Some(source) => source,
+            None => self.get(&req.url, &PluginBinaryRoute::of(req), &job.cancel, deadline)?,
+        };
         if download.content_length > PLUGIN_BINARY_MAX_ARCHIVE {
             return Err(anyhow!("binary archive exceeds 256 MiB"));
         }
@@ -723,18 +815,122 @@ fn select_locked(dir: &str, version: &str) -> Result<()> {
     write_plugin_binary_json(dir, "selected.json", &PluginBinarySelection { version: version.to_string(), previous: selection.version })
 }
 
+/// An archive the extraction can read and seek (a zip's directory is at its end).
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+fn valid_archive_path(path: &str) -> bool {
+    !(path.is_empty() || veer_gocompat::filepath::clean(path) != *path || path.starts_with('/') || path.contains('\\') || path.starts_with("../"))
+}
+
+/// Whether archive member `name` is the executable: `path` exactly or,
+/// when `by_base` (an import from a file area, whose layout is the
+/// uploader's, with a `path` that names no directory), the first member
+/// whose base name is `path`.
+fn archive_member_matches(name: &[u8], path: &str, by_base: bool) -> bool {
+    name == path.as_bytes() || (by_base && !name.ends_with(b"/") && name.rsplit(|&b| b == b'/').next() == Some(path.as_bytes()))
+}
+
+/// One regular, stored or deflated member of a zip archive, without
+/// zip64, encryption or links; its size and CRC-32 are checked.
+fn read_zip_member(cancelled: &dyn Fn() -> bool, archive: &mut dyn ReadSeek, path: &str, by_base: bool) -> Result<Vec<u8>> {
+    let invalid = || anyhow!("invalid zip archive");
+    let le16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
+    let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as u64;
+    let len = archive.seek(SeekFrom::End(0))?;
+    if len < 22 {
+        return Err(invalid());
+    }
+    let tail_len = len.min(22 + 65535);
+    archive.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    archive.read_exact(&mut tail)?;
+    let eocd = (0..=tail.len() - 22).rev().find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or_else(invalid)?;
+    let (entries, cd_size, cd_offset) = (le16(&tail, eocd + 10), le32(&tail, eocd + 12), le32(&tail, eocd + 16));
+    if entries == 0xffff || cd_offset == 0xffff_ffff || cd_size == 0xffff_ffff {
+        return Err(anyhow!("zip64 archives are not supported"));
+    }
+    if cd_offset + cd_size > len || cd_size > 16 << 20 {
+        return Err(invalid());
+    }
+    archive.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    archive.read_exact(&mut cd)?;
+    let mut pos = 0usize;
+    for _ in 0..entries.min(4096) {
+        if cancelled() {
+            return Err(anyhow!("context canceled"));
+        }
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(invalid());
+        }
+        let (made_by, flags, method) = (le16(&cd, pos + 4), le16(&cd, pos + 8), le16(&cd, pos + 10));
+        let (crc, compressed, size) = (le32(&cd, pos + 16), le32(&cd, pos + 20), le32(&cd, pos + 24));
+        let (name_len, extra_len, comment_len) = (le16(&cd, pos + 28) as usize, le16(&cd, pos + 30) as usize, le16(&cd, pos + 32) as usize);
+        let (attributes, local) = (le32(&cd, pos + 38), le32(&cd, pos + 42));
+        let name_end = pos + 46 + name_len;
+        if name_end > cd.len() {
+            return Err(invalid());
+        }
+        let name = &cd[pos + 46..name_end];
+        pos = name_end + extra_len + comment_len;
+        if !archive_member_matches(name, path, by_base) {
+            continue;
+        }
+        // Unix hosts store the file type in the high half of the attributes.
+        let unix_type = if made_by >> 8 == 3 { (attributes >> 16) & 0o170000 } else { 0 };
+        if name.ends_with(b"/") || (unix_type != 0 && unix_type != 0o100000) || flags & 1 != 0 {
+            return Err(anyhow!("archive executable must be a regular file of at most 256 MiB"));
+        }
+        if compressed == 0xffff_ffff || size == 0xffff_ffff {
+            return Err(anyhow!("zip64 archives are not supported"));
+        }
+        if size == 0 || size as i64 > PLUGIN_BINARY_MAX_FILE {
+            return Err(anyhow!("archive executable must be a regular file of at most 256 MiB"));
+        }
+        archive.seek(SeekFrom::Start(local))?;
+        let mut header = [0u8; 30];
+        archive.read_exact(&mut header)?;
+        if header[..4] != [0x50, 0x4b, 0x03, 0x04] {
+            return Err(invalid());
+        }
+        archive.seek(SeekFrom::Start(local + 30 + le16(&header, 26) + le16(&header, 28)))?;
+        let raw = (&mut *archive).take(compressed);
+        let mut data = Vec::with_capacity(size as usize);
+        match method {
+            0 => raw.take(size + 1).read_to_end(&mut data)?,
+            8 => flate2::read::DeflateDecoder::new(raw).take(size + 1).read_to_end(&mut data).map_err(|_| invalid())?,
+            _ => return Err(anyhow!("unsupported zip compression")),
+        };
+        let mut sum = flate2::Crc::new();
+        sum.update(&data);
+        if data.len() as u64 != size || sum.sum() as u64 != crc {
+            return Err(invalid());
+        }
+        return Ok(data);
+    }
+    Err(anyhow!("executable not found in archive"))
+}
+
 /// Go `extractPluginBinary`: the executable of `archive` written to
 /// `target` (0700), checked to be an ELF of this host.
-pub fn extract_plugin_binary(cancelled: &dyn Fn() -> bool, archive: &mut dyn Read, target: &str, req: &PluginBinaryRequest) -> Result<PluginBinaryInfo> {
-    let mut reader: Box<dyn Read + '_> = if req.format == "raw" {
+pub fn extract_plugin_binary(cancelled: &dyn Fn() -> bool, archive: &mut dyn ReadSeek, target: &str, req: &PluginBinaryRequest) -> Result<PluginBinaryInfo> {
+    let mut member: Option<Vec<u8>> = None;
+    let by_base = !req.file.is_empty() && !req.archive_path.contains('/');
+    if req.format == "zip" {
+        if !valid_archive_path(&req.archive_path) {
+            return Err(anyhow!("invalid executable archive path"));
+        }
+        member = Some(read_zip_member(cancelled, archive, &req.archive_path, by_base)?);
+    }
+    let mut reader: Box<dyn Read + '_> = if req.format == "raw" || req.format == "zip" {
         Box::new(archive)
     } else {
         Box::new(flate2::read::MultiGzDecoder::new(archive))
     };
-    let mut member: Option<Vec<u8>> = None;
     if req.format == "tar.gz" {
         let path = &req.archive_path;
-        if path.is_empty() || veer_gocompat::filepath::clean(path) != *path || path.starts_with('/') || path.contains('\\') || path.starts_with("../") {
+        if !valid_archive_path(path) {
             return Err(anyhow!("invalid executable archive path"));
         }
         let limited = (&mut reader).take((PLUGIN_BINARY_MAX_FILE + (8 << 20)) as u64);
@@ -749,7 +945,7 @@ pub fn extract_plugin_binary(cancelled: &dyn Fn() -> bool, archive: &mut dyn Rea
                 return Err(anyhow!("context canceled"));
             }
             let mut entry = entry.map_err(|err| anyhow!("{err}"))?;
-            if String::from_utf8_lossy(&entry.path_bytes()) != *path {
+            if !archive_member_matches(&entry.path_bytes(), path, by_base) {
                 continue;
             }
             let size = entry.header().size().unwrap_or(0) as i64;
@@ -891,7 +1087,11 @@ pub struct HttpsPluginBinaryFetcher {
 
 impl PluginBinaryFetcher for HttpsPluginBinaryFetcher {
     fn get(&self, url: &str, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
-        https::get(self, url, cancel, deadline)
+        https::get(self, url, &PluginBinaryRoute::default(), cancel, deadline)
+    }
+
+    fn get_via(&self, url: &str, route: &PluginBinaryRoute, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
+        https::get(self, url, route, cancel, deadline)
     }
 }
 
@@ -910,8 +1110,9 @@ mod https {
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
 
-    use super::{validate_plugin_binary_url, HttpsPluginBinaryFetcher, PluginBinaryDownload};
+    use super::{validate_plugin_binary_url, HttpsPluginBinaryFetcher, PluginBinaryDownload, PluginBinaryRoute};
     use crate::plugin_control_client::url::{parse_go_url, GoUrl};
+    use crate::plugin_control_socket::{new_plugin_control_socket_transport, plugin_control_socket_remote_endpoint, plugin_control_socket_resolve_network, PluginControlSocketConn, PluginControlSocketOpenRequest};
 
     const REQUEST_FAILED: &str = "binary source request failed";
 
@@ -967,8 +1168,66 @@ mod https {
         Ok(Arc::new(config))
     }
 
-    fn connect(fetcher: &HttpsPluginBinaryFetcher, url: &GoUrl, deadline: Instant) -> Result<std::net::TcpStream> {
+    /// A connection over `route`'s interface: the name resolved by the
+    /// system's resolvers asked through that interface, as plugin HTTP
+    /// requests with an interface do.
+    fn connect_via(fetcher: &HttpsPluginBinaryFetcher, host: &str, port: u16, route: &PluginBinaryRoute, deadline: Instant) -> Result<std::net::TcpStream> {
+        let transport = new_plugin_control_socket_transport();
+        let timeout = || deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30));
+        let open = |network: &str, ip: std::net::IpAddr, port: i64| -> Result<PluginControlSocketConn> {
+            let network = plugin_control_socket_resolve_network(network, route.source_ip, Some(ip))?;
+            transport.dial(&PluginControlSocketOpenRequest {
+                network,
+                interface: route.interface.clone(),
+                local_ip: route.source_ip,
+                remote_ip: Some(ip),
+                remote_port: port,
+                timeout: timeout(),
+                no_delay: true,
+                ..Default::default()
+            })
+        };
+        let ips: Vec<std::net::IpAddr> = match (fetcher.connect_to, veer_sys::goip::parse_ip(host.trim_matches(|c| c == '[' || c == ']'))) {
+            (Some(addr), _) => vec![addr.ip()],
+            (None, Some(ip)) => vec![ip],
+            (None, None) => {
+                let dial = |network: &str, address: &str| -> Result<PluginControlSocketConn> {
+                    let (ip, port) = plugin_control_socket_remote_endpoint(address).ok_or_else(|| anyhow!("DNS resolver address is invalid"))?;
+                    if !route.resolvers.is_empty() && !route.resolvers.contains(&(ip, port)) {
+                        return Err(anyhow!("DNS resolver {address} is not in resolvers"));
+                    }
+                    open(if network.starts_with("tcp") { "tcp" } else { "udp" }, ip, port)
+                };
+                let lookup_deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+                let resolver = if route.resolvers.is_empty() {
+                    crate::plugin_control_client::dns::GoResolver::system(&dial, lookup_deadline)
+                } else {
+                    let servers = route.resolvers.iter().map(|(ip, port)| std::net::SocketAddr::new(*ip, *port as u16).to_string()).collect();
+                    crate::plugin_control_client::dns::GoResolver::with_servers(&dial, lookup_deadline, servers)
+                };
+                resolver.lookup_ip("ip", host)?
+            }
+        };
+        let port = fetcher.connect_to.map(|addr| addr.port()).unwrap_or(port);
+        let mut last = anyhow!("no addresses");
+        for ip in ips {
+            if timeout().is_zero() {
+                break;
+            }
+            match open("tcp", ip, port as i64) {
+                Ok(PluginControlSocketConn::Tcp(stream)) => return Ok(stream),
+                Ok(PluginControlSocketConn::Udp(_)) => last = anyhow!("transport returned a datagram socket"),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
+    fn connect(fetcher: &HttpsPluginBinaryFetcher, url: &GoUrl, route: &PluginBinaryRoute, deadline: Instant) -> Result<std::net::TcpStream> {
         let port: u16 = if url.port().is_empty() { 443 } else { url.port().parse().map_err(|_| anyhow!("invalid port"))? };
+        if !route.is_direct() {
+            return connect_via(fetcher, &url.hostname(), port, route, deadline);
+        }
         let addrs: Vec<std::net::SocketAddr> = match fetcher.connect_to {
             Some(addr) => vec![addr],
             None => (url.hostname().as_str(), port).to_socket_addrs()?.collect(),
@@ -988,8 +1247,15 @@ mod https {
     }
 
     /// One request: the response, or why it failed.
-    fn send(fetcher: &HttpsPluginBinaryFetcher, runtime: &tokio::runtime::Runtime, tls: &Arc<rustls::ClientConfig>, url: &GoUrl, deadline: Instant) -> Result<hyper::Response<hyper::body::Incoming>> {
-        let stream = connect(fetcher, url, deadline)?;
+    fn send(
+        fetcher: &HttpsPluginBinaryFetcher,
+        runtime: &tokio::runtime::Runtime,
+        tls: &Arc<rustls::ClientConfig>,
+        url: &GoUrl,
+        route: &PluginBinaryRoute,
+        deadline: Instant,
+    ) -> Result<hyper::Response<hyper::body::Incoming>> {
+        let stream = connect(fetcher, url, route, deadline)?;
         stream.set_nonblocking(true)?;
         let host = url.hostname();
         let request = hyper::Request::builder()
@@ -1022,13 +1288,21 @@ mod https {
 
     /// Go `get` with the store's client: redirects (at most 4, each URL
     /// checked), the status, Go's transparent gzip.
-    pub fn get(fetcher: &HttpsPluginBinaryFetcher, raw: &str, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
+    pub fn get(fetcher: &HttpsPluginBinaryFetcher, raw: &str, route: &PluginBinaryRoute, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let tls = tls_config(fetcher)?;
         let mut url = parse_go_url(raw).map_err(|_| anyhow!("{REQUEST_FAILED}"))?;
         let mut requests = 0;
         loop {
-            let response = send(fetcher, &runtime, &tls, &url, deadline).map_err(|_| anyhow!("{REQUEST_FAILED}"))?;
+            // Through an interface the cause helps (the exit is down, its
+            // resolvers fail); the URL never carries a secret.
+            let response = send(fetcher, &runtime, &tls, &url, route, deadline).map_err(|err| {
+                if route.is_direct() {
+                    anyhow!("{REQUEST_FAILED}")
+                } else {
+                    anyhow!("{REQUEST_FAILED} through {}: {err:#}", route.interface)
+                }
+            })?;
             requests += 1;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -1094,8 +1368,37 @@ impl PluginControlHost {
         if decoder.decode(&mut req).is_err() {
             throwf!("invalid binary request");
         }
+        if let Err(err) = validate_plugin_binary_request(&req) {
+            throwf!("process.binaryInstall: {err:#}");
+        }
+        // A download over one interface goes where the plugin may send HTTP,
+        // and its DNS servers where it may send DNS.
+        if !req.interface.is_empty() {
+            crate::plugin_control_net::require_net_access(self, "http", &req.interface, "process.binaryInstall")?;
+        }
+        if !req.resolvers.is_empty() {
+            self.require_permission("net.dns")?;
+            crate::plugin_control_net::require_net_access(self, "dns", &req.interface, "process.binaryInstall")?;
+            for (ip, port) in PluginBinaryRoute::of(&req).resolvers {
+                crate::plugin_control_net::require_net_endpoint_access(self, "dns", &req.interface, "", Some(ip), port, "process.binaryInstall")?;
+            }
+        }
+        // A local import: a file of the plugin's file areas, opened now so
+        // the plugin may delete it as soon as this returns.
+        let mut source = None;
+        if !req.file.is_empty() {
+            let (info, file) = match self.plugin_file_open(&req.file) {
+                Ok(opened) => opened,
+                Err(err) => throwf!("process.binaryInstall: file {}: {err:#}", req.file),
+            };
+            if !req.sha256.is_empty() && !veer_gocompat::strings::to_lower(&req.sha256).eq(&info.sha256) {
+                throwf!("process.binaryInstall: file SHA256 does not match");
+            }
+            req.sha256 = info.sha256.clone();
+            source = Some(PluginBinaryDownload { body: Box::new(file), content_length: info.bytes });
+        }
         let (id, version) = (req.id.clone(), req.version.clone());
-        let status = match store.install(self.plugin().id(), req) {
+        let status = match store.install_from(self.plugin().id(), req, source) {
             Ok(status) => status,
             Err(err) => throwf!("process.binaryInstall: {err:#}"),
         };

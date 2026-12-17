@@ -76,6 +76,10 @@ fn field<'a>(value: &'a GoValue, name: &str) -> &'a GoValue {
     }
 }
 
+fn has(value: &GoValue, name: &str) -> bool {
+    matches!(value, GoValue::Object(map) if map.contains_key(name))
+}
+
 /// Go TestPluginControlHTTPAndDNSUseCapabilityBroker.
 #[test]
 fn http_and_dns_use_capability_broker() {
@@ -150,6 +154,7 @@ exports.onAction = function (ctx) {
             headers: [("Content-Type".to_string(), vec!["application/json".to_string()])].into_iter().collect(),
             body: br#"{"created":true}"#.to_vec(),
             final_url: "https://api.example.test/v1/status".into(),
+            ..Default::default()
         },
         dns_response: PluginControlDNSResponse {
             name: "_service._tcp.example.test".into(),
@@ -164,6 +169,7 @@ exports.onAction = function (ctx) {
                 .into_iter()
                 .collect(),
             )],
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -247,6 +253,97 @@ fn http_rejects_permission_scope_and_extra_arguments() {
         assert!(format!("{err:#}").contains(want), "error = {err:#}, want {want}");
         assert!(broker.http_requests.lock().unwrap().is_empty(), "a denied call reached the broker");
     }
+    rt.close_runtime().unwrap();
+}
+
+/// `url` and the DNS `name` are checked against their own limits (4096 and
+/// 253 bytes plus a root dot), not the 64-byte identifier limit: a control
+/// API URL with a percent-encoded Chinese/Emoji node name, a subscription
+/// link and a long domain name reach the broker; values over the limits
+/// are refused with the limit in the message.
+#[test]
+fn http_and_dns_take_long_urls_and_names() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_long",
+        r#"{
+  "api_version": "v1",
+  "id": "client_long",
+  "name": "Client Long",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [
+    {"id": "http", "runtime_update": "runtime_query", "max_payload_bytes": 65536},
+    {"id": "dns", "runtime_update": "runtime_query", "max_payload_bytes": 65536}
+  ],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.dns", "net.http"],
+    "net_access": [{"interfaces": ["eth0"], "operations": ["dns", "http"], "remote_hosts": ["*.example.test"], "remote_ports": [53, 443, 9090]}]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "client_long",
+        r#"
+exports.onAction = function (ctx) {
+  if (ctx.action.id === "http") return net.http.request({interface: "eth0", url: ctx.payload.url});
+  return net.dns.lookup({interface: "eth0", name: ctx.payload.name, type: "a"});
+};
+"#,
+    );
+    let broker = Arc::new(TestBroker { http_response: PluginControlHTTPResponse { status_code: 200, status: "200 OK".into(), ..Default::default() }, ..Default::default() });
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    let plugin = load_test_plugin_by_id(&cfg, "client_long");
+    let action = |id: &str| plugin.actions.iter().find(|action| action.id == id).cloned().unwrap();
+    let run = |id: &str, field: &str, value: &str| rt.query_action(&plugin, &action(id), format!(r#"{{"{field}":"{value}"}}"#).as_bytes());
+    let encode = |text: &str| -> String { text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
+
+    // The live-node lookup of a strategy group named in Chinese and Emoji
+    // (vpn_core), and a subscription link.
+    let group = encode("🚀 节点选择 | 香港 HK-01 🇭🇰 专线");
+    let control = format!("http://ctl.example.test:9090/proxies/{group}");
+    let subscription = format!("https://sub.example.test/api/v1/client/subscribe?token={}&flag=clash&name={group}", "0123456789abcdef".repeat(4));
+    for url in [&control, &subscription] {
+        assert!(url.len() > 100, "{} bytes: not past the old limit", url.len());
+        run("http", "url", url).unwrap_or_else(|err| panic!("net.http.request({} bytes) error = {err:#}", url.len()));
+        assert_eq!(&broker.http_requests.lock().unwrap().last().unwrap().url, url);
+    }
+    // Up to the URL limit; one byte more is refused before the broker.
+    let path = "a".repeat(PLUGIN_CONTROL_HTTP_MAX_URL_BYTES - "https://sub.example.test/".len());
+    let longest = format!("https://sub.example.test/{path}");
+    run("http", "url", &longest).unwrap_or_else(|err| panic!("net.http.request(4096 bytes) error = {err:#}"));
+    let calls = broker.http_requests.lock().unwrap().len();
+    let err = run("http", "url", &format!("{longest}a")).unwrap_err();
+    assert!(format!("{err:#}").contains("url exceeds 4096 bytes"), "{err:#}");
+    assert_eq!(broker.http_requests.lock().unwrap().len(), calls, "an over-long URL reached the broker");
+
+    // A 252-byte name (four 59-byte labels), the same with a root dot and a
+    // 63-byte label.
+    let labels: Vec<String> = ["a", "b", "c", "d"].iter().map(|c| c.repeat(59)).collect();
+    let name = format!("{}.example.test", labels.join("."));
+    assert_eq!(name.len(), 252);
+    let label63 = format!("{}.example.test", "x".repeat(63));
+    for (value, want) in [(name.clone(), name.clone()), (format!("{name}."), name.clone()), (label63.clone(), label63.clone())] {
+        run("dns", "name", &value).unwrap_or_else(|err| panic!("net.dns.lookup({} bytes) error = {err:#}", value.len()));
+        assert_eq!(broker.dns_requests.lock().unwrap().last().unwrap().name, want);
+    }
+    // Past 253 bytes, past the field limit, and a 64-byte label.
+    let calls = broker.dns_requests.lock().unwrap().len();
+    for (value, want) in [
+        (format!("aa{name}"), "DNS name is invalid"),
+        (format!("{}.{name}", "e".repeat(40)), "name exceeds 254 bytes"),
+        (format!("{}.example.test", "x".repeat(64)), "DNS name is invalid"),
+    ] {
+        let err = run("dns", "name", &value).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{} bytes: error = {err:#}, want {want}", value.len());
+    }
+    assert_eq!(broker.dns_requests.lock().unwrap().len(), calls, "an invalid name reached the broker");
     rt.close_runtime().unwrap();
 }
 
@@ -386,6 +483,61 @@ fn default_broker_http_and_tls() {
     assert!(dials.iter().all(|dial| dial.interface == "test0"), "{dials:?}");
 }
 
+/// Bodies up to 8 MiB when the result carries one copy of them; the default
+/// stays 4 MiB, and a larger body than asked for is an error, not a
+/// truncated body.
+#[test]
+fn default_broker_http_large_bodies() {
+    let big = "a".repeat(6 << 20);
+    let served = big.clone();
+    let server = serve_http(move |path, _| if path == "/big" { ok_response(&served, "") } else { ok_response(&"b".repeat((4 << 20) + 1), "") }, false);
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport));
+    let mut request = PluginControlHTTPRequest {
+        url: format!("http://127.0.0.1:{server}/big"),
+        interface: "test0".into(),
+        timeout: Duration::from_secs(10),
+        max_response_bytes: PLUGIN_CONTROL_HTTP_MAX_RESPONSE_BYTES,
+        response_body: "text".into(),
+        endpoint_policy: policy(&["127.0.0.1/32"]),
+        ..Default::default()
+    };
+    let response = broker.http_request(request.clone()).unwrap_or_else(|err| panic!("8 MiB text request error = {err:#}"));
+    assert!(response.body.len() == big.len() && response.body == big.as_bytes());
+    let value = plugin_control_http_response_object_for(&response, "text").unwrap();
+    assert_eq!(field(&value, "body_text").sprint().len(), 6 << 20);
+    assert!(!has(&value, "body_hex"), "text result carries body_hex");
+
+    request.max_response_bytes = (6 << 20) - 1;
+    let err = broker.http_request(request.clone()).unwrap_err();
+    assert!(format!("{err:#}").contains(&format!("HTTP response body exceeds {} bytes", (6 << 20) - 1)), "{err:#}");
+
+    request.url = format!("http://127.0.0.1:{server}/default");
+    request.max_response_bytes = 0;
+    request.response_body.clear();
+    let err = broker.http_request(request.clone()).unwrap_err();
+    assert!(format!("{err:#}").contains("HTTP response body exceeds 4194304 bytes"), "{err:#}");
+}
+
+#[test]
+fn http_response_body_choices() {
+    let response = PluginControlHTTPResponse { status_code: 200, status: "200 OK".into(), body: b"ok\n".to_vec(), ..Default::default() };
+    let both = plugin_control_http_response_object_for(&response, "both").unwrap();
+    assert!(field(&both, "body_text").sprint() == "ok\n" && field(&both, "body_hex").sprint() == "6f6b0a" && field(&both, "bytes").sprint() == "3");
+    assert_eq!(veer_gocompat::json::marshal(&both).unwrap(), veer_gocompat::json::marshal(&plugin_control_http_response_object(&response)).unwrap());
+    let text = plugin_control_http_response_object_for(&response, "text").unwrap();
+    assert!(field(&text, "body_text").sprint() == "ok\n" && !has(&text, "body_hex"));
+    let hex = plugin_control_http_response_object_for(&response, "hex").unwrap();
+    assert!(field(&hex, "body_hex").sprint() == "6f6b0a" && !has(&hex, "body_text") && field(&hex, "bytes").sprint() == "3");
+
+    let binary = PluginControlHTTPResponse { body: vec![0xff, 0x00, 0x7f], ..Default::default() };
+    let err = plugin_control_http_response_object_for(&binary, "text").unwrap_err();
+    assert!(format!("{err:#}").contains("not UTF-8 text; ask for response_body hex"), "{err:#}");
+    let both = plugin_control_http_response_object_for(&binary, "both").unwrap();
+    assert!(field(&both, "body_hex").sprint() == "ff007f" && !has(&both, "body_text"));
+    assert_eq!(hex_string(&(0..=255u8).collect::<Vec<_>>()), (0..=255u8).map(|b| format!("{b:02x}")).collect::<String>());
+}
+
 /// The request head on the wire: header names in Go's canonical case
 /// (phase 5e found hyper's lowercase), the default User-Agent and
 /// Connection: close; gzip is not asked for (the module's deviation).
@@ -495,6 +647,30 @@ fn validate_plugin_control_client_requests() {
     userinfo.url = "https://user:pass@example.test/".into();
     assert!(format!("{:#}", validate_plugin_control_http_request(&mut userinfo).unwrap_err()).contains("userinfo"));
 
+    // Body limits: 4 MiB by default, up to 8 MiB with one copy of the body.
+    let mut sized = http.clone();
+    sized.max_response_bytes = 0;
+    validate_plugin_control_http_request(&mut sized).unwrap();
+    assert!(sized.max_response_bytes == 4 << 20 && sized.response_body == "both", "{sized:?}");
+    for (max, body, want) in [
+        (4 << 20, "", None),
+        ((4 << 20) + 1, "both", Some("HTTP max_response_bytes above 4194304 needs response_body text or hex")),
+        (8 << 20, " Text ", None),
+        (8 << 20, "hex", None),
+        ((8 << 20) + 1, "text", Some("HTTP max_response_bytes must be between 1 and 8388608")),
+        (-1, "text", Some("HTTP max_response_bytes must be between 1 and 8388608")),
+        (1024, "base64", Some("HTTP response_body must be both, text or hex")),
+    ] {
+        let mut req = http.clone();
+        req.max_response_bytes = max;
+        req.response_body = body.into();
+        match (validate_plugin_control_http_request(&mut req), want) {
+            (Ok(_), None) => assert!(matches!(req.response_body.as_str(), "both" | "text" | "hex"), "{req:?}"),
+            (Err(err), Some(want)) => assert_eq!(format!("{err:#}"), want),
+            (got, want) => panic!("max {max} body {body:?}: {:?}, want {want:?}", got.map(|_| ())),
+        }
+    }
+
     let mut dns = PluginControlDNSRequest {
         name: "Example.TEST.".into(),
         record_type: "AAAA".into(),
@@ -565,4 +741,243 @@ fn default_broker_dns_lookup_over_tcp_reports_no_such_host() {
     assert!(text.starts_with("lookup missing.example.test on ") && text.ends_with(": no such host"), "{text}");
     assert!(transport.dials.lock().unwrap().iter().all(|dial| dial.network == "tcp4"));
     drop(server);
+}
+
+/// A UDP DNS server on the loopback that answers every query with
+/// `answer(query, qtype)` until it is idle for 3 seconds; returns its port.
+fn udp_dns_server(answer: fn(&[u8], u16) -> Vec<u8>) -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, client)) = socket.recv_from(&mut buf) {
+            let query = &buf[..n];
+            let mut off = 12;
+            while query[off] != 0 {
+                off += 1 + query[off] as usize;
+            }
+            let qtype = u16::from_be_bytes([query[off + 1], query[off + 2]]);
+            let _ = socket.send_to(&answer(query, qtype), client);
+        }
+    });
+    port
+}
+
+/// The reply header and question of `query` with `flags` and the counts.
+fn dns_reply(query: &[u8], flags: [u8; 2], answers: u16, additionals: u16) -> Vec<u8> {
+    let mut off = 12;
+    while query[off] != 0 {
+        off += 1 + query[off] as usize;
+    }
+    let mut reply = query[..2].to_vec();
+    reply.extend_from_slice(&flags);
+    reply.extend_from_slice(&[0, 1]);
+    reply.extend_from_slice(&answers.to_be_bytes());
+    reply.extend_from_slice(&[0, 0]);
+    reply.extend_from_slice(&additionals.to_be_bytes());
+    reply.extend_from_slice(&query[12..off + 5]);
+    reply
+}
+
+/// SERVFAIL with an extended DNS error 10 (RRSIGs Missing), as some
+/// public resolver sites answer for a zone with broken DNSSEC.
+fn servfail_rrsigs_missing(query: &[u8], _: u16) -> Vec<u8> {
+    let mut reply = dns_reply(query, [0x81, 0x82], 0, 1);
+    let text = b"no RRSIG\x07";
+    reply.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0]);
+    reply.extend_from_slice(&((4 + 2 + text.len()) as u16).to_be_bytes());
+    reply.extend_from_slice(&[0, 15]);
+    reply.extend_from_slice(&((2 + text.len()) as u16).to_be_bytes());
+    reply.extend_from_slice(&[0, 10]);
+    reply.extend_from_slice(text);
+    reply
+}
+
+fn refused(query: &[u8], _: u16) -> Vec<u8> {
+    dns_reply(query, [0x81, 0x85], 0, 0)
+}
+
+/// 127.0.0.1 for A questions, no records for the others.
+fn loopback_a(query: &[u8], qtype: u16) -> Vec<u8> {
+    if qtype != 1 {
+        return dns_reply(query, [0x81, 0x80], 0, 0);
+    }
+    let mut reply = dns_reply(query, [0x81, 0x80], 1, 0);
+    reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]);
+    reply
+}
+
+/// `resolvers` are asked in order: a SERVFAIL (with its extended error)
+/// moves on to the next server, the answer comes from there and the
+/// result names the server that failed and why.
+#[test]
+fn default_broker_dns_lookup_falls_back_across_resolvers() {
+    let failing = udp_dns_server(servfail_rrsigs_missing);
+    let working = udp_dns_server(loopback_a);
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let lookup = |resolvers: Vec<(IpAddr, i64)>| {
+        broker.dns_lookup(PluginControlDNSRequest {
+            name: "sub.example.test".into(),
+            record_type: "a".into(),
+            interface: "test0".into(),
+            resolvers,
+            timeout: Duration::from_secs(4),
+            endpoint_policy: policy(&["127.0.0.1/32"]),
+            ..Default::default()
+        })
+    };
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let response = lookup(vec![(loopback, failing as i64), (loopback, working as i64)]).unwrap_or_else(|err| panic!("DNSLookup() error = {err:#}"));
+    assert_eq!(response.records.iter().map(|r| r.sprint()).collect::<Vec<_>>(), ["127.0.0.1"]);
+    assert_eq!(response.resolver_failures, [format!("127.0.0.1:{failing}: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing: no RRSIG)")]);
+    let ports: Vec<i64> = transport.dials.lock().unwrap().iter().map(|dial| dial.remote_port).collect();
+    assert_eq!(ports, [failing as i64, working as i64], "the servers are asked in the listed order");
+
+    // Every server failed: the error lists each with its reason.
+    let refusing = udp_dns_server(refused);
+    let err = format!("{:#}", lookup(vec![(loopback, failing as i64), (loopback, refusing as i64)]).unwrap_err());
+    assert_eq!(
+        err,
+        format!("lookup sub.example.test: 127.0.0.1:{failing}: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing: no RRSIG); 127.0.0.1:{refusing}: server misbehaving (REFUSED)")
+    );
+    // One server keeps Go's form, now with the RCODE.
+    let err = format!("{:#}", lookup(vec![(loopback, refusing as i64)]).unwrap_err());
+    assert_eq!(err, format!("lookup sub.example.test on 127.0.0.1:{refusing}: server misbehaving (REFUSED)"));
+}
+
+/// An HTTP request through an interface with `resolvers`: the host name
+/// resolves past a failing server, and the result says which one failed.
+#[test]
+fn default_broker_http_falls_back_across_resolvers() {
+    let failing = udp_dns_server(servfail_rrsigs_missing);
+    let working = udp_dns_server(loopback_a);
+    let port = serve_http(|_, _| ok_response("ok", ""), false);
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let request = PluginControlHTTPRequest {
+        url: format!("http://sub.example.test:{port}/list"),
+        interface: "test0".into(),
+        resolvers: vec![(loopback, failing as i64), (loopback, working as i64)],
+        timeout: Duration::from_secs(5),
+        endpoint_policy: policy(&["127.0.0.1/32"]),
+        resolver_policy: policy(&["127.0.0.1/32"]),
+        ..Default::default()
+    };
+    let response = broker.http_request(request.clone()).unwrap_or_else(|err| panic!("HTTPRequest() error = {err:#}"));
+    assert_eq!(response.body, b"ok");
+    let want = format!("127.0.0.1:{failing}: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing: no RRSIG)");
+    assert_eq!(response.resolver_failures, std::slice::from_ref(&want));
+    let object = plugin_control_http_response_object_for(&response, "text").unwrap();
+    assert_eq!(field(&object, "resolver_failures"), &GoValue::Array(vec![GoValue::String(want)]));
+    assert!(transport.dials.lock().unwrap().iter().all(|dial| dial.interface == "test0"));
+
+    // A server list needs its endpoint policy, like resolver_ip.
+    let unchecked = PluginControlHTTPRequest { resolver_policy: PluginControlNetEndpointPolicy::default(), ..request };
+    assert_eq!(format!("{:#}", broker.http_request(unchecked).unwrap_err()), "HTTP custom resolver endpoint policy is required");
+}
+
+#[test]
+fn resolvers_parse_and_validate() {
+    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    for (text, want) in [("1.1.1.1", (ip("1.1.1.1"), 53)), (" 8.8.8.8:5353 ", (ip("8.8.8.8"), 5353)), ("2001:db8::1", (ip("2001:db8::1"), 53)), ("[2001:db8::1]:853", (ip("2001:db8::1"), 853))] {
+        assert_eq!(parse_plugin_control_resolver(text).unwrap(), want, "{text}");
+    }
+    for text in ["", "dns.example", "1.1.1.1:0", "1.1.1.1:65536", "[2001:db8::1]", "fe80::1%eth0", "1.1.1.1:53:53"] {
+        assert!(parse_plugin_control_resolver(text).is_err(), "{text} parsed");
+    }
+    let one = vec![(ip("1.1.1.1"), 53)];
+    assert!(validate_plugin_control_resolvers(&one, None, "DNS").is_ok());
+    assert_eq!(format!("{:#}", validate_plugin_control_resolvers(&one, Some(ip("9.9.9.9")), "DNS").unwrap_err()), "DNS resolvers and resolver_ip cannot be used together");
+    let twice = vec![(ip("1.1.1.1"), 53), (ip("1.1.1.1"), 53)];
+    assert_eq!(format!("{:#}", validate_plugin_control_resolvers(&twice, None, "HTTP").unwrap_err()), "HTTP resolver 1.1.1.1:53 is listed twice");
+    let five: Vec<_> = (1..=5).map(|i| (ip(&format!("192.0.2.{i}")), 53)).collect();
+    assert_eq!(format!("{:#}", validate_plugin_control_resolvers(&five, None, "HTTP").unwrap_err()), "HTTP resolvers may list at most 4 servers");
+    assert!(validate_plugin_control_resolvers(&[(ip("0.0.0.0"), 53)], None, "DNS").is_err());
+}
+
+/// `resolvers` from a plugin: parsed, each server checked against
+/// net_access, the merged policy handed to the broker, and the broker's
+/// `resolver_failures` returned.
+#[test]
+fn resolvers_reach_the_broker_inside_net_access() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_resolvers",
+        r#"{
+  "api_version": "v1",
+  "id": "client_resolvers",
+  "name": "Client Resolvers",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [{"id": "request", "runtime_update": "runtime_query"}],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.dns", "net.http"],
+    "net_access": [
+      {"interfaces": ["veervpn*"], "operations": ["http"], "remote_cidrs": ["0.0.0.0/0"]},
+      {"interfaces": ["veervpn*"], "operations": ["dns"], "remote_cidrs": ["192.0.2.0/24"], "remote_ports": [53]},
+      {"interfaces": ["veervpn*"], "operations": ["dns"], "remote_cidrs": ["198.51.100.0/24"], "remote_ports": [5353]},
+      {"interfaces": ["eth0"], "operations": ["http"]}
+    ]
+  }
+}"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    let broker = Arc::new(TestBroker {
+        http_response: PluginControlHTTPResponse { status_code: 200, status: "200 OK".into(), resolver_failures: vec!["192.0.2.53:53: i/o timeout".into()], ..Default::default() },
+        dns_response: PluginControlDNSResponse { name: "sub.example.test".into(), record_type: "a".into(), resolver_failures: vec!["192.0.2.53:53: i/o timeout".into()], ..Default::default() },
+        ..Default::default()
+    });
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    let run = |script: &str| {
+        write_plugin_control_script(&dir.0, "client_resolvers", script);
+        let plugin = load_test_plugin_by_id(&cfg, "client_resolvers");
+        rt.query_action(&plugin, &plugin.actions[0], b"{}").map(|value| veer_gocompat::json::from_slice::<GoValue>(&veer_gocompat::json::marshal(&value).unwrap()).unwrap())
+    };
+
+    let value = run(r#"exports.onAction = function () { return net.http.request({interface: "veervpn0", url: "https://sub.example.test/list", resolvers: ["192.0.2.53", "198.51.100.9:5353"]}); };"#)
+        .unwrap_or_else(|err| panic!("http: {err:#}"));
+    assert_eq!(field(&value, "resolver_failures"), &GoValue::Array(vec![GoValue::String("192.0.2.53:53: i/o timeout".into())]));
+    {
+        let requests = broker.http_requests.lock().unwrap();
+        let req = &requests[0];
+        assert_eq!(req.resolvers, vec![("192.0.2.53".parse().unwrap(), 53), ("198.51.100.9".parse().unwrap(), 5353)]);
+        assert!(req.resolver_ip.is_none() && req.resolver_policy.authorized, "{req:?}");
+        for (server, allowed) in [("192.0.2.53", true), ("198.51.100.9", true), ("203.0.113.1", false)] {
+            assert_eq!(req.resolver_policy.allows_ip(Some(server.parse().unwrap())), allowed, "{server}");
+        }
+    }
+    let value = run(r#"exports.onAction = function () { return net.dns.lookup({interface: "veervpn0", name: "sub.example.test", type: "a", resolvers: ["192.0.2.53"]}); };"#)
+        .unwrap_or_else(|err| panic!("dns: {err:#}"));
+    assert!(has(&value, "resolver_failures"), "{value:?}");
+    assert_eq!(broker.dns_requests.lock().unwrap()[0].resolvers, vec![("192.0.2.53".parse().unwrap(), 53)]);
+
+    let before = broker.http_requests.lock().unwrap().len();
+    for (resolvers, want) in [
+        (r#"["203.0.113.1"]"#, "is outside remote_cidrs"),
+        // 5353 is declared only for 198.51.100.0/24.
+        (r#"["192.0.2.53:5353"]"#, "for 192.0.2.53:5353 is outside remote_cidrs"),
+        (r#"["dns.example"]"#, "must be an IP address with an optional port"),
+        (r#""192.0.2.53""#, "resolvers must be an array of DNS server addresses"),
+        (r#"[]"#, "resolvers must list 1 to 4 DNS servers"),
+        (r#"["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"]"#, "resolvers must list 1 to 4 DNS servers"),
+        (r#"["192.0.2.53", "192.0.2.53"]"#, "resolver 192.0.2.53:53 is listed twice"),
+    ] {
+        let script = format!(r#"exports.onAction = function () {{ return net.http.request({{interface: "veervpn0", url: "https://sub.example.test/", resolvers: {resolvers}}}); }};"#);
+        let err = run(&script).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{resolvers}: {err:#}, want {want}");
+    }
+    let err = run(r#"exports.onAction = function () { return net.http.request({interface: "veervpn0", url: "https://sub.example.test/", resolver_ip: "192.0.2.53", resolvers: ["192.0.2.54"]}); };"#).unwrap_err();
+    assert!(format!("{err:#}").contains("resolvers and resolver_ip cannot be used together"), "{err:#}");
+    // No dns access on the interface: a server list is refused like resolver_ip.
+    let err = run(r#"exports.onAction = function () { return net.http.request({interface: "eth0", url: "https://sub.example.test/", resolvers: ["192.0.2.53"]}); };"#).unwrap_err();
+    assert!(format!("{err:#}").contains("net_access operation dns on interface eth0 is not declared"), "{err:#}");
+    assert_eq!(broker.http_requests.lock().unwrap().len(), before, "a refused call reached the broker");
+    rt.close_runtime().unwrap();
 }

@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/ma
 | [API](docs/API.md) | 管理接口与集成 |
 | [插件开发](docs/PLUGIN.md) | 控制面、数据面、WebUI bridge 与 SDK |
 | [可选内核扩展](docs/KERNEL.md) | helper 能力、构建、部署与生命周期 |
-| [VPN 插件](docs/plugins/vpn_core/README.md) | WireGuard、Mihomo、sing-box 与出口配置 |
+| [VPN 插件](docs/plugins/vpn_core/README.md) | WireGuard、Mihomo、sing-box、Xray 出口与服务端，按设备分流 |
 | [安全建议](docs/README.md#安全建议) | 信任模型、部署要求与已知限制 |
 
 配置示例见 [config.example.json](config.example.json)。

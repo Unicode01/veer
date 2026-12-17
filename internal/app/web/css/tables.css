@@ -62,15 +62,17 @@ td {
     gap: 8px;
 }
 
+/* The selected updates and their button: the page's own ground, a dot for
+   "pending"; it goes away with the selection. */
 .plugin-update-selection {
     display: flex;
     align-items: center;
     gap: 10px;
     min-height: 40px;
     padding: 5px 6px 5px 10px;
-    border: 1px solid var(--warning-border);
+    border: 1px solid var(--line);
     border-radius: var(--r-md);
-    background: var(--warning-bg);
+    background: var(--surface-2);
 }
 
 .plugin-update-selection[hidden] {
@@ -78,10 +80,22 @@ td {
 }
 
 .plugin-update-selection-meta {
-    color: var(--warning-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--ink-2);
     font-size: var(--fs-sm);
     font-weight: 600;
     white-space: nowrap;
+}
+
+.plugin-update-selection-meta::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--r-pill);
+    background: var(--warn);
 }
 
 .table-meta-row {
@@ -342,17 +356,20 @@ td {
     line-height: 1.45;
 }
 
+/* The list holds the columns and every row is a subgrid of it, so the
+   names and paths start at the same place whatever the kind's width. */
 .plugin-link-list {
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: max-content minmax(180px, 0.8fr) minmax(320px, 1.4fr);
     width: 100%;
     max-width: 100%;
-    gap: 7px;
+    gap: 7px 10px;
 }
 
 .plugin-link-row {
     display: grid;
-    grid-template-columns: max-content minmax(180px, 0.8fr) minmax(320px, 1.4fr);
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
     gap: 10px;
     max-width: 100%;
@@ -386,6 +403,7 @@ td {
     font-size: var(--fs-xs);
     font-weight: 600;
     white-space: nowrap;
+    justify-self: start;
 }
 
 .plugin-link-name {
@@ -471,7 +489,17 @@ td {
     font-weight: 600;
 }
 
+@supports not (grid-template-columns: subgrid) {
+    .plugin-link-row {
+        grid-template-columns: 7em minmax(180px, 0.8fr) minmax(320px, 1.4fr);
+    }
+}
+
 @media (max-width: 760px) {
+    .plugin-link-list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
     .plugin-link-row {
         align-items: stretch;
         grid-template-columns: 1fr;
@@ -1185,28 +1213,6 @@ td {
     color: var(--text-muted);
     font-size: var(--fs-xs);
     overflow-wrap: anywhere;
-}
-
-.plugin-manager-notice {
-    padding: 8px 10px;
-    border: 1px solid var(--info-border);
-    border-radius: var(--r-md);
-    background: var(--info-bg);
-    color: var(--info-text);
-    font-size: var(--fs-sm);
-    line-height: 1.5;
-}
-
-.plugin-manager-notice.is-warning {
-    border-color: var(--warning-border);
-    background: var(--warning-bg);
-    color: var(--warning-text);
-}
-
-.plugin-manager-notice.is-danger {
-    border-color: var(--danger-border);
-    background: var(--danger-bg);
-    color: var(--danger-text);
 }
 
 .plugin-manager-approval {
@@ -2376,7 +2382,6 @@ tr.row-pending td {
 .patchbay .rule-list .table-scroll { border: 0; border-radius: 0; }
 .patchbay .resource-table tbody tr td { background: transparent; }
 .patchbay .resource-table tbody tr:hover td { background: transparent; }
-.patchbay .table-meta-row { margin-top: 8px; }
 .patchbay .table-meta { font-size: var(--fs-xs); color: var(--ink-2); }
 .status-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .has-selection .status-chips { display: none; }
@@ -2469,4 +2474,189 @@ tr.row-pending td {
     .patchbay #pluginsTable td:nth-child(3) { text-align: right; }
     .patchbay .table-toolbar-main { flex-basis: 100%; }
     .status-chips { gap: 2px; }
+}
+
+/* Devices page (docs/DEVICES.md 7.5) */
+/* A quiet one-line hint in the theme's neutral colours; the small amber dot
+   carries the "not counting" state, the text stays readable body text. */
+/* Notices: a quiet line on the page's own ground. A dot carries the tone,
+   the text keeps the secondary ink in both themes, and a drawn cross puts
+   it away (the text stays the message alone). */
+.ui-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    box-sizing: border-box;
+    width: fit-content;
+    max-width: 100%;
+    padding: 4px 4px 4px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font-size: var(--fs-sm);
+    line-height: 1.5;
+}
+
+.ui-notice[hidden] {
+    display: none;
+}
+
+.ui-notice::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin-top: calc(0.75em + 2px - 3px);
+    border-radius: var(--r-pill);
+    background: var(--warn);
+}
+
+.ui-notice[data-tone="danger"]::before {
+    background: var(--danger);
+}
+
+.ui-notice[data-tone="info"]::before {
+    background: var(--line-strong);
+}
+
+.ui-notice-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+}
+
+.ui-notice-close {
+    position: relative;
+    flex: none;
+    box-sizing: border-box;
+    width: 24px;
+    height: 24px;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+}
+
+.ui-notice-close::before,
+.ui-notice-close::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: currentColor;
+}
+
+.ui-notice-close::before {
+    transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.ui-notice-close::after {
+    transform: translate(-50%, -50%) rotate(-45deg);
+}
+
+.ui-notice-close:hover {
+    background: var(--surface);
+    color: var(--ink);
+}
+
+.ui-notice-close:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
+
+.devices-notice {
+    margin: 0 0 16px;
+}
+
+.devices-kpis {
+    margin-bottom: 20px;
+}
+
+.device-cell {
+    min-width: 0;
+}
+
+.device-name {
+    display: block;
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.device-sub {
+    display: block;
+    color: var(--ink-3);
+    font-size: var(--fs-xs);
+}
+
+.device-addresses {
+    white-space: nowrap;
+}
+
+.device-more {
+    margin-left: 6px;
+    color: var(--ink-3);
+    font-size: var(--fs-xs);
+}
+
+.device-total span {
+    display: block;
+    white-space: nowrap;
+}
+
+.device-rate,
+.device-connections {
+    white-space: nowrap;
+}
+
+/* Device actions (docs/DEVICES.md 8.3) */
+.device-status {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.device-limit-dialog {
+    text-align: left;
+}
+
+.device-limit-dialog .device-limit-target {
+    margin-bottom: 14px;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+}
+
+.device-limit-field {
+    display: grid;
+    gap: 4px;
+    margin-bottom: 10px;
+    font-size: var(--fs-sm);
+    color: var(--ink-2);
+}
+
+.device-limit-dialog .device-limit-field input {
+    margin-bottom: 0;
+}
+
+.device-limit-dialog .device-limit-hint {
+    margin-bottom: 8px;
+    font-size: var(--fs-xs);
+}
+
+.device-limit-dialog .device-limit-error {
+    margin-bottom: 8px;
+    color: var(--danger-text, var(--text));
+    font-size: var(--fs-sm);
 }

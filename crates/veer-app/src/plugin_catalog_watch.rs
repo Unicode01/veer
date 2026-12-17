@@ -9,6 +9,10 @@
 //! last write end to close would wait for every child forked meanwhile
 //! (5b: the process keeper outlives a hot restart, and its inherited copy
 //! kept the old daemon's monitor loop from ending).
+//!
+//! Not in Go: the thread wakes the monitor after a change
+//! ([`PluginCatalogWatcher::set_waker`]), which then sleeps for as long as
+//! nothing else is due instead of passing every 2 s.
 
 pub use imp::{open_plugin_catalog_watcher, PluginCatalogWatcher};
 
@@ -53,6 +57,8 @@ mod imp {
         /// own timer until the watcher is opened again.
         broken: AtomicBool,
         paths: Mutex<HashMap<i32, String>>,
+        /// Called after a change was seen (the monitor's wake).
+        waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
 
     /// Go `pluginCatalogWatcher`.
@@ -78,6 +84,7 @@ mod imp {
             dirty: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             paths: Mutex::new(HashMap::new()),
+            waker: Mutex::new(None),
         });
         shared.add_tree(root)?;
         // Changes made before the watch existed were not seen: scan once.
@@ -136,6 +143,13 @@ mod imp {
             Ok(())
         }
 
+        fn wake(&self) {
+            let waker = self.waker.lock().clone();
+            if let Some(waker) = waker {
+                waker();
+            }
+        }
+
         /// Go `run`: reads events until the watcher closes.
         fn run(&self, stop: OwnedFd) {
             let mut buf = vec![MaybeUninit::<u8>::uninit(); 64 << 10];
@@ -147,6 +161,7 @@ mod imp {
                     Err(_) => {
                         self.broken.store(true, Ordering::SeqCst);
                         self.dirty.store(true, Ordering::SeqCst);
+                        self.wake();
                         return;
                     }
                 }
@@ -167,9 +182,13 @@ mod imp {
                         Err(_) => {
                             self.broken.store(true, Ordering::SeqCst);
                             self.dirty.store(true, Ordering::SeqCst);
+                            self.wake();
                             return;
                         }
                     }
+                }
+                if self.dirty.load(Ordering::SeqCst) {
+                    self.wake();
                 }
             }
         }
@@ -207,6 +226,11 @@ mod imp {
         /// Go `healthy`: whether every change under root is still seen.
         pub fn healthy(&self) -> bool {
             !self.shared.broken.load(Ordering::SeqCst)
+        }
+
+        /// Not in Go: `waker` is called after each batch of changes.
+        pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+            *self.shared.waker.lock() = Some(waker);
         }
 
         /// The inode of the wake pipe while the watch is open (tests look
@@ -263,6 +287,8 @@ mod imp {
         pub fn healthy(&self) -> bool {
             false
         }
+
+        pub fn set_waker(&self, _waker: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
         pub fn close(&self) {}
     }

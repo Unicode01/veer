@@ -245,7 +245,8 @@ fn reconcile_and_remove_state() {
         assert!(ra.managed);
         assert_eq!(ra.prefixes, ["2001:db8:0:1::/64"]);
         assert_eq!(ra.routes, ["2001:db8::/64"]);
-        assert_eq!(ra.dns_servers, ["2001:4860:4860::8844", "2001:4860:4860::8888"]);
+        // Deduplicated, in the order the plans give them.
+        assert_eq!(ra.dns_servers, ["2001:4860:4860::8888", "2001:4860:4860::8844"]);
         assert_eq!(c.ensure_dhcpv6.len(), 1);
         assert_eq!(c.ensure_dhcpv6[0].addresses, ["2001:db8::10"]);
     }

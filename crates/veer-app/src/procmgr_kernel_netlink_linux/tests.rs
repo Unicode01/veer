@@ -129,6 +129,7 @@ fn fake_kernel_netlink_subscriptions(links: Vec<mpsc::Receiver<LinkUpdate>>) -> 
         addr: Box::new(|_| None),
         neigh: Box::new(|_| None),
         route: Box::new(|_| None),
+        qdisc: Box::new(|_| None),
     };
     (subscriptions, calls)
 }
@@ -187,7 +188,7 @@ fn kernel_netlink_monitor_does_not_resubscribe_when_stopping() {
 
 #[test]
 fn kernel_netlink_monitor_without_subscriptions_returns() {
-    let subscriptions = KernelNetlinkSubscriptions { link: Box::new(|_| None), addr: Box::new(|_| None), neigh: Box::new(|_| None), route: Box::new(|_| None) };
+    let subscriptions = KernelNetlinkSubscriptions { link: Box::new(|_| None), addr: Box::new(|_| None), neigh: Box::new(|_| None), route: Box::new(|_| None), qdisc: Box::new(|_| None) };
     let pm = Arc::new(ProcessManager::bare());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), pm.clone().run_kernel_netlink_monitor_with(Arc::new(Latch::new()), subscriptions)).await }).unwrap();
@@ -360,4 +361,28 @@ exports.onEvent = function (ctx) { if (ctx.event.payload.operation !== 'resync')
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), task).await }).expect("netlink monitor did not stop").unwrap();
     let _ = netlink::route_del(&route);
     let _ = rt.close_runtime();
+}
+
+/// IPv6 default routes of any table but local and the egress targets'
+/// own refresh the targets' next hops; nothing else does.
+#[test]
+fn ipv6_default_routes_concern_the_egress_targets() {
+    use std::net::{IpAddr, Ipv6Addr};
+    use veer_sys::goip::IpNet;
+    use veer_sys::netlink::route::RT_TABLE_LOCAL;
+
+    let update = |family: i32, dst: Option<IpNet>, table: i32| RouteUpdate {
+        ty: RTM_NEWROUTE,
+        nl_flags: 0,
+        route: Route { family, dst, table, ..Default::default() },
+    };
+    let v6_default = Some(IpNet::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+    let v6_prefix = Some(IpNet::new("2001:db8::".parse().unwrap(), 64));
+    assert!(route_update_concerns_egress_targets_v6(&update(AF_INET6, None, 254)));
+    assert!(route_update_concerns_egress_targets_v6(&update(AF_INET6, v6_default, 12001)));
+    assert!(!route_update_concerns_egress_targets_v6(&update(AF_INET6, v6_prefix, 254)));
+    assert!(!route_update_concerns_egress_targets_v6(&update(AF_INET, None, 254)));
+    assert!(!route_update_concerns_egress_targets_v6(&update(AF_INET6, None, RT_TABLE_LOCAL)));
+    let target_table = crate::dataplane_policy::egress_target_ipv6_table(2) as i32;
+    assert!(!route_update_concerns_egress_targets_v6(&update(AF_INET6, None, target_table)));
 }

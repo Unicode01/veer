@@ -311,7 +311,7 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
     for permission in permissions.iter() {
         if !valid_plugin_control_permission(permission) {
             return Err(anyhow!(
-                "permission {} must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker",
+                "permission {} must be one of blob, crypto, ebpf.load, ebpf.map_read, ebpf.map_write, event, exec, files, hook.attach, kv, metrics, net.admin, net.dns, net.http, net.l2, net.namespace, net.tcp, net.tuntap, net.udp, operation, plugin.action, plugin.event, plugin.register, plugin.resource, resource, secret, timer, ui, worker",
                 quote(permission)
             ));
         }
@@ -335,17 +335,22 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
             return Err(anyhow!("event_access requires event and worker permissions"));
         }
     }
+    crate::plugin_file_store::normalize_plugin_file_areas(&mut control.files).map_err(|err| wrap("files", err))?;
+    if !control.files.is_empty() && !has("files") {
+        return Err(anyhow!("files requires files permission"));
+    }
     normalize_plugin_net_access(&mut control.net_access).map_err(|err| wrap("net_access", err))?;
     control.namespace_access = normalize_plugin_namespace_patterns(&control.namespace_access).map_err(|err| wrap("namespace_access", err))?;
     let has_net_admin = has("net.admin");
     let has_net_dns = has("net.dns");
     let has_net_http = has("net.http");
+    let has_net_icmp = has("net.icmp");
     let has_net_l2 = has("net.l2");
     let has_net_tcp = has("net.tcp");
     let has_net_udp = has("net.udp");
     let has_net_namespace = has("net.namespace");
     let has_net_tuntap = has("net.tuntap");
-    if (has_net_admin || has_net_dns || has_net_http || has_net_l2 || has_net_tcp || has_net_udp || has_net_tuntap) && control.net_access.is_empty() {
+    if (has_net_admin || has_net_dns || has_net_http || has_net_icmp || has_net_l2 || has_net_tcp || has_net_udp || has_net_tuntap) && control.net_access.is_empty() {
         return Err(anyhow!("net_access is required when a network data or administration permission is declared"));
     }
     if (has_net_namespace || has_net_tuntap) && control.namespace_access.is_empty() {
@@ -359,6 +364,7 @@ pub fn normalize_plugin_control(control: &mut PluginControl) -> Result<()> {
             let needed = match operation.as_str() {
                 "dns" => Some((has_net_dns, "net.dns")),
                 "http" => Some((has_net_http, "net.http")),
+                "icmp" => Some((has_net_icmp, "net.icmp")),
                 "l2" => Some((has_net_l2, "net.l2")),
                 "udp" => Some((has_net_udp, "net.udp")),
                 "tcp" => Some((has_net_tcp, "net.tcp")),
@@ -594,14 +600,18 @@ pub fn normalize_plugin_net_access(access: &mut GoSlice<PluginNetAccess>) -> Res
         item.remote_cidrs = normalize_plugin_remote_cidrs(&item.remote_cidrs).map_err(|err| wrap(format!("[{i}].remote_cidrs"), err))?;
         item.remote_ports = normalize_plugin_remote_ports(&item.remote_ports).map_err(|err| wrap(format!("[{i}].remote_ports"), err))?;
         if !item.remote_hosts.is_empty() {
-            if let Some(operation) = item.operations.iter().find(|op| *op == "tcp" || *op == "udp") {
+            if let Some(operation) = item.operations.iter().find(|op| *op == "tcp" || *op == "udp" || *op == "icmp") {
                 return Err(anyhow!("[{i}].remote_hosts cannot scope {operation} because the raw socket API requires IP addresses"));
             }
+        }
+        // ICMP has no ports: an entry with ports would never allow a probe.
+        if !item.remote_ports.is_empty() && item.operations.iter().any(|op| op == "icmp") {
+            return Err(anyhow!("[{i}].remote_ports cannot scope icmp, which has no ports; put icmp in an entry of its own"));
         }
         if (!item.remote_hosts.is_empty() || !item.remote_cidrs.is_empty() || !item.remote_ports.is_empty())
             && !plugin_net_operations_contain_remote_endpoint(&item.operations)
         {
-            return Err(anyhow!("[{i}]: remote endpoint scope requires dns, http, tcp, or udp operation"));
+            return Err(anyhow!("[{i}]: remote endpoint scope requires dns, http, icmp, tcp, or udp operation"));
         }
         let key = json::marshal_string(&*item).unwrap_or_default();
         if !seen.insert(key) {
@@ -739,7 +749,7 @@ pub fn normalize_plugin_remote_ports(values: &[i64]) -> Result<GoSlice<i64>> {
 
 /// Go `pluginNetOperationsContainRemoteEndpoint`.
 pub fn plugin_net_operations_contain_remote_endpoint(operations: &[String]) -> bool {
-    operations.iter().any(|op| matches!(op.as_str(), "dns" | "http" | "tcp" | "udp"))
+    operations.iter().any(|op| matches!(op.as_str(), "dns" | "http" | "icmp" | "tcp" | "udp"))
 }
 
 /// Go `normalizePluginInterfacePatterns`.
@@ -785,7 +795,7 @@ pub fn normalize_plugin_net_operations(values: &[String]) -> Result<GoSlice<Stri
         }
         if !valid_plugin_net_operation(&value) {
             return Err(anyhow!(
-                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp",
+                "operation {} must be one of addr.write, bridge.fdb.read, dns, http, icmp, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp",
                 quote(&value)
             ));
         }
@@ -870,6 +880,10 @@ pub fn normalize_plugin_resource_methods_explicit(values: &[String], label: &str
     Ok(GoSlice::from_vec(out))
 }
 
+/// An action's `read_only`: the plugin runs it in read-only mode with the
+/// flag set (not in Go).
+pub const PLUGIN_ACTION_READ_ONLY_PLUGIN: &str = "plugin";
+
 /// Go `normalizePluginAction`.
 pub fn normalize_plugin_action(action: &mut PluginAction) -> Result<()> {
     action.id = trim_lower(&action.id);
@@ -883,6 +897,13 @@ pub fn normalize_plugin_action(action: &mut PluginAction) -> Result<()> {
     }
     if !valid_plugin_action_runtime_update(&action.runtime_update) {
         return Err(anyhow!("runtime_update must be one of none, plugin_reconcile, runtime_apply, runtime_query"));
+    }
+    action.read_only = trim_lower(&action.read_only);
+    match action.read_only.as_str() {
+        "" => {}
+        PLUGIN_ACTION_READ_ONLY_PLUGIN if action.runtime_update == "runtime_apply" => {}
+        PLUGIN_ACTION_READ_ONLY_PLUGIN => return Err(anyhow!("read_only \"plugin\" requires runtime_update runtime_apply (a runtime query always runs)")),
+        _ => return Err(anyhow!("read_only must be empty or \"plugin\"")),
     }
     if action.max_payload_bytes <= 0 {
         action.max_payload_bytes = PLUGIN_ACTION_DEFAULT_MAX_PAYLOAD_BYTES;
@@ -1214,6 +1235,23 @@ pub fn normalize_plugin_hook(hook: &mut PluginHook) -> Result<()> {
         return Err(anyhow!("policy is only available to tc hooks"));
     }
     hook.policy = policy;
+    hook.flow_cache = trim_lower(&hook.flow_cache);
+    if !hook.flow_cache.is_empty() {
+        if hook.flow_cache != PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS {
+            return Err(anyhow!("flow_cache {} must be {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}", quote(&hook.flow_cache)));
+        }
+        if hook.engine != KERNEL_ENGINE_TC {
+            return Err(anyhow!("flow_cache is only available to tc hooks"));
+        }
+        if hook.policy.iter().any(|item| item == PLUGIN_HOOK_POLICY_ACCOUNTING) {
+            return Err(anyhow!("flow_cache {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}: a new_flows hook does not see every packet, it cannot account"));
+        }
+        if !hook.packet_metadata.is_empty() {
+            return Err(anyhow!(
+                "flow_cache {PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS}: a new_flows hook cannot bind packet_metadata, the packets the flow cache serves never get it"
+            ));
+        }
+    }
     hook.interfaces = normalize_plugin_interface_names(&hook.interfaces)?;
     if hook.binding_required && hook.engine != KERNEL_ENGINE_TC && hook.engine != KERNEL_ENGINE_XDP {
         return Err(anyhow!("binding_required is only available to tc/xdp hooks"));
@@ -1262,6 +1300,10 @@ pub fn normalize_plugin_netfilter_placement(hook: &mut PluginHook) -> Result<()>
 pub const PLUGIN_HOOK_POLICY_EGRESS: &str = "egress";
 /// A TC hook's policy declaration: it counts the packet in an accounting group.
 pub const PLUGIN_HOOK_POLICY_ACCOUNTING: &str = "accounting";
+/// A TC hook's flow cache declaration: the hook needs only the packets the
+/// flow cache does not serve (new flows, TCP SYN/FIN/RST, about one packet
+/// per second of an established flow), so it does not keep the cache off.
+pub const PLUGIN_HOOK_FLOW_CACHE_NEW_FLOWS: &str = "new_flows";
 
 /// Go `normalizePluginPacketMetadataBindings`.
 pub fn normalize_plugin_packet_metadata_bindings(values: &[PluginPacketMetadataBinding]) -> Result<GoSlice<PluginPacketMetadataBinding>> {
@@ -1561,17 +1603,20 @@ pub fn valid_plugin_control_permission(value: &str) -> bool {
             | "crypto"
             | "dataplane.accounting_read"
             | "dataplane.flow_evict"
+            | "devices.read"
             | "ebpf.load"
             | "ebpf.map_read"
             | "ebpf.map_write"
             | "event"
             | "exec"
+            | "files"
             | "hook.attach"
             | "kv"
             | "metrics"
             | "net.admin"
             | "net.dns"
             | "net.http"
+            | "net.icmp"
             | "net.l2"
             | "net.namespace"
             | "net.tcp"
@@ -1611,6 +1656,7 @@ pub fn valid_plugin_net_operation(value: &str) -> bool {
             | "bridge.fdb.read"
             | "dns"
             | "http"
+            | "icmp"
             | "l2"
             | "link.create"
             | "link.delete"
@@ -1620,6 +1666,8 @@ pub fn valid_plugin_net_operation(value: &str) -> bool {
             | "link.state"
             | "neigh.read"
             | "neigh.write"
+            | "qdisc.read"
+            | "qdisc.write"
             | "route.write"
             | "rule.write"
             | "tcp"

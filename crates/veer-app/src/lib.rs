@@ -7,9 +7,13 @@
 pub mod model;
 
 pub mod api;
+pub mod api_cli;
 pub mod api_enabled;
 pub mod api_listener;
+pub mod api_local;
 pub mod api_plugin_install_policy;
+pub mod api_read_only;
+pub mod api_read_only_watch;
 pub mod api_pprof;
 pub mod api_request;
 pub mod api_tls;
@@ -20,6 +24,12 @@ pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;
 pub mod dataplane_policy;
+pub mod device_inventory;
+#[cfg(target_os = "linux")]
+pub mod device_inventory_linux;
+pub mod device_table;
+#[cfg(target_os = "linux")]
+pub mod device_table_linux;
 pub mod effective_network_plan;
 pub mod egress_nat;
 pub mod db;
@@ -42,9 +52,12 @@ pub mod kernel_bridge_neighbor_keepalive_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_bridge_path_hold_linux;
 pub mod kernel_capacity;
+pub mod kernel_memory;
+pub mod kernel_module_autobuild;
 pub mod kernel_module_cli;
 #[cfg(not(all(target_os = "linux", feature = "veer_kfuncs")))]
 pub mod kernel_module_disabled;
+pub mod kernel_module_dkms;
 pub mod kernel_module_install;
 #[cfg(all(target_os = "linux", feature = "veer_kfuncs"))]
 pub mod kernel_module_linux;
@@ -53,6 +66,8 @@ pub mod kernel_module_status;
 pub mod kernel_dualstack_maps_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_egress_nat_redirect_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_egress_route_v6_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_flow_purge_retry_linux;
 #[cfg(target_os = "linux")]
@@ -72,7 +87,11 @@ pub mod kernel_local_nets_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_map_abi_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_memory_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
+#[cfg(target_os = "linux")]
+pub mod kernel_nptv6_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_prepared_rule;
 pub mod kernel_rule_id;
@@ -124,6 +143,8 @@ pub mod kernel_runtime_xdp_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_runtime_xdp_route_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_tc_bridge_ports_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_tc_clock_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tc_egress_nat_new_linux;
@@ -146,6 +167,7 @@ pub mod managed_network_runtime_linux;
 pub mod managed_network_support;
 pub mod management_token;
 pub mod network_inventory_stability;
+pub mod nptv6;
 pub mod panel_relay;
 pub mod plugin_action_schema;
 pub mod plugin_assets;
@@ -154,16 +176,21 @@ pub mod plugin_catalog_cache;
 pub mod plugin_catalog_watch;
 pub mod plugin_compatibility;
 pub mod plugin_control;
+pub mod plugin_file_store;
 pub mod plugin_control_attachments;
 pub mod plugin_control_blob_api;
+pub mod plugin_control_files_api;
 pub mod plugin_control_exec;
 pub mod plugin_control_client;
 pub mod plugin_control_client_api;
 pub mod plugin_control_clock;
+pub mod plugin_control_worker_local;
 pub mod plugin_control_dataplane_policy;
+pub mod plugin_control_devices;
 pub mod plugin_control_ebpf_transaction;
 pub mod plugin_control_events;
 pub mod plugin_control_health;
+pub mod plugin_control_icmp;
 pub mod plugin_control_l2;
 #[cfg(target_os = "linux")]
 pub mod plugin_control_l2_linux;
@@ -183,6 +210,7 @@ pub mod plugin_control_net_locks;
 pub mod plugin_control_net_offloads_linux;
 #[cfg(not(target_os = "linux"))]
 pub mod plugin_control_net_other;
+pub mod plugin_control_net_qdisc;
 pub mod plugin_control_net_scope;
 pub mod plugin_control_netns;
 #[cfg(target_os = "linux")]
@@ -236,6 +264,11 @@ pub(crate) mod dataplane_perf_test_support;
 /// dataplane tests (group 4e).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod core_dataplane_test_support;
+/// Root tests of `kernel_ipv6_maps` (the IPv6 maps on demand).
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_ipv6_maps_root_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_map_growth_root_tests;
 /// The firewall plugin program tests: BPF_PROG_TEST_RUN against
 /// plugins/firewall's firewall.o (group 4f).
 #[cfg(all(test, target_os = "linux"))]

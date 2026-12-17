@@ -264,6 +264,11 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
+    let (handled, result) = crate::api_cli::run_api_cli(rest, &mut stdout, &mut stderr);
+    if handled {
+        exit_on_veer_cli_error(&rest[0], result);
+        return;
+    }
     let clis: [(&str, Cli); 5] = [
         ("plugin", crate::plugin_package_cli::run_plugin_package_cli),
         ("kfuncs", crate::kernel_module_cli::run_kernel_helper_cli),
@@ -390,6 +395,9 @@ pub fn run_daemon(config_path: &str) {
         Err(err) => log::fatalf!("init process manager: {err:#}"),
     };
     log_startup_phase("init process manager", &phase_started_at, &startup_started_at);
+    // Before plugins start: they read it in plugin.host() (the API, which
+    // starts later, shares it; its file is in the install directory).
+    pm.set_read_only_mode(crate::api_read_only::ReadOnlyMode::in_dir("."));
 
     log::printf!("startup: beginning initial dataplane reconcile");
     phase_started_at = GoTime::now();
@@ -411,6 +419,9 @@ pub fn run_daemon(config_path: &str) {
     };
     log_startup_phase("start api", &phase_started_at, &startup_started_at);
     pm.set_ready(true);
+    // After a kernel upgrade: build the optional module in the background
+    // and hot-restart to load it (docs/KERNEL.md).
+    crate::kernel_module_autobuild::start_after_ready();
 
     runtime.block_on(wait_for_shutdown_signal());
 
@@ -429,6 +440,11 @@ pub fn run_daemon(config_path: &str) {
     let _ = db.close();
     drop(_context);
     runtime.shutdown_background();
+    if crate::kernel_module_autobuild::restart_requested() {
+        let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
+        log::printf!("exiting with status {code}: the service manager starts Veer again, which loads the module");
+        std::process::exit(code);
+    }
 }
 
 #[cfg(target_os = "linux")]

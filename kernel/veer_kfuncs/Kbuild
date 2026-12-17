@@ -1,2 +1,13 @@
 obj-m += veer_kfuncs.o
 ccflags-y += -Werror
+# dev_fill_forward_path() takes a struct net_device_path_ctx, and a path
+# holds references dev_fill_forward_path_release() drops, since Linux 7.3;
+# distribution kernels backport it (Ubuntu's 7.0), so read the header (a
+# parenthesis in the pattern would end make's function call: `.` stands in).
+veer_netdevice_h := $(srctree)/include/linux/netdevice.h
+ifneq ($(shell grep -s 'dev_fill_forward_path.struct net_device_path_ctx' $(veer_netdevice_h)),)
+ccflags-y += -DVEER_FWD_PATH_CTX
+endif
+ifneq ($(shell grep -s 'dev_fill_forward_path_release' $(veer_netdevice_h)),)
+ccflags-y += -DVEER_FWD_PATH_RELEASE
+endif

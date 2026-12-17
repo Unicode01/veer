@@ -350,6 +350,7 @@ fn run_case(case: &GoValue) -> CaseResult {
                 headers,
                 body: unhex(&string(r, "body")),
                 final_url: string(r, "final_url"),
+                ..Default::default()
             };
             result.json = String::from_utf8(json::marshal(&plugin_control_http_response_object(&response)).unwrap()).unwrap();
         }
@@ -371,7 +372,7 @@ fn run_case(case: &GoValue) -> CaseResult {
                     .collect(),
                 _ => Vec::new(),
             };
-            let sorted = sorted_plugin_control_dns_records(PluginControlDNSResponse { name: "n".into(), record_type: string(case, "type"), records });
+            let sorted = sorted_plugin_control_dns_records(PluginControlDNSResponse { name: "n".into(), record_type: string(case, "type"), records, ..Default::default() });
             result.json = String::from_utf8(json::marshal(&GoValue::Array(sorted.records)).unwrap()).unwrap();
         }
         "dns_response" => {

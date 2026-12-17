@@ -131,7 +131,7 @@ runtime feature list, *not* `available_features`, `plugin_compatibility.go:333-3
 | `resource_access` | `[{plugin, resource, methods[]}]`; requires `plugin.resource`; methods from `list,get,create,update,delete`; unique per plugin/resource (`plugin_manifest.go:358-424`) |
 | `action_access` | `[{plugin, actions[]}]`; requires `plugin.action` |
 | `event_access` | `[{plugin, topic_prefixes[]}]`, max 64 entries / 256 prefixes; requires `plugin.event` **and** `event` **and** `worker`; each prefix must be `plugin.<that plugin>` or a child; `plugin.lifecycle` reserved (`plugin_manifest.go:489-541`) |
-| `net_access` | `[{interfaces[], operations[], remote_hosts[], remote_cidrs[], remote_ports[]}]`, max 128 entries, 256 items per scope list (`plugin_manifest.go:543-700`). Operations: `addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, route.write, rule.write, tcp, tuntap, udp`. `dns/http/l2/udp/tcp/tuntap` each need the matching `net.*` permission, all others need `net.admin`. Any of `net.admin, net.dns, net.http, net.l2, net.tcp, net.udp, net.tuntap` requires a non-empty `net_access`. `remote_hosts` cannot scope `tcp`/`udp`; remote scopes need one of `dns,http,tcp,udp`. Interface patterns: `*` wildcards, no `/ \ space`, ≤64 bytes, ≤15 bytes without `*`. Entries are sorted by their `json.Marshal` text (`plugin_manifest.go:592-598`) |
+| `net_access` | `[{interfaces[], operations[], remote_hosts[], remote_cidrs[], remote_ports[]}]`, max 128 entries, 256 items per scope list (`plugin_manifest.go:543-700`). Operations: `addr.write, bridge.fdb.read, dns, http, l2, link.create, link.delete, link.master, link.offload, link.read, link.state, neigh.read, neigh.write, qdisc.read, qdisc.write, route.write, rule.write, tcp, tuntap, udp`. `dns/http/l2/udp/tcp/tuntap` each need the matching `net.*` permission, all others need `net.admin`. Any of `net.admin, net.dns, net.http, net.l2, net.tcp, net.udp, net.tuntap` requires a non-empty `net_access`. `remote_hosts` cannot scope `tcp`/`udp`; remote scopes need one of `dns,http,tcp,udp`. Interface patterns: `*` wildcards, no `/ \ space`, ≤64 bytes, ≤15 bytes without `*`. Entries are sorted by their `json.Marshal` text (`plugin_manifest.go:592-598`) |
 | `namespace_access` | patterns (`[a-z0-9_.-]` plus `*`, ≤63 bytes); required by and only allowed with `net.namespace`/`net.tuntap` (`plugin_manifest.go:265-270,317-356`) |
 | `library` | map triple -> `{path, sha256?}`; triples `x86_64-linux-gnu, x86_64-linux-musl, aarch64-linux-gnu, aarch64-linux-musl` (`plugin_native_manifest.go:30-37,139-158`) |
 | `worker` | `shared` (default) \| `dedicated` \| group name matching the plugin ID pattern (`plugin_native_manifest.go:160-166`) |
@@ -739,7 +739,8 @@ Host-owned, in memory only (lost on daemon restart; plugins re-arm in
 * `plugin_owned_resources(resource_type, resource_key, plugin_id,
   metadata_json)`; types `net.link, net.link.state, net.link.offload,
   net.addr, net.route, net.rule, net.neigh, net.tuntap, net.namespace`
-  (`plugin_resource_ownership.go:16-26,1597-1606`).
+  (`plugin_resource_ownership.go:16-26,1597-1606`); Rust adds
+  `net.link.qdisc` (`net.qdisc.replace`, not in Go).
 * Persisted keys (must be reproduced exactly): scoped key = `<ns>/<key>`
   unless ns is `host` (`:138-145`); route `dst|table|metric` (table 0 ->
   254), rule `family|priority|table|src|dst|mark|mask|has_mask|iif|oif|invert`,

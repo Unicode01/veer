@@ -679,6 +679,13 @@ pub struct ProcessManager {
     pub plugin_runtime: OnceLock<Arc<dyn PluginDataplaneRuntime>>,
     pub plugin_catalog_cache: PluginCatalogCache,
     pub plugin_mutation_gate: PluginMutationGate,
+    /// The terminal table (crate::device_table); None in bare managers.
+    pub device_table: Option<crate::device_table::DeviceTable>,
+    /// The last kernel memory view (crate::kernel_memory); locks itself.
+    pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
+    /// The device inventory's LAN interfaces and probe pacing
+    /// (crate::device_inventory); locks itself.
+    pub device_inventory: crate::device_inventory::DeviceInventoryState,
 
     /// Go `mu` and everything it guarded.
     pub state: Mutex<PmState>,
@@ -711,6 +718,9 @@ pub struct ProcessManager {
     /// it instead of reloading in place.
     pub managed_runtime_reload_loop: AtomicBool,
     pub redistribute_wake: Notify,
+    /// Brings the monitor's next pass forward (not in Go: its loop sleeps
+    /// until something is due).
+    pub monitor_wake: Arc<crate::procmgr_monitor::MonitorWake>,
     /// Go `shutdownCh`.
     pub shutdown: Latch,
     pub monitor_done: Latch,
@@ -742,6 +752,9 @@ impl ProcessManager {
             plugin_runtime: OnceLock::new(),
             plugin_catalog_cache: PluginCatalogCache::default(),
             plugin_mutation_gate: PluginMutationGate::default(),
+            device_table: None,
+            kernel_memory: Default::default(),
+            device_inventory: Default::default(),
             state: Mutex::new(PmState::default()),
             redistribute_mu: Mutex::new(()),
             dataplane_reconcile_mu: Mutex::new(()),
@@ -755,6 +768,7 @@ impl ProcessManager {
             managed_runtime_reload_wake: Notify::new(),
             managed_runtime_reload_loop: AtomicBool::new(false),
             redistribute_wake: Notify::new(),
+            monitor_wake: Arc::default(),
             shutdown: Latch::new(),
             monitor_done: Latch::new(),
             managed_runtime_reload_done: Latch::new(),
@@ -766,6 +780,19 @@ impl ProcessManager {
     /// The plugin control runtime, once set (Go's nil check).
     pub fn plugin_control_runtime(&self) -> Option<&Arc<dyn PluginControlRuntime>> {
         self.plugin_control_runtime.get()
+    }
+
+    /// Not in Go: hands the daemon's read-only mode to the plugin runtime
+    /// (`plugin.host()` and `readonly.changed`); nothing without plugins.
+    pub fn set_read_only_mode(&self, mode: Arc<crate::api_read_only::ReadOnlyMode>) {
+        if let Some(rt) = self.plugin_control_runtime().and_then(|runtime| runtime.as_plugin_control_manager()) {
+            rt.set_read_only_mode(mode);
+        }
+    }
+
+    /// The read-only mode [`Self::set_read_only_mode`] handed over.
+    pub fn read_only_mode(&self) -> Option<Arc<crate::api_read_only::ReadOnlyMode>> {
+        self.plugin_control_runtime().and_then(|runtime| runtime.as_plugin_control_manager()).and_then(|rt| rt.read_only_mode())
     }
 
     /// The plugin dataplane runtime, once set (Go's nil check).
@@ -819,10 +846,15 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         managed_network_runtime: new_managed_network_runtime(),
         ipv6_runtime: new_ipv6_assignment_runtime(),
         kernel_runtime: new_kernel_rule_runtime(&cfg),
+        device_table: Some(crate::device_table::new_device_table(&cfg, Some(db.clone()))),
         listener: Mutex::new(Some(ln)),
         ..ProcessManager::bare()
     });
     pm.state.lock().kernel_stats.kernel_stats_snapshot = empty_kernel_rule_stats_snapshot();
+    pm.install_device_table_hook();
+    // Before anything reconciles the managed networks: each DHCPv4 server
+    // has its saved leases before it answers anything.
+    pm.restore_dhcpv4_leases();
 
     // Before the control runtime, which prepares the plugin cgroups: the
     // handed-over workers are in there.

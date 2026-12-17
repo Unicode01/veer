@@ -58,6 +58,15 @@ impl ProcessManager {
     /// retry) or the prepared generation. Blocks.
     pub fn run_dataplane_reconcile(&self, generation: u64) {
         let _serial = self.dataplane_reconcile_mu.lock();
+        // Workers, fallbacks and the inventory it leaves may want the
+        // monitor's 2 s pass, which an idle monitor would only find later.
+        struct WakeMonitor<'a>(&'a ProcessManager);
+        impl Drop for WakeMonitor<'_> {
+            fn drop(&mut self) {
+                self.0.wake_monitor();
+            }
+        }
+        let _wake = WakeMonitor(self);
         let generation = if generation == 0 {
             self.begin_dataplane_reconcile()
         } else {
@@ -378,6 +387,17 @@ impl ProcessManager {
             engines.insert(id, merged);
         }
 
+        // The LAN interfaces of the terminal table and the device inventory:
+        // the parents of the egress NAT entries the kernel runtime took.
+        let device_lan: Vec<String> = {
+            let names: std::collections::BTreeSet<String> = egress_nats
+                .iter()
+                .filter(|item| kernel_applied_egress_nats.contains_key(&item.id))
+                .map(|item| crate::config::go_trim_space(&item.parent_interface).to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            names.into_iter().collect()
+        };
         {
             let mut st = self.state.lock();
             if generation != st.reconcile.desired_generation || st.shutting_down {
@@ -417,6 +437,9 @@ impl ProcessManager {
             let failures = sync_kernel_netlink_owner_retry_failures(&st.kernel_netlink.kernel_netlink_owner_retry_failures, &rule_plans, &range_plans, &egress_nat_plans);
             st.kernel_netlink.kernel_netlink_owner_retry_failures = failures;
         }
+
+        self.device_inventory.set_egress_lan(&device_lan);
+        self.sync_device_table(&device_lan);
 
         let (enabled_rules, enabled_ranges, mut rule_assignments, mut range_assignments) =
             build_userspace_assignments(&rules, &ranges, &rule_plans, &range_plans, cfg.max_workers);
@@ -550,6 +573,7 @@ impl ProcessManager {
             st.shutting_down = true;
         }
         self.shutdown.close();
+        self.wake_monitor();
     }
 }
 

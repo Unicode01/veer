@@ -179,6 +179,145 @@ fn declarative_only_plugins_have_no_handlers() {
     rt.close_runtime().unwrap();
 }
 
+/// Only a dedicated worker that the host did not retire brings its plugins
+/// back by itself.
+#[test]
+fn only_an_unrequested_exit_of_a_dedicated_worker_restarts_its_plugins() {
+    use crate::plugin_native_instance::plugin_native_exit_restarts_plugins;
+    assert!(plugin_native_exit_restarts_plugins("dedicated:dns_core", false));
+    assert!(!plugin_native_exit_restarts_plugins("dedicated:dns_core", true));
+    assert!(!plugin_native_exit_restarts_plugins("shared", false));
+    assert!(!plugin_native_exit_restarts_plugins("group:net", false));
+}
+
+/// Worker exits that follow one another within two minutes are restarted
+/// after waits that double up to 30 s; after a quiet time the wait is the
+/// shortest again.
+#[test]
+fn restart_waits_grow_while_worker_exits_follow_one_another() {
+    let native = PluginControlVmNative::default();
+    let mut now = Instant::now();
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        waits.push(native.restart_wait_after_exit(now).as_millis());
+        // Each exit comes after the wait and a plugin that lived for a while.
+        now += Duration::from_secs(90);
+    }
+    assert_eq!(waits, [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+    now += PLUGIN_NATIVE_EXIT_STREAK;
+    assert_eq!(native.restart_wait_after_exit(now), Duration::from_millis(250));
+    assert_eq!(native.restart_wait_after_exit(now + Duration::from_secs(1)), Duration::from_millis(500));
+}
+
+/// A plugin for the restart thread (a JS one, so the test runs anywhere):
+/// its reconcile counts its runs in kv key `runs` and fails on purpose when
+/// `fail` is true. Returns the runtime with the plugin reconciled once.
+struct RestartedPlugin {
+    rt: Arc<PluginControlManager>,
+    db: crate::plugin_control_runtime::test_support::TestDb,
+    _dir: TempDir,
+}
+
+impl RestartedPlugin {
+    fn new(fail: bool) -> RestartedPlugin {
+        use crate::plugin_control_runtime::test_support::{new_test_runtime, write_plugin_control_script, write_test_plugin};
+        let dir = TempDir::new();
+        write_test_plugin(
+            &dir.0,
+            "restarted",
+            r#"{
+  "api_version": "v1",
+  "id": "restarted",
+  "name": "Restarted",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [{"id": "apply", "runtime_update": "runtime_apply"}],
+  "control": {"main": "control.js", "permissions": ["kv"]}
+}"#,
+        );
+        write_plugin_control_script(
+            &dir.0,
+            "restarted",
+            &format!("var runs = 0;\nexports.onReconcile = function () {{\n  runs++;\n  kv.set('runs', runs);\n  if ({fail}) throw new Error('reconcile failed on purpose');\n}};\n"),
+        );
+        let cfg = cfg_for(&dir);
+        let db = open_test_db();
+        let rt = new_test_runtime(&db, &cfg);
+        rt.reconcile_catalog(&crate::plugin_runtime::load_plugin_catalog(Some(&cfg)));
+        let plugin = RestartedPlugin { rt, db, _dir: dir };
+        if !fail {
+            assert_eq!(plugin.runs(), 1, "the activation reconcile did not run");
+        }
+        plugin
+    }
+
+    fn runs(&self) -> u64 {
+        crate::plugin_control_runtime::test_support::kv_data(&self.db, "restarted", "runs").and_then(|runs| runs.parse().ok()).unwrap_or(0)
+    }
+
+    fn vm(&self) -> Arc<PluginControlVM> {
+        self.rt.mu.lock().control_vms.as_ref().and_then(|vms| vms.get("restarted")).cloned().expect("the plugin has a control VM")
+    }
+}
+
+impl Drop for RestartedPlugin {
+    fn drop(&mut self) {
+        let _ = self.rt.close_runtime();
+    }
+}
+
+/// After its worker exited the plugin's reconcile runs again once the
+/// restart backoff (250 ms after one failure) passed, once however many
+/// exits are reported while the restart runs; the exit is the plugin's
+/// last error.
+#[test]
+fn a_restart_after_a_worker_exit_runs_the_reconcile_once_after_the_backoff() {
+    let plugin = RestartedPlugin::new(false);
+    let vm = plugin.vm();
+    let started = Instant::now();
+    restart_plugin_after_worker_exit(&vm, "plugin process exited: worker gone");
+    restart_plugin_after_worker_exit(&vm, "plugin process exited: worker gone again");
+    crate::plugin_control_runtime::test_support::wait_until("the reconcile after the restart", Duration::from_secs(5), || plugin.runs() >= 2);
+    assert!(started.elapsed() >= Duration::from_millis(200), "reconciled after {:?}, before the restart backoff ended", started.elapsed());
+    crate::plugin_control_runtime::test_support::wait_until("the restart to end", Duration::from_secs(5), || !vm.native.restarting.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(plugin.runs(), 2, "the reconcile ran more than once for one restart");
+    let isolation = plugin.rt.plugin_host_isolation_snapshot("restarted");
+    assert!(isolation.last_error.contains("worker gone"), "{isolation:?}");
+}
+
+/// A reconcile that keeps failing is tried again with growing gaps, and
+/// not at all once the plugin is disabled.
+#[test]
+fn a_failing_restart_is_retried_with_growing_gaps_until_the_plugin_is_disabled() {
+    let plugin = RestartedPlugin::new(true);
+    let vm = plugin.vm();
+    restart_plugin_after_worker_exit(&vm, "plugin process exited: worker gone");
+    // Attempts at about 0.25, 0.75 and 1.75 s.
+    std::thread::sleep(Duration::from_millis(2600));
+    // The script's own count is 1 after the activation pass, whether or not
+    // that failed pass kept its kv write.
+    let attempts = plugin.runs() - 1;
+    assert!((2..=4).contains(&attempts), "{attempts} reconcile attempts in 2.6 s, want 2 to 4");
+    plugin.rt.deactivate_plugin_control("restarted");
+    crate::plugin_control_runtime::test_support::wait_until("the restart to end", Duration::from_secs(5), || !vm.native.restarting.load(Ordering::SeqCst));
+    let after_disable = plugin.runs();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(plugin.runs(), after_disable, "the plugin was reconciled after it was disabled");
+}
+
+/// A plugin disabled before its restart is not brought back.
+#[test]
+fn a_disabled_plugin_is_not_restarted() {
+    let plugin = RestartedPlugin::new(false);
+    let vm = plugin.vm();
+    plugin.rt.deactivate_plugin_control("restarted");
+    restart_plugin_after_worker_exit(&vm, "plugin process exited: worker gone");
+    crate::plugin_control_runtime::test_support::wait_until("the restart to end", Duration::from_secs(5), || !vm.native.restarting.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(plugin.runs(), 1, "a disabled plugin was reconciled");
+}
+
 // ---------------- the real worker (Linux) ----------------
 
 #[cfg(target_os = "linux")]
@@ -646,6 +785,210 @@ mod linux {
         let Some(h) = new_native_echo_harness("shared") else { return };
         h.apply("timer", r#"{"ms":20}"#).unwrap_or_else(|err| panic!("timer action error = {err:#}"));
         wait_for("timer", || h.kv("timer") == r#""echo_timer""#);
+    }
+
+    /// A worker timer (timer.local) fires onLocalTimer in the worker, which
+    /// refuses host methods there and hands work to the host with a wake.
+    #[test]
+    fn native_plugin_worker_timer_fires_in_the_worker() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let set = h.query("host_call", r#"{"method": "timer.local.setTimeout", "args": ["echo_local", 20, {"n": 3}]}"#).unwrap();
+        assert!(!set.contains("error"), "timer.local.setTimeout = {set}");
+        wait_for("local timer wake", || h.kv("woke").contains("echo_local"));
+        let woke: serde_json::Value = serde_json::from_str(&h.kv("woke")).unwrap();
+        assert_eq!(woke["local"], true, "{woke}");
+        assert_eq!(woke["payload"], serde_json::json!({"n": 3}), "{woke}");
+        let denied = woke["denied"].as_str().unwrap_or_default();
+        assert!(denied.contains("onLocalTimer"), "kv.set in onLocalTimer = {denied:?}, want a refusal");
+        assert!(h.kv("timer").is_empty(), "kv.set ran in onLocalTimer");
+        // An interval keeps firing until it is cleared; the host knows
+        // nothing of it.
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_every", 1000, {}]}"#).unwrap();
+        let listed = h.query("host_call", r#"{"method": "timer.local.list", "args": []}"#).unwrap();
+        assert!(listed.contains("echo_every") && !listed.contains("echo_local"), "timer.local.list = {listed}");
+        let host_list = h.query("host_call", r#"{"method": "timer.list", "args": []}"#).unwrap();
+        assert!(!host_list.contains("echo_every"), "timer.list = {host_list}");
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_every"]}"#).unwrap();
+        let listed = h.query("host_call", r#"{"method": "timer.local.list", "args": []}"#).unwrap();
+        assert!(!listed.contains("echo_every"), "after clear: {listed}");
+    }
+
+    /// The PID of the worker that runs the echo plugin (0 when none does).
+    fn echo_worker_pid(h: &EchoHarness) -> i64 {
+        let pool = h.rt.ext.native_pool.clone().unwrap();
+        pool.snapshot().into_iter().find(|state| state.plugins.iter().any(|plugin| plugin == "native_echo")).map(|state| state.pid).unwrap_or(0)
+    }
+
+    fn kill_worker(pid: i64) {
+        assert!(pid > 0, "no worker to kill");
+        let status = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status().expect("run kill");
+        assert!(status.success(), "kill -9 {pid}: {status}");
+    }
+
+    /// The start times the echo plugin recorded in its directory.
+    fn echo_starts(h: &EchoHarness) -> Vec<u64> {
+        let data = std::fs::read_to_string(std::path::Path::new(&h.plugin.root_dir).join("starts")).unwrap_or_default();
+        data.lines().filter_map(|line| line.trim().parse().ok()).collect()
+    }
+
+    /// Waits for the activation reconcile; the PID of the worker it ran in.
+    fn wait_for_reconcile(h: &EchoHarness) -> i64 {
+        wait_for("reconcile", || !h.kv("reconcile_pid").is_empty());
+        let pid = echo_worker_pid(h);
+        assert_eq!(h.kv("reconcile_pid"), pid.to_string(), "the reconcile ran outside the plugin's worker");
+        pid
+    }
+
+    /// A dedicated worker killed from outside while the plugin is idle comes
+    /// back by itself: a new worker, the plugin's reconcile run in it, the
+    /// restart counted, and no handler asked for any of it.
+    #[test]
+    fn native_plugin_dedicated_worker_killed_while_idle_comes_back_by_itself() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let killed_pid = wait_for_reconcile(&h);
+        let restarts = h.rt.plugin_host_isolation_snapshot("native_echo").restart_count;
+        let killed = Instant::now();
+        kill_worker(killed_pid);
+        wait_for("the reconcile in a new worker", || {
+            let pid = h.kv("reconcile_pid");
+            !pid.is_empty() && pid != killed_pid.to_string()
+        });
+        eprintln!("plugin reconciled in a new worker {:?} after the kill", killed.elapsed());
+        let states = h.rt.ext.native_pool.clone().unwrap().snapshot();
+        assert!(
+            states.len() == 1 && states[0].group == "dedicated:native_echo" && states[0].pid.to_string() == h.kv("reconcile_pid"),
+            "workers after the restart = {states:?}, reconcile_pid = {}",
+            h.kv("reconcile_pid")
+        );
+        let isolation = h.rt.plugin_host_isolation_snapshot("native_echo");
+        assert_eq!(isolation.restart_count, restarts + 1, "{isolation:?}");
+        assert!(isolation.last_error.contains("plugin worker dedicated:native_echo"), "{isolation:?}");
+        h.query("echo", "{}").unwrap_or_else(|err| panic!("echo after the restart: {err:#}"));
+    }
+
+    /// A dedicated worker killed again each time the plugin is back is
+    /// started after a longer wait each time (0.25, 0.5 and 1 s): the
+    /// reconcile that succeeds in between does not make the restarts fast
+    /// again.
+    #[test]
+    fn native_plugin_dedicated_worker_killed_again_and_again_comes_back_more_slowly() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let mut pid = wait_for_reconcile(&h).to_string();
+        let mut took = Vec::new();
+        for _ in 0..3 {
+            let killed = Instant::now();
+            kill_worker(pid.parse().unwrap());
+            wait_for("the reconcile in a new worker", || {
+                let now = h.kv("reconcile_pid");
+                !now.is_empty() && now != pid
+            });
+            took.push(killed.elapsed());
+            pid = h.kv("reconcile_pid");
+        }
+        eprintln!("plugin reconciled in a new worker {took:?} after each kill");
+        assert!(took[0] < Duration::from_millis(480), "first restart took {:?}", took[0]);
+        assert!(took[1] >= Duration::from_millis(480) && took[1] < Duration::from_millis(980), "second restart took {:?}", took[1]);
+        assert!(took[2] >= Duration::from_millis(980), "third restart took {:?}", took[2]);
+        assert_eq!(h.rt.plugin_host_isolation_snapshot("native_echo").restart_count, 3);
+    }
+
+    /// A dedicated worker the host stopped because a handler of the plugin
+    /// timed out comes back by itself as well: a new worker and the
+    /// plugin's reconcile in it, with no handler asking for it.
+    #[test]
+    fn native_plugin_dedicated_worker_stopped_for_a_timeout_comes_back_by_itself() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let stopped_pid = wait_for_reconcile(&h).to_string();
+        h.rt.set_execution_timeout(Duration::from_millis(300));
+        let err = h.apply("sleep", r#"{"ms":5000}"#).unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "sleep action error = {err:#}, want a timeout");
+        h.rt.set_execution_timeout(Duration::from_secs(30));
+        wait_for("the reconcile in a new worker", || {
+            let pid = h.kv("reconcile_pid");
+            !pid.is_empty() && pid != stopped_pid
+        });
+        let states = h.rt.ext.native_pool.clone().unwrap().snapshot();
+        assert!(
+            states.len() == 1 && states[0].group == "dedicated:native_echo" && states[0].pid.to_string() == h.kv("reconcile_pid"),
+            "workers after the restart = {states:?}, reconcile_pid = {}",
+            h.kv("reconcile_pid")
+        );
+    }
+
+    /// The same kill on a shared worker starts nothing by itself; the next
+    /// handler starts a new worker.
+    #[test]
+    fn native_plugin_shared_worker_killed_while_idle_waits_for_the_next_handler() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let killed_pid = wait_for_reconcile(&h);
+        let starts = echo_starts(&h).len();
+        kill_worker(killed_pid);
+        std::thread::sleep(Duration::from_millis(1500));
+        let pool = h.rt.ext.native_pool.clone().unwrap();
+        assert!(pool.snapshot().is_empty(), "workers without a handler = {:?}", pool.snapshot());
+        assert_eq!(echo_starts(&h).len(), starts, "the plugin was started again without a handler");
+        assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string());
+        assert_eq!(h.rt.plugin_host_isolation_snapshot("native_echo").restart_count, 0);
+        wait_for("a worker for the next handler", || h.query("echo", "{}").is_ok());
+    }
+
+    /// A dedicated plugin disabled right after its worker was killed stays
+    /// down.
+    #[test]
+    fn native_plugin_disabled_after_its_dedicated_worker_died_stays_down() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let killed_pid = wait_for_reconcile(&h);
+        let starts = echo_starts(&h).len();
+        kill_worker(killed_pid);
+        h.rt.deactivate_plugin_control("native_echo");
+        std::thread::sleep(Duration::from_millis(1500));
+        let pool = h.rt.ext.native_pool.clone().unwrap();
+        assert!(pool.snapshot().is_empty(), "workers after the disable = {:?}", pool.snapshot());
+        assert_eq!(echo_starts(&h).len(), starts, "the disabled plugin was started again");
+        assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string());
+    }
+
+    /// An unloaded dedicated plugin is not brought back when its worker,
+    /// which stays up with no plugin in it, exits.
+    #[test]
+    fn native_plugin_unloaded_from_its_dedicated_worker_is_not_brought_back() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let pid = wait_for_reconcile(&h);
+        h.rt.reconcile_catalog(&crate::model::PluginCatalog::default());
+        wait_for("the deactivate handler", || h.kv("deactivated") == "true");
+        let pool = h.rt.ext.native_pool.clone().unwrap();
+        let workers = pool.snapshot();
+        assert!(workers.len() == 1 && workers[0].pid == pid && workers[0].plugins.is_empty(), "workers after the unload = {workers:?}");
+        let starts = echo_starts(&h).len();
+        kill_worker(pid);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(pool.snapshot().is_empty(), "workers after the kill = {:?}", pool.snapshot());
+        assert_eq!(echo_starts(&h).len(), starts, "the unloaded plugin was started again");
+        assert_eq!(h.kv("reconcile_pid"), pid.to_string());
+    }
+
+    /// A dedicated plugin whose worker dies on every start is retried with
+    /// growing gaps (the restart backoff), not in a loop.
+    #[test]
+    fn native_plugin_dedicated_worker_dying_on_every_start_is_retried_with_growing_gaps() {
+        let Some(h) = new_native_echo_harness("dedicated") else { return };
+        let killed_pid = wait_for_reconcile(&h);
+        let before = echo_starts(&h).len();
+        std::fs::write(std::path::Path::new(&h.plugin.root_dir).join("crash_on_start"), "").unwrap();
+        kill_worker(killed_pid);
+        // Attempts at about 0.25, 1.25 and 5.25 s (the backoff counts both
+        // the failed start and the failed reconcile), the next at about 21 s.
+        std::thread::sleep(Duration::from_secs(7));
+        let attempts: Vec<u64> = echo_starts(&h)[before..].to_vec();
+        assert!((2..=4).contains(&attempts.len()), "{} start attempts in 7 s: {attempts:?}", attempts.len());
+        let gaps: Vec<u64> = attempts.windows(2).map(|pair| pair[1].saturating_sub(pair[0])).collect();
+        assert!(gaps[0] >= 500, "attempts {gaps:?} ms apart");
+        if gaps.len() > 1 {
+            assert!(gaps[1] > gaps[0], "attempts {gaps:?} ms apart, want growing gaps");
+        }
+        assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string(), "a crashing start reconciled");
+        let isolation = h.rt.plugin_host_isolation_snapshot("native_echo");
+        assert!(!isolation.restart_backoff_until.is_empty(), "{isolation:?}");
     }
 
     /// Go TestNativePluginMessageLatency.

@@ -327,6 +327,9 @@ impl PluginControlNetAdmin for PluginControlNetworkProviderTest {
     fn read_admin(&self) -> Option<&dyn PluginControlNetReadAdmin> {
         self.inner.read_admin()
     }
+    fn qdisc_admin(&self) -> Option<&dyn crate::plugin_control_net_qdisc::PluginControlNetQdiscAdmin> {
+        self.inner.qdisc_admin()
+    }
     fn namespace_runner(&self) -> Option<&dyn PluginControlNetNamespaceRunner> {
         self.provider.then_some(self as &dyn PluginControlNetNamespaceRunner)
     }

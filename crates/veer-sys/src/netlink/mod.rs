@@ -25,6 +25,7 @@ pub mod genl;
 pub mod link;
 pub mod neigh;
 pub mod nl;
+pub mod qdisc;
 pub mod route;
 pub mod rule;
 

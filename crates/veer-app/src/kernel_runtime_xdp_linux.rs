@@ -47,9 +47,9 @@ use crate::gosync::Mutex;
 use crate::ip_family::{canonical_ip_literal, ip_literal_family, IP_FAMILY_IPV4, IP_FAMILY_IPV6};
 use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
 use crate::kernel_capacity::{
-    apply_kernel_map_capacities_with_occupancy, kernel_flows_map_capacity_mode, kernel_map_reusable_with_capacity,
-    kernel_nat_map_capacity_mode, kernel_rules_map_capacity_mode, normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit,
-    to_kernel_cap_count_snapshot, KernelMapCapacities,
+    apply_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets, kernel_flows_map_capacity_mode, kernel_ipv6_maps_wanted,
+    kernel_map_is_placeholder, kernel_map_reusable_with_capacity, kernel_nat_map_capacity_mode, kernel_rules_map_capacity_mode,
+    normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities,
 };
 use crate::kernel_dualstack_maps_linux::{
     assign_prepared_xdp_kernel_rule_revision, compare_kernel_prepared_addr, normalized_kernel_prepared_rule_family,
@@ -102,7 +102,8 @@ use crate::kernel_runtime_view::KernelEngineRuntimeViewer;
 use crate::kernel_runtime_view_linux::{
     apply_kernel_runtime_pressure_view, clone_kernel_runtime_map, count_kernel_flow_map_entries_v6, count_kernel_runtime_nat_entries_exact,
     count_xdp_flow_map_entries, count_xdp_kernel_runtime_map_entry_details, current_runtime_map_counts_with_force,
-    describe_xdp_attachments, finish_kernel_runtime_view_maps, kernel_runtime_flow_map_capacity, kernel_runtime_map_refs_from_collection,
+    describe_xdp_attachments, finish_kernel_runtime_view_maps, kernel_collection_ipv6_maps_sized, kernel_runtime_flow_map_capacity,
+    kernel_runtime_map_refs_from_collection,
     kernel_runtime_nat_map_capacity, kernel_runtime_rule_map_capacity, lookup_kernel_flow_migration_state_flags, snapshot_collection_map,
     snapshot_kernel_runtime_maps, xdp_attachment_mode, xdp_attachments_healthy, KernelRuntimeMapCountSnapshot, KernelRuntimeMapRefIds,
     KernelRuntimeMapRefs,
@@ -167,11 +168,19 @@ pub const XDP_FLOW_MIGRATION_FLAG_V6_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_
 /// veth must not see (GRO'd or segmented skbs).
 pub const XDP_GENERIC_UNSAFE_OFFLOAD_FEATURES: &[&str] = &["rx", "tx", "sg", "tso", "gso", "gro", "lro", "ufo"];
 
+/// Why egress NAT does not take the XDP engine while the terminal table is
+/// on (docs/DEVICES.md 3.5).
+pub const XDP_EGRESS_NAT_DEVICE_TABLE_REASON: &str =
+    "xdp dataplane egress nat takeover is off while device_table is enabled: the device table runs on the tc engine";
+
 /// Go `xdpPrepareOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XdpPrepareOptions {
     pub enable_bridge: bool,
     pub enable_traffic_stats: bool,
+    /// The TC object carries the terminal table (config `device_table`),
+    /// which this engine does not have: egress NAT entries stay on TC.
+    pub device_table: bool,
 }
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
@@ -314,6 +323,8 @@ pub struct XdpRuntimeConf {
     pub nat_map_limit: i64,
     pub nat_port_min: i64,
     pub nat_port_max: i64,
+    /// Config `kernel_ipv6_maps` (see TcRuntimeConf::kernel_ipv6_maps).
+    pub kernel_ipv6_maps: bool,
 }
 
 /// The fields of Go's `xdpKernelRuleRuntime` that `mu` guards. Go methods
@@ -335,6 +346,9 @@ pub struct XdpRuntimeState {
     pub last_bridge_log: BTreeSet<String>,
     pub last_reconcile_mode: String,
     pub degraded_source: String,
+    /// Set when a rebuild that was only to grow the maps fell short: no
+    /// such rebuild before this time (not in Go).
+    pub map_growth_retry_at: Option<GoTime>,
     pub state_log: KernelStateLogger,
     pub vanished_link_log: KernelStateLogger,
     pub pressure_state: KernelRuntimePressureState,
@@ -370,6 +384,8 @@ pub fn new_xdp_kernel_rule_runtime(cfg: Option<&Config>) -> XdpKernelRuleRuntime
     if let Some(cfg) = cfg {
         conf.prepare_options.enable_bridge = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_BRIDGE_XDP);
         conf.prepare_options.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
+        conf.prepare_options.device_table = cfg.device_table;
+        conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.rules_map_limit = cfg.kernel_rules_map_limit;
         conf.flows_map_limit = cfg.kernel_flows_map_limit;
         conf.nat_map_limit = cfg.kernel_nat_map_limit;
@@ -713,6 +729,7 @@ impl XdpKernelRuleRuntime {
             "xdp dataplane runtime view",
         );
         let conf = st.conf.clone();
+        let ipv6_wanted = kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(&st.prepared_rules));
         let degraded = xdp_kernel_runtime_degraded_state(
             st.prepared_rules.len() as i64,
             &actual,
@@ -721,6 +738,7 @@ impl XdpKernelRuleRuntime {
             conf.flows_map_limit,
             conf.nat_map_limit,
             use_nat_maps,
+            ipv6_wanted,
             &st.degraded_source,
         );
         st.observability.update_degraded(degraded.active, &now);
@@ -733,6 +751,9 @@ impl XdpKernelRuleRuntime {
             degraded: degraded.active,
             degraded_reason: degraded.reason,
             loaded: coll.is_some(),
+            ipv6_maps: coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
+            ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(coll.as_deref(), &actual, ipv6_wanted),
+            map_growth_backoff: kernel_map_growth_waits(st.map_growth_retry_at.as_ref(), &now),
             active_entries: st.prepared_rules.len() as i64,
             attachments: st.attachments.len() as i64,
             rules_map_capacity: actual.rules,
@@ -879,6 +900,15 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
     fn as_xdp_plugin_yielder(&self) -> Option<&dyn crate::kernel_runtime::KernelXDPPluginYielder> {
         Some(self)
     }
+
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<Collection>)> {
+        // A reconcile holds the lock for seconds; other holders only briefly.
+        if self.reconciling.active() {
+            return Vec::new();
+        }
+        let coll = self.state.lock().coll.clone();
+        coll.map(|coll| (KERNEL_ENGINE_XDP.to_string(), coll)).into_iter().collect()
+    }
 }
 
 impl crate::kernel_runtime::KernelXDPPluginYielder for XdpKernelRuleRuntime {
@@ -1010,12 +1040,18 @@ impl XdpRuntimeState {
         // withoutGoneLinks).
         let (required_if_indices, vanished_if_indices) = without_gone_xdp_links(&collect_xdp_interfaces(&prepared), &kernel_link_index_gone);
         self.log_vanished_xdp_links_locked(&vanished_if_indices);
-        let same_prepared = self.same_prepared_rules_locked(&prepared, &required_if_indices);
+        let unchanged = self.same_prepared_rules_locked(&prepared, &required_if_indices);
         let (desired_local, local_ipv4_err) = match build_kernel_egress_nat_local_inventory(rules) {
             Ok(inventory) => (inventory, None),
             Err(err) => (KernelEgressNATLocalInventory::default(), Some(err)),
         };
         let desired_local_macs = build_xdp_kernel_local_mac_map(&prepared);
+        // An unchanged entry set is steady unless a rebuild now gives the
+        // maps the capacity the engine wants. Go returned as steady first,
+        // so the rebuild its idle self-heal asked for never ran. Not while
+        // the local inventory cannot be built: that rebuild would fail.
+        let grow_maps = unchanged && local_ipv4_err.is_none() && self.begin_map_growth_rebuild_locked(&prepared);
+        let same_prepared = unchanged && !grow_maps;
         if let (Some(err), false) = (&local_ipv4_err, same_prepared) {
             let msg = format!("build xdp egress nat local IPv4 inventory: {err:#}");
             let results = self.fail_reconcile_locked(results, rules, &msg, Some(format!("xdp dataplane reconcile: {msg}")));
@@ -1077,17 +1113,8 @@ impl XdpRuntimeState {
             let log = format!("xdp dataplane reconcile: object validation failed: {msg}");
             return (self.fail_reconcile_locked(results, rules, &msg, Some(log)), None);
         }
-        let mut current_counts = self.current_runtime_map_counts_locked(&GoTime::now());
-        let mut current_nat_entries = current_counts.nat_entries;
-        if let Some(coll) = self.coll.clone() {
-            current_nat_entries = xdp_exact_nat_entries_for_preservation(
-                &kernel_runtime_map_refs_from_collection(Some(&coll)),
-                current_nat_entries,
-                "xdp dataplane reconcile",
-            );
-        }
-        current_counts.nat_entries = current_nat_entries;
-        let use_nat_maps = prepared_xdp_kernel_rules_need_nat_map(&prepared) || current_nat_entries > 0;
+        let (current_counts, use_nat_maps) = self.rebuild_counts_locked(&prepared);
+        let current_nat_entries = current_counts.nat_entries;
         let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
             &mut spec,
             conf.rules_map_limit,
@@ -1098,6 +1125,7 @@ impl XdpRuntimeState {
             use_nat_maps,
             normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
             use_nat_maps && normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
+            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(&prepared)),
         ) {
             Ok(capacities) => capacities,
             Err(err) => {
@@ -1127,6 +1155,12 @@ impl XdpRuntimeState {
             results,
             metrics,
         );
+        if grow_maps {
+            self.end_map_growth_rebuild_locked(&prepared);
+        } else {
+            // A rebuild for other reasons: growth is judged afresh.
+            self.map_growth_retry_at = None;
+        }
         (results, None)
     }
 
@@ -1209,11 +1243,20 @@ impl XdpRuntimeState {
                     }
                 };
                 if existing_migration_flags != 0 {
+                    // IPv6 placeholders while IPv6 rules now need sized maps
+                    // take the free old IPv6 bank (see the TC engine).
+                    let grow_v6 = desired_capacities.ipv6
+                        && existing_migration_flags & XDP_FLOW_MIGRATION_FLAG_V6_OLD == 0
+                        && coll_map(old, KERNEL_FLOWS_MAP_NAME_V6).is_some_and(|m| kernel_map_is_placeholder(m.max_entries()));
                     for name in [KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6] {
+                        let v6 = name == KERNEL_FLOWS_MAP_NAME_V6;
+                        if v6 && grow_v6 {
+                            continue;
+                        }
                         if let Some(flows_map) = coll_map(old, name) {
                             plan.live_replacements.push((name, name));
                             let flow_capacity = flows_map.max_entries() as i64;
-                            if flow_capacity < plan.actual_capacities.flows {
+                            if flow_capacity < plan.actual_capacities.flows && !(v6 && kernel_map_is_placeholder(flows_map.max_entries())) {
                                 plan.actual_capacities.flows = flow_capacity;
                             }
                         }
@@ -1234,18 +1277,33 @@ impl XdpRuntimeState {
                     }
                     if current_nat_entries > 0 {
                         for name in [KERNEL_NAT_PORTS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V6] {
+                            let v6 = name == KERNEL_NAT_PORTS_MAP_NAME_V6;
+                            if v6 && grow_v6 {
+                                continue;
+                            }
                             if let Some(nat_map) = coll_map(old, name) {
                                 plan.live_replacements.push((name, name));
                                 let nat_capacity = nat_map.max_entries() as i64;
-                                if nat_capacity < plan.actual_capacities.nat_ports {
+                                if nat_capacity < plan.actual_capacities.nat_ports && !(v6 && kernel_map_is_placeholder(nat_map.max_entries())) {
                                     plan.actual_capacities.nat_ports = nat_capacity;
                                 }
                             }
                         }
                         replace(&mut plan, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V4);
-                        replace(&mut plan, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6);
+                        if !grow_v6 {
+                            replace(&mut plan, KERNEL_NAT_PEERS_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6);
+                        }
                     }
                     plan.flow_migration_flags = existing_migration_flags;
+                    if grow_v6 {
+                        replace(&mut plan, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6, KERNEL_FLOWS_MAP_NAME_V6);
+                        if current_nat_entries > 0 {
+                            replace(&mut plan, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V6);
+                            replace(&mut plan, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6);
+                        }
+                        plan.flow_migration_flags |= XDP_FLOW_MIGRATION_FLAG_V6_OLD;
+                        log::printf!("xdp dataplane reconcile: sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain");
+                    }
                     if plan.actual_capacities.flows < desired_capacities.flows {
                         log::printf!(
                             "xdp dataplane reconcile: preserving active/old flow banks while migration is still draining; active flow map capacity={} remains below desired={}",
@@ -1613,7 +1671,9 @@ impl XdpRuntimeState {
         self.rules_map_capacity = plan.actual_capacities.rules;
         self.flows_map_capacity = plan.actual_capacities.flows;
         self.nat_map_capacity = plan.actual_capacities.nat_ports;
-        let needs_growth = kernel_runtime_needs_map_growth(&plan.actual_capacities, &plan.desired_capacities, plan.use_nat_maps);
+        // Kept IPv6 placeholders show in the loaded maps, not in the plan.
+        let actual = KernelMapCapacities { ipv6: kernel_collection_ipv6_maps_sized(coll).unwrap_or(true), ..plan.actual_capacities };
+        let needs_growth = kernel_runtime_needs_map_growth(&actual, &plan.desired_capacities, plan.use_nat_maps);
         self.degraded_source = if hot_restart_state.is_some() && needs_growth {
             KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART.to_string()
         } else if needs_growth {
@@ -1889,19 +1949,12 @@ impl XdpRuntimeState {
     }
 
     /// Go `flowMaintenanceBudgetsLocked`: the budget split between the
-    /// families that have flow maps.
+    /// families that have flow maps (IPv6 placeholders are not in `refs`).
     pub fn flow_maintenance_budgets_locked(&self, refs: &KernelRuntimeMapRefs<'_>) -> (i64, i64) {
         let base_budget = self.flow_maintenance_budget_locked();
         let have_v4 = refs.flows_v4.is_some() || refs.flows_old_v4.is_some();
         let have_v6 = refs.flows_v6.is_some() || refs.flows_old_v6.is_some();
-        match (have_v4, have_v6) {
-            (true, true) => {
-                let v4_budget = (base_budget / 2).max(1);
-                (v4_budget, base_budget - v4_budget)
-            }
-            (false, true) => (0, base_budget),
-            _ => (base_budget, 0),
-        }
+        kernel_flow_maintenance_family_budgets(base_budget, have_v4, have_v6)
     }
 
     /// Go `disableLocked`.
@@ -2181,7 +2234,7 @@ pub fn load_xdp_collection_spec_from_bytes(object: &[u8], enable_traffic_stats: 
         return Err(anyhow!("embedded xdp eBPF object is empty; build {KERNEL_XDP_OBJECT_NAME} before compiling"));
     }
     let mut spec = CollectionSpec::from_bytes(object).map_err(|err| anyhow::Error::from(err).context("load embedded xdp eBPF object"))?;
-    crate::kernel_load_settings_linux::set_kernel_load_settings(&mut spec, enable_traffic_stats)
+    crate::kernel_load_settings_linux::set_kernel_load_settings(&mut spec, crate::kernel_load_settings_linux::KernelLoadSettings::traffic_stats(enable_traffic_stats))
         .map_err(|err| err.context("embedded xdp eBPF object"))?;
     Ok(spec)
 }
@@ -2505,6 +2558,11 @@ pub fn xdp_exact_nat_entries_for_preservation(refs: &KernelRuntimeMapRefs<'_>, f
             count
         }
     }
+}
+
+/// Whether the prepared XDP rules hold an IPv6 rule.
+pub fn prepared_xdp_kernel_rules_include_ipv6(prepared: &[PreparedXDPKernelRule]) -> bool {
+    prepared.iter().any(|item| xdp_prepared_rule_family(item) == IP_FAMILY_IPV6)
 }
 
 /// Go `buildPreparedXDPKernelRuleBatches`.
@@ -3232,6 +3290,9 @@ pub fn prepare_xdp_kernel_rule(rule: &Rule, opts: &XdpPrepareOptions) -> Result<
 /// the redirect stays on the FIB path and the program resolves the next
 /// hop per packet.
 pub fn prepare_xdp_egress_nat_rule(rule: &Rule, opts: &XdpPrepareOptions, in_link: &Link, out_link: &Link) -> Result<Vec<PreparedXDPKernelRule>> {
+    if opts.device_table {
+        return Err(anyhow!("{XDP_EGRESS_NAT_DEVICE_TABLE_REASON}"));
+    }
     let in_addr = parse_kernel_inbound_ipv4_uint32(&rule.in_ip).map_err(|err| err.context(format!("parse inbound ip {}", quote(&rule.in_ip))))?;
     if in_addr != 0 {
         return Err(anyhow!("xdp dataplane egress nat takeover requires wildcard inbound IPv4 0.0.0.0"));
@@ -3496,7 +3557,9 @@ pub mod pending {
 
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 
-    pub use crate::kernel_runtime_degraded_linux::xdp_kernel_runtime_degraded_state;
+    pub use crate::kernel_runtime_degraded_linux::{
+        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, xdp_kernel_runtime_degraded_state,
+    };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,
         kernel_xdp_hot_restart_object_hash, kernel_xdp_hot_restart_validation_options, load_xdp_kernel_hot_restart_state,

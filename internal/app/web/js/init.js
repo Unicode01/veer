@@ -18,6 +18,7 @@
     '/api/plugins': 'loadPlugins',
     '/api/workers': 'loadWorkers',
     '/api/kernel/runtime': 'loadKernelRuntime',
+    '/api/kernel/memory': 'loadKernelRuntime',
     '/api/rules/stats': 'loadRuleStats',
     '/api/sites/stats': 'loadSiteStats',
     '/api/ranges/stats': 'loadRangeStats',
@@ -86,12 +87,24 @@
     });
   }
 
+  // Open layers the background refresh waits for: the theme menu, the
+  // command palette and every modal (confirm, device limit, plugin manager).
+  const autoRefreshPauseSelectors = Object.freeze([
+    '.popover.is-visible:not([hidden])',
+    '#themeMenu:not([hidden])',
+    '#commandPalette:not([hidden])',
+    '.modal.active'
+  ]);
+
+  // While a person uses a field, list, menu, popover or dialog, the 5 s
+  // refresh neither starts nor applies a response that is under way
+  // (awaitAutoRefreshResume), so nothing closes or redraws under them.
   app.shouldPauseAutoRefresh = function shouldPauseAutoRefresh() {
     if (app.patchbay && app.patchbay.activeDrawer()) return true;
     if (app.state.activeDropdown) return true;
     if (app.el.egressNATProtocolMenu && !app.el.egressNATProtocolMenu.hidden) return true;
     if (typeof document.querySelector === 'function' &&
-      document.querySelector('.popover.is-visible:not([hidden])')) {
+      autoRefreshPauseSelectors.some((selector) => document.querySelector(selector))) {
       return true;
     }
     if (app.el.confirmModal && app.el.confirmModal.classList && typeof app.el.confirmModal.classList.contains === 'function' &&
@@ -104,6 +117,9 @@
     const tag = String(active.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
     if (active === app.el.egressNATProtocolTrigger) return true;
+    // A plugin page in focus says whether one of its fields, lists or
+    // popups is in use; the panel cannot look into its frame.
+    if (tag === 'IFRAME' && typeof app.pluginFrameInteracting === 'function' && app.pluginFrameInteracting()) return true;
     return false;
   };
 
@@ -264,6 +280,7 @@
   bindSearchInput(app.el.managedNetworkReservationsSearchInput, 'managedNetworkReservations', () => app.renderManagedNetworkReservationsTable());
   bindSearchInput(app.el.egressNATsSearchInput, 'egressNATs', () => app.renderEgressNATsTable());
   bindSearchInput(app.el.ipv6AssignmentsSearchInput, 'ipv6Assignments', () => app.renderIPv6AssignmentsTable());
+  bindSearchInput(app.el.devicesSearchInput, 'devices', () => app.renderDevicesTable());
   bindSearchInput(app.el.workersSearchInput, 'workers', () => app.renderWorkersTable());
   bindSearchInput(app.el.pluginsSearchInput, 'plugins', () => app.renderPluginsTable());
 
@@ -644,6 +661,7 @@
         else if (table === 'managedNetworks') app.renderManagedNetworksTable();
         else if (table === 'egressNATs') app.renderEgressNATsTable();
         else if (table === 'ipv6Assignments') app.renderIPv6AssignmentsTable();
+        else if (table === 'devices') app.renderDevicesTable();
         else if (table === 'workers') app.renderWorkersTable();
         else if (table === 'plugins') app.renderPluginsTable();
         else if (table === 'ruleStats') app.loadRuleStats();

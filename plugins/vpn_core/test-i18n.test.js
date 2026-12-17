@@ -84,9 +84,12 @@ test('VPN form and share errors follow the page locale and default to Chinese', 
 });
 
 test('VPN page explains every error code the plugin runtime raises', () => {
-  // Error codes of the native control side (src/lib.rs, src/drivers.rs).
-  const runtime = ['lib.rs', 'drivers.rs'].map((name) => fs.readFileSync(path.join(uiDir, '..', 'src', name), 'utf8')).join('\n');
+  // Error codes of the native control side; share.rs has its own node-error keys.
+  const runtime = ['lib.rs', 'drivers.rs', 'coreconf.rs', 'files.rs', 'inbounds.rs', 'service.rs', 'steer.rs', 'subs.rs', 'wgserver.rs', 'api_page.rs', 'rulesrc.rs', 'tproxy.rs', 'health.rs']
+    .map((name) => fs.readFileSync(path.join(uiDir, '..', 'src', name), 'utf8')).join('\n');
   const codes = new Set([...runtime.matchAll(/fail\("([a-z_]+)"/g)].map((m) => m[1]));
+  for (const match of runtime.matchAll(/"\[([a-z_]+)\] /g)) codes.add(match[1]);
+  for (const code of ['core_format_unsupported', 'steer_limit', 'inbound_open_proxy', 'core_api_failed', 'listen_port_reserved']) assert.ok(codes.has(code), code);
   for (const match of runtime.matchAll(/\["error_code"\] = json!\("([a-z_]+)"\)/g)) codes.add(match[1]);
   assert.ok(codes.size >= 25, [...codes].join(','));
   assert.ok(codes.has('core_exited'));
@@ -96,3 +99,59 @@ test('VPN page explains every error code the plugin runtime raises', () => {
   assert.deepEqual(missing, []);
 });
 
+test('VPN Phase 2 manifest and UI expose subscriptions, batch delay, live connections, rules and log filtering', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(uiDir, '..', 'plugin.json'), 'utf8'));
+  const resources = manifest.control.register.resources.map((r) => r.id);
+  assert.ok(resources.includes('subscriptions'));
+  const actionIds = manifest.control.register.actions.map((a) => a.id);
+  for (const id of ['sub_list', 'sub_save', 'sub_refresh', 'sub_delete', 'sub_apply_to_profile']) {
+    assert.ok(actionIds.includes(id), 'missing manifest action ' + id);
+    assert.ok(manifest.control.register.ui.actions.includes(id), 'missing UI action ' + id);
+  }
+  const app = source('app.js');
+  assert.ok(app.includes("tab.subscriptions"), 'Subscriptions tab missing');
+  assert.ok(app.includes("sub_apply_to_profile"), 'Subscription profile binding missing');
+  assert.ok(app.includes("['group',group.name,'delay']"), 'Group delay endpoint missing');
+  assert.ok(app.includes("document.visibilityState"), 'Visibility-aware live connections polling missing');
+  assert.ok(app.includes("appendOverlayRule"), 'Visual rule overlay builder missing');
+  assert.ok(app.includes("logs.autoRefresh"), 'Auto-refresh log viewer missing');
+});
+
+
+test('VPN errors are explained by their [code] even inside the host wrapper', () => {
+  const wrapped = 'control handler onAction failed: [sub_fetch_failed] dial: lookup sub.example.test: 1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout';
+  const info = I.explain(wrapped);
+  assert.equal(info.code, 'sub_fetch_failed');
+  assert.equal(info.title, I.messages['zh-CN']['err.sub_fetch_failed']);
+  assert.equal(info.hint, I.messages['zh-CN']['err.sub_fetch_failed.hint']);
+  assert.equal(info.detail, 'dial: lookup sub.example.test: 1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout');
+  // At the start, as before; the English table in the English locale.
+  assert.equal(I.explain('[read_only] Read-only mode is on').title, '只读模式已开启');
+  inLocale('en-US', () => {
+    const en = I.explain('control handler on_action failed: [sub_fetch_failed] HTTP 503');
+    assert.deepEqual([en.title, en.detail], ['Failed to fetch subscription', 'HTTP 503']);
+  });
+  // Brackets that are not a known code (IPv6 addresses, unknown codes) are text; the wrapper goes.
+  assert.deepEqual(I.explain('control handler onAction failed: dial [2001:db8::1]:443: refused'), { code: '', title: 'dial [2001:db8::1]:443: refused', hint: '', detail: '' });
+  assert.equal(I.explain('[not_a_code] x').title, '[not_a_code] x');
+  assert.equal(I.explain('via [peer] [sub_parse_failed] bad YAML').code, 'sub_parse_failed');
+  // A status code given apart from the text; the text keeps everything but its own tag.
+  assert.deepEqual(I.explain('core exited with status 1', 'core_exited').detail, 'core exited with status 1');
+  assert.equal(I.explain('[core_exited] exit 1', 'core_exited').detail, 'exit 1');
+  assert.equal(I.explain('anything', 'no_such_code').title, 'anything');
+  assert.equal(I.explain(null).title, '');
+});
+
+test('VPN page sends one-shot feedback through host notifications, not its banner', () => {
+  const app = source('app.js');
+  // No deprecated host toasts, no fallbacks to them, and no second error channel.
+  assert.deepEqual(app.match(/F\.toast|toastError|notifyError|showError/g), null);
+  // The banner is filled in one place only: a list that failed to load, with a retry.
+  assert.deepEqual(app.match(/refill\(notice|setMessage\(notice|setRaw\(notice|notice\.(textContent|append)/g), ['refill(notice']);
+  assert.ok(app.includes("T('action.retry')"));
+  for (const tab of ['outlets', 'subscriptions', 'cores', 'steering', 'rulesets']) assert.ok(app.includes("load('" + tab + "',"), tab);
+  // A refresh says whether outlets were rebuilt or nothing changed.
+  for (const key of ['sub.sync.restarted', 'sub.sync.rebuilt', 'sub.sync.nodes', 'sub.sync.unchanged']) assert.ok(app.includes("'" + key + "'"), key);
+  const loader = source('index.html');
+  assert.ok(!loader.includes('toast') && loader.includes("'data-tone': 'danger'"));
+});

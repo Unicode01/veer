@@ -74,12 +74,49 @@ fn parse_url(url: &str) -> Option<(String, Option<String>)> {
         }
         None => (None, after),
     };
-    if !path.is_empty() {
-        if !path.starts_with(['/', '?']) || path[1..].chars().any(|c| c.is_whitespace() || c == '#' || c == '\\') {
-            return None;
-        }
+    if !path.is_empty() && (!path.starts_with(['/', '?']) || path[1..].chars().any(|c| c.is_whitespace() || c == '#' || c == '\\')) {
+        return None;
     }
     Some((host, port))
+}
+
+/// The public resolvers that follow the exit's first DNS server: a lookup
+/// through the exit moves on to the next on SERVFAIL, timeout or a network
+/// error (some sites of one public resolver fail zones others answer).
+pub const FALLBACK_RESOLVERS: [&str; 3] = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
+
+/// The DNS servers asked through an exit, in order: `resolvers` as given
+/// (1–4 distinct IPv4 addresses), else `resolver_ip` (default 1.1.1.1)
+/// followed by the other fallbacks, three in all.
+fn exit_dns(list: &Value, first: Option<&str>) -> Result<Vec<String>> {
+    if list.is_null() {
+        let mut out = vec![first.unwrap_or(FALLBACK_RESOLVERS[0]).to_string()];
+        for server in FALLBACK_RESOLVERS {
+            if out.len() < 3 && !out.iter().any(|s| s == server) {
+                out.push(server.to_string());
+            }
+        }
+        return Ok(out);
+    }
+    let Value::Array(items) = list else { bail!("检测 DNS 列表须为 IPv4 地址数组") };
+    if items.is_empty() || items.len() > 4 {
+        bail!("检测 DNS 列表须有 1–4 个地址");
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let server = item.as_str().map(str::trim).unwrap_or_default();
+        if !crate::share::ipv4(server) {
+            bail!("检测 DNS 须为 IPv4 地址");
+        }
+        if out.iter().any(|s| s == server) {
+            bail!("检测 DNS 列表有重复地址");
+        }
+        out.push(server.to_string());
+    }
+    if first.is_some_and(|f| f != out[0]) {
+        bail!("resolver_ip 须与检测 DNS 列表的第一个地址一致");
+    }
+    Ok(out)
 }
 
 /// Validated probe settings with their defaults.
@@ -88,7 +125,7 @@ pub fn settings(raw: &Value) -> Result<Value> {
     let Value::Object(map) = &raw else {
         bail!("健康检测设置必须是对象");
     };
-    if map.keys().any(|k| !["enabled", "url", "resolver_ip", "interval_seconds", "timeout_ms", "expected_status"].contains(&k.as_str())) {
+    if map.keys().any(|k| !["enabled", "url", "resolver_ip", "resolvers", "interval_seconds", "timeout_ms", "expected_status"].contains(&k.as_str())) {
         bail!("不支持的健康检测设置");
     }
     let enabled = g(&raw, "enabled");
@@ -115,18 +152,19 @@ pub fn settings(raw: &Value) -> Result<Value> {
         integer(&json!(port.parse::<f64>().unwrap_or(f64::NAN)), 1.0, 65535.0, f64::NAN)?;
     }
     let dns = match g(&raw, "resolver_ip") {
-        Value::Null => "1.1.1.1".to_string(),
-        value => js::string(value).trim().to_string(),
+        Value::Null => None,
+        value => Some(js::string(value).trim().to_string()),
     };
-    if !crate::share::ipv4(&dns) {
+    if dns.as_deref().is_some_and(|d| !crate::share::ipv4(d)) {
         bail!("检测 DNS 须为 IPv4 地址");
     }
+    let resolvers = exit_dns(g(&raw, "resolvers"), dns.as_deref())?;
     let expected = integer(g(&raw, "expected_status"), 0.0, 599.0, 204.0)?;
     if expected > 0.0 && expected < 100.0 {
         bail!("预期状态码须为 100–599，或 0 表示任意 2xx");
     }
     Ok(json!({
-        "enabled": js::is_true(enabled), "url": url, "resolver_ip": dns,
+        "enabled": js::is_true(enabled), "url": url, "resolver_ip": resolvers[0], "resolvers": resolvers,
         "interval_seconds": integer(g(&raw, "interval_seconds"), 15.0, 3600.0, 60.0)? as i64,
         "timeout_ms": integer(g(&raw, "timeout_ms"), 500.0, 10000.0, 5000.0)? as i64,
         "expected_status": expected as i64,
@@ -161,7 +199,7 @@ impl<'a> Ctx<'a> {
         self.host.kv_get(key).ok().flatten().map(|record| record.get("data").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null)
     }
 
-    fn health_config(&self, key: &str) -> Result<Value> {
+    pub(crate) fn health_config(&self, key: &str) -> Result<Value> {
         settings(&self.kv_value(&format!("health_config_{key}")))
     }
 
@@ -263,11 +301,17 @@ impl<'a> Ctx<'a> {
             result = json!({"state": "stale", "reason": "changed", "message": "出口已变化，请重新检测"});
         } else {
             let config = g(input, "config");
-            let request = json!({"interface": before["interface"], "source_ip": before["source_ip"], "url": config["url"],
-                "method": "GET", "resolver_ip": config["resolver_ip"], "timeout_ms": config["timeout_ms"],
-                "max_response_bytes": 4096, "follow_redirects": false});
+            let mut request = json!({"interface": before["interface"], "source_ip": before["source_ip"], "url": config["url"],
+                "method": "GET", "timeout_ms": config["timeout_ms"], "max_response_bytes": 4096, "follow_redirects": false});
+            // Hosts without server lists ask the first server only.
+            if self.dns_resolvers {
+                request["resolvers"] = config["resolvers"].clone();
+            } else {
+                request["resolver_ip"] = config["resolver_ip"].clone();
+            }
             result = match self.host.call("net.http.request", json!([request])) {
                 Ok(response) => {
+                    self.note_dns_fallback(&format!("Health check of {key}"), &response);
                     let code = js::number(g(&response, "status_code"));
                     let expected = js::number(g(config, "expected_status"));
                     let good = if expected != 0.0 { code == expected } else { (200.0..300.0).contains(&code) };
@@ -427,7 +471,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn health_all(&mut self) -> Result<Value> {
-        let records = js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 8}]))?);
+        let records = js::array(&self.host.call("resources.list", json!(["profiles", {"limit": 16}]))?);
         let mut items = Vec::with_capacity(records.len());
         for record in records {
             items.push(self.health_status(&js::string(&record["key"]))?);

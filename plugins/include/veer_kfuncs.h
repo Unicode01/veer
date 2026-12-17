@@ -27,4 +27,14 @@ extern int veer_skb_handoff_ingress_v1(struct __sk_buff *, const struct veer_han
  * through to host routing, and never return TC_ACT_STOLEN: under tcx it lets
  * the original through.
  */
+/* The member port and VLAN tag of a next hop behind a bridge
+ * (kernel/veer_kfuncs/veer_kfuncs.c veer_bridge_path_v1): ifindex and dmac
+ * in, port and vlan (0 for untagged) out. */
+struct veer_bridge_path_v1 {
+	__u32 ifindex;
+	__u32 port;
+	__u8 dmac[6];
+	__u16 vlan;
+};
+extern int veer_bridge_path_v1(struct __sk_buff *, struct veer_bridge_path_v1 *) __attribute__((section(".ksyms")));
 #endif

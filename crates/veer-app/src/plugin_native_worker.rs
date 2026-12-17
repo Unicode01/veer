@@ -52,6 +52,11 @@ pub fn is_plugin_native_unsupported(err: &anyhow::Error) -> bool {
 pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
     "crypto.md5",
     "crypto.randomBytes",
+    // Read from handles of ebpf.mapOpen in onLocalTimer; host handlers
+    // still read through the host.
+    "ebpf.mapGet",
+    "ebpf.mapGetPerCPU",
+    "net.icmp.ping",
     "net.l2.exchange",
     "net.l2.exchangeMany",
     "net.l2.recv",
@@ -63,6 +68,10 @@ pub const PLUGIN_NATIVE_WORKER_METHODS: &[&str] = &[
     "net.udp.exchange",
     "net.udp.recv",
     "net.udp.send",
+    "timer.local.clear",
+    "timer.local.list",
+    "timer.local.setInterval",
+    "timer.local.setTimeout",
 ];
 
 /// Go `pluginNativeInstanceHooks`.
@@ -76,6 +85,10 @@ pub struct PluginNativeInstanceHooks {
     /// None is Go's nil slice (`null` in the LOAD config: the worker then
     /// serves all of them).
     pub local_methods: Option<Vec<String>>,
+    /// Receives the exit error when the instance's dedicated worker exits
+    /// without the host stopping it (see
+    /// `PluginNativeWorker::restarts_plugins_on_exit`).
+    pub exit: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 /// What Go's `pluginNativeWorkerPool.mu` guarded.
@@ -243,6 +256,7 @@ impl PluginControlManager {
         let net_reads = pending::net_admin_worker_can_replace(self);
         let l2 = self.ext.l2_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
         let udp = self.ext.udp_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
+        let icmp = self.ext.icmp_transport.lock().as_ref().is_some_and(|transport| transport.worker_can_replace());
         PLUGIN_NATIVE_WORKER_METHODS
             .iter()
             .filter(|method| {
@@ -252,6 +266,8 @@ impl PluginControlManager {
                     l2
                 } else if method.starts_with("net.udp.") {
                     udp
+                } else if method.starts_with("net.icmp.") {
+                    icmp
                 } else {
                     true
                 }

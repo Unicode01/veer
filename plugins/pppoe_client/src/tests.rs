@@ -95,6 +95,17 @@ struct Opts {
     dhcpv6_t2: Option<u64>,
     no_peer_network_requests: bool,
     lost_peer_ipcp_request: bool,
+    // The AC sends its LCP request right after PADS, before the client's
+    // first session receive opens, and resends it on its restart timer.
+    lost_peer_lcp_request: bool,
+    // The client's first LCP request gets no answer.
+    lost_client_lcp_request: bool,
+    // With lost_client_lcp_request: the AC sends its own LCP request every
+    // this many ms of the client's receives (its restart timer) until it has
+    // the client's request, so a longer receive never comes back empty.
+    peer_lcp_restart_ms: u64,
+    // The AC answers PADR but nothing in the session.
+    silent_lcp: bool,
     terminate_on_padt: bool,
     pads_timeout: bool,
     // Fails PPP session frame exchanges (after PADS) with this error.
@@ -105,6 +116,8 @@ struct Opts {
     per_cpu_values: Vec<String>,
     kfuncs: bool,
     direct: bool,
+    // The host offers worker timers (control.worker_timers.v1).
+    worker_timers: bool,
 }
 
 fn auth(auth: &'static str) -> Opts {
@@ -167,6 +180,10 @@ struct World {
     ipcp_nak_sent: bool,
     peer_ncp_frames: Vec<Value>,
     peer_ipcp_resend: Option<(Value, u32)>,
+    peer_lcp_resend: Option<(Value, u32)>,
+    sent_peer_lcp_request: bool,
+    client_lcp_requests: u32,
+    peer_lcp_requests: u32,
     client_ipcp_acked: bool,
     recvs_at_client_ipcp_ack: usize,
     pending_terminate: Option<u64>,
@@ -182,7 +199,7 @@ struct World {
 
 impl World {
     /// Frames as the current access concentrator sends them.
-    fn from_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
+    fn as_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
         let Some((mac, session_id)) = self.peer else {
             return frames;
         };
@@ -395,6 +412,13 @@ impl World {
             return if reply { vec![session_frame(PPP_LCP, &cp_packet(10, cp.identifier, "00000000"))] } else { vec![] };
         }
         if parsed.protocol == PPP_LCP && cp.code == 1 {
+            self.client_lcp_requests += 1;
+            if self.o.lost_client_lcp_request && self.client_lcp_requests == 1 && self.o.peer_lcp_restart_ms > 0 {
+                return self.peer_lcp_restart(req);
+            }
+            if self.o.silent_lcp || (self.o.lost_client_lcp_request && self.client_lcp_requests == 1) {
+                return vec![];
+            }
             let auth_option = match self.o.auth {
                 "pap" | "pap-reject" => cp_option_hex(3, &u16hex(PPP_PAP)),
                 "chap" => cp_option_hex(3, &format!("{}05", u16hex(PPP_CHAP))),
@@ -402,7 +426,15 @@ impl World {
                 _ => String::new(),
             };
             let peer_request = cp_packet(1, PEER_LCP_ID, &format!("{}{auth_option}", cp_option_u16(1, 1492)));
-            let mut frames = vec![session_frame(PPP_LCP, &peer_request), session_frame(PPP_LCP, &cp_packet(2, cp.identifier, &cp.data_hex))];
+            let ack = session_frame(PPP_LCP, &cp_packet(2, cp.identifier, &cp.data_hex));
+            if self.o.lost_peer_lcp_request {
+                if !self.sent_peer_lcp_request {
+                    self.sent_peer_lcp_request = true;
+                    self.peer_lcp_resend = Some((session_frame(PPP_LCP, &peer_request), 2));
+                }
+                return vec![ack];
+            }
+            let mut frames = vec![session_frame(PPP_LCP, &peer_request), ack];
             if self.o.auth == "chap" {
                 frames.push(session_frame(PPP_CHAP, &cp_packet(1, 0x42, &format!("04aabbccdd{}", string_hex("test-ac")))));
             }
@@ -484,13 +516,39 @@ impl World {
         vec![]
     }
 
+    /// The AC's own LCP request on its restart timer, while it lacks the
+    /// client's: the receive lasts until the next one, or ends empty when
+    /// its window is shorter. Moves the plugin's clock as far.
+    fn peer_lcp_restart(&mut self, req: &Value) -> Vec<Value> {
+        let restart = self.o.peer_lcp_restart_ms as f64;
+        let window = js::number(&req["timeout_ms"]);
+        crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + window.min(restart)));
+        if window < restart {
+            return vec![];
+        }
+        self.peer_lcp_requests += 1;
+        vec![session_frame(PPP_LCP, &cp_packet(1, PEER_LCP_ID, &cp_option_u16(1, 1492)))]
+    }
+
     /// What the concentrator sends on its own between exchanges.
     fn recv(&mut self, req: &Value) -> Vec<Value> {
         if js::text(&req["ethertype"]) != SESS {
             return vec![];
         }
+        if self.o.peer_lcp_restart_ms > 0 && self.client_lcp_requests == 1 {
+            return self.peer_lcp_restart(req);
+        }
         if let Some(id) = self.pending_terminate.take() {
             return vec![session_frame(PPP_LCP, &cp_packet(5, id, &string_hex("Received PADT")))];
+        }
+        // The AC resends a lost LCP request on its restart timer, after a few
+        // of the client's receives came back empty.
+        if let Some((frame, polls)) = self.peer_lcp_resend.take() {
+            if polls > 0 {
+                self.peer_lcp_resend = Some((frame, polls - 1));
+                return vec![];
+            }
+            return vec![frame];
         }
         if !self.peer_ncp_frames.is_empty() {
             return std::mem::take(&mut self.peer_ncp_frames);
@@ -635,13 +693,13 @@ const HOST: &[(&str, HostFn)] = &[
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
-        Ok(first_or_null(w.from_peer(frames)))
+        Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.exchangeMany", |w, a| {
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
-        Ok(Value::Array(w.from_peer(frames)))
+        Ok(Value::Array(w.as_peer(frames)))
     }),
     ("net.l2.recv", |w, a| {
         if !w.recv_error.is_empty() {
@@ -649,7 +707,7 @@ const HOST: &[(&str, HostFn)] = &[
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
-        Ok(first_or_null(w.from_peer(frames)))
+        Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.recvMany", |w, a| {
         if !w.recv_error.is_empty() {
@@ -657,7 +715,7 @@ const HOST: &[(&str, HostFn)] = &[
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
-        Ok(Value::Array(w.from_peer(frames)))
+        Ok(Value::Array(w.as_peer(frames)))
     }),
 ];
 
@@ -669,11 +727,17 @@ struct T {
 impl T {
     fn new(o: Opts) -> T {
         let fake = FakeHost::new();
-        match (o.kfuncs, o.direct) {
-            (true, true) => fake.set_available_features(&["dataplane.kfuncs.handoff.v1", "dataplane.kfuncs.wan.v1"]),
-            (true, false) => fake.set_available_features(&["dataplane.kfuncs.handoff.v1"]),
-            _ => {}
+        let mut features = Vec::new();
+        if o.kfuncs {
+            features.push("dataplane.kfuncs.handoff.v1");
+            if o.direct {
+                features.push("dataplane.kfuncs.wan.v1");
+            }
         }
+        if o.worker_timers {
+            features.push("control.worker_timers.v1");
+        }
+        fake.set_available_features(&features);
         let world = Arc::new(Mutex::new(World { o, random_byte: 1, ..World::default() }));
         for &(method, handler) in HOST {
             let world = world.clone();
@@ -809,6 +873,18 @@ impl T {
         })
     }
 
+    /// timeout_ms of the exchange that sent this control packet.
+    fn exchange_timeout(&self, protocol: u64, code: u64, identifier: u64) -> Option<f64> {
+        let w = self.w();
+        w.l2_exchanges.iter().find_map(|req| {
+            let payload = js::text(&req["payload"]);
+            let parsed = parse_session_frame(&json!({"payload_hex": payload})).ok()?;
+            let cp = parse_cp(&parsed.payload);
+            (js::text(&req["ethertype"]) == SESS && parsed.protocol == protocol && cp.code == code && cp.identifier == identifier)
+                .then(|| js::number(&req["timeout_ms"]))
+        })
+    }
+
     fn polls_since_client_ipcp_ack(&self) -> usize {
         let w = self.w();
         w.l2_recvs.len() - w.recvs_at_client_ipcp_ack
@@ -846,6 +922,19 @@ impl T {
                 (parsed.protocol == PPP_LCP && cp.code == 9).then(|| cp.data_hex.clone())
             })
             .collect()
+    }
+
+    /// Fires the worker's keepalive timer, then hands what it posted to
+    /// the host (onWake). Returns how many posts there were.
+    fn local_tick(&mut self) -> usize {
+        if let Err(err) = self.h.fire_local_timer("lcp_echo") {
+            panic!("worker lcp_echo failed: {err}");
+        }
+        self.h.deliver_posts().unwrap_or_else(|err| panic!("onWake failed: {err}"))
+    }
+
+    fn local_payload(&self) -> Value {
+        self.h.fake.local_timer("lcp_echo").unwrap_or_else(|| panic!("worker timer lcp_echo is not set"))["payload"].clone()
     }
 
     /// A session that is up, with its WAN link, as a dial leaves them.
@@ -1455,6 +1544,67 @@ fn lost_peer_ipcp_request_waits_for_the_resend() {
     assert!(t.polls_since_client_ipcp_ack() >= 3, "the client must keep receiving until the resend");
 }
 
+// accel-ppp sends its LCP request right after PADS, before the client's
+// first session receive opens. The client must wait for the resend rather
+// than give up on the first silent window, and authenticate right after it
+// acks the resend instead of waiting a whole timeout window first.
+#[test]
+fn lost_peer_lcp_request_waits_for_the_resend() {
+    let mut t = T::new(Opts { lost_peer_lcp_request: true, ..auth("pap") });
+    t.run("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap", "peer_configure_wait_ms": 1000})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["auth_ok"], true, "{session}");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert!(t.sent_control(PPP_LCP, 2, PEER_LCP_ID), "the resent peer request must be acked");
+    assert_eq!(t.w().client_lcp_requests, 1, "an acked request must not be sent again");
+    assert_eq!(t.exchange_timeout(PPP_LCP, 2, PEER_LCP_ID), Some(10.0), "the ack waits control_ack_timeout_ms before PAP goes out");
+    // With our request acked the client waits in one receive, not in
+    // timeout_ms windows with gaps between them.
+    let longest = t.w().l2_recvs.iter().map(|req| js::number(&req["timeout_ms"])).fold(0.0, f64::max);
+    assert!(longest > 500.0, "longest session receive = {longest} ms");
+}
+
+// The AC's answer to the first LCP request is lost: the client sends the
+// request again after a silent window.
+#[test]
+fn unanswered_lcp_request_is_sent_again() {
+    let mut t = T::new(Opts { lost_client_lcp_request: true, ..auth("pap") });
+    t.run("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["auth_ok"], true, "{session}");
+    assert_eq!(t.w().client_lcp_requests, 2);
+}
+
+// accel-ppp missed the client's LCP request, which came right after PADS,
+// and resends its own on its restart timer, more often than the client's
+// timeout_ms: no receive comes back empty. The client still resends its
+// request on its own restart timer instead of waiting for a silent window
+// until the deadline.
+#[test]
+fn missed_lcp_request_is_sent_again_while_the_peer_resends_its_own() {
+    let mut t = T::new(Opts { lost_client_lcp_request: true, peer_lcp_restart_ms: 30, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({"timeout_ms": 100})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true, "{session}");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    let w = t.w();
+    assert_eq!(w.client_lcp_requests, 2, "one resend when the restart timer fires");
+    assert!(w.peer_lcp_requests >= 2, "the AC's requests must keep the receives busy: {}", w.peer_lcp_requests);
+}
+
+// An AC that never answers in the session: the client sends at most
+// Max-Configure requests and does not spin on receives that return at once.
+#[test]
+fn silent_lcp_peer_bounds_the_retries() {
+    let mut t = T::new(Opts { silent_lcp: true, ..auth("pap") });
+    let _ = t.fails("traffic_probe", ipv4_dial(json!({"username": "user", "password": "pass", "auth": "pap", "peer_configure_wait_ms": 1000})));
+    let w = t.w();
+    assert!((2..=10).contains(&w.client_lcp_requests), "LCP requests = {}", w.client_lcp_requests);
+    assert!(w.l2_recvs.len() <= 40, "receives = {}", w.l2_recvs.len());
+}
+
 // A peer that never sends its request still gets a usable session once the
 // wait is over, and the wait does not spin on receives that return at once.
 #[test]
@@ -1724,6 +1874,22 @@ fn session_control_recovers_after_a_link_failure() {
         expired["deadline_ms"] = at(-1.0);
         fire(&mut t, expired);
         assert!(!t.has_timer("session_control"), "expired window must stop retrying");
+    }
+}
+
+// The last slice of a control window leaves less than the host's shortest
+// timer (10 ms): the window's next timer asks for that much instead of a
+// delay the host refuses, which failed the handler.
+#[test]
+fn session_control_rearms_within_the_host_timer_minimum() {
+    let mut t = T::new(auth("none"));
+    t.set("sessions", "last", json!({"phase": "session_probe", "session_id": SESSION_ID, "ac_mac": AC_MAC, "lcp_ready": true}));
+    t.timer("session_control", json!({"profile_key": "default", "interface": "eth0", "auth": "none", "timeout_ms": 20, "control_ack_timeout_ms": 10,
+        "control_idle_timeout_ms": 1, "max_frames": 4, "session_id": SESSION_ID, "ac_mac": AC_MAC, "remaining_ms": 29, "slice_ms": 20}));
+    // A slice slower than 29 ms ends the window instead; both are fine.
+    if let Some(timer) = t.h.fake.timer("session_control") {
+        assert!(js::number(&timer["delay_ms"]) >= 10.0, "session_control timer: {timer}");
+        assert!(js::number(&timer["payload"]["remaining_ms"]) < 10.0, "session_control timer: {timer}");
     }
 }
 
@@ -2343,7 +2509,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
     let original = t.data("tunnel_configs", "active");
     assert_eq!(original["repair_preparation"]["wan_core_prepared_interfaces"], true);
     for enhanced in [true, false] {
-        t.h.plugin.features = Some((enhanced, false));
+        t.h.plugin.features = Some((enhanced, false, false));
         t.w().net_calls.clear();
         t.w().map_puts.clear();
         let sends = t.w().l2_sends.len();
@@ -2365,7 +2531,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
         t.repair();
         assert_eq!(t.w().net_calls.len(), 0, "stable mode must not repeatedly reconfigure interfaces");
     }
-    t.h.plugin.features = Some((true, false));
+    t.h.plugin.features = Some((true, false, false));
     t.w().set_gso_error = "GSO preparation failed".to_string();
     t.repair();
     assert_eq!(t.last_put(), zero(), "failed mode switch must stop forwarding");
@@ -2458,7 +2624,7 @@ fn direct_helper_boundary() {
             local["up"] = json!(change != "down");
             local["kind"] = json!(if change == "wrong-kind" { "dummy" } else { "veerwan" });
         }
-        t.h.plugin.features = Some((true, change != "missing-helper"));
+        t.h.plugin.features = Some((true, change != "missing-helper", false));
         t.repair();
         assert_eq!(t.last_put(), zero(), "{change} must stop this tunnel");
         {
@@ -2467,7 +2633,7 @@ fn direct_helper_boundary() {
             local["up"] = json!(true);
             local["kind"] = json!("veerwan");
         }
-        t.h.plugin.features = Some((true, true));
+        t.h.plugin.features = Some((true, true, false));
         t.repair();
         assert_eq!(t.last_put(), js::text(&original["value_hex"]));
     }
@@ -2488,5 +2654,308 @@ fn direct_helper_boundary() {
     // Helper 1.0/1.1 (no direct feature) keeps the veth pair.
     let mut legacy = T::new(Opts { kfuncs: true, ..auth("none") });
     legacy.reconcile();
-    assert_eq!(legacy.h.plugin.features, Some((true, false)), "helper 1.0/1.1 must keep veth");
+    assert_eq!(legacy.h.plugin.features, Some((true, false, false)), "helper 1.0/1.1 must keep veth");
+}
+
+// ------------------------------------------------------------ worker keepalive
+
+/// What the plugin worker serves itself; anything else in a worker tick
+/// would reach the host.
+const WORKER_LOCAL: &[&str] = &[
+    "crypto.md5", "crypto.randomBytes", "ebpf.mapGet", "ebpf.mapGetPerCPU", "net.l2.exchange", "net.l2.exchangeMany", "net.l2.recv",
+    "net.l2.recvMany", "net.l2.send", "net.link.get", "net.link.getOffloads", "net.link.list", "timer.local.clear", "timer.local.list",
+    "timer.local.setInterval", "timer.local.setTimeout",
+];
+
+/// A session dialed on a host with worker timers.
+fn worker_dial(extra: Value) -> T {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.run("dial", plain_dial(js::merge(&json!({"auth": "none", "keepalive_interval_ms": 10000}), &extra)));
+    t
+}
+
+#[test]
+fn a_healthy_keepalive_stays_in_the_worker() {
+    let mut t = worker_dial(json!({}));
+    assert!(!t.has_timer("lcp_echo"), "the keepalive is the worker's");
+    let timer = t.h.fake.local_timer("lcp_echo").expect("worker keepalive timer");
+    assert_eq!(timer["kind"], "interval");
+    assert_eq!(timer["delay_ms"], 10000);
+    let maps = t.h.fake.open_maps();
+    assert!(maps.contains(&"pppoe_tunnel/pppoe_traffic_stats".to_string()) && maps.contains(&"pppoe_tunnel/pppoe_session_events".to_string()), "{maps:?}");
+
+    // The first tick has a record to write: the host writes it.
+    t.h.fake.clear_calls();
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(keepalive_writes(&t), 1);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    assert_eq!(t.lcp_echo_requests().len(), 1, "the host takes the worker's echo and sends none");
+
+    // Then a healthy tick ends in the worker.
+    t.h.fake.clear_calls();
+    for _ in 0..5 {
+        assert_eq!(t.local_tick(), 0);
+    }
+    assert_eq!(t.lcp_echo_requests().len(), 6, "a quiet peer is probed every tick");
+    assert_eq!(keepalive_writes(&t), 0);
+    let host_calls: Vec<String> = t.h.fake.call_names().into_iter().filter(|name| !WORKER_LOCAL.contains(&name.as_str())).collect();
+    assert!(host_calls.is_empty(), "a healthy tick reached the host: {host_calls:?}");
+
+    // Past the refresh the record is written again.
+    crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + lease::KEEPALIVE_RECORD_REFRESH_MS + 1.0));
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(keepalive_writes(&t), 1);
+    assert_eq!(t.local_tick(), 0);
+    crate::CLOCK_SHIFT.with(|shift| shift.set(0.0));
+}
+
+#[test]
+fn a_missed_worker_echo_is_counted_and_redialed_by_the_host() {
+    let mut t = worker_dial(json!({"auto_redial": true, "keepalive_failure_threshold": 2, "keepalive_confirm_timeout_ms": 100,
+        "redial_retry_initial_ms": 250}));
+    assert_eq!(t.local_tick(), 1);
+    t.w().o.echo_replies = false;
+    let echoes = t.lcp_echo_requests().len();
+    assert_eq!(t.local_tick(), 1, "a missed echo goes to the host");
+    assert_eq!(t.lcp_echo_requests().len(), echoes + 1, "the host counts the worker's echo and sends none of its own");
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "keepalive_timeout");
+    assert_eq!(keepalive["keepalive_failures"], 1);
+    assert_eq!(t.local_payload()["keepalive_failures"], 1);
+    assert!(!t.has_timer("lcp_echo"));
+
+    // The recovery goes to the host too, which clears the count.
+    t.w().o.echo_replies = true;
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.data("sessions", "keepalive")["keepalive_failures"], 0);
+    assert_eq!(t.local_payload()["keepalive_failures"], 0);
+
+    // Two misses in a row: the host confirms, then redials, and the lost
+    // session's worker keepalive stops.
+    t.w().o.echo_replies = false;
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.local_tick(), 1);
+    let keepalive = t.data("sessions", "keepalive");
+    assert_eq!(keepalive["phase"], "redial_wait", "{keepalive}");
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "the lost session's worker keepalive must stop");
+    assert!(t.has_timer("redial_retry"));
+
+    // The new session's keepalive is the worker's again.
+    t.w().o.echo_replies = true;
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "redial_ok");
+    assert!(t.h.fake.local_timer("lcp_echo").is_some());
+    assert!(!t.has_timer("lcp_echo"));
+}
+
+#[test]
+fn the_worker_skips_the_echo_while_the_peer_sends() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    let echoes = t.lcp_echo_requests().len();
+    t.w().o.per_cpu_values = vec![format!("{}{}", u64le(5), "00".repeat(24))];
+    assert_eq!(t.local_tick(), 1, "the switch to peer traffic is recorded");
+    assert_eq!(t.lcp_echo_requests().len(), echoes, "an echo went out while the peer was sending");
+    assert_eq!(t.data("sessions", "keepalive")["liveness"], "peer_traffic");
+    // A peer that keeps sending keeps the keepalive in the worker.
+    for packets in 6..9 {
+        t.w().o.per_cpu_values = vec![format!("{}{}", u64le(packets), "00".repeat(24))];
+        assert_eq!(t.local_tick(), 0);
+    }
+    assert_eq!(t.lcp_echo_requests().len(), echoes);
+    // A control frame counts as well.
+    t.set_session_events(1, 0, 0);
+    assert_eq!(t.local_tick(), 0);
+    assert_eq!(t.lcp_echo_requests().len(), echoes);
+    // A quiet peer is probed again.
+    t.local_tick();
+    assert_eq!(t.lcp_echo_requests().len(), echoes + 1);
+}
+
+#[test]
+fn a_restart_moves_the_host_keepalive_into_the_worker() {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.set("profiles", "default", json!({"interface": "eth0", "auth": "none", "keepalive_interval_ms": 1000, "keepalive_failure_threshold": 3,
+        "wan_core_sync": false}));
+    t.set("sessions", "last", json!({"phase": "session_probe", "profile_key": "default", "session_id": SESSION_ID, "ac_mac": AC_MAC,
+        "lcp_ready": true, "padt_sent": false}));
+    t.reconcile();
+    assert_eq!(t.h.fake.timer("lcp_echo").expect("the first tick after a restart is the host's")["kind"], "timeout");
+    assert!(t.h.fake.local_timer("lcp_echo").is_none());
+    t.refire("lcp_echo");
+    assert!(!t.has_timer("lcp_echo"), "the host keepalive must go once the worker has it");
+    assert_eq!(t.h.fake.local_timer("lcp_echo").expect("worker keepalive")["delay_ms"], 1000);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok");
+    assert_eq!(t.local_tick(), 0);
+}
+
+#[test]
+fn the_repair_check_restores_a_lost_worker_keepalive() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    t.h.fake.reset_worker();
+    t.repair();
+    assert_eq!(t.h.fake.timer("lcp_echo").expect("a session without a worker keepalive gets a host tick")["kind"], "timeout");
+    t.refire("lcp_echo");
+    t.h.fake.remove_timer("lcp_echo");
+    assert!(t.h.fake.local_timer("lcp_echo").is_some(), "the host tick sets the worker keepalive again");
+    t.repair();
+    assert!(!t.has_timer("lcp_echo"), "a worker keepalive that is set needs no host tick");
+}
+
+#[test]
+fn a_stale_worker_tick_stops_its_timer() {
+    let mut t = worker_dial(json!({}));
+    t.local_tick();
+    let mut last = t.data("sessions", "last");
+    last["session_generation"] = json!("ffffffffffffffff");
+    t.set("sessions", "last", last);
+    t.w().o.echo_replies = false;
+    assert_eq!(t.local_tick(), 1);
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "a stale session's worker keepalive must stop");
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "keepalive_ok", "a stale tick writes nothing");
+}
+
+#[test]
+fn without_worker_timers_the_keepalive_stays_a_host_timer() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", plain_dial(json!({"auth": "none", "keepalive_interval_ms": 10000})));
+    assert!(t.has_timer("lcp_echo"));
+    assert!(t.h.fake.local_timers().is_empty());
+    assert!(t.h.fake.open_maps().is_empty());
+    assert!(t.h.fake.calls_to("timer.local.clear").is_empty(), "an older host has no worker timers to clear");
+}
+
+#[test]
+fn the_worker_keepalive_sends_with_the_session_identity() {
+    let mut t = T::new(Opts { echo_replies: true, worker_timers: true, ..auth("none") });
+    t.run("dial", plain_dial(json!({"auth": "none", "profile_key": "default", "mac_mode": "random", "keepalive_interval_ms": 10000})));
+    let mac = js::text(&t.data("l2_identities", "default")["mac_address"]);
+    assert!(mac.starts_with("02:") && mac != LOCAL_MAC, "{mac}");
+    assert_eq!(js::text(&t.local_payload()["mac_address"]), mac);
+    // An adaptive tick handled on the host arms the worker with the same
+    // identity, though that path does not prepare it.
+    t.local_tick();
+    t.w().o.per_cpu_values = vec![format!("{}{}", u64le(5), "00".repeat(24))];
+    t.local_tick();
+    assert_eq!(js::text(&t.local_payload()["mac_address"]), mac);
+    // The peer goes quiet (its count stays where it was).
+    t.w().l2_exchanges.clear();
+    t.local_tick();
+    let exchanges = t.w().l2_exchanges.clone();
+    assert!(!exchanges.is_empty(), "a quiet peer is probed");
+    assert!(exchanges.iter().all(|req| req["src_mac"] == mac.as_str()), "the worker's echo must use the session MAC: {exchanges:?}");
+    // The interface losing promiscuous mode hands the tick to the host,
+    // which turns it on again.
+    t.w().link_mut("eth0")["promiscuous"] = json!(false);
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.w().link("eth0")["promiscuous"], true);
+    assert_eq!(t.local_tick(), 0, "back in the worker");
+}
+
+#[test]
+fn a_wake_that_waited_keeps_the_keepalive_cadence() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3}));
+    t.w().o.echo_replies = false;
+    // The failed tick's wake waits 400 ms behind another handler: the next
+    // tick comes 400 ms sooner, where a host tick would have set it.
+    t.h.fire_local_timer("lcp_echo").unwrap();
+    crate::CLOCK_SHIFT.with(|shift| shift.set(shift.get() + 400.0));
+    assert_eq!(t.h.deliver_posts().unwrap(), 1);
+    crate::CLOCK_SHIFT.with(|shift| shift.set(0.0));
+    let timer = t.h.fake.local_timer("lcp_echo").expect("worker keepalive");
+    assert_eq!(timer["payload"]["keepalive_failures"], 1);
+    let delay = js::number(&timer["delay_ms"]);
+    assert!((9590.0..=9600.0).contains(&delay), "delay after a 400 ms wait = {delay}");
+    // A wake handled at once keeps the full interval.
+    assert_eq!(t.local_tick(), 1);
+    assert_eq!(t.h.fake.local_timer("lcp_echo").unwrap()["delay_ms"], 10000);
+    // So does the next steady tick in the worker.
+    t.w().o.echo_replies = true;
+    assert_eq!(t.local_tick(), 1, "the recovery goes to the host");
+    assert_eq!(t.local_tick(), 0);
+    assert_eq!(t.h.fake.local_timer("lcp_echo").unwrap()["delay_ms"], 10000);
+}
+
+#[test]
+fn read_only_mode_blocks_mutating_actions_and_keeps_stats_readonly() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({})));
+
+    let run_ro = |t: &mut T, id: &str, payload: Value| {
+        let ctx = json!({"kind": "action", "action": {"id": id}, "payload": payload, "request": {"source": "api", "read_only": true}});
+        t.h.run(veer_plugin::MsgKind::Action, "onAction", ctx)
+    };
+    for action in ["discover", "probe_session", "traffic_probe", "dial", "disconnect", "clear_state"] {
+        let err = run_ro(&mut t, action, json!({"profile_key": "default", "interface": "eth0"})).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{action}: {err}");
+    }
+    let traffic = run_ro(&mut t, "traffic_stats", json!({"profile_key": "default"})).unwrap();
+    assert!(matches!(traffic, Outcome::Value(_)));
+    let debug = run_ro(&mut t, "debug_stats", json!({})).unwrap();
+    match debug {
+        Outcome::Value(val) => assert_eq!(val["phase"], "debug_stats"),
+        other => panic!("expected read-only debug_stats to return value directly, got {other:?}"),
+    }
+    assert!(!t.has("sessions", "debug_stats"), "read-only debug_stats must not write sessions/debug_stats");
+}
+
+#[test]
+fn redacted_password_placeholder_does_not_overwrite_secret_and_validation_rejects_garbage() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("dial", plain_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
+    // Loading profile with "__redacted__" must NOT overwrite the real secret.
+    t.h.fake.clear_calls();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "password": "__redacted__"}));
+    let secret_writes: Vec<_> = t
+        .h
+        .fake
+        .calls_to("secret.set")
+        .into_iter()
+        .filter(|args| js::text(&args[1]) == "__redacted__")
+        .collect();
+    assert!(secret_writes.is_empty(), "redacted placeholder must never be persisted as secret");
+    // Stored profile record must not store plaintext password.
+    assert!(t.data("profiles", "default").get("password").is_none());
+
+    // Boundary validation on interface names, MACs, IIDs, and LCP magic.
+    assert!(iface_name(&json!(".."), "interface").is_err());
+    assert!(iface_name(&json!("eth0:1"), "interface").is_err());
+    assert!(iface_name(&json!("eth\x010"), "interface").is_err());
+    assert!(mac_text(&json!("02:00:zz:00:00:01")).is_err());
+    assert!(mac_text(&json!("evil020000000001")).is_err());
+    assert_eq!(mac_text(&json!("0200.0000.0001")).unwrap(), "02:00:00:00:00:01");
+    assert!(iid_hex(&json!("zzzz0102030405060708")).is_err());
+    assert!(crate::normalize_lcp_magic_hex(&json!("zzzz01020304")).is_err());
+}
+
+#[test]
+fn disconnect_fails_closed_even_when_padt_transmission_fails() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", tunnel_dial(json!({"wan_core_sync": true, "wan_core_apply": true})));
+    t.w().padt_send_error = "link is down".to_string();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["padt_sent"], false);
+    assert!(js::text(&last["padt_error"]).contains("link is down"));
+    assert!(!t.has("tunnel_configs", "active"), "disconnect must clear tunnel config even if PADT fails");
+    assert!(!t.has("l2_identities", "default"), "disconnect must release L2 identity even if PADT fails");
+    assert_eq!(t.data("wan_links", "default")["usable"], false, "disconnect must fail-close wan_links");
+}
+
+#[test]
+fn upgrade_restore_does_not_poison_feature_probing_and_worker_disconnect_clears_local_timer() {
+    let mut t = T::new(Opts { echo_replies: true, kfuncs: true, direct: true, worker_timers: true, ..auth("none") });
+    // First message is onUpgradeRestore where plugin.host is unavailable; features must stay uncached until reconcile.
+    t.h.run(veer_plugin::MsgKind::UpgradeRestore, "onUpgradeRestore", json!({"upgrade": {"state": {"schema_version": 1}}})).unwrap();
+    assert_eq!(t.h.plugin.features, None, "onUpgradeRestore must not cache empty features");
+    t.reconcile();
+    assert_eq!(t.h.plugin.features, Some((true, true, true)));
+
+    t.run("dial", plain_dial(json!({"auth": "none", "keepalive_interval_ms": 10000})));
+    assert!(t.h.fake.local_timer("lcp_echo").is_some());
+    t.w().padt_send_error = "link is down".to_string();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
+    assert!(t.h.fake.local_timer("lcp_echo").is_none(), "fail-closed disconnect must clear worker local lcp_echo timer");
 }

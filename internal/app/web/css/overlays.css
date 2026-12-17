@@ -196,9 +196,9 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .action-dropdown-menu button:hover, .action-dropdown-menu button:focus-visible,
 .theme-menu button:hover, .theme-menu button:focus-visible { background: var(--accent-soft); color: var(--ink); outline-offset: -2px; }
 .action-dropdown-menu button:disabled { cursor: not-allowed; opacity: .45; background: transparent; }
-.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation),
-.patchbay .action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation) { color: var(--danger); }
-.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation):hover { background: var(--danger-bg); color: var(--danger); }
+.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove),
+.patchbay .action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove) { color: var(--danger); }
+.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove):hover { background: var(--danger-bg); color: var(--danger); }
 .theme-menu button { color: var(--ink-2); }
 .theme-menu button[aria-checked='true'] { color: var(--ink); font-weight: 500; }
 

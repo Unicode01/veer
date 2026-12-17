@@ -11,6 +11,7 @@ use anyhow::{anyhow, Result};
 
 use super::pending::{plugin_control_net_neigh_lease_key, plugin_control_net_route_lease_key, plugin_control_net_rule_lease_key};
 use super::*;
+use crate::plugin_control_net_qdisc::{PluginControlNetQdiscAdmin, PluginControlNetQdiscInfo, PluginControlNetQdiscRequest};
 use crate::plugin_control_net_scope::PluginControlNetNamespaceRunner;
 
 #[derive(Default)]
@@ -43,6 +44,11 @@ pub struct PluginControlNetAdminTest {
     /// Serve [`PluginControlNetAdmin::namespace_runner`].
     pub runner: bool,
     pub run_namespaces: Mutex<Vec<String>>,
+    /// Root qdiscs by interface (a link without one has the default
+    /// `noqueue`, handle 0).
+    pub qdiscs: Mutex<BTreeMap<String, PluginControlNetQdiscInfo>>,
+    /// Errors of `qdisc_replace` by interface, after the call is recorded.
+    pub qdisc_replace_errors: BTreeMap<String, String>,
 }
 
 fn injected(errors: &BTreeMap<String, String>, key: &str) -> Result<()> {
@@ -434,8 +440,67 @@ impl PluginControlNetAdmin for PluginControlNetAdminTest {
         Some(self)
     }
 
+    fn qdisc_admin(&self) -> Option<&dyn PluginControlNetQdiscAdmin> {
+        Some(self)
+    }
+
     fn namespace_runner(&self) -> Option<&dyn PluginControlNetNamespaceRunner> {
         self.runner.then_some(self as &dyn PluginControlNetNamespaceRunner)
+    }
+}
+
+impl PluginControlNetAdminTest {
+    /// The root of `interface` as the admin reports it.
+    pub fn qdisc_root(&self, interface: &str) -> PluginControlNetQdiscInfo {
+        if let Some(info) = self.qdiscs.lock().unwrap().get(interface) {
+            return info.clone();
+        }
+        PluginControlNetQdiscInfo { interface: interface.into(), if_index: self.link_info(interface).if_index, kind: "noqueue".into(), ..Default::default() }
+    }
+
+    /// Puts a root qdisc on `interface` (as `tc qdisc add` would).
+    pub fn set_qdisc_root(&self, interface: &str, kind: &str, handle: u32) {
+        let info = PluginControlNetQdiscInfo { interface: interface.into(), if_index: self.link_info(interface).if_index, kind: kind.into(), handle, ..Default::default() };
+        self.qdiscs.lock().unwrap().insert(interface.into(), info);
+    }
+}
+
+impl PluginControlNetQdiscAdmin for PluginControlNetAdminTest {
+    fn qdisc_list(&self, interface: &str) -> Result<Vec<PluginControlNetQdiscInfo>> {
+        self.record(format!("qdiscList:{interface}"));
+        if !interface.is_empty() {
+            return Ok(vec![self.qdisc_root(interface)]);
+        }
+        let mut names: Vec<String> = self.links.lock().unwrap().keys().cloned().collect();
+        names.extend(self.qdiscs.lock().unwrap().keys().cloned());
+        names.sort();
+        names.dedup();
+        Ok(names.iter().map(|name| self.qdisc_root(name)).collect())
+    }
+
+    fn qdisc_replace(&self, req: &PluginControlNetQdiscRequest) -> Result<()> {
+        self.record(format!("qdiscReplace:{}:{}", req.interface, req.kind));
+        injected(&self.qdisc_replace_errors, &req.interface)?;
+        let mut info = self.qdisc_root(&req.interface);
+        // The kernel changes a root of the same kind in place and gives a
+        // new one the next free handle.
+        if info.kind != req.kind || info.is_default() {
+            info.handle = 0x8001_0000;
+        }
+        info.kind = req.kind.clone();
+        info.cake = Some(req.cake);
+        self.qdiscs.lock().unwrap().insert(req.interface.clone(), info);
+        Ok(())
+    }
+
+    fn qdisc_delete(&self, interface: &str, handle: u32) -> Result<bool> {
+        self.record(format!("qdiscDelete:{interface}:{handle:x}"));
+        let current = self.qdisc_root(interface);
+        if current.is_default() || current.handle != handle {
+            return Ok(false);
+        }
+        self.qdiscs.lock().unwrap().remove(interface);
+        Ok(true)
     }
 }
 

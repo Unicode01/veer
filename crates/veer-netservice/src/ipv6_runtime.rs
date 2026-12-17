@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::anyhow;
 
-use crate::dhcpv4_helpers::sort_and_dedupe_strings;
+use crate::dhcpv4_helpers::{dedupe_strings, sort_and_dedupe_strings};
 use crate::types::{DHCPv6Config, IPv6RuntimeCounter, RAConfig, RAPrefixLifetime};
 
 /// Go `IPv6AssignmentRuntimeStats`.
@@ -377,7 +377,9 @@ impl IPv6AssignmentRuntime {
         }
         for (target, cfg) in dhcpv6.iter_mut() {
             cfg.addresses = sort_and_dedupe_strings(&cfg.addresses);
-            cfg.dns_servers = sort_and_dedupe_strings(&cfg.dns_servers);
+            // DNS servers stay in the order the plans give them: clients
+            // ask the first one first.
+            cfg.dns_servers = dedupe_strings(&cfg.dns_servers);
             let ra = advertisements.entry(target.clone()).or_default();
             ra.target_interface = target.clone();
             ra.managed = true;
@@ -386,7 +388,7 @@ impl IPv6AssignmentRuntime {
             let mut cfg = cfg.clone();
             cfg.prefixes = sort_and_dedupe_strings(&cfg.prefixes);
             cfg.routes = sort_and_dedupe_strings(&cfg.routes);
-            cfg.dns_servers = sort_and_dedupe_strings(&cfg.dns_servers);
+            cfg.dns_servers = dedupe_strings(&cfg.dns_servers);
             if let Err(err) = ops.ensure_ipv6_ra(&cfg) {
                 if !target_gone_now(target, &mut states, &mut gone) {
                     let msg = format!("advertise ipv6 on {target}: {err:#}");

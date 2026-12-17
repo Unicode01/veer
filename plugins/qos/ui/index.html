@@ -1,0 +1,946 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QoS</title>
+  <style>
+    /* QoS */
+    .qos-line { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
+    .qos-line-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
+    .qos-line-name { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .qos-line-name strong { color: var(--veer-text); font-size: var(--veer-fs-md); overflow-wrap: anywhere; }
+    .qos-advanced-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding-top: 8px; align-items: end; }
+    .qos-line-actions { display: flex; justify-content: flex-end; }
+    .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
+    .qos-check { display: flex; align-items: center; min-height: 32px; }
+    .qos-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
+    /* A title or label with its "?" help beside it. */
+    .qos-title-row, .qos-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
+    .qos-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .qos-shares .veer-field > span { overflow-wrap: anywhere; }
+    .qos-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+    .qos-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+    .qos-message { white-space: normal; overflow-wrap: anywhere; }
+    .qos-tins { display: flex; flex-direction: column; gap: 2px; white-space: nowrap; }
+    @media (max-width: 960px) {
+      .qos-line-grid, .qos-advanced-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 620px) {
+      .qos-line-grid, .qos-advanced-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <script>
+    (function () {
+      const F = window.VeerPluginHost;
+      if (!F) {
+        document.body.textContent = 'VeerPluginHost is not available.';
+        return;
+      }
+      const notify = F.notify;
+      const notifyError = F.notifyError;
+
+      const messages = {
+        'zh-CN': {
+          'status.idle': '空闲',
+          'status.loading': '加载中',
+          'status.saving': '保存中',
+          'status.saved': '已保存',
+          'status.saveFailed': '保存失败',
+          'status.unsaved': '有未保存的更改',
+          'desc': '智能流控（SQM）：用 cake 整形 WAN 上行和 LAN 下行，线路跑满时延迟不再上涨。',
+          'desc.more': '上行在每条 WAN 线路的物理口上整形，下行在每个 LAN 网桥上整形。线路跑满时包在路由器上排队并公平调度，而不是堆在运营商的缓冲里。',
+          'confirm.reload.title': '放弃未保存的更改？',
+          'confirm.reload.message': '重新加载会用已保存的设置替换表单里的修改。',
+          'confirm.reload.confirm': '放弃并重新加载',
+          'confirm.cancel': '取消',
+          'kpi.state': '状态',
+          'kpi.upload': '上行整形',
+          'kpi.download': '下行整形',
+          'kpi.throughput': '当前吞吐',
+          'state.on': '已启用',
+          'state.off': '未启用',
+          'shaped.title': '整形器',
+          'shaped.desc': '每个接口一行：上行在 WAN 物理口，下行在 LAN 网桥。',
+          'col.role': '方向',
+          'col.interface': '接口',
+          'col.source': '线路 / LAN',
+          'col.rate': '速率',
+          'col.link': '线路类型',
+          'col.state': '状态',
+          'col.message': '原因',
+          'role.upload': '上行',
+          'role.download': '下行',
+          'entry.active': '生效',
+          'entry.waiting': '等待',
+          'entry.conflict': '冲突',
+          'entry.unsupported': '不支持',
+          'entry.error': '错误',
+          'empty.notShaping': '没有在整形。',
+          'settings.title': '设置',
+          'settings.desc': '每条线路填上行和下行速率；留空或 0 表示这个方向不整形。',
+          'field.enabled': '启用流控',
+          'hint.rate': '填实测速率的 90%–95%：整形点要略低于线路速率，排队才发生在路由器上。',
+          'hint.lan': '下行在 LAN 网桥上整形：发给路由器自己的下载不经过网桥，不整形；LAN 内部互访不受影响；路由器发往 LAN 的流量和跨 LAN 的流量算在目的 LAN 的下行额度里。',
+          'hint.fastpath': 'LAN 网桥挂上整形后，下行不再走“直达成员端口”的快路径，包要经过网桥的队列。',
+          'lines.title': '线路',
+          'lines.empty': '没有 WAN Core 线路。没有用 WAN Core 时，可以直接按出口接口添加线路。',
+          'line.wan': 'WAN {{name}}',
+          'line.interfaceTitle': '出口接口',
+          'line.down': '当前不可用',
+          'field.interface': '出口接口',
+          'field.upload': '上行（Mbit/s）',
+          'field.download': '下行（Mbit/s）',
+          'field.link': '线路类型',
+          'field.overhead': '开销（字节）',
+          'field.mpu': '最小包长（字节）',
+          'field.linkLayer': '链路层',
+          'field.ackFilter': 'ACK 过滤',
+          'advanced.title': '高级',
+          'link.auto': '自动（PPPoE / 以太网）',
+          'link.ethernet': '以太网 / 光纤',
+          'link.pppoe': 'PPPoE',
+          'link.docsis': 'DOCSIS（有线电视）',
+          'link.vdsl2': 'VDSL2',
+          'link.vdsl2-pppoe': 'VDSL2 + PPPoE',
+          'link.adsl-pppoe': 'ADSL + PPPoE',
+          'link.raw': '不补偿',
+          'link.custom': '自定义',
+          'layer.default': '按线路类型',
+          'layer.none': '无',
+          'layer.atm': 'ATM',
+          'layer.ptm': 'PTM',
+          'ack.auto': '自动（下行 ≥ 上行 10 倍时开）',
+          'ack.on': '开',
+          'ack.off': '关',
+          'placeholder.preset': '按线路类型',
+          'shares.title': 'LAN 下行额度',
+          'shares.desc': '有多个 LAN 时每个 LAN 分到下行总额的百分比；留空的 LAN 平分剩下的。各 LAN 的额度不能互相借用。',
+          'live.title': '实时',
+          'live.desc': '页面打开时每 2 秒读一次计数，按两次的差算速率。',
+          'col.throughput': '吞吐',
+          'col.drops': '丢包/秒',
+          'col.ecn': 'ECN 标记/秒',
+          'col.backlog': '积压',
+          'col.delay': '排队延迟（平均 / 峰值）',
+          'tin.label': 'tin {{n}}：{{avg}} / {{peak}}',
+          'empty.live': '没有整形器。',
+          'warn.xdp_engine': 'XDP 转发引擎直接把包交给网卡驱动，不经过 qdisc：走 XDP 的流量不被整形。',
+          'warn.lan_shares': '各 LAN 的下行额度加起来超过可用线路的下行总额：没有分到额度的 LAN 按最小速率算。',
+          'warn.remove_failed': '有整形器没能摘掉：{{message}}',
+          'warn.unsupported': '内核没有 cake（模块 sch_cake 不可用）：{{interfaces}} 没有整形。',
+          'warn.conflict': '{{interfaces}} 上有不属于本插件的队列，没有整形。',
+          'action.save': '保存设置',
+          'action.reload': '重新加载',
+          'action.addLine': '添加接口线路',
+          'action.remove': '移除',
+          'action.refresh': '刷新',
+          'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
+          'toast.saved': '设置已保存。',
+          'error.rate': '{{line}}：{{field}}必须是 0.1 到 10000 之间的数，或留空。',
+          'error.interface': '请填写出口接口。',
+          'error.interfaceInvalid': '出口接口名称无效（{{iface}}）。',
+          'error.duplicateInterface': '接口 {{iface}} 重复出现。',
+          'error.maxLines': '最多配置 8 条线路。',
+          'error.int': '{{line}}：{{field}}必须是 {{min}} 到 {{max}} 之间的整数，或留空。',
+          'error.raw': '{{line}}：“不补偿”不能再填开销、最小包长或链路层。',
+          'error.share': '{{lan}} 的额度必须是 0 到 100 之间的整数，或留空。',
+          'error.shares': 'LAN 额度加起来是 {{total}}%，超过 100%。',
+          'unit.mbit': '{{value}} Mbit/s',
+          'unit.ms': '{{value}} ms'
+        },
+        'en-US': {
+          'status.idle': 'Idle',
+          'status.loading': 'Loading',
+          'status.saving': 'Saving',
+          'status.saved': 'Saved',
+          'status.saveFailed': 'Save failed',
+          'status.unsaved': 'Unsaved changes',
+          'desc': 'Smart queue management (SQM): cake shapes the WAN upload and the LAN download, so latency stays low with the line full.',
+          'desc.more': 'The upload is shaped on each WAN line\'s physical interface, the download on each LAN bridge. With the line full, packets queue on the router and are scheduled fairly instead of piling up in the provider\'s buffers.',
+          'confirm.reload.title': 'Discard unsaved changes?',
+          'confirm.reload.message': 'Reloading replaces the changes in the form with the saved settings.',
+          'confirm.reload.confirm': 'Discard and Reload',
+          'confirm.cancel': 'Cancel',
+          'kpi.state': 'State',
+          'kpi.upload': 'Upload Shapers',
+          'kpi.download': 'Download Shapers',
+          'kpi.throughput': 'Throughput',
+          'state.on': 'Enabled',
+          'state.off': 'Off',
+          'shaped.title': 'Shapers',
+          'shaped.desc': 'One row per interface: the upload on the WAN\'s physical interface, the download on the LAN bridge.',
+          'col.role': 'Direction',
+          'col.interface': 'Interface',
+          'col.source': 'Line / LAN',
+          'col.rate': 'Rate',
+          'col.link': 'Line Type',
+          'col.state': 'State',
+          'col.message': 'Reason',
+          'role.upload': 'Upload',
+          'role.download': 'Download',
+          'entry.active': 'Active',
+          'entry.waiting': 'Waiting',
+          'entry.conflict': 'Conflict',
+          'entry.unsupported': 'Unsupported',
+          'entry.error': 'Error',
+          'empty.notShaping': 'Nothing is being shaped.',
+          'settings.title': 'Settings',
+          'settings.desc': 'Give each line its upload and download rate; empty or 0 leaves that direction unshaped.',
+          'field.enabled': 'Enable QoS',
+          'hint.rate': 'Enter 90%–95% of the measured rate: the shaper must sit a little below the line rate for the queue to form on the router.',
+          'hint.lan': 'The download is shaped on the LAN bridge: downloads to the router itself do not cross the bridge and are not shaped; traffic between hosts of one LAN is not affected; traffic from the router to a LAN and between LANs counts against the destination LAN\'s download.',
+          'hint.fastpath': 'With a shaper on a LAN bridge, the download no longer takes the fast path straight to the member ports: packets go through the bridge\'s queue.',
+          'lines.title': 'Lines',
+          'lines.empty': 'No WAN Core lines. Without WAN Core, add a line by its egress interface.',
+          'line.wan': 'WAN {{name}}',
+          'line.interfaceTitle': 'Egress interface',
+          'line.down': 'Not usable now',
+          'field.interface': 'Egress Interface',
+          'field.upload': 'Upload (Mbit/s)',
+          'field.download': 'Download (Mbit/s)',
+          'field.link': 'Line Type',
+          'field.overhead': 'Overhead (bytes)',
+          'field.mpu': 'Minimum Packet (bytes)',
+          'field.linkLayer': 'Link Layer',
+          'field.ackFilter': 'ACK Filter',
+          'advanced.title': 'Advanced',
+          'link.auto': 'Automatic (PPPoE / Ethernet)',
+          'link.ethernet': 'Ethernet / fibre',
+          'link.pppoe': 'PPPoE',
+          'link.docsis': 'DOCSIS (cable)',
+          'link.vdsl2': 'VDSL2',
+          'link.vdsl2-pppoe': 'VDSL2 + PPPoE',
+          'link.adsl-pppoe': 'ADSL + PPPoE',
+          'link.raw': 'No compensation',
+          'link.custom': 'Custom',
+          'layer.default': 'From the line type',
+          'layer.none': 'None',
+          'layer.atm': 'ATM',
+          'layer.ptm': 'PTM',
+          'ack.auto': 'Automatic (on when the download is 10× the upload)',
+          'ack.on': 'On',
+          'ack.off': 'Off',
+          'placeholder.preset': 'From the line type',
+          'shares.title': 'LAN Download Shares',
+          'shares.desc': 'With more than one LAN, the percent of the download each LAN gets; LANs left empty split the rest. A LAN cannot borrow another\'s share.',
+          'live.title': 'Live',
+          'live.desc': 'While the page is open the counters are read every 2 s; rates come from two readings.',
+          'col.throughput': 'Throughput',
+          'col.drops': 'Drops/s',
+          'col.ecn': 'ECN Marks/s',
+          'col.backlog': 'Backlog',
+          'col.delay': 'Queue Delay (avg / peak)',
+          'tin.label': 'tin {{n}}: {{avg}} / {{peak}}',
+          'empty.live': 'No shapers.',
+          'warn.xdp_engine': 'The XDP forwarding engine hands packets straight to the NIC driver, past the qdiscs: traffic it forwards is not shaped.',
+          'warn.lan_shares': 'The LANs\' download shares add up to more than the usable lines\' download: a LAN without a share gets the smallest rate.',
+          'warn.remove_failed': 'A shaper could not be removed: {{message}}',
+          'warn.unsupported': 'The kernel has no cake (module sch_cake is not available): {{interfaces}} not shaped.',
+          'warn.conflict': '{{interfaces}} has a queue this plugin did not set, so it is not shaped.',
+          'action.save': 'Save Settings',
+          'action.reload': 'Reload',
+          'action.addLine': 'Add Interface Line',
+          'action.remove': 'Remove',
+          'action.refresh': 'Refresh',
+          'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
+          'toast.saved': 'Settings saved.',
+          'error.rate': '{{line}}: {{field}} must be a number from 0.1 to 10000, or empty.',
+          'error.interface': 'Enter the egress interface.',
+          'error.interfaceInvalid': 'Invalid egress interface name ({{iface}}).',
+          'error.duplicateInterface': 'Interface {{iface}} is listed more than once.',
+          'error.maxLines': 'At most 8 lines are allowed.',
+          'error.int': '{{line}}: {{field}} must be a whole number from {{min}} to {{max}}, or empty.',
+          'error.raw': '{{line}}: "No compensation" takes no overhead, minimum packet or link layer.',
+          'error.share': 'The share of {{lan}} must be a whole number from 0 to 100, or empty.',
+          'error.shares': 'The LAN shares add up to {{total}}%, more than 100%.',
+          'unit.mbit': '{{value}} Mbit/s',
+          'unit.ms': '{{value}} ms'
+        }
+      };
+
+      // What the plugin accepts (plugins/qos/src/config.rs).
+      const RECORD_KEY = 'default';
+      const LINKS = ['auto', 'ethernet', 'pppoe', 'docsis', 'vdsl2', 'vdsl2-pppoe', 'adsl-pppoe', 'raw', 'custom'];
+      const MIN_KBPS = 100;
+      const MAX_KBPS = 10000000;
+      const STATS_REFRESH_MS = 2000;
+
+      // A rate field in Mbit/s as the kbit/s the plugin takes: 0 when empty,
+      // null when out of range.
+      function kbpsFromMbit(text) {
+        const trimmed = String(text == null ? '' : text).trim();
+        if (trimmed === '') return 0;
+        const value = Number(trimmed);
+        if (!Number.isFinite(value)) return null;
+        if (value === 0) return 0;
+        const kbps = Math.round(value * 1000);
+        return kbps >= MIN_KBPS && kbps <= MAX_KBPS ? kbps : null;
+      }
+      function mbitText(kbps) {
+        const value = Number(kbps) || 0;
+        return value > 0 ? String(Math.round(value) / 1000) : '';
+      }
+      // A whole number field: null when empty, undefined when invalid.
+      function optionalInt(text, min, max) {
+        const trimmed = String(text == null ? '' : text).trim();
+        if (trimmed === '') return null;
+        const value = Number(trimmed);
+        return Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+      }
+      // The settings lines from the form's rows: a row with neither rate is
+      // left out. Throws the first problem as text, through `T`.
+      function linesFromRows(rows, T) {
+        const lines = [];
+        const seen = new Set();
+        rows.forEach(function (row) {
+          const iface = String(row.interface || '').trim();
+          const name = row.wan ? T('line.wan', { name: row.wan }) : (iface || T('line.interfaceTitle'));
+          const upload = kbpsFromMbit(row.upload);
+          const download = kbpsFromMbit(row.download);
+          if (upload === null) throw new Error(T('error.rate', { line: name, field: T('field.upload') }));
+          if (download === null) throw new Error(T('error.rate', { line: name, field: T('field.download') }));
+          if (!upload && !download) return;
+          if (!row.wan) {
+            if (!iface) throw new Error(T('error.interface'));
+            if (iface === '.' || iface === '..' || new TextEncoder().encode(iface).length > 15 || /[\s/\\:\x00-\x1f\x7f]/.test(iface)) {
+              throw new Error(T('error.interfaceInvalid', { iface }));
+            }
+          }
+          const key = row.wan ? 'wan:' + row.wan : 'iface:' + iface;
+          if (seen.has(key)) throw new Error(T('error.duplicateInterface', { iface: row.wan || iface }));
+          seen.add(key);
+          const overhead = optionalInt(row.overhead, -64, 256);
+          const mpu = optionalInt(row.mpu, 0, 256);
+          if (overhead === undefined) throw new Error(T('error.int', { line: name, field: T('field.overhead'), min: -64, max: 256 }));
+          if (mpu === undefined) throw new Error(T('error.int', { line: name, field: T('field.mpu'), min: 0, max: 256 }));
+          const linkLayer = ['none', 'atm', 'ptm'].includes(row.link_layer) ? row.link_layer : null;
+          const link = LINKS.includes(row.link) ? row.link : 'auto';
+          if (link === 'raw' && (overhead !== null || mpu !== null || linkLayer !== null)) throw new Error(T('error.raw', { line: name }));
+          lines.push({
+            wan: row.wan || null,
+            interface: row.wan ? null : iface,
+            upload_kbps: upload,
+            download_kbps: download,
+            link,
+            overhead,
+            mpu,
+            link_layer: linkLayer,
+            ack_filter: ['on', 'off'].includes(row.ack_filter) ? row.ack_filter : 'auto'
+          });
+        });
+        if (lines.length > 8) throw new Error(T('error.maxLines'));
+        return lines;
+      }
+      // Rates per interface from two `stats` readings: bit/s, drops and ECN
+      // marks per second. Counters that went back (a new qdisc) give none.
+      function sampleRates(previous, next) {
+        const out = {};
+        if (!previous || !next) return out;
+        const seconds = (Number(next.sampled_at_ms) - Number(previous.sampled_at_ms)) / 1000;
+        if (!(seconds > 0)) return out;
+        const before = {};
+        (Array.isArray(previous.interfaces) ? previous.interfaces : []).forEach(function (item) { before[item.interface] = item; });
+        (Array.isArray(next.interfaces) ? next.interfaces : []).forEach(function (item) {
+          const old = before[item.interface];
+          if (!old || !old.stats || !item.stats) return;
+          const ecn = function (stats) {
+            const tins = stats && stats.cake && Array.isArray(stats.cake.tins) ? stats.cake.tins : [];
+            return tins.reduce(function (sum, tin) { return sum + Number(tin.ecn_marked_packets || 0); }, 0);
+          };
+          const bytes = Number(item.stats.bytes || 0) - Number(old.stats.bytes || 0);
+          const drops = Number(item.stats.drops || 0) - Number(old.stats.drops || 0);
+          const marks = ecn(item.stats) - ecn(old.stats);
+          if (!Number.isFinite(bytes) || !Number.isFinite(drops) || !Number.isFinite(marks) || bytes < 0 || drops < 0 || marks < 0) return;
+          out[item.interface] = { bps: bytes * 8 / seconds, drops: drops / seconds, ecn: marks / seconds };
+        });
+        return out;
+      }
+
+      const textBindings = [];
+      let statusKey = 'status.idle';
+      let settingsRecord = null;
+      let wanRecords = [];
+      let lanRecords = [];
+      let rows = [];
+      let shareInputs = {};
+      let view = null;
+      let viewError = '';
+      let previousSample = null;
+      let rates = {};
+      let statsInFlight = false;
+      let pendingButton = null;
+      let pendingLabel = '';
+      // Edits not saved yet: shown in the status, and Reload asks before dropping them.
+      let dirty = false;
+      function markDirty() {
+        if (dirty) return;
+        dirty = true;
+        setStatus('status.unsaved');
+      }
+
+      function T(key, params) { return F.t(messages, key, params); }
+      function bindText(node, key, params) {
+        node.textContent = T(key, params);
+        textBindings.push({ node, key, params });
+        return node;
+      }
+      // Help behind a "?": the host's tip, or a title on older hosts. Bound tips follow the
+      // locale; the ones made while rendering are made again.
+      function tipNode(text) {
+        return F.tip ? F.tip(text) : F.h('span', { className: 'veer-tip', text: '?', title: text });
+      }
+      function boundTip(key) {
+        const node = tipNode(T(key));
+        textBindings.push({ node, key, attr: F.tip ? 'aria-label' : 'title' });
+        return node;
+      }
+      function titleRow(tag, className, titleKey, helpKey) {
+        return F.h('div', { className: 'qos-title-row' }, [textNode(tag, { className }, titleKey), helpKey ? boundTip(helpKey) : null]);
+      }
+      // The dashboard scrolls, not the frame: the host brings a part of the page into view.
+      function reveal(node) {
+        if (F.scrollIntoView) F.scrollIntoView(node);
+        else node.scrollIntoView({ block: 'nearest' });
+      }
+      function textNode(tag, opts, key, params) { return bindText(F.h(tag, opts || {}), key, params); }
+      function i18nButton(key, handler, secondary) { return bindText(F.button(T(key), handler, secondary), key); }
+      function mono(node) {
+        node.classList.add('veer-mono');
+        return node;
+      }
+      let labelSeq = 0;
+      // A field label, with its help behind a "?". The control is named by the label text alone
+      // (not by the help, nor, for a list, by the option it shows).
+      function localField(labelKey, control, help) {
+        const text = F.h('span', { text: T(labelKey), attrs: { id: 'qos-label-' + (++labelSeq) } });
+        control.setAttribute('aria-labelledby', text.id);
+        return F.h('label', { className: F.classes.field }, [help ? F.h('span', { className: 'qos-label' }, [text, tipNode(help)]) : text, control]);
+      }
+      function field(labelKey, control, extraClass) {
+        return F.h('label', { className: F.classes.field + (extraClass ? ' ' + extraClass : '') }, [textNode('span', null, labelKey), control]);
+      }
+      function cardHead(titleKey, helpKey, extra) {
+        return F.h('div', { className: F.classes.toolbar }, [titleRow('h2', F.classes.title, titleKey, helpKey), extra || null]);
+      }
+      function empty(text) {
+        return F.h('p', { className: F.classes.description, text });
+      }
+      // Notices close with their own button (F.notice) and stay closed while their text is
+      // the same; an older host shows the text.
+      function note(text, error) {
+        const className = 'qos-note' + (error ? ' is-error' : '');
+        if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className });
+        return F.h('p', { className, text });
+      }
+      function pill(text, tone) {
+        return F.h('span', { className: F.classes.status, text, attrs: { 'data-tone': tone } });
+      }
+      function select(values, prefix) {
+        return F.h('select', { className: F.classes.input }, values.map(function (value) {
+          return F.h('option', { text: T(prefix + (value || 'default')), attrs: { value } });
+        }));
+      }
+      function mbit(bps) {
+        const value = Number(bps) / 1e6;
+        if (!Number.isFinite(value)) return '—';
+        return T('unit.mbit', { value: value >= 100 ? Math.round(value) : value.toFixed(1) });
+      }
+      function rateText(kbps) {
+        return Number(kbps) > 0 ? mbit(Number(kbps) * 1000) : '—';
+      }
+      function perSecond(value) {
+        if (value == null || !Number.isFinite(Number(value))) return '—';
+        const n = Number(value);
+        return n >= 10 ? Math.round(n).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN') : n.toFixed(1);
+      }
+      function delay(us) {
+        const value = Number(us) / 1000;
+        return Number.isFinite(value) ? T('unit.ms', { value: value >= 100 ? Math.round(value) : value.toFixed(1) }) : '—';
+      }
+      // Tables whose cells hold pills; roles[i] marks a column for the phone layout.
+      function nodeTable(headers, tableRows, roles) {
+        roles = roles || [];
+        return F.h('div', null, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, tableRows.map(function (row) {
+            return F.h('tr', null, row.map(function (value, index) {
+              const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index] === 'status') cell.className = F.classes.cellStatus;
+              if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              return cell;
+            }));
+          }))
+        ])]);
+      }
+
+      // Read-only mode (VeerPluginHost.readOnly): the host refuses every
+      // change, so the buttons that make one are off. The stats action is
+      // a query and keeps running.
+      function readOnly() { return F.readOnly === true; }
+
+      // ---- elements -----------------------------------------------------
+
+      const status = F.status(T('status.idle'));
+      const kpiStrip = F.h('div', { className: F.classes.grid });
+      const warningsBody = F.h('div', { className: F.classes.stack });
+      const shapedBody = F.h('div', { className: F.classes.stack });
+      const linesBody = F.h('div', { className: F.classes.stack });
+      const sharesBody = F.h('div', { className: F.classes.stack });
+      const liveBody = F.h('div', { className: F.classes.stack });
+      const enabledInput = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
+      const saveButton = i18nButton('action.save', function () { save(); });
+      const reloadButton = i18nButton('action.reload', async function () {
+        if (pendingButton) return;
+        if (dirty && !await F.confirm({ title: T('confirm.reload.title'), message: T('confirm.reload.message'), confirmText: T('confirm.reload.confirm'), cancelText: T('confirm.cancel'), danger: true })) return;
+        runTask(reloadButton, T('status.loading'), async function () {
+          await loadRecords();
+          setStatus('status.idle');
+        }).catch(function (e) { notifyError(e); });
+      }, true);
+      // A new line goes last: it comes into view with its interface field focused.
+      const addLineButton = i18nButton('action.addLine', function () {
+        if (readOnly()) return;
+        rows.push(newRow({ interface: '' }));
+        markDirty();
+        renderLines();
+        const added = linesBody.lastElementChild;
+        reveal(added);
+        const input = added.querySelector('input');
+        if (input) input.focus({ preventScroll: true });
+      }, true);
+      enabledInput.addEventListener('change', markDirty);
+      const refreshButton = i18nButton('action.refresh', function () {
+        runTask(refreshButton, T('status.loading'), function () { return loadStats(); }).catch(function () {});
+      }, true);
+
+      // ---- buttons ------------------------------------------------------
+
+      function setBusy(button, busy, text) {
+        pendingButton = busy ? button : null;
+        pendingLabel = busy && text ? text : '';
+        syncButtons();
+      }
+      async function runTask(button, busyText, task) {
+        if (pendingButton) return;
+        setBusy(button, true, busyText);
+        try {
+          await task();
+        } finally {
+          setBusy(button, false);
+          F.requestResize();
+        }
+      }
+      function buttonState(button, labelKey, writes) {
+        F.setButtonState(button, {
+          label: button === pendingButton ? pendingLabel : T(labelKey),
+          busy: button === pendingButton,
+          disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
+          title: writes && readOnly() ? T('hint.readOnly') : ''
+        });
+      }
+      function syncButtons() {
+        buttonState(saveButton, 'action.save', true);
+        buttonState(addLineButton, 'action.addLine', true);
+        buttonState(reloadButton, 'action.reload', false);
+        buttonState(refreshButton, 'action.refresh', false);
+        enabledInput.disabled = readOnly();
+        Object.keys(shareInputs).forEach(function (k) { shareInputs[k].disabled = readOnly(); });
+      }
+      function rowButton(labelKey, handler) {
+        const button = F.button(T(labelKey), function () {
+          if (readOnly() || pendingButton) return;
+          return handler();
+        }, true);
+        F.setButtonState(button, {
+          label: T(labelKey),
+          disabled: readOnly(),
+          title: readOnly() ? T('hint.readOnly') : '',
+          tone: 'danger'
+        });
+        return button;
+      }
+      function setStatus(key) {
+        statusKey = key;
+        status.textContent = T(key);
+      }
+
+      // ---- records ------------------------------------------------------
+
+      function records(response) {
+        return response && Array.isArray(response.records) ? response.records.filter(function (record) { return record && record.key; }) : [];
+      }
+      function settingsData() {
+        const data = settingsRecord && settingsRecord.data && typeof settingsRecord.data === 'object' ? settingsRecord.data : {};
+        return { enabled: data.enabled === true, lines: Array.isArray(data.lines) ? data.lines : [], lan_shares: data.lan_shares && typeof data.lan_shares === 'object' ? data.lan_shares : {} };
+      }
+      // LAN Core's LANs that have a bridge.
+      function lans() {
+        return lanRecords.filter(function (record) {
+          const data = record.data || {};
+          return record.enabled !== false && data.bridge && (data.phase === 'applied' || data.phase === 'partial');
+        });
+      }
+      async function loadRecords() {
+        const values = await Promise.all([
+          F.data.list('settings', { limit: 1 }),
+          F.plugins.resources.list('wan_core', 'status', { limit: 64 }).catch(function () { return null; }),
+          F.plugins.resources.list('lan_core', 'status', { limit: 64 }).catch(function () { return null; })
+        ]);
+        settingsRecord = records(values[0]).find(function (record) { return record.key === RECORD_KEY; }) || null;
+        wanRecords = records(values[1]);
+        lanRecords = records(values[2]);
+        fillForm();
+        dirty = false;
+      }
+      function newRow(line) {
+        return {
+          wan: line.wan || '',
+          interface: line.wan ? '' : String(line.interface || ''),
+          upload: mbitText(line.upload_kbps),
+          download: mbitText(line.download_kbps),
+          link: LINKS.includes(line.link) ? line.link : 'auto',
+          overhead: line.overhead == null ? '' : String(line.overhead),
+          mpu: line.mpu == null ? '' : String(line.mpu),
+          link_layer: ['none', 'atm', 'ptm'].includes(line.link_layer) ? line.link_layer : '',
+          ack_filter: ['on', 'off'].includes(line.ack_filter) ? line.ack_filter : 'auto'
+        };
+      }
+      // The rows: the stored lines in order, then every WAN Core line not
+      // among them, unshaped.
+      function fillForm() {
+        const data = settingsData();
+        enabledInput.checked = data.enabled;
+        rows = data.lines.map(newRow);
+        wanRecords.forEach(function (record) {
+          if (!rows.some(function (row) { return row.wan === record.key; })) rows.push(newRow({ wan: record.key }));
+        });
+        renderLines();
+        renderShares();
+      }
+
+      // ---- form ---------------------------------------------------------
+
+      function bindInput(control, row, key) {
+        control.value = row[key];
+        control.addEventListener('input', function () { row[key] = control.value; markDirty(); });
+        control.addEventListener('change', function () { row[key] = control.value; markDirty(); });
+        return control;
+      }
+      function numberInput(row, key, attrs, placeholder) {
+        return bindInput(mono(F.h('input', { className: F.classes.input, attrs: Object.assign({ type: 'number', placeholder: placeholder || '' }, attrs) })), row, key);
+      }
+      function wanUsable(key) {
+        const record = wanRecords.find(function (item) { return item.key === key; });
+        return !!record && record.enabled !== false && record.data && record.data.usable === true;
+      }
+      function renderLines() {
+        linesBody.replaceChildren();
+        if (!rows.length) linesBody.appendChild(empty(T('lines.empty')));
+        const ro = readOnly();
+        rows.forEach(function (row, index) {
+          let name;
+          const wanExists = row.wan && wanRecords.some(function (item) { return item.key === row.wan; });
+          if (row.wan) {
+            name = F.h('div', { className: 'qos-line-name' }, [
+              F.h('strong', { text: T('line.wan', { name: row.wan }) }),
+              wanUsable(row.wan) ? null : F.h('span', { className: F.classes.description, text: T('line.down') })
+            ]);
+          } else {
+            const ifaceInput = bindInput(mono(F.h('input', { className: F.classes.input, attrs: { type: 'text', maxlength: '15', placeholder: 'eth0' } })), row, 'interface');
+            ifaceInput.disabled = ro;
+            name = localField('field.interface', ifaceInput);
+          }
+          const uploadInput = numberInput(row, 'upload', { min: '0', max: '10000', step: '0.1' }, '19');
+          const downloadInput = numberInput(row, 'download', { min: '0', max: '10000', step: '0.1' }, '95');
+          const linkSelect = bindInput(select(LINKS, 'link.'), row, 'link');
+          const overheadInput = numberInput(row, 'overhead', { min: '-64', max: '256', step: '1' }, T('placeholder.preset'));
+          const mpuInput = numberInput(row, 'mpu', { min: '0', max: '256', step: '1' }, T('placeholder.preset'));
+          const layerSelect = bindInput(select(['', 'none', 'atm', 'ptm'], 'layer.'), row, 'link_layer');
+          const ackSelect = bindInput(select(['auto', 'on', 'off'], 'ack.'), row, 'ack_filter');
+          [uploadInput, downloadInput, linkSelect, overheadInput, mpuInput, layerSelect, ackSelect].forEach(function (el) { el.disabled = ro; });
+          const parts = [
+            F.h('div', { className: 'qos-line-grid' }, [
+              name,
+              localField('field.upload', uploadInput),
+              localField('field.download', downloadInput, T('hint.lan') + '\n' + T('hint.fastpath')),
+              localField('field.link', linkSelect)
+            ]),
+            F.h('details', null, [
+              F.h('summary', { text: T('advanced.title') }),
+              F.h('div', { className: 'qos-advanced-grid' }, [
+                localField('field.overhead', overheadInput),
+                localField('field.mpu', mpuInput),
+                localField('field.linkLayer', layerSelect),
+                localField('field.ackFilter', ackSelect)
+              ])
+            ])
+          ];
+          if (!row.wan || !wanExists) {
+            parts.push(F.h('div', { className: 'qos-line-actions' }, [rowButton('action.remove', function () {
+              rows.splice(index, 1);
+              markDirty();
+              renderLines();
+            })]));
+          }
+          linesBody.appendChild(F.h('div', { className: 'qos-line' }, parts));
+        });
+        F.requestResize();
+      }
+      function renderShares() {
+        sharesBody.replaceChildren();
+        const prevValues = {};
+        Object.keys(shareInputs).forEach(function (k) { prevValues[k] = shareInputs[k].value; });
+        shareInputs = {};
+        const list = lans();
+        if (list.length < 2) {
+          sharesBody.hidden = true;
+          F.requestResize();
+          return;
+        }
+        sharesBody.hidden = false;
+        const shares = settingsData().lan_shares;
+        sharesBody.appendChild(F.h('div', { className: 'qos-title-row' }, [F.h('h3', { className: 'qos-section-title', text: T('shares.title') }), tipNode(T('shares.desc'))]));
+        sharesBody.appendChild(F.h('div', { className: 'qos-shares' }, list.map(function (record) {
+          const control = mono(F.h('input', { className: F.classes.input, attrs: { type: 'number', min: '0', max: '100', step: '1', placeholder: '%' } }));
+          control.value = Object.prototype.hasOwnProperty.call(prevValues, record.key) ? prevValues[record.key] : (shares[record.key] == null ? '' : String(shares[record.key]));
+          control.disabled = readOnly();
+          control.addEventListener('input', markDirty);
+          shareInputs[record.key] = control;
+          return F.h('label', { className: F.classes.field }, [F.h('span', { text: record.key + ' · ' + record.data.bridge + ' (%)' }), control]);
+        })));
+        F.requestResize();
+      }
+      // The shares from the form; stale keys for deleted LANs are dropped so they cannot block saving.
+      function sharesFromForm() {
+        const shares = {};
+        Object.keys(shareInputs).forEach(function (key) {
+          const value = optionalInt(shareInputs[key].value, 0, 100);
+          if (value === undefined) throw new Error(T('error.share', { lan: key }));
+          if (value !== null) shares[key] = value;
+        });
+        const total = Object.keys(shares).reduce(function (sum, key) { return sum + shares[key]; }, 0);
+        if (total > 100) throw new Error(T('error.shares', { total }));
+        return shares;
+      }
+      async function save() {
+        if (readOnly() || pendingButton) return;
+        let data;
+        try {
+          data = { enabled: enabledInput.checked, lines: linesFromRows(rows, T), lan_shares: sharesFromForm() };
+        } catch (e) {
+          notifyError(e);
+          return;
+        }
+        setBusy(saveButton, true, T('status.saving'));
+        setStatus('status.saving');
+        try {
+          await F.data.upsert('settings', RECORD_KEY, data, { enabled: true });
+          await loadRecords();
+          setStatus('status.saved');
+          notify(T('toast.saved'));
+        } catch (e) {
+          setStatus('status.saveFailed');
+          notifyError(e);
+        } finally {
+          setBusy(saveButton, false);
+          F.requestResize();
+        }
+        loadStats();
+      }
+
+      // ---- status and stats ---------------------------------------------
+
+      function statusRecord() { return view && view.status && typeof view.status === 'object' ? view.status : null; }
+      async function loadStats() {
+        if (statsInFlight) return;
+        statsInFlight = true;
+        try {
+          const response = await F.action('stats', {});
+          const next = response && response.result && typeof response.result === 'object' ? response.result : null;
+          rates = sampleRates(previousSample, next);
+          previousSample = next;
+          view = next;
+          viewError = '';
+        } catch (e) {
+          viewError = F.errorText(e);
+        } finally {
+          statsInFlight = false;
+          renderStatus();
+        }
+      }
+      function entries() {
+        const record = statusRecord();
+        return record && Array.isArray(record.interfaces) ? record.interfaces : [];
+      }
+      function renderKpis() {
+        const record = statusRecord();
+        const on = !!(record && record.enabled);
+        const list = entries();
+        const active = function (role) { return list.filter(function (entry) { return entry.role === role && entry.state === 'active'; }).length; };
+        let total = null;
+        Object.keys(rates).forEach(function (key) { total = (total || 0) + rates[key].bps; });
+        kpiStrip.replaceChildren(
+          F.h('div', { className: F.classes.stat }, [
+            F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }),
+            F.h('span', { className: F.classes.statValue }, [record ? pill(T(on ? 'state.on' : 'state.off'), on ? 'live' : 'off') : '—'])
+          ]),
+          F.stat(T('kpi.upload'), record ? String(active('upload')) : '—'),
+          F.stat(T('kpi.download'), record ? String(active('download')) : '—'),
+          F.stat(T('kpi.throughput'), total == null ? '—' : mbit(total))
+        );
+      }
+      function renderWarnings() {
+        warningsBody.replaceChildren();
+        if (viewError) warningsBody.appendChild(note(viewError, true));
+        const record = statusRecord();
+        if (!record) return;
+        (Array.isArray(record.warnings) ? record.warnings : []).forEach(function (warning) {
+          const code = warning && warning.code;
+          const key = 'warn.' + code;
+          const known = Object.prototype.hasOwnProperty.call(messages['en-US'], key);
+          warningsBody.appendChild(note(known ? T(key, { message: String(warning.message || '') }) : String(warning && warning.message || warning)));
+        });
+        ['unsupported', 'conflict'].forEach(function (state) {
+          const names = entries().filter(function (entry) { return entry.state === state; }).map(function (entry) { return entry.interface; });
+          if (names.length) warningsBody.appendChild(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
+        });
+      }
+      function renderShaped() {
+        shapedBody.replaceChildren();
+        const list = entries();
+        if (!list.length) {
+          shapedBody.appendChild(empty(T('empty.notShaping')));
+          return;
+        }
+        const tones = { active: 'live', waiting: 'warn', conflict: 'error', unsupported: 'error', error: 'error' };
+        shapedBody.appendChild(nodeTable(
+          [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.link'), T('col.state'), T('col.message')],
+          list.map(function (entry) {
+            const source = entry.role === 'upload' ? (Array.isArray(entry.lines) && entry.lines.length ? entry.lines.join(', ') : entry.line) : entry.lan;
+            return [
+              T('role.' + (entry.role === 'download' ? 'download' : 'upload')),
+              mono(F.h('span', { text: String(entry.interface || '—') })),
+              String(source || '—'),
+              rateText(entry.bandwidth_kbps),
+              LINKS.includes(entry.link) ? T('link.' + entry.link) : String(entry.link || '—'),
+              pill(T('entry.' + (tones[entry.state] ? entry.state : 'error')), tones[entry.state] || 'error'),
+              entry.message ? F.h('span', { className: 'qos-message', text: String(entry.message) }) : '—'
+            ];
+          }),
+          [null, null, null, null, null, 'status', null]
+        ));
+      }
+      function renderLive() {
+        liveBody.replaceChildren();
+        const items = view && Array.isArray(view.interfaces) ? view.interfaces : [];
+        if (!items.length) {
+          liveBody.appendChild(empty(T('empty.live')));
+          return;
+        }
+        const roles = {};
+        entries().forEach(function (entry) {
+          if (entry.state === 'active' || !roles[entry.interface]) roles[entry.interface] = entry.role;
+        });
+        liveBody.appendChild(nodeTable(
+          [T('col.interface'), T('col.role'), T('col.throughput'), T('col.drops'), T('col.ecn'), T('col.backlog'), T('col.delay')],
+          items.map(function (item) {
+            const stats = item.stats || {};
+            const rate = rates[item.interface];
+            const tins = stats.cake && Array.isArray(stats.cake.tins) ? stats.cake.tins : [];
+            return [
+              mono(F.h('span', { text: String(item.interface || '—') })),
+              roles[item.interface] ? T('role.' + roles[item.interface]) : '—',
+              rate ? mbit(rate.bps) : '—',
+              rate ? perSecond(rate.drops) : '—',
+              rate ? perSecond(rate.ecn) : '—',
+              stats.backlog_bytes == null ? '—' : Number(stats.backlog_bytes).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN') + ' B',
+              tins.length ? F.h('div', { className: 'qos-tins' }, tins.map(function (tin, n) {
+                return F.h('span', { text: T('tin.label', { n, avg: delay(tin.avg_delay_us), peak: delay(tin.peak_delay_us) }) });
+              })) : '—'
+            ];
+          })
+        ));
+      }
+      function renderStatus() {
+        renderKpis();
+        renderWarnings();
+        renderShaped();
+        renderLive();
+        F.requestResize();
+      }
+
+      // ---- page ---------------------------------------------------------
+
+      function refreshI18n() {
+        textBindings.forEach(function (item) {
+          if (item.attr) item.node.setAttribute(item.attr, T(item.key, item.params));
+          else item.node.textContent = T(item.key, item.params);
+        });
+        status.textContent = T(statusKey);
+        syncButtons();
+        renderLines();
+        renderShares();
+        renderStatus();
+      }
+      F.onLocaleChange(refreshI18n);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderLines(); });
+
+      const page = F.h('main', { className: F.classes.page + ' qos-page' }, [
+        F.stack([
+          F.h('section', { className: 'veer-context' }, [
+            F.h('div', { className: F.classes.toolbar }, [
+              F.h('div', { className: 'qos-title-row' }, [textNode('p', { className: F.classes.description }, 'desc'), boundTip('desc.more')]),
+              status
+            ])
+          ]),
+          kpiStrip,
+          warningsBody,
+          F.card([
+            cardHead('shaped.title', 'shaped.desc', refreshButton),
+            shapedBody
+          ]),
+          F.card([
+            // Save sits in the page header (here on hosts without header actions), Reload beside Add.
+            cardHead('settings.title', 'settings.desc', F.h('div', { className: 'qos-actions' }, [reloadButton, addLineButton, saveButton])),
+            F.h('div', { className: 'qos-check' }, [F.h('label', null, [enabledInput, textNode('span', null, 'field.enabled')])]),
+            titleRow('h3', 'qos-section-title', 'lines.title', 'hint.rate'),
+            linesBody,
+            sharesBody
+          ]),
+          F.card([
+            cardHead('live.title', 'live.desc'),
+            liveBody
+          ])
+        ])
+      ]);
+
+      document.body.replaceChildren(page);
+      syncButtons();
+      fillForm();
+      renderStatus();
+      if (F.headerActions) F.headerActions([saveButton]);
+      setStatus('status.loading');
+      loadRecords()
+        .then(function () { setStatus('status.idle'); })
+        .catch(function (e) { setStatus('status.idle'); notifyError(e); })
+        .finally(F.requestResize);
+      loadStats();
+      // The counters are read every 2 s while the page is visible, at once
+      // when it becomes visible again, and never while it is hidden.
+      const statsTimer = window.setInterval(function () {
+        if (document.visibilityState !== 'hidden') loadStats();
+      }, STATS_REFRESH_MS);
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') loadStats();
+      });
+      window.addEventListener('pagehide', function () {
+        window.clearInterval(statsTimer);
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -113,6 +113,10 @@ impl KernelRuleApplyResult {
 /// Go `map[int64]kernelRuleApplyResult`: results by rule ID.
 pub type KernelRuleApplyResults = BTreeMap<i64, KernelRuleApplyResult>;
 
+/// See [`KernelRuleRuntime::set_device_table_hook`].
+#[cfg(target_os = "linux")]
+pub type DeviceTableHook = Arc<dyn Fn(&Arc<veer_ebpf::Collection>) + Send + Sync>;
+
 /// Go `kernelRuleStats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KernelRuleStats {
@@ -136,6 +140,24 @@ pub fn empty_kernel_rule_stats_snapshot() -> KernelRuleStatsSnapshot {
     KernelRuleStatsSnapshot::default()
 }
 
+/// One bridge forwarding database entry, from a dump or an event (not in
+/// Go; see kernel_tc_bridge_ports_linux.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeFdbEntry {
+    /// The bridge the kernel named (NDA_MASTER); 0 when it named none.
+    pub bridge_index: i32,
+    pub port_index: i32,
+    pub mac: [u8; 6],
+    /// The entry's VLAN (NDA_VLAN), 0 for none.
+    pub vlan: u16,
+    /// A station's entry: not one of the bridge's own addresses (permanent).
+    pub station: bool,
+    /// Whether the bridge forwards the station's frames to the port: not
+    /// for its own addresses (permanent entries) nor for an entry of one
+    /// VLAN.
+    pub forwards: bool,
+}
+
 /// Go `kernelRuleRuntime`, with the optional interfaces Go finds by type
 /// assertion as `as_*` accessors.
 pub trait KernelRuleRuntime: Send + Sync {
@@ -145,6 +167,27 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn maintain(&self) -> Result<()>;
     fn snapshot_assignments(&self) -> BTreeMap<i64, String>;
     fn close(&self) -> Result<()>;
+
+    /// Not in Go: a bridge learned, moved or forgot a station. The netlink
+    /// monitor calls it for every forwarding database event; it must not
+    /// wait for a reconcile.
+    fn note_bridge_fdb(&self, _deleted: bool, _entry: &BridgeFdbEntry) {}
+    /// Not in Go: a link changed or went away (`deleted`); the event says
+    /// whether it is a bridge or a VLAN device and names its master. The
+    /// netlink monitor calls it for every link event, like
+    /// `note_bridge_fdb`.
+    fn note_bridge_link(&self, _link_index: i32, _deleted: bool, _master_index: i32, _bridge_or_vlan: bool) {}
+    /// Not in Go: a qdisc was added to, changed on or deleted from a link;
+    /// `parent` is its parent handle (`TC_H_ROOT` for the link's root). The
+    /// netlink monitor calls it for every qdisc event, like `note_bridge_fdb`.
+    fn note_bridge_qdisc(&self, _link_index: i32, _parent: u32) {}
+    /// Not in Go: the live flows by terminal-table index (flows that count
+    /// toward the rules' live connections and carry a terminal), read from
+    /// the flow maps on demand (docs/DEVICES.md 7.4). None when the engine
+    /// keeps no terminal in its flows.
+    fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
+        Ok(None)
+    }
 
     /// `rt.(kernelReconcileProgressRuntime)`.
     fn as_reconcile_progress(&self) -> Option<&dyn KernelReconcileProgressRuntime> {
@@ -230,6 +273,27 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
         Vec::new()
     }
+    /// The TC engine's collection while it runs with the terminal table
+    /// (crate::device_table): the device table manager programs its maps.
+    /// It waits for a reconcile in progress.
+    #[cfg(target_os = "linux")]
+    fn device_table_collection(&self) -> Option<Arc<veer_ebpf::Collection>> {
+        None
+    }
+    /// The collections the engines have loaded, with the engine's name, for
+    /// the owner labels of the kernel memory view (crate::kernel_memory).
+    /// Does not wait for a reconcile: an engine in the middle of one is
+    /// left out.
+    #[cfg(target_os = "linux")]
+    fn loaded_engine_collections(&self) -> Vec<(String, Arc<veer_ebpf::Collection>)> {
+        Vec::new()
+    }
+    /// Has the TC engine call `hook` with each collection it builds while
+    /// it runs with the terminal table, before the collection's programs
+    /// attach: the devices' limits and blocks are in the maps before the
+    /// first packet meets them.
+    #[cfg(target_os = "linux")]
+    fn set_device_table_hook(&self, _hook: DeviceTableHook) {}
     /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
     /// the TC engine.
     fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {

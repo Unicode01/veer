@@ -1,0 +1,715 @@
+(function () {
+  const app = window.VeerApp;
+  if (!app) return;
+
+  // docs/DEVICES.md 7.3: two lists closer than this keep the last rates.
+  const MIN_RATE_INTERVAL_MS = 1000;
+  // docs/DEVICES.md 8.3: limits in Mbit/s on the page, kbit/s in the API
+  // (at most 10,000,000 kbit/s).
+  const LIMIT_MAX_MBIT = 10000;
+  // docs/DEVICES.md 8.4: the managed networks are read again after this.
+  const MANAGED_NETWORKS_TTL_MS = 60000;
+  const IPV4_PATTERN = /^\d{1,3}(\.\d{1,3}){3}$/;
+  // docs/DEVICES.md 9.5: the offline days the page offers for the automatic
+  // cleanup (0 is off); a value set through the API joins the list.
+  const AUTO_CLEANUP_DAYS = [0, 7, 14, 30, 60, 90, 180, 365];
+
+  function emptyRates() {
+    return { at: 0, samples: new Map(), rates: new Map() };
+  }
+
+  // Rates from two consecutive lists, by MAC, in bytes per second. The
+  // divisor is the daemon's sample time (sampled_at_ms), not the browser's
+  // receive time. A counter that went down gives no rate this time; the
+  // first sample of a device gives none either.
+  app.nextDeviceRates = function nextDeviceRates(previous, list) {
+    const prev = previous && previous.samples instanceof Map ? previous : emptyRates();
+    const at = Number(list && list.sampled_at_ms) || 0;
+    if (!at) return emptyRates();
+    if (prev.at && at < prev.at + MIN_RATE_INTERVAL_MS) return prev;
+    const samples = new Map();
+    const rates = new Map();
+    const seconds = prev.at ? (at - prev.at) / 1000 : 0;
+    ((list && list.devices) || []).forEach((device) => {
+      if (!device || !device.mac) return;
+      const up = Number(device.upload_bytes) || 0;
+      const down = Number(device.download_bytes) || 0;
+      samples.set(device.mac, { up, down });
+      const last = prev.samples.get(device.mac);
+      if (!last || seconds <= 0) return;
+      rates.set(device.mac, {
+        up: up >= last.up ? (up - last.up) / seconds : null,
+        down: down >= last.down ? (down - last.down) / seconds : null
+      });
+    });
+    return { at, samples, rates };
+  };
+
+  app.deviceDisplayName = function deviceDisplayName(device) {
+    if (!device) return '';
+    return String(device.hostname || (device.reservation && device.reservation.remark) || '');
+  };
+
+  // A limit field as kbit/s: empty or 0 is no limit. Returns { kbps } or
+  // { error } with an i18n key.
+  app.parseDeviceLimitMbit = function parseDeviceLimitMbit(text) {
+    const value = String(text == null ? '' : text).trim();
+    if (!value) return { kbps: 0 };
+    if (!/^\d+(\.\d+)?$/.test(value)) return { error: 'devices.limit.invalid' };
+    const mbit = Number(value);
+    const kbps = Math.round(mbit * 1000);
+    if (mbit > LIMIT_MAX_MBIT || (mbit > 0 && kbps === 0)) return { error: 'devices.limit.range' };
+    return { kbps };
+  };
+
+  // kbit/s as Mbit/s, at most three decimals: 10000 -> "10", 1500 -> "1.5".
+  app.formatDeviceMbit = function formatDeviceMbit(kbps) {
+    return String(Number(((Number(kbps) || 0) / 1000).toFixed(3)));
+  };
+
+  // The managed network a device sits on, by its lease's bridge or the
+  // interface it is seen on: only core managed networks have reservations.
+  app.deviceManagedNetwork = function deviceManagedNetwork(device, networks) {
+    if (!device) return null;
+    const names = [device.lease && device.lease.interface, device.interface].filter(Boolean);
+    if (!names.length) return null;
+    return (networks || []).find((network) => network && network.bridge && network.enabled !== false &&
+      network.ipv4_enabled !== false && names.includes(network.bridge)) || null;
+  };
+
+  // The address "固定 IP" offers: the lease's, else the first IPv4 address.
+  app.deviceReservationAddress = function deviceReservationAddress(device) {
+    if (!device) return '';
+    if (device.lease && device.lease.address) return device.lease.address;
+    return (device.addresses || []).find((address) => IPV4_PATTERN.test(address)) || '';
+  };
+
+  // The row's actions (docs/DEVICES.md 8.3, 9.5): limit, block or unblock
+  // and clear while the table is on; reserve on a core managed network;
+  // delete when the daemon says the record may go.
+  app.deviceActions = function deviceActions(device, context) {
+    const ctx = context || {};
+    const actions = [];
+    if (!device) return actions;
+    if (ctx.enabled) {
+      actions.push('limit', device.blocked ? 'unblock' : 'block');
+      if (device.blocked || Number(device.upload_kbps) > 0 || Number(device.download_kbps) > 0) actions.push('clear');
+    }
+    if (!device.reservation && app.deviceManagedNetwork(device, ctx.networks) && app.deviceReservationAddress(device)) actions.push('reserve');
+    if (device.removable === true) actions.push('remove');
+    return actions;
+  };
+
+  // The automatic cleanup's choices: { value, label } by days, the current
+  // value among them.
+  app.deviceAutoCleanupOptions = function deviceAutoCleanupOptions(current) {
+    const days = AUTO_CLEANUP_DAYS.slice();
+    const value = Number(current);
+    if (Number.isInteger(value) && value >= 0 && !days.includes(value)) days.push(value);
+    return days.sort((a, b) => a - b).map((n) => ({
+      value: String(n),
+      label: n ? app.t('devices.autoCleanup.days', { count: n.toLocaleString() }) : app.t('devices.autoCleanup.off')
+    }));
+  };
+
+  // The policy badge next to online/offline: { kind, limits } or null.
+  app.devicePolicyState = function devicePolicyState(device) {
+    if (!device) return null;
+    if (device.blocked) return { kind: 'blocked' };
+    const limits = [];
+    if (Number(device.upload_kbps) > 0) limits.push('↑' + app.formatDeviceMbit(device.upload_kbps));
+    if (Number(device.download_kbps) > 0) limits.push('↓' + app.formatDeviceMbit(device.download_kbps));
+    return limits.length ? { kind: 'limited', limits: limits.join(' ') } : null;
+  };
+
+  // Counters, rates and connections exist only for devices the terminal
+  // table holds, and only while it is on.
+  function counted(device) {
+    return !!(app.state.devices.enabled && device && Array.isArray(device.sources) && device.sources.includes('table'));
+  }
+
+  function rateOf(device) {
+    if (!counted(device)) return null;
+    return app.state.devices.rates.rates.get(device.mac) || null;
+  }
+
+  function rateSum(device) {
+    const rate = rateOf(device);
+    if (!rate || (rate.up == null && rate.down == null)) return -1;
+    return (rate.up || 0) + (rate.down || 0);
+  }
+
+  app.getDeviceSortValue = function getDeviceSortValue(device, key) {
+    const rate = rateOf(device);
+    switch (key) {
+      case 'name': return app.deviceDisplayName(device) || '￿';
+      case 'address': return (device.addresses || [])[0] || '￿';
+      case 'interface': return [device.interface || '', device.port || ''].join(' ');
+      case 'up': return rate && rate.up != null ? rate.up : -1;
+      case 'down': return rate && rate.down != null ? rate.down : -1;
+      case 'total': return counted(device) ? (Number(device.upload_bytes) || 0) + (Number(device.download_bytes) || 0) : -1;
+      case 'connections': return counted(device) && device.connections != null ? Number(device.connections) : -1;
+      case 'online': return device.online ? 1 : 0;
+      default: return '';
+    }
+  };
+
+  // With no sort picked: fastest first, then online, then by name and MAC.
+  function defaultOrder(list) {
+    return list.slice().sort((a, b) =>
+      (rateSum(b) - rateSum(a)) ||
+      ((b.online ? 1 : 0) - (a.online ? 1 : 0)) ||
+      app.compareValues(app.deviceDisplayName(a) || '￿', app.deviceDisplayName(b) || '￿') ||
+      app.compareValues(a.mac, b.mac));
+  }
+
+  function dash() {
+    return app.emptyCellNode();
+  }
+
+  function rateNode(value) {
+    if (value == null) return dash();
+    return app.createNode('span', { className: 'mono', text: app.formatSpeed(value) });
+  }
+
+  function nameCell(device) {
+    const name = app.deviceDisplayName(device);
+    const cell = app.createNode('td', { className: 'device-cell' });
+    cell.appendChild(name
+      ? app.createNode('span', { className: 'device-name', text: name, title: name })
+      : app.createNode('span', { className: 'device-name cell-empty', text: app.t('common.dash') }));
+    cell.appendChild(app.createNode('span', { className: 'device-sub mono', text: device.mac }));
+    return cell;
+  }
+
+  function addressCell(device) {
+    const addresses = (device.addresses || []).filter(Boolean);
+    if (!addresses.length) return app.createCell(dash());
+    const cell = app.createNode('td', { className: 'mono device-addresses', title: addresses.join('\n') });
+    cell.appendChild(app.createNode('span', { text: addresses[0] }));
+    if (addresses.length > 1) cell.appendChild(app.createNode('span', { className: 'device-more', text: '+' + (addresses.length - 1) }));
+    return cell;
+  }
+
+  function interfaceCell(device) {
+    const parts = [device.interface, device.port].filter(Boolean);
+    return app.createCell(parts.length ? app.createNode('span', { className: 'mono', text: parts.join(' · ') }) : dash());
+  }
+
+  function totalCell(device) {
+    if (!counted(device)) return app.createCell(dash());
+    const cell = app.createNode('td', { className: 'mono device-total' });
+    cell.appendChild(app.createNode('span', { text: '↑ ' + app.formatBytes(Number(device.upload_bytes) || 0) }));
+    cell.appendChild(app.createNode('span', { text: '↓ ' + app.formatBytes(Number(device.download_bytes) || 0) }));
+    return cell;
+  }
+
+  function deviceLabel(device) {
+    return app.deviceDisplayName(device) || device.mac;
+  }
+
+  function statusCell(device) {
+    const wrap = app.createNode('span', { className: 'device-status' });
+    wrap.appendChild(app.createBadgeNode(device.online ? 'badge-running' : 'badge-stopped', app.t(device.online ? 'devices.status.online' : 'devices.status.offline')));
+    const policy = app.state.devices.enabled ? app.devicePolicyState(device) : null;
+    if (policy && policy.kind === 'blocked') wrap.appendChild(app.createBadgeNode('badge-error', app.t('devices.policy.blocked')));
+    else if (policy) wrap.appendChild(app.createBadgeNode('badge-warning', app.t('devices.policy.limited', { limits: policy.limits })));
+    return app.createCell(wrap);
+  }
+
+  function actionsCell(device) {
+    const st = app.state.devices;
+    const actions = app.deviceActions(device, { enabled: !!st.enabled, networks: st.managedNetworks });
+    if (!actions.length) return app.createCell(dash(), 'cell-actions');
+    const pending = app.isRowPending('device', device.mac);
+    const readOnly = app.state.readOnly === true;
+    const dropdown = app.createActionDropdown(actions.map((action) => ({
+      className: action === 'remove' ? 'btn-device-action btn-device-remove' : 'btn-device-action',
+      text: app.t('devices.action.' + action),
+      dataset: { deviceAction: action, mac: device.mac },
+      disabled: pending
+    })), pending || readOnly);
+    if (readOnly) {
+      dropdown.title = app.t('devices.readOnly');
+      const trigger = dropdown.querySelector('.action-dropdown-trigger');
+      if (trigger) trigger.title = app.t('devices.readOnly');
+    }
+    return app.createCell(dropdown, 'cell-actions');
+  }
+
+  function kpi(label, value) {
+    return app.createNode('div', {
+      className: 'kpi',
+      children: [
+        app.createNode('div', { className: 'kpi-head', children: [app.createNode('span', { className: 'kpi-label', text: label })] }),
+        app.createNode('strong', { className: 'kpi-value', text: value })
+      ]
+    });
+  }
+
+  function renderKPIs() {
+    const box = app.el.devicesKpis;
+    if (!box) return;
+    const st = app.state.devices;
+    const list = st.data || [];
+    const online = list.filter((device) => device.online).length;
+    let up = null;
+    let down = null;
+    let connections = null;
+    if (st.enabled) {
+      list.forEach((device) => {
+        const rate = rateOf(device);
+        if (rate && rate.up != null) up = (up || 0) + rate.up;
+        if (rate && rate.down != null) down = (down || 0) + rate.down;
+        if (counted(device) && device.connections != null) connections = (connections || 0) + Number(device.connections);
+      });
+    }
+    const none = app.t('common.dash');
+    box.replaceChildren(
+      kpi(app.t('devices.kpi.online'), online.toLocaleString() + ' / ' + list.length.toLocaleString()),
+      kpi(app.t('devices.kpi.upload'), up == null ? none : app.formatSpeed(up)),
+      kpi(app.t('devices.kpi.download'), down == null ? none : app.formatSpeed(down)),
+      kpi(app.t('devices.kpi.connections'), connections == null ? none : connections.toLocaleString())
+    );
+  }
+
+  // The page's cleanup tools (docs/DEVICES.md 9.5): the automatic cleanup's
+  // setting once a list said it, and "clean up offline" only while there
+  // is something to clean; both off in read-only mode.
+  function renderCleanupTools() {
+    const el = app.el;
+    const st = app.state.devices;
+    const cleanup = st.cleanup;
+    const readOnly = app.state.readOnly === true;
+    const reason = readOnly ? app.t('devices.readOnly') : '';
+    if (el.devicesAutoCleanupSetting) {
+      el.devicesAutoCleanupSetting.hidden = !cleanup;
+      const select = el.devicesAutoCleanup;
+      // While a save runs the select keeps the pick; it stays enabled and
+      // focused (a change meanwhile is ignored and put back after).
+      if (cleanup && select && st.savingCleanup !== true) {
+        const options = app.deviceAutoCleanupOptions(cleanup.auto_cleanup_days);
+        const key = options.map((o) => o.value + ':' + o.label).join('|');
+        if (select.dataset.options !== key) {
+          select.replaceChildren(...options.map((o) => app.createNode('option', { text: o.label, attrs: { value: o.value } })));
+          select.dataset.options = key;
+        }
+        select.value = String(cleanup.auto_cleanup_days);
+      }
+      if (select) {
+        select.disabled = readOnly;
+        if (readOnly) select.title = reason;
+        else select.removeAttribute('title');
+      }
+    }
+    const button = el.cleanOfflineDevicesBtn;
+    if (button) {
+      button.hidden = !cleanup || !(Number(cleanup.removable) > 0);
+      button.disabled = readOnly || st.cleaning === true;
+      if (readOnly) button.title = reason;
+      else button.removeAttribute('title');
+    }
+  }
+
+  app.renderDevicesTable = function renderDevicesTable() {
+    const el = app.el;
+    const st = app.state.devices;
+    if (!st || !el.devicesBody) return;
+    renderCleanupTools();
+    // Closed once, the notice stays away until the page reloads.
+    if (el.devicesNotice) el.devicesNotice.hidden = st.enabled !== false || st.noticeClosed === true;
+    renderKPIs();
+
+    let filtered = (st.data || []).slice();
+    if (st.searchQuery) {
+      filtered = filtered.filter((device) => app.matchesSearch(st.searchQuery, [
+        app.deviceDisplayName(device),
+        device.hostname,
+        device.mac,
+        device.interface,
+        device.port
+      ].concat(device.addresses || [])));
+    }
+    filtered = st.sortKey ? app.sortByState(filtered, st, app.getDeviceSortValue) : defaultOrder(filtered);
+    const page = app.paginateList(st, filtered).items;
+
+    app.clearNode(el.devicesBody);
+    app.updateSortIndicators('devicesTable', st);
+    app.renderFilterMeta('devices', filtered.length, (st.data || []).length);
+    app.renderPagination('devices', filtered.length);
+
+    if (!filtered.length) {
+      app.updateEmptyState(el.noDevices, {
+        message: (st.data || []).length && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('devices.list.empty'),
+        filtered: app.hasActiveFilters(st)
+      });
+      app.toggleTableVisibility('devicesTable', false);
+      return;
+    }
+    app.hideEmptyState(el.noDevices);
+    app.toggleTableVisibility('devicesTable', true);
+
+    const fragment = document.createDocumentFragment();
+    page.forEach((device) => {
+      const rate = rateOf(device);
+      const row = app.createNode('tr', { attrs: { 'data-mac': device.mac } });
+      row.appendChild(nameCell(device));
+      row.appendChild(addressCell(device));
+      row.appendChild(interfaceCell(device));
+      row.appendChild(app.createCell(rateNode(rate ? rate.up : null), 'device-rate'));
+      row.appendChild(app.createCell(rateNode(rate ? rate.down : null), 'device-rate'));
+      row.appendChild(totalCell(device));
+      row.appendChild(app.createCell(counted(device) && device.connections != null
+        ? app.createNode('span', { className: 'mono', text: Number(device.connections).toLocaleString() })
+        : dash(), 'device-connections'));
+      row.appendChild(statusCell(device));
+      row.appendChild(actionsCell(device));
+      fragment.appendChild(row);
+    });
+    el.devicesBody.appendChild(fragment);
+  };
+
+  // docs/DEVICES.md 8.4: which bridges are core managed networks.
+  async function refreshManagedNetworks() {
+    const st = app.state.devices;
+    const now = Date.now();
+    if (st.managedNetworksAt && now - st.managedNetworksAt < MANAGED_NETWORKS_TTL_MS) return;
+    st.managedNetworksAt = now;
+    try {
+      const list = await app.apiCall('GET', '/api/managed-networks');
+      st.managedNetworks = Array.isArray(list) ? list : [];
+    } catch (e) {
+      st.managedNetworksAt = 0;
+      if (e.message !== 'unauthorized') console.error('load managed networks:', e);
+    }
+  }
+
+  app.loadDevices = async function loadDevices() {
+    const st = app.state.devices;
+    try {
+      const [list] = await Promise.all([app.apiCall('GET', '/api/devices?connections=1'), refreshManagedNetworks()]);
+      const at = Number(list && list.sampled_at_ms) || 0;
+      // A late answer to an older request: keep the newer list.
+      if (at && st.rates.at && at < st.rates.at) return;
+      st.data = Array.isArray(list && list.devices) ? list.devices : [];
+      st.enabled = !!(list && list.enabled);
+      st.cleanup = list && list.cleanup && typeof list.cleanup === 'object' ? list.cleanup : null;
+      st.rates = app.nextDeviceRates(st.rates, list);
+      setDeviceCount(st.data.length);
+      app.markDataFresh();
+      app.renderDevicesTable();
+    } catch (e) {
+      if (e.message !== 'unauthorized') console.error('load devices:', e);
+    }
+  };
+
+  function setDeviceCount(count) {
+    app.state.devices.count = count;
+    if (typeof app.renderNavCounts === 'function') app.renderNavCounts();
+  }
+
+  // The sidebar badge on a full refresh: the list without the connection
+  // scan (docs/DEVICES.md 7.5); on the devices page the page's own load.
+  app.loadDeviceCount = async function loadDeviceCount() {
+    if (app.state.activeTab === 'devices') return app.loadDevices();
+    try {
+      const list = await app.apiCall('GET', '/api/devices');
+      setDeviceCount(Array.isArray(list && list.devices) ? list.devices.length : 0);
+    } catch (e) {
+      if (e.message !== 'unauthorized') console.error('load device count:', e);
+    }
+  };
+
+  // ---- actions (docs/DEVICES.md 8) ----
+
+  function findDevice(mac) {
+    return (app.state.devices.data || []).find((device) => device.mac === mac) || null;
+  }
+
+  function errorMessage(e, action) {
+    return app.getValidationIssueMessage(e.payload, [action]) || app.translateValidationMessage(e.message);
+  }
+
+  // Runs one write for a row: the row's menu is off meanwhile, the list is
+  // read again after. Returns { value } on success, null after an error
+  // (shown as a toast unless onError takes it).
+  async function runRowAction(device, task, onError) {
+    app.setRowPending('device', device.mac, true);
+    app.renderDevicesTable();
+    try {
+      return { value: await task() };
+    } catch (e) {
+      if (e.message === 'unauthorized') return null;
+      if (typeof onError === 'function') onError(e);
+      else app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+      return null;
+    } finally {
+      app.setRowPending('device', device.mac, false);
+      await app.loadDevices();
+    }
+  }
+
+  // The API replaces the whole policy: the fields not changed keep their
+  // values.
+  function putPolicy(device, changes, onError) {
+    const policy = Object.assign({
+      upload_kbps: Number(device.upload_kbps) || 0,
+      download_kbps: Number(device.download_kbps) || 0,
+      blocked: !!device.blocked
+    }, changes);
+    return runRowAction(device, () => app.apiCall('PUT', '/api/devices/' + device.mac + '/policy', policy), onError);
+  }
+
+  async function blockDevice(device) {
+    const ok = await app.confirmAction({
+      title: app.t('devices.block.title'),
+      message: app.t('devices.block.message', { name: deviceLabel(device) }),
+      confirmText: app.t('devices.action.block'),
+      danger: true
+    });
+    if (!ok) return;
+    const done = await putPolicy(device, { blocked: true });
+    if (!done) return;
+    const evicted = done.value && done.value.evicted;
+    app.notify('success', evicted == null
+      ? app.t('devices.toast.blocked', { name: deviceLabel(device) })
+      : app.t('devices.toast.blockedEvicted', { name: deviceLabel(device), count: Number(evicted).toLocaleString() }));
+  }
+
+  async function unblockDevice(device) {
+    if (await putPolicy(device, { blocked: false })) app.notify('success', app.t('devices.toast.unblocked', { name: deviceLabel(device) }));
+  }
+
+  async function clearDevicePolicy(device) {
+    const done = await runRowAction(device, () => app.apiCall('DELETE', '/api/devices/' + device.mac + '/policy'));
+    if (done) app.notify('success', app.t('devices.toast.cleared', { name: deviceLabel(device) }));
+  }
+
+  // docs/DEVICES.md 9.5: only a record the daemon marks removable.
+  async function removeDevice(device) {
+    const ok = await app.confirmAction({
+      title: app.t('devices.remove.title'),
+      message: app.t(device.lease ? 'devices.remove.messageLease' : 'devices.remove.message', { name: deviceLabel(device) }),
+      confirmText: app.t('devices.action.remove'),
+      danger: true
+    });
+    if (!ok) return;
+    const done = await runRowAction(device, () => app.apiCall('DELETE', '/api/devices/' + device.mac),
+      (e) => app.notify('error', app.t('errors.deleteFailed', { message: errorMessage(e, 'delete') })));
+    if (done) app.notify('success', app.t('devices.toast.removed', { name: deviceLabel(device) }));
+  }
+
+  // docs/DEVICES.md 9.3: the confirmation names the count of the last list.
+  async function cleanOfflineDevices() {
+    const st = app.state.devices;
+    const count = st.cleanup ? Number(st.cleanup.removable) || 0 : 0;
+    if (!count || app.state.readOnly === true || st.cleaning === true) return;
+    const leased = (st.data || []).filter((device) => device.removable === true && device.lease).length;
+    const ok = await app.confirmAction({
+      title: app.t('devices.cleanup.title'),
+      message: app.t(leased ? 'devices.cleanup.messageLease' : 'devices.cleanup.message', { count: count.toLocaleString(), leased: leased.toLocaleString() }),
+      confirmText: app.t('devices.cleanup.confirm'),
+      danger: true
+    });
+    if (!ok) return;
+    st.cleaning = true;
+    renderCleanupTools();
+    try {
+      const result = await app.apiCall('POST', '/api/devices/cleanup', {});
+      app.notify('success', app.t('devices.toast.cleaned', { count: (Number(result && result.count) || 0).toLocaleString() }));
+    } catch (e) {
+      if (e.message !== 'unauthorized') app.notify('error', app.t('errors.deleteFailed', { message: errorMessage(e, 'delete') }));
+    } finally {
+      st.cleaning = false;
+      await app.loadDevices();
+    }
+  }
+
+  // docs/DEVICES.md 9.5: saved as soon as it changes; a failure puts the
+  // stored value back.
+  async function saveAutoCleanup() {
+    const st = app.state.devices;
+    const select = app.el.devicesAutoCleanup;
+    const days = Number(select.value);
+    if (st.savingCleanup === true) return;
+    if (!st.cleanup || app.state.readOnly === true || days === Number(st.cleanup.auto_cleanup_days)) {
+      renderCleanupTools();
+      return;
+    }
+    st.savingCleanup = true;
+    renderCleanupTools();
+    try {
+      const result = await app.apiCall('PUT', '/api/devices/settings', { auto_cleanup_days: days });
+      const saved = Number(result && result.auto_cleanup_days);
+      st.cleanup = Object.assign({}, st.cleanup, { auto_cleanup_days: Number.isInteger(saved) ? saved : days });
+      app.notify('success', days ? app.t('devices.toast.autoCleanup', { count: days.toLocaleString() }) : app.t('devices.toast.autoCleanupOff'));
+    } catch (e) {
+      if (e.message !== 'unauthorized') app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+    } finally {
+      st.savingCleanup = false;
+      renderCleanupTools();
+    }
+  }
+
+  async function reserveDevice(device) {
+    const network = app.deviceManagedNetwork(device, app.state.devices.managedNetworks);
+    const address = app.deviceReservationAddress(device);
+    if (!network || !address) return;
+    const ok = await app.confirmAction({
+      title: app.t('devices.reserve.title'),
+      message: app.t('devices.reserve.message', { address, name: deviceLabel(device), network: network.name || network.bridge }),
+      confirmText: app.t('devices.action.reserve')
+    });
+    if (!ok) return;
+    const done = await runRowAction(device, () => app.apiCall('POST', '/api/managed-network-reservations', {
+      managed_network_id: network.id,
+      mac_address: device.mac,
+      ipv4_address: address,
+      remark: app.deviceDisplayName(device)
+    }), (e) => app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'create') })));
+    if (done) app.notify('success', app.t('toast.created', { item: app.t('noun.managedNetworkReservation') }));
+  }
+
+  // The limit dialog.
+  let limitDevice = null;
+  let limitFocusReturn = null;
+
+  function openLimitDialog(device) {
+    const el = app.el;
+    if (!el.deviceLimitModal) return;
+    limitDevice = device.mac;
+    limitFocusReturn = document.activeElement;
+    el.deviceLimitTarget.textContent = deviceLabel(device);
+    el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
+    el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';
+    showLimitError('');
+    el.deviceLimitSubmitBtn.disabled = false;
+    el.deviceLimitModal.classList.add('active');
+    el.deviceLimitModal.setAttribute('aria-hidden', 'false');
+    el.deviceLimitUpload.focus();
+  }
+
+  function closeLimitDialog() {
+    const el = app.el;
+    if (!el.deviceLimitModal || !el.deviceLimitModal.classList.contains('active')) return;
+    el.deviceLimitModal.classList.remove('active');
+    el.deviceLimitModal.setAttribute('aria-hidden', 'true');
+    limitDevice = null;
+    if (limitFocusReturn && typeof limitFocusReturn.focus === 'function') limitFocusReturn.focus();
+    limitFocusReturn = null;
+  }
+
+  function showLimitError(message) {
+    app.el.deviceLimitError.textContent = message;
+    app.el.deviceLimitError.hidden = !message;
+  }
+
+  async function submitLimit() {
+    const el = app.el;
+    const device = limitDevice && findDevice(limitDevice);
+    if (!device || app.state.readOnly === true) return closeLimitDialog();
+    if (app.isRowPending('device', device.mac)) return undefined;
+    const up = app.parseDeviceLimitMbit(el.deviceLimitUpload.value);
+    const down = app.parseDeviceLimitMbit(el.deviceLimitDownload.value);
+    const bad = up.error || down.error;
+    if (bad) {
+      showLimitError(app.t(bad));
+      (up.error ? el.deviceLimitUpload : el.deviceLimitDownload).focus();
+      return;
+    }
+    el.deviceLimitSubmitBtn.disabled = true;
+    let failed = false;
+    const done = await putPolicy(device, { upload_kbps: up.kbps, download_kbps: down.kbps }, (e) => {
+      failed = true;
+      showLimitError(app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+    });
+    el.deviceLimitSubmitBtn.disabled = false;
+    if (failed || !done) return;
+    closeLimitDialog();
+    app.notify('success', app.t('devices.toast.limited', { name: deviceLabel(device) }));
+  }
+
+  function runDeviceAction(button) {
+    const device = findDevice(button.dataset.mac);
+    if (!device || app.state.readOnly === true || app.isRowPending('device', device.mac)) return;
+    switch (button.dataset.deviceAction) {
+      case 'limit': return openLimitDialog(device);
+      case 'block': return blockDevice(device);
+      case 'unblock': return unblockDevice(device);
+      case 'clear': return clearDevicePolicy(device);
+      case 'reserve': return reserveDevice(device);
+      case 'remove': return removeDevice(device);
+      default: return undefined;
+    }
+  }
+
+  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0, cleanup: null }, app.state.devices || {});
+  Object.assign(app.el, {
+    devicesBody: app.$('devicesBody'),
+    devicesKpis: app.$('devicesKpis'),
+    devicesNotice: app.$('devicesNotice'),
+    devicesNoticeClose: app.$('devicesNoticeClose'),
+    devicesAutoCleanupSetting: app.$('devicesAutoCleanupSetting'),
+    devicesAutoCleanup: app.$('devicesAutoCleanup'),
+    cleanOfflineDevicesBtn: app.$('cleanOfflineDevicesBtn'),
+    devicesSearchInput: app.$('devicesSearchInput'),
+    devicesFilterMeta: app.$('devicesFilterMeta'),
+    clearDevicesFilter: app.$('clearDevicesFilter'),
+    devicesPagination: app.$('devicesPagination'),
+    noDevices: app.$('noDevices'),
+    deviceLimitModal: app.$('deviceLimitModal'),
+    deviceLimitForm: app.$('deviceLimitForm'),
+    deviceLimitTarget: app.$('deviceLimitTarget'),
+    deviceLimitUpload: app.$('deviceLimitUpload'),
+    deviceLimitDownload: app.$('deviceLimitDownload'),
+    deviceLimitError: app.$('deviceLimitError'),
+    deviceLimitCancelBtn: app.$('deviceLimitCancelBtn'),
+    deviceLimitSubmitBtn: app.$('deviceLimitSubmitBtn')
+  });
+  if (app.el.devicesNoticeClose) {
+    app.el.devicesNoticeClose.addEventListener('click', () => {
+      app.state.devices.noticeClosed = true;
+      app.el.devicesNotice.hidden = true;
+    });
+  }
+  if (app.el.devicesAutoCleanup) app.el.devicesAutoCleanup.addEventListener('change', saveAutoCleanup);
+  if (app.el.cleanOfflineDevicesBtn) app.el.cleanOfflineDevicesBtn.addEventListener('click', cleanOfflineDevices);
+  if (app.el.devicesBody) {
+    app.el.devicesBody.addEventListener('click', (e) => {
+      const button = e.target.closest('.btn-device-action');
+      if (button && !button.disabled) runDeviceAction(button);
+    });
+  }
+  if (app.el.deviceLimitForm) {
+    app.el.deviceLimitForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitLimit();
+    });
+    app.el.deviceLimitForm.addEventListener('input', () => showLimitError(''));
+    app.el.deviceLimitCancelBtn.addEventListener('click', closeLimitDialog);
+    app.el.deviceLimitModal.addEventListener('click', (e) => {
+      if (e.target === app.el.deviceLimitModal) closeLimitDialog();
+    });
+    app.el.deviceLimitModal.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeLimitDialog();
+      }
+    });
+  }
+  if (app.paginationConfig) {
+    app.paginationConfig.devices = { container: app.el.devicesPagination, pageSizes: [25, 50, 100], render: () => app.renderDevicesTable() };
+  }
+  if (app.el.clearDevicesFilter) {
+    app.el.clearDevicesFilter.addEventListener('click', () => {
+      app.resetTableView('devices');
+      app.renderDevicesTable();
+    });
+  }
+  app.refreshLocalizedUI = (function wrapRefreshLocalizedUI(original) {
+    return function refreshLocalizedUIWithDevices() {
+      if (typeof original === 'function') original();
+      if (app.state.activeTab === 'devices') app.renderDevicesTable();
+    };
+  })(app.refreshLocalizedUI);
+})();

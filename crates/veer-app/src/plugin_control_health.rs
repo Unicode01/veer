@@ -2,6 +2,13 @@
 //! breaker of a plugin's control runtime (5 consecutive failures open it
 //! for 1 s, doubling to 1 min; one recovery probe at a time) and the
 //! `control_health` view of the runtime state.
+//!
+//! Only runtime faults count as failures (a worker that crashed or
+//! panicked, a timeout, a broken exchange). A handler that ran and returned
+//! an error of its own ([`PluginControlHandlerError`]: a refused request,
+//! an upstream that failed) shows a working runtime: it counts as a
+//! completed call, so one handler's business errors never shut the
+//! handler, or the plugin's other calls through it, out.
 
 use std::collections::BTreeMap;
 
@@ -48,6 +55,23 @@ pub struct PluginControlInvocation {
     pub started: GoTime,
     pub tracked: bool,
     pub probe: bool,
+}
+
+/// An error a plugin handler returned itself (not a runtime fault).
+#[derive(Debug)]
+pub struct PluginControlHandlerError(pub String);
+
+impl std::fmt::Display for PluginControlHandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PluginControlHandlerError {}
+
+/// Whether `err` is (or wraps) an error a handler returned itself.
+pub fn plugin_control_handler_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.downcast_ref::<PluginControlHandlerError>().is_some())
 }
 
 fn circuit_map_key(plugin_id: &str, key: &str) -> String {
@@ -99,7 +123,7 @@ impl PluginControlManager {
         if duration > circuit.max_duration {
             circuit.max_duration = duration;
         }
-        let Some(err) = call_err else {
+        let Some(err) = call_err.filter(|err| !plugin_control_handler_error(err)) else {
             circuit.successes += 1;
             circuit.consecutive_failures = 0;
             circuit.open_count = 0;

@@ -67,14 +67,21 @@ impl Plugin for RouterWizard {
                 Ok(Outcome::Done)
             }
             "onAction" => {
+                let action = js::text(g(g(ctx, "action"), "id"));
+                let read_only = msg.request_read_only();
+                if read_only && matches!(action.as_str(), "apply_router" | "teardown_router") {
+                    bail!("read-only mode: {action} is disabled");
+                }
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
-                match js::text(g(g(ctx, "action"), "id")).as_str() {
+                match action.as_str() {
                     "apply_router" => Ok(Outcome::Value(apply_router(host, &payload)?)),
                     "teardown_router" => Ok(Outcome::Value(teardown_router(host, &payload)?)),
                     "refresh_status" => {
                         let cfg = load_config_from_payload(host, &payload)?;
                         let status = refresh_status(host, &cfg, "refreshed", &[])?;
-                        set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
+                        if !read_only {
+                            set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
+                        }
                         Ok(Outcome::Value(status))
                     }
                     other => bail!("unsupported action {other}"),
@@ -94,26 +101,29 @@ fn operations(host: &Host, method: &str, args: Value) -> Result<Value> {
 fn apply_router(host: &Host, payload: &Value) -> Result<Value> {
     let cfg = load_config_from_payload(host, payload)?;
     let previous = stored_config_record(host);
+    let journal_cfg = strip_config_password(&cfg);
+    let journal_previous = strip_record_password(&previous);
     let operation = operations(
         host,
         "begin",
-        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "input": {"config": cfg, "previous": previous},
+        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "input": {"config": journal_cfg, "previous": journal_previous},
             "state": {"phase": "pending"}, "restart": true}]),
     )?;
     arm_router_operation_recovery(host)?;
-    run_router_operation(host, &operation)
+    run_router_operation_with_secret(host, &operation, Some(&cfg["wan"]["pppoe"]["password"]))
 }
 
 fn teardown_router(host: &Host, payload: &Value) -> Result<Value> {
     let cfg = load_config_from_payload(host, payload)?;
+    let journal_cfg = strip_config_password(&cfg);
     let operation = operations(
         host,
         "begin",
-        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_TEARDOWN_OPERATION, "input": {"config": cfg},
+        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_TEARDOWN_OPERATION, "input": {"config": journal_cfg},
             "state": {"phase": "pending"}, "restart": true}]),
     )?;
     arm_router_operation_recovery(host)?;
-    run_router_operation(host, &operation)
+    run_router_operation_with_secret(host, &operation, None)
 }
 
 struct Compensation {
@@ -125,6 +135,7 @@ struct Compensation {
 }
 
 fn apply_router_attempt(host: &Host, cfg: &Value, previous: &Value) -> Result<Value> {
+    let secret = js::text(&cfg["wan"]["pppoe"]["password"]);
     let mut steps = Vec::new();
     let mut compensations = Vec::new();
     match apply_router_config(host, cfg, &mut steps, &mut compensations) {
@@ -146,13 +157,24 @@ fn apply_router_attempt(host: &Host, cfg: &Value, previous: &Value) -> Result<Va
                 }
             }
             let rollback_failed = has_failed_step(&rollback_steps) || has_failed_step(&restore_steps) || has_failed_step(&restore_rollback_steps);
-            let mut failure_status = refresh_status(host, cfg, if rollback_failed { "rollback_partial" } else { "rolled_back" }, &steps)?;
-            failure_status["last_error"] = json!(apply_error.to_string());
-            failure_status["rollback_steps"] = json!(rollback_steps);
-            failure_status["restore_steps"] = json!(restore_steps);
-            failure_status["restore_rollback_steps"] = json!(restore_rollback_steps);
+            let redacted_err = redact_secret(&apply_error.to_string(), &secret);
+            let redacted_steps = redact_steps(&steps, &secret);
+            let redacted_rollback = redact_steps(&rollback_steps, &secret);
+            let redacted_restore = redact_steps(&restore_steps, &secret);
+            let redacted_restore_rollback = redact_steps(&restore_rollback_steps, &secret);
+            let mut failure_status = refresh_status(host, cfg, if rollback_failed { "rollback_partial" } else { "rolled_back" }, &redacted_steps)?;
+            failure_status["last_error"] = json!(redacted_err);
+            failure_status["rollback_steps"] = json!(redacted_rollback);
+            failure_status["restore_steps"] = json!(redacted_restore);
+            failure_status["restore_rollback_steps"] = json!(redacted_restore_rollback);
             set_record_if_changed(host, "status", CONFIG_KEY, &failure_status, false)?;
-            bail!("{}", router_apply_failure_message(&apply_error, &[&rollback_steps, &restore_steps, &restore_rollback_steps]))
+            bail!(
+                "{}",
+                redact_secret(
+                    &router_apply_failure_message(&apply_error, &[&rollback_steps, &restore_steps, &restore_rollback_steps]),
+                    &secret
+                )
+            )
         }
     }
 }
@@ -166,7 +188,7 @@ fn apply_router_config(host: &Host, cfg: &Value, steps: &mut Vec<Value>, compens
             name: "pppoe_client.disconnect",
             plugin: "pppoe_client",
             action: "disconnect",
-            payload: pppoe.as_ref().map(Value::clone).map_err(|err| err.to_string()),
+            payload: Ok(pppoe_disconnect_payload(cfg)),
         });
         run_required_step(steps, "pppoe_client.dial", || call_action(host, "pppoe_client", "dial", &pppoe?))?;
     } else {
@@ -193,7 +215,7 @@ fn teardown_router_attempt(host: &Host, cfg: &Value) -> Result<Value> {
     set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, cfg, false)?;
     run_step(&mut steps, "lan_core.teardown", || call_action(host, "lan_core", "teardown", &lan_payload(cfg)?));
     if js::text(&cfg["wan"]["mode"]) == "pppoe" {
-        run_step(&mut steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_payload(cfg)?));
+        run_step(&mut steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_disconnect_payload(cfg)));
         run_step(&mut steps, "wan_core.teardown", || call_action(host, "wan_core", "teardown", &wan_core_payload(cfg)));
     }
     let failed = has_failed_step(&steps);
@@ -206,6 +228,10 @@ fn teardown_router_attempt(host: &Host, cfg: &Value) -> Result<Value> {
 }
 
 fn run_router_operation(host: &Host, operation: &Value) -> Result<Value> {
+    run_router_operation_with_secret(host, operation, None)
+}
+
+fn run_router_operation_with_secret(host: &Host, operation: &Value, live_password: Option<&Value>) -> Result<Value> {
     if !truthy(g(operation, "id")) {
         bail!("router operation is unavailable");
     }
@@ -221,8 +247,24 @@ fn run_router_operation(host: &Host, operation: &Value) -> Result<Value> {
         let input = js::or(g(&claimed, "input"), &json!({})).clone();
         let kind = js::text(g(&claimed, "kind"));
         let result = if kind == ROUTER_APPLY_OPERATION {
-            let cfg = normalize_config(js::or(g(&input, "config"), &json!({})))?;
-            apply_router_attempt(host, &cfg, js::or(g(&input, "previous"), &Value::Null))?
+            let mut cfg = normalize_config(js::or(g(&input, "config"), &json!({})))?;
+            let stored = stored_config(host)?;
+            if let Some(pw) = live_password.filter(|v| !v.is_null() && v.as_str() != Some("__redacted__")) {
+                cfg["wan"]["pppoe"]["password"] = pw.clone();
+            } else if cfg["wan"]["pppoe"]["password"].as_str() == Some("__redacted__") || js::text(&cfg["wan"]["pppoe"]["password"]).is_empty() {
+                if let Some(prev) = &stored {
+                    cfg["wan"]["pppoe"]["password"] = prev["wan"]["pppoe"]["password"].clone();
+                }
+            }
+            let mut prev_record = js::or(g(&input, "previous"), &Value::Null).clone();
+            if let Some(prev) = &stored {
+                if truthy(g(&prev_record, "data"))
+                    && prev_record["data"]["wan"]["pppoe"]["password"].as_str() == Some("__redacted__")
+                {
+                    prev_record["data"]["wan"]["pppoe"]["password"] = prev["wan"]["pppoe"]["password"].clone();
+                }
+            }
+            apply_router_attempt(host, &cfg, &prev_record)?
         } else if kind == ROUTER_TEARDOWN_OPERATION {
             teardown_router_attempt(host, &normalize_config(js::or(g(&input, "config"), &json!({})))?)?
         } else {
@@ -444,7 +486,8 @@ fn compact_record(record: &Value) -> Value {
     if !truthy(record) {
         return json!({"available": false, "configured": false, "phase": "unavailable"});
     }
-    let data = js::or(g(record, "data"), &json!({})).clone();
+    let mut data = js::or(g(record, "data"), &json!({})).clone();
+    strip_passwords_recursive(&mut data);
     let phase = first_text(&[g(&data, "phase"), g(&data, "state")]);
     let plan_out = g(g(&data, "egress_nat_plan"), "out_interface");
     json!({
@@ -566,21 +609,55 @@ pub(crate) fn normalize_config(raw: &Value) -> Result<Value> {
     if mode != "existing" && mode != "pppoe" {
         bail!("WAN mode must be existing or pppoe");
     }
-    let bridge = iface_name(&js::text(js::first(&[g(lan, "bridge"), g(raw, "lan_bridge"), g(raw, "bridge"), &json!("br-lan")])), "LAN bridge")?;
+    let bridge = validate_iface(&js::text(js::first(&[g(lan, "bridge"), g(raw, "lan_bridge"), g(raw, "bridge"), &json!("br-lan")])), "LAN bridge")?;
+    let wan_egress = optional_iface_name(js::first(&[g(wan, "egress_interface"), g(raw, "wan_egress_interface"), g(raw, "out_interface"), &json!("")]))?;
+    let wan_source_ip = first_text(&[g(wan, "source_ip"), g(raw, "wan_egress_source_ip"), g(raw, "out_source_ip")]);
+    if !wan_source_ip.is_empty() && wan_source_ip.parse::<std::net::IpAddr>().is_err() {
+        bail!("WAN source_ip must be a valid IP address");
+    }
+    let wan_local_iface = validate_iface(&js::text(js::first(&[g(wan, "local_interface"), g(raw, "wan_local_interface"), &json!("veerlocal0")])), "WAN local interface")?;
+    let wan_mtu = parse_mtu_or_default(js::first(&[g(wan, "mtu"), g(raw, "wan_mtu"), g(raw, "mru")]), "WAN mtu", 1492)?;
+    let lan_mtu = parse_mtu_or_default(js::first(&[g(lan, "mtu"), g(raw, "lan_mtu"), g(raw, "mtu")]), "LAN mtu", 1500)?;
+    let lan_ports = iface_list(js::first(&[g(lan, "ports"), g(raw, "lan_ports"), g(raw, "ports"), &json!([])]))?;
+    if lan_ports.iter().any(|p| p == &bridge) {
+        bail!("LAN ports cannot include the LAN bridge interface");
+    }
+    if mode == "existing" && !wan_egress.is_empty() && (wan_egress == bridge || lan_ports.iter().any(|p| p == &wan_egress)) {
+        bail!("WAN egress interface cannot overlap the LAN bridge or LAN ports");
+    }
+    let lan_addresses = split_cidr_list(js::first(&[g(lan, "addresses"), g(raw, "lan_addresses"), g(raw, "addresses"), &json!("192.168.100.1/24")]));
+    for cidr in &lan_addresses {
+        if !valid_cidr(cidr) {
+            bail!("invalid LAN address CIDR: {cidr}");
+        }
+    }
+    let dns_mode = normalize_dns_mode(&first_defined(&[g(lan, "dns_mode"), g(raw, "dns_mode"), &json!("auto")]))?;
+    let dns_servers = dns_server_list(&first_defined(&[g(lan, "dns_servers"), g(raw, "dns_servers"), &json!([])]));
+    for server in &dns_servers {
+        if server.parse::<std::net::IpAddr>().is_err() {
+            bail!("invalid DNS server IP address: {server}");
+        }
+    }
+    let nat_type = normalize_nat_type(js::first(&[g(lan, "nat_type"), g(raw, "egress_nat_type"), g(raw, "nat_type"), &json!("symmetric")]))?;
     let manual_mac = truthy(js::first(&[g(pppoe, "mac_address"), g(wan, "mac_address"), g(raw, "pppoe_mac_address")]));
     let pick = |fields: &[&Value]| first_defined(fields);
+    let mac_mode = normalize_mac_mode(&pick(&[g(pppoe, "mac_mode"), g(wan, "mac_mode"), g(raw, "pppoe_mac_mode"), &json!(if manual_mac { "manual" } else { "random" })]))?;
+    let mac_address = js::text(&pick(&[g(pppoe, "mac_address"), g(wan, "mac_address"), g(raw, "pppoe_mac_address")]));
+    if (mode == "pppoe" && mac_mode == "manual") || !mac_address.is_empty() {
+        validate_unicast_mac(&mac_address)?;
+    }
     Ok(json!({
         "wan": {
             "mode": mode,
             "ref": js::token(js::first(&[g(wan, "ref"), g(raw, "wan_ref"), &json!("default")])),
-            "egress_interface": optional_iface_name(js::first(&[g(wan, "egress_interface"), g(raw, "wan_egress_interface"), g(raw, "out_interface"), &json!("")]))?,
-            "source_ip": first_text(&[g(wan, "source_ip"), g(raw, "wan_egress_source_ip"), g(raw, "out_source_ip")]),
-            "local_interface": iface_name(&js::text(js::first(&[g(wan, "local_interface"), g(raw, "wan_local_interface"), &json!("veerlocal0")])), "WAN local interface")?,
-            "mtu": js::int_value(js::first(&[g(wan, "mtu"), g(raw, "wan_mtu"), g(raw, "mru")]), 576, 65535, 1492),
+            "egress_interface": wan_egress,
+            "source_ip": wan_source_ip,
+            "local_interface": wan_local_iface,
+            "mtu": wan_mtu,
             "pppoe": {
                 "interface": optional_iface_name(&pick(&[g(pppoe, "interface"), g(wan, "pppoe_interface"), g(raw, "pppoe_interface"), g(raw, "interface")]))?,
-                "mac_mode": normalize_mac_mode(&pick(&[g(pppoe, "mac_mode"), g(wan, "mac_mode"), g(raw, "pppoe_mac_mode"), &json!(if manual_mac { "manual" } else { "random" })]))?,
-                "mac_address": js::text(&pick(&[g(pppoe, "mac_address"), g(wan, "mac_address"), g(raw, "pppoe_mac_address")])),
+                "mac_mode": mac_mode,
+                "mac_address": mac_address,
                 "username": js::text(&pick(&[g(pppoe, "username"), g(wan, "username"), g(raw, "pppoe_username"), g(raw, "username")])),
                 "password": js::text(&pick(&[g(pppoe, "password"), g(wan, "password"), g(raw, "pppoe_password"), g(raw, "password")])),
                 "service": js::text(&pick(&[g(pppoe, "service"), g(wan, "service"), g(raw, "pppoe_service"), g(raw, "service")])),
@@ -603,16 +680,16 @@ pub(crate) fn normalize_config(raw: &Value) -> Result<Value> {
         "lan": {
             "id": js::token(js::first(&[g(lan, "id"), g(raw, "lan_id"), &json!("default")])),
             "bridge": bridge,
-            "ports": iface_list(js::first(&[g(lan, "ports"), g(raw, "lan_ports"), g(raw, "ports"), &json!([])]))?,
-            "addresses": split_cidr_list(js::first(&[g(lan, "addresses"), g(raw, "lan_addresses"), g(raw, "addresses"), &json!("192.168.100.1/24")])),
-            "mtu": js::int_value(js::first(&[g(lan, "mtu"), g(raw, "lan_mtu"), g(raw, "mtu")]), 576, 65535, 1500),
+            "ports": lan_ports,
+            "addresses": lan_addresses,
+            "mtu": lan_mtu,
             "preserve_bridge": js::bool_value(&pick(&[g(lan, "preserve_bridge"), g(raw, "preserve_bridge")]), is_protected_bridge_name(&bridge)),
             "dhcpv4_enabled": js::bool_value(&pick(&[g(lan, "dhcpv4_enabled"), g(raw, "dhcpv4_enabled")]), false),
-            "dns_mode": normalize_dns_mode(&pick(&[g(lan, "dns_mode"), g(raw, "dns_mode"), &json!("auto")]))?,
-            "dns_servers": dns_server_list(&pick(&[g(lan, "dns_servers"), g(raw, "dns_servers"), &json!([])])),
+            "dns_mode": dns_mode,
+            "dns_servers": dns_servers,
             "auto_egress_nat": js::bool_value(&pick(&[g(lan, "auto_egress_nat"), g(raw, "auto_egress_nat")]), true),
             "protocol": normalize_protocol(js::first(&[g(lan, "protocol"), g(raw, "egress_nat_protocol"), g(raw, "protocol"), &json!("tcp+udp+icmp")]))?,
-            "nat_type": first_text(&[g(lan, "nat_type"), g(raw, "egress_nat_type"), g(raw, "nat_type"), &json!("symmetric")]),
+            "nat_type": nat_type,
             "redirect_mode": normalize_redirect_mode(js::first(&[g(lan, "redirect_mode"), g(raw, "redirect_mode"), g(raw, "egress_nat_redirect_mode"), &json!("")])),
         },
     }))
@@ -699,12 +776,168 @@ fn effective_wan_interface(cfg: &Value, wan_status: &Value, pppoe_link: &Value) 
     ])
 }
 
+fn pppoe_disconnect_payload(cfg: &Value) -> Value {
+    let pppoe = &cfg["wan"]["pppoe"];
+    json!({
+        "profile_key": cfg["wan"]["ref"],
+        "wan_id": cfg["wan"]["ref"],
+        "interface": pppoe["interface"],
+        "local_interface": cfg["wan"]["local_interface"],
+        "wan_core_sync": true,
+        "wan_core_apply": true,
+        "wan_core_plugin": "wan_core",
+        "send_padt": true,
+    })
+}
+
+fn strip_config_password(cfg: &Value) -> Value {
+    let mut copy = cfg.clone();
+    if let Some(pppoe) = copy.pointer_mut("/wan/pppoe").and_then(Value::as_object_mut) {
+        if pppoe.get("password").and_then(Value::as_str).is_some_and(|pw| !pw.is_empty()) {
+            pppoe.insert("password".to_string(), json!("__redacted__"));
+        }
+    }
+    copy
+}
+
+fn strip_record_password(record: &Value) -> Value {
+    let mut copy = record.clone();
+    if let Some(data) = copy.get_mut("data") {
+        *data = strip_config_password(data);
+    }
+    copy
+}
+
+fn strip_passwords_recursive(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(key.as_str(), "password" | "pppoe_password") {
+                    if val.as_str().is_some_and(|s| !s.is_empty()) {
+                        *val = json!("__redacted__");
+                    }
+                } else {
+                    strip_passwords_recursive(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_passwords_recursive(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.len() >= 4 && secret != "__redacted__" {
+        text.replace(secret, "[redacted]")
+    } else {
+        text.to_string()
+    }
+}
+
+fn redact_steps(steps: &[Value], secret: &str) -> Vec<Value> {
+    if secret.len() < 4 || secret == "__redacted__" {
+        return steps.to_vec();
+    }
+    steps
+        .iter()
+        .map(|step| {
+            let mut copy = step.clone();
+            for field in ["error", "detail"] {
+                if let Some(text) = copy.get(field).and_then(Value::as_str) {
+                    copy[field] = json!(redact_secret(text, secret));
+                }
+            }
+            copy
+        })
+        .collect()
+}
+
+fn validate_iface(value: &str, label: &str) -> Result<String> {
+    let name = iface_name(value, label)?;
+    if name == "." || name == ".." || name.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '\\' || ch == ':') {
+        bail!("{label} contains invalid characters");
+    }
+    Ok(name)
+}
+
+fn parse_mtu_or_default(value: &Value, label: &str, default: i64) -> Result<i64> {
+    if value.is_null() || matches!(value, Value::String(text) if text.trim().is_empty()) {
+        return Ok(default);
+    }
+    let parsed = match value {
+        Value::Number(num) => num.as_i64().or_else(|| {
+            let f = num.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    let Some(mtu) = parsed else {
+        bail!("{label} must be an integer");
+    };
+    if mtu == 0 {
+        return Ok(default);
+    }
+    if !(576..=65535).contains(&mtu) {
+        bail!("{label} must be between 576 and 65535");
+    }
+    Ok(mtu)
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((ip, prefix)) = value.trim().split_once('/') else {
+        return false;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => bits <= 32,
+        Ok(std::net::IpAddr::V6(_)) => bits <= 128,
+        Err(_) => false,
+    }
+}
+
+fn validate_unicast_mac(value: &str) -> Result<()> {
+    let trimmed = value.trim().to_lowercase();
+    let valid_fmt = trimmed.split(':').count() == 6 && trimmed.split(':').all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        || trimmed.split('-').count() == 6 && trimmed.split('-').all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !valid_fmt {
+        bail!("PPPoE MAC address must be a valid unicast MAC");
+    }
+    let hex: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let first = u8::from_str_radix(&hex[..2], 16).unwrap_or(1);
+    if (first & 1) != 0 || hex == "000000000000" {
+        bail!("PPPoE MAC address must be non-zero unicast");
+    }
+    Ok(())
+}
+
+fn normalize_nat_type(value: &Value) -> Result<&'static str> {
+    match js::lower(js::or(value, &json!("symmetric"))).as_str() {
+        "symmetric" => Ok("symmetric"),
+        "full_cone" => Ok("full_cone"),
+        _ => bail!("NAT type must be symmetric or full_cone"),
+    }
+}
+
 fn optional_iface_name(value: &Value) -> Result<String> {
     let text = js::text(value);
     if text.is_empty() {
         return Ok(String::new());
     }
-    iface_name(&text, "interface")
+    validate_iface(&text, "interface")
 }
 
 fn iface_list(value: &Value) -> Result<Vec<String>> {
