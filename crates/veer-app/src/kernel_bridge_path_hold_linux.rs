@@ -13,6 +13,13 @@
 //! another MAC for the backend. Once those sessions end, maintenance asks
 //! for a reconcile and the rule moves to the path it would have taken.
 //!
+//! A successor's first reconcile after a hot restart has no collection
+//! yet; the sessions it adopts are read from the predecessor's pinned flow
+//! maps instead ([`predecessor_flow_revisions`]). Without them it moved a
+//! rule off the bridge path those sessions used and detached the bridge's
+//! reply hook, and their replies were lost until the next reconcile held
+//! the path again (Go had the same gap).
+//!
 //! State: the runtime's `path_holds` and `path_hold_released` (Go
 //! `rt.pathHolds`, `rt.pathHoldReleased`, under `rt.mu`). Go's `live`
 //! closure over the collection's map refs is a boxed closure owning an
@@ -22,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use anyhow::Result;
-use veer_ebpf::{Collection, Map};
+use anyhow::{anyhow, Result};
+use veer_ebpf::{hotrestart, Collection, Map};
 use veer_gocompat::log;
 use veer_sys::{goip, netlink};
 
@@ -32,7 +39,7 @@ use crate::kernel_dualstack_maps_linux::{
     assign_prepared_kernel_rule_revision, kernel_prepared_rule_family, prepared_kernel_rule_flow_revision, TcFlowValueV6,
     KERNEL_FLOWS_MAP_NAME_V6,
 };
-use crate::kernel_runtime::KernelPathHoldReleaser;
+use crate::kernel_runtime::{KernelPathHoldReleaser, KERNEL_ENGINE_TC};
 use crate::kernel_runtime_linux::{
     is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule, is_xdp_bridge_link, kernel_rule_match_key_for, prepare_kernel_rule,
     KernelPrepareContext, KernelRuleMatchKey, LinuxKernelRuleRuntime, PreparedKernelPath, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4,
@@ -268,14 +275,77 @@ pub fn scan_kernel_flow_revisions(maps: &KernelFlowMaps<'_>) -> Result<BTreeMap<
     Ok(out)
 }
 
+/// The offset of `rule_revision` in a flow value; fields are only ever
+/// appended, so older layouts have it at the same place.
+const FLOW_V4_RULE_REVISION_OFFSET: usize = std::mem::offset_of!(TcFlowValueV4, rule_revision);
+
+/// The rule and revision of one IPv4 flow value of any layout that holds
+/// them; None for a value too short to.
+pub fn flow_v4_rule_revision(value: &[u8]) -> Option<(u32, u64)> {
+    let rule_id = u32::from_ne_bytes(value.get(..4)?.try_into().ok()?);
+    let revision = u64::from_ne_bytes(value.get(FLOW_V4_RULE_REVISION_OFFSET..FLOW_V4_RULE_REVISION_OFFSET + 8)?.try_into().ok()?);
+    Some((rule_id, revision))
+}
+
+/// The rule revisions of the sessions a hot restart hands over: those of
+/// the predecessor's pinned IPv4 flow banks (holds are IPv4 only), read by
+/// offset so that a predecessor with an older value layout reads too. A
+/// bank that cannot be read is logged and skipped: nothing is held for it,
+/// as before.
+pub fn predecessor_flow_revisions(source: &dyn hotrestart::MapSource) -> BTreeMap<u32, BTreeSet<u64>> {
+    let mut out: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    for name in [KERNEL_FLOWS_MAP_NAME, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4] {
+        let flows = match source.load(name) {
+            Ok(Some(flows)) => flows,
+            Ok(None) => continue,
+            Err(err) => {
+                log::printf!("kernel dataplane reconcile: open the predecessor's {name} for bridge path hold: {err:#}");
+                continue;
+            }
+        };
+        let scanned = (|| -> Result<()> {
+            if flows.full_value_size() < FLOW_V4_RULE_REVISION_OFFSET + 8 {
+                return Err(anyhow!("its {}-byte values hold no rule revision", flows.full_value_size()));
+            }
+            let mut iter = flows.iterate();
+            let mut key = vec![0u8; flows.key_size() as usize];
+            let mut value = vec![0u8; flows.full_value_size()];
+            while iter.next_raw(&mut key, &mut value) {
+                if let Some((rule_id, revision)) = flow_v4_rule_revision(&value) {
+                    if rule_id != 0 && revision != 0 {
+                        out.entry(rule_id).or_default().insert(revision);
+                    }
+                }
+            }
+            match iter.into_err() {
+                Some(err) => Err(anyhow::Error::from(err)),
+                None => Ok(()),
+            }
+        })();
+        if let Err(err) = scanned {
+            log::printf!("kernel dataplane reconcile: read the predecessor's {name} for bridge path hold: {err:#}");
+        }
+    }
+    out
+}
+
 impl TcRuntimeState {
     /// Go `newBridgePathHoldLocked`: scans the flow maps at most once per
-    /// reconcile, and only when a rule could switch bridge paths.
+    /// reconcile, and only when a rule could switch bridge paths. Before
+    /// the first collection of a hot restart, the predecessor's pinned flow
+    /// maps hold the sessions this reconcile adopts.
     pub fn new_bridge_path_hold_locked(&self) -> KernelBridgePathHold {
-        let Some(coll) = self.coll.clone() else { return KernelBridgePathHold::default() };
+        let scan: Box<dyn FnOnce() -> BTreeMap<u32, BTreeSet<u64>> + Send> = match self.coll.clone() {
+            Some(coll) => Box::new(move || live_flow_revisions(&coll)),
+            None if hotrestart::state_exists(KERNEL_ENGINE_TC) => {
+                Box::new(|| predecessor_flow_revisions(&hotrestart::PinnedSource::new(KERNEL_ENGINE_TC)))
+            }
+            None => return KernelBridgePathHold::default(),
+        };
+        let mut scan = Some(scan);
         let mut live: Option<BTreeMap<u32, BTreeSet<u64>>> = None;
         new_kernel_bridge_path_hold(Box::new(move |rule_id: u32| {
-            let live = live.get_or_insert_with(|| live_flow_revisions(&coll));
+            let live = live.get_or_insert_with(|| scan.take().map(|scan| scan()).unwrap_or_default());
             live.get(&rule_id).cloned().unwrap_or_default()
         }))
     }
@@ -386,6 +456,77 @@ mod tests {
         let mut hold = new_kernel_bridge_path_hold(Box::new(move |_| BTreeSet::from([member_revision])));
         let held = hold.apply(&mut new_kernel_prepare_context(false, false, false), &member.rule, &[member.clone()], &BTreeMap::new());
         assert!(held.is_none() && hold.held_revisions().is_empty(), "rule was held although its sessions already use the prepared path");
+    }
+
+    fn flow_value(rule_id: u32, revision: u64) -> TcFlowValueV4 {
+        let mut value: TcFlowValueV4 = veer_ebpf::pod::zeroed();
+        value.rule_id = rule_id;
+        value.rule_revision = revision;
+        value.session_id = u64::MAX;
+        value
+    }
+
+    #[test]
+    fn flow_v4_rule_revision_reads_any_layout_that_holds_it() {
+        let value = flow_value(61, 0xabc);
+        let bytes = veer_ebpf::pod::bytes_of(&value);
+        assert_eq!(flow_v4_rule_revision(bytes), Some((61, 0xabc)));
+        // An older layout ends earlier; its rule revision is where it is now.
+        assert_eq!(flow_v4_rule_revision(&bytes[..FLOW_V4_RULE_REVISION_OFFSET + 8]), Some((61, 0xabc)));
+        assert_eq!(flow_v4_rule_revision(&bytes[..FLOW_V4_RULE_REVISION_OFFSET + 7]), None);
+        assert_eq!(flow_v4_rule_revision(&bytes[..3]), None);
+    }
+
+    /// A hot restart's first reconcile reads the sessions it adopts from
+    /// the predecessor's pinned banks: both IPv4 banks, an older (shorter)
+    /// value layout too, flows without a rule or revision left out, and a
+    /// bank whose values cannot hold a revision skipped.
+    #[test]
+    #[ignore = "needs root"]
+    fn root_predecessor_flow_revisions_reads_both_banks_and_older_layouts() {
+        use std::collections::HashMap;
+        use veer_ebpf::spec::{MapSection, MapSpec};
+        use veer_ebpf::{MapType, PinType, UpdateFlags};
+
+        fn flows(name: &str, value_size: usize, entries: &[(u32, u64)]) -> Map {
+            let _ = veer_ebpf::features::remove_memlock();
+            let key_size = std::mem::size_of::<TcFlowKeyV4>();
+            let map = Map::new(&MapSpec {
+                name: name.into(),
+                map_type: MapType::HASH,
+                key_size: key_size as u32,
+                value_size: value_size as u32,
+                max_entries: 16,
+                flags: 0,
+                pinning: PinType::NONE,
+                contents: None,
+                section: MapSection::Maps,
+            })
+            .expect("create map");
+            for (i, &(rule_id, revision)) in entries.iter().enumerate() {
+                let mut key = vec![0u8; key_size];
+                key[0] = i as u8 + 1;
+                let value = flow_value(rule_id, revision);
+                map.update_raw(&key, &veer_ebpf::pod::bytes_of(&value)[..value_size], UpdateFlags::ANY).expect("put flow");
+            }
+            map
+        }
+
+        let full = std::mem::size_of::<TcFlowValueV4>();
+        let older = FLOW_V4_RULE_REVISION_OFFSET + 16;
+        let source: HashMap<String, Map> = HashMap::from([
+            (KERNEL_FLOWS_MAP_NAME.to_string(), flows(KERNEL_FLOWS_MAP_NAME, full, &[(61, 7), (62, 8), (63, 0), (0, 5)])),
+            (KERNEL_TC_FLOWS_OLD_MAP_NAME_V4.to_string(), flows(KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, older, &[(61, 9)])),
+        ]);
+        let live = predecessor_flow_revisions(&source);
+        assert_eq!(live, BTreeMap::from([(61, BTreeSet::from([7, 9])), (62, BTreeSet::from([8]))]));
+
+        let short: HashMap<String, Map> = HashMap::from([(
+            KERNEL_FLOWS_MAP_NAME.to_string(),
+            flows(KERNEL_FLOWS_MAP_NAME, FLOW_V4_RULE_REVISION_OFFSET, &[(61, 7)]),
+        )]);
+        assert!(predecessor_flow_revisions(&short).is_empty());
+        assert!(predecessor_flow_revisions(&HashMap::<String, Map>::new()).is_empty());
     }
 
     #[test]
