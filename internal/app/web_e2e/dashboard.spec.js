@@ -3412,6 +3412,184 @@ test('in-flight polling waits for an opened floating layer before applying data'
   await page.unroute('**/api/plugins');
 });
 
+// The 5 s refresh holds while a person uses a menu, popover, modal or field,
+// and a response already under way waits for them; what a refresh redraws
+// once it runs leaves them open. Polling is stopped and driven by hand.
+async function holdPolling(page) {
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+}
+const pollPaused = (page) => page.evaluate(() => window.VeerApp.runAutoRefresh() === null);
+const pollRuns = (page) => page.evaluate(async () => {
+  const refresh = window.VeerApp.runAutoRefresh();
+  if (!refresh) return false;
+  await refresh;
+  return true;
+});
+// What a refresh does once it runs, past the pause: the active page's data
+// and the plugin list (which redraws the plugin tabs).
+const redrawLikeAPoll = (page) => page.evaluate(async () => {
+  const app = window.VeerApp;
+  await app.refreshDashboard({ activeTabOnly: true, activeTab: app.state.activeTab });
+  await app.loadPlugins();
+});
+async function openThemeMenu(page) {
+  if (page.viewportSize().width < 860 && await page.locator('#mainSidebar').getAttribute('inert') !== null) await page.locator('#sidebarToggle').click();
+  await page.locator('#themeMenuButton').click();
+  await expect(page.locator('#themeMenu')).toBeVisible();
+}
+async function closeThemeMenu(page) {
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#themeMenu')).toBeHidden();
+  if (page.viewportSize().width < 860) {
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#mainSidebar')).toHaveAttribute('inert', '');
+  }
+}
+
+test('background polling keeps menus, the palette, modals and fields open on host tabs', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const rules = [{ id: 1, remark: 'web-production', in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 443, out_interface: 'br0', out_ip: '10.0.0.12', out_port: 8443, protocol: 'tcp', enabled: true, status: 'running' }];
+  await page.route('**/api/rules', (route) => route.fulfill({ json: rules }));
+  await page.evaluate(() => window.VeerApp.loadRules());
+  await expect(page.locator('#rulesBody tr')).toHaveCount(1);
+  await holdPolling(page);
+  const themeMenu = page.locator('#themeMenu');
+
+  // The theme menu over the rules page.
+  await openThemeMenu(page);
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(themeMenu).toBeVisible();
+  await closeThemeMenu(page);
+  expect(await pollRuns(page)).toBe(true);
+
+  // A row's action menu.
+  await page.locator('#rulesBody .action-dropdown-trigger').first().click();
+  const rowMenu = page.locator('#rulesBody .action-dropdown.open .action-dropdown-menu');
+  await expect(rowMenu).toBeVisible();
+  expect(await pollPaused(page)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(rowMenu).toHaveCount(0);
+
+  // A list on the page (the table redraw rebuilds it, so the refresh waits).
+  const pageSize = page.locator('#tab-rules .pagination-size-select');
+  await pageSize.focus();
+  expect(await pollPaused(page)).toBe(true);
+  await expect(pageSize).toBeFocused();
+  await pageSize.blur();
+  expect(await pollRuns(page)).toBe(true);
+
+  // The command palette.
+  await page.locator('body').click({ position: { x: 1, y: 1 } });
+  await page.keyboard.press('Control+K');
+  const palette = page.locator('#commandPalette');
+  await expect(palette).toBeVisible();
+  await page.locator('#commandPalette input').blur();
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(palette).toBeVisible();
+  await page.keyboard.press('Escape');
+  if (await palette.isVisible()) await page.locator('#commandPalette').click({ position: { x: 2, y: 2 } });
+  await expect(palette).toBeHidden();
+
+  // A modal: the plugin manager.
+  await page.route('**/api/plugins', async (route) => {
+    const catalog = JSON.parse(JSON.stringify(pluginCatalog));
+    catalog.runtime.remote_install_enabled = true;
+    catalog.runtime.exec_enabled = false;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(catalog) });
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'plugins');
+  await page.locator('#addPluginBtn').click();
+  const manager = page.locator('#pluginManagerModal');
+  await expect(manager).toBeVisible();
+  await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(manager).toBeVisible();
+  await page.locator('#closePluginManagerBtn').click();
+  await expect(manager).toBeHidden();
+  await page.unroute('**/api/plugins');
+
+  // A refresh under way when the theme menu opens: its answer waits.
+  let releaseResponse;
+  let markRequestStarted;
+  const requestStarted = new Promise((resolve) => { markRequestStarted = resolve; });
+  await page.route('**/api/plugins', async (route) => {
+    markRequestStarted();
+    await new Promise((resolve) => { releaseResponse = resolve; });
+    await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(pluginCatalog) });
+  });
+  await page.evaluate(() => { window.__inflightPoll = window.VeerApp.runAutoRefresh(); });
+  await requestStarted;
+  await openThemeMenu(page);
+  releaseResponse();
+  await page.waitForTimeout(250);
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight !== null)).toBe(true);
+  await expect(themeMenu).toBeVisible();
+  await closeThemeMenu(page);
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+  await page.unroute('**/api/plugins');
+});
+
+test('background polling on a plugin tab keeps the theme menu, the page\'s lists and menus, and modals open', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await holdPolling(page);
+  await navigatePage(page, 'plugin-firewall');
+  const panel = page.locator('#tab-plugin-firewall');
+  const frameElement = panel.locator('iframe.plugin-page-frame');
+  const frame = page.frameLocator('#tab-plugin-firewall iframe.plugin-page-frame');
+  await expect(frame.locator('#fixtureSelect')).toBeVisible();
+
+  // The theme menu: a plugin-list redraw used to activate the tab again and
+  // close it (and the phone sidebar).
+  await openThemeMenu(page);
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(page.locator('#themeMenu')).toBeVisible();
+  await expect(panel).toBeVisible();
+  await closeThemeMenu(page);
+  expect(await pollRuns(page)).toBe(true);
+
+  // A list in the page: the frame reports it in use; the redraw leaves the
+  // page as it is (no reload), focus and value included.
+  const select = frame.locator('#fixtureSelect');
+  await select.selectOption('b');
+  await select.focus();
+  await expect(frameElement).toHaveAttribute('data-interacting', '1');
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(select).toBeFocused();
+  await expect(select).toHaveValue('b');
+
+  // A menu open in the page, with focus on its button.
+  const menuButton = frame.locator('#fixtureMenuButton');
+  await menuButton.click();
+  await expect(frame.locator('#fixtureMenu')).toBeVisible();
+  await expect(frameElement).toHaveAttribute('data-interacting', '1');
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(frame.locator('#fixtureMenu')).toBeVisible();
+  await menuButton.click();
+  await expect(frame.locator('#fixtureMenu')).toBeHidden();
+  await expect(frameElement).toHaveAttribute('data-interacting', '');
+  expect(await pollRuns(page)).toBe(true);
+
+  // A modal the page asked for.
+  await frame.locator('#confirm').click();
+  const confirm = page.locator('#confirmModal');
+  await expect(confirm).toBeVisible();
+  expect(await pollPaused(page)).toBe(true);
+  await redrawLikeAPoll(page);
+  await expect(confirm).toBeVisible();
+  await page.locator('#confirmCancelBtn').click();
+  await expect(confirm).toBeHidden();
+  expect(await pollRuns(page)).toBe(true);
+  await expect(panel).toBeVisible();
+});
+
 test('plugin page renders Netfilter placement and resizes in both directions', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugin-firewall');

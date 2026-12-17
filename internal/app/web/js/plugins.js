@@ -2898,6 +2898,35 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       navigationListeners = navigationListeners.filter(function (item) { return item !== callback; });
     };
   };
+  // Interaction: a field or list in use, or a menu or dialog open. The panel
+  // holds its background refresh while the page in focus reports one, so a
+  // poll does not change the page around an open list or menu. Reported on
+  // change only.
+  var interactionActive = false;
+  var interactionTimer = 0;
+  function interacting() {
+    var active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) {
+      var tag = String(active.tagName || '').toUpperCase();
+      if (tag === 'SELECT' || tag === 'TEXTAREA' || active.isContentEditable) return true;
+      if (tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i.test(String(active.type || ''))) return true;
+    }
+    return !!document.querySelector('dialog[open], [role="menu"]:not([hidden]), [role="listbox"]:not([hidden]), [aria-haspopup][aria-expanded="true"]');
+  }
+  function reportInteraction() {
+    interactionTimer = 0;
+    var now = interacting();
+    if (now === interactionActive) return;
+    interactionActive = now;
+    if (!window.parent || window.parent === window) return;
+    window.parent.postMessage({ type: 'veer-plugin-ui-interaction', pluginId: host.pluginId, active: now }, '*');
+  }
+  function scheduleInteraction() {
+    if (!interactionTimer) interactionTimer = window.setTimeout(reportInteraction, 0);
+  }
+  document.addEventListener('focusin', scheduleInteraction);
+  document.addEventListener('focusout', scheduleInteraction);
+  document.addEventListener('toggle', scheduleInteraction, true);
   window.VeerPluginHost = Object.freeze(host);
   if (document && document.documentElement) document.documentElement.lang = currentLocale;
   document.addEventListener('DOMContentLoaded', function () {
@@ -2909,7 +2938,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       new ResizeObserver(scheduleHeight).observe(document.body);
     }
     if (window.MutationObserver) {
-      new MutationObserver(scheduleHeight).observe(document.documentElement, {
+      new MutationObserver(function () {
+        scheduleHeight();
+        scheduleInteraction();
+      }).observe(document.documentElement, {
         attributes: true,
         childList: true,
         subtree: true,
@@ -3006,6 +3038,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     securePluginFrame(iframe);
     iframe.style.height = '';
     if (iframe.dataset) {
+      iframe.dataset.interacting = '';
       iframe.dataset.pluginFrame = '1';
       iframe.dataset.pluginId = plugin && plugin.id || '';
       iframe.dataset.pluginEntry = entry || '';
@@ -3739,6 +3772,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       revealPluginFrameArea(frame, data);
       return;
     }
+    if (data.type === 'veer-plugin-ui-interaction') {
+      if (frame.dataset) frame.dataset.interacting = data.active === true ? '1' : '';
+      return;
+    }
     if (data.type === 'veer-plugin-rpc') {
       handlePluginFrameRPC(event, frame, data);
     }
@@ -3821,6 +3858,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     button.setAttribute('aria-busy', loading ? 'true' : 'false');
   }
 
+  function pluginTabShown(tabID) {
+    const panel = document.getElementById('tab-' + tabID);
+    const button = document.querySelector('.tab[data-tab="' + tabID + '"]');
+    return !!(panel && !panel.hidden && panel.classList && panel.classList.contains('active') &&
+      button && button.classList && button.classList.contains('active'));
+  }
+
   function renderPluginPageTabs() {
     if (typeof document.querySelector !== 'function') return;
     const tabs = document.querySelector('.tabs');
@@ -3875,7 +3919,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     });
 
     if (pageIDs.has(app.state.activeTab)) {
-      app.activateTab(app.state.activeTab, { persist: false, skipLoad: true });
+      // A reload can restore a plugin tab before its panel exists: show it
+      // once the panel is there. A poll that finds it shown leaves the tab,
+      // its open menus and the sidebar alone.
+      if (!pluginTabShown(app.state.activeTab)) app.activateTab(app.state.activeTab, { persist: false, skipLoad: true });
       app.loadPluginPageForTab(app.state.activeTab);
     }
     renderPluginDashboardWidgets();
@@ -4004,7 +4051,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     pluginWidgetTimer = 0;
     const items = pluginDashboardWidgetItems();
     if (!items.length) return;
-    if (pluginWidgetsVisible()) {
+    const paused = typeof app.shouldPauseAutoRefresh === 'function' && app.shouldPauseAutoRefresh();
+    if (pluginWidgetsVisible() && !paused) {
       const now = Date.now();
       const due = items.filter((item) => {
         const state = pluginWidgetStates.get(item.key);
@@ -4550,6 +4598,14 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         app.notify('error', message);
       }
     }
+  };
+
+  // The plugin page in focus reports a field, list or popup in use
+  // (veer-plugin-ui-interaction): the background refresh waits for it like
+  // for the panel's own controls (init.js shouldPauseAutoRefresh).
+  app.pluginFrameInteracting = function pluginFrameInteracting() {
+    const active = document.activeElement;
+    return !!(active && String(active.tagName || '').toUpperCase() === 'IFRAME' && active.dataset && active.dataset.interacting === '1');
   };
 
   app.loadPluginPageForTab = async function loadPluginPageForTab(tabID, options) {

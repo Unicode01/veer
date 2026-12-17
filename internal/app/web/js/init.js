@@ -87,12 +87,24 @@
     });
   }
 
+  // Open layers the background refresh waits for: the theme menu, the
+  // command palette and every modal (confirm, device limit, plugin manager).
+  const autoRefreshPauseSelectors = Object.freeze([
+    '.popover.is-visible:not([hidden])',
+    '#themeMenu:not([hidden])',
+    '#commandPalette:not([hidden])',
+    '.modal.active'
+  ]);
+
+  // While a person uses a field, list, menu, popover or dialog, the 5 s
+  // refresh neither starts nor applies a response that is under way
+  // (awaitAutoRefreshResume), so nothing closes or redraws under them.
   app.shouldPauseAutoRefresh = function shouldPauseAutoRefresh() {
     if (app.patchbay && app.patchbay.activeDrawer()) return true;
     if (app.state.activeDropdown) return true;
     if (app.el.egressNATProtocolMenu && !app.el.egressNATProtocolMenu.hidden) return true;
     if (typeof document.querySelector === 'function' &&
-      document.querySelector('.popover.is-visible:not([hidden])')) {
+      autoRefreshPauseSelectors.some((selector) => document.querySelector(selector))) {
       return true;
     }
     if (app.el.confirmModal && app.el.confirmModal.classList && typeof app.el.confirmModal.classList.contains === 'function' &&
@@ -105,6 +117,9 @@
     const tag = String(active.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
     if (active === app.el.egressNATProtocolTrigger) return true;
+    // A plugin page in focus says whether one of its fields, lists or
+    // popups is in use; the panel cannot look into its frame.
+    if (tag === 'IFRAME' && typeof app.pluginFrameInteracting === 'function' && app.pluginFrameInteracting()) return true;
     return false;
   };
 

@@ -16,6 +16,9 @@ const pluginPageHTML = `<!doctype html>
         <button id="grow" type="button">Grow</button>
         <button id="confirm" type="button">Confirm</button>
       </div>
+      <label>Mode <select id="fixtureSelect"><option value="a">Alpha</option><option value="b">Beta</option></select></label>
+      <button id="fixtureMenuButton" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="fixtureMenu">More</button>
+      <div id="fixtureMenu" role="menu" hidden><button type="button" role="menuitem">Item</button></div>
       <div id="resizable" style="height: 480px"></div>
     </section>
   </main>
@@ -27,6 +30,11 @@ const pluginPageHTML = `<!doctype html>
     document.getElementById('grow').addEventListener('click', function () {
       document.getElementById('resizable').style.height = '480px';
       if (window.VeerPluginHost) window.VeerPluginHost.requestResize();
+    });
+    document.getElementById('fixtureMenuButton').addEventListener('click', function () {
+      var menu = document.getElementById('fixtureMenu');
+      menu.hidden = !menu.hidden;
+      this.setAttribute('aria-expanded', String(!menu.hidden));
     });
     document.getElementById('confirm').addEventListener('click', function () {
       window.fixtureConfirmResult = 'pending';

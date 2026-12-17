@@ -416,15 +416,20 @@
     });
   }
 
+  // Closing the phone sidebar closes the theme menu in it. A call that finds
+  // the sidebar closed (every tab change does it) leaves the menu and focus
+  // alone: on a wide screen the menu stays open until a click or focus
+  // elsewhere.
   function setSidebar(open) {
-    if (!open) closeThemeMenu(false);
+    const wasOpen = sidebarOpen;
+    if (!open && wasOpen) closeThemeMenu(false);
     sidebarOpen = !!open;
     shell.sidebar.classList.toggle('is-open', sidebarOpen);
     shell.navBackdrop.hidden = !sidebarOpen;
     app.$('sidebarToggle').setAttribute('aria-expanded', String(sidebarOpen));
     syncInert();
     if (sidebarOpen) (shell.sidebar.querySelector('.tab.active') || shell.sidebar.querySelector('button')).focus();
-    else if (document.activeElement && shell.sidebar.contains(document.activeElement) && window.innerWidth < 860) app.$('sidebarToggle').focus();
+    else if (wasOpen && document.activeElement && shell.sidebar.contains(document.activeElement) && window.innerWidth < 860) app.$('sidebarToggle').focus();
   }
 
   function syncInert() {
@@ -1007,7 +1012,7 @@
     else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab('plugins', { persist: false }); }
     renderShell();
   });
-  wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); setSidebar(false); });
+  wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); closeThemeMenu(false); setSidebar(false); });
   window.addEventListener('hashchange', () => {
     const tab = tabFromHash();
     if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false });

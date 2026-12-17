@@ -506,13 +506,18 @@ function attachPluginHostChildFrame(app) {
   childDocumentElement.scrollHeight = 0;
   childDocumentElement.offsetHeight = 0;
 
+  const childDocumentListeners = {};
   const childContext = vm.createContext({
     window: childWindow,
     document: {
       head: childHead,
       body: childBody,
       documentElement: childDocumentElement,
-      addEventListener() {},
+      activeElement: childBody,
+      addEventListener(type, handler) {
+        if (!childDocumentListeners[type]) childDocumentListeners[type] = [];
+        childDocumentListeners[type].push(handler);
+      },
       createElement(tagName) {
         return makeNode(tagName);
       },
@@ -532,6 +537,17 @@ function attachPluginHostChildFrame(app) {
     console
   });
   vm.runInContext(extractVeerPluginHostScript(app.el.pluginUIFrame.srcdoc), childContext, { filename: 'veer-plugin-host.js' });
+  app.__child = {
+    document: childContext.document,
+    fire(type) {
+      (childDocumentListeners[type] || []).forEach((handler) => handler({ target: childContext.document.activeElement }));
+    },
+    runTimers() {
+      const due = Array.from(timers.entries());
+      timers.clear();
+      due.forEach(([, fn]) => fn());
+    }
+  };
   return childContext.window.VeerPluginHost;
 }
 
@@ -2006,6 +2022,52 @@ test('plugin pages navigate only to allowlisted targets and hand params to the t
   now += 1000;
   app.el.pluginUIPanel.hidden = true;
   await assert.rejects(host.navigate('core:egress-nats'), (error) => error.status === 409 && error.payload.code === 'plugin_ui_hidden');
+});
+
+test('plugin pages report a field, list or popup in use; the panel reads it only for the frame in focus', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{ id: 'steer', name: 'Steer', status: 'active', asset_base_path: '/api/plugins/steer/assets/', ui: { entry: 'index.html', page: 'steer' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('steer');
+  attachPluginHostChildFrame(app);
+  const frame = app.el.pluginUIFrame;
+  const child = app.__child;
+  const sent = [];
+  const handlers = app.__windowListeners.message;
+  app.__windowListeners.message = [(event) => { sent.push(event.data); handlers.forEach((handler) => handler(event)); }];
+  const interactions = () => sent.filter((message) => message.type === 'veer-plugin-ui-interaction').map((message) => message.active);
+
+  // A list opened in the page: reported once, on change.
+  child.document.activeElement = makeNode('select');
+  child.fire('focusin');
+  child.fire('focusin');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true]);
+  assert.equal(frame.dataset.interacting, '1');
+  app.__context.document.activeElement = frame;
+  assert.equal(app.pluginFrameInteracting(), true);
+  // The panel's focus elsewhere: the frame's report does not hold it.
+  app.__context.document.activeElement = makeNode('button');
+  assert.equal(app.pluginFrameInteracting(), false);
+  app.__context.document.activeElement = frame;
+
+  // A button or checkbox is not in use; an open menu is.
+  child.document.activeElement = makeNode('input');
+  child.document.activeElement.type = 'checkbox';
+  child.fire('focusout');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true, false]);
+  assert.equal(app.pluginFrameInteracting(), false);
+  child.document.querySelector = (selector) => (/\[role="menu"\]:not\(\[hidden\]\)/.test(selector) ? {} : null);
+  child.fire('focusin');
+  child.runTimers();
+  assert.deepEqual(interactions(), [true, false, true]);
+  assert.equal(app.pluginFrameInteracting(), true);
+
+  // A reload starts from nothing in use.
+  await app.openPluginUI('steer');
+  assert.equal(frame.dataset.interacting, '');
+  assert.equal(app.pluginFrameInteracting(), false);
 });
 
 test('plugin pages receive navigation params through onNavigate and VeerPluginHost.navigation', async () => {
