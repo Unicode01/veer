@@ -11,6 +11,13 @@
 # usage: verify-plugin-release.sh
 #   [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]
 # (all: every profile but wireguard, which the platform-runtime job runs)
+# The CI jobs run parts of three profiles in parallel, the same checks
+# split: portable = portable-rust + portable-checks + portable-web,
+# core-dataplane = core-dataplane-kernel + core-dataplane-daemon,
+# privileged = privileged-plugins + privileged-pppoe + privileged-system.
+#   verify-plugin-release.sh build <dir>
+# builds what the root profiles run once (below), for jobs that run them
+# with VEER_GATE_PREBUILT=1 and the paths <dir>/gate.env names.
 #
 # Root tests run in crates/veer-app/tests/gocompat/netns_wrap.sh, a private
 # network and mount namespace with sysfs, cgroup2 and bpffs mounted again,
@@ -213,6 +220,91 @@ need_go_driver() {
 	sh "$GOCOMPAT/go_driver_build.sh" "$GO_DRIVER"
 }
 
+# build <dir>: what the root profiles and scripts/verify-vpn-cores.sh run,
+# built once: the eBPF objects, native plugins and worker in the tree, the
+# veer-app, veer-netservice and vpn_core test binaries, the daemon, the echo
+# plugin and the Go driver. The test-binary builds, the release builds and
+# the driver build run side by side. <dir>/gate.env names the binaries (the
+# inputs above, absolute paths: the binaries stay where cargo put them) and
+# <dir>/files lists, relative to the checkout, everything another checkout
+# of this commit needs to run the profiles with VEER_GATE_PREBUILT=1.
+run_build() {
+	out=${1:-}
+	[ -n "$out" ] || fail "usage: $0 build <output directory>"
+	for command_name in cargo go git patch python3; do
+		require_command "$command_name"
+	done
+	new_temp_dir
+	mkdir -p "$out"
+	out=$(CDPATH='' cd -- "$out" && pwd)
+	case "$out/" in
+		"$ROOT_DIR"/*) ;;
+		*) fail "build output directory must be inside $ROOT_DIR" ;;
+	esac
+	prepare_ebpf
+
+	log "build the test binaries, the daemon with the echo plugin, and the Go driver side by side"
+	(
+		set -e
+		for package in veer-app veer-netservice veer-plugin-vpn-core; do
+			binary=$(cargo_lib_test_binary "$package")
+			if [ -z "$binary" ] || [ ! -x "$binary" ]; then
+				echo "cargo did not report the $package test binary" >&2
+				exit 1
+			fi
+			printf '%s\n' "$binary" >"$TMP_DIR/$package.path"
+		done
+	) >"$TMP_DIR/build-tests.log" 2>&1 &
+	tests_pid=$!
+	(
+		set -e
+		need_veer
+		need_native_echo
+		printf '%s\n' "$VEER" >"$TMP_DIR/veer.path"
+		printf '%s\n' "$NATIVE_ECHO" >"$TMP_DIR/echo.path"
+	) >"$TMP_DIR/build-release.log" 2>&1 &
+	release_pid=$!
+	sh "$GOCOMPAT/go_driver_build.sh" "$out/veer-go-driver.test" >"$TMP_DIR/build-driver.log" 2>&1 &
+	driver_pid=$!
+	failed=
+	for part in tests:$tests_pid release:$release_pid driver:$driver_pid; do
+		if wait "${part#*:}"; then
+			cat "$TMP_DIR/build-${part%%:*}.log"
+		else
+			cat "$TMP_DIR/build-${part%%:*}.log"
+			failed="$failed ${part%%:*}"
+		fi
+	done
+	[ -z "$failed" ] || fail "build failed:$failed"
+
+	app_test=$(cat "$TMP_DIR/veer-app.path")
+	veer=$(cat "$TMP_DIR/veer.path")
+	driver="$out/veer-go-driver.test"
+	cat >"$out/gate.env" <<-ENV
+		VEER_GATE_APP_TEST=$app_test
+		VEER_GATE_NETSERVICE_TEST=$(cat "$TMP_DIR/veer-netservice.path")
+		VEER_GATE_VEER=$veer
+		VEER_GATE_NATIVE_ECHO=$(cat "$TMP_DIR/echo.path")
+		VEER_GATE_GO_DRIVER=$driver
+		VEER_VPN_APP_TEST=$app_test
+		VEER_VPN_TEST_BINARY=$driver
+		VEER_VPN_PLUGIN_TEST=$(cat "$TMP_DIR/veer-plugin-vpn-core.path")
+		FORWARD_PERF_BINARY=$veer
+	ENV
+	if grep -v "=$ROOT_DIR/" "$out/gate.env" >&2; then
+		fail "build outputs above are outside $ROOT_DIR (CARGO_TARGET_DIR?)"
+	fi
+	{
+		sed -n "s|^[A-Z_]*=$ROOT_DIR/||p" "$out/gate.env" | sort -u
+		printf '%s\n' "${out#"$ROOT_DIR"/}/gate.env"
+		# The eBPF objects, native plugins and worker build-all-ebpf.sh left
+		# in the tree (ignored by git).
+		git -C "$ROOT_DIR" ls-files --others --ignored --exclude-standard -- \
+			internal/app/ebpf internal/app/pluginworker plugins
+	} >"$out/files"
+	log "build output: $(wc -l <"$out/files" | tr -d ' ') files listed in $out/files"
+}
+
 # Runs a command in the private-namespace wrapper; the label names its
 # bpffs and scratch directories. --rust adds what the Rust in-process
 # tests use (/run/udev masked, a fresh TMPDIR and kernel state directory,
@@ -379,16 +471,10 @@ assert_minimum() {
 		fail "$label median paired ratio $value is below $minimum"
 }
 
-run_portable() {
-	for command_name in go git node npm npx python3 sh tar cmp cargo patch; do
-		require_command "$command_name"
-	done
-	cargo audit --version >/dev/null 2>&1 || fail "required command is unavailable: cargo audit (cargo install --locked cargo-audit)"
-	new_temp_dir
-
-	# Plugins are native: on Linux build-all-ebpf.sh also builds the worker
-	# veer embeds and the bundled plugins' libraries (plugins/<id>/lib/),
-	# before the Rust tests so veer-app embeds real objects.
+# Plugins are native: on Linux build-all-ebpf.sh also builds the worker
+# veer embeds and the bundled plugins' libraries (plugins/<id>/lib/),
+# before the Rust builds so veer-app embeds real objects.
+prepare_portable() {
 	if [ "$(uname -s)" = Linux ]; then
 		prepare_ebpf
 	else
@@ -400,6 +486,15 @@ run_portable() {
 			[ -f "$object_path" ] || fail "non-Linux portable gate requires prebuilt object: $object_path"
 		done
 	fi
+}
+
+# The workspace's Rust tests.
+run_portable_rust() {
+	for command_name in python3 sh cargo; do
+		require_command "$command_name"
+	done
+	new_temp_dir
+	prepare_portable
 
 	# On Linux the tests that run bundled plugins must not skip for want of
 	# a worker or library.
@@ -408,6 +503,17 @@ run_portable() {
 
 	log "Rust tests"
 	(cd "$ROOT_DIR" && VEER_REQUIRE_NATIVE_PLUGINS=$native_required cargo test --locked --workspace)
+}
+
+# Lints, advisories, the deployment scripts, the Go driver's vet, the SDK
+# and the plugin packages.
+run_portable_checks() {
+	for command_name in go git python3 sh tar cmp cargo patch; do
+		require_command "$command_name"
+	done
+	cargo audit --version >/dev/null 2>&1 || fail "required command is unavailable: cargo audit (cargo install --locked cargo-audit)"
+	new_temp_dir
+	prepare_portable
 
 	# Clippy's correctness group fails the gate; the other groups and
 	# rustc's warnings are reported (phase4.md §10: the baseline for -D
@@ -435,22 +541,6 @@ run_portable() {
 
 	log "Go black-box driver: vet and build"
 	GOOS=linux sh "$GOCOMPAT/go_driver_build.sh" "$TMP_DIR/veer-go-driver.test" vet
-
-	log "WebUI Node tests"
-	(cd "$ROOT_DIR" && node --test internal/app/web_test/*.test.js)
-
-	log "bundled plugin Node tests"
-	(cd "$ROOT_DIR" && node --test plugins/*/test-*.test.js)
-
-	# The browser tests serve internal/app/web with mocked API answers
-	# (internal/app/web_e2e/server.cjs); they start no daemon.
-	log "WebUI browser tests"
-	(cd "$ROOT_DIR" && npm run test:web:e2e)
-
-	log "plugin SDK WebUI TypeScript declarations"
-	(cd "$ROOT_DIR" && npx --yes --package typescript@5.9.3 tsc \
-		--noEmit --strict --skipLibCheck false --target ES2022 --moduleResolution node \
-		sdk/plugin/webui.d.ts)
 
 	log "SDK contract"
 	"$verify_binary" plugin contract --check "$ROOT_DIR/sdk/plugin/api-contract.json"
@@ -509,12 +599,47 @@ run_portable() {
 		sh "$ROOT_DIR/scripts/package-plugins.sh"
 }
 
-run_privileged() {
+# The WebUI and bundled plugin UI tests and the SDK's TypeScript declarations.
+run_portable_web() {
+	for command_name in node npm npx; do
+		require_command "$command_name"
+	done
+
+	log "WebUI Node tests"
+	(cd "$ROOT_DIR" && node --test internal/app/web_test/*.test.js)
+
+	log "bundled plugin Node tests"
+	(cd "$ROOT_DIR" && node --test plugins/*/test-*.test.js)
+
+	# The browser tests serve internal/app/web with mocked API answers
+	# (internal/app/web_e2e/server.cjs); they start no daemon.
+	log "WebUI browser tests"
+	(cd "$ROOT_DIR" && npm run test:web:e2e)
+
+	log "plugin SDK WebUI TypeScript declarations"
+	(cd "$ROOT_DIR" && npx --yes --package typescript@5.9.3 tsc \
+		--noEmit --strict --skipLibCheck false --target ES2022 --moduleResolution node \
+		sdk/plugin/webui.d.ts)
+}
+
+run_portable() {
+	run_portable_rust
+	run_portable_checks
+	run_portable_web
+}
+
+require_privileged() {
 	require_linux_root
 	for command_name in nft tc tcpdump wg ethtool pppoe-server pppd iperf3; do
 		require_command "$command_name"
 	done
 	new_temp_dir
+}
+
+# The in-process plugin tests, the LAN core daemon tests and the network
+# service stop.
+run_privileged_plugins() {
+	require_privileged
 	need_app_test
 	need_netservice_test
 	need_veer
@@ -620,13 +745,23 @@ run_privileged() {
 		wrap netservice --rust env VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1 \
 		"$NETSERVICE_TEST" --ignored --exact --show-output "$netservice_test"
 	require_rust_summary "$netservice_log" 1
+}
 
+# The PPPoE black box: data, the flow cache, IPv6, the timer fence and a
+# steady state that writes nothing.
+run_privileged_pppoe() {
+	require_privileged
 	run_pppoe "IPv4 data and manual redial" VEER_PPPOE_BLACKBOX_SECONDS=8
 	run_pppoe "LAN data through the TC flow cache" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_FLOW_CACHE=1
 	run_pppoe "IPv6 data" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_TEST_IPV6=1
 	run_pppoe "timer fence" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE=1
 	# A router's WAN boundary, PPPoE keepalive and LAN at rest write nothing.
 	run_pppoe "steady state" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_LAN_TRAFFIC=0 VEER_PPPOE_BLACKBOX_STEADY_SECONDS=30
+}
+
+# The firewall system and coexistence tests, then PPPoE's automatic redial.
+run_privileged_system() {
+	require_privileged
 
 	# The firewall next to Veer forwards, the XDP engine, plugin disable and a
 	# broken object, connection tracking, and alongside pppoe_client and vpn_core.
@@ -635,6 +770,12 @@ run_privileged() {
 		FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
 
 	run_pppoe "automatic redial" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL=1
+}
+
+run_privileged() {
+	run_privileged_plugins
+	run_privileged_pppoe
+	run_privileged_system
 }
 
 run_flow_churn() {
@@ -683,12 +824,18 @@ run_flow_churn() {
 		FORWARD_RUN_CHURN_SOAK_TEST=1 FORWARD_CHURN_SOAK_RESTART_CYCLES=10 FORWARD_CHURN_SOAK_LEAK_CYCLES=10
 }
 
-run_core_dataplane() {
+require_core_dataplane() {
 	require_linux_root
 	for command_name in bridge mount mountpoint tc; do
 		require_command "$command_name"
 	done
 	new_temp_dir
+}
+
+# The in-process tests: bundled plugins on the dataplane, then the core's
+# flow cache, fragments, map layouts and hairpin.
+run_core_dataplane_kernel() {
+	require_core_dataplane
 
 	# Go's plugin_tests, in-process.
 	plugin_rust='
@@ -715,10 +862,9 @@ run_core_dataplane() {
 		plugin_firewall_prog_linux_tests::ext::root_firewall_program_new_only
 		plugin_firewall_prog_linux_tests::ext::root_firewall_program_connection_tracking'
 	run_rust "bundled plugin recovery, direct TC updates and PPPoE MSS handling" bundled-dataplane "$plugin_rust"
-	run_driver "firewall plugin integration against the Rust daemon" firewall-integration 10m \
-		TestFirewallPluginLinuxIntegration FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1
 
-	# Go's core_tests: in-process ones, then the ones that start a daemon.
+	# Go's core_tests: the in-process ones (the ones that start a daemon are
+	# core-dataplane-daemon's).
 	core_rust='
 		kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke
 		kernel_runtime_linux::tests::kernel_preparers_reject_port_truncation
@@ -738,12 +884,25 @@ run_core_dataplane() {
 		egress_nat::integration_linux_tests::root_egress_nat_tc_leaves_transparent_proxy_replies_to_the_host
 		kernel_bridge_neighbor_keepalive_linux::tests::root_bridge_neighbor_keepalive_keeps_guests_learned'
 	run_rust "core TC/XDP flow cache, fragments, map layouts and hairpin" core-dataplane "$core_rust"
+}
+
+# The tests that start a daemon: the firewall plugin, then the core's
+# TC/XDP, IPv4/IPv6, NAT and session guard matrix.
+run_core_dataplane_daemon() {
+	require_core_dataplane
+	run_driver "firewall plugin integration against the Rust daemon" firewall-integration 10m \
+		TestFirewallPluginLinuxIntegration FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1
 	run_driver "core TC/XDP, IPv4/IPv6, NAT and session guard matrix against the Rust daemon" core 20m \
 		'TestTCKernelIPv6Integration TestTCKernelIPv6RangeIntegration TestXDPKernelIPv4FullNATIntegration TestXDPKernelIPv4FullNATTransparentCoexists TestXDPKernelIPv4FullNATToggleDisableReenableRestoresConnectivity TestXDPKernelIPv4FullNATDeleteRecreateRestoresConnectivity TestXDPKernelIPv6Integration TestTCKernelTransparentRejectsACKOnlyNewSession TestXDPKernelTransparentRejectsACKOnlyNewSession TestEgressNATTCIntegration TestEgressNATTCSubsetOverridesIntegration TestEgressNATXDPIntegration TestEgressNATUDPMappingRespectsNATType TestEgressNATKernelWildcardForwardCoexists TestEgressNATTCPathMTUAndFragments TestLoopbackAccessMatrix' \
 		FORWARD_RUN_KERNEL_LOAD_SMOKE=1 FORWARD_RUN_TC_IPV6_TEST=1 \
 		FORWARD_RUN_XDP_FULLNAT_TEST=1 FORWARD_RUN_XDP_IPV6_TEST=1 \
 		FORWARD_RUN_TCP_SESSION_GUARD_TEST=1 FORWARD_RUN_EGRESS_NAT_TEST=1 \
 		FORWARD_RUN_EGRESS_NAT_XDP_TEST=1
+}
+
+run_core_dataplane() {
+	run_core_dataplane_kernel
+	run_core_dataplane_daemon
 }
 
 # The WireGuard WAN and core NAT test of the platform-runtime job (the Go
@@ -1040,14 +1199,41 @@ case "$PROFILE" in
 	portable)
 		run_portable
 		;;
+	portable-rust)
+		run_portable_rust
+		;;
+	portable-checks)
+		run_portable_checks
+		;;
+	portable-web)
+		run_portable_web
+		;;
 	privileged)
 		run_privileged
+		;;
+	privileged-plugins)
+		run_privileged_plugins
+		;;
+	privileged-pppoe)
+		run_privileged_pppoe
+		;;
+	privileged-system)
+		run_privileged_system
 		;;
 	flow-churn)
 		run_flow_churn
 		;;
 	core-dataplane)
 		run_core_dataplane
+		;;
+	core-dataplane-kernel)
+		run_core_dataplane_kernel
+		;;
+	core-dataplane-daemon)
+		run_core_dataplane_daemon
+		;;
+	build)
+		run_build "${2:-}"
 		;;
 	stability)
 		run_stability
@@ -1068,6 +1254,8 @@ case "$PROFILE" in
 		;;
 	*)
 		printf 'usage: %s [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]\n' "$0" >&2
+		printf '       %s [portable-rust|portable-checks|portable-web|privileged-plugins|privileged-pppoe|privileged-system|core-dataplane-kernel|core-dataplane-daemon]\n' "$0" >&2
+		printf '       %s build <dir>\n' "$0" >&2
 		exit 2
 		;;
 esac

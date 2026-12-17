@@ -1,13 +1,16 @@
 name: Release
 
-# Every push packages the release assets so packaging breaks surface before a
-# tag does; a v* tag also publishes them. Tag only commits that passed the
-# plugin release gates.
+# A push to main packages the release assets so packaging breaks surface
+# before a tag does; a v* tag also publishes them. Pushes to dev do not run
+# this (the LTO builds take about 16 minutes): the plugin release gates'
+# nightly run starts it on dev, and `gh workflow run release.yml --ref dev`
+# packages dev on demand (the release rehearsal's candidate). The builds
+# start from a clean target directory, without a cache. Tag only commits
+# that passed the full plugin release gates.
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
