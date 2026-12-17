@@ -354,7 +354,7 @@ fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result
         rules.push(json!({"action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "300ms"}));
     }
     if dns_hijack {
-        c["dns"]["servers"].as_array_mut().unwrap().push(json!({"type": "udp", "tag": "remote", "server": opts["proxy_dns"], "detour": primary}));
+        c["dns"]["servers"].as_array_mut().unwrap().push(share::sing_proxy_dns(&js::string(&opts["proxy_dns"]), &primary));
         c["dns"]["final"] = json!("remote");
         rules.push(json!({"port": 53, "action": "hijack-dns"}));
     }
@@ -395,6 +395,10 @@ pub fn generate(saved: &Value) -> Result<Value> {
         }
     }
     files::apply(&mut c, &driver, g(saved, "rule_sets"))?;
+    if has_nodes(saved) {
+        let options = share::options(g(saved, "options"))?;
+        crate::tproxy::apply(&mut c, &driver, &options, g(saved, "rule_sets"))?;
+    }
     if let Some(top) = overlay(&js::string(js::or(g(saved, "overlay"), &json!(""))))? {
         merge(&mut c, &top);
     }

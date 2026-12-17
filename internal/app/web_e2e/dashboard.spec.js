@@ -24,6 +24,19 @@ const {
   bundledPluginEntry
 } = require('./fixtures.cjs');
 
+// A block's buttons sit right under its own fields and start at the same left edge.
+async function expectActionsFollowFields(block) {
+  const box = await block.evaluate((el) => {
+    const shown = (list) => [...list].filter((n) => n.getClientRects().length);
+    const fields = shown(el.querySelectorAll('.veer-field')).map((f) => f.getBoundingClientRect());
+    const button = shown(el.querySelectorAll('.vpn-actions button'))[0].getBoundingClientRect();
+    return {left:button.left - Math.min(...fields.map((f) => f.left)), gap:button.top - Math.max(...fields.map((f) => f.bottom))};
+  });
+  expect(Math.abs(box.left), 'buttons start where the fields start').toBeLessThanOrEqual(1);
+  expect(box.gap, 'buttons follow their fields').toBeGreaterThanOrEqual(0);
+  expect(box.gap, 'buttons follow their fields').toBeLessThanOrEqual(48);
+}
+
 test('VPN WAN saves drafts and encrypted core configurations through the real UI bridge', async ({ page }, testInfo) => {
   test.setTimeout(90000);
   await openDashboard(page, testInfo);
@@ -212,11 +225,19 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect.poll(() => actions.map(a => a.id)).toEqual(['set_key','apply','set_core_config','apply']);
   await frame.getByRole('tab',{name:'核心管理',exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
+  // Nothing installed: the card says so, and there is no version list or version buttons.
+  await expect(frame.locator('.vpn-core-options .vpn-type').first()).toContainText('未安装');
+  await expect(frame.getByRole('combobox',{name:'已安装核心版本'})).toBeHidden();
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(frame.getByRole('button',{name,exact:true})).toHaveCount(0);
   await frame.getByRole('button',{name:'安装 / 更新',exact:true}).click();
   await expect(frame.getByRole('combobox',{name:'已安装核心版本'})).toHaveValue('v1.19.33');
   expect(actions.at(-1)).toEqual({id:'core_install',payload:{driver:'mihomo',version:'',sha256:''}});
   await expect(frame.locator('body')).toContainText('安装成功');
+  await expect(frame.locator('.vpn-core-options .vpn-type').first()).toContainText('v1.19.33');
+  // Rollback shows only once there is a version to go back to.
+  await expect(frame.getByRole('button',{name:'回滚上一版本',exact:true})).toHaveCount(0);
   cores.previous='v1.19.32';cores.versions.push({version:cores.previous});
+  await frame.locator('.vpn-core-summary').getByRole('button',{name:'刷新',exact:true}).click();
   await frame.getByRole('button',{name:'回滚上一版本',exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('v1.19.32');
   expect(actions.at(-1).id).toBe('core_rollback');
@@ -295,7 +316,24 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByText('分流与高级配置',{exact:true}).click();
   await frame.getByLabel('直连网段').fill('10.0.0.0/8');
   await frame.getByLabel('直连域名').fill('example.com');
+  // Transparent-proxy switches: the DNS split and the IPv6 list show only when they apply.
+  const tproxy=frame.locator('.vpn-tproxy'), split=tproxy.locator('.vpn-dns-split');
+  await expect(tproxy.getByText('透明代理',{exact:true})).toBeVisible();
+  await expect(split).toBeHidden();
+  await expect(tproxy.getByLabel('IPv6',{exact:true}).locator('option[value="block_listed"]')).toHaveJSProperty('disabled',true);
+  await expect(tproxy.getByLabel('IPv6 屏蔽名单',{exact:true})).toBeHidden();
   await frame.getByLabel('下游 DNS').selectOption('on');
+  await expect(split).toBeVisible();
+  await tproxy.getByLabel('IPv6',{exact:true}).selectOption('block_listed');
+  await tproxy.getByLabel('IPv6 屏蔽名单',{exact:true}).fill('netflix.com');
+  await tproxy.getByRole('checkbox',{name:'屏蔽 QUIC（UDP 443）',exact:true}).check();
+  await tproxy.getByRole('checkbox',{name:'记住节点选择',exact:true}).check();
+  await split.getByLabel('直连解析名单',{exact:true}).fill('example.cn');
+  await expect(split.getByLabel('直连 DNS',{exact:true})).toHaveAttribute('placeholder','223.5.5.5');
+  await split.getByLabel('直连 DNS',{exact:true}).fill('119.29.29.29');
+  await frame.locator('.vpn-proxy-advanced').getByLabel('代理 DNS',{exact:true}).fill('https://dns.google/dns-query');
+  await expectNoPageOverflow(page);
+  await frame.locator('.vpn-tproxy').screenshot({path:testInfo.outputPath('vpn-tproxy.png')});
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>records.vpn1.data.driver).toBe('sing_box');
   expect(records.vpn1.data.upstream_interface).toBe('ppp0');
@@ -305,6 +343,9 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   expect(actions.at(-1).payload.via).toEqual([0]);expect(coreConfigs.core_sing_box_vpn1.via).toEqual([0]);
   expect(actions.at(-1).payload.options.direct_cidrs).toEqual(['10.0.0.0/8']);
   expect(actions.at(-1).payload.options.dns_hijack).toBe(true);
+  expect(actions.at(-1).payload.options).toMatchObject({block_quic:true,persist_selection:true,ipv6_mode:'block_listed',ipv6_block:['netflix.com'],
+    dns_direct:['example.cn'],direct_dns:'119.29.29.29',proxy_dns:'https://dns.google/dns-query'});
+  expect(actions.at(-1).payload.options.dns_follow_rules).toBeUndefined();
   await expect(frame.getByLabel('节点分享链接或 Base64')).toHaveValue('');
   await expect(frame.locator('body')).not.toContainText('share-secret');
   await expect(frame.locator('body')).not.toContainText('second-secret');
@@ -320,6 +361,10 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('直连网段')).toBeHidden();
   await frame.getByText('分流与高级配置',{exact:true}).click();
   await expect(frame.getByLabel('直连网段')).toHaveValue('10.0.0.0/8');
+  // The switches read back from the saved form.
+  await expect(tproxy.getByRole('checkbox',{name:'屏蔽 QUIC（UDP 443）',exact:true})).toBeChecked();
+  await expect(tproxy.getByLabel('IPv6 屏蔽名单',{exact:true})).toHaveValue('netflix.com');
+  await expect(split.getByLabel('直连 DNS',{exact:true})).toHaveValue('119.29.29.29');
   await pacePluginFrameRequests(page);
   // Selecting the front node itself drops it from the chain.
   await frame.getByLabel('使用节点').selectOption('0');
@@ -870,7 +915,7 @@ test('VPN connection list rounds rates and lines up its columns across rows', as
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.17.2', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.0', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
@@ -963,14 +1008,15 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await openDashboard(page, testInfo);
   await countPluginFrameRequests(page);
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
-  const ids = ['set_key','set_core_config','core_form','apply','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_install','core_import'];
+  const ids = ['set_key','set_core_config','core_form','apply','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_install','core_import',
+    'ruleset_source_save','ruleset_source_delete','ruleset_update'];
   const methods = ['list','get','create','update'];
   const areas = [
     {area:'cores', description:'core uploads', max_bytes:268435456, max_files:4, extensions:[], verify_action:'file_verify', ui:['list','put','delete']},
     {area:'rulesets', description:'rule sets', max_bytes:134217728, max_files:128, extensions:['.mrs','.yaml','.yml','.txt','.list','.srs','.json','.dat','.mmdb'], verify_action:'file_verify', ui:['list','get','put','delete']}];
   const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.17.0', status:'active', enabled:true,
-    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})), control:{files:areas},
-    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
+    resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}, {id:'ruleset_sources', methods:['list','get']}], actions:ids.map(id => ({id})), control:{files:areas},
+    ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}, {resource:'ruleset_sources', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
   const records = {hk:{key:'hk', revision:1, enabled:true, data:{driver:'mihomo', slot:1, mtu:1420, upstream_interface:'eth0', config_secret:'core_mihomo_hk', controller:false}}};
   const forms = {hk:{mode:'links', driver:'mihomo', nodes:[{name:'hk-1', type:'ss'}, {name:'hk-2', type:'trojan'}], selected:0, via:[], options:{}, inbounds:[], overlay_bytes:0,
@@ -979,6 +1025,12 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   const stored = {rulesets:new Map([['cn.mrs', Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3])], ['GeoSite.dat', Buffer.from([0x0a, 1, 2])]]), cores:new Map()};
   const info = (area, name) => ({area, name, bytes:stored[area].get(name).length, sha256:'ab'.repeat(32), updated_at:now});
   const actions = [], uploads = [];
+  // GeoSite.dat comes from a URL whose last download failed.
+  const sources = {'GeoSite.dat':{name:'GeoSite.dat', url_display:'https://rules.example/geosite.dat', via_exit:'', interval_hours:24, state:'error',
+    last_checked_at:Date.now() - 3600e3, last_updated_at:Date.now() - 2 * 86400e3, last_error:'[ruleset_fetch_failed] Download failed: i/o timeout', restarted:[]}};
+  // sing-box is installed with an older version kept; Mihomo is not; Xray's install failed.
+  const coreStates = {sing_box:{version:'1.14.9', previous:'1.14.8', versions:[{version:'1.14.9'}, {version:'1.14.8'}]},
+    xray:{versions:[], install:{state:'failed', error:'no asset for linux-amd64'}}};
   await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
   await page.route('**/api/plugins/vpn_core/**', route => {
     const request = route.request(), endpoint = new URL(request.url()).pathname.split('/vpn_core/')[1];
@@ -988,6 +1040,7 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
     }
     if (endpoint === 'resources/profiles') return route.fulfill({json:{records:Object.values(records)}});
     if (endpoint === 'resources/status') return route.fulfill({json:{records:[{key:'hk', data:{phase:'applied', local_interface:'veervpn1', profile_revision:1}}]}});
+    if (endpoint === 'resources/ruleset_sources') return route.fulfill({json:{records:Object.values(sources).map(data => ({key:data.name.toLowerCase(), data:{...data, url:'__redacted__'}}))}});
     if (endpoint.startsWith('resources/profiles/')) {
       const k = endpoint.split('/').pop();
       if (request.method() === 'PUT') records[k] = {key:k, revision:records[k].revision + 1, ...request.postDataJSON()};
@@ -1022,13 +1075,26 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
     const answer = (result) => route.fulfill({json:{result:reads.includes(id) ? result : undefined}});
     switch (id) {
       case 'health_status': return answer({items:[]});
-      case 'core_status': return answer({versions:[]});
+      case 'core_status': return answer(coreStates[payload.driver] || {versions:[]});
       case 'upstream_interfaces': return answer({items:[{name:'eth0', kind:'ether', up:true, addresses:['192.0.2.9/24']}]});
       case 'core_form': return answer(forms[payload.key] || {mode:'empty'});
       case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
       case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
       case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
       case 'set_core_config': case 'core_install': case 'core_import': case 'set_key': case 'apply': return answer({});
+      case 'ruleset_source_save': {
+        const prev = sources[payload.name] || {state:'never', last_checked_at:0, last_updated_at:0, restarted:[]};
+        const url = payload.url || prev.url;
+        sources[payload.name] = {...prev, name:payload.name, url, url_display:url.split('?')[0] + (url.includes('?') ? '?…' : ''), via_exit:payload.via_exit, interval_hours:payload.interval_hours};
+        return answer({});
+      }
+      case 'ruleset_update': {
+        const at = Date.now();
+        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, last_updated_at:at, restarted:['hk'], last_error:''});
+        stored.rulesets.set(payload.name, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 9]));
+        return answer({});
+      }
+      case 'ruleset_source_delete': delete sources[payload.name]; return answer({});
     }
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
@@ -1066,6 +1132,48 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await expect(panel.locator('.vpn-ruleset-path code')).toHaveText('./veer-rulesets/cn.mrs');
   await expect(panel.locator('.vpn-snippet')).toContainText('RULE-SET,cn.mrs,DIRECT');
   await panel.getByRole('button', {name:'关闭', exact:true}).click();
+  // A remote rule set shows where it comes from and how its last download went.
+  await expect(item('GeoSite.dat').locator('.vpn-ruleset-source')).toContainText('更新失败');
+  await expect(item('GeoSite.dat')).toContainText('https://rules.example/geosite.dat');
+  await expect(item('GeoSite.dat')).toContainText('本机路由（直连） · 每 24 小时更新');
+  await expect(item('GeoSite.dat').locator('.vpn-error')).toContainText('下载规则集失败');
+  await expect(item('GeoSite.dat').getByRole('button', {name:'远端设置', exact:true})).toBeVisible();
+  await expect(item('my-rules.list').getByRole('button', {name:'设置远端', exact:true})).toBeVisible();
+  // A new remote rule set downloads through an outlet, on a schedule; saving can update at once.
+  await panel.getByRole('button', {name:'添加远端规则集', exact:true}).click();
+  const source = panel.locator('.vpn-ruleset-source-editor');
+  await expect(source).toContainText('添加远端规则集');
+  await expectActionsFollowFields(source);
+  await source.getByLabel('文件名', {exact:true}).fill('cn-ip.mrs');
+  await source.getByLabel('下载地址', {exact:true}).fill('https://rules.example/cn-ip.mrs?token=s3cret');
+  await expect(source.getByLabel('下载线路', {exact:true}).locator('option')).toHaveText(['本机路由（直连）', '经出口 hk']);
+  await source.getByLabel('下载线路', {exact:true}).selectOption('hk');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('200');
+  await source.getByRole('button', {name:'保存并立即更新', exact:true}).click();
+  await expect(frame.locator('.vpn-notice')).toContainText('更新间隔请填 0–168');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('12');
+  await expectNoPageOverflow(page);
+  await source.screenshot({path:testInfo.outputPath('vpn-rule-set-source.png')});
+  await source.getByRole('button', {name:'保存并立即更新', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id.startsWith('ruleset_')).map(a => [a.id, a.payload])).toEqual([
+    ['ruleset_source_save', {name:'cn-ip.mrs', url:'https://rules.example/cn-ip.mrs?token=s3cret', via_exit:'hk', interval_hours:12}],
+    ['ruleset_update', {name:'cn-ip.mrs'}]]);
+  await expect(source).toBeHidden();
+  await expect(frame.locator('.vpn-notice')).toContainText('出口 hk 已重启');
+  await expect(item('cn-ip.mrs').locator('.vpn-ruleset-source')).toContainText('已同步');
+  await expect(item('cn-ip.mrs')).toContainText('https://rules.example/cn-ip.mrs?…');
+  await expect(item('cn-ip.mrs')).not.toContainText('s3cret');
+  await expect(item('cn-ip.mrs')).toContainText('经出口 hk · 每 12 小时更新');
+  await expect(item('cn-ip.mrs')).toContainText('这次更新重启了出口 hk');
+  // Its settings keep the stored URL when the field stays empty.
+  await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
+  await expect(source.getByLabel('文件名', {exact:true})).toHaveJSProperty('readOnly', true);
+  await expect(source.getByLabel('下载地址', {exact:true})).toHaveAttribute('placeholder', '留空保持 https://rules.example/cn-ip.mrs?…');
+  await source.getByLabel('更新间隔（小时）', {exact:true}).fill('0');
+  await source.getByRole('button', {name:'仅保存', exact:true}).click();
+  await expect.poll(() => actions.at(-1)).toEqual({id:'ruleset_source_save', payload:{name:'cn-ip.mrs', url:'', via_exit:'hk', interval_hours:0}});
+  await expect(item('cn-ip.mrs')).toContainText('仅手动更新');
+  await pacePluginFrameRequests(page);
   // Deleting asks first; a rule set in use stays, with the reason.
   await item('cn.mrs').getByRole('button', {name:'删除', exact:true}).click();
   await expect(page.locator('#confirmMessage')).toContainText('cn.mrs');
@@ -1076,14 +1184,43 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await panel.screenshot({path:testInfo.outputPath('vpn-rule-sets.png')});
   await pacePluginFrameRequests(page);
 
-  // Cores: a download may leave through an applied outlet; a local core uploads and installs.
+  // Cores: each card shows its state and default version; the page opens on an installed core.
   await frame.getByRole('tab', {name:'核心管理', exact:true}).click();
-  const via = frame.getByLabel('下载线路', {exact:true});
+  const coreCards = frame.locator('.vpn-core-options .vpn-type');
+  await expect(coreCards.nth(0)).toContainText('未安装');
+  await expect(coreCards.nth(1).locator('.vpn-core-option-state')).toHaveText(/^已安装\s*1\.14\.9$/);
+  await expect(coreCards.nth(2)).toContainText('安装失败');
+  await expect(coreCards.nth(1)).toHaveAttribute('aria-pressed', 'true');
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('sing-box');
+  await expect(frame.locator('.vpn-core-version')).toHaveText('1.14.9');
+  // Installed versions are a block of their own, with their buttons right under the list.
+  const versionsBlock = frame.locator('.vpn-core-versions');
+  await expect(versionsBlock.getByRole('combobox', {name:'已安装核心版本', exact:true})).toHaveValue('1.14.9');
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(versionsBlock.getByRole('button',{name,exact:true})).toBeVisible();
+  await expectActionsFollowFields(versionsBlock);
+  // Install online and upload are two equal choices; neither is folded away.
+  const installBlock = frame.locator('.vpn-core-install');
+  await expect(installBlock.getByRole('tab', {name:'在线安装', exact:true})).toHaveAttribute('aria-selected', 'true');
+  await expect(installBlock.getByRole('tab', {name:'上传本地核心', exact:true})).toBeVisible();
+  await expectActionsFollowFields(installBlock);
+  await expectNoPageOverflow(page);
+  await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-installed.png')});
+  // A core with nothing installed has no version list and no version buttons.
+  await coreCards.nth(0).click();
+  await expect(frame.locator('.vpn-core-layout h2')).toHaveText('Mihomo');
+  await expect(frame.locator('.vpn-core-version')).toHaveText('尚未安装');
+  await expect(versionsBlock).toBeHidden();
+  for (const name of ['设为默认','回滚上一版本','删除版本']) await expect(frame.getByRole('button',{name,exact:true})).toHaveCount(0);
+  await frame.locator('.vpn-core-layout').screenshot({path:testInfo.outputPath('vpn-core-empty.png')});
+  // A download may leave through an applied outlet; a local core uploads and installs.
+  const via = installBlock.getByLabel('下载线路', {exact:true});
   await expect(via.locator('option')).toHaveText(['本机路由（直连）', '经出口 hk']);
   await via.selectOption('hk');
   await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
   await expect.poll(() => actions.filter(a => a.id === 'core_install').at(-1)?.payload).toEqual({driver:'mihomo', version:'', sha256:'', via_exit:'hk'});
-  await frame.getByText('上传本地核心', {exact:true}).click();
+  await installBlock.getByRole('tab', {name:'上传本地核心', exact:true}).click();
+  await expect(frame.getByRole('button', {name:'安装 / 更新', exact:true})).toBeHidden();
+  await expectActionsFollowFields(installBlock);
   await frame.getByLabel('核心文件', {exact:true}).setInputFiles({name:'mihomo-linux-amd64-v1.19.33.gz', mimeType:'application/gzip', buffer:Buffer.from([0x1f, 0x8b, 8, 0])});
   await frame.getByLabel('版本号', {exact:true}).fill('v1.19.33-local');
   await frame.getByRole('button', {name:'上传并安装', exact:true}).click();
@@ -1102,19 +1239,29 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await expect(rows.first().getByLabel('规则集', {exact:true})).toHaveValue('cn.mrs');
   await expect(rows.first().getByLabel('内容类型', {exact:true}).locator('option')).toHaveText(['域名 (domain)', 'IP 网段 (ipcidr)']);
   // Mihomo reads Mihomo files only; strategy groups and their nodes are targets.
-  await expect(rows.first().getByLabel('规则集', {exact:true}).locator('option')).toHaveText(['GeoSite.dat', 'cn.mrs', 'my-rules.list']);
+  await expect(rows.first().getByLabel('规则集', {exact:true}).locator('option')).toHaveText(['GeoSite.dat', 'cn-ip.mrs', 'cn.mrs', 'my-rules.list']);
   await expect(rows.first().getByLabel('去向', {exact:true}).locator('option')).toHaveText(['代理（默认去向）', '直连', '拒绝', '策略组 AUTO', '节点 hk-1', '节点 hk-2']);
   await rules.getByRole('button', {name:'添加规则', exact:true}).click();
   const geo = rows.nth(1);
   await geo.getByLabel('规则集', {exact:true}).selectOption('GeoSite.dat');
   await geo.getByLabel('分类 / 代码', {exact:true}).fill('category-ads-all');
   await geo.getByLabel('去向', {exact:true}).selectOption('REJECT');
+  // DNS lists take uploaded rule sets of this core by name, once.
+  await frame.getByLabel('下游 DNS').selectOption('on');
+  const split = frame.locator('.vpn-dns-split'), insert = split.getByLabel('插入规则集…', {exact:true});
+  await expect(insert.locator('option')).toHaveText(['插入规则集…', 'cn-ip.mrs', 'cn.mrs', 'my-rules.list']);
+  await insert.selectOption('cn.mrs');
+  await insert.selectOption('cn.mrs');
+  await expect(split.getByLabel('直连解析名单', {exact:true})).toHaveValue('rule-set:cn.mrs');
+  await expect(insert).toHaveValue('');
+  await split.getByRole('checkbox', {name:'直连规则的域名也用直连 DNS', exact:true}).check();
   await expectNoPageOverflow(page);
   await rules.screenshot({path:testInfo.outputPath('vpn-rule-set-routing.png')});
   await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
   await expect.poll(() => actions.filter(a => a.id === 'set_core_config').length).toBe(1);
   expect(actions.find(a => a.id === 'set_core_config').payload.rule_sets).toEqual([
     {file:'cn.mrs', target:'DIRECT', behavior:'domain'}, {file:'GeoSite.dat', target:'REJECT', value:'category-ads-all'}]);
+  expect(actions.find(a => a.id === 'set_core_config').payload.options).toMatchObject({dns_hijack:true, dns_direct:['rule-set:cn.mrs'], dns_follow_rules:true, direct_dns:'223.5.5.5'});
   await expectReadableThemes(page, frame.locator('body'));
   // The rejected upload and the refused delete above.
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 422/.test(entry)));
@@ -1188,7 +1335,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   expect(await chinese()).toEqual([]);
   await frame.getByRole('tab', {name:'Cores', exact:true}).click();
   await expect(frame.locator('.vpn-core-version')).toHaveText('Not installed');
-  await expect(frame.locator('.vpn-status-line')).toHaveText('Install a core from the official releases, or use one already on this host.');
+  await expect(frame.locator('.vpn-status-line')).toHaveText('No version is installed yet. Install an official release online, or upload a local core file.');
   expect(await chinese()).toEqual([]);
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));

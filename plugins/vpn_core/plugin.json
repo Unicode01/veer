@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.17.2",
+  "version": "0.18.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -571,6 +571,27 @@
           "runtime_update": "manual",
           "max_records": 32,
           "max_record_bytes": 32768
+        },
+        {
+          "id": "ruleset_sources",
+          "description": "Remote sources of rule-set files: URL (encrypted), download route, update interval and the last result.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 64,
+          "max_record_bytes": 8192,
+          "secret_fields": [
+            "url"
+          ]
         }
       ],
       "actions": [
@@ -779,6 +800,24 @@
           "description": "Bind filtered nodes and optional strategy groups from a subscription into a profile configuration.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 16384
+        },
+        {
+          "id": "ruleset_source_save",
+          "description": "Set the URL, download route and update interval a rule-set file downloads from.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 4096
+        },
+        {
+          "id": "ruleset_source_delete",
+          "description": "Forget a rule set's remote source; the file stays.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "ruleset_update",
+          "description": "Download a remote rule set now, check it, replace the file and restart the cores that read it.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
         }
       ],
       "subscriptions": [
@@ -825,6 +864,12 @@
               "list",
               "get"
             ]
+          },
+          {
+            "resource": "ruleset_sources",
+            "methods": [
+              "list"
+            ]
           }
         ],
         "actions": [
@@ -860,7 +905,10 @@
           "sub_save",
           "sub_refresh",
           "sub_delete",
-          "sub_apply_to_profile"
+          "sub_apply_to_profile",
+          "ruleset_source_save",
+          "ruleset_source_delete",
+          "ruleset_update"
         ]
       }
     }

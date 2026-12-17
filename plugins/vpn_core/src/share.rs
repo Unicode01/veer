@@ -73,6 +73,11 @@ fn msg(key: &str) -> String {
         "ruleCount" => "每类分流规则最多 128 条",
         "cidr" => "直连网段必须是有效 CIDR",
         "dns" => "DNS 服务器请填写 IPv4 地址",
+        "proxyDNS" => "代理 DNS 请填写 IPv4 地址，或 https:// 开头的 DoH 地址",
+        "ipv6Mode" => "IPv6 选项无效",
+        "ipv6Hijack" => "按名单屏蔽 IPv6 需要先开启 DNS 劫持",
+        "dnsEntry" => "名单每行填写域名、rule-set:文件名 或 geosite:分类",
+        "xrayOptions" => "Xray 不支持 QUIC 屏蔽、节点记忆、IPv6 名单、DNS 分流和 DoH，请改用 Mihomo 或 sing-box",
         "selected" => "请选择有效节点",
         "via" => "请选择有效的前置节点",
         "viaConflict" => "前置节点不能重复，也不能是所选节点",
@@ -748,13 +753,84 @@ fn list(value: &Value) -> Vec<Value> {
     }
 }
 
-/// The advanced settings with their defaults.
+/// A DNS-over-HTTPS server: `https://host[:port][/path]`, no query.
+pub fn doh(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    s.len() <= 512
+        && !host.is_empty()
+        && (ipv4(host) || hostname(host).is_ok())
+        && port.is_none_or(|p| all_digits(p) && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n)))
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'~' | b'%' | b'-'))
+}
+
+/// A domain list entry: `rule-set:<file>`, `geosite:<category>` or a
+/// domain suffix (leading `.`, `*.` dropped, lowercased).
+fn entry(text: &str) -> Result<String> {
+    if let Some(file) = text.strip_prefix("rule-set:") {
+        let bytes = file.as_bytes();
+        let name_ok = !bytes.is_empty()
+            && bytes.len() <= 64
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !file.contains("..");
+        let lower = file.to_ascii_lowercase();
+        let ext = [".mrs", ".yaml", ".yml", ".txt", ".list", ".srs", ".json"].iter().any(|e| lower.ends_with(e));
+        return if name_ok && ext { Ok(format!("rule-set:{file}")) } else { fail("dnsEntry") };
+    }
+    if let Some(category) = text.strip_prefix("geosite:") {
+        let category = category.to_ascii_lowercase();
+        let ok = !category.is_empty() && category.len() <= 64 && category.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'!' | b'@' | b'-'));
+        return if ok { Ok(format!("geosite:{category}")) } else { fail("dnsEntry") };
+    }
+    let mut rest = text;
+    rest = rest.strip_prefix('.').unwrap_or(rest);
+    rest = rest.strip_prefix('*').unwrap_or(rest);
+    rest = rest.strip_prefix('.').unwrap_or(rest);
+    match hostname(rest) {
+        Ok(host) if !ip(&host) => Ok(host.to_lowercase()),
+        _ => fail("dnsEntry"),
+    }
+}
+
+fn entries(value: &Value) -> Result<Vec<Value>> {
+    let items = list(value);
+    if items.len() > 128 {
+        return fail("ruleCount");
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    for item in &items {
+        let text = Value::String(entry(&js::string(item))?);
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    Ok(out)
+}
+
+/// The advanced settings with their defaults. Options added after 0.17
+/// appear only when set, so older saved settings read back unchanged.
 pub fn options(raw: &Value) -> Result<Value> {
     let raw = if truthy(raw) { raw.clone() } else { json!({}) };
     let Value::Object(map) = &raw else {
         return fail("options");
     };
-    allowed(map, &["direct_cidrs", "direct_domains", "dns_hijack", "bootstrap_dns", "proxy_dns"])?;
+    allowed(
+        map,
+        &[
+            "direct_cidrs", "direct_domains", "dns_hijack", "bootstrap_dns", "proxy_dns", "block_quic", "persist_selection", "ipv6_mode", "ipv6_block", "dns_direct", "direct_dns",
+            "dns_follow_rules",
+        ],
+    )?;
     let cidrs = list(g(&raw, "direct_cidrs"));
     let domains = list(g(&raw, "direct_domains"));
     let dns_hijack = bool_param(g(&raw, "dns_hijack"))?;
@@ -781,10 +857,75 @@ pub fn options(raw: &Value) -> Result<Value> {
         rest = rest.strip_prefix('.').unwrap_or(rest);
         lowered.push(Value::String(hostname(rest)?.to_lowercase()));
     }
-    if !ipv4(&js::string(&bootstrap)) || !bootstrap.is_string() || !ipv4(&js::string(&proxy)) || !proxy.is_string() {
+    if !ipv4(&js::string(&bootstrap)) || !bootstrap.is_string() {
         return fail("dns");
     }
-    Ok(json!({"direct_cidrs": cidrs, "direct_domains": lowered, "dns_hijack": dns_hijack, "bootstrap_dns": bootstrap, "proxy_dns": proxy}))
+    if !proxy.is_string() || !(ipv4(&js::string(&proxy)) || doh(&js::string(&proxy))) {
+        return fail("proxyDNS");
+    }
+    let mut out = json!({"direct_cidrs": cidrs, "direct_domains": lowered, "dns_hijack": dns_hijack, "bootstrap_dns": bootstrap, "proxy_dns": proxy});
+    for key in ["block_quic", "persist_selection", "dns_follow_rules"] {
+        if bool_param(g(&raw, key))? {
+            out[key] = json!(true);
+        }
+    }
+    let mode = js::string(js::or(g(&raw, "ipv6_mode"), &json!("")));
+    match mode.as_str() {
+        "" => {}
+        "ipv4_only" | "block_listed" => out["ipv6_mode"] = json!(mode),
+        _ => return fail("ipv6Mode"),
+    }
+    if mode == "block_listed" && !dns_hijack {
+        return fail("ipv6Hijack");
+    }
+    // Lists stay while their switch is off, so turning it on again finds them.
+    for key in ["ipv6_block", "dns_direct"] {
+        let list = entries(g(&raw, key))?;
+        if !list.is_empty() {
+            out[key] = Value::Array(list);
+        }
+    }
+    if !out["dns_direct"].is_null() || truthy(&out["dns_follow_rules"]) {
+        let direct = js::or(g(&raw, "direct_dns"), &bootstrap).clone();
+        if !direct.is_string() || !ipv4(&js::string(&direct)) {
+            return fail("dns");
+        }
+        out["direct_dns"] = direct;
+    }
+    Ok(out)
+}
+
+/// Whether `o` uses an option Xray configurations cannot express.
+pub(crate) fn xray_unsupported(o: &Value) -> bool {
+    ["block_quic", "persist_selection", "ipv6_mode", "ipv6_block", "dns_direct", "dns_follow_rules"].iter().any(|k| !o[*k].is_null()) || doh(&js::string(&o["proxy_dns"]))
+}
+
+/// The sing-box server of the proxy DNS, through `detour`: UDP to an IPv4
+/// address, or DoH (a host name resolves through the bootstrap server).
+pub fn sing_proxy_dns(proxy: &str, detour: &str) -> Value {
+    let Some(rest) = proxy.strip_prefix("https://") else {
+        return json!({"type": "udp", "tag": "remote", "server": proxy, "detour": detour});
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u64>().ok()),
+        None => (authority, None),
+    };
+    let mut server = json!({"type": "https", "tag": "remote", "server": host});
+    if let Some(port) = port {
+        server["server_port"] = json!(port);
+    }
+    if !path.is_empty() {
+        server["path"] = json!(path);
+    }
+    if !ipv4(host) {
+        server["domain_resolver"] = json!("bootstrap");
+    }
+    server["detour"] = json!(detour);
+    server
 }
 
 /// Front hops in dialing order: via[0] is dialed from the uplink and the
@@ -829,6 +970,9 @@ pub fn create(driver: &str, source: &Value, selected: &Value, raw_options: &Valu
         value["via"] = json!(hops);
     }
     value["options"] = options(raw_options)?;
+    if driver == "xray" && xray_unsupported(&value["options"]) {
+        return fail("xrayOptions");
+    }
     // runtime_query has a 64 KiB response bound, including JSON escaping.
     let summary = json!({"nodes": nodes.iter().map(|n| json!({"name": n["name"], "type": n["type"]})).collect::<Vec<_>>(), "options": value["options"]});
     let text = summary.to_string();
@@ -1104,7 +1248,7 @@ pub fn generate(value: &Value) -> Result<Value> {
         rules.push(json!({"action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "300ms"}));
     }
     if dns_hijack {
-        c["dns"]["servers"].as_array_mut().unwrap().push(json!({"type": "udp", "tag": "remote", "server": o["proxy_dns"], "detour": "veer-node"}));
+        c["dns"]["servers"].as_array_mut().unwrap().push(sing_proxy_dns(&js::string(&o["proxy_dns"]), "veer-node"));
         c["dns"]["final"] = json!("remote");
         rules.push(json!({"port": 53, "action": "hijack-dns"}));
     }

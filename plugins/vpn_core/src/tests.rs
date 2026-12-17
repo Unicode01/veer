@@ -3096,7 +3096,14 @@ fn generated_configurations_pass_the_real_core_check() {
             cases.push((samples().join("\n"), i, json!([(i + 1) % n, (i + 2) % n])));
         }
         for (link, selected, via) in cases {
-            for opts in [json!({}), json!({"dns_hijack": true, "direct_domains": ["example.com"], "direct_cidrs": ["10.0.0.0/8", "fd00::/8"]})] {
+            let mut all = vec![json!({}), json!({"dns_hijack": true, "direct_domains": ["example.com"], "direct_cidrs": ["10.0.0.0/8", "fd00::/8"]})];
+            // The transparent-proxy switches (src/tproxy.rs), without files the check directory lacks.
+            if driver != "xray" {
+                all.push(json!({"dns_hijack": true, "block_quic": true, "persist_selection": true, "proxy_dns": "https://dns.google/dns-query", "direct_domains": ["example.com"],
+                    "ipv6_mode": "block_listed", "ipv6_block": ["netflix.com", "example.com"], "dns_direct": ["example.cn"], "direct_dns": "119.29.29.29", "dns_follow_rules": true}));
+                all.push(json!({"dns_hijack": true, "ipv6_mode": "ipv4_only", "proxy_dns": "https://1.1.1.1:443/dns-query"}));
+            }
+            for opts in all {
                 let v = create(driver, &link, json!(selected), opts, via.clone());
                 let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
                 let config = js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"]);
@@ -3231,6 +3238,150 @@ fn vpn_sing_box_rule_sets_and_native_configs_get_their_files() {
     h.fake().adapter("files.list", |_| panic!("listed the rulesets area for a configuration without rule sets"));
     h.apply();
     assert!(h.specs()[0]["files"].is_null());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+type Served = Arc<Mutex<BTreeMap<String, Result<Value, String>>>>;
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+/// A host serving rule-set downloads by URL and keeping what files.put
+/// writes; the digest follows the content.
+fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
+    let served: Served = Arc::default();
+    let (requests, puts): (Seen, Seen) = (Arc::default(), Arc::default());
+    let (s, r) = (served.clone(), requests.clone());
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        s.lock().unwrap().get(&js::string(&args[0]["url"])).cloned().unwrap_or_else(|| Err("no route to host".into()))
+    });
+    let p = puts.clone();
+    h.fake().adapter("files.put", move |args| {
+        use std::hash::{Hash, Hasher};
+        let body = js::string(if args[0]["text"].is_null() { &args[0]["payload_hex"] } else { &args[0]["text"] });
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        p.lock().unwrap().push(args[0].clone());
+        Ok(json!({"area": "rulesets", "name": args[0]["name"], "bytes": body.len(), "sha256": format!("{:064x}", hasher.finish())}))
+    });
+    (served, requests, puts)
+}
+
+#[test]
+fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
+    let mut h = vpn_files("mihomo", &["cn.mrs", "other.yaml"]);
+    let (served, requests, puts) = serve_rule_downloads(&h);
+    let url = "https://rules.example/cn.mrs?token=s3cret";
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"}]}));
+    h.apply();
+    assert_eq!(h.specs().len(), 1);
+
+    // A new source is due at once; the page sees the URL without its query.
+    h.act("ruleset_source_save", json!({"name": "cn.mrs", "url": url, "interval_hours": 6}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["url"], url);
+    assert_eq!(record["url_display"], "https://rules.example/cn.mrs?…");
+    assert_eq!(record["state"], "never");
+    assert!(h.timers().contains_key("vpn_rulesets"));
+
+    // The timer downloads it through the host routes, checks it, writes it
+    // and restarts the core that reads it; the restart copies the new file.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0102"})));
+    h.timer("vpn_rulesets");
+    let request = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(request["url"], url);
+    assert_eq!(request["response_body"], "hex");
+    assert_eq!(request["max_response_bytes"], 4 * 1024 * 1024);
+    assert_eq!(request["timeout_ms"], 15000);
+    assert!(!js::string(&request["interface"]).is_empty());
+    assert_eq!(puts.lock().unwrap().last().unwrap(), &json!({"area": "rulesets", "name": "cn.mrs", "payload_hex": "28b52ffd0102"}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["state"], "ready");
+    assert_eq!(record["restarted"], json!(["default"]));
+    assert!(record["last_updated_at"].as_u64().unwrap() > 0);
+    assert_eq!(record["consecutive_failures"], 0);
+    assert!(h.proc("default").is_null(), "the core reading cn.mrs stopped");
+    h.timer("tunnel_event");
+    assert_eq!(h.specs().len(), 2, "the repair started the core again");
+    assert_eq!(h.specs()[1]["files"], json!([{"name": "veer-rulesets/cn.mrs", "file": "rulesets/cn.mrs"}]));
+    let updated = record["last_updated_at"].clone();
+
+    // The same content again: written, but no restart and no new update time.
+    shift_clock(60_000.0);
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["last_updated_at"], updated);
+    assert!(record["last_checked_at"].as_u64().unwrap() > updated.as_u64().unwrap());
+    assert!(!h.proc("default").is_null());
+    assert_eq!(h.specs().len(), 2);
+
+    // A web page in place of the rule set is refused; the file and the core stay.
+    let written = puts.lock().unwrap().len();
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": hex(b"<!DOCTYPE html><html>")})));
+    let err = h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    assert!(err.contains("ruleset_invalid"), "{err}");
+    assert_eq!(puts.lock().unwrap().len(), written);
+    assert!(!h.proc("default").is_null());
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!((record["state"].clone(), record["consecutive_failures"].clone()), (json!("error"), json!(1)));
+    let checked = record["last_checked_at"].as_u64().unwrap();
+    assert_eq!(record["next_update_at"].as_u64().unwrap(), checked + 60_000);
+    // HTTP errors back off twice as long; an error never shows the URL's token.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 404})));
+    assert!(h.act_err("ruleset_update", json!({"name": "cn.mrs"})).contains("HTTP 404"));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!(record["next_update_at"].as_u64().unwrap(), record["last_checked_at"].as_u64().unwrap() + 120_000);
+    served.lock().unwrap().insert(url.into(), Err(format!("Get \"{url}\": dial tcp: i/o timeout")));
+    let err = h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    assert!(err.contains("ruleset_fetch_failed") && !err.contains("s3cret"), "{err}");
+    assert!(!js::string(&h.fake().data("ruleset_sources", "cn.mrs")["last_error"]).contains("s3cret"));
+
+    // Through an applied exit: its boundary interface. An empty URL keeps the stored one.
+    h.act("ruleset_source_save", json!({"name": "cn.mrs", "url": "", "via_exit": "default", "interval_hours": 0}));
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0103"})));
+    h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    let request = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(request["interface"], h.lease()["plan"]["local"]);
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!((record["url"].clone(), record["next_update_at"].clone(), record["state"].clone()), (json!(url), json!(0), json!("ready")));
+    assert!(h.proc("default").is_null(), "new content restarts the core");
+    h.timer("tunnel_event");
+    assert!(!h.proc("default").is_null());
+
+    // A text rule set downloads as text; one no core reads restarts nothing.
+    served.lock().unwrap().insert("https://rules.example/other.yaml".into(), Ok(json!({"status_code": 200, "body_text": "payload:\n  - '+.example.org'\n"})));
+    h.act("ruleset_source_save", json!({"name": "other.yaml", "url": "https://rules.example/other.yaml"}));
+    h.act("ruleset_update", json!({"name": "other.yaml"}));
+    assert_eq!(requests.lock().unwrap().last().unwrap()["response_body"], "text");
+    assert_eq!(puts.lock().unwrap().last().unwrap()["text"], "payload:\n  - '+.example.org'\n");
+    assert_eq!(h.fake().data("ruleset_sources", "other.yaml")["restarted"], json!([]));
+    assert!(!h.proc("default").is_null());
+    // Interval 0 is manual only, from the first save on.
+    h.act("ruleset_source_save", json!({"name": "manual.list", "url": "https://rules.example/manual.list", "interval_hours": 0}));
+    assert_eq!(h.fake().data("ruleset_sources", "manual.list")["next_update_at"], json!(0));
+
+    // Names, URLs and intervals are checked; names differing only in case collide.
+    for (payload, code) in [
+        (json!({"name": "cn.exe", "url": url}), "ruleset_unsupported"),
+        (json!({"name": "../cn.mrs", "url": url}), "file_name_invalid"),
+        (json!({"name": "ads.mrs", "url": "ftp://rules.example/ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs", "url": "https://user:pw@rules.example/ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs"}), "ruleset_url_invalid"),
+        (json!({"name": "ads.mrs", "url": url, "interval_hours": 200}), "ruleset_source_invalid"),
+        (json!({"name": "CN.mrs", "url": url}), "ruleset_source_invalid"),
+    ] {
+        let err = h.act_err("ruleset_source_save", payload.clone());
+        assert!(err.contains(code), "{payload}: {err}");
+    }
+    assert!(h.act_err("ruleset_update", json!({"name": "ads.mrs"})).contains("ruleset_source_missing"));
+
+    // Forgetting the sources keeps the files and stops the timer.
+    h.act("ruleset_source_delete", json!({"name": "cn.mrs"}));
+    h.act("ruleset_source_delete", json!({"name": "other.yaml"}));
+    assert!(h.fake().record("ruleset_sources", "cn.mrs").is_none());
+    assert!(!h.timers().contains_key("vpn_rulesets"));
 }
 
 /// The host side of an upload: `files.read` of the staged data.

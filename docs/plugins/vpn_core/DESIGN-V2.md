@@ -292,6 +292,34 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - 页面每 15 秒的 `inspect` 原地更新卡片和详情里的“节点”（`节点 · 协议 · 策略组 Proxy → Auto`）；控制 API 面板切换节点成功后立即重读一次，不等下一轮。
 - 测试：`inspect_names_the_node_the_strategy_groups_chose`、`inspect_keeps_the_applied_node_without_strategy_groups`、`inspect_resolves_the_group_of_a_record_from_before_0_17_1`（`src/tests.rs`），`test-model.test.js` 的 `nodeLabel`，`dashboard.spec.js` 的 VPN 页面用例（卡片显示 PROXY → AUTO 的落点，切换后立即更新）。
 
+### 4.6 核心管理页与规则集远端更新（`0.18.0`）
+
+- **核心管理页**：左侧 Mihomo / sing-box / Xray 卡片直接显示状态（已安装 / 安装中 / 安装失败 / 未安装）和当前默认版本；打开页签时并行读三个核心的 `core_status`，没有手动选过时聚焦第一个已安装的核心。右侧依次是摘要（名称、状态、默认版本、上一版本、进度）、“已安装版本”区块（下拉框和“设为默认 / 回滚上一版本 / 删除版本”，没有任何版本时整块隐藏，没有上一版本时不显示回滚）、“安装新版本”区块（“在线安装 / 上传本地核心”两个平级的分段切换，各自的按钮紧跟各自的字段）。所有按钮行左对齐，不再撑满卡片宽度。
+- **远端规则集**：资源 `ruleset_sources`（每插件最多 64 条，`url` 是 `secret_fields`，HTTP / 页面读到的是 `__redacted__`，页面只显示去掉查询串的 `url_display`）。字段：`name`（规则集文件名，与上传文件同一命名规则）、`url`（http / https，没有用户名密码、`#` 片段和空白，最长 2048）、`via_exit`（空为直连，或已应用出口的 key）、`interval_hours`（0–168，0 只手动更新，默认 24），以及运行结果 `state`（never / ready / error）、`last_checked_at`、`last_updated_at`、`last_error`、`bytes`、`sha256`、`next_update_at`、`consecutive_failures`。
+- 动作：`ruleset_source_save`（新建或修改；URL 留空保留原 URL）、`ruleset_source_delete`（只删远端设置，文件保留；页面的“删除”先删文件再删设置）、`ruleset_update`（立即更新）。定时器 `vpn_rulesets` 每次只处理一条到期的来源。
+- 下载：`net.http.request`，直连时绑第一个上联接口，经出口时用该出口的本地接口（与经出口下载核心相同，出口没有应用时报 `ruleset_fetch_failed`）；超时 15 秒，宿主有 `control.http_large_response.v1` 时上限 8 MiB，否则 4 MiB，超过报 `ruleset_too_large`。错误信息里的 URL 一律换成 `[url]`，不会带出查询串里的令牌。
+- 校验与替换：内容按扩展名做与上传相同的检查（`files::check_rule_file`），另外拒绝 HTML 页面、没有 `payload:` 的 YAML、没有规则行的文本、没有 `rules` 数组的 sing-box 源格式；通过后 `files.put` 原子替换（插件自己写的文件不经过 `verify_action`，所以检查在插件里做）。失败时保留原文件，按 60 秒起翻倍、最多 1 小时退避重试。
+- 重载：内容的 SHA-256 变了（或第一次下载）时，找出配置读这个文件的已应用 Mihomo / sing-box 出口（`files::reads`），`process.stop` 后由修复计时器按已应用的配置重启，启动时宿主把新文件复制进工作目录。内容没变时不重启。
+- 测试：`rulesrc` 的单测（URL、下载内容检查、间隔），`vpn_remote_rule_sets_download_check_replace_and_restart_their_cores`（`src/tests.rs`），`dashboard.spec.js` 的“VPN rule sets and local cores”（远端设置、状态、令牌不出现在页面、核心管理页的状态与对齐）。
+
+### 4.7 透明代理开关与按规则集分流 DNS（`0.18.0`）
+
+分享链接导入的 Mihomo / sing-box 出口在“分流与高级配置 → 透明代理”里设置，存在 `options` 里；新字段只在设置后出现，旧配置读回不变。`src/tproxy.rs` 在节点、策略组和规则集规则生成之后、叠加 JSON 之前写进配置，所以叠加里的同名字段仍然优先。Xray 一项都不支持，保存时拒绝（`xrayOptions`）。
+
+| 选项 | Mihomo | sing-box |
+|---|---|---|
+| `block_quic` 屏蔽 QUIC | 第一条规则 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT` | 嗅探和 DNS 劫持之后第一条路由规则 `{network: udp, port: 443, action: reject}` |
+| `persist_selection` 记住节点选择 | `profile.store-selected: true`（`cache.db` 在工作目录） | `experimental.cache_file {enabled, path: "cache.db"}` |
+| `ipv6_mode: "ipv4_only"` | `ipv6: false`，`dns.ipv6: false` | 路由规则 `{ip_version: 6, action: reject}`（DNS 本来就是 `ipv4_only`） |
+| `ipv6_mode: "block_listed"` + `ipv6_block` | `dns.ipv6: true`，名单项在 `nameserver-policy` 里用原服务器加 `#disable-ipv6=true` | DNS `strategy: prefer_ipv4`，DNS 规则 `{query_type: [AAAA], domain_suffix / rule_set, action: predefined, rcode: NOERROR}` |
+| `dns_direct` + `direct_dns` | `nameserver-policy` 的 `+.<域名>` / `rule-set:<文件>` / `geosite:<分类>` 指向直连 DNS | DNS 服务器 `local`（UDP，不经节点），DNS 规则 `{domain_suffix / rule_set, action: route, server: local}` |
+| `dns_follow_rules` | 直连域名、去向为 DIRECT 的 domain 规则集和 GeoSite 规则也加入上面的名单 | 直连域名和去向为 DIRECT 的规则集也加入 |
+
+- 名单每行一项：域名后缀（去掉前导 `.`、`*.`，转小写，不能是 IP）、`rule-set:<文件>`（扩展名要对应核心）或 `geosite:<分类>`（只有 Mihomo，需要已上传 `GeoSite.dat`），每个名单最多 128 项、去重。名单里的规则集如果路由规则没有声明，Mihomo 按 `behavior: domain` 声明 provider、sing-box 加进 `route.rule_set`；Mihomo 里已按 `ipcidr` / `classical` 声明的文件不能用于 DNS。
+- `block_listed` 和 DNS 分流只在开启 DNS 劫持时有意义（核心要回答 LAN 的 DNS）：`block_listed` 没开劫持时保存被拒绝（`ipv6Hijack`），DNS 分流没开劫持时不写进配置，页面上也只在开启劫持时显示。`direct_dns` 是 IPv4，留空用引导 DNS。
+- 代理 DNS（`proxy_dns`）可以是 IPv4 或 DoH 地址 `https://host[:port][/path]`（不带查询串，最长 512）：Mihomo 照常写 `<地址>#<主策略组>`；sing-box 写 `{type: https, server, server_port, path, detour}`，主机名用 `domain_resolver: bootstrap` 解析。
+- 测试：`tproxy` 单测（两种核心的每个开关、名单展开、拒绝项、经 `coreconf::generate` 的完整配置），`generated_configurations_pass_the_real_core_check` 增加两组开关（CI 用真实 Mihomo / sing-box 检查），`test-share.test.js` 的选项与 DoH 用例（与 Rust 同一组期望），`dashboard.spec.js` 的“VPN WAN saves drafts…”（显隐、保存、读回）和“VPN rule sets and local cores”（插入规则集、跟随直连规则）。
+
 ## 5. 风险
 
 - `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。

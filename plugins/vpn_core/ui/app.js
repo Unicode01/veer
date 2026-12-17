@@ -209,6 +209,36 @@
   const hijackDNS=bind(h('select',{className:F.classes.input},[
     option('off',L('field.hijackDNS.off')),option('on',L('field.hijackDNS.on'))
   ]),'aria-label',L('field.hijackDNS'));
+  // Transparent-proxy switches (src/tproxy.rs): each core gets its own syntax; Xray has none of them.
+  const blockQUIC=checkbox(L('field.blockQUIC')), persistSelection=checkbox(L('field.persistSelection')), dnsFollowRules=checkbox(L('field.dnsFollowRules'));
+  const blockListedOption=option('block_listed',L('field.ipv6Mode.blockListed'));
+  const ipv6Mode=bind(h('select',{className:F.classes.input},[
+    option('',L('field.ipv6Mode.default')),option('ipv4_only',L('field.ipv6Mode.ipv4Only')),blockListedOption
+  ]),'aria-label',L('field.ipv6Mode'));
+  const ipv6Block=area(L('field.ipv6Block')), dnsDirect=area(L('field.dnsDirect')), directDNS=input(L('field.directDNS'),'');
+  ipv6Block.classList.add('vpn-rule-input');dnsDirect.classList.add('vpn-rule-input');
+  ipv6Block.placeholder='netflix.com\nrule-set:stream.mrs';dnsDirect.placeholder='example.cn\nrule-set:cn.mrs\ngeosite:cn';
+  // Appends rule-set:<file> to a list; the choices are the uploaded rule sets this core reads.
+  function ruleInsert(target) {
+    const el=bind(h('select',{className:F.classes.input+' vpn-rule-insert'}),'aria-label',L('tproxy.insert'));
+    el.addEventListener('change',()=>{
+      const line='rule-set:'+el.value, lines=target.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+      if (el.value && !lines.includes(line)) {target.value=[...lines,line].join('\n');dirty=true;}
+      el.value='';
+    });
+    return el;
+  }
+  const ipv6Insert=ruleInsert(ipv6Block), dnsInsert=ruleInsert(dnsDirect);
+  function fillRuleInserts() {
+    const files=((ruleArea && ruleArea.files) || []).map(f=>f.name).filter(name=>{const k=M.ruleFile(name);return !!k && k.kind!=='geo' && k.driver===currentDriver;});
+    [ipv6Insert,dnsInsert].forEach(el=>{
+      el.replaceChildren(h('option',{attrs:{value:''},text:T('tproxy.insert')}),...files.map(name=>h('option',{attrs:{value:name},text:name})));
+      el.value='';el.hidden=!files.length;
+    });
+  }
+  const ipv6BlockField=h('div',{className:F.classes.field+' vpn-wide'});
+  const dnsSplitBox=h('div',{className:'vpn-dns-split'});
+  const tproxyBox=h('div',{className:'vpn-subsection vpn-tproxy'});
   const linksPanel=h('div',{className:'vpn-links-panel'}), nativePanel=h('div',{}), routingPanel=h('div',{}), inboundPanel=h('div',{className:'vpn-subsection'}), overlayPanel=h('div',{});
   // The expert overlay is merged into the generated configuration; the saved one never comes back.
   const overlayInput=area(L('field.overlay')), clearOverlay=checkbox(L('field.overlay.clear')), clearLinks=checkbox(L('field.clearLinks'));
@@ -260,6 +290,7 @@
         h('div',{className:'vpn-ruleset-remove'},[button(T('ruleset.rule.remove'),async()=>{ruleSetRules.splice(i,1);touchRules();renderRuleRules();},true)])
       ].filter(Boolean));
     });
+    fillRuleInserts();
     refill(ruleRulesBox,titleRow('h4',T('ruleset.rules.title'),T('ruleset.rules.help')),...rows,
       files.length?null:node('p','vpn-subtle',T('ruleset.rules.none',{name:M.drivers[currentDriver].name})),
       files.length?actions([button(T('ruleset.rules.add'),async()=>{ruleSetRules.push({file:files[0],target:'DIRECT'});touchRules();renderRuleRules();},true)]):null);
@@ -273,7 +304,11 @@
     nodeSelect.value=String(selected||0);
     renderVia(via || []);
   }
-  function proxyOptions() {return S.options({direct_cidrs:directCIDRs.value,direct_domains:directDomains.value,dns_hijack:hijackDNS.value==='on',bootstrap_dns:bootstrapDNS.value.trim(),proxy_dns:proxyDNS.value.trim()});}
+  function proxyOptions() {
+    return S.options({direct_cidrs:directCIDRs.value,direct_domains:directDomains.value,dns_hijack:hijackDNS.value==='on',bootstrap_dns:bootstrapDNS.value.trim(),proxy_dns:proxyDNS.value.trim(),
+      block_quic:blockQUIC.checked,persist_selection:persistSelection.checked,ipv6_mode:ipv6Mode.value,ipv6_block:ipv6Block.value,
+      dns_direct:dnsDirect.value,direct_dns:directDNS.value.trim(),dns_follow_rules:dnsFollowRules.checked});
+  }
   function proxyForm(form) {
     storedMode=form.mode||'empty';configMode.value=storedMode==='native'?'native':'links';
     storedNodes=storedMode==='links'?(form.nodes || []).length:0;
@@ -281,6 +316,9 @@
     const o=S.options(form.options);
     directCIDRs.value=o.direct_cidrs.join('\n');directDomains.value=o.direct_domains.join('\n');
     bootstrapDNS.value=o.bootstrap_dns;proxyDNS.value=o.proxy_dns;hijackDNS.value=o.dns_hijack?'on':'off';
+    blockQUIC.checked=!!o.block_quic;persistSelection.checked=!!o.persist_selection;ipv6Mode.value=o.ipv6_mode||'';
+    ipv6Block.value=(o.ipv6_block || []).join('\n');dnsDirect.value=(o.dns_direct || []).join('\n');
+    directDNS.value=o.direct_dns && o.direct_dns!==o.bootstrap_dns?o.direct_dns:'';dnsFollowRules.checked=!!o.dns_follow_rules;
     storedInbounds=form.inbounds || [];inbounds=storedInbounds.map(item=>inboundRow(inboundState(item)));inboundsTouched=false;
     overlayBytes=form.overlay_bytes || 0;overlayInput.value='';clearOverlay.checked=false;clearLinks.checked=false;
     formGroups=(form.groups || []).map(g=>g && g.name).filter(Boolean);ruleSetRules=(form.rule_sets || []).map(r=>Object.assign({},r));ruleSetsTouched=false;
@@ -289,10 +327,20 @@
   function renderProxyMode() {
     const native=configMode.value==='native';linksPanel.hidden=native;nativePanel.hidden=!native;routingPanel.hidden=native;
     inboundPanel.hidden=native;overlayPanel.hidden=native;
-    proxyDNS.disabled=hijackDNS.value!=='on';F.requestResize();
+    const hijack=hijackDNS.value==='on';
+    proxyDNS.disabled=!hijack;
+    tproxyBox.hidden=native || currentDriver==='xray';
+    // Blocking by list answers the LAN's DNS: it needs the hijack.
+    blockListedOption.disabled=!hijack && ipv6Mode.value!=='block_listed';
+    ipv6BlockField.hidden=ipv6Mode.value!=='block_listed';
+    dnsSplitBox.hidden=!hijack;
+    directDNS.placeholder=bootstrapDNS.value.trim() || '223.5.5.5';
+    F.requestResize();
   }
   configMode.addEventListener('change',()=>{dirty=true;renderProxyMode();});
   hijackDNS.addEventListener('change',renderProxyMode);
+  ipv6Mode.addEventListener('change',renderProxyMode);
+  bootstrapDNS.addEventListener('input',()=>{directDNS.placeholder=bootstrapDNS.value.trim() || '223.5.5.5';});
   shareLinks.addEventListener('input',()=>nodeOptions([],0));
   function renderLinks() {
     const service=currentRole==='service';
@@ -621,7 +669,7 @@
       h('div',{className:'vpn-fields'},[
         field(T('field.wgAddress'),addressInput,T('field.wgAddress.help')),
         field(T('field.localPrivateKey'),privateKey,T('field.localPrivateKey.help'))]),
-      h('div',{className:'vpn-subsection'},[node('h3','vpn-section-title veer-section-title',T('wg.peers')),peerList,button(T('peer.add'),async () => {if(peers.length>=8)throw new Error(T('error.maxPeers'));addPeer();dirty=true;},true)])
+      h('div',{className:'vpn-subsection'},[node('h3','vpn-section-title veer-section-title',T('wg.peers')),peerList,actions([button(T('peer.add'),async () => {if(peers.length>=8)throw new Error(T('error.maxPeers'));addPeer();dirty=true;},true)])])
     ]));
     else if (currentDriver==='tun') driverSpecific.appendChild(h('div',{className:'vpn-subsection'},[
       titleRow('h3',T('tun.title'),T('tun.intro')),
@@ -649,8 +697,23 @@
       renderInbounds();
       routingPanel.replaceChildren(
         h('div',{className:'vpn-fields'},[field(T('field.directCIDRs'),directCIDRs,T('field.directCIDRs.help')),field(T('field.directDomainsLong'),directDomains,T('field.directDomains.help')),
-          field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))]),ruleRulesBox
+          field(T('field.bootstrapDNS'),bootstrapDNS,T('field.bootstrapDNS.help')),field(T('field.hijackDNS'),hijackDNS,T('field.hijackDNS.help')),field(T('field.proxyDNS'),proxyDNS,T('field.proxyDNS.help'))]),
+        tproxyBox,ruleRulesBox
       );
+      dnsSplitBox.replaceChildren(titleRow('h4',T('tproxy.dnsSplit'),T('tproxy.dnsSplit.help')),
+        h('div',{className:'vpn-fields'},[
+          h('div',{className:F.classes.field+' vpn-wide'},[label(T('field.dnsDirect'),T('field.dnsDirect.help')),dnsDirect,dnsInsert]),
+          field(T('field.directDNS'),directDNS,T('field.directDNS.help')),
+          checkField(T('field.dnsFollowRules'),dnsFollowRules,T('field.dnsFollowRules.help'))
+        ]));
+      ipv6BlockField.replaceChildren(label(T('field.ipv6Block'),T('field.ipv6Block.help')),ipv6Block,ipv6Insert);
+      tproxyBox.replaceChildren(titleRow('h4',T('tproxy.title'),T('tproxy.help')),
+        h('div',{className:'vpn-fields'},[
+          checkField(T('field.blockQUIC'),blockQUIC,T('field.blockQUIC.help')),
+          checkField(T('field.persistSelection'),persistSelection,T('field.persistSelection.help')),
+          field(T('field.ipv6Mode'),ipv6Mode,T('field.ipv6Mode.help')),ipv6BlockField
+        ]),dnsSplitBox);
+      fillRuleInserts();
       renderRuleRules();
       renderOverlay();
       nativePanel.replaceChildren(field(T(yaml?'field.nativeConfigYAML':'field.nativeConfig',{name}),coreConfig,T(yaml?'field.nativeConfigYAML.help':'field.nativeConfig.help')));
@@ -713,7 +776,9 @@
   const slotField=field(L('field.slot'),slotInput,L('field.slot.help')), mtuField=field(L('field.mtu'),mtuInput);
   const advanced=h('details',{className:'vpn-advanced'},[
     node('summary',null,L('editor.advanced')),h('div',{className:'vpn-fields'},[slotField,mtuField]),wgAdvanced,proxyAdvanced,
-    button(L('editor.readJSON'),async () => {rawConfig.value=JSON.stringify(M.profile(values(),original,records,selected()),null,2);rawDirty=false;},true),rawConfig,
+    // The record as JSON: the text, then its two buttons in one row under it.
+    h('div',{className:'vpn-subsection vpn-raw-profile'},[field(L('field.rawConfig'),rawConfig,L('editor.rawJSON.help'),true),actions([
+    button(L('editor.readJSON'),async () => {rawConfig.value=JSON.stringify(M.profile(values(),original,records,selected()),null,2);rawDirty=false;},true),
     button(L('editor.applyJSON'),async () => {
       const value=JSON.parse(rawConfig.value);if(!value || typeof value!=='object' || Array.isArray(value))throw new Error(T('error.profileObject'));
       const keep=M.cores.includes(currentDriver) && value.driver===currentDriver && value.config_secret===original.config_secret;
@@ -727,7 +792,7 @@
         inbounds=draft.inbounds;inboundsTouched=draft.touched;ruleSetsTouched=draft.rulesTouched;renderRuleRules();overlayInput.value=draft.overlay;renderLinks();renderInbounds();renderProxyMode();
       }
       dirty=true;notify(T('editor.jsonApplied'));
-    },true)
+    },true)])])
   ]);
   rawConfig.addEventListener('input',()=>{rawDirty=true;});
   async function save(apply) {
@@ -1742,8 +1807,13 @@
     statsBody.replaceChildren(...parts);F.requestResize();
   }
 
+  // Cores page: the three cores on the left with their state and default
+  // version; on the right one card per task (install online or upload, then
+  // the installed versions), each with its buttons right under its fields.
   const coreVersion=setMessage(h('div',{className:'vpn-core-version'}),'core.notInstalled'),coreInfo=node('p','vpn-status-line',''),coreProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
-  const installVersion=bind(input(L('core.installVersion'),''),'placeholder',L('core.installVersion.placeholder')),installDigest=input('SHA256','');
+  const coreBadge=h('span',{className:F.classes.status+' vpn-core-badge'});
+  const installVersion=bind(input(L('core.installVersion'),''),'placeholder',L('core.installVersion.placeholder')),installDigest=bind(input('SHA256',''),'placeholder',L('core.digest.placeholder'));
+  installDigest.classList.add(F.classes.mono);
   // A download may leave through an applied outlet (process_binaries.interface.v1).
   const viaExit=bind(h('select',{className:F.classes.input}),'aria-label',L('core.via'));
   // A local core streams into the cores area and installs from there (files.v1).
@@ -1751,9 +1821,14 @@
   const importVersion=bind(input(L('core.import.version'),''),'placeholder',L('core.import.version.placeholder'));
   const importMember=bind(input(L('core.import.member'),''),'placeholder',L('core.import.member.placeholder'));
   const importProgress=h('progress',{className:'vpn-progress',attrs:{hidden:true,max:100}});
+  // What core_status said for each core; the cards show it without being opened.
+  const coreStatuses={};
+  let coreChosen=false, coreSource='online';
   // Rebuilt only when the applied outlets change, so an open list stays open.
+  // Applied exits with a boundary: a download may leave through them.
+  const appliedExits=()=>records.filter(r=>!['service','server'].includes(M.role(r.data)) && (statuses[r.key] || {}).phase==='applied').map(r=>r.key);
   function fillViaExits() {
-    const keys=records.filter(r=>!['service','server'].includes(M.role(r.data)) && (statuses[r.key] || {}).phase==='applied').map(r=>r.key);
+    const keys=appliedExits();
     const signature=keys.join(',')+'|'+I.locale();
     if (signature===viaSignature) return;
     viaSignature=signature;const chosen=viaExit.value;
@@ -1772,17 +1847,40 @@
     coreFileIn.value='';importVersion.value='';importMember.value='';say('core.import.started',{name});await refreshCore();
   }
   const installed=bind(h('select',{className:F.classes.input}),'aria-label',L('core.installedVersions.label'));
-  const coreName=node('h2','','Mihomo'),coreOptions={},coreDetails=h('div',{className:F.classes.card+' vpn-panel'});
+  const coreName=node('h2','','Mihomo'),coreOptions={},coreDetails=h('div',{className:'vpn-core-details'});
   const jobPhases=['resolving','downloading','verifying','ready','failed'];
+  const activeJob=job=>!!job && ['resolving','downloading','verifying'].includes(job.state);
+  // The state of a core in a word and a tone: installing, failed, installed or not.
+  function coreState(status) {
+    const job=status && status.install;
+    if (activeJob(job)) return ['core.state.installing','warn'];
+    if (status && status.version) return ['core.state.installed','live'];
+    if (job && job.state==='failed') return ['core.state.failed','error'];
+    return ['core.state.missing','off'];
+  }
+  function renderCoreOption(id) {
+    const el=coreOptions[id];if(!el)return;
+    const status=coreStatuses[id], state=coreState(status);
+    refill(el.stateLine,
+      h('span',{className:F.classes.status,attrs:{'data-tone':state[1]},text:status?T(state[0]):T('core.state.loading')}),
+      status && status.version?h('span',{className:F.classes.mono+' vpn-core-option-version',text:status.version}):null);
+  }
+  const versionsBox=h('section',{className:'vpn-core-block vpn-core-versions'}), versionsCard=h('div',{className:F.classes.card+' vpn-panel',attrs:{hidden:true}},[versionsBox]);
+  const rollbackButton=writeButton(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true);
   function setCoreStatus(status) {
-    coreStatus=status;fillViaExits();
+    coreStatus=status;coreStatuses[coreDriver]=status;renderCoreOption(coreDriver);fillViaExits();
     if (status.version) setRaw(coreVersion,status.version);else setMessage(coreVersion,'core.notInstalled');
-    installed.replaceChildren(h('option',{attrs:{value:''},text:T('core.chooseInstalled')}));
-    (status.versions || []).forEach(v=>installed.appendChild(h('option',{attrs:{value:v.version},text:v.version+(v.version===status.version?' · '+T('core.default'):'')})));
-    installed.value=status.version || '';
+    coreVersion.toggleAttribute('data-empty',!status.version);
+    const state=coreState(status);coreBadge.dataset.tone=state[1];setMessage(coreBadge,state[0]);
+    const versions=status.versions || [];
+    installed.replaceChildren(...versions.map(v=>h('option',{attrs:{value:v.version},text:v.version+(v.version===status.version?' · '+T('core.default'):'')})));
+    installed.value=status.version || (versions[0] && versions[0].version) || '';
+    // Nothing installed: no version list and no buttons that could only fail.
+    versionsCard.hidden=!versions.length;rollbackButton.hidden=!status.previous;
     const job=status.install;
-    coreInfo.textContent=job?(jobPhases.includes(job.state)?T('core.job.'+job.state):job.state)+(job.downloaded_bytes?' · '+(job.downloaded_bytes/1048576).toFixed(1)+' MiB':'')+(job.error?' · '+job.error:''):(status.previous?T('core.previous',{version:status.previous}):T('core.intro'));
-    const active=job && ['resolving','downloading','verifying'].includes(job.state);
+    coreInfo.textContent=job?(jobPhases.includes(job.state)?T('core.job.'+job.state):job.state)+(job.downloaded_bytes?' · '+(job.downloaded_bytes/1048576).toFixed(1)+' MiB':'')+(job.error?' · '+job.error:''):
+      status.previous?T('core.previous',{version:status.previous}):versions.length?T('core.versionsCount',{count:versions.length}):T('core.introEmpty');
+    const active=activeJob(job);
     coreProgress.hidden=!active;
     if(active && job.total_bytes)coreProgress.value=100*job.downloaded_bytes/job.total_bytes;else coreProgress.removeAttribute('value');
     F.requestResize();return active;
@@ -1794,22 +1892,70 @@
     if(!response || !response.result)throw new Error(T('error.coreStatus'));
     if(setCoreStatus(response.result))corePoll=setTimeout(()=>refreshCore().catch(notifyError),1500);
   }
-  const importBox=h('details',{className:'vpn-advanced vpn-core-import',attrs:{hidden:!fileArea('cores')}},[node('summary',null,L('core.import.title')),node('p','vpn-subtle',L('core.import.intro')),
-    h('div',{className:'vpn-fields'},[field(L('core.import.file'),coreFileIn),field(L('core.import.version'),importVersion,L('core.import.version.help')),field(L('core.import.member'),importMember,L('core.import.member.help'))]),
-    importProgress,actions([writeButton(L('core.import.action'),importCore)])]);
-  coreDetails.append(coreName,coreVersion,coreInfo,coreProgress,h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.installedVersions'),installed),field(L('core.via'),viaExit,L('core.via.help'))]),
-    h('details',{className:'vpn-advanced'},[node('summary',null,L('core.digest')),field('SHA256',installDigest,L('core.digest.help'))]),
-    h('div',{className:'vpn-savebar'},[actions([
-      writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',Object.assign({driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()},viaExit.value?{via_exit:viaExit.value}:{}));await refreshCore();}),
-      button(L('core.refresh'),refreshCore,true),writeButton(L('core.select'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));await F.action('core_select',{driver:coreDriver,version:installed.value});await refreshCore();},true),
-      writeButton(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true),
-      writeButton(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true)
-    ])]),node('p','vpn-subtle',L('core.selectHint')),importBox);
+  function focusCore(id) {
+    coreDriver=id;coreName.textContent=M.drivers[id].name;
+    Object.keys(coreOptions).forEach(k=>coreOptions[k].setAttribute('aria-pressed',String(k===id)));
+    installVersion.value='';installDigest.value='';
+  }
+  // Opening the page reads all three cores, then shows an installed one unless one was picked.
+  async function openCores() {
+    const sequence=++coreSequence;clearTimeout(corePoll);
+    const read=await Promise.all(M.cores.map(id=>F.action('core_status',{driver:id}).then(r=>r && r.result,()=>null)));
+    if(sequence!==coreSequence)return;
+    M.cores.forEach((id,i)=>{if(read[i]){coreStatuses[id]=read[i];renderCoreOption(id);}});
+    if(!coreChosen && !(coreStatuses[coreDriver] || {}).version) {
+      const first=M.cores.find(id=>(coreStatuses[id] || {}).version);
+      if(first)focusCore(first);
+    }
+    await refreshCore();
+  }
+  // Install online and upload a local core are two ways to the same thing: two tabs, one shown.
+  const onlineTab=bind(h('button',{className:'vpn-seg',attrs:{type:'button',role:'tab'}}),'text',L('core.online.title'));
+  const uploadTab=bind(h('button',{className:'vpn-seg',attrs:{type:'button',role:'tab'}}),'text',L('core.import.title'));
+  const onlinePane=h('div',{className:'vpn-core-pane',attrs:{role:'tabpanel'}},[
+    node('p','vpn-subtle',L('core.online.intro')),
+    h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.via'),viaExit,L('core.via.help'))]),
+    h('div',{className:'vpn-fields'},[field(L('core.digest'),installDigest,L('core.digest.help'),true)]),
+    actions([writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',Object.assign({driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()},viaExit.value?{via_exit:viaExit.value}:{}));await refreshCore();})])
+  ]);
+  const uploadPane=h('div',{className:'vpn-core-pane',attrs:{role:'tabpanel',hidden:true}},[
+    node('p','vpn-subtle',L('core.import.intro')),
+    h('div',{className:'vpn-fields'},[field(L('core.import.file'),coreFileIn,null,true),field(L('core.import.version'),importVersion,L('core.import.version.help')),field(L('core.import.member'),importMember,L('core.import.member.help'))]),
+    importProgress,actions([writeButton(L('core.import.action'),importCore)])
+  ]);
+  function showCoreSource(which) {
+    coreSource=which==='upload' && fileArea('cores')?'upload':'online';
+    onlinePane.hidden=coreSource!=='online';uploadPane.hidden=coreSource!=='upload';
+    onlineTab.setAttribute('aria-selected',String(coreSource==='online'));uploadTab.setAttribute('aria-selected',String(coreSource==='upload'));
+    F.requestResize();
+  }
+  onlineTab.addEventListener('click',()=>showCoreSource('online'));uploadTab.addEventListener('click',()=>showCoreSource('upload'));
+  // Without file areas the host cannot take an upload: online install only, no switch.
+  const sourceSwitch=bind(h('div',{className:'vpn-segmented',attrs:{role:'tablist',hidden:!fileArea('cores')}},[onlineTab,uploadTab]),'aria-label',L('core.source'));
+  showCoreSource('online');
+  const installBox=h('section',{className:'vpn-core-block vpn-core-install'},[
+    h('div',{className:'vpn-core-block-head'},[node('h3','vpn-section-title veer-section-title',L('core.installNew')),sourceSwitch]),onlinePane,uploadPane]);
+  versionsBox.append(
+    titleRow('h3',L('core.installedVersions'),L('core.selectHint')),
+    h('div',{className:'vpn-fields'},[field(L('core.installedVersions.label'),installed,null,true)]),
+    actions([
+      writeButton(L('core.select'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));await F.action('core_select',{driver:coreDriver,version:installed.value});await refreshCore();},true),
+      rollbackButton,
+      danger(writeButton(L('core.remove'),async()=>{if(!installed.value)throw new Error(T('error.chooseVersion'));if(!await F.confirm({title:T('core.remove.title'),message:T('core.remove.message',{version:installed.value}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;await F.action('core_remove',{driver:coreDriver,version:installed.value});await refreshCore();},true))
+    ]));
+  coreDetails.append(
+    h('div',{className:F.classes.card+' vpn-panel vpn-core-summary'},[
+      h('div',{className:'vpn-heading'},[h('div',{className:'vpn-core-title'},[coreName,coreBadge]),actions([button(L('core.refresh'),refreshCore,true)])]),
+      h('div',{className:'vpn-core-current'},[node('span','vpn-caption',L('core.current')),coreVersion]),coreInfo,coreProgress]),
+    h('div',{className:F.classes.card+' vpn-panel'},[installBox]),versionsCard);
   corePanel.appendChild(h('div',{className:'vpn-core-layout'},[
-    h('div',{className:'vpn-core-options'},M.cores.map(id=>{
-      const el=button('',async()=>{coreDriver=id;coreName.textContent=M.drivers[id].name;Object.keys(coreOptions).forEach(k=>coreOptions[k].setAttribute('aria-pressed',String(k===id)));installVersion.value='';installDigest.value='';await refreshCore();},true);
-      el.className='vpn-type';el.setAttribute('aria-pressed',String(id===coreDriver));el.append(node('strong','',M.drivers[id].name),node('span','',()=>M.drivers[id].description));coreOptions[id]=el;return el;
-    })),coreDetails
+    bind(h('div',{className:'vpn-core-options',attrs:{role:'group'}},M.cores.map(id=>{
+      const el=button('',async()=>{coreChosen=true;focusCore(id);await refreshCore();},true);
+      el.className='vpn-type vpn-core-option';el.setAttribute('aria-pressed',String(id===coreDriver));
+      el.stateLine=h('span',{className:'vpn-core-option-state'});
+      el.append(node('strong','',M.drivers[id].name),el.stateLine,node('span','vpn-core-option-description',()=>M.drivers[id].description));
+      coreOptions[id]=el;renderCoreOption(id);return el;
+    })),'aria-label',L('core.list')),coreDetails
   ]));
   // Subscriptions & node library tab (DESIGN-V2.md §4.1).
   const subPanel=h('section',{className:F.classes.card+' vpn-panel',attrs:{hidden:true}}), subBody=h('div',{className:'vpn-sub-list'});
@@ -1942,8 +2088,14 @@
   const ruleUploadButton=bind(F.button('',()=>{if(!busy && !readOnly())ruleFileIn.click();}),'text',L('ruleset.upload'));
   ruleUploadButton.dataset.vpnWrite='1';lockWrite(ruleUploadButton);
   const ruleFiles=()=>(ruleArea && Array.isArray(ruleArea.files))?ruleArea.files:[];
+  // Remote sources by file name (DESIGN-V2.md §4.6); the page never sees a URL's query.
+  let ruleSources={}, sourceEditing=null;
   async function loadRuleSets() {
-    if (fileArea('rulesets')) ruleArea=await F.files.list('rulesets');
+    if (fileArea('rulesets')) {
+      const [area,sources]=await Promise.all([F.files.list('rulesets'),F.data.list('ruleset_sources').catch(()=>[])]);
+      ruleArea=area;ruleSources={};
+      (Array.isArray(sources)?sources:(sources && sources.records) || []).forEach(r=>{if(r && r.data && r.data.name)ruleSources[r.data.name]=r.data;});
+    }
     renderRuleSets();renderRuleRules();
   }
   const progressOf=bar => p=>{if(p && p.total)bar.value=Math.min(100,100*p.loaded/p.total);};
@@ -1971,28 +2123,96 @@
   function ruleKindText(name) { const k=M.ruleFile(name);return !k?'—':T(k.kind==='geo'?geoKinds[k.name]:'ruleset.kind.'+k.format); }
   function renderRuleSets() {
     if (!fileArea('rulesets')) {ruleUsage.hidden=true;refill(ruleBody,node('p','vpn-subtle',T('ruleset.unsupported')));F.requestResize();return;}
-    const files=ruleFiles();
+    const files=ruleFiles(), byName=new Map(files.map(f=>[f.name,f]));
     ruleUsage.hidden=false;setMessage(ruleUsage,'ruleset.usage',{count:files.length,max:(ruleArea && ruleArea.max_files) || 0,size:bytes((ruleArea && ruleArea.bytes) || 0)});
-    if (!files.length) {refill(ruleBody,node('p','vpn-subtle',T('ruleset.empty')));F.requestResize();return;}
-    refill(ruleBody,...files.map(f=>{
-      const kind=M.ruleFile(f.name), editable=!!(kind && kind.text && f.bytes<=4*1048576);
+    // A remote rule set shows before its first download too.
+    const names=[...new Set([...files.map(f=>f.name),...Object.keys(ruleSources)])].sort((a,b)=>a.localeCompare(b));
+    if (!names.length) {refill(ruleBody,node('p','vpn-subtle',T('ruleset.empty')));F.requestResize();return;}
+    refill(ruleBody,...names.map(name=>{
+      const f=byName.get(name), s=ruleSources[name], kind=M.ruleFile(name);
+      // A downloaded file is replaced by the next download: no editor for it.
+      const editable=!!(f && !s && kind && kind.text && f.bytes<=4*1048576);
       return h('div',{className:'vpn-sub-card vpn-ruleset-item'},[h('div',{className:'vpn-heading'},[
-        h('div',{className:'vpn-ruleset-name'},[h('strong',{className:F.classes.mono,text:f.name}),node('span','vpn-caption',' · '+ruleKindText(f.name)+' · '+bytes(f.bytes)+' · '),when(Date.parse(f.updated_at) || 0)]),
+        h('div',{className:'vpn-ruleset-name'},[h('strong',{className:F.classes.mono,text:name}),
+          f?node('span','vpn-caption',' · '+ruleKindText(name)+' · '+bytes(f.bytes)+' · '):node('span','vpn-caption',' · '+ruleKindText(name)+' · '+T('ruleset.source.notYet')),
+          f?when(Date.parse(f.updated_at) || 0):null]),
         actions([
-          button(T('ruleset.use'),async()=>openRuleRef(f),true),
+          f?button(T('ruleset.use'),async()=>openRuleRef(f),true):null,
           editable?button(T('ruleset.edit'),async()=>openRuleEditor(f),true):null,
+          s?writeButton(T('ruleset.source.updateNow'),async()=>updateSource(name),true):null,
+          writeButton(T(s?'ruleset.source.edit':'ruleset.source.add'),async()=>openSourceEditor(name),true),
           danger(writeButton(T('list.delete'),async()=>{
-            if(!await F.confirm({title:T('ruleset.delete.title'),message:T('ruleset.delete.message',{name:f.name}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
-            await F.files.remove('rulesets',f.name);say('ruleset.deleted',{name:f.name});await loadRuleSets();
+            if(!await F.confirm({title:T('ruleset.delete.title'),message:T(s?'ruleset.delete.remote':'ruleset.delete.message',{name}),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
+            // The file first: one in use stays, and so does its source.
+            if (f) await F.files.remove('rulesets',name);
+            if (s) await F.action('ruleset_source_delete',{name});
+            say('ruleset.deleted',{name});await loadRuleSets();
           },true))
         ].filter(Boolean))
-      ])]);
+      ]),s?sourceView(s):null]);
     }));
     lockWrites();F.requestResize();
   }
+  const sourceStates={never:['ruleset.source.state.never','off'],ready:['ruleset.source.state.ready','live'],error:['ruleset.source.state.error','error']};
+  // Where a remote rule set comes from, how often, and how its last check went.
+  function sourceView(s) {
+    const state=sourceStates[s.state] || sourceStates.never, fresh=s.last_updated_at && s.last_updated_at===s.last_checked_at;
+    return h('div',{className:'vpn-ruleset-source'},[
+      h('div',{className:'vpn-ruleset-source-line'},[pill(T(state[0]),state[1]),h('span',{className:F.classes.mono+' vpn-ruleset-url',text:s.url_display || ''})]),
+      node('p','vpn-caption',(s.via_exit?T('core.via.exit',{key:s.via_exit}):T('core.via.direct'))+' · '+(s.interval_hours>0?T('ruleset.source.every',{hours:s.interval_hours}):T('ruleset.source.manual'))),
+      h('p',{className:'vpn-caption'},[node('span','',T('ruleset.source.checked')+' '),when(s.last_checked_at),node('span','',' · '+T('ruleset.source.updated')+' '),when(s.last_updated_at)]),
+      fresh && Array.isArray(s.restarted) && s.restarted.length?node('p','vpn-caption',T('ruleset.source.restarted',{keys:s.restarted.join(', ')})):null,
+      s.state==='error' && s.last_error?errorView(errorInfo(s.last_error)):null]);
+  }
+  const sourceBox=h('div',{className:'vpn-sub-card vpn-ruleset-source-editor',attrs:{hidden:true}});
+  const sourceNameIn=bind(h('input',{className:F.classes.input+' '+F.classes.mono,attrs:{type:'text',maxlength:64,autocomplete:'off',spellcheck:'false'}}),'aria-label',L('ruleset.name'));
+  const sourceUrlIn=bind(h('input',{className:F.classes.input+' '+F.classes.mono,attrs:{type:'url',maxlength:2048,autocomplete:'off',spellcheck:'false'}}),'aria-label',L('ruleset.source.url'));
+  const sourceViaIn=bind(h('select',{className:F.classes.input}),'aria-label',L('ruleset.source.via'));
+  const sourceHoursIn=input(L('ruleset.source.interval'),24,'number');sourceHoursIn.min='0';sourceHoursIn.max='168';
+  function closeSourceEditor() { sourceBox.hidden=true;sourceEditing=null;sourceUrlIn.value='';F.requestResize(); }
+  function openSourceEditor(name) {
+    closeRuleEditor();ruleRefBox.hidden=true;
+    const s=name?ruleSources[name]:null;sourceEditing=name || '';
+    sourceNameIn.value=name || '';sourceNameIn.readOnly=!!name;
+    sourceUrlIn.value='';sourceUrlIn.placeholder=s?T('ruleset.source.url.keep',{url:s.url_display}):'https://';
+    // A chosen exit stays listed while it is not applied, so saving keeps it.
+    const exits=appliedExits();if(s && s.via_exit && !exits.includes(s.via_exit))exits.push(s.via_exit);
+    sourceViaIn.replaceChildren(h('option',{attrs:{value:''},text:T('core.via.direct')}),...exits.map(key=>h('option',{attrs:{value:key},text:T('core.via.exit',{key})})));
+    sourceViaIn.value=(s && s.via_exit) || '';sourceHoursIn.value=String(s?s.interval_hours:24);
+    refill(sourceBox,
+      node('h3','vpn-section-title veer-section-title',name?T('ruleset.source.editTitle',{name}):T('ruleset.source.newTitle')),
+      node('p','vpn-subtle',T('ruleset.source.intro')),
+      h('div',{className:'vpn-fields vpn-fields-3'},[
+        field(T('ruleset.name'),sourceNameIn,T('ruleset.source.name.help')),field(T('ruleset.source.via'),sourceViaIn,T('ruleset.source.via.help')),
+        field(T('ruleset.source.interval'),sourceHoursIn,T('ruleset.source.interval.help')),field(T('ruleset.source.url'),sourceUrlIn,T('ruleset.source.url.help'),true)]),
+      actions([writeButton(T('ruleset.source.saveUpdate'),async()=>saveSource(true)),writeButton(T('ruleset.source.save'),async()=>saveSource(false),true),
+        button(T('action.cancel'),async()=>closeSourceEditor(),true),
+        s?danger(writeButton(T('ruleset.source.remove'),async()=>{await F.action('ruleset_source_delete',{name});closeSourceEditor();say('ruleset.source.removed',{name});await loadRuleSets();},true)):null]));
+    sourceBox.hidden=false;lockWrites();F.requestResize();reveal(sourceBox);
+  }
+  async function saveSource(update) {
+    const typed=sourceNameIn.value.trim(), name=sourceEditing || M.fileName(typed);
+    if (!name || !M.ruleFile(name)) throw new Error('[ruleset_unsupported] '+typed);
+    const hours=Number(sourceHoursIn.value);
+    if (sourceHoursIn.value.trim()==='' || !Number.isInteger(hours) || hours<0 || hours>168) throw new Error(T('ruleset.source.interval.invalid'));
+    // A download replaces an uploaded file of the same name.
+    if (!sourceEditing && !ruleSources[name] && !await replaceOK(name)) return;
+    await F.action('ruleset_source_save',{name,url:sourceUrlIn.value.trim(),via_exit:sourceViaIn.value,interval_hours:hours});
+    closeSourceEditor();
+    if (update) await updateSource(name);else {say('ruleset.source.saved',{name});await loadRuleSets();}
+  }
+  // The update runs in the action; its result comes back through the list.
+  async function updateSource(name) {
+    say('ruleset.source.updating',{name});
+    try {await F.action('ruleset_update',{name});}
+    finally {await loadRuleSets().catch(()=>{});}
+    const s=ruleSources[name] || {};
+    if (s.last_updated_at && s.last_updated_at===s.last_checked_at) say((s.restarted || []).length?'ruleset.source.updatedRestart':'ruleset.source.updatedOk',{name,keys:(s.restarted || []).join(', ')});
+    else say('ruleset.source.unchanged',{name});
+  }
   function closeRuleEditor() { ruleEditorBox.hidden=true;ruleEditing=null;ruleTextIn.value='';F.requestResize(); }
   function openRuleEditor(f) {
-    ruleRefBox.hidden=true;ruleEditing=f?f.name:'';
+    ruleRefBox.hidden=true;sourceBox.hidden=true;ruleEditing=f?f.name:'';
     ruleNameIn.value=f?f.name:'';ruleNameIn.readOnly=!!f;ruleTextIn.value='';ruleTextIn.placeholder=f?T('ruleset.loading'):'';
     refill(ruleEditorBox,
       node('h3','vpn-section-title veer-section-title',f?T('ruleset.editTitle',{name:f.name}):T('ruleset.newTitle')),
@@ -2016,7 +2236,7 @@
     catch (_) {const range=document.createRange();range.selectNodeContents(el);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);say('ruleset.copyManual');}
   }
   function openRuleRef(f) {
-    closeRuleEditor();
+    closeRuleEditor();sourceBox.hidden=true;
     const kind=M.ruleFile(f.name), driver=kind?kind.driver:'mihomo', snippet=M.rulesetSnippet(f.name);
     const pre=h('pre',{className:'vpn-snippet '+F.classes.mono,text:snippet});
     refill(ruleRefBox,
@@ -2028,8 +2248,9 @@
     ruleRefBox.hidden=false;F.requestResize();reveal(ruleRefBox);
   }
   rulePanel.append(
-    h('div',{className:'vpn-heading'},[titleRow('h2',L('ruleset.title'),L('ruleset.intro'),' '),actions([ruleUploadButton,writeButton(L('ruleset.new'),async()=>openRuleEditor(null),true),button(L('api.refresh'),loadRuleSets,true)])]),
-    ruleUsage,ruleProgress,ruleFileIn,ruleEditorBox,ruleRefBox,ruleBody
+    h('div',{className:'vpn-heading'},[titleRow('h2',L('ruleset.title'),L('ruleset.intro'),' '),actions([ruleUploadButton,writeButton(L('ruleset.new'),async()=>openRuleEditor(null),true),
+      writeButton(L('ruleset.source.new'),async()=>openSourceEditor(null),true),button(L('api.refresh'),loadRuleSets,true)])]),
+    ruleUsage,ruleProgress,ruleFileIn,ruleEditorBox,ruleRefBox,sourceBox,ruleBody
   );
 
   const outletTab=h('button',{className:'vpn-tab',attrs:{type:'button',role:'tab','aria-selected':'true'}},[bind(document.createTextNode(''),'text',L('tab.outlets')),count]);
@@ -2041,7 +2262,7 @@
     outletPanel.hidden=tab!=='outlets';subPanel.hidden=tab!=='subscriptions';corePanel.hidden=tab!=='cores';steerPanel.hidden=tab!=='steering';rulePanel.hidden=tab!=='rulesets';
     createOutletButton.classList.toggle('secondary',tab!=='outlets' || !editor.hidden);
     outletTab.setAttribute('aria-selected',String(tab==='outlets'));subTab.setAttribute('aria-selected',String(tab==='subscriptions'));coreTab.setAttribute('aria-selected',String(tab==='cores'));steerTab.setAttribute('aria-selected',String(tab==='steering'));ruleTab.setAttribute('aria-selected',String(tab==='rulesets'));
-    if(tab==='cores')refreshCore().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
+    if(tab==='cores')openCores().catch(notifyError);else{++coreSequence;clearTimeout(corePoll);}
     if(tab==='steering')loadSteering().catch(error=>showError(F.errorText(error)));
     if(tab==='subscriptions')loadSubs().catch(error=>showError(F.errorText(error)));
     if(tab==='rulesets')loadRuleSets().catch(error=>showError(F.errorText(error)));
@@ -2064,7 +2285,7 @@
     if(advancedOpen)driverSpecific.querySelector('.vpn-proxy-advanced').open=true;
     if(!nodeNames.length)nodeOptions([],0);
     renderList();
-    if(coreStatus) {const chosen=installed.value;setCoreStatus(coreStatus);installed.value=chosen;}
+    if(coreStatus) {const chosen=installed.value;M.cores.forEach(renderCoreOption);setCoreStatus(coreStatus);installed.value=chosen;}
     // A steering tab shown once keeps its draft; rebuild it hidden or not.
     if(steering && steerBody.firstChild) {renderSteering();renderStats();}
     if(subsList.length) renderSubs();

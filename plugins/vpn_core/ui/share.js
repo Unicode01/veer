@@ -66,6 +66,11 @@
       'ruleCount':'每类分流规则最多 128 条',
       'cidr':'直连网段必须是有效 CIDR',
       'dns':'DNS 服务器请填写 IPv4 地址',
+      'proxyDNS':'代理 DNS 请填写 IPv4 地址，或 https:// 开头的 DoH 地址',
+      'ipv6Mode':'IPv6 选项无效',
+      'ipv6Hijack':'按名单屏蔽 IPv6 需要先开启 DNS 劫持',
+      'dnsEntry':'名单每行填写域名、rule-set:文件名 或 geosite:分类',
+      'xrayOptions':'Xray 不支持 QUIC 屏蔽、节点记忆、IPv6 名单、DNS 分流和 DoH，请改用 Mihomo 或 sing-box',
       'selected':'请选择有效节点',
       'via':'请选择有效的前置节点',
       'viaCount':'最多可设置 {{max}} 个前置节点',
@@ -141,6 +146,11 @@
       'ruleCount':'Each routing rule list allows at most 128 entries',
       'cidr':'Direct CIDRs must be valid CIDRs',
       'dns':'DNS servers must be IPv4 addresses',
+      'proxyDNS':'The proxy DNS must be an IPv4 address or a DoH URL starting with https://',
+      'ipv6Mode':'Invalid IPv6 option',
+      'ipv6Hijack':'Blocking IPv6 by list needs the DNS hijack',
+      'dnsEntry':'Each list line is a domain, rule-set:<file> or geosite:<category>',
+      'xrayOptions':'Xray cannot block QUIC, keep selections, filter IPv6, split DNS or use DoH; use Mihomo or sing-box',
       'selected':'Choose a valid node',
       'via':'Choose a valid front node',
       'viaCount':'At most {{max}} front nodes are allowed',
@@ -332,15 +342,71 @@
     });
   }
   function list(value) {return Array.isArray(value)?value:String(value||'').split(/[,\n]/).map(v=>v.trim()).filter(Boolean);}
+  // A DNS-over-HTTPS server: https://host[:port][/path], no query.
+  function doh(s) {
+    const m=/^https:\/\/([^/]*)(\/.*)?$/.exec(String(s));
+    if(!m || s.length>512)return false;
+    const at=m[1].lastIndexOf(':'), host=at<0?m[1]:m[1].slice(0,at), p=at<0?null:m[1].slice(at+1);
+    let named=false;try {hostname(host);named=true;}catch(_){}
+    return !!host && (ipv4(host) || named) && (p===null || (/^\d+$/.test(p) && Number(p)>=1 && Number(p)<=65535)) && /^[A-Za-z0-9/_.~%-]*$/.test(m[2]||'');
+  }
+  // A domain list entry: rule-set:<file>, geosite:<category> or a domain suffix.
+  function entry(text) {
+    if(text.startsWith('rule-set:')) {
+      const file=text.slice(9);
+      if(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(file) && !file.includes('..') && /\.(mrs|ya?ml|txt|list|srs|json)$/i.test(file))return 'rule-set:'+file;
+      fail(msg('dnsEntry'));
+    }
+    if(text.startsWith('geosite:')) {
+      const category=text.slice(8).toLowerCase();
+      if(/^[a-z0-9_.!@-]{1,64}$/.test(category))return 'geosite:'+category;
+      fail(msg('dnsEntry'));
+    }
+    let host;
+    try {host=hostname(text.replace(/^\.?\*?\.?/,''));}catch(_){fail(msg('dnsEntry'));}
+    if(ip(host))fail(msg('dnsEntry'));
+    return host.toLowerCase();
+  }
+  function entries(value) {
+    const items=list(value);if(items.length>128)fail(msg('ruleCount'));
+    const out=[];items.forEach(v=>{const e=entry(String(v));if(!out.includes(e))out.push(e);});
+    return out;
+  }
+  // Options added after 0.17 appear only when set, so older saved settings read back unchanged.
   function options(raw) {
     raw=raw||{};if(!object(raw))fail(msg('options'));
-    allowed(raw,['direct_cidrs','direct_domains','dns_hijack','bootstrap_dns','proxy_dns']);
+    allowed(raw,['direct_cidrs','direct_domains','dns_hijack','bootstrap_dns','proxy_dns','block_quic','persist_selection','ipv6_mode','ipv6_block','dns_direct','direct_dns','dns_follow_rules']);
     const o={direct_cidrs:list(raw.direct_cidrs),direct_domains:list(raw.direct_domains),dns_hijack:bool(raw.dns_hijack),bootstrap_dns:raw.bootstrap_dns||'223.5.5.5',proxy_dns:raw.proxy_dns||'1.1.1.1'};
     if(o.direct_cidrs.length>128 || o.direct_domains.length>128)fail(msg('ruleCount'));
     o.direct_cidrs.forEach(v=>{const a=String(v).split('/');if(a.length!==2 || !ip(a[0]) || !/^\d+$/.test(a[1]) || Number(a[1])>(a[0].includes(':')?128:32))fail(msg('cidr'));});
     o.direct_domains=o.direct_domains.map(v=>hostname(String(v).replace(/^\.?\*?\.?/,''))).map(v=>v.toLowerCase());
-    if(!ipv4(o.bootstrap_dns) || !ipv4(o.proxy_dns))fail(msg('dns'));
+    if(typeof o.bootstrap_dns!=='string' || !ipv4(o.bootstrap_dns))fail(msg('dns'));
+    if(typeof o.proxy_dns!=='string' || !(ipv4(o.proxy_dns) || doh(o.proxy_dns)))fail(msg('proxyDNS'));
+    ['block_quic','persist_selection','dns_follow_rules'].forEach(k=>{if(bool(raw[k]))o[k]=true;});
+    const mode=raw.ipv6_mode||'';
+    if(mode) {if(mode!=='ipv4_only' && mode!=='block_listed')fail(msg('ipv6Mode'));o.ipv6_mode=mode;}
+    if(mode==='block_listed' && !o.dns_hijack)fail(msg('ipv6Hijack'));
+    // Lists stay while their switch is off, so turning it on again finds them.
+    ['ipv6_block','dns_direct'].forEach(k=>{const l=entries(raw[k]);if(l.length)o[k]=l;});
+    if(o.dns_direct || o.dns_follow_rules) {
+      const direct=raw.direct_dns||o.bootstrap_dns;
+      if(typeof direct!=='string' || !ipv4(direct))fail(msg('dns'));
+      o.direct_dns=direct;
+    }
     return o;
+  }
+  function xrayUnsupported(o) {return ['block_quic','persist_selection','ipv6_mode','ipv6_block','dns_direct','dns_follow_rules'].some(k=>o[k]!==undefined) || doh(o.proxy_dns);}
+  // The sing-box server of the proxy DNS: UDP to an IPv4 address, or DoH
+  // (a host name resolves through the bootstrap server).
+  function singProxyDNS(proxy,detour) {
+    const m=/^https:\/\/([^/]*)(\/.*)?$/.exec(proxy);
+    if(!m)return {type:'udp',tag:'remote',server:proxy,detour};
+    const at=m[1].lastIndexOf(':'), host=at<0?m[1]:m[1].slice(0,at), server={type:'https',tag:'remote',server:host};
+    if(at>=0)server.server_port=Number(m[1].slice(at+1));
+    if(m[2])server.path=m[2];
+    if(!ipv4(host))server.domain_resolver='bootstrap';
+    server.detour=detour;
+    return server;
   }
   // Front hops in dialing order: via[0] is dialed from the uplink and the
   // selected node is reached through the last one.
@@ -362,6 +428,7 @@
     const value={veer_proxy:1,driver,links:source,selected:index};
     if(hops.length)value.via=hops;
     value.options=options(rawOptions);
+    if(driver==='xray' && xrayUnsupported(value.options))fail(msg('xrayOptions'));
     // runtime_query has a 64 KiB response bound, including JSON escaping.
     const summary=JSON.stringify({nodes:nodes.map(n=>({name:n.name,type:n.type})),options:value.options});
     // Go's JSON encoder additionally escapes HTML and line separators.
@@ -489,13 +556,13 @@
     const c={log:{level:'warn'},outbounds:[ch.main,{type:'direct',tag:'direct'},...ch.hops],dns:{servers:[{type:'udp',tag:'bootstrap',server:o.bootstrap_dns}],final:'bootstrap',strategy:'ipv4_only'},route:{default_domain_resolver:'bootstrap',final:'veer-node',rules:[]}};
     if(o.direct_domains.length)c.route.rules.push({action:'sniff',sniffer:['http','tls','quic'],timeout:'300ms'});
     if(o.dns_hijack) {
-      c.dns.servers.push({type:'udp',tag:'remote',server:o.proxy_dns,detour:'veer-node'});c.dns.final='remote';
+      c.dns.servers.push(singProxyDNS(o.proxy_dns,'veer-node'));c.dns.final='remote';
       c.route.rules.push({port:53,action:'hijack-dns'});
     }
     if(o.direct_cidrs.length)c.route.rules.push({ip_cidr:o.direct_cidrs,action:'route',outbound:'direct'});
     if(o.direct_domains.length)c.route.rules.push({domain_suffix:o.direct_domains,action:'route',outbound:'direct'});
     return c;
   }
-  const api={parse,create,metadata,generate,options,MAX_VIA};
+  const api={parse,create,metadata,generate,options,doh,MAX_VIA};
   if(typeof module==='object' && module.exports)module.exports=api;else root.VPNShare=api;
 })(typeof window==='object'?window:globalThis);

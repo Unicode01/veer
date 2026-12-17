@@ -184,7 +184,7 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
     switch (name) {
       case 'health_status': return { result: { items: [{ key: vpnKey, settings: { enabled: true }, state: 'unhealthy', result: { reason: 'http_status', status_code: 503, message: longError, latency_ms: 1234, checked_at: Date.now(), consecutive_failures: 12 } }] } };
       case 'upstream_interfaces': return { result: { items: [{ name: 'pppoe-wan-backup-line-02', kind: 'ppp', up: true, addresses: ['100.64.12.34/32', fullV6] }, { name: 'eth0', kind: 'ether', up: true, addresses: ['192.0.2.9/24'] }] } };
-      case 'core_status': return { result: { driver: payload && payload.driver || 'mihomo', current: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2), previous: 'v1.19.32', versions: [{ version: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2) }, { version: 'v1.19.32' }], installed: true } };
+      case 'core_status': return { result: { driver: payload && payload.driver || 'mihomo', version: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2), previous: 'v1.19.32', versions: [{ version: 'v1.19.33-alpha-' + 'abcdef0123456789'.repeat(2) }, { version: 'v1.19.32' }], installed: true } };
       case 'core_form': return { result: forms[payload.key] || { mode: 'empty' } };
       case 'inspect':
         if (payload.key === 'srv') return { result: { role: 'server', driver: 'wireguard', interface: 'vwgsrv', listen_port: 51820, addresses: records.srv.data.addresses, masquerade: true, endpoint_host: longHost, phase: 'applied', public_key: key32(7),

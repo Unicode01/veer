@@ -29,6 +29,8 @@ pub mod files;
 pub mod health;
 pub mod inbounds;
 pub mod service;
+pub mod rulesrc;
+pub mod tproxy;
 pub mod share;
 pub mod steer;
 pub mod subs;
@@ -704,6 +706,14 @@ impl<'a> Ctx<'a> {
                 return self.sub_apply_to_profile(&payload, read_only);
             }
             "file_verify" => return self.file_verify(&payload),
+            "ruleset_source_save" | "ruleset_source_delete" | "ruleset_update" => {
+                let read_only = js::is_true(g(g(c, "request"), "read_only"));
+                return match id.as_str() {
+                    "ruleset_source_save" => self.ruleset_source_save(&payload, read_only),
+                    "ruleset_source_delete" => self.ruleset_source_delete(&payload, read_only),
+                    _ => self.ruleset_update(&payload, read_only),
+                };
+            }
             _ => {}
         }
         let key = profile_key(g(&payload, "key"))?;
@@ -964,6 +974,7 @@ impl<'a> Ctx<'a> {
         self.sync_steering();
         self.arm_steer_check()?;
         self.arm_subscriptions()?;
+        self.arm_rule_sources()?;
         outcome
     }
 
@@ -1024,6 +1035,9 @@ impl<'a> Ctx<'a> {
         }
         if name == subs::SUB_TIMER {
             return self.sub_tick();
+        }
+        if name == rulesrc::TIMER {
+            return self.rule_sources_tick();
         }
         if name == MAP_TIMER {
             self.check_maps()?;
@@ -1161,7 +1175,7 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER, rulesrc::TIMER] {
             self.host.timer_clear(name)?;
         }
         self.st.expected_maps.clear();

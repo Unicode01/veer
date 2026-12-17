@@ -40,7 +40,7 @@ pub enum RuleFile {
 }
 
 /// A file name the areas accept: `[A-Za-z0-9][A-Za-z0-9._-]*`.
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty() && bytes.len() <= NAME_MAX && bytes[0].is_ascii_alphanumeric() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) && !name.contains("..")
 }
@@ -109,7 +109,7 @@ fn check_core(name: &str, head: &[u8]) -> Option<String> {
 }
 
 /// Why `head` (and `tail`, for a MaxMind database) is not a `kind` file.
-fn check_rule_file(kind: RuleFile, head: &[u8], tail: &[u8]) -> Option<String> {
+pub(crate) fn check_rule_file(kind: RuleFile, head: &[u8], tail: &[u8]) -> Option<String> {
     let invalid = |what: &str| Some(fail("ruleset_invalid", &format!("The file is not {what}")).to_string());
     match kind {
         // Mihomo writes .mrs through zstd.
@@ -319,6 +319,19 @@ fn referenced(config: &str) -> BTreeSet<String> {
         .map(|(at, _)| config[at + prefix.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect::<String>())
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// Whether a core of `driver` started with `config` reads the rule-set
+/// file `name`: the files process_files would copy for it.
+pub fn reads(driver: &str, config: &str, name: &str) -> bool {
+    match rule_file(name) {
+        Some(RuleFile::Geo(canonical)) => {
+            let keyword = GEODATA.iter().find(|(c, _)| *c == canonical).map(|(_, k)| *k).unwrap_or_default();
+            names_file(config, name) || (driver == "mihomo" && config.to_ascii_lowercase().contains(keyword))
+        }
+        Some(kind) => driver_reads(driver, kind) && names_file(config, name),
+        None => false,
+    }
 }
 
 /// The process.start `files` of a core: each uploaded rule set `config`
