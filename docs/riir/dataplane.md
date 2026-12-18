@@ -796,6 +796,15 @@ ahead of the core's priority 10.
 - Hot restart pins each link at
   `<bpffs>/hot-restart/tc/tcx-links/<ifindex>-<parent %x>-<priority>-<handle %x>`
   (`:230-261`), e.g. `7-fffffff2-20-a`.
+- Rust, since 2026-12-18 (`kernel_idle_reply_linux.rs`): an in-place
+  reconcile keeps the positions it does not plan, because connections of
+  the replaced rules may still need them (as in Go). A core reply program
+  among them is detached at the end of that reconcile if no reply entry of
+  any flow bank is keyed on its interface (or on the parent
+  `if_parent_v4` gives it); one that still had connections is tried again
+  at every full maintenance pass, which then rewrites the runtime metadata
+  for a hot restart. Nothing is detached by the reconcile while a flow
+  purge is still owed or flows wait for their rule to return.
 
 ### 4.4 Observation, health, healing
 

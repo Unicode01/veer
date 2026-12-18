@@ -893,6 +893,9 @@ pub struct TcRuntimeState {
     pub attachments: Vec<KernelAttachment>,
     pub prepared_rules: Vec<PreparedKernelRule>,
     pub attachment_rule_sets: KernelAttachmentRuleSets,
+    /// The reply positions of `attachments` no rule plans any more, kept
+    /// while flows may need them (crate::kernel_idle_reply_linux).
+    pub unplanned_replies: BTreeSet<KernelAttachmentKey>,
     pub attachment_mode: KernelTCAttachmentProgramMode,
     pub last_skip_log: BTreeSet<String>,
     pub last_reconcile_mode: String,
@@ -1093,7 +1096,7 @@ fn same_collection(a: &Option<Arc<Collection>>, b: &Option<Arc<Collection>>) -> 
     }
 }
 
-fn coll_map<'a>(coll: &'a Collection, name: &str) -> Option<&'a Map> {
+pub(crate) fn coll_map<'a>(coll: &'a Collection, name: &str) -> Option<&'a Map> {
     coll.maps.get(name)
 }
 
@@ -1246,6 +1249,7 @@ impl LinuxKernelRuleRuntime {
         let mut old_flow_prune_state = st.old_flow_prune_state.clone();
         let mut nat_prune_state = st.nat_prune_state.clone();
         let mut stats_correction = st.stats_correction.clone();
+        let check_replies = run_full && !st.unplanned_replies.is_empty();
         drop(st);
 
         // The refs leave out the IPv6 maps while they are placeholders, so
@@ -1371,6 +1375,14 @@ impl LinuxKernelRuleRuntime {
             }
             None
         };
+        // After the prunes, so a flow that just went needs nothing.
+        let reply_interfaces = if check_replies && maintain_err.is_none() {
+            crate::kernel_idle_reply_linux::kernel_reply_flow_interfaces(&refs)
+                .map_err(|err| log::printf!("kernel dataplane maintenance: check unused reply programs: {err:#}"))
+                .ok()
+        } else {
+            None
+        };
 
         let duration = GoTime::since(&started_at);
         let mut st = self.state.lock();
@@ -1388,6 +1400,9 @@ impl LinuxKernelRuleRuntime {
         st.old_flow_prune_state = old_flow_prune_state;
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
+        if let Some(used) = &reply_interfaces {
+            st.detach_idle_replies_after_maintenance_locked(used);
+        }
         if run_full {
             st.maintenance_state.observe_full(scan_all, full_success, drift_detected);
         }
@@ -2650,6 +2665,7 @@ impl TcRuntimeState {
         delete_stale_attachments(&old_attachments, &new_attachments);
         self.coll = Some(coll.clone());
         self.attachments = new_attachments;
+        self.unplanned_replies.clear();
         self.prepared_rules = clone_prepared_kernel_rules(prepared);
         self.deferred_flows.replace(plan.flow_purge_plan.deferred.clone());
         self.attachment_rule_sets = attachment_rule_sets;
@@ -2912,7 +2928,6 @@ impl TcRuntimeState {
         // An NPTv6 program stays only where a target still needs it.
         let final_attachments = without_unplanned_nptv6(&final_attachments, &new_attachments);
         let detached_attachments = kernel_attachment_delete_count(&old_attachments, &final_attachments);
-        let preserved_attachments = final_attachments.len() as i64 - new_attachments.len() as i64;
 
         attachment_rule_sets.mark_vanished_ready(&mut forward_ready, &mut reply_ready);
         let running_any = mark_running_prepared_rules(prepared, &forward_ready, &reply_ready, results);
@@ -2922,6 +2937,7 @@ impl TcRuntimeState {
 
         let actual_capacities = self.current_map_capacities_locked();
         self.attachments = final_attachments.clone();
+        self.unplanned_replies = crate::kernel_idle_reply_linux::unplanned_reply_positions(&final_attachments, &new_attachments);
         self.prepared_rules = clone_prepared_kernel_rules(prepared);
         self.deferred_flows.replace(flow_purge_plan.deferred.clone());
         self.attachment_rule_sets = attachment_rule_sets.clone();
@@ -2988,12 +3004,14 @@ impl TcRuntimeState {
                 }
             }
         }
+        let idle_replies = self.detach_idle_replies_after_reconcile_locked();
+        let preserved_attachments = self.attachments.len() as i64 - new_attachments.len() as i64;
         if let Some(metrics) = metrics {
             metrics.applied_entries = prepared.len() as i64;
             metrics.upserts = kernel_dual_stack_rule_map_diff_upsert_count(&diff) as i64;
             metrics.deletes = kernel_dual_stack_rule_map_diff_delete_count(&diff) as i64;
             metrics.attaches = created_attachments.len() as i64;
-            metrics.detaches = detached_attachments as i64;
+            metrics.detaches = (detached_attachments + idle_replies) as i64;
             metrics.preserved = preserved_attachments;
             metrics.flow_purge_deleted = flow_purge_deleted;
             metrics.attach_duration = attach_duration;
@@ -3016,7 +3034,7 @@ impl TcRuntimeState {
             kernel_dual_stack_rule_map_diff_upsert_count(&diff),
             kernel_dual_stack_rule_map_diff_delete_count(&diff),
             created_attachments.len(),
-            detached_attachments,
+            detached_attachments + idle_replies,
             preserved_attachments
         ));
         Ok(())
@@ -3172,6 +3190,7 @@ impl TcRuntimeState {
     /// reset.
     fn reset_runtime_bookkeeping_locked(&mut self) {
         self.attachments = Vec::new();
+        self.unplanned_replies.clear();
         self.prepared_rules = Vec::new();
         self.attachment_rule_sets = KernelAttachmentRuleSets::default();
         self.rules_map_capacity = 0;

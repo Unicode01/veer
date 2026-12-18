@@ -259,6 +259,20 @@ fn root_tc_flow_cache_serves_only_matching_packets() {
         }
         let _ = hints.put(&ARRIVAL, &0u32);
 
+        // The reply program passes on what is no reply: a packet whose
+        // connection it does not know, and the other direction of a
+        // full-NAT connection, whose entry it finds under the same key.
+        if !tc.reply {
+            let entry = flows.put(&key, &value);
+            let known = run_program_for_test(reply_prog, &frame);
+            let _ = flows.delete(&key);
+            entry.unwrap_or_else(|err| panic!("{name}: write flow entry again: {err}"));
+            for (what, (ret, out)) in [("in the other direction", known), ("of no connection", run_program_for_test(reply_prog, &frame))] {
+                assert!(ret == TC_ACT_UNSPEC && out == frame, "{name}: packet {what} through the reply program: returned {}, changed {}", ret as i32, out != frame);
+            }
+            assert_eq!(flow_cache_hits_for_test(diag) - before, hits, "{name}: flow cache hits of the reply program");
+        }
+
         if !tc.hit {
             assert_eq!(hits, 0, "{name}: flow cache served a packet its record does not describe (returned {})", ret as i32);
             // The forward dispatcher finds no rule for it and passes it on untouched.
@@ -395,6 +409,12 @@ fn root_tc_flow_cache_v6_serves_only_matching_packets() {
         let before = flow_cache_hits_for_test(diag);
         let (ret, out) = run_program_for_test(prog, &frame);
         let hits = flow_cache_hits_for_test(diag) - before;
+        // As in the IPv4 test: the reply program passes on what is no reply.
+        if !reply {
+            let (ret, out) = run_program_for_test(reply_prog, &frame);
+            assert!(ret == TC_ACT_UNSPEC && out == frame, "{name}: forward packet through the reply program: returned {}, changed {}", ret as i32, out != frame);
+            assert_eq!(flow_cache_hits_for_test(diag) - before, hits, "{name}: flow cache hits of the reply program");
+        }
         let _ = flows.delete(&key);
         if !hit {
             assert_eq!(hits, 0, "{name}: flow cache served a packet its record does not describe (returned {})", ret as i32);

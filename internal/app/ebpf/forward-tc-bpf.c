@@ -7637,7 +7637,16 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	return send_flow_fast_v4(skb, &hop);
 }
 
-/* The reply direction: the reply entry, found the way the dispatcher finds it. */
+/*
+ * The reply direction: the reply entry, found the way the dispatcher finds it.
+ *
+ * On a LAN port that serves port forwards this program also sees everything
+ * the LAN sends out, ahead of the forward program. The lookup then finds the
+ * flow's front entry, since both directions key their entries alike, or
+ * nothing. The full path would look again and end with TC_ACT_UNSPEC, so
+ * such a packet goes on to the forward program from here. While an old bank
+ * drains, a flow missing here may be there: only the full path looks.
+ */
 static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 {
 	const struct tc_flow_cache_state_v4 *state = flow_fast_enabled_v4();
@@ -7662,7 +7671,11 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	key.dst_port = ctx.dst_port;
 	key.proto = ctx.proto;
 	flow = lookup_reply_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &key);
-	if (!flow || !flow_fast_read_begin_v4(flow, &key, state, &read))
+	if (!flow)
+		return tc_flow_old_bank_enabled_v4() ? FORWARD_TC_SLOW_PATH : TC_ACT_UNSPEC;
+	if ((flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) != 0 && !is_fullnat_reply_flow(flow))
+		return TC_ACT_UNSPEC;
+	if (!flow_fast_read_begin_v4(flow, &key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	/* A transparent flow's reply only gets its front address back. */
 	transparent = (flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) == 0;
@@ -7793,7 +7806,7 @@ static __always_inline int try_front_flow_fast_v6(struct __sk_buff *skb)
 	return send_flow_fast_v4(skb, &hop);
 }
 
-/* The reply direction of try_front_flow_fast_v6. */
+/* The IPv6 counterpart of try_reply_flow_fast_v4; every IPv6 flow is full NAT. */
 static __always_inline int try_reply_flow_fast_v6(struct __sk_buff *skb)
 {
 	const struct tc_flow_cache_state_v4 *state = flow_fast_enabled_v4();
@@ -7818,7 +7831,11 @@ static __always_inline int try_reply_flow_fast_v6(struct __sk_buff *skb)
 	key->dst_port = ctx->dst_port;
 	key->proto = ctx->proto;
 	flow = lookup_reply_flow_v6_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, key);
-	if (!flow || !flow_fast_read_begin_v6(flow, key, state, &read))
+	if (!flow)
+		return tc_flow_old_bank_enabled_v6() ? FORWARD_TC_SLOW_PATH : TC_ACT_UNSPEC;
+	if (!is_fullnat_reply_flow_v6(flow))
+		return TC_ACT_UNSPEC;
+	if (!flow_fast_read_begin_v6(flow, key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	if (!is_fullnat_reply_flow_v6(flow) || (flow->flags & FORWARD_FLOW_FLAG_FULL_CONE) != 0)
 		return FORWARD_TC_SLOW_PATH;

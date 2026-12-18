@@ -89,6 +89,8 @@ pub mod kernel_map_abi_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_memory_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_idle_reply_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nptv6_linux;
@@ -267,6 +269,8 @@ pub(crate) mod core_dataplane_test_support;
 /// Root tests of `kernel_ipv6_maps` (the IPv6 maps on demand).
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_ipv6_maps_root_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_idle_reply_root_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_map_growth_root_tests;
 /// The firewall plugin program tests: BPF_PROG_TEST_RUN against
