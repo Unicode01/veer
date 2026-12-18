@@ -325,6 +325,63 @@ pub fn parse_response(msg: &[u8]) -> Option<Response> {
     Some(response)
 }
 
+/// The addresses a client may connect to because of this answer: those of
+/// its A and AAAA records, the hints in its SVCB and HTTPS records, and the
+/// addresses sent along with those.
+pub fn addresses(msg: &[u8], response: &Response) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut add = |bytes: &[u8]| {
+        let address = match bytes.len() {
+            4 => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
+            16 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
+            _ => None,
+        };
+        if let Some(address) = address.filter(|address| !found.contains(address)) {
+            found.push(address);
+        }
+    };
+    let (answers, authorities) = (response.answers as usize, u16_at(msg, 8).unwrap_or(0) as usize);
+    let total = answers + authorities + u16_at(msg, 10).unwrap_or(0) as usize;
+    let mut services = false;
+    let mut pos = response.question_end;
+    for index in 0..total {
+        let Some(record) = read_record(msg, pos) else { break };
+        pos = record.end;
+        // Elsewhere addresses belong to name servers.
+        let wanted = index < answers || (services && index >= answers + authorities);
+        if !wanted || record.class != CLASS_IN {
+            continue;
+        }
+        let data = &msg[record.rdata..record.end];
+        match (record.rtype, data.len()) {
+            (TYPE_A, 4) | (TYPE_AAAA, 16) => add(data),
+            (TYPE_SVCB | TYPE_HTTPS, _) if index < answers => {
+                services = true;
+                service_hints(data, &mut add);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The ipv4hint and ipv6hint addresses of SVCB data (RFC 9460 §7.3).
+fn service_hints(data: &[u8], add: &mut impl FnMut(&[u8])) {
+    const IPV4HINT: u16 = 4;
+    const IPV6HINT: u16 = 6;
+    // The target name after the priority is never compressed.
+    let Some(mut pos) = skip_name(data, 2) else { return };
+    while let (Some(key), Some(len)) = (u16_at(data, pos), u16_at(data, pos + 2)) {
+        let Some(value) = data.get(pos + 4..pos + 4 + len as usize) else { return };
+        match key {
+            IPV4HINT => value.chunks_exact(4).for_each(&mut *add),
+            IPV6HINT => value.chunks_exact(16).for_each(&mut *add),
+            _ => {}
+        }
+        pos += 4 + len as usize;
+    }
+}
+
 /// Two question sections ask the same thing: names equal without regard
 /// to case, type and class equal.
 pub fn same_question(a: &[u8], b: &[u8]) -> bool {
@@ -983,5 +1040,26 @@ mod tests {
         assert_eq!(type_text(TYPE_HTTPS), "HTTPS");
         assert_eq!(type_text(99), "TYPE99");
         assert_eq!(rcode_text(RCODE_NXDOMAIN), "NXDOMAIN");
+    }
+
+    #[test]
+    fn the_addresses_of_an_answer_are_those_a_client_connects_to() {
+        let found = |qtype: u16, sections: [&[Vec<u8>]; 3]| -> Vec<String> {
+            let message = response(&query(1, "cdn.example", qtype, None), RCODE_NOERROR, 0, sections, true);
+            let parsed = parse_response(&message).unwrap();
+            addresses(&message, &parsed).iter().map(|address| address.to_string()).collect()
+        };
+        let a = |last: u8| record(TYPE_A, 60, &[192, 0, 2, last]);
+        let cname = record(TYPE_CNAME, 60, &[1, b'x', 0]);
+        assert_eq!(found(TYPE_A, [&[cname, a(1), a(2), a(1)], &[record(TYPE_NS, 60, &[1, b'n', 0])], &[a(53)]]), ["192.0.2.1", "192.0.2.2"], "not the name server's");
+
+        // Priority 1, target ".", alpn h3, two IPv4 hints, one IPv6 hint.
+        let mut service = vec![0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3', 0, 4, 0, 8, 192, 0, 2, 10, 192, 0, 2, 11, 0, 6, 0, 16];
+        service.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(found(TYPE_HTTPS, [&[record(TYPE_HTTPS, 60, &service)], &[], &[a(12)]]), ["192.0.2.10", "192.0.2.11", "2001:db8::1", "192.0.2.12"]);
+        // Cut off inside a hint: what came before it counts.
+        service.truncate(service.len() - 1);
+        assert_eq!(found(TYPE_SVCB, [&[record(TYPE_SVCB, 60, &service)], &[], &[]]), ["192.0.2.10", "192.0.2.11"]);
+        assert!(found(TYPE_HTTPS, [&[record(TYPE_HTTPS, 60, &[0])], &[], &[]]).is_empty());
     }
 }

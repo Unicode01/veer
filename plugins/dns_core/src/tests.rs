@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 
-use veer_plugin::testing::{FakeHost, Harness};
+use veer_plugin::testing::{FakeHost, Harness, MemoryMap};
 
 use super::*;
 use crate::wire::testing::query;
@@ -490,3 +490,52 @@ fn hardening_validation_utf8_blob_key_overflow_and_read_only() {
 
 #[path = "list_tests.rs"]
 mod list_tests;
+
+/// The service gets vpn_core's maps while a group is marked, and the new
+/// ones when vpn_core says they changed.
+#[test]
+fn a_marked_group_follows_the_maps_vpn_core_shares() {
+    let mut f = fixture();
+    let shared: Arc<Mutex<Option<[MemoryMap; 2]>>> = Arc::new(Mutex::new(None));
+    let maps = shared.clone();
+    f.h.fake.adapter("ebpf.mapOpen", move |args| {
+        assert_eq!((&args[0], &args[2]), (&json!("vpn_steer"), &json!({"plugin": "vpn_core"})));
+        let maps = maps.lock().unwrap();
+        let maps = maps.as_ref().ok_or("ebpf.mapOpen: vpn_core does not share it".to_string())?;
+        Ok(maps[(args[1] == "steer_proxy_v6") as usize].reply())
+    });
+    let state = |f: &mut Fixture| {
+        let reply = f.h.query("status", json!({}));
+        (reply["exits"]["state"].as_str().unwrap().to_string(), reply["stats"]["exits"]["held"].clone())
+    };
+    f.running();
+    assert_eq!(state(&mut f), ("off".into(), Value::Null));
+    assert!(f.h.fake.calls_to("ebpf.mapOpen").is_empty(), "nobody asks for the maps without a marked group");
+
+    f.h.fake.put_record("upstreams", "abroad", json!({"servers": [UNUSED_UPSTREAM], "through_exit": true}), true);
+    f.apply("upstreams").unwrap();
+    assert_eq!(state(&mut f), ("unsupported".into(), Value::Null));
+    assert_eq!(f.status()["groups"][1]["through_exit"], true);
+    assert_eq!(f.status()["state"], "running", "names resolve all the same");
+
+    f.h.fake.set_available_features(&["ebpf.map_share.v1"]);
+    f.apply("upstreams").unwrap();
+    assert_eq!(state(&mut f), ("waiting".into(), Value::Null));
+
+    let pair = || [MemoryMap::new(4, 8, 16), MemoryMap::new(16, 8, 16)];
+    let changed = |f: &mut Fixture, maps: Option<[MemoryMap; 2]>| {
+        *shared.lock().unwrap() = maps;
+        assert_eq!(f.h.emit("plugin.vpn_core.proxy_addresses", json!({"shared": true})).unwrap(), 1);
+    };
+    let first = pair();
+    first[0].open().put(&[192, 0, 2, 1], &u64::MAX.to_ne_bytes()).unwrap();
+    changed(&mut f, Some(first));
+    assert_eq!(state(&mut f), ("active".into(), json!(1)));
+    changed(&mut f, Some(pair()));
+    assert_eq!(state(&mut f), ("active".into(), json!(0)), "other maps");
+    changed(&mut f, None);
+    assert_eq!(state(&mut f), ("waiting".into(), Value::Null));
+
+    f.h.fake.edit_record("upstreams", "abroad", |data| data["through_exit"] = json!("yes"));
+    assert_eq!(f.apply("upstreams").unwrap_err().to_string(), "upstream group abroad: through_exit must be true or false, not \"yes\"");
+}

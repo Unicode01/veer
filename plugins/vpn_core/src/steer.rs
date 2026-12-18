@@ -619,6 +619,7 @@ impl<'a> Ctx<'a> {
             direct = if active { self.direct_sync(&destinations) } else { Ok(false) };
         }
         self.st.steer_active = active;
+        self.proxy_share(active, &destinations);
         let egress: Vec<u64> = exits(&leases, self.ipv6_route).values().map(|e| e.egress_id).collect();
         self.steer_evict(&old, &compiled, &egress)?;
         if next != generation || old != compiled.selectors {

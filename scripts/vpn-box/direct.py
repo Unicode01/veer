@@ -501,7 +501,9 @@ def main():
     sys.exit(bool(failed))
 
 
-if len(sys.argv) > 2 and sys.argv[1] == "far":
+if __name__ != "__main__":
+    pass  # names.py uses the rig
+elif len(sys.argv) > 2 and sys.argv[1] == "far":
     far_side(sys.argv[2])
 elif len(sys.argv) > 2 and sys.argv[1] == "client":
     client(*sys.argv[2:])

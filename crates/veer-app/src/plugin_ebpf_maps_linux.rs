@@ -417,6 +417,7 @@ pub fn open_plugin_map_in_refs(refs: &[LoadedPluginObjectRef], plugin_id: &str, 
         value_size: m.value_size(),
         max_entries: m.max_entries(),
         per_cpu: is_per_cpu(m.map_type()),
+        id: m.info().ok().and_then(|info| info.id()).unwrap_or(0),
     })
 }
 

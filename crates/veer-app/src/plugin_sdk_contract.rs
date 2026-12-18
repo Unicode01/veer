@@ -56,8 +56,11 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// request's `files` of the plugin's file areas; `{work_dir}` in args
 /// names it (`control.exec.work_dir.v1`). 38: the cake option `veer_nat`
 /// of `net.qdisc.replace` and `net.qdisc.list`
-/// (`control.net_qdisc.veer_nat.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 38;
+/// (`control.net_qdisc.veer_nat.v1`). 39: `ebpf.mapShare` and the
+/// `plugin` option of `ebpf.mapOpen`: a plugin's worker reads and writes a
+/// map another plugin shares with it (`ebpf.map_share.v1`); replies of
+/// `ebpf.mapOpen` name the map's kernel `id`.
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 39;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -223,7 +226,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 195);
+        assert_eq!(decoded.control.capabilities.len(), 196);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

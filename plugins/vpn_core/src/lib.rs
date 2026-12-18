@@ -33,6 +33,7 @@ pub mod service;
 mod ipset;
 mod rulesrc;
 pub mod tproxy;
+mod proxy;
 pub mod share;
 pub mod steer;
 pub mod subs;
@@ -90,6 +91,7 @@ struct HostFeatures {
     files: bool,
     dns_resolvers: bool,
     exec_work_dir: bool,
+    map_share: bool,
 }
 
 /// Errors the page can explain start with a stable [code]; the WebUI
@@ -120,6 +122,8 @@ pub struct VpnCore {
     steer_generation: u64,
     /// Whether the steer hook is bound.
     steer_active: bool,
+    /// The proxied-address maps shared with dns_core, by kernel ID.
+    proxy_shared: Option<(u64, u64)>,
     /// The direct table built while a new plan was checked.
     direct_ready: Option<direct::Table>,
     /// Set while a reconcile or repair applies several exits: they sync the
@@ -151,6 +155,7 @@ impl Plugin for VpnCore {
             steer_written: None,
             steer_generation: 0,
             steer_active: false,
+            proxy_shared: None,
             direct_ready: None,
             steer_batch: false,
             default_sources,
@@ -176,6 +181,7 @@ impl Plugin for VpnCore {
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
                 exec_work_dir: has(EXEC_WORK_DIR_FEATURE),
+                map_share: has(proxy::FEATURE),
             };
             self.features = Some(probed);
             probed
@@ -191,6 +197,7 @@ impl Plugin for VpnCore {
             files: f.files,
             dns_resolvers: f.dns_resolvers,
             exec_work_dir: f.exec_work_dir,
+            map_share: f.map_share,
             st: self,
         };
         let c = &msg.ctx;
@@ -247,6 +254,7 @@ pub struct Ctx<'a> {
     files: bool,
     dns_resolvers: bool,
     exec_work_dir: bool,
+    map_share: bool,
     st: &'a mut VpnCore,
 }
 
@@ -1229,6 +1237,8 @@ impl<'a> Ctx<'a> {
         }
         self.st.steer_batch = false;
         self.sync_steering();
+        // The object goes with this instance.
+        self.proxy_share(false, &direct::Direct::default());
         if !failures.is_empty() {
             bail!("VPN cleanup incomplete: {}", failures.join("; "));
         }

@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mio",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "miniz_oxide",
  "serde_json",

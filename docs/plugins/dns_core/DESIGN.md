@@ -104,7 +104,7 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 | 资源 | 内容 |
 |---|---|
 | `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl`、`block_response`（`zero` / `nxdomain`，1b） |
-| `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）；`default` 组回答没被分流的名字 |
+| `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）、`through_exit`（0.3.0，见第 12 节）；`default` 组回答没被分流的名字 |
 | `hosts`（每个名字一条） | `name`、`addresses`、`enabled`；`*.` 开头表示该后缀下的所有名字 |
 | `rules`（1b，每个规则集一条，最多 32 条） | `name`、`enabled`、`action`、`upstream`、`domains`、`url`、`interval_hours`、`interface`，见 10.1 |
 | `list_state`（1b，插件写，每个有订阅的规则集一条，key 相同） | 见 10.6 |
@@ -409,3 +409,46 @@ profile 新增：
 - 空闲唤醒 `auto` 0.60 次/秒，`local` 0.60 次/秒。
 - daemon 的 PSS 是 26–28 MB（上一轮 18–20 MB），多出来的是数据面；启动时的峰值 48 MB。
 - 负载部分 20k qps 的 p99 这一轮是 1.62 ms，比前面各轮（0.9–1.4 ms）高。同一时段把没有数据面的 daemon 和有数据面的 daemon 交替各跑 3 轮负载部分：没有数据面 1.18 / 1.29 / 2.43 ms，有数据面 1.12 / 1.28 / 1.37 ms。差别在测试机当时的底噪之内，和数据面无关。
+
+## 12. 域名走 VPN 出口（0.3.0，与 vpn_core 0.21.0 配合）
+
+vpn_core 的直连规则集按地址放行国内目的地（它的 [DESIGN-V2.md](../vpn_core/DESIGN-V2.md) 4.11）。海外网站用国内地址时会被误放行，只有解析域名的一方分得清。上游组加一个开关 `through_exit`（页面上是“这些域名走 VPN 出口”，`default` 组也能开）：这一组解析出的地址写进 vpn_core 的两张内核表，分流程序据此把它们拉回出口。一般的用法是海外域名的规则集转发到一个海外上游组，给这个组勾上。
+
+### 12.1 写什么，什么时候写
+
+- 服务线程收到上游的回答后、发给任何终端之前写：终端拿到地址时表里已经有了。`wire::addresses` 取回答里的 A、AAAA，HTTPS / SVCB 记录的 `ipv4hint`、`ipv6hint`，以及随 HTTPS / SVCB 附带的地址；授权段的名字服务器地址不取。
+- 有效期是回答的 TTL（按本插件的 TTL 上下限修正后）加 1 小时。上次写的还剩得比 TTL 加半小时多，就不再写：重复查询不产生系统调用。
+- 缓存命中不写。新拿到一张表（vpn_core 刚启用规则集，或重新加载）时，把缓存里属于这些组、还没过期的回答补写一遍，终端手里的地址也就都在表里。
+- 组的开关变了和组的其他改动一样清空缓存。
+
+每项是一次 `bpf` 系统调用，在服务线程上直接执行，不经过宿主：表的描述符由宿主的 `ebpf.mapOpen(…, {plugin: "vpn_core"})` 给出（PLUGIN.md“插件之间共享 map”）。
+
+### 12.2 满了和过期了
+
+`src/exits.rs` 记着自己写过的地址和到期时刻。没有定时器：
+
+- 写新地址时，如果项数到了上次清理后的两倍（最少 4,096），或者离上次清理满 1 小时，就删掉过期的，从最早到期的开始，一次最多 1,024 项（服务线程为此停几毫秒），没删完的留给下一个新地址。分流程序会给在用的项续期，所以删之前先读内核里的值。
+- 内核说表满（32,768 项）时同样删掉最先到期的 1,024 项，不管到没到期。
+- 重启后先读一遍表，接着用里面的项。
+
+### 12.3 没有表的时候
+
+解析照常，只是地址不会被拉回出口。动作 `status` 的 `exits.state` 说明原因，`stats.exits` 是项数、写入数、失败数和最近的错误：
+
+| `exits.state` | 意思 |
+|---|---|
+| `off` | 没有组打开这个开关 |
+| `unsupported` | 宿主没有 `ebpf.map_share.v1`，页面提示升级 |
+| `waiting` | vpn_core 没有共享：没装、没启用，或方案里没有直连规则集。后一种情况下本来就都走出口，不算问题，状态仍是 `running` |
+| `active` | 在写 |
+| `failed` | 打开了却用不了，错误在 `exits.error`，日志里有一条警告 |
+
+dns_core 在应用配置时自己试着打开，之后靠 vpn_core 的事件 `plugin.vpn_core.proxy_addresses` 跟上变化，两者谁先启动都可以。权限新增 `ebpf.map_read`、`ebpf.map_write`（只能用在别的插件共享给它的表上，自己没有 eBPF 对象）和 `plugin.event`。
+
+### 12.4 边界
+
+- 同一个地址上的其他网站在有效期内也走出口。
+- 只对用 dns_core 解析的终端有效；浏览器自带 DoH 时不经过这里。
+- 只影响 vpn_core 分流的设备，别的设备照常直连。
+
+测试机结果见 vpn_core 的 DESIGN-V2.md 4.12。

@@ -39,6 +39,7 @@ mod api;
 mod error;
 mod host;
 mod json;
+mod maps;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -49,6 +50,7 @@ mod harness;
 pub use error::{Context, Error, Result};
 pub use host::{Host, HostBackend, LogLevel};
 pub use json::ValueExt;
+pub use maps::{SharedMap, MAP_FULL};
 pub use serde_json::{json, Map, Value};
 
 use std::ffi::c_void;

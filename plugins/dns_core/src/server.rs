@@ -23,6 +23,7 @@ use veer_plugin::{json, Error, Host, Result, Value};
 
 use crate::cache::{Answer, Cache};
 use crate::config::{Config, Listen, Strategy};
+use crate::exits::Exits;
 use crate::wire::{self, Asker, Edns, Query, Rejected, Response, FLAG_CD, FLAG_TC, HEADER_LEN, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL};
 
 const WAKE: Token = Token(usize::MAX);
@@ -63,6 +64,8 @@ pub enum Control {
     Lookup(Vec<u8>, Reply<Lookup>),
     /// Empty the cache; answers with the number of entries dropped.
     Flush(Reply<usize>),
+    /// Where the addresses of `through_exit` groups go from now on.
+    Exits(Option<Box<Exits>>, Reply<()>),
     /// Panic on the service thread, the way a bug would end it.
     #[cfg(test)]
     Panic,
@@ -408,6 +411,7 @@ struct Server {
     host: Host,
     config: Config,
     cache: Cache,
+    exits: Option<Box<Exits>>,
     listeners: Vec<Listener>,
     udp: HashMap<usize, UdpSocket>,
     tcp: HashMap<usize, TcpListener>,
@@ -522,6 +526,7 @@ impl Server {
             host,
             config: Config::default(),
             cache: Cache::new(0),
+            exits: None,
             listeners: Vec::new(),
             udp: HashMap::new(),
             tcp: HashMap::new(),
@@ -603,6 +608,10 @@ impl Server {
             Control::Configure(config, reply) => reply.send(self.configure(*config, now)),
             Control::Stats(reply) => reply.send(self.stats_json(now)),
             Control::Flush(reply) => reply.send(self.cache.clear()),
+            Control::Exits(exits, reply) => {
+                self.set_exits(exits, now);
+                reply.send(())
+            }
             Control::Lookup(question, reply) => self.lookup(&question, reply, now),
             #[cfg(test)]
             Control::Panic => panic!("told to panic"),
@@ -662,6 +671,18 @@ impl Server {
             error: listener.error.clone(),
         })
         .collect()
+    }
+
+    /// New maps have nothing of the answers given so far, and clients go on
+    /// using those.
+    fn set_exits(&mut self, exits: Option<Box<Exits>>, now: Instant) {
+        self.exits = exits;
+        if let Some(exits) = &mut self.exits {
+            let clock = self.host.monotonic_ns();
+            for (answer, left) in self.cache.answers(now).filter(|(answer, _)| answer.through_exit) {
+                exits.hold(&answer.addresses(), left, clock);
+            }
+        }
     }
 
     /// Opens what is wanted and not open, closes what is open and not
@@ -781,6 +802,7 @@ impl Server {
             .map(|(set, hits)| json!({"key": set.key, "action": set.action.as_str(), "entries": set.entries(), "hits": hits}))
             .collect();
         json!({
+            "exits": self.exits.as_ref().map(|exits| json!({"held": exits.held(), "written": exits.written, "failed": exits.failed, "error": exits.error})),
             "uptime_ms": now.saturating_duration_since(self.started).as_millis() as u64,
             "queries": self.stats.queries,
             "udp": self.stats.udp,
@@ -1329,8 +1351,14 @@ impl Server {
     fn complete(&mut self, mut pending: Pending, message: &[u8], response: &Response, server: usize, now: Instant) {
         self.inflight.remove(&pending.key);
         self.close_exchanges(&mut pending);
-        let answer = Answer::from_response(message, response, &self.config.ttl);
-        let address = self.config.groups.get(pending.group).and_then(|group| group.upstream.servers.get(server)).copied();
+        let mut answer = Answer::from_response(message, response, &self.config.ttl);
+        let upstream = self.config.groups.get(pending.group).map(|group| &group.upstream);
+        let address = upstream.and_then(|upstream| upstream.servers.get(server)).copied();
+        answer.through_exit = upstream.is_some_and(|upstream| upstream.through_exit);
+        if let Some(exits) = self.exits.as_mut().filter(|_| answer.through_exit) {
+            // Before anyone gets the answer and connects.
+            exits.hold(&wire::addresses(message, response), answer.ttl(), self.host.monotonic_ns());
+        }
         let key = std::mem::take(&mut pending.key);
         self.finish(pending, Some(&answer), Source::Upstream, address, now);
         self.cache.insert(&key, answer, now);

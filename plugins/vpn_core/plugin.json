@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -338,6 +338,16 @@
             },
             {
               "name": "steer_bypass_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_proxy_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_proxy_v6",
               "policy": "preserve",
               "schema_version": 1
             },

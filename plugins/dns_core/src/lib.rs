@@ -16,6 +16,7 @@
 
 mod cache;
 mod config;
+mod exits;
 mod hosts;
 mod lists;
 mod rules;
@@ -33,6 +34,7 @@ use veer_plugin::service::ServiceThread;
 use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value};
 
 use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, RuleRecord, Settings};
+use exits::Exits;
 use lists::Finished;
 use rules::{Action, ListTable, RuleSet, Rules, Table};
 use server::{Control, ListenStatus};
@@ -55,6 +57,12 @@ const RESTART_SLOW_MS: u64 = 30_000;
 const LIST_WATCHDOG_MS: u64 = 60_000;
 /// The host's longest timer.
 const TIMER_MAX_MS: u64 = 86_400_000;
+/// vpn_core's maps for the addresses of groups marked `through_exit`
+/// (exits.rs), and what it publishes when they are there, gone or others.
+const EXITS_FEATURE: &str = "ebpf.map_share.v1";
+const EXITS_OWNER: &str = "vpn_core";
+const EXITS_OBJECT: &str = "vpn_steer";
+const EXITS_MAPS: [&str; 2] = ["steer_proxy_v4", "steer_proxy_v6"];
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(7);
 
@@ -74,8 +82,22 @@ struct Job {
     progress_ms: u64,
 }
 
+/// The exit addresses as the page shows them.
+struct ExitState {
+    /// `off`: no group wants them. `unsupported`: the host cannot share
+    /// maps. `waiting`: vpn_core shares none, as it does not run or has no
+    /// direct rule set, so there is nothing to take back. `active`. `failed`.
+    state: &'static str,
+    error: String,
+    /// The kernel IDs of the maps the service has.
+    maps: Option<(u64, u64)>,
+}
+
 pub struct DnsCore {
     service: Option<ServiceThread<Control>>,
+    /// Whether a group is marked `through_exit`.
+    through_exit: bool,
+    exits: ExitState,
     /// The interfaces of the settings in force, for sorting out events.
     interfaces: Vec<String>,
     retry_ms: u64,
@@ -111,6 +133,8 @@ impl Plugin for DnsCore {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
         Ok(DnsCore {
             service: None,
+            through_exit: false,
+            exits: ExitState { state: "off", error: String::new(), maps: None },
             interfaces: Vec::new(),
             retry_ms: RETRY_FIRST_MS,
             restarts: 0,
@@ -192,6 +216,10 @@ impl Plugin for DnsCore {
                 }
                 Ok(Outcome::Done)
             }
+            "onExitMaps" => {
+                self.sync_exits(host);
+                Ok(Outcome::Done)
+            }
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 let id = js::text(g(g(ctx, "action"), "id"));
@@ -237,6 +265,7 @@ fn group_json(group: &Group) -> Value {
         "servers": group.upstream.servers.iter().map(|server| server.to_string()).collect::<Vec<_>>(),
         "strategy": group.upstream.strategy.as_str(),
         "interface": group.upstream.interface,
+        "through_exit": group.upstream.through_exit,
     })
 }
 
@@ -432,12 +461,17 @@ impl DnsCore {
         if self.service.as_ref().is_some_and(|service| !service.is_running()) {
             self.service = None;
         }
+        if self.service.is_none() {
+            self.exits.maps = None;
+        }
         let service = match &self.service {
             Some(service) => service,
             None => self.service.insert(server::start(host)?),
         };
         let listeners = service.request(CONTROL_TIMEOUT, |reply| Control::Configure(Box::new(config), reply))?;
         self.interfaces = settings.listen_interfaces.clone();
+        self.through_exit = groups.iter().any(|group| group.upstream.through_exit);
+        self.sync_exits(host);
 
         let unbound = listeners.iter().any(|listener| !listener.listening());
         if unbound {
@@ -471,6 +505,40 @@ impl DnsCore {
             self.arm_lists_timer(host, &subscriptions(&records, &states))?;
         }
         Ok(())
+    }
+
+    /// Gives the service vpn_core's maps while a group wants them. Names are
+    /// resolved all the same without.
+    fn sync_exits(&mut self, host: &Host) {
+        let Some(service) = self.service.as_ref().filter(|service| service.is_running()) else {
+            return;
+        };
+        let open = |map: &str| host.ebpf_map_open_shared(EXITS_OWNER, EXITS_OBJECT, map);
+        let (mut state, mut error, mut tables) = ("off", String::new(), None);
+        if self.through_exit {
+            let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
+            if !js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(EXITS_FEATURE)) {
+                state = "unsupported";
+            } else {
+                match open(EXITS_MAPS[0]).and_then(|v4| Ok((v4, open(EXITS_MAPS[1])?))) {
+                    Ok(maps) => (state, tables) = ("active", Some(maps)),
+                    Err(err) => (state, error) = ("waiting", err.to_string()),
+                }
+            }
+        }
+        let mut maps = tables.as_ref().map(|(v4, v6)| (v4.id, v6.id));
+        if maps != self.exits.maps {
+            let opened = tables.map(|(v4, v6)| Exits::open(v4, v6, host.monotonic_ns())).transpose();
+            let sent = match opened {
+                Ok(exits) => service.request(CONTROL_TIMEOUT, |reply| Control::Exits(exits.map(Box::new), reply)).map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(err) = sent {
+                host.warn(&format!("the exit addresses cannot be kept: {err}"));
+                (state, error, maps) = ("failed", err, None);
+            }
+        }
+        self.exits = ExitState { state, error, maps };
     }
 
     /// Brings the stored lists in line with the rule sets: the state and
@@ -734,7 +802,8 @@ impl DnsCore {
         // The subscriptions' states ride along, so the page needs no
         // access to `list_state` of its own.
         let lists: veer_plugin::Map<String, Value> = list_states(host)?.into_iter().collect();
-        Ok(Outcome::Value(json!({"status": host.resources_data("status", RECORD_KEY)?, "stats": stats, "lists": lists})))
+        let exits = json!({"state": self.exits.state, "error": self.exits.error});
+        Ok(Outcome::Value(json!({"status": host.resources_data("status", RECORD_KEY)?, "stats": stats, "lists": lists, "exits": exits})))
     }
 
     fn lookup(&self, payload: &Value) -> Result<Outcome> {

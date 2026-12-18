@@ -207,6 +207,8 @@ pub struct PluginControlManagerExt {
     pub events: crate::plugin_control_events::PluginEventBus,
     /// Go `ringMu`, `ringSubscriptions`, `ringPendingBytes`.
     pub rings: crate::plugin_control_ring::PluginRingBus,
+    /// What plugins granted with `ebpf.mapShare`.
+    pub map_shares: crate::plugin_control_map_share::PluginMapShares,
     /// Go `metricMu`, `pluginMetrics`.
     pub metrics: crate::plugin_control_metrics::PluginMetrics,
     /// Go `secretStore` and `secretStoreErr` (the error as its text).
@@ -239,6 +241,7 @@ impl Default for PluginControlManagerExt {
             log_persistence: None,
             events: Default::default(),
             rings: Default::default(),
+            map_shares: Default::default(),
             metrics: Mutex::default(),
             secret_store: Ok(None),
             blob_store: Mutex::new(None),

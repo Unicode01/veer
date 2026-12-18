@@ -201,10 +201,20 @@ Veer 用 inotify 监视插件源目录，目录有变化时最迟约 2 秒后在
 - `timer.local.setTimeout(name, delayMs, payload)`、`timer.local.setInterval(name, delayMs, payload)`、`timer.local.clear(name)`、`timer.local.list()`：需要 `timer` 权限，任何 handler 都能调用（由 worker 执行）。名字只能用字母、数字、`_`、`.`、`-`，最长 64 字节；间隔 10 ms 到 24 小时；payload 不超过 16 KiB；每个实例最多 32 个，同名再设会替换。
 - 到期时 handler 名为 `onLocalTimer`，`ctx.timer` 含 `name`、`kind`（`timeout`/`interval`）、`delay_ms`、`payload`、`fired_at`（Unix 毫秒）和 `local: true`。它与宿主投递的消息在同一个实例线程上串行执行，最长 5 秒；一次唤醒最多执行 8 个到期定时器，然后先处理宿主消息。
 - `onLocalTimer` 里只能调用 worker 自己执行的方法（`worker_methods`）以及 `log.*`、`host.post`；其他方法返回 `VEER_EPERM`。需要宿主的工作用 `host.post(payload)` 交给实例，随后在 `onWake` 里（`ctx.payload`）继续。
-- `ebpf.mapOpen(object, map)`：需要 `ebpf.map_read`，只能在宿主投递的 handler 里调用。宿主把该 map 的描述符随调用结果交给 worker，返回 `{object, map, type, key_size, value_size, max_entries, per_cpu}`；每个实例最多 16 个，同一 map 再打开会替换。此后 `onLocalTimer` 里的 `ebpf.mapGet(object, map, keyHex)`、`ebpf.mapGetPerCPU(...)` 由 worker 直接查询，结果和错误与宿主一致；在其他 handler 里这两个方法仍经宿主。句柄指向打开时的 map：object 重新加载（插件 reconcile、数据面重建）后要重新打开，例如在 `onReconcile` 里。
+- `ebpf.mapOpen(object, map)`：需要 `ebpf.map_read`，只能在宿主投递的 handler 里调用。宿主把该 map 的描述符随调用结果交给 worker，返回 `{object, map, id, type, key_size, value_size, max_entries, per_cpu}`（`id` 是内核里的 map ID，SDK contract 39 起有）；每个实例最多 16 个，同一 map 再打开会替换。此后 `onLocalTimer` 里的 `ebpf.mapGet(object, map, keyHex)`、`ebpf.mapGetPerCPU(...)` 由 worker 直接查询，结果和错误与宿主一致；在其他 handler 里这两个方法仍经宿主。句柄指向打开时的 map：object 重新加载（插件 reconcile、数据面重建）后要重新打开，例如在 `onReconcile` 里。
 - 与 `timer.*` 的区别：worker 定时器不出现在 `timer.list` 里，不进入 handler 的 timer journal（设置和清除立即生效，handler 失败也不撤销），升级时不交接，worker 或实例重启后消失。插件应在 `onReconcile`、`onUpgradeRestore` 或第一次需要时重新设置。`onLocalTimer` 返回 `Outcome::Unhandled` 时该定时器被清除并记一条警告；返回错误只记日志，定时器保留。
 
 Rust SDK 的 `Host` 提供 `timer_local_set_interval`、`timer_local_set_timeout`、`timer_local_clear`、`timer_local_list` 和 `ebpf_map_open`。测试里 `Harness::fire_local_timer(name)` 以 `onLocalTimer` 触发 worker 定时器（期间只放行 worker 方法），`Harness::deliver_posts()` 把 `host.post` 的内容作为 `onWake` 投递，`FakeHost::local_timers()`、`open_maps()` 用于断言。pppoe_client 的 LCP 保活就是这样做的：会话健康、没有记录要写时，保活只在 worker 里发 echo、读隧道计数；echo 失败、要计次或要刷新记录时才交给宿主。
+
+### 插件之间共享 map（`ebpf.mapShare`）
+
+运行时特性 `ebpf.map_share.v1`（SDK contract 39）。一个插件知道的事要进另一个插件的数据面程序，而且必须赶在包之前时用它，例如 dns_core 在回答之前把地址写进 vpn_core 的分流表。旧宿主没有这个特性，插件从 `plugin.host` 的 `available_features` 判断，不要写进 `compatibility.features`。
+
+- `ebpf.mapShare(object, map, {plugins: ["dns_core"]})`：map 的主人调用，需要 `ebpf.map_read` 和 `ebpf.map_write`，只能在主实例里用；名单里的插件从此可以打开这一个 map，读写都行。名单整个替换上一份，给空数组就收回（已经打开的描述符仍然有效）。一个 map 最多给 8 个插件，一个插件最多共享 32 个 map。返回值与 `mapOpen` 相同。授权只在内存里，主人的实例结束就没有了，所以要在 `onReconcile` 里重新共享。
+- `ebpf.mapOpen(object, map, {plugin: "vpn_core"})`：被授权的插件调用，需要 `ebpf.map_read` 和 `ebpf.map_write`。主人没有共享、没有启用或对象没有加载时报错。
+- Rust SDK：`host.ebpf_map_share(object, map, &["dns_core"])`；`host.ebpf_map_open_shared("vpn_core", object, map)` 返回 `SharedMap`，它有自己的描述符，可以交给插件的任何线程，`get` / `put` / `delete` / `keys` 直接是系统调用，不经过宿主。map 满时 `put` 的系统错误是 `MAP_FULL`。测试用 `testing::MemoryMap`。
+- 描述符指向打开时的那个 map。主人的对象重新加载之后可能是另一个 map（`id` 变了），主人应发一个事件让对方重新打开；vpn_core 用的是 `plugin.vpn_core.proxy_addresses`。
+- 两个插件约定好 map 的格式，它就是两者之间的接口：改键或值的含义要换 map 名字。
 
 插件库自己打开的 socket 不经过宿主的 `net_access` 检查；manifest 里的 `net.udp`、`net.tcp` 声明用于让权限摘要如实显示。带服务线程的插件应声明 `"worker": "dedicated"`，这样服务线程不与其他插件共用 worker 进程，宿主热重启时随该 worker 一起重启。独立 worker 在插件仍启用时结束（被杀、崩溃，或因 handler 超时等被宿主停掉）后，宿主不等下一次 handler 调用：约 250 ms 后启动新的 worker 和实例并运行插件的 reconcile，插件在 `onReconcile` 里重新起服务线程（见上文 `control.worker`）。
 

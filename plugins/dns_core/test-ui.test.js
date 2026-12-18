@@ -85,7 +85,7 @@ test('DNS page starts from the plugin defaults when there is no record', () => {
   assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', interval_hours: 24, interface: '' });
   assert.equal(MAX_DOMAINS, 2000);
   assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' });
-  assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '' });
+  assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false });
 });
 
 test('DNS page explains the order strategy and marks a moved-back server', () => {

@@ -134,11 +134,14 @@ pub struct Upstream {
     /// The interface every socket to these servers is bound to; empty
     /// leaves the choice to the routing table.
     pub interface: String,
+    /// The names of this group belong behind a VPN exit: their addresses go
+    /// into vpn_core's steering maps (exits.rs).
+    pub through_exit: bool,
 }
 
 impl Default for Upstream {
     fn default() -> Self {
-        Upstream { servers: Vec::new(), strategy: Strategy::Race, timeout: Duration::from_millis(2000), interface: String::new() }
+        Upstream { servers: Vec::new(), strategy: Strategy::Race, timeout: Duration::from_millis(2000), interface: String::new(), through_exit: false }
     }
 }
 
@@ -198,7 +201,12 @@ impl Upstream {
             "" => String::new(),
             name => iface_name(name, "upstream interface")?,
         };
-        Ok(Upstream { servers, strategy, timeout: Duration::from_millis(uint(data, "timeout_ms", 2000, 200, 5000)?), interface })
+        let through_exit = match g(data, "through_exit") {
+            Value::Null => false,
+            Value::Bool(value) => *value,
+            other => bail!("through_exit must be true or false, not {other}"),
+        };
+        Ok(Upstream { servers, strategy, timeout: Duration::from_millis(uint(data, "timeout_ms", 2000, 200, 5000)?), interface, through_exit })
     }
 }
 

@@ -1513,7 +1513,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   const records = {
     settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: Array.from({ length: 16 }, (_, i) => 'br-guest-vlan' + (10 + i)), port: 53, cache_entries: 200000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' } }],
     upstreams: [{ key: 'default', enabled: true, data: { servers: [v6server(1), v6server(2), '223.5.5.5', '119.29.29.29:53'], strategy: 'order', timeout_ms: 2000, interface: 'pppoe-wan-tele' } }]
-      .concat(Array.from({ length: 6 }, (_, i) => ({ key: i ? 'office-' + i : groupKey, enabled: true, data: { servers: [v6server(10 + i), v6server(20 + i), v6server(30 + i), '10.8.0.' + i], strategy: i % 2 ? 'race' : 'order', timeout_ms: 1500, interface: 'wg-' + longKey.slice(0, 12) } }))),
+      .concat(Array.from({ length: 6 }, (_, i) => ({ key: i ? 'office-' + i : groupKey, enabled: true, data: { servers: [v6server(10 + i), v6server(20 + i), v6server(30 + i), '10.8.0.' + i], strategy: i % 2 ? 'race' : 'order', timeout_ms: 1500, interface: 'wg-' + longKey.slice(0, 12), through_exit: i === 0 } }))),
     rules: Array.from({ length: 12 }, (_, i) => ({ key: 'rules-' + i, enabled: i % 4 !== 3, data: { name: i ? 'Rule set ' + i + ' ' + longNode.slice(0, 30) : longKey + '-' + longKey, action: ['block', 'allow', 'forward'][i % 3], upstream: i % 3 === 2 ? groupKey : undefined, domains: ['ads' + i + '.example', '=' + longHost], url: i % 2 ? longURL : '', interval_hours: 24, interface: '' } })),
     hosts: Array.from({ length: 30 }, (_, i) => ({ key: 'host-' + i, enabled: i % 7 !== 6, data: { name: i ? 'host-' + i + '.lan' : longHost, addresses: i % 2 ? ['192.168.1.' + i] : [v6(i), v6(i + 100), '192.168.1.' + i, fullV6.replace('/128', '')], enabled: i % 7 !== 6 } }))
   };
@@ -1521,7 +1521,8 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   const status = {
     status: { state: 'degraded', listeners: Array.from({ length: 8 }, (_, i) => ({ interface: 'br-guest-vlan' + (10 + i), address: i % 2 ? 'fe80::' + (0x1234 + i).toString(16) + ':5678:9abc:def0%br-guest-vlan' + (10 + i) : v6(50 + i), port: 53, listening: i !== 3, error: i === 3 ? longError : '' })),
       upstreams: [v6server(1)], strategy: 'order', groups: [], rules: 12, hosts: 30, problems: [longError, 'listen interface ' + longKey + ' does not exist'], restarts: 2 },
-    stats: { uptime_ms: 86400000, queries: 123456789, cache_hits: 100000000, cache_misses: 23456789, forwarded: 23456789, coalesced: 41, failed: 3, timeouts: 7, blocked: 987654,
+    exits: { state: 'active', error: '' },
+    stats: { exits: { held: 4321, written: 9876, failed: 2, error: longError }, uptime_ms: 86400000, queries: 123456789, cache_hits: 100000000, cache_misses: 23456789, forwarded: 23456789, coalesced: 41, failed: 3, timeouts: 7, blocked: 987654,
       cache: { entries: 199999, capacity: 200000 },
       groups: [{ key: 'default', strategy: 'order', interface: 'pppoe-wan-tele', upstreams: [v6server(1), v6server(2), '223.5.5.5:53'].map(serverStats) },
         { key: groupKey, strategy: 'order', interface: 'wg-' + longKey.slice(0, 12), upstreams: [v6server(10), v6server(20)].map(serverStats) }],
@@ -1534,7 +1535,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   const { frame, header } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, key, body, payload }) => {
     if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
     if (kind === 'resources') {
-      writes.push({ method, name, key: key || (body && body.key) });
+      writes.push({ method, name, key: key || (body && body.key), data: body && body.data });
       if (method === 'PUT' || method === 'POST') {
         const recordKey = key || body.key;
         records[name] = records[name].filter((record) => record.key !== recordKey).concat([{ key: recordKey, enabled: true, data: body.data }]);
@@ -1601,6 +1602,28 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(servers).toHaveValue(records.upstreams[0].data.servers.join('\n'));
   await expect(upstreams.locator('.dns-title-row .veer-status')).toBeHidden();
 
+  // A group whose names use the VPN exit: marked in the table, set in the
+  // editor, and what became of its addresses is told.
+  const exitLabel = text('这些域名走 VPN 出口', 'These names use the VPN exit');
+  const groupNamed = (name) => groups.locator('tbody tr').filter({ hasText: name }).first();
+  await expect(groupNamed(groupKey).locator('.veer-status')).toHaveText(text('走 VPN 出口', 'VPN exit'));
+  await expect(groupNamed('office-1').locator('.veer-status')).toHaveCount(0);
+  await expect(frame.locator('main')).toContainText('4,321');
+  await expect(frame.locator('main')).toContainText(text('走出口的地址没有登记成功：', 'Addresses for the VPN exit could not be stored: '));
+  await expect(upstreams.getByRole('checkbox', { name: exitLabel, exact: true })).not.toBeChecked();
+  await groupNamed('office-1').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  const groupEditor = groups.locator('.dns-editor');
+  await expectTip(page, frame, groupEditor.locator('.dns-check .veer-tip'), 'VPN Core');
+  await groupEditor.getByRole('checkbox', { name: exitLabel, exact: true }).check();
+  await expectCleanLayout(page, frame, 'dns group editor');
+  await groupEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(groupNamed('office-1').locator('.veer-status')).toHaveText(text('走 VPN 出口', 'VPN exit'));
+  expect(writes.at(-1)).toMatchObject({ name: 'upstreams', key: 'office-1', data: { through_exit: true, strategy: 'race' } });
+  status.exits = { state: 'waiting', error: 'not shared' };
+  delete status.stats.exits;
+  await frame.getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }).click();
+  await expect(frame.locator('main')).toContainText(text('VPN Core 没有在用直连规则集', 'VPN Core uses no direct rule set'));
+
   // Editors open in view; another entry asks before edits go; the same one just shows.
   const hostRow = (name) => hosts.locator('tbody tr').filter({ hasText: name }).first();
   await hostRow('host-29.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
@@ -1653,7 +1676,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(lookup.locator('.dns-lookup-stats')).toContainText(groupKey);
   await expectCleanLayout(page, frame, 'dns after edits and a lookup');
   await page.screenshot({ path: testInfo.outputPath('dns-after.png'), fullPage: true });
-  expect(writes.length).toBe(1);
+  expect(writes.length).toBe(2);
 });
 
 // Status polls rewrite what ticks in place: the row a person is on keeps its

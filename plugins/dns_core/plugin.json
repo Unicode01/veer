@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "kind": "control",
   "stability": "lab",
   "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed lists and split upstream groups, served from the plugin's own worker process.",
@@ -41,12 +41,15 @@
     "worker": "dedicated",
     "permissions": [
       "blob",
+      "ebpf.map_read",
+      "ebpf.map_write",
       "event",
       "net.admin",
       "net.dns",
       "net.http",
       "net.tcp",
       "net.udp",
+      "plugin.event",
       "plugin.register",
       "resource",
       "timer",
@@ -64,6 +67,14 @@
           "link.read",
           "tcp",
           "udp"
+        ]
+      }
+    ],
+    "event_access": [
+      {
+        "plugin": "vpn_core",
+        "topic_prefixes": [
+          "plugin.vpn_core.proxy_addresses"
         ]
       }
     ],
@@ -89,7 +100,7 @@
         },
         {
           "id": "upstreams",
-          "description": "Upstream server groups: servers, race or order, per-server timeout, an optional interface. The group with key default answers everything not sent elsewhere.",
+          "description": "Upstream server groups: servers, race or order, per-server timeout, an optional interface, and through_exit for names that belong behind a VPN exit. The group with key default answers everything not sent elsewhere.",
           "methods": [
             "list",
             "get",
@@ -216,12 +227,18 @@
           "match": "prefix",
           "handler": "onNetEvent",
           "queue_size": 64
+        },
+        {
+          "id": "dns_exit_maps",
+          "topic": "plugin.vpn_core.proxy_addresses",
+          "handler": "onExitMaps",
+          "queue_size": 4
         }
       ],
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "08162b95150c3d2f5b87ada0fba13b2158e0a275fa4e47bbc1df0d6c1a943b31",
+        "sha256": "1ab90e8b3686ee74472a71a7e3d10d3400ad27be42bd987e2a0750032991c075",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

@@ -676,3 +676,62 @@ fn the_manifest_declares_new_flows_steering_preserving_tc_flow_cache() {
     let ui = js::array(&reg["ui"]["actions"]);
     assert!(["steering_get", "steering_apply", "steering_stats"].iter().all(|a| ui.contains(&json!(a))));
 }
+
+/// The maps dns_core fills are shared with it while direct rule sets are in
+/// use, and it is told which maps they are.
+#[test]
+fn the_proxied_addresses_are_shared_with_dns_core() {
+    let mut h = any_fixture("wireguard", Opts { features: Some(vec!["control.files.v1", "ebpf.map_share.v1"]), ..Opts::default() });
+    lan(&h, "br-lan", 50);
+    h.apply();
+    direct_files(&h);
+    let shares = Arc::new(Mutex::new(Vec::new()));
+    let ids = Arc::new(Mutex::new(Ok::<u64, String>(70)));
+    let (seen, id) = (shares.clone(), ids.clone());
+    h.fake().adapter("ebpf.mapShare", move |args| {
+        assert_eq!(args[0], "vpn_steer");
+        let id = id.lock().unwrap().clone()?;
+        seen.lock().unwrap().push(format!("{} {}", js::string(&args[1]), args[2]["plugins"]));
+        Ok(json!({"id": id + (args[1] == "steer_proxy_v6") as u64}))
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let told = events.clone();
+    h.fake().adapter("events.publish", move |args| {
+        assert_eq!(args[0], "plugin.vpn_core.proxy_addresses");
+        told.lock().unwrap().push(args[1].clone());
+        Ok(json!({"matched": 1}))
+    });
+    let take = |list: &Arc<Mutex<Vec<Value>>>| std::mem::take(&mut *list.lock().unwrap());
+    let taken = || std::mem::take(&mut *shares.lock().unwrap());
+
+    // Nothing to take back from the table: nothing is shared.
+    let mut p = plan(json!([{"match": "mac", "value": MAC, "exit": "default"}]));
+    h.steer_apply(p.clone());
+    assert!(taken().is_empty() && take(&events).is_empty());
+
+    p["bypass_sets"] = json!([{"file": "cn.txt"}]);
+    h.steer_apply(p.clone());
+    assert_eq!(taken(), ["steer_proxy_v4 [\"dns_core\"]", "steer_proxy_v6 [\"dns_core\"]"]);
+    assert_eq!(take(&events), [json!({"shared": true, "v4": 70, "v6": 71})]);
+    // The same maps are no news; others are.
+    h.steer_apply(p.clone());
+    assert!(take(&events).is_empty());
+    *ids.lock().unwrap() = Ok(80);
+    h.steer_apply(p.clone());
+    assert_eq!(take(&events), [json!({"shared": true, "v4": 80, "v6": 81})]);
+
+    // A refusal leaves the steering applied and is tried again.
+    *ids.lock().unwrap() = Err("ebpf.mapShare: no".into());
+    assert_eq!(h.steer_apply(p.clone())["direct"]["v4"], 3);
+    *ids.lock().unwrap() = Ok(90);
+    h.steer_apply(p.clone());
+    assert_eq!(take(&events), [json!({"shared": true, "v4": 90, "v6": 91})]);
+
+    taken();
+    p["bypass_sets"] = json!([]);
+    h.steer_apply(p.clone());
+    assert_eq!(taken(), ["steer_proxy_v4 []", "steer_proxy_v6 []"]);
+    assert_eq!(take(&events), [json!({"shared": false, "v4": 0, "v6": 0})]);
+    h.steer_apply(p);
+    assert!(taken().is_empty());
+}

@@ -319,6 +319,7 @@ impl PluginControlHost {
             ("ringStats", Self::ebpf_ring_stats),
             ("monotonicMs", Self::ebpf_monotonic_ms),
             ("mapOpen", Self::ebpf_map_open),
+            ("mapShare", Self::ebpf_map_share),
         ])?;
         let hooks = object(&[("attach", Self::hook_attach)])?;
         let ui = object(&[("register", Self::ui_register)])?;

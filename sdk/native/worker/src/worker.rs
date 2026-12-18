@@ -445,15 +445,25 @@ unsafe extern "C" fn host_call(ctx: *mut c_void, method: veer_slice, arguments: 
         match incoming.kind {
             frame::CALL_REPLY if incoming.reference == call_id => {
                 // Only the reply of ebpf.mapOpen carries a descriptor.
+                // Dispatch thread only, so nothing closes it before the
+                // plugin has the reply.
                 if name == "ebpf.mapOpen" && incoming.status == VEER_OK {
                     let Some(fd) = channel.reader.fds.pop_front() else {
                         fill(reply, b"ebpf.mapOpen: the host passed no map descriptor");
                         return VEER_ERROR;
                     };
                     let fd = OwnedFd::from_raw_fd(fd);
-                    if let Err(message) = ctx.local.register_map(arguments.as_bytes(), &incoming.payload, fd) {
-                        fill(reply, message.as_bytes());
-                        return VEER_ERROR;
+                    match ctx.local.register_map(arguments.as_bytes(), &incoming.payload, fd) {
+                        Ok(None) => {}
+                        Ok(Some(payload)) => {
+                            channel.reader.trim_fds(MAX_QUEUED_FDS);
+                            let status = fill(reply, &payload);
+                            return if status != VEER_OK { status } else { incoming.status };
+                        }
+                        Err(message) => {
+                            fill(reply, message.as_bytes());
+                            return VEER_ERROR;
+                        }
                     }
                 }
                 channel.reader.trim_fds(MAX_QUEUED_FDS);

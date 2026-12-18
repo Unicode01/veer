@@ -68,6 +68,7 @@
     "files.stat",
     "files.read",
     "files.put",
-    "files.delete"
+    "files.delete",
+    "ebpf.mapShare"
   ]
 }

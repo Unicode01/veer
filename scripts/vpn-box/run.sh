@@ -7,19 +7,23 @@
 #           direct table: what they decide, updates, hot and cold restarts,
 #           the table's limit, what a packet costs
 #           (docs/plugins/vpn_core/DESIGN-V2.md 4.11); about 2 minutes
+#   names   names.py: names resolved by DNS Core that use the exit although
+#           their addresses are in a direct rule set, through restarts of
+#           the plugins and the daemon (4.12); about 2 minutes
 #
 # Staged next to this file:
 #
-#   direct.py          this directory's files
+#   direct.py names.py this directory's files
 #   netns_wrap.sh      crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer               the daemon (static musl build, with its eBPF objects:
 #                      VEER_EBPF_OBJECT_DIR at build time)
 #   plugins/wan_core/  plugin.json, ui/, lib/<host triple>/
 #   plugins/vpn_core/  the same and its eBPF objects (build.sh)
+#   plugins/dns_core/  as wan_core; for names only
 #
 # The machine needs python3, wg, bpftool and the wireguard module.
 #
-# usage: run.sh [direct]
+# usage: run.sh [direct|names]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -27,9 +31,9 @@ D=$(cd "$(dirname "$0")" && pwd)
 cd "$D" || exit 1
 RUN=${1:-direct}
 case $RUN in
-direct) ;;
+direct | names) ;;
 *)
-	echo "usage: run.sh [direct]"
+	echo "usage: run.sh [direct|names]"
 	exit 2
 	;;
 esac

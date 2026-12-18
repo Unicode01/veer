@@ -12,7 +12,7 @@ use std::net::{IpAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream,
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use veer_plugin::testing::MockHost;
+use veer_plugin::testing::{MemoryMap, MockHost};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -144,7 +144,7 @@ fn config(servers: &[SocketAddr]) -> Config {
         listen: vec![loopback()],
         cache_entries: 100,
         local_ttl: 60,
-        groups: vec![Group { key: "default".into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), interface: String::new() } }],
+        groups: vec![Group { key: "default".into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }],
         query_deadline: Duration::from_secs(3),
         ..Config::default()
     }
@@ -746,7 +746,7 @@ fn rule_set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSe
 }
 
 fn group(key: &str, servers: &[SocketAddr]) -> Group {
-    Group { key: key.into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), interface: String::new() } }
+    Group { key: key.into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }
 }
 
 /// `default` asks `main`; names under `corp.example` go to `office`, which
@@ -868,4 +868,55 @@ fn a_group_bound_to_a_missing_interface_fails_its_queries() {
         assert_eq!(addresses(&answer), ["10.8.0.1"]);
     }
     assert_eq!(addresses(&dns.ask(&query(2, "example.org", TYPE_A, None))), ["192.0.2.1"], "other groups are not affected");
+}
+
+// ---- exit addresses -----------------------------------------------------
+
+/// What maps hold, as addresses.
+fn held(map: &MemoryMap) -> Vec<String> {
+    let entries = map.entries.lock().unwrap();
+    let keys = entries.keys().map(|key| match <[u8; 4]>::try_from(key.as_slice()) {
+        Ok(v4) => IpAddr::from(v4).to_string(),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(key.as_slice()).unwrap()).to_string(),
+    });
+    keys.collect()
+}
+
+#[test]
+fn the_addresses_of_an_exit_group_are_in_the_maps_before_the_answer_goes_out() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let abroad = FakeUpstream::udp(|query, _| match parse_query(query).unwrap().qtype {
+        TYPE_AAAA => vec![response(query, RCODE_NOERROR, 0, [&[record(TYPE_AAAA, 300, &"2001:db8::7".parse::<Ipv6Addr>().unwrap().octets())], &[], &[]], false)],
+        _ => vec![a_response(query, 300, &[[198, 51, 100, 7], [198, 51, 100, 8]])],
+    });
+    let mut config = split_config(main.address, abroad.address);
+    config.groups[1].upstream.through_exit = true;
+    let dns = serve(config.clone());
+    let (v4, v6) = (MemoryMap::new(4, 8, 64), MemoryMap::new(16, 8, 64));
+    let set = |exits: Option<Box<Exits>>| dns.service.request(WAIT, |reply| Control::Exits(exits, reply)).unwrap();
+
+    // Without maps names resolve all the same.
+    assert_eq!(dns.ask(&query(1, "git.corp.example", TYPE_A, None)).len(), dns.ask(&query(2, "git.corp.example", TYPE_A, None)).len());
+    assert_eq!(dns.stats()["exits"], Value::Null);
+    dns.ask(&query(3, "example.org", TYPE_A, None));
+
+    // Answers given before the maps came are in them as well.
+    set(Some(Box::new(Exits::open(v4.open(), v6.open(), 0).unwrap())));
+    assert_eq!(held(&v4), ["198.51.100.7", "198.51.100.8"]);
+    v4.entries.lock().unwrap().clear();
+
+    // Only an answer from upstream is written, not one from the cache; and
+    // nothing of the other group.
+    dns.ask(&query(4, "git.corp.example", TYPE_A, None));
+    dns.ask(&query(5, "www.example.org", TYPE_A, None));
+    assert!(held(&v4).is_empty() && held(&v6).is_empty());
+    dns.ask(&query(6, "corp.example", TYPE_AAAA, None));
+    assert_eq!(held(&v6), ["2001:db8::7"]);
+    assert_eq!(dns.stats()["exits"], json!({"held": 3, "written": 3, "failed": 0, "error": ""}));
+
+    // A group that stops being one: its names are asked for again.
+    set(None);
+    config.groups[1].upstream.through_exit = false;
+    dns.configure(config);
+    assert_eq!(dns.stats()["cache"]["entries"], 0);
 }

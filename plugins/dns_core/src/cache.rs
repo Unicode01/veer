@@ -9,6 +9,7 @@
 //! is asked for, and a full cache drops what was used longest ago.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,6 +46,8 @@ pub struct Answer {
     has_opt: bool,
     /// Seconds this answer may be served from the cache; zero means never.
     ttl: u32,
+    /// From a group whose names belong behind a VPN exit.
+    pub through_exit: bool,
 }
 
 impl Answer {
@@ -86,7 +89,7 @@ impl Answer {
             None if positive => shortest,
             None => 0,
         };
-        Answer { bytes, ttl_offsets: response.ttl_offsets.clone(), flags: response.flags, has_opt, ttl }
+        Answer { bytes, ttl_offsets: response.ttl_offsets.clone(), flags: response.flags, has_opt, ttl, through_exit: false }
     }
 
     #[cfg(test)]
@@ -95,9 +98,13 @@ impl Answer {
     }
 
     /// Seconds this answer may be served from the cache.
-    #[cfg(test)]
     pub fn ttl(&self) -> u32 {
         self.ttl
+    }
+
+    /// The addresses in it ([`wire::addresses`]).
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        wire::parse_response(&self.bytes).map(|response| wire::addresses(&self.bytes, &response)).unwrap_or_default()
     }
 
     pub fn cacheable(&self) -> bool {
@@ -204,6 +211,14 @@ impl Cache {
             self.link_newest(at);
         }
         self.slots[at].as_ref().map(|slot| (&slot.answer, age as u32))
+    }
+
+    /// The answers that still hold, each with the seconds it has left.
+    pub fn answers(&self, now: Instant) -> impl Iterator<Item = (&Answer, u32)> {
+        self.slots.iter().flatten().filter_map(move |slot| {
+            let left = (slot.answer.ttl as u64).saturating_sub(now.saturating_duration_since(slot.stored).as_secs());
+            (left > 0).then_some((&slot.answer, left as u32))
+        })
     }
 
     pub fn insert(&mut self, key: &[u8], answer: Answer, now: Instant) {

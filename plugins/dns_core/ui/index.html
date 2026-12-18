@@ -173,6 +173,13 @@
           'value.nxdomain': 'nxdomain（名字不存在）',
           'field.upstreamInterface': '出口接口（可空）',
           'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。',
+          'field.throughExit': '这些域名走 VPN 出口',
+          'help.throughExit': 'VPN Core 的直连规则集按地址放行，而境外网站有时也用国内的地址。勾选后，这一组解析出的地址不再直连，分流的设备访问它们时走出口。地址在 TTL 到期后再保留 1 小时，一直有连接就继续保留；同一地址上的其他网站在此期间也走出口。',
+          'value.throughExit': '走 VPN 出口',
+          'exits.waiting': 'VPN Core 没有在用直连规则集，不需要登记走出口的地址。',
+          'exits.unsupported': '当前 Veer 版本不能登记走出口的地址：这些域名用到国内地址时仍会直连。升级 Veer 后生效。',
+          'exits.failed': '走出口的地址没有登记成功：{{error}}',
+          'total.exitAddresses': '走出口的地址',
           'groups.title': '其他上游组',
           'groups.desc': '分流规则集把指定的域名交给这里的组，其余查询仍走上面的 default 组。',
           'groups.new': '添加上游组',
@@ -374,6 +381,13 @@
           'value.nxdomain': 'nxdomain (no such name)',
           'field.upstreamInterface': 'Interface (optional)',
           'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail.',
+          'field.throughExit': 'These names use the VPN exit',
+          'help.throughExit': 'VPN Core\'s direct rule sets go by address, and sites abroad sometimes use addresses inside the country. With this on, the addresses this group resolves are no longer reached directly: steered devices go through their exit. An address stays for an hour after its TTL, and longer while it is in use; other sites on the same address use the exit meanwhile.',
+          'value.throughExit': 'VPN exit',
+          'exits.waiting': 'VPN Core uses no direct rule set, so there is nothing to send back through an exit.',
+          'exits.unsupported': 'This Veer version cannot send single addresses back through an exit: these names still go direct when they use an address inside the country. Upgrade Veer to use it.',
+          'exits.failed': 'Addresses for the VPN exit could not be stored: {{error}}',
+          'total.exitAddresses': 'Exit Addresses',
           'groups.title': 'Other Upstream Groups',
           'groups.desc': 'Forward rule sets send their domains to these groups; every other query still goes to the default group above.',
           'groups.new': 'New Upstream Group',
@@ -458,7 +472,7 @@
       // (plugins/dns_core/src/config.rs).
       const RECORD_KEY = 'default';
       const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' };
-      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '' };
+      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false };
       const RULE_DEFAULTS = { action: 'block', domains: [], url: '', interval_hours: 24, interface: '' };
       const MAX_DOMAINS = 2000;
       const LOOKUP_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'PTR', 'HTTPS'];
@@ -539,9 +553,10 @@
           control
         ]);
       }
-      function checkField(labelKey, control, extraClass) {
+      function checkField(labelKey, control, extraClass, helpKey) {
         return F.h('div', { className: F.classes.field + ' dns-check' + (extraClass ? ' ' + extraClass : '') }, [
-          F.h('label', null, [control, textNode('span', null, labelKey)])
+          F.h('label', null, [control, textNode('span', null, labelKey)]),
+          helpKey ? tip(helpKey) : null
         ]);
       }
       // A card's title with its explanation behind a "?", and an "Unsaved"
@@ -687,6 +702,8 @@
       const strategySelect = select(['race', 'order']);
       const blockResponseSelect = select(['zero', 'nxdomain']);
       const upstreamInterfaceInput = mono(input('', 'wg0'));
+      const upstreamExitInput = checkbox(false);
+      const groupExitInput = checkbox(false);
       const groupKeyInput = mono(input('', 'office'));
       const groupServersInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '3', placeholder: '10.8.0.1\n10.8.0.2:53' } }));
       const groupStrategySelect = select(['race', 'order']);
@@ -754,7 +771,8 @@
           field('field.upstreamInterface', groupInterfaceInput, '', 'hint.interface'),
           field('field.strategy', groupStrategySelect, '', ['hint.race', 'hint.order']),
           field('field.timeout', numberInputs.group_timeout_ms, '', 'hint.timeout'),
-          field('field.servers', groupServersInput, 'dns-full')
+          field('field.servers', groupServersInput, 'dns-full'),
+          checkField('field.throughExit', groupExitInput, 'dns-full', 'help.throughExit')
         ]),
         groupErrorBody,
         F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [groupCancelButton, groupSaveButton])
@@ -874,6 +892,7 @@
         strategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.timeout_ms.value = String(data.timeout_ms);
         upstreamInterfaceInput.value = String(data.interface || '');
+        upstreamExitInput.checked = data.through_exit === true;
       }
       // A number field: its default when empty, an error outside its range.
       function wholeNumber(name) {
@@ -945,7 +964,8 @@
             servers,
             strategy: strategySelect.value === 'order' ? 'order' : 'race',
             timeout_ms: wholeNumber('timeout_ms'),
-            interface: upstreamInterfaceInput.value.trim()
+            interface: upstreamInterfaceInput.value.trim(),
+            through_exit: upstreamExitInput.checked
           });
         } catch (e) {
           notifyError(e);
@@ -1137,6 +1157,7 @@
         groupStrategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.group_timeout_ms.value = String(data.timeout_ms);
         groupInterfaceInput.value = String(data.interface || '');
+        groupExitInput.checked = data.through_exit === true;
         setDirty('group', false);
         renderGroupEditor();
         reveal(groupEditor, record ? groupServersInput : groupKeyInput);
@@ -1177,7 +1198,8 @@
           servers,
           strategy: groupStrategySelect.value === 'order' ? 'order' : 'race',
           timeout_ms: timeout,
-          interface: groupInterfaceInput.value.trim()
+          interface: groupInterfaceInput.value.trim(),
+          through_exit: groupExitInput.checked
         });
         setBusy(groupSaveButton, true, T('status.saving'));
         setStatus('status.saving');
@@ -1243,7 +1265,9 @@
           sorted.map(function (record) {
             const data = groupData(record);
             return [
-              mono(F.h('span', { text: record.key })),
+              data.through_exit === true
+                ? F.h('span', { className: 'dns-server' }, [mono(F.h('span', { text: record.key })), pill(T('value.throughExit'), 'off')])
+                : mono(F.h('span', { text: record.key })),
               mono(F.h('span', { text: Array.isArray(data.servers) ? data.servers.join(', ') : '' })),
               T('value.' + (data.strategy === 'order' ? 'order' : 'race')),
               mono(F.h('span', { text: String(data.interface || '—') })),
@@ -1479,6 +1503,7 @@
       // ---- status -------------------------------------------------------
 
       function statusRecord() { return view && view.status && typeof view.status === 'object' ? view.status : null; }
+      function exitsRecord() { return view && view.exits && typeof view.exits === 'object' ? view.exits : {}; }
       function statsRecord() { return view && view.stats && typeof view.stats === 'object' ? view.stats : null; }
       async function loadStatus() {
         if (statusInFlight) return;
@@ -1572,7 +1597,12 @@
           stat('total.coalesced', count(stats.coalesced)),
           stat('total.failed', count(stats.failed)),
           stat('total.timeouts', count(stats.timeouts))
-        ]));
+        ].concat(stats.exits ? [stat('total.exitAddresses', count(stats.exits.held))] : [])));
+        const exits = exitsRecord();
+        const exitError = exits.state === 'failed' ? exits.error : (stats.exits ? stats.exits.error : '');
+        if (exits.state === 'waiting') statsBody.appendChild(empty(T('exits.waiting')));
+        if (exits.state === 'unsupported') statsBody.appendChild(note(T('exits.unsupported')));
+        if (exitError) statsBody.appendChild(note(T('exits.failed', { error: exitError }), true));
         // Every group's servers, the default group first; a server that
         // reports without groups has the default group only.
         const groups = Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }];
@@ -1709,9 +1739,9 @@
         if (event.key === 'Enter') lookup();
       });
       trackDirty('settings', [enabledInput, interfacesInput, numberInputs.port, numberInputs.cache_entries, numberInputs.min_ttl, numberInputs.max_ttl, numberInputs.negative_max_ttl, numberInputs.local_ttl, blockResponseSelect]);
-      trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput]);
+      trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput, upstreamExitInput]);
       trackDirty('host', [hostNameInput, hostAddressesInput, hostEnabledInput]);
-      trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput]);
+      trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput, groupExitInput]);
       trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleDomainsInput, ruleUrlInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput]);
 
       const page = F.h('main', { className: F.classes.page + ' dns-page' }, [
@@ -1745,7 +1775,8 @@
               F.h('div', { className: F.classes.stack + ' dns-wide dns-top' }, [
                 field('field.strategy', strategySelect, '', ['hint.race', 'hint.order']),
                 field('field.timeout', numberInputs.timeout_ms, '', 'hint.timeout'),
-                field('field.upstreamInterface', upstreamInterfaceInput, '', 'hint.interface')
+                field('field.upstreamInterface', upstreamInterfaceInput, '', 'hint.interface'),
+                checkField('field.throughExit', upstreamExitInput, '', 'help.throughExit')
               ])
             ]),
             F.h('div', { className: F.classes.toolbar }, [saveUpstreamsButton])

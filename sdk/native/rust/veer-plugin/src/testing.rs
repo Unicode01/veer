@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::host::{Host, HostBackend, LogLevel};
 
 pub use crate::harness::{Adapter, FakeHost, Harness};
+pub use crate::maps::testing::MemoryMap;
 
 type Handler = Box<dyn FnMut(&Value) -> Result<Value, String> + Send>;
 type Fallback = Box<dyn FnMut(&str, &Value) -> Result<Value, String> + Send>;

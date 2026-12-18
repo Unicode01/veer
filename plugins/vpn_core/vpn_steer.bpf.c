@@ -21,7 +21,8 @@
  * only frames addressed to the router are steered there, never those the
  * bridge switches between two LAN devices.
  *
- * The control plane writes every map. Empty maps steer nothing. Every map is
+ * The control plane writes every map but steer_proxy_v4 and steer_proxy_v6,
+ * which dns_core fills (src/proxy.rs). Empty maps steer nothing. Every map is
  * kept over a reload of the object and a hot restart of the daemon, so steered
  * clients never leave by the default uplink in between.
  */
@@ -40,6 +41,12 @@
 #define STEER_F_BLOCK_V6 0x2
 #define STEER_F_ROUTE_V6 0x4
 #define STEER_EGRESS_BLACKHOLE 64999u
+/* The value of a direct prefix that came from a rule set. */
+#define STEER_BYPASS_SET 2u
+/* A proxied address in use stays at least this long. */
+#define STEER_PROXY_KEEP_NS (3600ULL * 1000000000ULL)
+
+static __u64 (*steer_ktime_get_ns)(void) = (void *)5;
 
 struct steer_choice {
 	__u32 egress_id;
@@ -126,6 +133,25 @@ struct bpf_map_def SEC("maps") steer_bypass_v6 = {
 	.map_flags = BPF_F_NO_PREALLOC,
 };
 
+/* Addresses that belong behind the exit although a direct rule set holds them:
+ * a domain outside the country on an address inside it. dns_core writes them
+ * before it answers the client, with the CLOCK_MONOTONIC time they end. */
+struct bpf_map_def SEC("maps") steer_proxy_v4 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = 4,
+	.value_size = sizeof(__u64),
+	.max_entries = 32768,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+struct bpf_map_def SEC("maps") steer_proxy_v6 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = 16,
+	.value_size = sizeof(__u64),
+	.max_entries = 32768,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
 /* Entry 0: the generation the control plane last wrote. An object reloaded
  * without its maps reads 0, which tells the control plane to write them again.
  * Entry 1: a fingerprint of what the direct tables were built from. */
@@ -161,6 +187,28 @@ static __always_inline struct steer_choice *steer_by_mac(const struct veer_l2_in
 	return veer_bpf_map_lookup_elem(&steer_macs, &key);
 }
 
+/* Whether a direct prefix keeps the destination off the exit: always when it
+ * is one of the plan's own, and not for a proxied address when it came from a
+ * rule set. */
+static __always_inline int steer_bypassed(const __u32 *origin, void *proxied, const void *addr)
+{
+	__u64 *until, now;
+
+	if (!origin)
+		return 0;
+	if (*origin != STEER_BYPASS_SET)
+		return 1;
+	until = veer_bpf_map_lookup_elem(proxied, addr);
+	if (!until)
+		return 1;
+	now = steer_ktime_get_ns();
+	if (*until <= now)
+		return 1;
+	if (*until - now < STEER_PROXY_KEEP_NS / 2)
+		*until = now + STEER_PROXY_KEEP_NS;
+	return 0;
+}
+
 static __always_inline void steer_v4(struct __sk_buff *skb, const struct veer_packet *pkt, const struct veer_l2_info *l2)
 {
 	struct steer_v4_key key = {};
@@ -183,7 +231,7 @@ static __always_inline void steer_v4(struct __sk_buff *skb, const struct veer_pa
 		return;
 	key.prefixlen = 32;
 	__builtin_memcpy(key.addr, &ip->daddr, 4);
-	if (veer_bpf_map_lookup_elem(&steer_bypass_v4, &key))
+	if (steer_bypassed(veer_bpf_map_lookup_elem(&steer_bypass_v4, &key), &steer_proxy_v4, key.addr))
 		return;
 	veer_policy_select_egress(choice->egress_id, 0);
 }
@@ -214,7 +262,7 @@ static __always_inline int steer_v6(struct __sk_buff *skb, const struct veer_pac
 		return 0;
 	key.prefixlen = 128;
 	__builtin_memcpy(key.addr, ip->daddr, 16);
-	if (veer_bpf_map_lookup_elem(&steer_bypass_v6, &key))
+	if (steer_bypassed(veer_bpf_map_lookup_elem(&steer_bypass_v6, &key), &steer_proxy_v6, key.addr))
 		return 0;
 	if (choice->flags & STEER_F_BLOCK_V6)
 		return 1;

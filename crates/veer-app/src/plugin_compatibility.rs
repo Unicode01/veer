@@ -96,6 +96,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.netfilter_skb_dynptr.v1",
     "ebpf.bounded_reads.v1",
     "ebpf.map_transactions.v1",
+    "ebpf.map_share.v1",
     "ebpf.monotonic_clock.v1",
     "ebpf.ring_push.v1",
     "ebpf.private_maps",
