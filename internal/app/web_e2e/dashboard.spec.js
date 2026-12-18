@@ -3086,11 +3086,23 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   const devices = {
     '02:00:00:00:00:0a': { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, lease: { interface: 'br-lan', address: '192.168.1.10', expires_at: '2027-01-15T08:00:00Z' }, sources: ['table', 'neighbour', 'lease'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 4 },
     '02:00:00:00:00:0b': { mac: '02:00:00:00:00:0b', hostname: 'printer', addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, sources: ['table', 'neighbour', 'reservation'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 0 },
-    '02:00:00:00:00:0d': { mac: '02:00:00:00:00:0d', hostname: 'iot', addresses: ['10.10.0.5'], interface: 'br-guest', port: '', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
+    '02:00:00:00:00:0d': { mac: '02:00:00:00:00:0d', hostname: 'iot', addresses: ['10.10.0.5'], interface: 'br-guest', port: '', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 },
+    '02:00:00:00:00:0e': { mac: '02:00:00:00:00:0e', hostname: 'camera', addresses: ['192.168.50.7'], interface: 'br-home', port: 'lan3', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
   };
   let readOnly = '0';
   let sample = 0;
   const writes = [];
+  // br-home belongs to a LAN plugin that takes reservations for its DHCPv4.
+  const lanPlugin = { id: 'lan_core', name: 'LAN Core', version: '1.7.0', kind: 'control', status: 'active', enabled: true, resources: [], actions: [], services: [{ id: 'lan.adapter', version: '1.1.0', actions: ['set_reservation'], resources: ['dhcpv4_plans'] }] };
+  let refuseReservation = true;
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: pluginCatalog.plugins.filter((item) => item.id !== 'lan_core').concat(lanPlugin) } }));
+  await page.route('**/api/plugins/lan_core/resources/dhcpv4_plans?*', (route) => route.fulfill({ json: { records: [{ key: 'home', enabled: true, data: { bridge: 'br-home', enabled: true } }] } }));
+  await page.route('**/api/plugins/lan_core/actions/set_reservation', (route) => {
+    if (refuseReservation) return route.fulfill({ status: 500, json: { error: '192.168.50.7 is already reserved for 02:00:00:00:00:0f' } });
+    writes.push({ method: route.request().method(), body: route.request().postDataJSON() });
+    devices['02:00:00:00:00:0e'].reservation = { interface: 'br-home', address: '192.168.50.7', remark: 'camera' };
+    return route.fulfill({ json: { status: 'ok' } });
+  });
   await page.route('**/api/managed-networks', (route) => route.fulfill({ json: [{ id: 3, name: 'LAN', bridge: 'br-lan', enabled: true, ipv4_enabled: true }] }));
   await page.route(/\/api\/devices(\?|$)/, (route) => {
     sample += 1;
@@ -3111,7 +3123,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
     devices['02:00:00:00:00:0a'].reservation = { interface: 'br-lan', address: '192.168.1.10', remark: 'laptop' };
     return route.fulfill({ status: 201, json: { id: 9 } });
   });
-  await page.evaluate(() => window.VeerApp.stopPolling());
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
   await navigatePage(page, 'devices');
   const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
   const laptop = row('02:00:00:00:00:0a');
@@ -3124,7 +3136,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   };
   const closeMenu = () => page.keyboard.press('Escape');
 
-  // The actions: reservation only on a core managed network, none when one exists.
+  // The actions: reservation only on a network that takes it, none when one exists.
   await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('固定 IP…', 'Reserve IP…')]);
   await closeMenu();
   await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
@@ -3191,13 +3203,30 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
   await closeMenu();
 
+  // On a LAN plugin's network the plugin takes it; a refusal is shown and changes nothing.
+  const camera = row('02:00:00:00:00:0e');
+  for (const refused of [true, false]) {
+    refuseReservation = refused;
+    await (await menuOf(camera)).filter({ hasText: L('固定 IP', 'Reserve IP') }).click();
+    await expect(page.locator('#confirmMessage')).toContainText('192.168.50.7');
+    await expect(page.locator('#confirmMessage')).toContainText('LAN home');
+    await page.locator('#confirmSubmitBtn').click();
+    if (refused) await expect(page.locator('.toast-error').last()).toContainText('already reserved');
+  }
+  // The browser reports the refused request itself.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes.pop()).toEqual({ method: 'POST', body: { payload: { lan_id: 'home', mac_address: '02:00:00:00:00:0e', ipv4_address: '192.168.50.7', remark: 'camera' } } });
+  await expect(await menuOf(camera)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await closeMenu();
+
   // Read-only: every menu off, with the reason.
   readOnly = '1';
   await page.evaluate(() => window.VeerApp.loadDevices());
   await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
   const triggers = page.locator('#devicesBody .action-dropdown-trigger');
-  await expect(triggers).toHaveCount(3);
-  for (let i = 0; i < 3; i += 1) {
+  await expect(triggers).toHaveCount(4);
+  for (let i = 0; i < 4; i += 1) {
     await expect(triggers.nth(i)).toBeDisabled();
     await expect(triggers.nth(i)).toHaveAttribute('title', L('只读模式下不能修改', 'Read-only mode: changes are off'));
   }

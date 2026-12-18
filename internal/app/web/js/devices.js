@@ -7,8 +7,9 @@
   // docs/DEVICES.md 8.3: limits in Mbit/s on the page, kbit/s in the API
   // (at most 10,000,000 kbit/s).
   const LIMIT_MAX_MBIT = 10000;
-  // docs/DEVICES.md 8.4: the managed networks are read again after this.
-  const MANAGED_NETWORKS_TTL_MS = 60000;
+  // docs/DEVICES.md 8.4: the networks with reservations are read again
+  // after this.
+  const RESERVATION_NETWORKS_TTL_MS = 60000;
   const IPV4_PATTERN = /^\d{1,3}(\.\d{1,3}){3}$/;
   // docs/DEVICES.md 9.5: the offline days the page offers for the automatic
   // cleanup (0 is off); a value set through the API joins the list.
@@ -67,14 +68,37 @@
     return String(Number(((Number(kbps) || 0) / 1000).toFixed(3)));
   };
 
-  // The managed network a device sits on, by its lease's bridge or the
-  // interface it is seen on: only core managed networks have reservations.
-  app.deviceManagedNetwork = function deviceManagedNetwork(device, networks) {
+  // The networks that take DHCPv4 reservations (docs/DEVICES.md 8.4), as
+  // { bridge, name, managedNetworkID } for a core managed network and
+  // { bridge, name, plugin, lan } for a LAN whose DHCPv4 a plugin runs.
+  app.managedReservationNetworks = function managedReservationNetworks(networks) {
+    return (Array.isArray(networks) ? networks : [])
+      .filter((network) => network && network.bridge && network.enabled !== false && network.ipv4_enabled !== false)
+      .map((network) => ({ bridge: network.bridge, name: network.name || network.bridge, managedNetworkID: network.id }));
+  };
+
+  // The running plugins whose lan.adapter service takes reservations. An
+  // older LAN plugin has the service without the action.
+  app.reservationPlugins = function reservationPlugins(plugins) {
+    return (Array.isArray(plugins) ? plugins : [])
+      .filter((plugin) => plugin && plugin.status === 'active' && (plugin.services || []).some((service) =>
+        service && service.id === 'lan.adapter' && (service.actions || []).includes('set_reservation') && (service.resources || []).includes('dhcpv4_plans')))
+      .map((plugin) => plugin.id);
+  };
+
+  app.pluginReservationNetworks = function pluginReservationNetworks(plugin, records) {
+    return (Array.isArray(records) ? records : [])
+      .filter((record) => record && record.key && record.enabled !== false && record.data && record.data.enabled === true && record.data.bridge)
+      .map((record) => ({ bridge: record.data.bridge, name: record.key, plugin, lan: record.key }));
+  };
+
+  // The one a device sits on, by its lease's bridge or the interface it is
+  // seen on.
+  app.deviceReservationNetwork = function deviceReservationNetwork(device, networks) {
     if (!device) return null;
     const names = [device.lease && device.lease.interface, device.interface].filter(Boolean);
     if (!names.length) return null;
-    return (networks || []).find((network) => network && network.bridge && network.enabled !== false &&
-      network.ipv4_enabled !== false && names.includes(network.bridge)) || null;
+    return (networks || []).find((network) => network && names.includes(network.bridge)) || null;
   };
 
   // The address "固定 IP" offers: the lease's, else the first IPv4 address.
@@ -85,7 +109,7 @@
   };
 
   // The row's actions (docs/DEVICES.md 8.3, 9.5): limit, block or unblock
-  // and clear while the table is on; reserve on a core managed network;
+  // and clear while the table is on; reserve on a network that takes it;
   // delete when the daemon says the record may go.
   app.deviceActions = function deviceActions(device, context) {
     const ctx = context || {};
@@ -95,7 +119,7 @@
       actions.push('limit', device.blocked ? 'unblock' : 'block');
       if (device.blocked || Number(device.upload_kbps) > 0 || Number(device.download_kbps) > 0) actions.push('clear');
     }
-    if (!device.reservation && app.deviceManagedNetwork(device, ctx.networks) && app.deviceReservationAddress(device)) actions.push('reserve');
+    if (!device.reservation && app.deviceReservationNetwork(device, ctx.networks) && app.deviceReservationAddress(device)) actions.push('reserve');
     if (device.removable === true) actions.push('remove');
     return actions;
   };
@@ -219,7 +243,7 @@
 
   function actionsCell(device) {
     const st = app.state.devices;
-    const actions = app.deviceActions(device, { enabled: !!st.enabled, networks: st.managedNetworks });
+    const actions = app.deviceActions(device, { enabled: !!st.enabled, networks: st.reservationNetworks });
     if (!actions.length) return app.createCell(dash(), 'cell-actions');
     const pending = app.isRowPending('device', device.mac);
     const readOnly = app.state.readOnly === true;
@@ -369,25 +393,40 @@
     el.devicesBody.appendChild(fragment);
   };
 
-  // docs/DEVICES.md 8.4: which bridges are core managed networks.
-  async function refreshManagedNetworks() {
+  // docs/DEVICES.md 8.4: which bridges take reservations, and from whom.
+  async function refreshReservationNetworks() {
     const st = app.state.devices;
     const now = Date.now();
-    if (st.managedNetworksAt && now - st.managedNetworksAt < MANAGED_NETWORKS_TTL_MS) return;
-    st.managedNetworksAt = now;
-    try {
-      const list = await app.apiCall('GET', '/api/managed-networks');
-      st.managedNetworks = Array.isArray(list) ? list : [];
-    } catch (e) {
-      st.managedNetworksAt = 0;
-      if (e.message !== 'unauthorized') console.error('load managed networks:', e);
-    }
+    if (st.reservationNetworksAt && now - st.reservationNetworksAt < RESERVATION_NETWORKS_TTL_MS) return;
+    st.reservationNetworksAt = now;
+    const results = await Promise.all([loadManagedReservationNetworks(), loadPluginReservationNetworks()].map((source) => source.catch((e) => {
+      // One source that fails leaves the other's networks; both are read
+      // again with the next list.
+      st.reservationNetworksAt = 0;
+      if (e.message !== 'unauthorized') console.error('load the networks with reservations:', e);
+      return [];
+    })));
+    st.reservationNetworks = results.flat();
+  }
+
+  async function loadManagedReservationNetworks() {
+    return app.managedReservationNetworks(await app.apiCall('GET', '/api/managed-networks'));
+  }
+
+  async function loadPluginReservationNetworks() {
+    const known = app.state.plugins && app.state.plugins.catalog;
+    const catalog = known || await app.apiCall('GET', '/api/plugins');
+    const lists = await Promise.all(app.reservationPlugins(catalog && catalog.plugins).map(async (id) => {
+      const page = await app.apiCall('GET', '/api/plugins/' + encodeURIComponent(id) + '/resources/dhcpv4_plans?limit=100');
+      return app.pluginReservationNetworks(id, page && page.records);
+    }));
+    return lists.flat();
   }
 
   app.loadDevices = async function loadDevices() {
     const st = app.state.devices;
     try {
-      const [list] = await Promise.all([app.apiCall('GET', '/api/devices?connections=1'), refreshManagedNetworks()]);
+      const [list] = await Promise.all([app.apiCall('GET', '/api/devices?connections=1'), refreshReservationNetworks()]);
       const at = Number(list && list.sampled_at_ms) || 0;
       // A late answer to an older request: keep the newer list.
       if (at && st.rates.at && at < st.rates.at) return;
@@ -552,21 +591,20 @@
   }
 
   async function reserveDevice(device) {
-    const network = app.deviceManagedNetwork(device, app.state.devices.managedNetworks);
+    const network = app.deviceReservationNetwork(device, app.state.devices.reservationNetworks);
     const address = app.deviceReservationAddress(device);
     if (!network || !address) return;
     const ok = await app.confirmAction({
       title: app.t('devices.reserve.title'),
-      message: app.t('devices.reserve.message', { address, name: deviceLabel(device), network: network.name || network.bridge }),
+      message: app.t(network.plugin ? 'devices.reserve.messageLan' : 'devices.reserve.message', { address, name: deviceLabel(device), network: network.name }),
       confirmText: app.t('devices.action.reserve')
     });
     if (!ok) return;
-    const done = await runRowAction(device, () => app.apiCall('POST', '/api/managed-network-reservations', {
-      managed_network_id: network.id,
-      mac_address: device.mac,
-      ipv4_address: address,
-      remark: app.deviceDisplayName(device)
-    }), (e) => app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'create') })));
+    const reservation = { mac_address: device.mac, ipv4_address: address, remark: app.deviceDisplayName(device) };
+    const done = await runRowAction(device, () => (network.plugin
+      ? app.apiCall('POST', '/api/plugins/' + encodeURIComponent(network.plugin) + '/actions/set_reservation', { payload: Object.assign({ lan_id: network.lan }, reservation) })
+      : app.apiCall('POST', '/api/managed-network-reservations', Object.assign({ managed_network_id: network.managedNetworkID }, reservation))
+    ), (e) => app.notify('error', app.t('errors.saveFailed', { message: errorMessage(e, 'create') })));
     if (done) app.notify('success', app.t('toast.created', { item: app.t('noun.managedNetworkReservation') }));
   }
 
@@ -643,7 +681,7 @@
     }
   }
 
-  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), managedNetworks: [], managedNetworksAt: 0, cleanup: null }, app.state.devices || {});
+  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), reservationNetworks: [], reservationNetworksAt: 0, cleanup: null }, app.state.devices || {});
   Object.assign(app.el, {
     devicesBody: app.$('devicesBody'),
     devicesKpis: app.$('devicesKpis'),

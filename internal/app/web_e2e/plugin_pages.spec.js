@@ -1310,7 +1310,11 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
   const plans = { key: 'default', enabled: true, data: { enabled: true, parent_interface: 'enp3s0f1np1.4094', out_interface: 'pppoe-wan-tele', out_source_ip: '203.0.113.7', protocol: 'tcp+udp+icmp', nat_type: 'full_cone', redirect_mode: 'prepared_l2', note: longError } };
   const ipv6Plans = { key: 'default', enabled: true, data: { parent_prefix: '2001:0db8:85a3:1200:0000:0000:0000:0000/56', assigned_prefix: fullV6Prefix, target_interface: 'br-lan', enabled: true, last_error: longError } };
   const dhcpv4Plans = { key: 'default', enabled: true, data: { enabled: true, dns_mode: 'manual', dns_servers: [fullV6, '223.5.5.5'], pool_start: '192.168.100.100', pool_end: '192.168.100.200' } };
-  const lists = { profiles, status: [status], egress_nat_plans: [plans], ipv6_assignment_plans: [ipv6Plans], dhcpv4_plans: [dhcpv4Plans] };
+  const reservation = (n, address, remark) => ({ mac_address: '02:00:00:00:00:' + (16 + n).toString(16), ipv4_address: address, remark });
+  const reserved = [reservation(0, '10.9.9.9', 'old subnet'), reservation(1, '192.168.100.5', longKey.slice(0, 64)), reservation(2, '192.168.100.6', '')];
+  const reservations = { key: 'default', enabled: true, data: { lan_id: 'default', items: reserved } };
+  dhcpv4Plans.data.reservations = reserved.slice(1);
+  const lists = { profiles, status: [status], egress_nat_plans: [plans], ipv6_assignment_plans: [ipv6Plans], dhcpv4_plans: [dhcpv4Plans], reservations: [reservations] };
   const portStats = (name, i) => ({ name, up: true, statistics: { rx_packets: 1e6 * (i + 1), tx_packets: 2e6 * (i + 1), rx_bytes: 1e9 * (i + 1), tx_bytes: 3e9 * (i + 1), rx_errors: 0, tx_errors: 0 } });
   const writes = [];
   const { frame, header } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name }) => {
@@ -1334,6 +1338,10 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
     expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
   }
   await page.screenshot({ path: testInfo.outputPath('lan.png'), fullPage: true });
+
+  // Fixed IPs: what the DHCPv4 plan carries is in force, an entry of another subnet waits.
+  const fixed = frame.locator('.lan-reservations-card');
+  await expect(fixed.locator('tbody .veer-status')).toHaveText([text('不在网段内', 'Outside subnet'), text('生效', 'Active'), text('生效', 'Active')]);
 
   // Help sits behind "?": the intro, a field, a checkbox, the overview and the traffic card.
   await expectTip(page, frame, frame.locator('.veer-context .lan-title-row .veer-tip'), 'Linux bridge');
@@ -1378,6 +1386,119 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
   await expect(frame.getByRole('textbox', { name: 'Bridge', exact: true })).toHaveValue('br-lan');
   await expectCleanLayout(page, frame, 'lan after switching');
   expect(writes).toEqual([]);
+});
+
+test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let items = [];
+  let serving = true;
+  let refuse = '';
+  const calls = [];
+  const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['eth1'], addresses: ['fd00::1/64', '192.168.100.1/24'], dhcpv4_enabled: true, dns_mode: 'auto' } };
+  const { frame } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name, payload }) => {
+    if (plugin === 'wan_core') return { records: [] };
+    if (kind === 'resources' && method === 'GET') {
+      if (name === 'profiles') return { records: [profile, { key: 'guest', enabled: true, data: { lan_id: 'guest', bridge: 'br-guest', addresses: ['10.0.0.1/24'] } }] };
+      if (name === 'reservations') return { records: items.length ? [{ key: 'default', enabled: true, data: { lan_id: 'default', items } }] : [] };
+      if (name === 'dhcpv4_plans') return { records: [{ key: 'default', enabled: serving, data: { enabled: serving, bridge: 'br-lan', ...(items.length ? { reservations: items } : {}) } }] };
+      return { records: [] };
+    }
+    if (name === 'traffic_stats') return { result: { available: false } };
+    if (name === 'dns_local_status') return { result: { provider: false, bridges: {} } };
+    calls.push({ kind, name, payload });
+    if (refuse) return { status: 500, json: { error: refuse } };
+    if (name === 'set_reservation') items = items.filter((item) => item.mac_address !== payload.mac_address).concat({ mac_address: payload.mac_address, ipv4_address: payload.ipv4_address, remark: payload.remark });
+    if (name === 'delete_reservation') items = items.filter((item) => item.mac_address !== payload.mac_address);
+    return { status: 'ok' };
+  }, locale, ['wan_core']);
+  const card = frame.locator('.lan-reservations-card');
+  const editor = card.locator('.lan-reservation-editor');
+  const button = (scope, a, b) => scope.getByRole('button', { name: text(a, b), exact: true });
+  const mac = editor.getByRole('textbox', { name: 'MAC', exact: true });
+  const address = editor.getByRole('textbox', { name: text('地址', 'Address'), exact: true });
+  const remark = editor.getByRole('textbox', { name: text('备注', 'Remark'), exact: true });
+  await expect(card).toContainText(text('还没有固定 IP', 'No fixed IPs yet'));
+  await expect(editor).toBeHidden();
+
+  // What is wrong is said before anything is sent; the text goes when it is fixed.
+  await button(card, '添加', 'Add').click();
+  await expect(mac).toBeFocused();
+  for (const [badMac, badAddress, message] of [
+    ['', '192.168.100.20', text('MAC 地址', 'MAC address')],
+    ['ff:ff:ff:ff:ff:ff', '192.168.100.20', text('MAC 地址', 'MAC address')],
+    ['02-00-00-00-00-0A', '192.168.100', text('IPv4 地址', 'IPv4 address')],
+    ['02-00-00-00-00-0A', '192.168.101.20', text('不在 LAN 网段 192.168.100.1/24 内', 'outside the LAN subnet 192.168.100.1/24')]
+  ]) {
+    await mac.fill(badMac);
+    await address.fill(badAddress);
+    await button(editor, '保存', 'Save').click();
+    await expect(editor.locator('.lan-runtime-note')).toContainText(message);
+  }
+  expect(calls).toEqual([]);
+  await expectCleanLayout(page, frame, 'fixed IP editor with an error');
+
+  // Enter saves; the MAC goes out in one form.
+  await address.fill('192.168.100.20');
+  await remark.fill('printer');
+  await remark.press('Enter');
+  await expect(editor).toBeHidden();
+  expect(calls.splice(0)).toEqual([{ kind: 'actions', name: 'set_reservation', payload: { lan_id: 'default', mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.100.20', remark: 'printer' } }]);
+  await expect(card.locator('tbody tr')).toHaveCount(1);
+  await expect(card.locator('tbody .veer-status')).toHaveText(text('生效', 'Active'));
+  await expect(page.locator('#toastStack')).toContainText('192.168.100.20');
+
+  // Another device cannot take the address.
+  await button(card, '添加', 'Add').click();
+  await mac.fill('020000000b0b');
+  await address.fill('192.168.100.20');
+  await button(editor, '保存', 'Save').click();
+  await expect(editor.locator('.lan-runtime-note')).toContainText('printer');
+  await mac.press('Escape');
+  await expect(editor).toBeHidden();
+
+  // Edit keeps the device; a refusal stays in the form and the entry as it was.
+  await button(card.locator('tbody'), '修改', 'Edit').click();
+  await expect(mac).toHaveValue('02:00:00:00:00:0a');
+  await expect(mac).toHaveAttribute('readonly', '');
+  await address.fill('192.168.100.1');
+  refuse = '192.168.100.1 is the router\'s own address';
+  await button(editor, '保存', 'Save').click();
+  await expect(editor.locator('.lan-runtime-note')).toContainText('router');
+  await expect(card.locator('tbody')).toContainText('192.168.100.20');
+  refuse = '';
+  // The browser reports the refused request itself.
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  await address.fill('192.168.100.21');
+  await button(editor, '保存', 'Save').click();
+  await expect(card.locator('tbody')).toContainText('192.168.100.21');
+  expect(calls.splice(0).map((call) => call.payload.ipv4_address)).toEqual(['192.168.100.1', '192.168.100.21']);
+
+  // The LAN form is not dirty from this, and a LAN without DHCPv4 says so.
+  await expect(frame.locator('.lan-form-section .lan-title-row > .veer-status')).toBeHidden();
+  serving = false;
+  await frame.locator('.lan-actions').getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }).click();
+  await expect(card).toContainText(text('没有启用 DHCPv4', 'DHCPv4 is off'));
+  await expect(card.locator('tbody .veer-status')).toHaveText(text('未生效', 'Inactive'));
+  await expectCleanLayout(page, frame, 'fixed IPs');
+  await page.screenshot({ path: testInfo.outputPath('lan-fixed-ips.png'), fullPage: true });
+
+  // Another LAN has its own list.
+  const picker = frame.locator('.veer-record-picker select').first();
+  await picker.selectOption('guest');
+  await expect(card.locator('tbody tr')).toHaveCount(0);
+  await picker.selectOption('default');
+  await expect(card.locator('tbody tr')).toHaveCount(1);
+
+  // Delete names the device and the address; Cancel sends nothing.
+  await button(card.locator('tbody'), '删除', 'Delete').click();
+  await expect(page.locator('#confirmMessage')).toContainText('printer');
+  await expect(page.locator('#confirmMessage')).toContainText('192.168.100.21');
+  await page.locator('#confirmCancelBtn').click();
+  expect(calls).toEqual([]);
+  await button(card.locator('tbody'), '删除', 'Delete').click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(card).toContainText(text('还没有固定 IP', 'No fixed IPs yet'));
+  expect(calls).toEqual([{ kind: 'actions', name: 'delete_reservation', payload: { lan_id: 'default', mac_address: '02:00:00:00:00:0a' } }]);
 });
 
 test('DNS page keeps long names, servers, rule sets and answers readable and guards unsaved edits', async ({ page }, testInfo) => {

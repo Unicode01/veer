@@ -11,10 +11,14 @@
 //! A profile in `dns_mode: "local"` hands out this router's own address as
 //! the LAN's DNS server when DNS Core serves the bridge (`dns_local`); its
 //! status changes arrive as `resource.changed` like WAN Core's.
+//!
+//! Which address a device always gets (`reservations`) is kept beside the
+//! profile and joins the DHCPv4 plan; changing one touches that plan alone.
 
 #![recursion_limit = "512"]
 
 mod dns_local;
+mod reservations;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -138,7 +142,7 @@ impl Plugin for LanCore {
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 let id = js::text(g(g(ctx, "action"), "id"));
-                if msg.request_read_only() && matches!(id.as_str(), "apply_network" | "teardown") {
+                if msg.request_read_only() && matches!(id.as_str(), "apply_network" | "teardown" | "set_reservation" | "delete_reservation") {
                     bail!("read-only mode is on; run `veer readonly off` on the host before calling {id}");
                 }
                 match id.as_str() {
@@ -162,6 +166,8 @@ impl Plugin for LanCore {
                         }
                         Ok(Outcome::Done)
                     }
+                    "set_reservation" => reservations::set_action(host, &payload).map(|()| Outcome::Done),
+                    "delete_reservation" => reservations::delete_action(host, &payload).map(|()| Outcome::Done),
                     other => bail!("unsupported action {other}"),
                 }
             }
@@ -571,8 +577,14 @@ fn apply_bridge_network(host: &Host, plan: &Plan, previous: &Value, bridge: &Val
     ipv6_plan["dns_mode"] = dns_state["mode"].clone();
     ipv6_plan["dns_servers"] = dns_state["ipv6_servers"].clone();
     let dhcpv4_plan = build_dhcpv4_plan(&plan.key, profile, &dns_state);
+    // The status shows the plan without the reservations: they have their own
+    // record, and change without an apply.
+    let mut served_plan = dhcpv4_plan.clone();
+    if js::is_true(&dhcpv4_plan["enabled"]) {
+        reservations::set_in_plan(&mut served_plan, reservations::for_plan(profile, &reservations::stored(host, &plan.key)?));
+    }
     set_record_if_changed_apply(host, "egress_nat_plans", &plan.key, &egress_plan, js::is_true(&egress_plan["enabled"]), true)?;
-    set_record_if_changed_apply(host, "dhcpv4_plans", &plan.key, &dhcpv4_plan, js::is_true(&dhcpv4_plan["enabled"]), true)?;
+    set_record_if_changed_apply(host, "dhcpv4_plans", &plan.key, &served_plan, js::is_true(&served_plan["enabled"]), true)?;
     set_record_if_changed_apply(host, "ipv6_assignment_plans", &plan.key, &ipv6_plan, js::is_true(&ipv6_plan["enabled"]), true)?;
     let gro_errors = js::array(&member_gro["errors"]);
     let phase = if !missing_ports.is_empty() || !failed_ports.is_empty() || !gro_errors.is_empty() { "partial" } else { "applied" };

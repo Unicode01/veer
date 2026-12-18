@@ -546,17 +546,30 @@ clang 14、18、21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × �
 
 ### 8.4 固定 IP
 
-“固定 IP”就是给终端在它所在的托管网络上建一条 DHCPv4 保留地址，用已有的 `POST /api/managed-network-reservations`（`managed_network_id`、`mac_address`、`ipv4_address`、`remark`）。
+“固定 IP”就是给终端在它所在的 LAN 上建一条 DHCPv4 保留地址。谁在给这个 LAN 发地址，就写到谁那里：
 
-- 只有 core 的托管网络有保留地址。终端的租约接口（`lease.interface`）或所在接口（`interface`）是某个托管网络的网桥时，菜单才有这一项。页面加载终端列表时一并读 `GET /api/managed-networks`（结果留 60 秒），用网桥名找到托管网络。
-- 地址取租约地址，没有租约时取第一个 IPv4 地址；备注取主机名。确认框写明“把 192.168.x.y 固定给 名称（托管网络 名称）”，确认后创建。要换地址到托管网络页去改。
-- lan_core 管理的 LAN 没有保留地址功能：lan_core 的 LAN 上的终端不出现这一项。给 lan_core 加保留属于内置插件的迭代，按目前的范围不做，记在这里。
-- 已经有保留的终端（`reservation` 有值）不出现这一项。
+| LAN | 怎么认出来 | 写到哪里 |
+|---|---|---|
+| core 的托管网络 | `GET /api/managed-networks` 里启用、开着 IPv4 的 | `POST /api/managed-network-reservations`（`managed_network_id`、`mac_address`、`ipv4_address`、`remark`） |
+| 插件管的 LAN（lan_core 1.7.0 起） | 运行中的插件，`lan.adapter` 服务列出了动作 `set_reservation` 和资源 `dhcpv4_plans`；这个资源里启用的记录，`data.bridge` 是网桥，记录的键是 LAN | 插件动作 `set_reservation`（`lan_id`、`mac_address`、`ipv4_address`、`remark`） |
+
+- 终端的租约接口（`lease.interface`）或所在接口（`interface`）是其中某个网桥时，菜单才有这一项。页面加载终端列表时一并读这两处，结果留 60 秒；一处读不到不影响另一处，下次再读。旧版 lan_core 的服务里没有 `set_reservation`，它的 LAN 上就没有这一项。
+- 地址取租约地址，没有租约时取第一个 IPv4 地址；备注取主机名。确认框写明“把 192.168.x.y 固定给 名称（托管网络或 LAN 的名称）”，确认后创建。要换地址，到托管网络页或 LAN 页的“固定 IP”里改。
+- 已经有保留的终端（`reservation` 有值）不出现这一项。清单里的保留取自宿主的 DHCPv4 配置，两种 LAN 都在里面。
+
+#### lan_core 这边（1.7.0）
+
+- 保留存在单独的资源 `reservations` 里，每个 LAN 一条记录：`{"lan_id", "items": [{"mac_address", "ipv4_address", "remark"}]}`。不放进 `profiles`：LAN 页保存时整条覆盖 `profiles`，设备页随时会加保留，两边写同一条记录会互相冲掉。
+- 只有动作 `set_reservation`（按 MAC 新增或替换）和 `delete_reservation` 写它，面板和其他插件都不能直接改这个资源。动作检查：MAC 是单播地址；IPv4 地址在 LAN 网段内，不是网络地址、广播地址或路由器自己的地址；没有被另一台终端占用；备注不超过 64 个字符；每个 LAN 最多 200 条。只读模式下拒绝。
+- 这两个动作只改这个 LAN 的 `dhcpv4_plans` 记录并应用，不碰网桥、地址、NAT 和 IPv6，其他终端的租约不受影响。宿主拒绝新计划时，存着的保留放回原样，动作报错。
+- 可以在地址池之外。终端在下次续租或重新连接时换到新地址（续租旧地址时服务器回 NAK）。
+- LAN 换了网段之后不再合用的保留留在 `reservations` 里，不写进计划：宿主遇到一条不合用的就拒绝整个计划，LAN 会没有 DHCP。LAN 页把它们标成“不在网段内”；网段改回来就又生效。
+- 没有保留时计划里没有 `reservations` 这个字段，和 1.6 写出的一样，升级不会重写计划。`status.dhcpv4_plan` 不带保留（保留不经过“应用网络”就会变）。
 
 ### 8.5 接口变化
 
 - `PUT /api/devices/{device}/policy`：`blocked` 由 false 变 true 时驱逐这台终端的连接，响应多 `evicted`。
-- 其余不变：固定 IP 用已有的保留地址接口，托管网络列表用已有的 `GET /api/managed-networks`。
+- 其余不变：固定 IP 用已有的保留地址接口或 LAN 插件的动作（8.4），宿主没有新接口。
 
 ### 8.6 测试与验收（4c）
 
@@ -588,7 +601,22 @@ clang 14、18、21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × �
 - Windows：veer-app 单元 1531 项通过、0 失败；API 语料（992 项）通过；clippy（`-D clippy::correctness`）通过。
 - 页面：`npm test` 的 web 198 项、插件 65 项通过；新的页面单测检查 Mbit/s 与 kbit/s 的换算和范围、每行有哪些操作（终端表开关、有无策略、核心托管网络、停用的和只有 IPv6 的托管网络、lan_core 的网桥、已有保留、没有 IPv4 地址）、状态标记。Playwright 全量 68 项通过。新用例在桌面 zh-CN 和移动 en-US 下走一遍：菜单项；限速对话框（非法输入留在框里、改了输入错误提示消失、回车提交、发出的是 kbit/s、Esc 关闭不写）；断流确认框写明 IPv6 不受影响，发出的请求保留限速，提示驱逐的条目数，状态显示“已断流”；恢复保留限速；清除策略；固定 IP 用租约地址和托管网络；只读模式下每行菜单不可用并有提示，解除只读后恢复。页面不横向溢出。
 
-没有跑的：校验器矩阵和数据面相关的 root 组（4c 没有改 BPF C）；插件 gate（没有改插件）；lan_core 的 LAN 上没有保留地址（第 8.4 节，属于内置插件的迭代，不在这次范围）。
+没有跑的：校验器矩阵和数据面相关的 root 组（4c 没有改 BPF C）；插件 gate（没有改插件）。lan_core 的 LAN 上的固定 IP 是后来补的，见 8.7。
+
+### 8.7 测试与验收（lan_core 的固定 IP）
+
+脚本 `scripts/devices-box/reserve.sh`（`run.sh reserve`，约 40 秒），测试机 Debian 12、内核 6.12.117，真实的 daemon 和 lan_core 1.7.0，两个客户端 netns 各接一个成员口，用 DHCP 客户端实际租地址。2026-12-18：35 项检查全部通过。
+
+| 项目 | 结果 |
+|---|---|
+| 固定现在的地址 | 续租得到同一个地址；`GET /api/devices` 里有保留地址和备注 |
+| 换成地址池外的地址 | 计划里还是一条；旧地址续租被回 NAK，重新租到保留的地址；另一台终端照常续租；网桥和成员口不变 |
+| 拒绝 | 别的终端占用的地址、网段外、路由器自己的地址、组播 MAC、不存在的 LAN：各有原因，已有的保留不变 |
+| 重新应用、换网段 | 重新应用后保留还在；换到 10.8.0.0/24 后计划里没有它，终端从新地址池租到地址，`reservations` 里还存着；换回来又生效 |
+| 重启 daemon | 租到保留的地址，清单里还有 |
+| 删除 | 计划里没有 `reservations` 字段，清单里没有保留，终端从地址池租地址；再删一次不报错 |
+
+自动测试：lan_core 单元测试（动作的检查、按 MAC 替换、计划和回滚、不合网段的保留、只读模式、没有保留时计划不变）；`devices.test.js`（两种 LAN 怎么认出来、旧版 lan_core 没有这一项）；Playwright 在桌面 zh-CN 和移动 en-US 下走设备页的固定 IP 和 LAN 页“固定 IP”卡片的新增、修改、删除。
 
 ## 9. 删除离线终端的记录
 

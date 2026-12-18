@@ -15,22 +15,26 @@
 #              tears the connections down, an unblock lets new ones in at
 #              once, a 10 Mbit/s limit set through the API (docs/DEVICES.md
 #              8.6); about 2 minutes
+#   reserve    reserve.sh: fixed IPs of a lan_core LAN, set and deleted
+#              through its actions, as DHCPv4 clients see them
+#              (docs/DEVICES.md 8.7); about 1 minute
 #
 # Staged next to this file:
 #
 #   inventory.sh, dhcpclient.py, this directory's files
-#   rates.sh, rates.py, flows.py, block.sh
+#   rates.sh, rates.py, flows.py, block.sh,
+#   reserve.sh
 #   netns_wrap.sh                crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                         the daemon (static musl build, with its eBPF
 #                                objects: VEER_EBPF_OBJECT_DIR at build time)
 #   plugins/lan_core/            plugin.json, ui/, lib/<host triple>/
-#   libnative_echo.so            sdk/native/examples/echo built for the
-#                                machine's triple (the probe plugin)
+#   libnative_echo.so            inventory: sdk/native/examples/echo built
+#                                for the machine's triple (the probe plugin)
 #
 # The machine needs python3 (with sqlite3), curl and ping; rates also
 # iperf3 and ethtool; block iperf3.
 #
-# usage: run.sh [inventory|rates|block]
+# usage: run.sh [inventory|rates|block|reserve]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -41,8 +45,9 @@ case $RUN in
 inventory) SCRIPT=inventory.sh ;;
 rates) SCRIPT=rates.sh ;;
 block) SCRIPT=block.sh ;;
+reserve) SCRIPT=reserve.sh ;;
 *)
-	echo "usage: run.sh [inventory|rates|block]"
+	echo "usage: run.sh [inventory|rates|block|reserve]"
 	exit 2
 	;;
 esac

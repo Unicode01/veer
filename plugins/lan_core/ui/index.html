@@ -52,12 +52,19 @@
     .lan-dns-info { color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere; }
     .lan-dns-local-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
     .lan-dns-local-row .lan-dns-info { flex: 1 1 240px; }
+    /* Fixed IPs: the list and the form that adds or changes one. */
+    .lan-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+    .lan-reservation-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
+    .lan-reservation-editor .lan-form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .lan-reservation-editor .lan-section-title { margin: 0; overflow-wrap: anywhere; }
+    .lan-reservation-actions { justify-content: flex-end; }
+    .lan-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
     @media (max-width: 960px) {
-      .lan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .lan-form-grid, .lan-reservation-editor .lan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .lan-output-grid { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 620px) {
-      .lan-form-grid { grid-template-columns: minmax(0, 1fr); }
+      .lan-form-grid, .lan-reservation-editor .lan-form-grid { grid-template-columns: minmax(0, 1fr); }
       .lan-form-grid > :has(.veer-record-picker) { grid-column: auto; }
       .lan-effective-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
     }
@@ -106,6 +113,33 @@
           'services.title': '地址服务',
           'lastStatus.title': '最后状态',
           'plan.title': '生成的核心配置',
+          'reservations.title': '固定 IP',
+          'reservations.desc': '让一台设备每次都拿到同一个地址（DHCPv4 保留）。改动立即生效，不用点“应用网络”；设备在下次续租或重新连接时换到新地址。地址可以在地址池之外，但要在 LAN 网段内。',
+          'reservations.new': '添加固定 IP',
+          'reservations.edit': '修改 {{mac}} 的固定 IP',
+          'reservations.empty': '还没有固定 IP。也可以在“终端”页给在线设备一键固定。',
+          'reservations.dhcpOff': '这个 LAN 没有启用 DHCPv4，固定 IP 在启用后才会下发。',
+          'reservations.col.address': '地址',
+          'reservations.col.mac': 'MAC',
+          'reservations.col.remark': '备注',
+          'reservations.col.state': '状态',
+          'reservations.active': '生效',
+          'reservations.inactive': '未生效',
+          'reservations.outside': '不在网段内',
+          'reservations.outside.hint': '地址不在 LAN 现在的网段内，或被路由器自己占用，暂时不下发。改成网段内的地址，或把网段改回来即可。',
+          'reservations.remark.placeholder': '可选，例如：打印机',
+          'confirm.reservationTitle': '删除固定 IP',
+          'confirm.reservationMessage': '删除 {{name}} 的固定 IP {{address}}？之后它从地址池里拿地址。',
+          'error.macInvalid': '请输入一台设备的 MAC 地址，例如 02:00:00:00:00:0a。',
+          'error.reservationAddress': '请输入 IPv4 地址，例如 192.168.100.20。',
+          'error.reservationOutside': '{{address}} 不在 LAN 网段 {{cidr}} 内。',
+          'error.reservationTaken': '{{address}} 已经固定给 {{name}}。',
+          'toast.reservationSaved': '已把 {{address}} 固定给 {{name}}。',
+          'toast.reservationDeleted': '已删除 {{name}} 的固定 IP。',
+          'action.add': '添加',
+          'action.edit': '修改',
+          'action.delete': '删除',
+          'action.saveReservation': '保存',
           'traffic.title': 'LAN 流量',
           'traffic.desc': '合计是各成员口计数之和：上行为成员口收到的，下行为成员口发出的；LAN 内设备之间经 bridge 交换的流量在两个方向各计一次。成员口统计为各接口原始计数。',
           'traffic.unavailable': '当前没有可用的 LAN 接口流量统计。',
@@ -273,6 +307,33 @@
           'services.title': 'Address Services',
           'lastStatus.title': 'Last Status',
           'plan.title': 'Generated Core Plans',
+          'reservations.title': 'Fixed IPs',
+          'reservations.desc': 'Gives a device the same address every time (a DHCPv4 reservation). Changes apply at once, without Apply Network; the device moves to the new address when it renews or reconnects. The address may be outside the pool but must be in the LAN subnet.',
+          'reservations.new': 'New Fixed IP',
+          'reservations.edit': 'Fixed IP of {{mac}}',
+          'reservations.empty': 'No fixed IPs yet. The Devices page can also reserve the address a device has now.',
+          'reservations.dhcpOff': 'DHCPv4 is off on this LAN; fixed IPs are handed out once it is on.',
+          'reservations.col.address': 'Address',
+          'reservations.col.mac': 'MAC',
+          'reservations.col.remark': 'Remark',
+          'reservations.col.state': 'State',
+          'reservations.active': 'Active',
+          'reservations.inactive': 'Inactive',
+          'reservations.outside': 'Outside subnet',
+          'reservations.outside.hint': 'The address is outside the subnet the LAN has now, or the router itself uses it, so it is not handed out. Change the address, or the subnet back.',
+          'reservations.remark.placeholder': 'Optional, for example: printer',
+          'confirm.reservationTitle': 'Delete Fixed IP',
+          'confirm.reservationMessage': 'Delete the fixed IP {{address}} of {{name}}? It gets an address from the pool afterwards.',
+          'error.macInvalid': 'Enter the MAC address of one device, for example 02:00:00:00:00:0a.',
+          'error.reservationAddress': 'Enter an IPv4 address, for example 192.168.100.20.',
+          'error.reservationOutside': '{{address}} is outside the LAN subnet {{cidr}}.',
+          'error.reservationTaken': '{{address}} is already reserved for {{name}}.',
+          'toast.reservationSaved': 'Reserved {{address}} for {{name}}.',
+          'toast.reservationDeleted': 'Deleted the fixed IP of {{name}}.',
+          'action.add': 'Add',
+          'action.edit': 'Edit',
+          'action.delete': 'Delete',
+          'action.saveReservation': 'Save',
           'traffic.title': 'LAN Traffic',
           'traffic.desc': 'Totals add up the member ports: upload is what the ports received, download is what they sent. Traffic the bridge switches between two LAN devices counts once in each direction. Member counters are raw per-interface totals.',
           'traffic.unavailable': 'LAN interface traffic statistics are unavailable.',
@@ -502,6 +563,7 @@
         syncDNSLocal();
         renderStatus();
         renderPlan();
+        renderReservations();
         renderTraffic();
         F.requestResize();
       }
@@ -510,7 +572,18 @@
       const stateBody = F.h('div', { className: F.classes.stack });
       const planBody = F.h('div', { className: F.classes.stack });
       const trafficBody = F.h('div', { className: F.classes.stack });
-      let records = { profiles: [], status: [], plans: [], ipv6Plans: [], dhcpv4Plans: [] };
+      const reservationsBody = F.h('div', { className: F.classes.stack });
+      const reservationErrorBody = F.h('div', { attrs: { hidden: true } });
+      // The fixed IP being added ({ mac: '' }) or changed, or null.
+      let reservationEditing = null;
+      let reservationError = '';
+      let reservationsCard = null;
+      let reservationEditor = null;
+      let reservationTitle = null;
+      let reservationAddButton = null;
+      let reservationSaveButton = null;
+      let reservationCancelButton = null;
+      let records = { profiles: [], status: [], plans: [], ipv6Plans: [], dhcpv4Plans: [], reservations: [] };
       let wanRecords = [];
       let lanProfileField = null;
       let wanReferenceField = null;
@@ -546,6 +619,10 @@
       const dnsServers = mono(input('', '223.5.5.5, 2400:3200::1'));
       const dhcpv4PoolStart = mono(input('', '192.168.100.100'));
       const dhcpv4PoolEnd = mono(input('', '192.168.100.200'));
+      const reservationMac = mono(input('', '02:00:00:00:00:0a'));
+      const reservationAddress = mono(input('', '192.168.100.20'));
+      const reservationRemark = bindAttr(input('', ''), 'placeholder', 'reservations.remark.placeholder');
+      reservationRemark.maxLength = 64;
       let dnsServersField = null;
       let dhcpv4PoolStartField = null;
       let dhcpv4PoolEndField = null;
@@ -563,7 +640,7 @@
         F.h('label', null, [protocolICMP, F.h('span', { text: 'ICMP' })])
       ]);
       F.onLocaleChange(refreshI18n);
-      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncActionButtons(); renderReservations(); });
 
       // Notices (F.notice) close with their own button and stay closed while their text is
       // the same; an older host shows the text.
@@ -727,6 +804,16 @@
           disabled: readOnly() || !removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
           title: readOnly() ? T('hint.readOnly') : (removable ? '' : T('hint.noRuntime'))
+        });
+        [reservationAddButton, reservationSaveButton].forEach(function (button) {
+          if (!button) return;
+          const waiting = button === pendingButton;
+          F.setButtonState(button, {
+            label: waiting ? pendingLabel : T(button === reservationSaveButton ? 'action.saveReservation' : 'action.add'),
+            busy: waiting,
+            disabled: readOnly() || (!!pendingButton && !waiting),
+            title: readOnly() ? T('hint.readOnly') : ''
+          });
         });
         if (dnsLocalButton) {
           const problem = lastStatusData ? dnsLocalProblem(lastStatusData.bridge) : null;
@@ -957,9 +1044,10 @@
           listResource('status'),
           listResource('egress_nat_plans'),
           listResource('ipv6_assignment_plans'),
-          listResource('dhcpv4_plans')
+          listResource('dhcpv4_plans'),
+          listResource('reservations')
         ]);
-        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4] };
+        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4], reservations: values[5] };
         const keys = [];
         values.forEach(function (items) {
           items.forEach(function (record) { if (record && record.key && !keys.includes(record.key)) keys.push(record.key); });
@@ -1001,6 +1089,7 @@
           if (lanPicker.isNew()) resetForm(); else fillForm(selected);
           renderStatus();
           renderPlan();
+          renderReservations();
           await loadTraffic({ key: selected, silent: true });
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
@@ -1473,11 +1562,12 @@
 
       async function loadStatus() {
         try {
-          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans')]);
+          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans'), listResource('reservations')]);
           records.status = values[0];
           records.plans = values[1];
           records.ipv6Plans = values[2];
           records.dhcpv4Plans = values[3];
+          records.reservations = values[4];
           const current = key();
           lastStatusData = recordData('status', current);
           lastPlanData = recordData('plans', current);
@@ -1485,6 +1575,7 @@
           lastDHCPv4PlanData = recordData('dhcpv4Plans', current);
           renderStatus();
           renderPlan();
+          renderReservations();
           scheduleDNSLocalCheck(true);
           await loadTraffic({ key: current, silent: true });
         } catch (e) {
@@ -1493,6 +1584,189 @@
         } finally {
           F.requestResize();
         }
+      }
+
+      // ---- fixed IPs ----------------------------------------------------
+
+      // The lower-case colon form of one device's MAC, or ''.
+      function unicastMac(text) {
+        const hex = String(text || '').trim().replace(/[:.\-]/g, '').toLowerCase();
+        if (!/^[0-9a-f]{12}$/.test(hex) || /^0{12}$/.test(hex) || parseInt(hex.slice(0, 2), 16) % 2) return '';
+        return hex.match(/../g).join(':');
+      }
+
+      // An IPv4 address as a number, or -1.
+      function ipv4Number(text) {
+        const parts = String(text || '').trim().split('.');
+        if (parts.length !== 4 || !parts.every(function (part) { return /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256; })) return -1;
+        return parts.reduce(function (value, part) { return value * 256 + Number(part); }, 0);
+      }
+
+      function ipv4InCidr(address, cidr) {
+        const parts = String(cidr || '').split('/');
+        const size = Math.pow(2, 32 - Number(parts[1]));
+        const base = ipv4Number(parts[0]);
+        const value = ipv4Number(address);
+        return base >= 0 && value >= 0 && Number.isFinite(size) && Math.floor(base / size) === Math.floor(value / size);
+      }
+
+      function reservationItems() {
+        const data = lanPicker.isNew() ? null : recordData('reservations', lanPicker.value());
+        return data && Array.isArray(data.items) ? data.items : [];
+      }
+
+      function reservationName(item) { return item.remark || item.mac_address; }
+
+      // The stored LAN's subnet: the actions work on what is stored, not on
+      // edits in the form above.
+      function storedCidr() {
+        const data = recordData('profiles', lanPicker.value()) || {};
+        const list = Array.isArray(data.addresses) ? data.addresses : [];
+        return String(data.dhcpv4_cidr || list.find(function (item) { return !String(item).includes(':'); }) || '');
+      }
+
+      function renderReservations() {
+        if (!reservationsCard) return;
+        // A LAN that is not saved yet has nothing to keep them with.
+        reservationsCard.hidden = lanPicker.isNew() || !recordData('profiles', lanPicker.value());
+        reservationsBody.replaceChildren();
+        const items = reservationItems();
+        const serving = !!(lastDHCPv4PlanData && lastDHCPv4PlanData.enabled === true);
+        if (items.length && !serving) reservationsBody.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.dhcpOff') }));
+        if (!items.length) {
+          reservationsBody.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.empty') }));
+          F.requestResize();
+          return;
+        }
+        // What the DHCPv4 plan carries is handed out.
+        const planned = new Set((serving && Array.isArray(lastDHCPv4PlanData.reservations) ? lastDHCPv4PlanData.reservations : []).map(function (item) { return item.mac_address; }));
+        const headers = [T('reservations.col.address'), T('reservations.col.remark'), T('reservations.col.mac'), T('reservations.col.state'), ''];
+        const roles = [F.classes.mono, F.classes.cellWrap || 'veer-cell-wrap', F.classes.mono, F.classes.cellStatus, F.classes.cellActions];
+        reservationsBody.appendChild(F.h('div', { className: 'lan-reservation-table' }, [F.h('table', { className: F.classes.table }, [
+          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+          F.h('tbody', null, items.map(function (item) {
+            const active = planned.has(item.mac_address);
+            const key = active ? 'reservations.active' : (serving ? 'reservations.outside' : 'reservations.inactive');
+            const state = F.h('span', {
+              className: F.classes.status, text: T(key), title: active || !serving ? '' : T('reservations.outside.hint'),
+              attrs: { 'data-tone': active ? 'live' : (serving ? 'warn' : 'off') }
+            });
+            const cells = [item.ipv4_address, item.remark || '—', item.mac_address, state, F.h('div', { className: 'lan-row-actions' }, [
+              reservationButton('action.edit', function () { openReservationEditor(item); }),
+              reservationButton('action.delete', function () { deleteReservation(item); }, true)
+            ])];
+            return F.h('tr', null, cells.map(function (value, index) {
+              const cell = F.h('td', null, [value instanceof Node ? value : String(value)]);
+              if (headers[index]) cell.setAttribute('data-label', headers[index]);
+              if (roles[index]) cell.className = roles[index];
+              return cell;
+            }));
+          }))
+        ])]));
+        F.requestResize();
+      }
+
+      function reservationButton(labelKey, handler, danger) {
+        const button = F.button(T(labelKey), function () { if (!readOnly() && !pendingButton) handler(); }, true);
+        F.setButtonState(button, { label: T(labelKey), disabled: readOnly(), title: readOnly() ? T('hint.readOnly') : '', tone: danger ? 'danger' : '' });
+        return button;
+      }
+
+      function openReservationEditor(item) {
+        reservationEditing = { mac: item ? item.mac_address : '' };
+        reservationError = '';
+        reservationMac.value = item ? item.mac_address : '';
+        // The reservation belongs to the device: another MAC is another one.
+        reservationMac.readOnly = !!item;
+        reservationAddress.value = item ? item.ipv4_address : '';
+        reservationRemark.value = item ? item.remark || '' : '';
+        renderReservationEditor();
+        (item ? reservationAddress : reservationMac).focus();
+      }
+
+      function closeReservationEditor() {
+        reservationEditing = null;
+        reservationError = '';
+        renderReservationEditor();
+      }
+
+      function renderReservationEditor() {
+        if (!reservationEditor) return;
+        reservationEditor.hidden = !reservationEditing;
+        reservationTitle.textContent = !reservationEditing ? '' : (reservationEditing.mac ? T('reservations.edit', { mac: reservationEditing.mac }) : T('reservations.new'));
+        reservationErrorBody.replaceChildren();
+        reservationErrorBody.hidden = !reservationError;
+        if (reservationError) reservationErrorBody.appendChild(runtimeNote(reservationError));
+        F.requestResize();
+      }
+
+      // What the form is wrong about, or ''. The plugin checks again.
+      function reservationProblem(mac, address) {
+        if (!mac) return T('error.macInvalid');
+        if (ipv4Number(address) < 0) return T('error.reservationAddress');
+        const cidr = storedCidr();
+        if (cidr && !ipv4InCidr(address, cidr)) return T('error.reservationOutside', { address, cidr });
+        const other = reservationItems().find(function (item) { return item.ipv4_address === address && item.mac_address !== mac; });
+        return other ? T('error.reservationTaken', { address, name: reservationName(other) }) : '';
+      }
+
+      async function saveReservation() {
+        if (readOnly() || !reservationEditing || pendingButton) return;
+        const mac = unicastMac(reservationMac.value);
+        const address = reservationAddress.value.trim();
+        const remark = reservationRemark.value.trim();
+        const lan = lanPicker.value();
+        reservationError = reservationProblem(mac, address);
+        if (reservationError) {
+          renderReservationEditor();
+          return;
+        }
+        setBusy(reservationSaveButton, true, T('status.saving'));
+        try {
+          await F.action('set_reservation', { lan_id: lan, mac_address: mac, ipv4_address: address, remark });
+          reservationEditing = null;
+          notify(T('toast.reservationSaved', { address, name: remark || mac }));
+        } catch (e) {
+          reservationError = F.errorText(e);
+        } finally {
+          setBusy(reservationSaveButton, false);
+        }
+        renderReservationEditor();
+        await reloadReservations();
+      }
+
+      async function deleteReservation(item) {
+        const lan = lanPicker.value();
+        const name = reservationName(item);
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.reservationTitle'),
+            message: T('confirm.reservationMessage', { name, address: item.ipv4_address }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed || readOnly()) return;
+          await F.action('delete_reservation', { lan_id: lan, mac_address: item.mac_address });
+          if (reservationEditing && reservationEditing.mac === item.mac_address) closeReservationEditor();
+          notify(T('toast.reservationDeleted', { name }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadReservations();
+      }
+
+      async function reloadReservations() {
+        try {
+          const values = await Promise.all([listResource('reservations'), listResource('dhcpv4_plans')]);
+          records.reservations = values[0];
+          records.dhcpv4Plans = values[1];
+          lastDHCPv4PlanData = recordData('dhcpv4Plans', lanPicker.value());
+        } catch (e) {
+          notifyError(e);
+        }
+        renderReservations();
+        renderPlan();
       }
 
       lanPicker.onChange(async function (selection) {
@@ -1510,8 +1784,10 @@
           selection = target;
         }
         if (selection.isNew) resetForm(); else fillForm(selection.key);
+        closeReservationEditor();
         renderStatus();
         renderPlan();
+        renderReservations();
         if (selection.isNew) updateTraffic({ available: false });
         else loadTraffic({ key: selection.key, silent: true });
         setStatus('status.idle');
@@ -1553,6 +1829,36 @@
       refreshButton = i18nButton('action.refresh', function () {
         runButtonTask(refreshButton, T('action.refresh'), function () { return loadStatus(); }).catch(function () {});
       }, true);
+      reservationAddButton = i18nButton('action.add', function () { openReservationEditor(null); }, true);
+      reservationSaveButton = i18nButton('action.saveReservation', saveReservation);
+      reservationCancelButton = i18nButton('action.cancel', closeReservationEditor, true);
+      reservationTitle = F.h('h3', { className: 'lan-section-title' });
+      reservationEditor = F.h('div', { className: 'lan-reservation-editor', attrs: { hidden: true } }, [
+        reservationTitle,
+        F.h('div', { className: 'lan-form-grid' }, [
+          field('reservations.col.mac', reservationMac),
+          field('reservations.col.address', reservationAddress),
+          field('reservations.col.remark', reservationRemark)
+        ]),
+        reservationErrorBody,
+        F.h('div', { className: F.classes.toolbar + ' lan-reservation-actions' }, [reservationCancelButton, reservationSaveButton])
+      ]);
+      reservationEditor.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' && event.target.matches('input')) { event.preventDefault(); saveReservation(); }
+        if (event.key === 'Escape' && !pendingButton) closeReservationEditor();
+      });
+      reservationsCard = F.card([
+        F.h('div', { className: 'lan-card-head' }, [
+          F.h('div', { className: 'lan-title-row' }, [
+            textNode('h2', { className: F.classes.title }, 'reservations.title'),
+            tip('reservations.desc')
+          ]),
+          reservationAddButton
+        ]),
+        reservationEditor,
+        reservationsBody
+      ], { className: 'lan-reservations-card' });
+      reservationsCard.hidden = true;
       syncActionButtons();
       lanProfileField = field('field.lanID', lanPicker.element);
       lanProfileField.hidden = true;
@@ -1624,6 +1930,7 @@
               refreshButton
             ])
           ], { className: 'lan-config-card' }),
+          reservationsCard,
           F.h('div', { className: 'lan-output-grid' }, [
             F.card([
               textNode('h2', { className: F.classes.title }, 'lastStatus.title'),

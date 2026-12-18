@@ -869,3 +869,153 @@ fn hardening_validation_read_only_dns_local_and_disabled_error_isolation() {
     lh.action("teardown", json!({"lan_id": "default"})).unwrap();
     assert!(lh.fake.timer(dns_local::GRACE_TIMER).is_none());
 }
+
+fn reservation_lan(h: &mut Harness<LanCore>) {
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["192.168.60.1/24"], "dhcpv4_enabled": true})).unwrap();
+}
+
+/// What the stored DHCPv4 plan reserves, as "mac address remark".
+fn planned(h: &Harness<LanCore>) -> Vec<String> {
+    let entry = |item: &Value| format!("{} {} {}", js::text(&item["mac_address"]), js::text(&item["ipv4_address"]), js::text(&item["remark"]));
+    js::array(&h.fake.data("dhcpv4_plans", "default")["reservations"]).iter().map(entry).collect()
+}
+
+#[test]
+fn a_reservation_reaches_the_dhcpv4_plan_and_nothing_else_is_applied() {
+    let (_, mut h) = fixture(None);
+    reservation_lan(&mut h);
+    let before = h.fake.data("dhcpv4_plans", "default");
+    assert!(before.get("reservations").is_none(), "{before}");
+    h.fake.clear_calls();
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02-00-00-00-00-AA", "ipv4_address": "192.168.60.50", "remark": " printer "})).unwrap();
+    assert_eq!(planned(&h), ["02:00:00:00:00:aa 192.168.60.50 printer"]);
+    assert!(!h.fake.call_names().iter().any(|name| name.starts_with("net.")), "no link work: {:?}", h.fake.call_names());
+    // The plan is otherwise as it was.
+    let mut after = h.fake.data("dhcpv4_plans", "default");
+    reservations::set_in_plan(&mut after, Vec::new());
+    assert_eq!(after, before);
+
+    // A second device, then the first one moves; kept by address.
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "0200.0000.00bb", "ipv4_address": "192.168.60.9"})).unwrap();
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:aa", "ipv4_address": "192.168.60.200", "remark": "printer"})).unwrap();
+    let want = ["02:00:00:00:00:bb 192.168.60.9 ", "02:00:00:00:00:aa 192.168.60.200 printer"];
+    assert_eq!(planned(&h), want);
+    // A full apply, the repair timer and saving the profile keep them.
+    reservation_lan(&mut h);
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert_eq!(planned(&h), want);
+    assert!(h.fake.data("profiles", "default").get("reservations").is_none());
+    assert!(h.fake.data("status", "default")["dhcpv4_plan"].get("reservations").is_none(), "the status record stays small");
+
+    // Deleting one, and one that is not there.
+    h.action("delete_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:BB"})).unwrap();
+    assert_eq!(planned(&h), want[1..]);
+    h.fake.clear_calls();
+    h.action("delete_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:bb"})).unwrap();
+    assert!(!h.fake.call_names().iter().any(|name| name == "resources.set"));
+    h.action("delete_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:aa"})).unwrap();
+    assert_eq!(h.fake.data("dhcpv4_plans", "default"), before);
+}
+
+#[test]
+fn a_reservation_must_fit_the_lan() {
+    let (_, mut h) = fixture(None);
+    reservation_lan(&mut h);
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:01", "ipv4_address": "192.168.60.50"})).unwrap();
+    let mut refused = |mut payload: Value, want: &str| {
+        payload["lan_id"] = js::or(g(&payload, "lan_id"), &json!("default")).clone();
+        let err = h.action("set_reservation", payload.clone()).unwrap_err().to_string();
+        assert!(err.contains(want), "{payload}: {err}");
+    };
+    let mac = "02:00:00:00:00:02";
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.61.5"}), "outside the LAN's subnet 192.168.60.0/24");
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.1"}), "router's own address");
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.0"}), "not a host address");
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.255"}), "not a host address");
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.50"}), "already reserved for 02:00:00:00:00:01");
+    refused(json!({"mac_address": mac, "ipv4_address": "2001:db8::1"}), "must be an IPv4 address");
+    refused(json!({"mac_address": mac, "ipv4_address": ""}), "must be an IPv4 address");
+    for bad in ["", "02:00:00:00:00", "02:00:00:00:00:0g", "01:00:5e:00:00:01", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"] {
+        refused(json!({"mac_address": bad, "ipv4_address": "192.168.60.51"}), "MAC address");
+    }
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.51", "remark": "x".repeat(65)}), "remark");
+    refused(json!({"mac_address": mac, "ipv4_address": "192.168.60.51", "remark": "a\nb"}), "remark");
+    refused(json!({"lan_id": "guest", "mac_address": mac, "ipv4_address": "192.168.60.51"}), "no LAN guest");
+    assert!(h.action("set_reservation", json!({"mac_address": mac, "ipv4_address": "192.168.60.51"})).unwrap_err().to_string().contains("lan_id is required"));
+    assert_eq!(planned(&h), ["02:00:00:00:00:01 192.168.60.50 "]);
+}
+
+/// The host refuses a whole plan for one reservation outside its subnet.
+#[test]
+fn reservations_of_another_subnet_wait_outside_the_plan() {
+    let (_, mut h) = fixture(None);
+    reservation_lan(&mut h);
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:01", "ipv4_address": "192.168.60.50"})).unwrap();
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:02", "ipv4_address": "192.168.60.51"})).unwrap();
+    let moved = |h: &mut Harness<LanCore>, address: &str| {
+        h.action("apply_network", json!({"lan_id": "default", "addresses": [address], "dhcpv4_cidr": address, "dhcpv4_enabled": true})).unwrap();
+    };
+    moved(&mut h, "192.168.70.1/24");
+    assert!(planned(&h).is_empty());
+    assert_eq!(h.fake.data("dhcpv4_plans", "default")["enabled"], true);
+    // The router itself takes one of the addresses.
+    moved(&mut h, "192.168.60.50/24");
+    assert_eq!(planned(&h), ["02:00:00:00:00:02 192.168.60.51 "]);
+    moved(&mut h, "192.168.60.1/24");
+    assert_eq!(planned(&h).len(), 2);
+}
+
+#[test]
+fn a_lan_without_dhcpv4_keeps_reservations_until_it_serves() {
+    let (_, mut h) = fixture(None);
+    let mut profile = json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["192.168.60.1/24"], "dhcpv4_enabled": false});
+    h.action("apply_network", profile.clone()).unwrap();
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:01", "ipv4_address": "192.168.60.50"})).unwrap();
+    assert!(planned(&h).is_empty());
+    profile["dhcpv4_enabled"] = json!(true);
+    h.action("apply_network", profile).unwrap();
+    assert_eq!(planned(&h).len(), 1);
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert!(planned(&h).is_empty(), "a plan that serves nothing carries none");
+}
+
+#[test]
+fn a_refused_plan_puts_the_stored_reservations_back() {
+    let (_, mut h) = fixture(None);
+    reservation_lan(&mut h);
+    h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:01", "ipv4_address": "192.168.60.50"})).unwrap();
+    let stored = h.fake.data("reservations", "default");
+    let fake = h.fake.clone();
+    h.fake.adapter("resources.set", move |args| {
+        if args[0] == "dhcpv4_plans" && args[2]["reservations"].as_array().is_some_and(|items| items.len() > 1) {
+            return Err("resources.set: apply dhcpv4_plans: refused".to_string());
+        }
+        fake.call_builtin("resources.set", args)
+    });
+    let err = h.action("set_reservation", json!({"lan_id": "default", "mac_address": "02:00:00:00:00:02", "ipv4_address": "192.168.60.51"})).unwrap_err().to_string();
+    assert!(err.contains("refused") && !err.contains("restore"), "{err}");
+    assert_eq!(h.fake.data("reservations", "default"), stored);
+    assert_eq!(planned(&h).len(), 1);
+}
+
+#[test]
+fn the_reservation_limit_fits_the_records() {
+    let (_, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/16"], "dhcpv4_enabled": true})).unwrap();
+    // The longest remark in UTF-8: four bytes a character.
+    let remark = "\u{1F5A8}".repeat(64);
+    let set = |h: &mut Harness<LanCore>, i: usize| {
+        h.action("set_reservation", json!({"lan_id": "default", "mac_address": format!("02:00:00:00:{:02x}:{:02x}", i >> 8, i & 255), "ipv4_address": format!("10.0.{}.{}", 100 + i / 200, 10 + i % 200), "remark": remark}))
+    };
+    for i in 0..reservations::MAX_RESERVATIONS {
+        set(&mut h, i).unwrap();
+    }
+    assert!(set(&mut h, 999).unwrap_err().to_string().contains("at most 200"));
+    set(&mut h, 7).unwrap();
+    let manifest: Value = include_str!("../plugin.json").parse().unwrap();
+    for id in ["reservations", "dhcpv4_plans"] {
+        let resource = js::array(&manifest["control"]["register"]["resources"]).into_iter().find(|resource| resource["id"] == id).unwrap();
+        let size = h.fake.data(id, "default").to_string().len() as u64;
+        assert!(size < resource["max_record_bytes"].as_u64().unwrap(), "{id}: {size} bytes");
+    }
+}
