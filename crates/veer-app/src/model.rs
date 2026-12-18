@@ -5213,6 +5213,9 @@ veer_gocompat::go_json_struct! {
         /// The panel and the API cannot change anything (read-only mode;
         /// not in Go).
         pub read_only: bool => "read_only" [omitempty],
+        /// What this build was made without (`edition::missing_panel_parts`;
+        /// not in Go).
+        pub missing_parts: GoSlice<String> => "missing_parts" [omitempty],
     }
 }
 

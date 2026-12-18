@@ -17,6 +17,7 @@ use veer_store::Db;
 
 use super::ranges::*;
 use super::rules::*;
+#[cfg(feature = "sites")]
 use super::sites::*;
 use super::stats::*;
 use super::support::Pm;
@@ -24,10 +25,14 @@ use super::workers::*;
 use crate::api_request::API_JSON_BATCH_BODY_MAX_BYTES;
 use crate::api_validation::summarize_rule_issues;
 use crate::config::{EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG, EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE, EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC, KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_FIXED};
-use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
 use crate::dataplane_policy::{egress_target_rule_id, EgressTarget, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime};
 use crate::db::test_support::open_test_db;
-use crate::db::{db_add_egress_nat, db_add_managed_network, db_add_range, db_add_rule, db_add_site, db_get_ranges, db_get_rule, db_get_rules, db_get_site};
+use crate::db::{db_add_egress_nat, db_add_managed_network, db_add_range, db_add_rule, db_get_ranges, db_get_rules};
+#[cfg(feature = "sites")]
+use crate::db::db_add_site;
+#[cfg(all(feature = "userspace-forward", feature = "sites"))]
+use crate::db::{db_get_rule, db_get_site};
 use crate::egress_nat::{EGRESS_NAT_TYPE_FULL_CONE, EGRESS_NAT_TYPE_SYMMETRIC, WORKER_KIND_EGRESS_NAT};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::host_network::InterfaceInfo;
@@ -38,10 +43,12 @@ use crate::kernel_runtime::{
 use crate::managed_network_runtime::managed_network_synthetic_id;
 use crate::model::{
     Config, CurrentConnsResponse, EgressNAT, EgressNATStatsListResponse, EgressNATStatsReport, KernelRuntimeResponse, ManagedNetwork, PortRange, PortRangeStatus,
-    RangeStatsListResponse, RangeStatsReport, Rule, RuleBatchRequest, RuleStatsListResponse, RuleStatsReport, RuleStatus, RuleValidateResponse, Site, SiteStatus,
+    RangeStatsListResponse, RangeStatsReport, Rule, RuleBatchRequest, RuleStatsListResponse, RuleStatsReport, RuleStatus, RuleValidateResponse,
     ValidationErrorResponse, WorkerListResponse,
 };
-use crate::procmgr::{KernelCandidateOwner, ProcessManager, WorkerInfo, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED};
+#[cfg(feature = "sites")]
+use crate::model::{Site, SiteStatus};
+use crate::procmgr::{KernelCandidateOwner, ProcessManager, WorkerInfo, WORKER_KIND_RANGE, WORKER_KIND_RULE};
 use crate::procmgr_kernel_netlink::new_kernel_netlink_recovery_trigger;
 use crate::procmgr_kernel_retry_partial::KernelNetlinkOwnerRetryCooldownState;
 
@@ -105,6 +112,7 @@ fn port_range(in_ip: &str, start: i64, end: i64, out_ip: &str, out_start: i64, p
     }
 }
 
+#[cfg(feature = "sites")]
 fn site(domain: &str, backend_ip: &str, http: i64, https: i64) -> Site {
     Site { domain: domain.into(), listen_ip: "0.0.0.0".into(), backend_ip: backend_ip.into(), backend_http: http, backend_https: https, enabled: true, ..Default::default() }
 }
@@ -124,6 +132,7 @@ fn egress(parent: &str, child: &str, out: &str, source: &str, protocol: &str, na
 
 // ---- api_validation_response_test.go ----
 
+#[cfg(feature = "sites")]
 #[test]
 fn handle_add_site_validation_error_includes_issues() {
     let db = open_test_db();
@@ -165,25 +174,30 @@ fn handle_delete_not_found_and_invalid_id_include_issues() {
     let p = pm();
     let w = call(handle_delete_rule, json_request::<Rule>("DELETE", "/api/rules?id=404", None), Some(&db.db), Some(&p));
     assert_validation_issue(&w, 404, "delete", "id", "rule not found");
-    let w = call(handle_delete_site, json_request::<Rule>("DELETE", "/api/sites?id=404", None), Some(&db.db), Some(&p));
-    assert_validation_issue(&w, 404, "delete", "id", "site not found");
-    let w = call(handle_delete_site, json_request::<Rule>("DELETE", "/api/sites?id=bad", None), Some(&db.db), Some(&p));
-    assert_validation_issue(&w, 400, "delete", "id", "invalid id");
+    #[cfg(feature = "sites")]
+    for (id, code, message) in [("404", 404, "site not found"), ("bad", 400, "invalid id")] {
+        let w = call(handle_delete_site, json_request::<Rule>("DELETE", &format!("/api/sites?id={id}"), None), Some(&db.db), Some(&p));
+        assert_validation_issue(&w, code, "delete", "id", message);
+    }
     let w = call(handle_delete_range, json_request::<Rule>("DELETE", "/api/ranges?id=404", None), Some(&db.db), Some(&p));
     assert_validation_issue(&w, 404, "delete", "id", "range not found");
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn handle_update_and_toggle_not_found_include_issues() {
     let db = open_test_db();
     let p = pm();
-    let mut s = site("example.com", "192.0.2.10", 8080, 0);
-    s.id = 404;
-    s.enabled = false;
-    let w = call(handle_update_site, json_request("PUT", "/api/sites", Some(&s)), Some(&db.db), Some(&p));
-    assert_validation_issue(&w, 404, "update", "id", "site not found");
-    let w = call(handle_toggle_site, json_request::<Rule>("POST", "/api/sites/toggle?id=404", None), Some(&db.db), Some(&p));
-    assert_validation_issue(&w, 404, "toggle", "id", "site not found");
+    #[cfg(feature = "sites")]
+    {
+        let mut s = site("example.com", "192.0.2.10", 8080, 0);
+        s.id = 404;
+        s.enabled = false;
+        let w = call(handle_update_site, json_request("PUT", "/api/sites", Some(&s)), Some(&db.db), Some(&p));
+        assert_validation_issue(&w, 404, "update", "id", "site not found");
+        let w = call(handle_toggle_site, json_request::<Rule>("POST", "/api/sites/toggle?id=404", None), Some(&db.db), Some(&p));
+        assert_validation_issue(&w, 404, "toggle", "id", "site not found");
+    }
     let w = call(handle_add_range, json_request("POST", "/api/ranges", Some(&PortRange::default())), Some(&db.db), Some(&p));
     assert_validation_issue(&w, 400, "create", "range", "in_ip, start_port, end_port, out_ip are required");
     let mut pr = port_range("0.0.0.0", 10000, 10000, "192.0.2.20", 10000, "tcp");
@@ -198,9 +212,12 @@ fn handle_update_and_toggle_not_found_include_issues() {
 #[test]
 fn handle_add_site_rejects_unknown_json_field_and_batch_rejects_oversized_body() {
     let db = open_test_db();
-    let body = r#"{"domain":"example.com","listen_ip":"0.0.0.0","backend_ip":"192.0.2.10","backend_http":8080,"unexpected":true}"#;
-    let w = call(handle_add_site, raw_request("POST", "/api/sites", body), Some(&db.db), Some(&pm()));
-    assert_eq!((w.code(), w.body_string().as_str()), (400, "{\"error\":\"invalid request body\"}\n"));
+    #[cfg(feature = "sites")]
+    {
+        let body = r#"{"domain":"example.com","listen_ip":"0.0.0.0","backend_ip":"192.0.2.10","backend_http":8080,"unexpected":true}"#;
+        let w = call(handle_add_site, raw_request("POST", "/api/sites", body), Some(&db.db), Some(&pm()));
+        assert_eq!((w.code(), w.body_string().as_str()), (400, "{\"error\":\"invalid request body\"}\n"));
+    }
     let payload = format!(
         r#"{{"create":[{{"in_ip":"0.0.0.0","in_port":10000,"out_ip":"192.0.2.10","out_port":10000,"protocol":"tcp","remark":"{}"}}]}}"#,
         "x".repeat(API_JSON_BATCH_BODY_MAX_BYTES as usize)
@@ -211,6 +228,7 @@ fn handle_add_site_rejects_unknown_json_field_and_batch_rejects_oversized_body()
 
 // ---- api_enabled_test.go ----
 
+#[cfg(all(feature = "userspace-forward", feature = "sites"))]
 #[test]
 fn explicit_resource_enabled_is_idempotent() {
     let db = open_test_db();
@@ -295,6 +313,7 @@ fn handle_list_rules_filter_errors_and_empty_list() {
 }
 
 // TestHandleListSitesMarksSharedProxyFailures (procmgr_worker_recovery_test.go).
+#[cfg(feature = "sites")]
 #[test]
 fn handle_list_sites_marks_shared_proxy_failures() {
     let db = open_test_db();
@@ -719,6 +738,7 @@ fn handle_list_current_conns_uses_shared_kernel_snapshot_instead_of_aggregate_ca
     assert_eq!((resp.rules[0].rule_id, resp.rules[0].current_conns), (rule_id, 7));
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn handle_list_site_stats_is_sorted_and_never_null() {
     let w = call(|w, r, _, pm| handle_list_site_stats(w, r, pm), Request::new("GET", "/api/sites/stats", Vec::new()), None, Some(&pm()));
@@ -761,7 +781,7 @@ fn kernel_runtime(p: &Arc<ProcessManager>, target: &str, no_cache: bool) -> Kern
 }
 
 fn plan(fallback: &str) -> RuleDataplanePlan {
-    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: fallback.into(), ..Default::default() }
+    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: fallback.into(), ..Default::default() }
 }
 
 #[test]
@@ -1056,6 +1076,7 @@ fn handle_list_workers_includes_managed_network_auto_egress_nat_worker() {
     assert_eq!(item.effective_kernel_engine, KERNEL_ENGINE_TC);
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn handle_list_workers_includes_shared_proxy_enabled_site_count() {
     let db = open_test_db();
@@ -1065,11 +1086,11 @@ fn handle_list_workers_includes_shared_proxy_enabled_site_count() {
         db_add_site(&db.db, &s).unwrap();
     }
     let p = Arc::new(ProcessManager { binary_hash: "proxyhash".into(), ..ProcessManager::bare() });
-    p.state.lock().workers.shared_proxy = Some(WorkerInfo { kind: WORKER_KIND_SHARED.into(), running: true, binary_hash: "proxyhash".into(), ..Default::default() });
+    p.state.lock().workers.shared_proxy = Some(WorkerInfo { kind: crate::procmgr::WORKER_KIND_SHARED.into(), running: true, binary_hash: "proxyhash".into(), ..Default::default() });
     let resp = workers(&db.db, &p);
     assert_eq!(resp.workers.len(), 1);
     let worker = &resp.workers[0];
-    assert_eq!((worker.kind.as_str(), worker.status.as_str(), worker.site_count), (WORKER_KIND_SHARED, "running", 2));
+    assert_eq!((worker.kind.as_str(), worker.status.as_str(), worker.site_count), (crate::procmgr::WORKER_KIND_SHARED, "running", 2));
 }
 
 #[test]
@@ -1215,6 +1236,7 @@ fn handle_list_workers_pages_and_maps_draining_workers() {
 
 // ---- writes ----
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn rule_writes_round_trip_through_the_handlers() {
     let db = open_test_db();
@@ -1264,14 +1286,21 @@ fn write_forward_rule_plan_plugin_for_test(plugins_dir: &std::path::Path, id: &s
     );
 }
 
+/// The plan names an interface of this machine for both sides, as a build that
+/// forwards in the kernel only wants it. Only Linux lists the interfaces.
 fn insert_plugin_forward_rule_plan_for_test(db: &Db, plugin_id: &str, key: &str, data_json: &str, enabled: bool) {
+    let (interfaces, _) = crate::api_validation::load_host_validation_data().unwrap();
+    let data_json = match interfaces.first() {
+        Some(name) => format!(r#"{{"in_interface":"{name}","out_interface":"{name}",{}"#, data_json.strip_prefix('{').unwrap()),
+        None => data_json.into(),
+    };
     veer_store::add_plugin_record(
         db,
         &veer_store::PluginRecord {
             plugin_id: plugin_id.into(),
             resource_id: crate::plugin_forward_rule_plan::PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID.into(),
             record_key: key.into(),
-            data_json: data_json.into(),
+            data_json,
             enabled,
             ..Default::default()
         },
@@ -1288,6 +1317,7 @@ fn plugin_cfg(dir: &std::path::Path, plugins_enabled: Option<bool>, default_engi
     })
 }
 
+#[cfg_attr(not(any(feature = "userspace-forward", target_os = "linux")), ignore = "needs the host's interfaces or userspace forwarding")]
 #[test]
 fn plugin_forward_rule_plan_compiles_active_plugin_record() {
     let dir = crate::db::test_support::TempDir::new();
@@ -1314,6 +1344,7 @@ fn plugin_forward_rule_plan_compiles_active_plugin_record() {
     assert_eq!(rule.kernel_owner_key, crate::plugin_forward_rule_plan::plugin_forward_rule_owner_key("forward_orchestrator", "web"));
 }
 
+#[cfg_attr(not(any(feature = "userspace-forward", target_os = "linux")), ignore = "needs the host's interfaces or userspace forwarding")]
 #[test]
 fn plugin_forward_rule_plan_requires_active_plugin_and_no_conflict() {
     let dir = crate::db::test_support::TempDir::new();
@@ -1384,6 +1415,7 @@ fn forward_plan_pm(db: &Db, cfg: Config, runtime: Arc<RecordingKernelRuntime>) -
     Arc::new(ProcessManager { db: Some(db.clone()), cfg: Some(Arc::new(cfg)), kernel_runtime: Some(runtime), ..ProcessManager::bare() })
 }
 
+#[cfg_attr(not(any(feature = "userspace-forward", target_os = "linux")), ignore = "needs the host's interfaces or userspace forwarding")]
 #[test]
 fn plugin_forward_rule_plan_redistributes_to_kernel_runtime() {
     let dir = crate::db::test_support::TempDir::new();
@@ -1412,6 +1444,7 @@ fn plugin_forward_rule_plan_redistributes_to_kernel_runtime() {
     assert!(st.kernel.kernel_rules.get(&rule.id).copied().unwrap_or(false));
 }
 
+#[cfg_attr(not(any(feature = "userspace-forward", target_os = "linux")), ignore = "needs the host's interfaces or userspace forwarding")]
 #[test]
 fn plugin_forward_rule_plan_appears_in_effective_rule_apis() {
     let dir = crate::db::test_support::TempDir::new();

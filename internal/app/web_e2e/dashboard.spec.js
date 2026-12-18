@@ -4329,3 +4329,57 @@ test('firewall page edits ICMP and catch-all policies, sets and connection track
     await page.screenshot({ path: testInfo.outputPath('firewall-' + theme + '.png'), fullPage: true });
   }
 });
+
+test('a build without sites and userspace forwarding leaves their pages out and says why a rule is not forwarded', async ({ page }, testInfo) => {
+  const mobile = testInfo.project.name.startsWith('mobile');
+  const siteRequests = [];
+  await installDashboardFixtures(page, mobile ? 'en-US' : 'zh-CN');
+  await page.route('**/api/auth/session', (route) => route.fulfill({ json: { ...signedInView('root@system', 'system'), missing_parts: ['userspace-forward', 'sites'] } }));
+  await page.route('**/api/sites**', (route) => {
+    siteRequests.push(route.request().url());
+    return route.fulfill({ status: 501, json: { error: 'this build of veer has no sites: the HTTP and TLS proxy behind them was left out' } });
+  });
+  const rule = (id, more) => ({ id, in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 8000 + id, out_interface: 'vmbr1', out_ip: '10.0.0.' + id, out_port: 80, protocol: 'tcp', remark: 'rule-' + id, tag: '', enabled: true, transparent: false, ...more });
+  await page.route('**/api/rules', (route) => route.fulfill({ json: [
+    rule(1, { status: 'running', effective_engine: 'kernel', effective_kernel_engine: 'tc', kernel_eligible: true }),
+    rule(2, { status: 'error', effective_engine: 'none', kernel_eligible: true, fallback_reason: 'the table is full', runtime_error: 'not forwarded: the table is full (this build of veer has no userspace forwarding)' })
+  ] }));
+  await page.route('**/api/rules/stats**', (route) => route.fulfill({ json: { items: [], page: 1, page_size: 500, total: 0 } }));
+  await page.route('**/api/kernel/**', (route) => route.fulfill({ json: {} }));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  // The page a full build was left on.
+  await page.addInitScript(() => { if (window === window.top) localStorage.setItem('veer_active_tab', 'sites'); });
+  await page.goto('/#sites');
+  await expect(page.locator('#masterVersion')).toHaveText('01234567');
+  await expect(page.locator('#tab-rules')).toBeVisible();
+  await expect(page.locator('#tab-sites')).toBeHidden();
+
+  const row = page.locator('#rulesBody tr').filter({ hasText: 'rule-2' });
+  await expect(row.locator('.resource-reason')).toHaveText(mobile ? 'Not forwarded: the table is full (this build has no userspace forwarding)' : '未转发：the table is full（当前版本没有用户态转发）');
+  await expect(page.locator('#rulesBody tr').filter({ hasText: 'rule-1' }).locator('.resource-reason')).toHaveCount(0);
+
+  if (mobile) await page.locator('#sidebarToggle').click();
+  await expect(page.locator('#tab-ranges-button')).toBeVisible();
+  await expect(page.locator('#tab-sites-button')).toBeHidden();
+  if (mobile) await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+k');
+  const commands = page.locator('#commandResults [role="option"]');
+  await expect(commands.filter({ hasText: mobile ? 'Range Mapping' : '端口段' })).not.toHaveCount(0);
+  await expect(commands.filter({ hasText: mobile ? /Site/ : /站点/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  await navigatePage(page, 'diagnostics');
+  await expect(page.locator('#ruleStatsTable, #noRuleStats').first()).toBeAttached();
+  await expect(page.locator('section[data-part="sites"]')).toBeHidden();
+  await page.evaluate(() => window.VeerApp.refreshDashboard({ includeStats: true, includeContext: true }));
+  expect(siteRequests).toEqual([]);
+
+  // What the kernel can never carry is refused; the form says what to change.
+  const reason = await page.evaluate(() => window.VeerApp.getValidationIssueSummary({ issues: [
+    { scope: 'create', index: 1, field: 'in_interface', message: 'is required: this build of veer forwards in the kernel only' },
+    { scope: 'create', index: 1, field: 'out_interface', message: 'is required: this build of veer forwards in the kernel only' }
+  ] }));
+  expect(reason).toBe(mobile ? 'Only the kernel forwards in this build: choose both the inbound and the outbound interface.' : '当前版本只由内核转发，入接口和出接口都要选定。');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-only.png'), fullPage: true });
+});

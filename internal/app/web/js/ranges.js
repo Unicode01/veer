@@ -242,7 +242,7 @@
           };
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
-        range.runtime_error ? app.t('workers.runtimeError') + ': ' + range.runtime_error : '',
+        range.runtime_error ? app.t('workers.runtimeError') + ': ' + app.translateRuntimeReason(range.runtime_error) : '',
         engine.title || ''
       ].filter(Boolean).join('\n');
       const outEndPort = range.out_start_port + (range.end_port - range.start_port);

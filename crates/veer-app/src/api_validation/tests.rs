@@ -10,9 +10,9 @@
 //! and db_constraints_test.go (TestSiteConstraintIssuesFromDBErrorMapsUniqueIndexConflict).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use super::*;
+#[cfg(feature = "sites")]
 use crate::api::sites::site_constraint_issues_from_db_error;
 use crate::db::test_support::open_test_db;
 use crate::db::{db_add_range, db_add_rule, db_add_site};
@@ -45,6 +45,8 @@ fn create(rules: Vec<Rule>) -> RuleBatchRequest {
 
 // ---- api_validation_test.go ----
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[cfg(feature = "sites")]
 #[test]
 fn prepare_rule_batch_rejects_conflict_with_enabled_site() {
     let db = open_test_db();
@@ -54,6 +56,7 @@ fn prepare_rule_batch_rejects_conflict_with_enabled_site() {
     assert!(has_validation_message(&issues, "listener conflicts with site #1 * 0.0.0.0:80 [TCP] domain=example.com"), "{issues:?}");
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn prepare_site_create_rejects_conflict_with_enabled_range() {
     let db = open_test_db();
@@ -73,6 +76,7 @@ fn prepare_site_create_rejects_conflict_with_enabled_range() {
     assert!(has_validation_message(&issues, "listener conflicts with range #1 * 0.0.0.0:443-443 [TCP]"), "{issues:?}");
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn prepare_site_create_rejects_quic_conflict_with_udp_rule() {
     let db = open_test_db();
@@ -83,6 +87,7 @@ fn prepare_site_create_rejects_quic_conflict_with_udp_rule() {
     assert!(has_validation_message(&issues, "listener conflicts with rule #1 * 0.0.0.0:443 [UDP]"), "{issues:?}");
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn prepare_site_create_requires_https_for_quic() {
     let db = open_test_db();
@@ -92,6 +97,7 @@ fn prepare_site_create_requires_https_for_quic() {
     assert!(has_validation_message(&issues, "backend_https_port is required when quic is enabled"), "{issues:?}");
 }
 
+#[cfg(feature = "sites")]
 #[test]
 fn prepare_site_create_allows_shared_listener_but_rejects_duplicate_http_domain() {
     let db = open_test_db();
@@ -109,6 +115,7 @@ fn prepare_site_create_allows_shared_listener_but_rejects_duplicate_http_domain(
     assert!(has_validation_message(&issues, "HTTP route conflicts with site #1 domain=example.com [HTTP]"), "{issues:?}");
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn prepare_range_toggle_rejects_conflict_with_enabled_rule() {
     let db = open_test_db();
@@ -141,6 +148,7 @@ fn prepare_rule_batch_delete_disabled_rule_still_deletes_existing_item() {
 
 // ---- db_constraints_test.go ----
 
+#[cfg(feature = "sites")]
 #[test]
 fn site_constraint_issues_from_db_error_maps_unique_index_conflict() {
     let db = open_test_db();
@@ -165,6 +173,7 @@ fn site_constraint_issues_from_db_error_maps_unique_index_conflict() {
 
 #[test]
 fn port_range_target_bounds() {
+    #[cfg(feature = "userspace-forward")]
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     for (name, start, end, out, valid) in [
         ("last port", 100, 101, 65534, true),
@@ -189,23 +198,31 @@ fn port_range_target_bounds() {
         };
         assert_eq!(validate_port_range_ports(&pr).is_empty(), valid, "{name}: validation");
         let (_, message) = normalize_and_validate_range(pr.clone(), false, &BTreeSet::new(), &HostInterfaceAddrs::new());
-        assert_eq!(message.is_empty(), valid, "{name}: API validation = {message:?}");
-        if valid {
-            continue;
-        }
+        // Without userspace forwarding it also lacks its interfaces.
+        assert_eq!(message.is_empty(), valid && crate::edition::USERSPACE_FORWARD, "{name}: API validation = {message:?}");
         // The kernel planning half is procmgr_kernel_plan's
         // invalid_port_ranges_never_reach_the_kernel.
-        let started = rt.block_on(async {
-            let result = crate::range_worker::start_range_binding_with_degraded_state(0, &pr, Some(Arc::new(crate::worker::RuleStats::default()))).await;
-            if let Ok((binding, _)) = &result {
-                binding.stop().await;
-            }
-            result.is_ok()
-        });
-        assert!(!started, "{name}: invalid persisted range started userspace listeners");
+        #[cfg(feature = "userspace-forward")]
+        if !valid {
+            assert!(!range_starts(&rt, &pr), "{name}: invalid persisted range started userspace listeners");
+        }
     }
 }
 
+/// Whether a range worker starts on the range.
+#[cfg(feature = "userspace-forward")]
+fn range_starts(rt: &tokio::runtime::Runtime, pr: &PortRange) -> bool {
+    rt.block_on(async {
+        let stats = std::sync::Arc::new(crate::worker::RuleStats::default());
+        let result = crate::range_worker::start_range_binding_with_degraded_state(0, pr, Some(stats)).await;
+        if let Ok((binding, _)) = &result {
+            binding.stop().await;
+        }
+        result.is_ok()
+    })
+}
+
+#[cfg(feature = "userspace-forward")]
 #[test]
 fn range_udp_invalid_target_does_not_report_bound() {
     let pr = PortRange {
@@ -218,14 +235,7 @@ fn range_udp_invalid_target_does_not_report_bound() {
         ..Default::default()
     };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let started = rt.block_on(async {
-        let result = crate::range_worker::start_range_binding_with_degraded_state(0, &pr, Some(Arc::new(crate::worker::RuleStats::default()))).await;
-        if let Ok((binding, _)) = &result {
-            binding.stop().await;
-        }
-        result.is_ok()
-    });
-    assert!(!started, "invalid UDP target reported a successful bind");
+    assert!(!range_starts(&rt, &pr), "invalid UDP target reported a successful bind");
 }
 
 // ---- egress_nat_test.go ----
@@ -370,6 +380,7 @@ fn no_host() -> (BTreeSet<String>, HostInterfaceAddrs) {
     (BTreeSet::new(), HostInterfaceAddrs::new())
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn normalize_and_validate_rule_allows_userspace_ipv6_tcp() {
     let (known, host) = no_host();
@@ -380,6 +391,7 @@ fn normalize_and_validate_rule_allows_userspace_ipv6_tcp() {
     }
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn normalize_and_validate_rule_ipv6_checks() {
     let (known, host) = no_host();
@@ -405,13 +417,31 @@ fn normalize_and_validate_rule_ipv6_checks() {
     assert!(has_validation_message(&issues, "must match outbound IP address family"), "{issues:?}");
 }
 
+#[cfg(feature = "sites")]
 #[test]
-fn normalize_and_validate_site_and_range_allow_ipv6() {
+fn normalize_and_validate_site_allows_ipv6() {
     let (known, host) = no_host();
     let site = Site { domain: "example.com".into(), listen_ip: "::".into(), backend_ip: "2001:db8::30".into(), backend_http: 8080, ..Default::default() };
     let (site, message) = normalize_and_validate_site(site, false, &known, &host);
     assert!(message.is_empty() && site.listen_ip == "::" && site.backend_ip == "2001:db8::30", "{message}");
 
+    let host6 = addrs(&[("eth1", &["2001:db8::2"])]);
+    let site = Site {
+        domain: "example.com".into(),
+        listen_ip: "0.0.0.0".into(),
+        backend_ip: "2001:db8::30".into(),
+        backend_source_ip: "2001:db8::2".into(),
+        backend_http: 8080,
+        ..Default::default()
+    };
+    let (site, message) = normalize_and_validate_site(site, false, &ifaces(&["eth1"]), &host6);
+    assert!(message.is_empty() && site.backend_source_ip == "2001:db8::2", "{message}");
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn normalize_and_validate_range_allows_ipv6() {
+    let (known, host) = no_host();
     for protocol in ["tcp", "udp"] {
         let pr = PortRange {
             in_ip: "::".into(),
@@ -427,16 +457,6 @@ fn normalize_and_validate_site_and_range_allow_ipv6() {
     }
 
     let host6 = addrs(&[("eth1", &["2001:db8::2"])]);
-    let site = Site {
-        domain: "example.com".into(),
-        listen_ip: "0.0.0.0".into(),
-        backend_ip: "2001:db8::30".into(),
-        backend_source_ip: "2001:db8::2".into(),
-        backend_http: 8080,
-        ..Default::default()
-    };
-    let (site, message) = normalize_and_validate_site(site, false, &ifaces(&["eth1"]), &host6);
-    assert!(message.is_empty() && site.backend_source_ip == "2001:db8::2", "{message}");
     let pr = PortRange {
         in_ip: "::".into(),
         start_port: 10000,
@@ -459,6 +479,7 @@ fn rule_ips_overlap_separates_ipv4_and_ipv6() {
     assert!(rule_ips_overlap("0.0.0.0", "192.0.2.10"));
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn prepare_rule_batch_allows_separate_ipv4_and_ipv6_listeners() {
     let db = open_test_db();
@@ -488,11 +509,14 @@ fn validation_rejects_transparent_forwards_to_this_host() {
         let pr = PortRange { in_ip: "203.0.113.10".into(), start_port: 80, end_port: 81, out_ip: backend.into(), protocol: "tcp".into(), transparent: true, ..Default::default() };
         let (_, message) = normalize_and_validate_range(pr, false, &known, &host);
         assert!(message.contains(TRANSPARENT_LOCAL_BACKEND_MESSAGE), "transparent range to {backend}: {message}");
-        let site = Site { domain: "example.test".into(), backend_ip: backend.into(), backend_http: 80, transparent: true, ..Default::default() };
-        let (_, message) = normalize_and_validate_site(site, false, &known, &host);
-        assert!(message.contains(TRANSPARENT_LOCAL_BACKEND_MESSAGE), "transparent site to {backend}: {message}");
+        #[cfg(feature = "sites")]
+        {
+            let site = Site { domain: "example.test".into(), backend_ip: backend.into(), backend_http: 80, transparent: true, ..Default::default() };
+            let (_, message) = normalize_and_validate_site(site, false, &known, &host);
+            assert!(message.contains(TRANSPARENT_LOCAL_BACKEND_MESSAGE), "transparent site to {backend}: {message}");
+        }
     }
-    let r = Rule { transparent: true, ..rule("203.0.113.10", 80, "198.18.0.3", 8080, "tcp") };
+    let r = Rule { in_interface: "vmbr0".into(), out_interface: "vmbr1".into(), transparent: true, ..rule("203.0.113.10", 80, "198.18.0.3", 8080, "tcp") };
     let (_, issues) = normalize_and_validate_rule(r, "create", 0, false, &known, &host);
     assert!(issues.is_empty(), "transparent rule to a guest: {issues:?}");
 }

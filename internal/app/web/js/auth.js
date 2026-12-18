@@ -122,6 +122,24 @@
     if (typeof app.syncPluginTheme === 'function') app.syncPluginTheme();
   };
 
+  // Parts this build of veer was made without (docs/EDITIONS.md): the session
+  // view names them. Their pages and loads are left out instead of showing
+  // what every request would answer (501).
+  app.hasPart = function hasPart(name) {
+    return (app.state.missingParts || []).indexOf(name) < 0;
+  };
+
+  app.setMissingParts = function setMissingParts(parts) {
+    const next = Array.isArray(parts) ? parts.map(String) : [];
+    if ((app.state.missingParts || []).join() === next.join()) return;
+    app.state.missingParts = next;
+    const sites = app.hasPart('sites');
+    document.querySelectorAll('[data-part="sites"]').forEach((item) => { item.hidden = !sites; });
+    if (!sites && app.state.activeTab === 'sites' && typeof app.activateTab === 'function') {
+      app.activateTab('rules', { persist: false });
+    }
+  };
+
   app.handleUnauthorized = function handleUnauthorized(response) {
     const reason = response && response.headers ? response.headers.get('X-Veer-Auth-Reason') || '' : '';
     const hadSession = !!app.state.session;
@@ -144,6 +162,7 @@
       app.state.session = null;
     }
     app.setReadOnly(!!(view && view.authenticated && view.read_only));
+    if (view && view.authenticated) app.setMissingParts(view.missing_parts);
     app.renderSessionIdentity();
     return app.state.session;
   }

@@ -2429,6 +2429,7 @@
   };
 
   app.loadSiteStats = async function loadSiteStats() {
+    if (!app.hasPart('sites')) return;
     try {
       const stats = await app.apiCall('GET', '/api/sites/stats');
       app.state.siteStats.data = (stats || []).map((s) => ({

@@ -11,14 +11,8 @@ use super::*;
 use crate::gocontext::ContextCanceled;
 use crate::model::PortRange;
 use crate::range_worker::start_range_binding_with_degraded_state;
+use crate::worker::test_support::port_guard;
 use crate::worker::{retry_unavailable_rule_bindings, start_rule_binding_with_degraded_state, RuleBinding};
-
-/// Serializes the tests that pick free ports and bind them later (a test
-/// running in parallel could take the port in between).
-pub(crate) async fn port_guard() -> tokio::sync::MutexGuard<'static, ()> {
-    static PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    PORTS.lock().await
-}
 
 /// Go `waitUserspaceBindingStatus`.
 pub(crate) async fn wait_status(group: &UserspaceBindingGroup, bound: i64, degraded: bool) {

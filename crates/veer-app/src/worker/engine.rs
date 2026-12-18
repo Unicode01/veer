@@ -7,14 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use veer_gocompat::json::{GoMap, GoSlice};
 use veer_gocompat::log;
 
 use super::ipc::{run_ipc_loop, IpcClient, IpcDialer, IpcFlow, IpcHandler};
 use super::{
-    build_range_stats_reports, build_rule_stats_reports, diff_configs, retry_unavailable_rule_bindings, reuse_live_rule_stats, rule_stats_map_has_activity,
+    build_range_stats_reports, build_rule_stats_reports, diff_configs, drain_ticker, retry_unavailable_rule_bindings, reuse_live_rule_stats, rule_stats_map_has_activity,
     same_userspace_rule_config, sorted_int64_set_keys, sorted_rule_active_ids, start_rule_binding_with_degraded_state, RuleBinding, RuleStats, RuleStatsMap,
 };
 use crate::gocontext::Ctx;
@@ -170,26 +169,6 @@ impl DrainExit for CancelOnDrain {
     fn exit(&self, ctx: &Ctx) {
         ctx.cancel();
     }
-}
-
-/// Go's drain checkers ticked every 2 s from the start and did nothing until
-/// an upgrade was pending. This waits for `pending` (signalled through
-/// `started`) and returns a ticker on the same 2 s grid from the call, or
-/// none once `ctx` ends.
-pub(crate) async fn drain_ticker(ctx: &Ctx, pending: &AtomicBool, started: &tokio::sync::Notify) -> Option<tokio::time::Interval> {
-    const EVERY: Duration = Duration::from_secs(2);
-    let start = tokio::time::Instant::now();
-    while !pending.load(Ordering::SeqCst) {
-        tokio::select! {
-            _ = ctx.done() => return None,
-            _ = started.notified() => {}
-        }
-    }
-    let ticks = start.elapsed().as_nanos() / EVERY.as_nanos() + 1;
-    let first = start + EVERY * u32::try_from(ticks).unwrap_or(u32::MAX);
-    let mut ticker = tokio::time::interval_at(first, EVERY);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    Some(ticker)
 }
 
 /// Go's `stateMu` fields.

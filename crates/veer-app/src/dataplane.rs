@@ -14,6 +14,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::config::go_trim_space;
+use crate::edition;
 use crate::ip_family::{analyze_ip_literal_pair, canonical_ip_literal, ip_literal_family, parse_ip_literal, IP_FAMILY_IPV4};
 use crate::kernel_runtime::KernelRuleRuntime;
 use crate::model::Rule;
@@ -23,6 +24,10 @@ pub use pending::*;
 pub const RULE_ENGINE_AUTO: &str = "auto";
 pub const RULE_ENGINE_USERSPACE: &str = "userspace";
 pub const RULE_ENGINE_KERNEL: &str = "kernel";
+/// The effective engine of a rule nothing forwards.
+pub const RULE_ENGINE_NONE: &str = "none";
+/// The effective engine of what the kernel does not carry.
+pub const RULE_ENGINE_FALLBACK: &str = if edition::USERSPACE_FORWARD { RULE_ENGINE_USERSPACE } else { RULE_ENGINE_NONE };
 pub const KERNEL_FLOWS_MAP_LIMIT: i64 = 262144;
 
 /// Go `hostInterfaceAddrs`: the visible addresses (canonical literals) of
@@ -385,7 +390,7 @@ impl RuleDataplanePlanner {
     pub fn plan_with_preferred_and_kernel_reason(&self, rule: &Rule, preferred: &str, kernel_reason: &str) -> RuleDataplanePlan {
         let mut plan = RuleDataplanePlan {
             preferred_engine: preferred.to_string(),
-            effective_engine: RULE_ENGINE_USERSPACE.to_string(),
+            effective_engine: RULE_ENGINE_FALLBACK.to_string(),
             addr_refresh: kernel_address_refresh_metadata_for_rule(rule),
             ..Default::default()
         };
@@ -417,6 +422,7 @@ impl RuleDataplanePlanner {
                     plan.fallback_reason = self.kernel_unavailable_reason.clone();
                 }
             }
+            _ if !edition::USERSPACE_FORWARD => plan.fallback_reason = "the rule asks for the userspace engine".to_string(),
             _ => {}
         }
         plan.transient_fallback = kernel_transient_fallback_metadata_for_rule(rule, &plan.fallback_reason);
@@ -442,8 +448,11 @@ impl RuleDataplanePlanner {
 }
 
 /// Go `kernelLocalBackendFallbackReason`.
-pub const KERNEL_LOCAL_BACKEND_FALLBACK_REASON: &str =
-    "kernel dataplane does not forward to an address of this host; user space connects to the local service";
+pub const KERNEL_LOCAL_BACKEND_FALLBACK_REASON: &str = if edition::USERSPACE_FORWARD {
+    "kernel dataplane does not forward to an address of this host; user space connects to the local service"
+} else {
+    "kernel dataplane does not forward to an address of this host"
+};
 
 /// Go `kernelLocalBackendReason`: forwards whose backend is this host itself
 /// (a loopback address or an address of one of its interfaces) stay out of
@@ -693,7 +702,7 @@ mod tests {
         let plan = planner(false, want).plan(&rule("eno1", "eno2"));
         assert!(!plan.kernel_eligible);
         assert_eq!(plan.kernel_reason, want);
-        assert_eq!(plan.effective_engine, RULE_ENGINE_USERSPACE);
+        assert_eq!(plan.effective_engine, RULE_ENGINE_FALLBACK);
         assert_eq!(plan.fallback_reason, want);
     }
 
@@ -703,8 +712,8 @@ mod tests {
     fn rule_dataplane_planner_handles_ipv6_kernel_eligibility() {
         let cases = [
             ("ipv6 fullnat", 1, 8080, "2001:db8::20", false, true, RULE_ENGINE_KERNEL, ""),
-            ("transparent ipv6", 2, 8081, "2001:db8::20", true, false, RULE_ENGINE_USERSPACE, "kernel dataplane currently does not support transparent IPv6 rules"),
-            ("mixed family", 3, 8082, "192.0.2.20", false, false, RULE_ENGINE_USERSPACE, "kernel dataplane does not support mixed IPv4/IPv6 forwarding"),
+            ("transparent ipv6", 2, 8081, "2001:db8::20", true, false, RULE_ENGINE_FALLBACK, "kernel dataplane currently does not support transparent IPv6 rules"),
+            ("mixed family", 3, 8082, "192.0.2.20", false, false, RULE_ENGINE_FALLBACK, "kernel dataplane does not support mixed IPv4/IPv6 forwarding"),
         ];
         let planner = planner(true, "");
         for (name, id, in_port, out_ip, transparent, want_kernel, want_engine, want_reason) in cases {
@@ -771,7 +780,7 @@ mod tests {
         r.engine_preference = String::new();
         r.out_ip = "127.0.0.1".into();
         let plan = unavailable.plan(&r);
-        assert_eq!((plan.preferred_engine.as_str(), plan.effective_engine.as_str()), ("auto", "userspace"));
+        assert_eq!((plan.preferred_engine.as_str(), plan.effective_engine.as_str()), ("auto", RULE_ENGINE_FALLBACK));
         assert_eq!(plan.fallback_reason, KERNEL_LOCAL_BACKEND_FALLBACK_REASON);
         r.out_ip = "192.0.2.10".into();
         assert_eq!(unavailable.plan(&r).kernel_reason, KERNEL_LOCAL_BACKEND_FALLBACK_REASON);

@@ -8,6 +8,8 @@
 #   netns_wrap.sh                crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                         the trimmed build: scripts/build-edition.sh
 #                                with its default options
+#   veer-workers                 optional: the same with --userspace-forward
+#                                --sites, to upgrade from
 #   veer-full                    optional: a full build (static musl) to
 #                                compare memory and stores with; without it
 #                                those checks are left out
@@ -15,7 +17,7 @@
 #                                optional, for veer-full: plugin.json, ui/,
 #                                lib/<host triple>/ and the eBPF objects
 #
-# The machine needs python3 and ping. About 2 minutes.
+# The machine needs python3 and ping. About 3 minutes.
 #
 # usage: run.sh
 # The log is run.log in this directory; run.done holds the exit status once

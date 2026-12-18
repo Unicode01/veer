@@ -272,6 +272,7 @@
   };
 
   app.loadSites = async function loadSites() {
+    if (!app.hasPart('sites')) return;
     try {
       app.state.sites.data = await app.apiCall('GET', '/api/sites');
       app.markDataFresh();

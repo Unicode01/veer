@@ -143,12 +143,22 @@
   app.translateRuntimeReason = function translateRuntimeReason(reason) {
     const text = String(reason || '').trim();
     if (!text) return '';
+    // What a build without userspace forwarding says of a rule the kernel
+    // does not carry.
+    const notForwarded = /^not forwarded: (.+?)(?: \(this build of veer has no userspace forwarding\))?$/.exec(text);
+    if (notForwarded) {
+      return notForwarded[1] === 'this build of veer has no userspace forwarding'
+        ? app.t('runtimeReason.kernelOnly')
+        : app.t('runtimeReason.notForwarded', { reason: app.translateRuntimeReason(notForwarded[1]) });
+    }
     const xdpGenericDisabledReason = 'xdp dataplane generic/mixed attachment is disabled by xdp_generic=false';
     const xdpVethNATRedirectPrefix = 'xdp dataplane nat redirect over veth is disabled on ';
 
     const translated = {
       'kernel dataplane does not support mixed IPv4/IPv6 forwarding': app.t('runtimeReason.kernelMixedFamily'),
       'kernel dataplane currently does not support transparent IPv6 rules': app.t('runtimeReason.kernelTransparentIPv6'),
+      'kernel dataplane does not forward to an address of this host': app.t('runtimeReason.kernelLocalBackend'),
+      'the rule asks for the userspace engine': app.t('runtimeReason.asksUserspace'),
       'xdp dataplane generic/mixed attachment is disabled by xdp_generic=false': app.t('runtimeReason.xdpGenericDisabled')
     };
 
@@ -168,6 +178,7 @@
       ? app.translateRuntimeReason(rule.fallback_reason || rule.kernel_reason || '')
       : String(rule.fallback_reason || rule.kernel_reason || '').trim();
     let badgeClass = 'badge-userspace';
+    if (effective === 'none') badgeClass = rule.enabled === false ? 'badge-disabled' : 'badge-error';
     let badgeText = app.t('rule.engine.effective.' + effective);
     if (effective === 'kernel') {
       if (kernelEngine === 'xdp') {
@@ -185,7 +196,8 @@
       }
     }
     let hintKey = '';
-    if (rule.fallback_reason) hintKey = 'rule.engine.hint.fallback';
+    if (effective === 'none') hintKey = '';
+    else if (rule.fallback_reason) hintKey = 'rule.engine.hint.fallback';
     else if (effective === 'kernel') hintKey = 'rule.engine.hint.kernelActive';
     else if (!rule.kernel_eligible) hintKey = 'rule.engine.hint.userspaceOnly';
 
@@ -411,6 +423,10 @@
       'must include one or more of tcp, udp, icmp': app.t('validation.egressNATProtocol'),
       'must be symmetric or full_cone': app.t('validation.egressNATNatType'),
       'must be auto, userspace, or kernel': app.t('validation.enginePreference'),
+      'must not be userspace: this build of veer has no userspace forwarding': app.t('validation.kernelOnlyEngine'),
+      'is required: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyInterface'),
+      'must have the address family of in_ip: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyFamily'),
+      'must not be an address of this host: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyLocal'),
       'interface does not exist on this host': app.t('validation.interfaceMissing'),
       'must be assigned to the selected outbound interface': app.t('validation.sourceIPOutboundInterface'),
       'must be assigned to a local interface': app.t('validation.sourceIPLocal'),
@@ -604,7 +620,7 @@
           };
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
-        rule.runtime_error ? app.t('workers.runtimeError') + ': ' + rule.runtime_error : '',
+        rule.runtime_error ? app.t('workers.runtimeError') + ': ' + app.translateRuntimeReason(rule.runtime_error) : '',
         engine.title || ''
       ].filter(Boolean).join('\n');
       const toggleClass = rule.enabled ? 'btn-disable' : 'btn-enable';

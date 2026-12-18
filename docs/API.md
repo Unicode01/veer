@@ -168,6 +168,7 @@ WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个�
 - `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
 - 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。
 - 已登录且处于[只读模式](#只读模式)时多一项 `"read_only": true`；未登录时不返回。
+- 已登录且这个 veer 是[裁剪过的](EDITIONS.md)时，`missing_parts` 列出缺少的 `userspace-forward`、`sites`，面板据此隐藏对应的页面；两者都有时没有这一项。
 
 ### `POST /api/auth/login`
 
@@ -324,6 +325,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugin-event-dead-letters/discard`（插件管理员）
 
 [裁剪掉插件宿主](EDITIONS.md)的 veer 不能安装插件：`/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`，只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
+
+[裁剪掉站点](EDITIONS.md)的 veer 对所有 `/api/sites…` 请求返回 `501`，正文是 `{"error":"this build of veer has no sites: …"}`；凭据不对仍然是 `401`。
 
 ### 规则
 
@@ -698,7 +701,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 运行时补充字段：
 
 - `status`: `running` / `stopped` / `error`
-- `effective_engine`: `userspace` / `kernel`
+- `effective_engine`: `userspace` / `kernel`；[裁剪掉用户态转发](EDITIONS.md)的 veer 里，内核没有承载的规则是 `none`
 - `effective_kernel_engine`: `tc` / `xdp` / `mixed`
 - `kernel_eligible`: 是否满足内核态接入条件
 - `kernel_reason`: 不满足内核态条件时的原因
@@ -1250,6 +1253,7 @@ perf report
 - `transparent = true` 时必须省略 `out_source_ip`
 - `transparent = true` 时 `out_ip` 不能是宿主自己的地址（`127.0.0.0/8` 或宿主网卡上的地址）
 - `out_ip` 是宿主自己的地址时规则由用户态转发，不走内核，`fallback_reason` 说明原因
+- [裁剪掉用户态转发](EDITIONS.md)的 veer 拒绝内核不可能转发的规则（`400`，`issues` 指明字段）：`engine_preference` 是 `userspace`、没有写明 `in_interface` 或 `out_interface`、`in_ip` 和 `out_ip` 不是同一地址族、`out_ip` 是宿主自己的地址。端口范围相同。其余暂时转发不了的规则 `status` 为 `error`，`runtime_error` 以 `not forwarded:` 开头并说明原因；这不影响 `/readyz`
 - IPv6 规则可创建，但当前透明路径和内核接入条件仍主要按 IPv4 约束理解
 
 ### 2.3 更新规则

@@ -1206,6 +1206,11 @@
     const nextTab = document.querySelector('.tab[data-tab="' + tabId + '"]');
     const nextPanel = app.$('tab-' + tabId);
     if (!nextTab || !nextPanel) return;
+    // A page of a part this build lacks (a saved tab, an old link).
+    if (nextTab.dataset.part && !app.hasPart(nextTab.dataset.part)) {
+      if (tabId !== 'rules') app.activateTab('rules', opts);
+      return;
+    }
 
     document.querySelectorAll('.tab').forEach((tab) => {
       const active = tab === nextTab;

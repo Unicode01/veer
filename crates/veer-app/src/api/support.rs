@@ -19,7 +19,7 @@ use veer_store::Db;
 use crate::api::{string_map, write_json};
 use crate::api_validation::summarize_rule_issues;
 use crate::config::go_trim_space;
-use crate::dataplane::{normalize_rule_engine_preference, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{normalize_rule_engine_preference, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::model::{Config, EgressNAT, EgressNATStatus, PortRange, PortRangeStatus, Rule, RuleStatus, RuleValidationIssue, ValidationErrorResponse};
 use crate::plugin_hot_reload::plugin_catalog_config_for_process;
@@ -96,7 +96,7 @@ pub fn build_rule_status(pm: Pm<'_>, rule: &Rule, status: &str) -> RuleStatus {
         Some(pm) => pm.build_rule_status(rule, status),
         None => {
             let mut item = rule_status_of(rule, status);
-            item.effective_engine = RULE_ENGINE_USERSPACE.into();
+            item.effective_engine = RULE_ENGINE_FALLBACK.into();
             item.rule__engine_preference = normalize_rule_engine_preference(&item.rule__engine_preference);
             item
         }
@@ -109,7 +109,7 @@ pub fn build_range_status(pm: Pm<'_>, pr: &PortRange, status: &str) -> PortRange
         Some(pm) => pm.build_range_status(pr, status),
         None => {
             let mut item = range_status_of(pr, status);
-            item.effective_engine = RULE_ENGINE_USERSPACE.into();
+            item.effective_engine = RULE_ENGINE_FALLBACK.into();
             item
         }
     }

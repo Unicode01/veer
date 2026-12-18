@@ -796,6 +796,7 @@ impl ProcessManager {
         let mut summary = String::new();
         let mut should_retry = false;
         let mut wake = None;
+        let mut redistribute_in = None;
         {
             let mut st = self.state.lock();
             if trigger.has_source("link") {
@@ -804,6 +805,9 @@ impl ProcessManager {
                 st.kernel.kernel_attachment_check_at = GoTime::default();
             }
             if self.kernel_runtime.is_some() {
+                if ["link", "addr", "netlink"].iter().any(|kind| trigger.has_source(kind)) {
+                    redistribute_in = st.redistribute_for_host_change_locked(&now);
+                }
                 let mut force_retry = false;
                 if !trigger.has_source("addr") || trigger.sources.len() > 1 {
                     summary = st.summarize_netlink_triggered_kernel_fallbacks_locked();
@@ -864,6 +868,9 @@ impl ProcessManager {
                     wake = st.queue_kernel_netlink_recovery_locked(&source, &summary, &trigger, now.clone());
                 }
             }
+        }
+        if let Some(delay) = redistribute_in {
+            self.request_redistribute_workers(delay);
         }
         if should_retry {
             if let Some(wake) = wake {

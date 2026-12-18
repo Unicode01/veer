@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 
 use super::*;
-use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_FALLBACK, RULE_ENGINE_USERSPACE};
 use crate::kernel_runtime::{empty_kernel_rule_stats_snapshot, KernelHandoffRetentionRuntime, KernelRuleApplyResults, KernelRuleStatsSnapshot};
 use crate::model::EgressNAT;
 use crate::procmgr::KernelCandidateOwner;
@@ -101,6 +101,7 @@ fn flatten_range_slots(assignments: &[Vec<PortRange>]) -> BTreeMap<i64, usize> {
 }
 
 // TestBuildUserspaceAssignmentsKeepsExistingRuleSlotsStable.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn build_userspace_assignments_keeps_rule_slots_stable() {
     let mut rules: Vec<Rule> = [10, 20, 40].iter().map(|id| Rule { id: *id, enabled: true, ..Default::default() }).collect();
@@ -113,6 +114,7 @@ fn build_userspace_assignments_keeps_rule_slots_stable() {
 }
 
 // TestBuildUserspaceAssignmentsKeepsExistingRangeSlotsStable.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn build_userspace_assignments_keeps_range_slots_stable() {
     let mut ranges: Vec<PortRange> = [10, 20, 40].iter().map(|id| PortRange { id: *id, enabled: true, ..Default::default() }).collect();
@@ -124,6 +126,7 @@ fn build_userspace_assignments_keeps_range_slots_stable() {
     }
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn worker_counts_and_slots_follow_the_contract() {
     assert_eq!(compute_worker_counts(0), (1, 1));
@@ -196,7 +199,7 @@ impl KernelHandoffRetentionRuntime for StubKernelHandoffRuntime {
 }
 
 fn userspace(reason: &str) -> RuleDataplanePlan {
-    RuleDataplanePlan { effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: reason.into(), ..Default::default() }
+    RuleDataplanePlan { effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: reason.into(), ..Default::default() }
 }
 
 // TestCollectKernelToUserspaceRuleIDs.
@@ -241,7 +244,7 @@ fn preserve_kernel_owners_on_warmup_timeout_keeps_retainable_owners() {
     assert_eq!((preserved_rules, preserved_ranges, remaining_rules, remaining_ranges), (1, 1, 1, 0));
     assert_eq!(candidates.len(), 2);
     assert!(rule_plans[&1].effective_engine == RULE_ENGINE_KERNEL && rule_plans[&1].fallback_reason.is_empty());
-    assert_eq!(rule_plans[&2].effective_engine, RULE_ENGINE_USERSPACE);
+    assert_eq!(rule_plans[&2].effective_engine, RULE_ENGINE_FALLBACK);
     assert!(range_plans[&10].effective_engine == RULE_ENGINE_KERNEL && range_plans[&10].fallback_reason.is_empty());
     // Without retention support nothing is preserved.
     let (_, p, _, remaining, _) =
@@ -263,7 +266,7 @@ fn preserve_kernel_owners_on_warmup_timeout_skips_conflicting_ids() {
         preserve_kernel_owners_on_warmup_timeout(Some(&runtime), &rules, &[], existing, &BTreeSet::from([1]), &BTreeSet::new(), &mut rule_plans, &mut Plans::new());
     assert_eq!((preserved_rules, preserved_ranges, remaining_rules, remaining_ranges), (0, 0, 1, 0));
     assert_eq!(candidates.len(), 1);
-    assert_eq!(rule_plans[&1].effective_engine, RULE_ENGINE_USERSPACE);
+    assert_eq!(rule_plans[&1].effective_engine, RULE_ENGINE_FALLBACK);
 }
 
 // TestStaleAssignmentGenerationCannotReplaceNewerWorkerConfig.
@@ -284,6 +287,7 @@ fn stale_assignment_generation_cannot_replace_newer_worker_config() {
     assert_eq!(st.workers.rule_workers[&0].desired_generation, 2);
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn assignments_create_resize_and_claim_slots() {
     let pm = ProcessManager::bare();
@@ -314,6 +318,7 @@ fn assignments_create_resize_and_claim_slots() {
     assert!(st.workers.preserved_workers.is_empty());
 }
 
+#[cfg_attr(not(feature = "sites"), ignore = "needs the sites")]
 #[test]
 fn shared_proxy_follows_the_enabled_sites() {
     let pm = ProcessManager::bare();

@@ -630,6 +630,9 @@ pub struct KernelNetlinkState {
     /// Set while the monitor runs (Go's buffered(1) wake channel).
     pub kernel_netlink_recover_wake: Option<Arc<Notify>>,
     pub kernel_netlink_retry_at: GoTime,
+    /// When the last redistribution for rules that wait for an interface or
+    /// address is or was due (`redistribute_for_host_change_locked`).
+    pub host_change_redistribute_at: GoTime,
     pub kernel_netlink_recover_pending: bool,
     pub kernel_netlink_recover_source: String,
     pub kernel_netlink_recover_summary: String,

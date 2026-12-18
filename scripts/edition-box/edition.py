@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """A trimmed veer (docs/EDITIONS.md) on a test machine: one file without the
-plugin host and SQLite, with or without the panel, with wan_core, lan_core
-and pppoe_client linked in. Runs as root inside netns_wrap.sh; run.sh starts it.
+plugin host and SQLite, with or without the panel, userspace forwarding and
+the sites, with wan_core, lan_core and pppoe_client linked in. Runs as root
+inside netns_wrap.sh; run.sh starts it.
 
   c0 (DHCP) -- lan0 [router: br-lan, NAT] wan0 (203.0.113.2) -- up
 
-environment: EDITION_VEER, EDITION_FULL, EDITION_PLUGINS (defaults: veer,
-veer-full and plugins next to this file). Every check prints PASS or FAIL;
+environment: EDITION_VEER, EDITION_WORKERS, EDITION_FULL, EDITION_PLUGINS
+(defaults: veer, veer-workers, veer-full and plugins next to this file). Every check prints PASS or FAIL;
 the last line is "RESULT pass=N fail=N".
 """
 import glob
@@ -27,6 +28,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VEER = os.environ.get("EDITION_VEER", HERE + "/veer")
+WORKERS = os.environ.get("EDITION_WORKERS", HERE + "/veer-workers")
 FULL = os.environ.get("EDITION_FULL", HERE + "/veer-full")
 PLUGINS = os.environ.get("EDITION_PLUGINS", HERE + "/plugins")
 W = os.environ.get("TMPDIR", "/dev/shm") + "/edition"
@@ -158,9 +160,9 @@ def reaches_up():
     return c0(sys.executable, os.path.abspath(__file__), "dial", "203.0.113.1", "7777")
 
 
-def forwarded():
+def forwarded(port="2222"):
     """The other side opens a connection to the port forward."""
-    return subprocess.run(["ip", "netns", "exec", "up", sys.executable, os.path.abspath(__file__), "dial", "203.0.113.2", "2222"], capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["ip", "netns", "exec", "up", sys.executable, os.path.abspath(__file__), "dial", "203.0.113.2", port], capture_output=True, text=True).stdout.strip()
 
 
 def far_side(name):
@@ -210,6 +212,61 @@ def use_address(address):
     sh("ip", "-n", "c0", "route", "replace", "default", "via", "192.168.1.1")
 
 
+def rule_status(port):
+    """Status, engine and error of the rule on a port."""
+    rule = next((rule for rule in get("/api/rules") if rule["in_port"] == port), {})
+    return rule.get("status"), rule.get("effective_engine"), rule.get("runtime_error", "")
+
+
+def hot_restart(old, new):
+    """Replaces a running daemon as an upgrade does: the kernel's state stays."""
+    open(old.dir + "/.hot-restart-kernel", "w").close()
+    old.stop()
+    return new.start()
+
+
+def site(host):
+    """What the other side gets from http://203.0.113.2/ for a host name."""
+    return subprocess.run(["ip", "netns", "exec", "up", sys.executable, os.path.abspath(__file__), "http", "203.0.113.2", host], capture_output=True, text=True).stdout.strip()
+
+
+def http(address, host):
+    try:
+        with socket.create_connection((address, 80), 3) as s:
+            s.settimeout(3)
+            s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            print(s.recv(200).decode(errors="replace").splitlines()[0])
+    except OSError as err:
+        print(err)
+
+
+def from_workers(address):
+    """A build with both kinds of worker processes is replaced by the trimmed
+    one: what the kernel forwards goes on, the rest says why it does not."""
+    old = Daemon(WORKERS, "upgrade").start()
+    check("lan_core applies the LAN again", apply_lan()[0], 200)
+    check("a rule for the kernel", add_rule(2222, address), 200)
+    check("a rule for a worker", api("POST", "/api/rules", {"in_ip": "203.0.113.2", "in_port": 2223, "out_ip": address, "out_port": 7777, "protocol": "tcp", "engine_preference": "userspace"})[0], 200)
+    check("a site", api("POST", "/api/sites", {"domain": "box.example.com", "listen_ip": "203.0.113.2", "backend_ip": address, "backend_http_port": 7777})[0], 200)
+    check("both rules forward", wait(lambda: "c0 sees" in forwarded() and "c0 sees" in forwarded("2223"), 20), True)
+    check("the site's proxy listens", wait(lambda: site("other.example.com").startswith("HTTP/1.1 "), 20), True)
+    check("in processes of their own", len(old.tree()) > 1, True)
+    workers = set(old.tree()) - {str(old.process.pid)}
+    new = hot_restart(old, Daemon(VEER, "upgrade"))
+    check("the kernel's rule goes on", (wait(lambda: "c0 sees" in forwarded(), 20), rule_status(2222)[:2]), (True, ("running", "kernel")))
+    wait(lambda: rule_status(2223)[0] == "error")
+    print("     " + rule_status(2223)[2])
+    check("the worker's is an error", (rule_status(2223)[:2], "no userspace forwarding" in rule_status(2223)[2]), (("error", "none"), True))
+    check("nothing answers for it", "c0 sees" in forwarded("2223"), False)
+    check("nor for the site", site("box.example.com").startswith("HTTP/1.1 "), False)
+    check("the log counts the sites left out", "the 1 enabled sites in the database are not served" in new.log(), True)
+    check("no old process is left", wait(lambda: not any(os.path.exists(f"/proc/{pid}") for pid in workers), 20), True)
+    check("one process", len(new.tree()), 1)
+    back = hot_restart(new, Daemon(WORKERS, "upgrade"))
+    check("the build with workers takes it all back", wait(lambda: all("c0 sees" in forwarded(port) for port in ("2222", "2223")) and site("other.example.com").startswith("HTTP/1.1 "), 30), True)
+    back.stop()
+
+
 def rules():
     return sorted(rule["in_port"] for rule in get("/api/rules"))
 
@@ -231,6 +288,11 @@ def main():
         print("     " + next((line.strip() for line in version.splitlines() if "edition" in line), "no edition line"))
         check("version names the edition", all(word in version for word in ["no plugin host", "file store", *LINKED]), True)
         linked = dict.fromkeys(version[version.index(", plugins ") + 10:].splitlines()[0].split(), "active")
+        kernel_only, no_sites = "no userspace forwarding" in version, "no sites" in version
+        for mode, missing in (("worker", kernel_only), ("range-worker", kernel_only), ("shared-proxy", no_sites)):
+            if missing:
+                run = subprocess.run([VEER, "--" + mode, "--sock", W + "/none.sock"], cwd=W, capture_output=True, text=True, timeout=20)
+                check(f"veer --{mode} says why not", (run.returncode, f"--{mode} is not supported: this build of veer has no " in run.stderr), (1, True))
         veer.start()
         check("the linked plugins run", (len(linked), veer.plugins()), (len(linked), linked))
         check("in one process", len(veer.tree()), 1)
@@ -257,6 +319,35 @@ def main():
         check("the uplink reaches c0 through it", wait(lambda: "c0 sees" in forwarded(), 15), True)
         engines = {rule["effective_engine"] for rule in get("/api/rules") if "effective_engine" in rule}
         print(f"     engine: {engines or 'not shown'}")
+
+        check("sites" if not no_sites else "no sites", [api(*words)[0] for words in (("GET", "/api/sites"), ("GET", "/api/sites/stats"))], [501 if no_sites else 200] * 2)
+        check("the API names what is missing", json.loads(api("GET", "/api/auth/session")[1]).get("missing_parts", []), ["userspace-forward"] * kernel_only + ["sites"] * no_sites)
+        if kernel_only:
+            print("--- what the kernel does not carry")
+            check("the rule is the kernel's", rule_status(2222), ("running", "kernel", ""))
+            for what, more, word in (("a rule without interfaces", {"in_interface": "", "out_interface": ""}, "in_interface"),
+                                     ("a rule to this host", {"out_ip": "127.0.0.1"}, "out_ip"),
+                                     ("a rule for a worker", {"engine_preference": "userspace"}, "engine_preference")):
+                code, body = api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": 2300, "out_interface": "br-lan", "out_ip": address,
+                                                        "out_port": 7777, "protocol": "tcp", **more})
+                check(what + " is refused", (code, word in body and "this build of veer" in body), (400, True))
+            sh("ip", "link", "add", "gone0", "type", "dummy")
+            sh("ip", "link", "set", "gone0", "up")
+            check("a rule to an interface that goes away", api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": 2301, "out_interface": "gone0",
+                                                                                      "out_ip": "198.18.9.9", "out_port": 80, "protocol": "tcp"})[0], 200)
+            sh("ip", "link", "del", "gone0")
+            check("is an error", wait(lambda: rule_status(2301)[:2] == ("error", "none"), 30), True)
+            print("     " + rule_status(2301)[2])
+            check("and says why", rule_status(2301)[2].startswith("not forwarded: "), True)
+            check("the other rule goes on, in one process", ("c0 sees" in forwarded(), len(veer.tree())), (True, 1))
+            sh("ip", "link", "add", "gone0", "type", "dummy")
+            sh("ip", "link", "set", "gone0", "up")
+            sh("ip", "addr", "add", "198.18.9.1/24", "dev", "gone0")
+            sh("ip", "neigh", "replace", "198.18.9.9", "lladdr", "02:00:00:00:09:09", "dev", "gone0", "nud", "permanent")
+            check("the interface back, the rule is in the kernel", wait(lambda: rule_status(2301)[:2] == ("running", "kernel"), 15), True)
+            sh("ip", "link", "del", "gone0")
+            gone = next(rule["id"] for rule in get("/api/rules") if rule["in_port"] == 2301)
+            check("delete it", api("DELETE", f"/api/rules?id={gone}")[0], 200)
 
         print("--- a plugin off and on")
         check("disable pppoe_client", api("POST", "/api/plugins/pppoe_client/state", {"enabled": False})[0], 200)
@@ -310,6 +401,12 @@ def main():
         check("at most the unanswered one of each round besides", len(kept - stored) <= 8, True)
         print(f"     {len(kept)} rules, forward.db {os.path.getsize(veer.dir + '/forward.db') // 1024} KiB")
         check("traffic both ways", wait(lambda: "up sees" in reaches_up() and "c0 sees" in forwarded(), 20), True)
+
+        if kernel_only and no_sites and os.path.exists(WORKERS):
+            print("--- an upgrade from a build with worker processes")
+            veer.stop()
+            from_workers(address)
+            veer.start()
 
         print("--- what it takes")
         time.sleep(15)
@@ -368,5 +465,7 @@ if __name__ == "__main__":
         far_side(sys.argv[2])
     elif sys.argv[1:2] == ["dial"]:
         dial(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:2] == ["http"]:
+        http(sys.argv[2], sys.argv[3])
     else:
         main()

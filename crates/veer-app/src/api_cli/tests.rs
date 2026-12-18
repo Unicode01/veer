@@ -93,6 +93,7 @@ fn flags_go_anywhere() {
     assert_eq!(CliArgs::parse(&strings(&["-"])).unwrap().positional, vec!["-"]);
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn a_rule_goes_through_its_whole_life() {
     let f = fixture();
@@ -134,6 +135,7 @@ fn a_rule_goes_through_its_whole_life() {
     assert_eq!(run(&f, &["rule", "list"]).unwrap().lines().count(), 1);
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
     let f = fixture();
@@ -154,6 +156,7 @@ fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
     assert!(list.contains("0.0.0.0:10000-10010") && list.contains("192.0.2.20:20000"), "{list}");
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn api_calls_any_route_and_show_prints_views() {
     let f = fixture();
@@ -322,7 +325,8 @@ fn the_local_socket_serves_the_cli() {
     let response = transport.call("GET", "/api/rules", None).unwrap();
     assert_eq!((response.status, String::from_utf8_lossy(&response.body).trim()), (200, "[]"));
     assert_eq!(response.header(READ_ONLY_HEADER), Some("0"));
-    let added = run_on(&transport, &["rule", "add", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80"]).unwrap();
+    let interfaces = ["--set", "in_interface=lo", "--set", "out_interface=lo"];
+    let added = run_on(&transport, &[&["rule", "add"], &interfaces[..], &["--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80"]].concat()).unwrap();
     assert_eq!(added, "added rule 1\n");
     runtime.block_on(server.shutdown(std::time::Duration::from_secs(5))).unwrap();
     assert!(transport.call("GET", "/api/rules", None).is_err());
@@ -354,7 +358,7 @@ fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
         parse_http_response(&raw).unwrap()
     };
     let socket = UnixSocketTransport { path: local_api_socket_path(&base) };
-    let rule = r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#;
+    let rule = r#"{"in_interface":"lo","out_interface":"lo","in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#;
     let response = tcp("GET", "/api/rules", "");
     assert_eq!((response.status, response.header(READ_ONLY_HEADER)), (200, Some("0")));
 

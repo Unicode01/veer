@@ -144,6 +144,7 @@ fn collect_kernel_owner_failures_reports_missing_results_and_errors() {
 }
 
 // TestApplyKernelPressurePolicyHoldPreservesPreviousOwners.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn pressure_hold_preserves_previous_owners() {
     let candidates = [candidate(WORKER_KIND_RULE, 1, 101), candidate(WORKER_KIND_RULE, 2, 102), candidate(WORKER_KIND_RANGE, 3, 103)];
@@ -158,12 +159,13 @@ fn pressure_hold_preserves_previous_owners() {
         &mut range_plans,
     );
     assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_KERNEL, "hold pressure moved the previous rule owner");
-    assert_eq!(engine(&rule_plans, 2), RULE_ENGINE_USERSPACE, "hold pressure kept the new rule owner");
-    assert_eq!(engine(&range_plans, 3), RULE_ENGINE_USERSPACE, "hold pressure kept the new range owner");
+    assert_eq!(engine(&rule_plans, 2), RULE_ENGINE_FALLBACK, "hold pressure kept the new rule owner");
+    assert_eq!(engine(&range_plans, 3), RULE_ENGINE_FALLBACK, "hold pressure kept the new range owner");
     assert_eq!(rule_plans[&2].fallback_reason, "kernel dataplane pressure: hold");
 }
 
 // TestApplyKernelPressurePolicyShedFallsBackStableSubset.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn pressure_shed_falls_back_stable_subset() {
     let mut candidates: Vec<_> = [101, 105, 106, 107, 108, 109].iter().map(|id| candidate(WORKER_KIND_RULE, 1, *id)).collect();
@@ -181,11 +183,12 @@ fn pressure_shed_falls_back_stable_subset() {
     assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_KERNEL, "shed pressure moved the heavy owner");
     assert_eq!(engine(&rule_plans, 2), RULE_ENGINE_KERNEL, "shed pressure moved rule 2 before the target was met");
     for id in [3, 4] {
-        assert_eq!(engine(&rule_plans, id), RULE_ENGINE_USERSPACE, "shed pressure kept rule {id}");
+        assert_eq!(engine(&rule_plans, id), RULE_ENGINE_FALLBACK, "shed pressure kept rule {id}");
     }
 }
 
 // TestApplyKernelPressurePolicyShedDropsNewOwnersBeforePreviousOnes.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn pressure_shed_drops_new_owners_before_previous_ones() {
     let candidates = [candidate(WORKER_KIND_RULE, 1, 101), candidate(WORKER_KIND_RULE, 1, 102), candidate(WORKER_KIND_RULE, 2, 103)];
@@ -200,7 +203,7 @@ fn pressure_shed_drops_new_owners_before_previous_ones() {
         &mut range_plans,
     );
     assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_KERNEL);
-    assert_eq!(engine(&rule_plans, 2), RULE_ENGINE_USERSPACE);
+    assert_eq!(engine(&rule_plans, 2), RULE_ENGINE_FALLBACK);
 }
 
 // TestKernelPressureShedTargetEntries.
@@ -224,6 +227,7 @@ fn collect_kernel_pressure_owners_aggregates_entries() {
 }
 
 // TestApplyKernelPressurePolicyFullFallsBackAllOwners.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn pressure_full_falls_back_all_owners() {
     let candidates = [candidate(WORKER_KIND_RULE, 1, 101), candidate(WORKER_KIND_RANGE, 2, 102)];
@@ -237,8 +241,8 @@ fn pressure_full_falls_back_all_owners() {
         &mut rule_plans,
         &mut range_plans,
     );
-    assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_USERSPACE);
-    assert_eq!(engine(&range_plans, 2), RULE_ENGINE_USERSPACE);
+    assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_FALLBACK);
+    assert_eq!(engine(&range_plans, 2), RULE_ENGINE_FALLBACK);
     // An inactive snapshot changes nothing; an active one without a level
     // holds, with the default reason.
     let mut rule_plans = plans(&[1]);
@@ -287,7 +291,7 @@ fn build_kernel_candidate_rules_reserves_retained_entries_before_planning() {
     let (candidates, rule_plans, _) = build_kernel_candidate_rules_with_reserved_entries(&[rule.clone()], &[], &planner, 1, 1);
     assert!(candidates.is_empty(), "the retained entry consumes the fixed capacity");
     let plan = &rule_plans[&rule.id];
-    assert_eq!(plan.effective_engine, RULE_ENGINE_USERSPACE);
+    assert_eq!(plan.effective_engine, RULE_ENGINE_FALLBACK);
     assert!(!plan.fallback_reason.is_empty());
     // Without the reservation it fits; a tcp+udp rule gets a synthetic id
     // for its second entry.
@@ -347,7 +351,7 @@ fn owner_constraints_fall_back_transparent_owners_sharing_a_backend() {
     let mut rule_plans = plans(&[1, 3]);
     let mut range_plans = plans(&[2]);
     apply_kernel_owner_constraints(&[a, b, c], &mut rule_plans, &mut range_plans);
-    assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_USERSPACE);
+    assert_eq!(engine(&rule_plans, 1), RULE_ENGINE_FALLBACK);
     assert_eq!(range_plans[&2].fallback_reason, KERNEL_TRANSPARENT_UNIQUE_BACKEND_REASON);
     assert_eq!(engine(&rule_plans, 3), RULE_ENGINE_KERNEL);
 }
@@ -381,7 +385,7 @@ fn is_transient_kernel_fallback_reason_matches_go() {
 }
 
 fn fallback(reason: &str) -> RuleDataplanePlan {
-    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: reason.into(), ..Default::default() }
+    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: reason.into(), ..Default::default() }
 }
 
 // TestHasTransientKernelFallbacksLocked.
@@ -447,7 +451,9 @@ fn plan_log_lines_are_taken_once_per_change() {
     let lines = state.take_rule_dataplane_plan_logs(&[rule.clone()], &Plans::from([(4, userspace)]), "auto");
     assert_eq!(
         lines,
-        ["kernel dataplane fallback: rule=4 default_engine=auto preferred=auto effective=userspace eligible=true kernel_reason=\"\" fallback=\"tc: \\\"x\\\"\" in=192.0.2.1:80 out=198.51.100.1:8080 transparent=false"]
+        [format!(
+            r#"kernel dataplane fallback: rule=4 default_engine=auto preferred=auto effective={RULE_ENGINE_FALLBACK} eligible=true kernel_reason="" fallback="tc: \"x\"" in=192.0.2.1:80 out=198.51.100.1:8080 transparent=false"#
+        )]
     );
     assert!(state.take_rule_dataplane_plan_logs(&[], &plans, "auto").is_empty() && state.last_rule_plan_log.is_empty());
     assert_eq!(state.take_planner_summary("a".into()), Some("a".to_string()));

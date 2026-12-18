@@ -631,7 +631,7 @@ fn profile_pm(profile: &str, db: &TestDb, cfg: &Arc<Config>) -> ProcessManager {
 /// Go `riirAPIRuntimeState`: workers, stats and plans derived from the
 /// stored rules, ranges, sites and egress NATs.
 fn runtime_state(p: &Profile) {
-    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
     use crate::kernel_runtime::KERNEL_ENGINE_TC;
     use crate::model::{EgressNATStatsReport, RangeStatsReport, RuleStatsReport, SiteStatsReport};
     use crate::procmgr::{WorkerInfo, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED};
@@ -689,7 +689,7 @@ fn runtime_state(p: &Profile) {
                 id,
                 RuleDataplanePlan {
                     kernel_eligible: true,
-                    effective_engine: RULE_ENGINE_USERSPACE.into(),
+                    effective_engine: RULE_ENGINE_FALLBACK.into(),
                     fallback_reason: "tc: verifier rejected program".into(),
                     ..Default::default()
                 },
@@ -786,7 +786,7 @@ fn runtime_state(p: &Profile) {
                     id,
                     RuleDataplanePlan {
                         kernel_eligible: false,
-                        effective_engine: RULE_ENGINE_USERSPACE.into(),
+                        effective_engine: RULE_ENGINE_FALLBACK.into(),
                         kernel_reason: "tc map ABI mismatch".into(),
                         ..Default::default()
                     },

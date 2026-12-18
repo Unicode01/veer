@@ -33,6 +33,7 @@ use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::go_trim_space;
 use crate::controlplane_reconcile::note_worker_generation_status_locked;
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 use crate::model::{IPCMessage, UserspaceWorkerHandoffRecord};
 use crate::procmgr::{
@@ -543,6 +544,10 @@ impl ProcessManager {
             log::printf!("control socket: stopping {what} process {} left by a previous daemon", orphan.pid);
             conn.close();
             stop_userspace_handoff_process(&orphan, Duration::from_secs(3));
+            return;
+        }
+        if !edition::USERSPACE_FORWARD && !edition::SITES {
+            conn.close();
             return;
         }
         if let Err(err) = self.authorize_ipc_registration(&conn, &msg) {

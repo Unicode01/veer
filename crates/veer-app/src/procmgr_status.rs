@@ -5,7 +5,8 @@
 //! predicates.
 
 use crate::config::go_trim_space;
-use crate::dataplane::{normalize_rule_engine_preference, RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{normalize_rule_engine_preference, RuleDataplanePlan, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
+use crate::edition;
 use crate::egress_nat::{EGRESS_NAT_FULLY_OVERRIDDEN_REASON, EGRESS_NAT_WAITING_FOR_CHILDREN_REASON};
 use crate::model::{EgressNAT, EgressNATStatus, PortRange, PortRangeStatus, Rule, RuleStatus};
 use crate::procmgr::ProcessManager;
@@ -72,12 +73,25 @@ pub fn egress_nat_status_of(item: &EgressNAT, status: &str) -> EgressNATStatus {
     }
 }
 
+/// The error of an enabled rule or range the kernel does not carry, in a
+/// build that has nothing else to carry it; none in one with userspace
+/// forwarding, whose worker has the status.
+pub fn not_forwarded_error(effective_engine: &str, fallback_reason: &str) -> Option<String> {
+    if edition::USERSPACE_FORWARD || effective_engine == RULE_ENGINE_KERNEL {
+        return None;
+    }
+    Some(match go_trim_space(fallback_reason) {
+        "" => "not forwarded: this build of veer has no userspace forwarding".to_string(),
+        reason => format!("not forwarded: {reason} (this build of veer has no userspace forwarding)"),
+    })
+}
+
 impl ProcessManager {
     /// Go `buildRuleStatus`: the rule with its status and the engine its
     /// plan chose (userspace without a plan).
     pub fn build_rule_status(&self, rule: &Rule, status: &str) -> RuleStatus {
         let mut item = rule_status_of(rule, status);
-        item.effective_engine = RULE_ENGINE_USERSPACE.into();
+        item.effective_engine = RULE_ENGINE_FALLBACK.into();
         item.rule__engine_preference = normalize_rule_engine_preference(&item.rule__engine_preference);
         let (plan, kernel_engine) = {
             let st = self.state.lock();
@@ -89,13 +103,19 @@ impl ProcessManager {
         item.kernel_eligible = plan.kernel_eligible;
         item.kernel_reason = plan.kernel_reason;
         item.fallback_reason = plan.fallback_reason;
+        if rule.enabled && status != "running" {
+            if let Some(error) = not_forwarded_error(&item.effective_engine, &item.fallback_reason) {
+                item.status = "error".into();
+                item.runtime_error = error;
+            }
+        }
         item
     }
 
     /// Go `buildRangeStatus`.
     pub fn build_range_status(&self, pr: &PortRange, status: &str) -> PortRangeStatus {
         let mut item = range_status_of(pr, status);
-        item.effective_engine = RULE_ENGINE_USERSPACE.into();
+        item.effective_engine = RULE_ENGINE_FALLBACK.into();
         let (plan, kernel_engine) = {
             let st = self.state.lock();
             (st.plans.range_plans.get(&pr.id).cloned(), st.kernel.kernel_range_engines.get(&pr.id).cloned().unwrap_or_default())
@@ -106,6 +126,12 @@ impl ProcessManager {
         item.kernel_eligible = plan.kernel_eligible;
         item.kernel_reason = plan.kernel_reason;
         item.fallback_reason = plan.fallback_reason;
+        if pr.enabled && status != "running" {
+            if let Some(error) = not_forwarded_error(&item.effective_engine, &item.fallback_reason) {
+                item.status = "error".into();
+                item.runtime_error = error;
+            }
+        }
         item
     }
 

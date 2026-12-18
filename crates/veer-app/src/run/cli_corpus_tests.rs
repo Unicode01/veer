@@ -166,6 +166,12 @@ Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
 "veer tls help" for command details.
 "#;
 
+/// A worker's command line in an edition without that worker
+/// (edition/tests.rs has its answer).
+fn needs_a_missing_worker(want: &str) -> bool {
+    !crate::edition::SITES && want.contains("shared-proxy mode requires") || !crate::edition::USERSPACE_FORWARD && want.contains("worker mode requires")
+}
+
 fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
     for text in [&mut want.stdout, &mut want.stderr] {
         *text = text.replace(GO_VEER_USAGE, crate::cli_main::VEER_USAGE);
@@ -259,6 +265,10 @@ fn cli_corpus_matches_go() {
             skipped += 1;
             continue;
         }
+        if results.get(name).is_some_and(|want| needs_a_missing_worker(&want.stderr)) {
+            skipped += 1;
+            continue;
+        }
         let got = run_case(&corpus, case, binary.as_deref());
         if record.is_some() {
             recorded.push(serde_json::json!({"name": name, "code": got.code, "stdout": got.stdout, "stderr": got.stderr}).to_string());
@@ -282,7 +292,7 @@ fn cli_corpus_matches_go() {
     }
     let total = corpus["cases"].as_array().unwrap().len();
     eprintln!(
-        "cli corpus: {identical} of {total} cases identical to Go ({skipped} linux_only skipped; {})",
+        "cli corpus: {identical} of {total} cases identical to Go ({skipped} skipped; {})",
         binary.as_deref().unwrap_or("helper mode")
     );
     assert!(failures.is_empty(), "{} cases differ from Go:\n{}", failures.len(), failures.join("\n"));

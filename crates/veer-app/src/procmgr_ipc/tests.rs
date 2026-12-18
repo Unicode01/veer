@@ -597,6 +597,7 @@ mod linux {
     }
 
     // TestHandleWorkerConnAcceptsExpectedPeerPID.
+    #[cfg_attr(not(any(feature = "userspace-forward", feature = "sites")), ignore = "a build without worker processes takes no connection")]
     #[test]
     fn handle_worker_conn_accepts_expected_peer_pid() {
         let dir = short_tempdir();

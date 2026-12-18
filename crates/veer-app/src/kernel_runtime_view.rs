@@ -195,11 +195,12 @@ pub fn count_rule_plan_fallbacks(plans: &BTreeMap<i64, RuleDataplanePlan>) -> (i
     let mut total = 0;
     let mut transient = 0;
     for plan in plans.values() {
-        if plan.effective_engine == RULE_ENGINE_KERNEL || !plan.kernel_eligible {
+        let waits = waits_for_the_host(plan);
+        if plan.effective_engine == RULE_ENGINE_KERNEL || !plan.kernel_eligible && !waits {
             continue;
         }
         total += 1;
-        if is_transient_kernel_fallback_reason(&plan.fallback_reason) {
+        if waits || is_transient_kernel_fallback_reason(&plan.fallback_reason) {
             transient += 1;
         }
     }
@@ -327,7 +328,7 @@ pub mod pending {
 
     /// procmgr.go `isTransientKernelFallbackReason` (procmgr_kernel_plan.rs;
     /// `PmState::summarize_transient_kernel_fallbacks_locked` is there too).
-    pub use crate::procmgr_kernel_plan::is_transient_kernel_fallback_reason;
+    pub use crate::procmgr_kernel_plan::{is_transient_kernel_fallback_reason, waits_for_the_host};
 
     pub use crate::procmgr_kernel_netlink::summarize_kernel_netlink_recovery_trigger;
     pub use crate::procmgr_kernel_retry_partial::{

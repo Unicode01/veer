@@ -8,7 +8,7 @@ use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::time::GoTime;
 
 use super::*;
-use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
 use crate::db::test_support::{open_test_db, TempDir};
 use crate::kernel_runtime::KERNEL_ENGINE_TC;
 use crate::procmgr::{ProcessManager, WorkerInfo};
@@ -247,7 +247,7 @@ fn build_api_handler_readyz_rejects_unavailable_egress_nat() {
             7,
             RuleDataplanePlan {
                 kernel_eligible: true,
-                effective_engine: RULE_ENGINE_USERSPACE.into(),
+                effective_engine: RULE_ENGINE_FALLBACK.into(),
                 fallback_reason: "tc map ABI mismatch".into(),
                 ..Default::default()
             },
@@ -270,7 +270,7 @@ fn build_api_handler_readyz_rejects_unavailable_egress_nat() {
         st.plans.enabled_egress_nats.remove(&7);
         st.plans
             .egress_nat_plans
-            .insert(7, RuleDataplanePlan { effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: "disabled".into(), ..Default::default() });
+            .insert(7, RuleDataplanePlan { effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: "disabled".into(), ..Default::default() });
         st.kernel.kernel_egress_nats.remove(&7);
         st.kernel.kernel_egress_nat_engines.remove(&7);
     }

@@ -16,13 +16,14 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::fmt::quote;
 use veer_gocompat::log;
 use veer_gocompat::strings::to_lower;
-use veer_gocompat::time::GoTime;
+use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::go_trim_space;
 use crate::dataplane::{
     kernel_rule_family_fallback_reason_from_ips, kernel_transient_fallback_metadata_for_rule, KernelTransientFallbackMetadata, RangeDataplanePlan,
-    RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_AUTO, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE,
+    RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_AUTO, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL,
 };
+use crate::edition;
 use crate::egress_nat::WORKER_KIND_EGRESS_NAT;
 use crate::kernel_capacity::{effective_kernel_rules_map_limit, kernel_rules_capacity_reason};
 use crate::kernel_rule_id::valid_kernel_dataplane_rule_id;
@@ -30,7 +31,10 @@ use crate::kernel_runtime::KernelRuleApplyResults;
 use crate::kernel_runtime_pressure::{KernelRuntimePressureLevel, KernelRuntimePressureSnapshot, KERNEL_RUNTIME_PRESSURE_SHED_FALLBACK_DIVISOR};
 use crate::model::{EgressNAT, PortRange, Rule};
 use crate::port_validation::validate_port_range_ports;
-use crate::procmgr::{KernelCandidateOwner, PlanState, PmState, KERNEL_FALLBACK_RETRY_LOG_EVERY, WORKER_KIND_RANGE, WORKER_KIND_RULE};
+use crate::procmgr::{
+    KernelCandidateOwner, PlanState, PmState, KERNEL_FALLBACK_RETRY_LOG_EVERY, KERNEL_NETLINK_RETRY_DEBOUNCE, REDISTRIBUTE_RETRY_DELAY, WORKER_KIND_RANGE,
+    WORKER_KIND_RULE,
+};
 
 type Owner = KernelCandidateOwner;
 /// Go `map[int64]ruleDataplanePlan` (and `rangeDataplanePlan`, the same type).
@@ -92,7 +96,7 @@ pub struct KernelOwnerPlanAccumulator {
 /// Go `newKernelOwnerPlanAccumulator`.
 pub fn new_kernel_owner_plan_accumulator(preferred: &str) -> KernelOwnerPlanAccumulator {
     KernelOwnerPlanAccumulator {
-        plan: RuleDataplanePlan { preferred_engine: preferred.to_string(), effective_engine: RULE_ENGINE_USERSPACE.into(), ..Default::default() },
+        plan: RuleDataplanePlan { preferred_engine: preferred.to_string(), effective_engine: RULE_ENGINE_FALLBACK.into(), ..Default::default() },
         initialized: false,
         all_kernel: true,
         all_eligible: true,
@@ -246,7 +250,7 @@ fn apply_kernel_owner_fallback_with_optional_metadata(
         range_plans
     };
     let plan = plans.entry(owner.id).or_default();
-    plan.effective_engine = RULE_ENGINE_USERSPACE.into();
+    plan.effective_engine = RULE_ENGINE_FALLBACK.into();
     if plan.fallback_reason.is_empty() {
         plan.fallback_reason = reason.to_string();
         plan.transient_fallback = metadata;
@@ -265,6 +269,10 @@ pub struct KernelPressureOwnerInfo {
 /// back; under shed pressure new owners and then the newest previous ones
 /// until the shed target, keeping at least one previous owner; under full
 /// pressure every owner.
+///
+/// Without userspace forwarding every owner stays: one that left would not
+/// be forwarded at all, while in the kernel only new connections suffer from
+/// a full table.
 pub fn apply_kernel_pressure_policy(
     snapshot: &KernelRuntimePressureSnapshot,
     candidates: &[KernelCandidateRule],
@@ -274,7 +282,7 @@ pub fn apply_kernel_pressure_policy(
     range_plans: &mut Plans,
 ) {
     let level = snapshot.level();
-    if !level.active() {
+    if !edition::USERSPACE_FORWARD || !level.active() {
         return;
     }
     let owners = collect_kernel_pressure_owners(candidates, previous_kernel_rules, previous_kernel_ranges, rule_plans, range_plans);
@@ -437,7 +445,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
                     Err(err) => {
                         acc.add(&RuleDataplanePlan {
                             preferred_engine: preferred.clone(),
-                            effective_engine: RULE_ENGINE_USERSPACE.into(),
+                            effective_engine: RULE_ENGINE_FALLBACK.into(),
                             fallback_reason: format!("{err:#}"),
                             ..Default::default()
                         });
@@ -455,7 +463,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
             let needed_entries = entry_candidates.len() as i64;
             let requested_entries = reserved_kernel_entries + needed_entries;
             if requested_entries > effective_kernel_rules_map_limit(configured_kernel_rules_map_limit, requested_entries) {
-                plan.effective_engine = RULE_ENGINE_USERSPACE.into();
+                plan.effective_engine = RULE_ENGINE_FALLBACK.into();
                 if plan.fallback_reason.is_empty() {
                     plan.fallback_reason = kernel_rules_capacity_reason(configured_kernel_rules_map_limit, requested_entries);
                 }
@@ -475,7 +483,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
                 pr.id,
                 RangeDataplanePlan {
                     preferred_engine: range_preferred.clone(),
-                    effective_engine: RULE_ENGINE_USERSPACE.into(),
+                    effective_engine: RULE_ENGINE_FALLBACK.into(),
                     fallback_reason: invalid.to_string(),
                     ..Default::default()
                 },
@@ -490,7 +498,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
                 pr.id,
                 RangeDataplanePlan {
                     preferred_engine: range_preferred.clone(),
-                    effective_engine: RULE_ENGINE_USERSPACE.into(),
+                    effective_engine: RULE_ENGINE_FALLBACK.into(),
                     fallback_reason: "kernel dataplane currently supports only single-protocol TCP/UDP rules".into(),
                     ..Default::default()
                 },
@@ -503,7 +511,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
         let mut plan = sample_kernel_range_plan(pr, variants, planner, &range_preferred, &kernel_reason);
         if pr.enabled && requested_entries > effective_kernel_rules_map_limit(configured_kernel_rules_map_limit, requested_entries) {
             if plan.effective_engine == RULE_ENGINE_KERNEL {
-                plan.effective_engine = RULE_ENGINE_USERSPACE.into();
+                plan.effective_engine = RULE_ENGINE_FALLBACK.into();
                 if plan.fallback_reason.is_empty() {
                     plan.fallback_reason = kernel_rules_capacity_reason(configured_kernel_rules_map_limit, requested_entries);
                 }
@@ -554,7 +562,7 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
             continue;
         }
         let plan = range_plans.get_mut(&pr.id).expect("inserted above");
-        plan.effective_engine = RULE_ENGINE_USERSPACE.into();
+        plan.effective_engine = RULE_ENGINE_FALLBACK.into();
         if plan.fallback_reason.is_empty() {
             plan.fallback_reason = "kernel dataplane synthetic rule expansion failed".into();
         }
@@ -942,11 +950,57 @@ fn eligible_fallback(plan: &RuleDataplanePlan) -> bool {
     plan.effective_engine != RULE_ENGINE_KERNEL && plan.kernel_eligible
 }
 
+/// Without userspace forwarding: whether the kernel does not carry the owner
+/// because of the machine's state - an interface, address or route that can
+/// come later, or come back - rather than because of the rule. Nothing else
+/// carries it meanwhile. (With userspace forwarding a worker does, until the
+/// next change of the rules.)
+pub fn waits_for_the_host(plan: &RuleDataplanePlan) -> bool {
+    if edition::USERSPACE_FORWARD || plan.effective_engine == RULE_ENGINE_KERNEL {
+        return false;
+    }
+    let text = to_lower(go_trim_space(&plan.fallback_reason));
+    // The contexts of prepare_kernel_rule's lookups.
+    ["resolve inbound ", "resolve outbound ", "resolve reply interfaces", "no attachable member interfaces"].iter().any(|lookup| text.contains(lookup))
+        || is_transient_kernel_fallback_reason(&text)
+}
+
+/// A fallback the periodic retry evaluates again.
+fn retried_fallback(plan: &RuleDataplanePlan) -> bool {
+    waits_for_the_host(plan) || eligible_fallback(plan) && is_transient_kernel_fallback_reason(&plan.fallback_reason)
+}
+
 impl PmState {
     /// Go `hasTransientKernelFallbacksLocked`.
     pub fn has_transient_kernel_fallbacks_locked(&self) -> bool {
         let plans = &self.plans;
-        plans.rule_plans.values().chain(plans.range_plans.values()).any(|plan| eligible_fallback(plan) && is_transient_kernel_fallback_reason(&plan.fallback_reason))
+        plans.rule_plans.values().chain(plans.range_plans.values()).any(retried_fallback)
+    }
+
+    /// When to distribute the rules again after a change of the machine's
+    /// interfaces or addresses at `now`: None without an owner that waits for
+    /// one ([`waits_for_the_host`]), or when a request that will see the
+    /// change is due already. At most every 3 seconds, and a burst's last
+    /// change is not lost.
+    pub fn redistribute_for_host_change_locked(&mut self, now: &GoTime) -> Option<GoDuration> {
+        let plans = &self.plans;
+        if !plans.rule_plans.values().chain(plans.range_plans.values()).any(waits_for_the_host) {
+            return None;
+        }
+        let last = &self.kernel_netlink.host_change_redistribute_at;
+        let mut due = now.add(REDISTRIBUTE_RETRY_DELAY);
+        if !last.is_zero() {
+            if now.before(last) {
+                return None;
+            }
+            let earliest = last.add(KERNEL_NETLINK_RETRY_DEBOUNCE);
+            if due.before(&earliest) {
+                due = earliest;
+            }
+        }
+        let delay = due.sub(now);
+        self.kernel_netlink.host_change_redistribute_at = due;
+        Some(delay)
     }
 
     /// Go `hasPressureTriggeredKernelFallbacksLocked`.
@@ -990,11 +1044,16 @@ pub fn summarize_transient_kernel_fallback_plans(rule_plans: &Plans, range_plans
     let mut count = |plans: &Plans| {
         let mut n = 0i64;
         for plan in plans.values() {
-            if !eligible_fallback(plan) || !is_transient_kernel_fallback_reason(&plan.fallback_reason) {
+            if !retried_fallback(plan) {
                 continue;
             }
             n += 1;
-            *reason_counts.entry(normalize_transient_kernel_fallback_reason(&plan.fallback_reason)).or_default() += 1;
+            let reason = if is_transient_kernel_fallback_reason(&plan.fallback_reason) {
+                normalize_transient_kernel_fallback_reason(&plan.fallback_reason)
+            } else {
+                "host_lookup_failed".to_string()
+            };
+            *reason_counts.entry(reason).or_default() += 1;
         }
         n
     };

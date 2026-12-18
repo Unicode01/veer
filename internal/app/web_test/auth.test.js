@@ -107,8 +107,10 @@ function createHarness(options) {
   const documentListeners = {};
   const document = {
     activeElement: null,
-    addEventListener(type, handler) { (documentListeners[type] = documentListeners[type] || []).push(handler); }
+    addEventListener(type, handler) { (documentListeners[type] = documentListeners[type] || []).push(handler); },
+    querySelectorAll(selector) { return selector === '[data-part="sites"]' ? parts : []; }
   };
+  const parts = [{ hidden: false }, { hidden: false }];
   const elements = {};
   elementIds.forEach((id) => { elements[id] = createElement(document, id); });
   elements.loginRealmSystem.dataset.realm = 'system';
@@ -154,7 +156,7 @@ function createHarness(options) {
     Object
   });
   vm.runInContext(authSource, context, { filename: 'auth.js' });
-  return { app, elements, storage, requests, calls, document, documentListeners };
+  return { app, elements, parts, storage, requests, calls, document, documentListeners };
 }
 
 test('a token saved by the old panel is exchanged for a session and deleted', async () => {
@@ -377,4 +379,24 @@ test('signing out ends the session on the server and forgets local credentials',
   assert.equal(h.elements.tokenModal.classList.contains('active'), true);
   assert.equal(h.elements.loginStatus.textContent, 'signed-out');
   assert.equal(h.storage.has('veer_token'), false);
+});
+
+test('the session names the parts this build lacks, and their pages go away', () => {
+  const h = createHarness({ respond() { throw new Error('no request expected'); } });
+  const opened = [];
+  h.app.activateTab = (tab) => { opened.push(tab); h.app.state.activeTab = tab; };
+  h.app.state.activeTab = 'sites';
+
+  // A full build names none: nothing changes.
+  h.app.setMissingParts(undefined);
+  assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [true, true]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false], []]);
+
+  h.app.setMissingParts(['userspace-forward', 'sites']);
+  assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [false, false]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[true, true], ['rules']]);
+
+  // The panel stays open while the daemon is replaced by a full build.
+  h.app.setMissingParts([]);
+  assert.deepEqual([h.app.hasPart('sites'), h.parts.map((item) => item.hidden)], [true, [false, false]]);
 });

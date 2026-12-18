@@ -90,7 +90,7 @@
     if (list.length > TRAFFIC_SLOTS) list.shift();
   }
   async function sampleTraffic(cfg) {
-    if (!cfg || !cfg.stats || !app.isAuthenticated() || document.hidden) return;
+    if (!cfg || !cfg.stats || !app.isAuthenticated() || document.hidden || !app.hasPart(cfg.tab)) return;
     const store = trafficFor(cfg);
     if (store.busy || Date.now() - store.at < 4000) return;
     store.busy = true;
@@ -735,7 +735,7 @@
       if (label) firstLine.appendChild(node('span', { className: 'resource-id mono', text: '#' + item.id }));
       if (item.tag && typeof app.createTagBadgeNode === 'function') firstLine.appendChild(app.createTagBadgeNode(cfg.state, item.tag, app.state[cfg.state].filterTag === item.tag));
       const name = node('div', { className: 'resource-name-content', children: [firstLine] });
-      const reason = item.runtime_error || item.runtime_detail || item.ipv4_runtime_detail || item.ipv6_runtime_detail || item.fallback_reason || item.kernel_reason;
+      const reason = app.translateRuntimeReason(item.runtime_error) || item.runtime_detail || item.ipv4_runtime_detail || item.ipv6_runtime_detail || item.fallback_reason || item.kernel_reason;
       const meta = [item.domain && item.remark ? item.domain : '', item.out_source_ip || item.backend_source_ip ? text('form.outSourceIP') + ' ' + (item.out_source_ip || item.backend_source_ip) : '', item.transparent ? text('form.transparent') : '', item.nat_type || '', item.quic ? 'HTTP/3' : ''];
       if (cfg.state === 'managedNetworks') {
         // Tags come from the network itself; the CIDR is already in the route, so it is not repeated.
@@ -884,7 +884,7 @@
       const title = button.dataset.pageTitle || button.textContent;
       commands.push({ title, detail: text('patchbay.goToPage'), run: () => app.activateTab(button.dataset.tab) });
     });
-    configs.forEach((cfg) => {
+    configs.filter((cfg) => app.hasPart(cfg.tab)).forEach((cfg) => {
       commands.push({ title: text('patchbay.create.' + cfg.state), detail: text(cfg.title), run: () => { app.activateTab(cfg.tab); startCreate(cfg); } });
       (app.state[cfg.state].data || []).forEach((item) => {
         const title = item.remark || item.name || item.domain || '#' + item.id;

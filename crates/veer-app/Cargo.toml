@@ -72,14 +72,14 @@ bytes = "1"
 # protected with AES-128-GCM and AES-ECB header protection; Go used
 # crypto/aes and crypto/cipher. RustCrypto, pure Rust, on the cipher 0.4
 # the lock file already has (blowfish); HKDF-SHA256 is built on hmac.
-aes = "0.8"
+aes = { version = "0.8", optional = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 hmac = "0.12"
 # shared_site_domain.rs: Go's golang.org/x/net/idna Lookup.ToASCII (UTS 46
 # mapping, punycode). idna_adapter ~1.1 picks the unicode-rs tables instead
 # of ICU4X (much smaller; the result is then limited to LDH labels anyway).
-idna = "1"
-idna_adapter = "~1.1"
+idna = { version = "1", optional = true }
+idna_adapter = { version = "~1.1", optional = true }
 # plugin_compatibility/semver.rs: Masterminds/semver v3 parses constraints
 # with its regular expressions; RE2 and the regex crate share the
 # leftmost-first semantics it relies on.
@@ -163,11 +163,18 @@ boa_engine = { version = "0.22", default-features = false }
 
 [features]
 # What the binary contains (docs/EDITIONS.md; src/edition.rs).
-default = ["webui", "plugin-host", "store-sqlite"]
+default = ["webui", "plugin-host", "store-sqlite", "userspace-forward", "sites"]
 # The panel's files, and the plugins' pages of the linked plugins.
 webui = ["veer-builtin-plugins/webui"]
 # Plugins installed and loaded at run time, in worker processes.
 plugin-host = []
+# Forwarding in user space (the worker processes) for the rules and ranges
+# the kernel dataplane does not carry. Without it those are refused or
+# reported as errors.
+userspace-forward = []
+# The sites: one HTTP, TLS and QUIC entry shared by many domains (the shared
+# proxy process).
+sites = ["dep:aes", "dep:idna", "dep:idna_adapter"]
 # The database: SQLite, or one file kept by veer-store itself. With both,
 # SQLite.
 store-sqlite = ["veer-store/store-sqlite"]

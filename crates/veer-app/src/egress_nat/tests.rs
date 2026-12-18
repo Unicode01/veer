@@ -329,7 +329,7 @@ fn candidates_fall_back_when_the_rules_map_is_full() {
     let mut next_id = 1;
     let (candidates, plans) = build_egress_nat_kernel_candidates_with_snapshot(&[item], &planner(), 3, 0, &mut next_id, &snapshot);
     assert!(candidates.is_empty());
-    assert_eq!(plans[&3].effective_engine, RULE_ENGINE_USERSPACE);
+    assert_eq!(plans[&3].effective_engine, RULE_ENGINE_FALLBACK);
     assert_eq!(plans[&3].fallback_reason, kernel_rules_capacity_reason(3, 4));
     let mut exhausted = u32::MAX as i64 + 1;
     let (_, plans) = build_egress_nat_kernel_candidates_with_snapshot(

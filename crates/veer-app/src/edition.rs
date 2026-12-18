@@ -5,7 +5,9 @@
 //! A part is left out where it is entered (a route, a command, a loop), by
 //! an `if` on one of these constants: the code behind it keeps compiling in
 //! every edition, and link-time optimisation drops what nothing calls any
-//! more.
+//! more. Only the programs of the user-space processes (worker.rs and the
+//! shared_proxy files) are modules of their own feature, which an edition
+//! without them does not compile.
 
 /// The `webui` feature: the panel's files are embedded and served.
 pub const WEB_UI: bool = cfg!(feature = "webui");
@@ -19,6 +21,16 @@ pub const PLUGIN_PAGES: bool = cfg!(any(feature = "webui", test));
 /// plugins are the linked ones. (The tests keep the host in every edition.)
 pub const PLUGIN_HOST: bool = cfg!(any(feature = "plugin-host", test));
 
+/// The `userspace-forward` feature: rules and ranges the kernel dataplane
+/// does not carry are forwarded by worker processes. Without it the kernel
+/// carries them or nothing does: what it can never carry is refused, the
+/// rest is an error in the rule's status.
+pub const USERSPACE_FORWARD: bool = cfg!(feature = "userspace-forward");
+
+/// The `sites` feature: the shared HTTP, TLS and QUIC entry of the sites.
+/// Without it the sites of the database stay there and are not looked at.
+pub const SITES: bool = cfg!(feature = "sites");
+
 /// Plugins are linked into this binary (the `plugin-<id>` features).
 pub const LINKED_PLUGINS: bool = cfg!(feature = "linked-plugins");
 
@@ -30,6 +42,19 @@ pub const PLUGINS_DEFAULT: bool = LINKED_PLUGINS && !PLUGIN_HOST;
 /// The answer where a request needs the part `PLUGIN_HOST` names.
 pub const NO_PLUGIN_HOST: &str = "this build of veer has no plugin host: its plugins are compiled in, and others cannot be installed";
 
+/// Why a rule or a range cannot be forwarded in user space, and what
+/// `--worker` and `--range-worker` answer, without `USERSPACE_FORWARD`.
+pub const NO_USERSPACE_FORWARD: &str = "this build of veer has no userspace forwarding: rules and ranges are forwarded by the kernel dataplane or not at all";
+
+/// The answer where a request or a process needs `SITES`.
+pub const NO_SITES: &str = "this build of veer has no sites: the HTTP and TLS proxy behind them was left out";
+
+/// The parts the panel has pages or choices for and this build lacks; its
+/// session view names them, and the panel does not offer them.
+pub fn missing_panel_parts() -> Vec<String> {
+    [(USERSPACE_FORWARD, "userspace-forward"), (SITES, "sites")].iter().filter(|(built, _)| !built).map(|(_, part)| part.to_string()).collect()
+}
+
 /// How this build differs from the full edition; empty for that one
 /// (`veer version`).
 pub fn summary() -> String {
@@ -40,6 +65,12 @@ pub fn summary() -> String {
     if !cfg!(feature = "plugin-host") {
         parts.push("no plugin host".to_string());
     }
+    if !USERSPACE_FORWARD {
+        parts.push("no userspace forwarding".to_string());
+    }
+    if !SITES {
+        parts.push("no sites".to_string());
+    }
     if !cfg!(feature = "store-sqlite") {
         parts.push("file store".to_string());
     }
@@ -49,3 +80,6 @@ pub fn summary() -> String {
     }
     parts.join(", ")
 }
+
+#[cfg(test)]
+mod tests;

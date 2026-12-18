@@ -36,6 +36,7 @@ pub mod plugin_secrets;
 pub mod ranges;
 pub mod reservations;
 pub mod rules;
+#[cfg(feature = "sites")]
 pub mod sites;
 pub mod stats;
 pub mod support;
@@ -388,15 +389,22 @@ fn register_no_plugin_host_routes(mux: &mut ServeMux, cfg: &Arc<Config>) {
         };
         mux.handle(&format!("/api/plugin-packages/{name}"), auth_middleware(cfg, Arc::new(nothing)));
     }
-    for pattern in [
+    let patterns = [
         "/api/plugins/reload",
         "/api/plugin-packages/",
         "/api/plugin-trust",
         "/api/plugin-repositories",
         "/api/plugin-repositories/",
         "/api/plugin-repository-policies",
-    ] {
-        let refused = |w: &mut ResponseWriter, _r: &mut Request| write_json(w, 501, &string_map(&[("error", edition::NO_PLUGIN_HOST)]));
+    ];
+    refuse_routes(mux, cfg, &patterns, edition::NO_PLUGIN_HOST);
+}
+
+/// Routes of a part this build was made without: 501 with the reason, for
+/// whoever may use the API.
+fn refuse_routes(mux: &mut ServeMux, cfg: &Arc<Config>, patterns: &[&str], missing: &'static str) {
+    for pattern in patterns {
+        let refused = move |w: &mut ResponseWriter, _r: &mut Request| write_json(w, 501, &string_map(&[("error", missing)]));
         mux.handle(pattern, auth_middleware(cfg, Arc::new(refused)));
     }
 }
@@ -633,13 +641,6 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
         "DELETE" => rules::handle_delete_rule(w, r, d.db.as_ref(), d.pm.as_ref()),
         _ => method_not_allowed(w),
     });
-    auth_route(&mut mux, "/api/sites", &d, |w, r, d| match r.method.as_str() {
-        "GET" => sites::handle_list_sites(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => sites::handle_add_site(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => sites::handle_update_site(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => sites::handle_delete_site(w, r, d.db.as_ref(), d.pm.as_ref()),
-        _ => method_not_allowed(w),
-    });
     auth_route(&mut mux, "/api/ranges", &d, |w, r, d| match r.method.as_str() {
         "GET" => ranges::handle_list_ranges(w, r, d.db.as_ref(), d.pm.as_ref()),
         "POST" => ranges::handle_add_range(w, r, d.db.as_ref(), d.pm.as_ref()),
@@ -655,9 +656,7 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
         _ => method_not_allowed(w),
     });
     auth_route(&mut mux, "/api/rules/toggle", &d, |w, r, d| rules::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/sites/toggle", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/rules/enabled", &d, |w, r, d| rules::handle_toggle_rule(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/sites/enabled", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/ranges/toggle", &d, |w, r, d| ranges::handle_toggle_range(w, r, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/egress-nats/toggle", &d, |w, r, d| egress_nats::handle_toggle_egress_nat(w, r, d.db.as_ref(), d.pm.as_ref()));
     let get_only = |mux: &mut ServeMux, pattern: &str, d: &ApiDeps, f: fn(&mut ResponseWriter, &mut Request, &ApiDeps)| {
@@ -689,7 +688,21 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
     get_only(&mut mux, "/api/rules/stats", &d, |w, r, d| stats::handle_list_rule_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/ranges/stats", &d, |w, r, d| stats::handle_list_range_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/egress-nats/stats", &d, |w, r, d| stats::handle_list_egress_nat_stats(w, r, d.db.as_ref(), d.pm.as_ref()));
-    get_only(&mut mux, "/api/sites/stats", &d, |w, r, d| stats::handle_list_site_stats(w, r, d.pm.as_ref()));
+    #[cfg(feature = "sites")]
+    {
+        auth_route(&mut mux, "/api/sites", &d, |w, r, d| match r.method.as_str() {
+            "GET" => sites::handle_list_sites(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "POST" => sites::handle_add_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "PUT" => sites::handle_update_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "DELETE" => sites::handle_delete_site(w, r, d.db.as_ref(), d.pm.as_ref()),
+            _ => method_not_allowed(w),
+        });
+        auth_route(&mut mux, "/api/sites/toggle", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/sites/enabled", &d, |w, r, d| sites::handle_toggle_site(w, r, d.db.as_ref(), d.pm.as_ref()));
+        get_only(&mut mux, "/api/sites/stats", &d, |w, r, d| stats::handle_list_site_stats(w, r, d.pm.as_ref()));
+    }
+    #[cfg(not(feature = "sites"))]
+    refuse_routes(&mut mux, &cfg, &["/api/sites", "/api/sites/toggle", "/api/sites/enabled", "/api/sites/stats"], edition::NO_SITES);
     get_only(&mut mux, "/api/stats/current-conns", &d, |w, r, d| stats::handle_list_current_conns(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/egress-targets", &d, |w, r, d| dataplane::handle_list_egress_targets(w, r, d.pm.as_ref()));
     get_only(&mut mux, "/api/dataplane/accounting", &d, |w, r, d| dataplane::handle_dataplane_accounting(w, r, d.pm.as_ref()));

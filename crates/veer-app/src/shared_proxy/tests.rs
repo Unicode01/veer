@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::shared_proxy_quic_initial::tests_support::build_shared_quic_test_client_hello;
-use crate::worker::tests::{free_port, FakeDaemon};
+use crate::worker::test_support::{free_port, port_guard, FakeDaemon, TcpDialerForTests};
 
 fn want_forwarding(lines: &[String]) {
     let got = &lines[lines.len() - 3..];
@@ -169,9 +169,9 @@ async fn tcp_echo() -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_process_speaks_the_daemon_protocol_and_routes_sni() {
-    let _ports = crate::userspace_binding::tests::port_guard().await;
+    let _ports = port_guard().await;
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dialer = crate::worker::tests::TcpDialerForTests(daemon.local_addr().unwrap());
+    let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let proxy = SharedProxyProcess::new(Ctx::background(), "h1".into());
     let task = {
         let proxy = proxy.clone();
@@ -236,7 +236,7 @@ async fn proxy_process_speaks_the_daemon_protocol_and_routes_sni() {
 #[tokio::test]
 async fn proxy_process_answers_idle_and_stop() {
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dialer = crate::worker::tests::TcpDialerForTests(daemon.local_addr().unwrap());
+    let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let proxy = SharedProxyProcess::new(Ctx::background(), String::new());
     let task = {
         let proxy = proxy.clone();

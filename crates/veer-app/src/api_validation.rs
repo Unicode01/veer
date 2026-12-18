@@ -28,24 +28,30 @@ use veer_gocompat::strings::to_lower;
 use veer_store::is_no_rows;
 
 use crate::config::go_trim_space;
-use crate::dataplane::{forward_backend_is_local, is_valid_rule_engine_preference, load_host_interface_addrs, normalize_rule_engine_preference, HostInterfaceAddrs};
+use crate::dataplane::{
+    forward_backend_is_local, is_valid_rule_engine_preference, load_host_interface_addrs, normalize_rule_engine_preference, HostInterfaceAddrs, RULE_ENGINE_USERSPACE,
+};
 use crate::db::{
     db_get_egress_nat, db_get_enabled_egress_nats, db_get_enabled_ranges, db_get_enabled_rules, db_get_enabled_sites, db_get_range, db_get_rules_by_ids,
-    db_get_site, SqlRuleStore,
+    SqlRuleStore,
 };
+use crate::edition;
 use crate::egress_nat::{
     egress_nat_uses_single_target_parent, is_valid_egress_nat_protocol, is_valid_egress_nat_type, normalize_egress_nat_protocol, normalize_egress_nat_scope,
     normalize_egress_nat_type, protocol_mask_from_string,
 };
 use crate::gosync::RwLock;
 use crate::host_network::{build_interface_info_map, load_interface_infos, InterfaceInfo};
-use crate::ip_family::{canonical_ip_literal, ip_literal_family, ip_literal_is_wildcard, ip_literal_pair_is_pure_ipv4, normalize_ip_literal, parse_ip_literal, IP_FAMILY_IPV4};
+use crate::ip_family::{analyze_ip_literal_pair, canonical_ip_literal, ip_literal_family, ip_literal_is_wildcard, ip_literal_pair_is_pure_ipv4, normalize_ip_literal, parse_ip_literal, IP_FAMILY_IPV4};
 use crate::model::{EgressNAT, PortRange, Rule, RuleBatchRequest, RuleSetEnabledRequest, RuleValidationIssue, Site};
 use crate::port_validation::validate_port_range_ports;
-use crate::shared_site_domain::normalize_shared_site_domain;
 
 mod gosort;
+#[cfg(feature = "sites")]
+mod sites;
 pub use gosort::go_sort_slice;
+#[cfg(feature = "sites")]
+pub use sites::*;
 
 // ---- the host data the checks read ----
 
@@ -192,6 +198,47 @@ fn error_text(err: &anyhow::Error) -> String {
     format!("{err:#}")
 }
 
+/// Why this build can never carry a forward, by field: without userspace
+/// forwarding ([`edition::USERSPACE_FORWARD`]) there is only the kernel
+/// dataplane, and some forwards are out of its reach whatever the host looks
+/// like. Those are refused when they are created, changed or enabled; what
+/// depends on the host's state (a route, an address, a table's room) is an
+/// error in the rule's status instead. Empty in a build with both.
+pub fn kernel_only_refusals(
+    in_interface: &str,
+    in_ip: &str,
+    out_interface: &str,
+    out_ip: &str,
+    engine_preference: &str,
+    host_addrs: &HostInterfaceAddrs,
+) -> Vec<(&'static str, &'static str)> {
+    let mut refusals = Vec::new();
+    if edition::USERSPACE_FORWARD {
+        return refusals;
+    }
+    if engine_preference == RULE_ENGINE_USERSPACE {
+        refusals.push(("engine_preference", "must not be userspace: this build of veer has no userspace forwarding"));
+    }
+    for (field, name) in [("in_interface", in_interface), ("out_interface", out_interface)] {
+        if name.is_empty() {
+            refusals.push((field, "is required: this build of veer forwards in the kernel only"));
+        }
+    }
+    if analyze_ip_literal_pair(in_ip, out_ip).mixed_family() {
+        refusals.push(("out_ip", "must have the address family of in_ip: this build of veer forwards in the kernel only"));
+    } else if forward_backend_is_local(out_ip, host_addrs) {
+        refusals.push(("out_ip", "must not be an address of this host: this build of veer forwards in the kernel only"));
+    }
+    refusals
+}
+
+/// [`kernel_only_refusals`] of a port range, which has no engine of its own:
+/// the first one, as the range validation words it ("" without one).
+pub fn kernel_only_range_refusal(pr: &PortRange, host_addrs: &HostInterfaceAddrs) -> String {
+    let refusals = kernel_only_refusals(&pr.in_interface, &pr.in_ip, &pr.out_interface, &pr.out_ip, "", host_addrs);
+    refusals.first().map(|(field, message)| format!("{field} {message}")).unwrap_or_default()
+}
+
 /// Go `normalizeAndValidateRule`: the trimmed, normalized rule and every
 /// issue it has (all of them, unlike sites and ranges).
 pub fn normalize_and_validate_rule(
@@ -293,74 +340,12 @@ pub fn normalize_and_validate_rule(
             }
         }
     }
+    if issues.is_empty() {
+        for (field, message) in kernel_only_refusals(&rule.in_interface, &rule.in_ip, &rule.out_interface, &rule.out_ip, &rule.engine_preference, host_addrs) {
+            issue(&mut issues, field, message);
+        }
+    }
     (rule, issues)
-}
-
-/// Go `normalizeAndValidateSite`: the normalized site and the first
-/// problem ("" when valid).
-pub fn normalize_and_validate_site(mut site: Site, require_id: bool, known_ifaces: &BTreeSet<String>, host_addrs: &HostInterfaceAddrs) -> (Site, String) {
-    site.domain = go_trim_space(&site.domain).to_string();
-    site.listen_ip = go_trim_space(&site.listen_ip).to_string();
-    site.listen_iface = go_trim_space(&site.listen_iface).to_string();
-    site.backend_ip = go_trim_space(&site.backend_ip).to_string();
-    site.backend_source_ip = go_trim_space(&site.backend_source_ip).to_string();
-    site.tag = go_trim_space(&site.tag).to_string();
-    if site.listen_ip.is_empty() {
-        site.listen_ip = "0.0.0.0".into();
-    }
-
-    if require_id && site.id == 0 {
-        return (site, "id is required".into());
-    }
-    if site.domain.is_empty() || site.backend_ip.is_empty() {
-        return (site, "domain and backend_ip are required".into());
-    }
-    match normalize_shared_site_domain(&site.domain) {
-        Err(err) => return (site, error_text(&err)),
-        Ok(domain) => site.domain = domain,
-    }
-    if site.backend_http == 0 && site.backend_https == 0 {
-        return (site, "at least one of backend_http_port or backend_https_port is required".into());
-    }
-    if site.quic && site.backend_https == 0 {
-        return (site, "backend_https_port is required when quic is enabled".into());
-    }
-    if !site.listen_iface.is_empty() && !known_ifaces.contains(&site.listen_iface) {
-        return (site, "listen_interface does not exist on this host".into());
-    }
-    match normalize_ip_literal(&site.listen_ip) {
-        Err(err) => return (site, format!("listen_ip {}", error_text(&err))),
-        Ok(normalized) => site.listen_ip = normalized,
-    }
-    match normalize_ip_literal(&site.backend_ip) {
-        Err(err) => return (site, format!("backend_ip {}", error_text(&err))),
-        Ok(normalized) => site.backend_ip = normalized,
-    }
-    match normalize_optional_specific_ip(&site.backend_source_ip) {
-        Err(message) => return (site, format!("backend_source_ip {message}")),
-        Ok(normalized) => site.backend_source_ip = normalized,
-    }
-    let pure_ipv4 = ip_literal_pair_is_pure_ipv4(&site.listen_ip, &site.backend_ip);
-    let backend_family = ip_literal_family(&site.backend_ip);
-    if site.transparent && !pure_ipv4 {
-        return (site, "transparent mode currently supports only IPv4 rules".into());
-    }
-    if site.transparent && forward_backend_is_local(&site.backend_ip, host_addrs) {
-        return (site, format!("backend_ip {TRANSPARENT_LOCAL_BACKEND_MESSAGE}"));
-    }
-    if site.transparent && !site.backend_source_ip.is_empty() {
-        return (site, "backend_source_ip must be omitted when transparent mode is enabled".into());
-    }
-    if !site.backend_source_ip.is_empty() {
-        if !backend_family.is_empty() && ip_literal_family(&site.backend_source_ip) != backend_family {
-            return (site, "backend_source_ip must match backend_ip address family".into());
-        }
-        let message = validate_local_source_ip(&site.backend_source_ip, "", host_addrs);
-        if !message.is_empty() {
-            return (site, format!("backend_source_ip {message}"));
-        }
-    }
-    (site, String::new())
 }
 
 /// Go `normalizeAndValidateRange`: the normalized range (`out_start_port`
@@ -435,7 +420,8 @@ pub fn normalize_and_validate_range(mut pr: PortRange, require_id: bool, known_i
             return (pr, format!("out_source_ip {message}"));
         }
     }
-    (pr, String::new())
+    let refusal = kernel_only_range_refusal(&pr, host_addrs);
+    (pr, refusal)
 }
 
 // ---- overlaps ----
@@ -678,8 +664,9 @@ pub fn describe_range_conflict(state: &ProjectedRangeState) -> String {
 /// Go `detectProjectedConflicts`: listener conflicts across rules, sites
 /// and ranges, then site domain conflicts.
 pub fn detect_projected_conflicts(rule_states: &[ProjectedRuleState], site_states: &[ProjectedSiteState], range_states: &[ProjectedRangeState]) -> Vec<RuleValidationIssue> {
-    let mut issues = detect_listener_conflicts(build_projected_listeners(rule_states, site_states, range_states));
-    issues.extend(detect_site_domain_conflicts(site_states));
+    let issues = detect_listener_conflicts(build_projected_listeners(rule_states, site_states, range_states));
+    #[cfg(feature = "sites")]
+    let issues = [issues, sites::detect_site_domain_conflicts(site_states)].concat();
     issues
 }
 
@@ -810,50 +797,6 @@ fn append_projected_conflict_issue(issues: &mut Vec<RuleValidationIssue>, curren
     append_rule_issue(issues, &current.scope, current.index, current.id, current.field, &format!("listener conflicts with {}", other.label));
 }
 
-/// Go `detectSiteDomainConflicts`: two enabled sites routing the same
-/// domain over the same protocol (HTTP or HTTPS).
-fn detect_site_domain_conflicts(states: &[ProjectedSiteState]) -> Vec<RuleValidationIssue> {
-    if states.len() < 2 {
-        return Vec::new();
-    }
-    let mut by_route: BTreeMap<(String, &'static str), Vec<&ProjectedSiteState>> = BTreeMap::new();
-    for state in states {
-        if !state.site.enabled {
-            continue;
-        }
-        let Ok(domain) = normalize_shared_site_domain(&state.site.domain) else { continue };
-        if state.site.backend_http > 0 {
-            by_route.entry((domain.clone(), "http")).or_default().push(state);
-        }
-        if state.site.backend_https > 0 {
-            by_route.entry((domain, "https")).or_default().push(state);
-        }
-    }
-    let mut issues = Vec::new();
-    for ((_, kind), group) in &by_route {
-        if group.len() < 2 {
-            continue;
-        }
-        for i in 0..group.len() {
-            for j in i + 1..group.len() {
-                append_site_domain_conflict_issue(&mut issues, group[i], group[j], kind);
-                append_site_domain_conflict_issue(&mut issues, group[j], group[i], kind);
-            }
-        }
-    }
-    issues
-}
-
-/// Go `appendSiteDomainConflictIssue`.
-fn append_site_domain_conflict_issue(issues: &mut Vec<RuleValidationIssue>, current: &ProjectedSiteState, other: &ProjectedSiteState, kind: &str) {
-    let (scope, index, id, _) = site_conflict_issue_target(current);
-    if scope.is_empty() {
-        return;
-    }
-    let message = format!("{} route conflicts with {}", go_to_upper(kind), describe_site_domain_conflict(other, kind));
-    append_rule_issue(issues, &scope, index, id, "domain", &message);
-}
-
 // ---- the rule batch ----
 
 /// Go `preparedRuleBatch`: the normalized operations of a valid batch.
@@ -962,6 +905,16 @@ pub fn prepare_rule_batch(db: &dyn SqlRuleStore, req: &RuleBatchRequest) -> Resu
             append_rule_issue(&mut issues, "set_enabled", index, change.id, "id", "rule not found");
             continue;
         };
+        if change.enabled {
+            let rule = &state.rule;
+            let refusals = kernel_only_refusals(&rule.in_interface, &rule.in_ip, &rule.out_interface, &rule.out_ip, &rule.engine_preference, &host_addrs);
+            if !refusals.is_empty() {
+                for (field, message) in refusals {
+                    append_rule_issue(&mut issues, "set_enabled", index, change.id, field, message);
+                }
+                continue;
+            }
+        }
         state.rule.enabled = change.enabled;
         state.enable_scope = "set_enabled".into();
         state.enable_index = index;
@@ -1003,66 +956,6 @@ pub fn load_enabled_validation_entities(db: &dyn SqlRuleStore) -> Result<(Vec<Ru
 
 fn single_item_issue(scope: &str, index: i64, id: i64, field: &str, message: &str) -> Vec<RuleValidationIssue> {
     vec![RuleValidationIssue { scope: scope.into(), index, id, field: field.into(), message: message.into() }]
-}
-
-/// Go `prepareSiteCreate`: the normalized site (enabled) and its issues.
-pub fn prepare_site_create(db: &dyn SqlRuleStore, raw: Site) -> Result<(Site, Vec<RuleValidationIssue>)> {
-    let (known_ifaces, host_addrs) = load_host_validation_data()?;
-    let (mut site, validation_err) = normalize_and_validate_site(raw, false, &known_ifaces, &host_addrs);
-    if !validation_err.is_empty() {
-        return Ok((site, single_item_issue("create", 1, 0, "site", &validation_err)));
-    }
-    site.enabled = true;
-    let (rules, sites, ranges) = load_enabled_validation_entities(db)?;
-    let mut site_states = project_existing_site_states(&sites);
-    site_states.push(ProjectedSiteState::new(site.clone(), "create", 1));
-    let issues = detect_projected_conflicts(&project_existing_rule_states(&rules), &site_states, &project_existing_range_states(&ranges));
-    Ok((site, issues))
-}
-
-/// Go `prepareSiteUpdate`: the normalized site (keeping its enabled state)
-/// and its issues; `site not found` when it does not exist.
-pub fn prepare_site_update(db: &dyn SqlRuleStore, raw: Site) -> Result<(Site, Vec<RuleValidationIssue>)> {
-    let (known_ifaces, host_addrs) = load_host_validation_data()?;
-    let raw_id = raw.id;
-    let (mut site, validation_err) = normalize_and_validate_site(raw, true, &known_ifaces, &host_addrs);
-    if !validation_err.is_empty() {
-        return Ok((site, single_item_issue("update", 1, raw_id, "site", &validation_err)));
-    }
-    let (rules, sites, ranges) = load_enabled_validation_entities(db)?;
-    let current = match db_get_site(db, site.id) {
-        Ok(current) => current,
-        Err(err) if is_no_rows(&err) => return Ok((site, single_item_issue("update", 1, raw_id, "id", "site not found"))),
-        Err(err) => return Err(err),
-    };
-    site.enabled = current.enabled;
-    let mut site_states: Vec<ProjectedSiteState> = sites.into_iter().filter(|existing| existing.id != site.id).map(ProjectedSiteState::existing).collect();
-    site_states.push(ProjectedSiteState::new(site.clone(), "update", 1));
-    let issues = detect_projected_conflicts(&project_existing_rule_states(&rules), &site_states, &project_existing_range_states(&ranges));
-    Ok((site, issues))
-}
-
-/// Go `prepareSiteEnabledState`: the site with its enabled state flipped
-/// (or set to `enabled`) and the conflicts that would cause.
-pub fn prepare_site_enabled_state(db: &dyn SqlRuleStore, id: i64, enabled: Option<bool>) -> Result<(Site, Vec<RuleValidationIssue>)> {
-    let (rules, sites, ranges) = load_enabled_validation_entities(db)?;
-    let current = match db_get_site(db, id) {
-        Ok(current) => current,
-        Err(err) if is_no_rows(&err) => return Ok((Site::default(), single_item_issue("toggle", 0, id, "id", "site not found"))),
-        Err(err) => return Err(err),
-    };
-    let mut site_states: Vec<ProjectedSiteState> = sites.into_iter().filter(|existing| existing.id != id).map(ProjectedSiteState::existing).collect();
-    let mut target = current.clone();
-    target.enabled = enabled.unwrap_or(!current.enabled);
-    site_states.push(ProjectedSiteState {
-        site: target.clone(),
-        content_scope: "existing".into(),
-        content_index: -1,
-        enable_scope: "toggle".into(),
-        enable_index: 0,
-    });
-    let issues = detect_projected_conflicts(&project_existing_rule_states(&rules), &site_states, &project_existing_range_states(&ranges));
-    Ok((target, issues))
 }
 
 /// Go `prepareRangeCreate`.
@@ -1112,6 +1005,12 @@ pub fn prepare_range_toggle(db: &dyn SqlRuleStore, id: i64) -> Result<(PortRange
     let mut range_states: Vec<ProjectedRangeState> = ranges.into_iter().filter(|existing| existing.id != id).map(ProjectedRangeState::existing).collect();
     let mut target = current.clone();
     target.enabled = !current.enabled;
+    if !edition::USERSPACE_FORWARD && target.enabled {
+        let refusal = kernel_only_range_refusal(&target, &load_host_validation_data()?.1);
+        if !refusal.is_empty() {
+            return Ok((target, single_item_issue("toggle", 0, id, "range", &refusal)));
+        }
+    }
     range_states.push(ProjectedRangeState {
         port_range: target.clone(),
         content_scope: "existing".into(),
@@ -1334,5 +1233,6 @@ pub fn prepare_egress_nat_toggle(db: &dyn SqlRuleStore, id: i64) -> Result<(Egre
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+// The recorded answers are those of a build with every part.
+#[cfg(all(test, feature = "userspace-forward", feature = "sites"))]
 mod fixture_tests;

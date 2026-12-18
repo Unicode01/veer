@@ -76,6 +76,7 @@ impl WebAuth {
         let Some(identity) = identity else { return view };
         view.authenticated = true;
         view.read_only = crate::api_read_only::api_request_read_only(r);
+        view.missing_parts = crate::edition::missing_panel_parts().into();
         view.refused = String::new();
         view.identity = Some(Box::new(WebIdentityView {
             realm: identity.realm.clone(),

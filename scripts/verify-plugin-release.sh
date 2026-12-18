@@ -517,6 +517,21 @@ run_portable_rust() {
 	log "Rust tests of the embedded edition"
 	(cd "$ROOT_DIR" && cargo test --locked -p veer-builtin-plugins -p veer-app --lib \
 		--test config_fixtures --test linked_keeper --no-default-features --features "$EMBEDDED_APP_FEATURES")
+	# With one of the two kinds of user-space processes; the workspace's
+	# tests above run with both.
+	for part in userspace-forward sites; do
+		log "Rust tests of the embedded edition with $part"
+		(cd "$ROOT_DIR" && cargo test --locked -p veer-app --lib \
+			--no-default-features --features "$EMBEDDED_APP_FEATURES,veer-app/$part")
+	done
+}
+
+# Lints one build of veer, its tests included: the edition's name, then
+# cargo's arguments for its features.
+clippy_edition() {
+	log "Rust lints: $1"
+	shift
+	(cd "$ROOT_DIR" && cargo clippy --locked -p veer -p veer-app --lib --bins --tests "$@" -- -D clippy::correctness)
 }
 
 # Lints, advisories, the deployment scripts, the Go driver's vet, the SDK
@@ -534,8 +549,14 @@ run_portable_checks() {
 	# warnings still needs the workspace's clippy counts).
 	log "Rust lints"
 	(cd "$ROOT_DIR" && cargo clippy --locked --workspace --all-targets -- -D clippy::correctness)
-	(cd "$ROOT_DIR" && cargo clippy --locked -p veer --no-default-features \
-		--features store-fs,plugin-wan-core,plugin-lan-core,plugin-pppoe-client -- -D clippy::correctness)
+	# Every combination of the user-space processes has to compile, tests
+	# included (docs/EDITIONS.md); the workspace above has both.
+	clippy_edition "embedded" --no-default-features --features "$EMBEDDED_APP_FEATURES"
+	for parts in userspace-forward sites userspace-forward,veer-app/sites; do
+		clippy_edition "embedded with $parts" --no-default-features --features "$EMBEDDED_APP_FEATURES,veer-app/$parts"
+	done
+	clippy_edition "full without userspace-forward and sites" --no-default-features \
+		--features veer-app/webui,veer-app/plugin-host,veer-app/store-sqlite
 
 	log "Rust dependency advisories"
 	(cd "$ROOT_DIR" && cargo audit)

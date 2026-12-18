@@ -384,25 +384,37 @@ pub mod procmgr_shutdown;
 pub mod procmgr_stats;
 pub mod procmgr_status;
 pub mod procmgr_workers;
+#[cfg(feature = "userspace-forward")]
 pub mod range_worker;
 pub mod run;
 pub mod runtime_env;
 pub mod runtime_support;
+#[cfg(feature = "sites")]
 pub mod shared_proxy;
+#[cfg(feature = "sites")]
 pub mod shared_proxy_health;
+#[cfg(feature = "sites")]
 pub mod shared_proxy_http;
+#[cfg(feature = "sites")]
 pub mod shared_proxy_quic;
+#[cfg(feature = "sites")]
 pub mod shared_proxy_quic_initial;
+#[cfg(feature = "sites")]
 pub mod shared_proxy_tls;
+#[cfg(feature = "sites")]
 pub mod shared_site_domain;
 pub mod system_accounts;
 pub mod tls_cli;
 pub mod token_cli;
+#[cfg(any(feature = "userspace-forward", feature = "sites"))]
 pub mod userspace_accept;
+#[cfg(feature = "userspace-forward")]
 pub mod userspace_binding;
 pub mod userspace_hotrestart;
+#[cfg(any(feature = "userspace-forward", feature = "sites"))]
 pub mod userspace_limits;
 pub mod userspace_listen_scope;
+#[cfg(any(feature = "userspace-forward", feature = "sites"))]
 pub mod userspace_transparent_dial;
 pub mod web_auth;
 pub mod web_auth_api;

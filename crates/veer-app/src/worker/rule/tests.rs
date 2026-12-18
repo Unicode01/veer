@@ -2,20 +2,18 @@
 //! driven through a fake daemon on the control connection (the IPC is the
 //! contract between the Go and the Rust daemon and workers).
 
-use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::engine::{drain_ticker, run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
-use super::ipc::{encode_ipc_line, IpcDialer, IpcRead, IpcWrite};
+use super::engine::{run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
 use super::*;
 use crate::model::PortRange;
 use crate::range_worker::{diff_range_configs, retry_unavailable_range_bindings, RangeBinding};
+use crate::worker::drain_ticker;
+use crate::worker::test_support::{free_port, port_guard, FakeDaemon, TcpDialerForTests};
 
 fn rule(id: i64, iface: &str, ip: &str, port: i64, out_iface: &str, out_ip: &str, out_source: &str, out_port: i64, transparent: bool) -> Rule {
     Rule {
@@ -146,56 +144,6 @@ fn stats_reports_and_speeds() {
 
 // ---- the processes against a fake daemon ----
 
-/// A daemon end of the control connection: a TCP listener the worker
-/// dials (any stream will do; production uses the unix socket).
-pub(crate) struct TcpDialerForTests(pub(crate) SocketAddr);
-
-impl IpcDialer for TcpDialerForTests {
-    fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<(IpcRead, IpcWrite)>> + Send + '_>> {
-        Box::pin(async move {
-            let stream = TcpStream::connect(self.0).await?;
-            let (r, w) = stream.into_split();
-            Ok((Box::new(r) as IpcRead, Box::new(w) as IpcWrite))
-        })
-    }
-}
-
-/// The daemon side of one connection.
-pub(crate) struct FakeDaemon {
-    lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
-}
-
-impl FakeDaemon {
-    pub(crate) async fn accept(listener: &TcpListener) -> FakeDaemon {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await.expect("worker dials").unwrap();
-        let (r, w) = stream.into_split();
-        FakeDaemon { lines: BufReader::new(r).lines(), writer: w }
-    }
-
-    pub(crate) async fn line(&mut self) -> String {
-        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line()).await.expect("line in time").unwrap().expect("line")
-    }
-
-    /// The next line of the given type.
-    pub(crate) async fn expect_type(&mut self, ty: &str) -> String {
-        loop {
-            let line = self.line().await;
-            if line.starts_with(&format!("{{\"type\":\"{ty}\"")) {
-                return line;
-            }
-        }
-    }
-
-    pub(crate) async fn send(&mut self, msg: &IPCMessage) {
-        self.writer.write_all(&encode_ipc_line(msg).unwrap()).await.unwrap();
-    }
-}
-
-pub(crate) fn free_port() -> i64 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64
-}
-
 async fn echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -228,7 +176,7 @@ async fn udp_echo_server() -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rule_worker_speaks_the_daemon_protocol() {
-    let _ports = crate::userspace_binding::tests::port_guard().await;
+    let _ports = port_guard().await;
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let ctx = Ctx::background();
@@ -321,7 +269,7 @@ async fn rule_worker_idles_stops_and_reconnects() {
 
 #[tokio::test]
 async fn range_worker_speaks_the_daemon_protocol() {
-    let _ports = crate::userspace_binding::tests::port_guard().await;
+    let _ports = port_guard().await;
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let ctx = Ctx::background();

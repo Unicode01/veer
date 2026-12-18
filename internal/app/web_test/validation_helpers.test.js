@@ -136,6 +136,11 @@ function createHarness() {
     'validation.ruleBatchRequired': 'At least one batch operation is required.',
     'validation.sourceIPBackendFamily': 'Backend source IP must match the backend IP family.',
     'validation.rangeOrder': 'The start port must not exceed the end port.',
+    'runtimeReason.kernelOnly': 'Not forwarded: this build has no userspace forwarding, only the kernel forwards.',
+    'runtimeReason.notForwarded': 'Not forwarded: {{reason}} (this build has no userspace forwarding)',
+    'rule.engine.effective.none': 'Not forwarded',
+    'validation.kernelOnlyInterface': 'Only the kernel forwards in this build: choose both the inbound and the outbound interface.',
+    'validation.kernelOnlyLocal': 'Only the kernel forwards in this build: the target cannot be an address of this host.',
     'runtimeReason.kernelMixedFamily': 'The kernel dataplane does not support mixed IPv4/IPv6 forwarding yet.',
     'runtimeReason.kernelTransparentIPv6': 'The kernel dataplane does not support transparent IPv6 rules yet.',
     'runtimeReason.xdpGenericDisabled': 'XDP generic/mixed attachment is turned off (`xdp_generic` is false); only native (driver) mode can be used.',
@@ -1433,6 +1438,31 @@ test('getRuleEngineInfo uses translated runtime reason in badge title', () => {
   });
 
   assert.match(info.title, /mixed IPv4\/IPv6 forwarding yet/);
+});
+
+test('a rule nothing forwards says so in a build with the kernel dataplane only', () => {
+  const { app } = createHarness();
+
+  const info = app.getRuleEngineInfo({ effective_engine: 'none', fallback_reason: 'kernel dataplane does not support mixed IPv4/IPv6 forwarding' });
+  assert.deepEqual([info.badgeClass, info.badgeText, info.hintText], ['badge-error', 'Not forwarded', '']);
+  assert.equal(app.getRuleEngineInfo({ effective_engine: 'none', enabled: false }).badgeClass, 'badge-disabled');
+  assert.match(info.title, /mixed IPv4\/IPv6 forwarding yet/);
+
+  const suffix = ' (this build of veer has no userspace forwarding)';
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: kernel dataplane does not support mixed IPv4/IPv6 forwarding' + suffix),
+    'Not forwarded: The kernel dataplane does not support mixed IPv4/IPv6 forwarding yet. (this build has no userspace forwarding)'
+  );
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: the table is full (64/64)' + suffix),
+    'Not forwarded: the table is full (64/64) (this build has no userspace forwarding)'
+  );
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: this build of veer has no userspace forwarding'),
+    'Not forwarded: this build has no userspace forwarding, only the kernel forwards.'
+  );
+  assert.match(app.translateValidationMessage('in_interface is required: this build of veer forwards in the kernel only'), /choose both the inbound and the outbound/);
+  assert.match(app.translateValidationMessage('out_ip must not be an address of this host: this build of veer forwards in the kernel only'), /cannot be an address of this host/);
 });
 
 test('getAddressFamilyInfo identifies ipv6 and mixed routes', () => {

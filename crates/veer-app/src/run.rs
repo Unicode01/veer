@@ -28,7 +28,9 @@ use veer_gocompat::log;
 use veer_gocompat::time::GoTime;
 
 use crate::cli_main::{exit_on_veer_cli_error, run_veer_info_cli, write_veer_usage, BuildStamp, VEER_CLI_DATABASE_FILE};
+use crate::dataplane::{RULE_ENGINE_AUTO, RULE_ENGINE_USERSPACE};
 use crate::edition;
+use crate::model::Config;
 use crate::procmgr_shutdown::elapsed_ms;
 
 /// Go `apiServerShutdownTimeout`.
@@ -315,28 +317,56 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         }
         return;
     }
-    if flags.get_bool("worker") {
-        if sock_path.is_empty() {
-            log::fatal!("worker mode requires --sock");
+    for (mode, program) in worker_modes() {
+        if !flags.get_bool(mode) {
+            continue;
         }
-        crate::worker::run_worker(worker_index, &sock_path);
-        return;
-    }
-    if flags.get_bool("range-worker") {
+        let run = match program {
+            Ok(run) => run,
+            Err(missing) => log::fatalf!("--{mode} is not supported: {missing}"),
+        };
         if sock_path.is_empty() {
-            log::fatal!("range-worker mode requires --sock");
+            log::fatalf!("{mode} mode requires --sock");
         }
-        crate::range_worker::run_range_worker(worker_index, &sock_path);
-        return;
-    }
-    if flags.get_bool("shared-proxy") {
-        if sock_path.is_empty() {
-            log::fatal!("shared-proxy mode requires --sock");
-        }
-        crate::shared_proxy::run_shared_proxy(&sock_path);
+        run(worker_index, &sock_path);
         return;
     }
     run_daemon(&flags.get_string("config"));
+}
+
+/// The program of a user-space process (its index and the control socket), or
+/// why this build does not have it.
+type WorkerProgram = Result<fn(i64, &str), &'static str>;
+
+/// The processes the daemon starts for what the kernel does not do, by their
+/// flag.
+fn worker_modes() -> [(&'static str, WorkerProgram); 3] {
+    #[cfg(feature = "userspace-forward")]
+    let (rules, ranges): (WorkerProgram, WorkerProgram) = (Ok(crate::worker::run_worker), Ok(crate::range_worker::run_range_worker));
+    #[cfg(not(feature = "userspace-forward"))]
+    let (rules, ranges): (WorkerProgram, WorkerProgram) = (Err(edition::NO_USERSPACE_FORWARD), Err(edition::NO_USERSPACE_FORWARD));
+    #[cfg(feature = "sites")]
+    let proxy: WorkerProgram = Ok(|_, sock_path| crate::shared_proxy::run_shared_proxy(sock_path));
+    #[cfg(not(feature = "sites"))]
+    let proxy: WorkerProgram = Err(edition::NO_SITES);
+    [("worker", rules), ("range-worker", ranges), ("shared-proxy", proxy)]
+}
+
+/// Settings and data of a full build this one cannot follow: says so once at
+/// startup. A default engine of userspace would leave every rule without a
+/// dataplane; they use the kernel.
+pub(crate) fn adapt_to_edition(cfg: &mut Config, db: &veer_store::Db) {
+    if !edition::USERSPACE_FORWARD && cfg.default_engine == RULE_ENGINE_USERSPACE {
+        log::printf!("default_engine userspace is ignored: {}", edition::NO_USERSPACE_FORWARD);
+        cfg.default_engine = RULE_ENGINE_AUTO.to_string();
+    }
+    if !edition::SITES {
+        match crate::db::db_count_stored_enabled_sites(db) {
+            Ok(0) => {}
+            Ok(count) => log::printf!("the {count} enabled sites in the database are not served: {}", edition::NO_SITES),
+            Err(err) => log::printf!("count the stored sites: {err:#}"),
+        }
+    }
 }
 
 /// The daemon half of Go `Main`: startup in Go's order, serve until
@@ -353,7 +383,7 @@ pub fn run_daemon(config_path: &str) {
     let startup_started_at = GoTime::now();
     let mut phase_started_at = startup_started_at.clone();
 
-    let cfg = match crate::config::load_config(config_path) {
+    let mut cfg = match crate::config::load_config(config_path) {
         Ok(cfg) => cfg,
         Err(err) => log::fatalf!("load config: {err:#}"),
     };
@@ -386,6 +416,7 @@ pub fn run_daemon(config_path: &str) {
         Err(err) => log::fatalf!("init db: {err:#}"),
     };
     log_startup_phase("init db", &phase_started_at, &startup_started_at);
+    adapt_to_edition(&mut cfg, &db);
 
     let (close_kernel_module, module_result) = crate::kernel_module_status::start_optional_kernel_module();
     if let Err(err) = &module_result {
@@ -488,7 +519,7 @@ async fn wait_for_shutdown_signal() {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod cli_corpus_tests;

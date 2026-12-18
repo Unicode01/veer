@@ -68,7 +68,9 @@ pub fn handle_list_ranges(w: &mut ResponseWriter, _r: &mut Request, db: Option<&
             "stopped"
         };
         let mut item = build_range_status(pm, pr, status);
-        item.runtime_error = range_errors.get(&pr.id).cloned().unwrap_or_default();
+        if let Some(error) = range_errors.get(&pr.id) {
+            item.runtime_error = error.clone();
+        }
         if item.runtime_error.is_empty() && pr.enabled && pr.transparent {
             item.runtime_error = transparent_err.clone();
         }

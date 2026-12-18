@@ -106,9 +106,11 @@ pub fn kernel_runtime_needs_redistribute(rt: Option<&dyn KernelRuleRuntime>) -> 
     kernel_runtime_needs_redistribute_snapshot(&snapshot_kernel_runtime_pressure(rt))
 }
 
-/// Go `kernelRuntimeNeedsRedistributeSnapshot`.
+/// Go `kernelRuntimeNeedsRedistributeSnapshot`. Never without userspace
+/// forwarding: the redistribution would move no owner out of the kernel
+/// (`apply_kernel_pressure_policy`), and come again at every check.
 pub fn kernel_runtime_needs_redistribute_snapshot(snapshot: &KernelRuntimePressureSnapshot) -> (bool, String) {
-    if !snapshot.level().requires_redistribute() || snapshot.assigned_entries <= 0 {
+    if !crate::edition::USERSPACE_FORWARD || !snapshot.level().requires_redistribute() || snapshot.assigned_entries <= 0 {
         return (false, String::new());
     }
     (true, snapshot.reason.clone())
@@ -163,6 +165,7 @@ mod tests {
     }
 
     // TestKernelRuntimeNeedsRedistributeRequiresAssignedEntries.
+    #[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
     #[test]
     fn kernel_runtime_needs_redistribute_requires_assigned_entries() {
         let mut rt = PressureRuntime(KernelRuntimePressureSnapshot {

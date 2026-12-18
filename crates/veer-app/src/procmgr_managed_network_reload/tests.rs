@@ -1123,7 +1123,7 @@ fn reconcile_managed_network_auto_egress_nats_retains_whole_negative_owner(name:
     assert!(new_rules.is_empty(), "{name}: an attachment was fabricated for the missing tap: {new_rules:?}");
     let plan = pm.state.lock().plans.egress_nat_plans.get(&competing.id).cloned().unwrap_or_default();
     assert!(
-        plan.effective_engine == crate::dataplane::RULE_ENGINE_USERSPACE && plan.fallback_reason.contains("capacity"),
+        plan.effective_engine == crate::dataplane::RULE_ENGINE_FALLBACK && plan.fallback_reason.contains("capacity"),
         "{name}: the retained entries did not consume the fixed capacity: {plan:?}"
     );
 }

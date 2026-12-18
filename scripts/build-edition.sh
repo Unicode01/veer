@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds a veer with only the parts asked for (docs/EDITIONS.md). Without
 # options: the embedded edition, one static binary with no panel, no plugin
-# host and no SQLite, with the router plugins linked in.
+# host, no SQLite, no userspace forwarding and no sites, with the router
+# plugins linked in.
 #
 # Usage: scripts/build-edition.sh [options]
 #   --arch amd64|arm64       the target (default: this host's)
@@ -11,6 +12,9 @@
 #   --plugin-host            with installable plugins; their worker comes from
 #                            scripts/build-native-plugins.sh
 #   --sqlite                 with SQLite instead of the file store
+#   --userspace-forward      with the worker processes that forward what the
+#                            kernel dataplane does not carry
+#   --sites                  with the HTTP, TLS and QUIC proxy of the sites
 #   --kfuncs                 with the optional kernel module's helper
 #   --line-info              keep the source lines in the eBPF objects, for
 #                            readable verifier errors (5 MB)
@@ -48,6 +52,8 @@ while [ "$#" -gt 0 ]; do
         --webui) features+=(webui) ;;
         --plugin-host) features+=(plugin-host) ;;
         --sqlite) store="store-sqlite" ;;
+        --userspace-forward) features+=(userspace-forward) ;;
+        --sites) features+=(sites) ;;
         --kfuncs) features+=(veer_kfuncs) ;;
         --line-info) line_info=1 ;;
         --skip-ebpf) ebpf=0 ;;
