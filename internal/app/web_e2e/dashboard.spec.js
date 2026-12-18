@@ -2253,7 +2253,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await groups.getByLabel(text('出口接口（可空）', 'Interface (optional)')).fill('wg1');
   await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(4);
-  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1' }, enabled: true } });
+  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1', through_exit: false }, enabled: true } });
   await expect(groups.locator('tbody tr')).toHaveCount(2);
 
   // Lookups say where the answer came from; an error stays in the card.
