@@ -1134,8 +1134,9 @@ fn root_resolve_xdp_direct_target_follows_routes_and_neighbors() {
 #[test]
 #[ignore = "needs root and a private network namespace"]
 fn root_resolve_xdp_bridge_target_through_the_fdb() {
-    run(&["ip", "link", "add", "xbr0", "type", "bridge"]);
-    run(&["ip", "link", "set", "xbr0", "address", "02:00:00:00:20:01"]);
+    // The MAC from the start: gocompat/bridge_mac_pin.sh pins the one a new
+    // bridge has, which may undo a MAC set right after.
+    run(&["ip", "link", "add", "xbr0", "address", "02:00:00:00:20:01", "type", "bridge"]);
     veth_pair("xbm0", "xbm1");
     run(&["ip", "link", "set", "xbm0", "master", "xbr0"]);
     run(&["ip", "link", "set", "xbr0", "up"]);
