@@ -489,6 +489,20 @@ impl Ctx<'_> {
         Ok(Value::Object(out))
     }
 
+    /// One request of the plugin's own to an applied core's control API:
+    /// the status and the body. `path` is not checked against the page's
+    /// whitelist.
+    pub(crate) fn control_request(&self, key: &str, lease: &Value, method: &str, path: &[&str], timeout_ms: i64) -> Result<(i64, String)> {
+        let port = g(lease, "controller_port").as_u64().ok_or_else(|| fail("core_api_unavailable", "This core has no control API"))?;
+        let secret = self.secret_get(&ctl_secret(key))?.filter(|s| !s.is_empty()).ok_or_else(|| fail("core_api_unavailable", "The control API secret is missing"))?;
+        let max_bytes = if self.large_http { API_FETCH_BYTES_LARGE } else { API_FETCH_BYTES_LEGACY };
+        let request = json!({"interface": "lo", "url": format!("http://127.0.0.1:{port}/{}", path.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/")),
+            "method": method, "follow_redirects": false, "max_response_bytes": max_bytes, "response_body": "text", "timeout_ms": timeout_ms,
+            "headers": {"Authorization": format!("Bearer {secret}")}});
+        let response = self.host.call("net.http.request", json!([request])).map_err(|err| api_failure(&err.to_string(), &secret, max_bytes))?;
+        Ok((g(&response, "status_code").as_i64().unwrap_or(0), js::string(js::or(g(&response, "body_text"), &json!("")))))
+    }
+
     /// The node a running core with strategy groups uses now: the primary
     /// group's choice, followed through nested groups (Proxy -> Auto -> node)
     /// over the control API, one small `/proxies/<name>` read per hop. None

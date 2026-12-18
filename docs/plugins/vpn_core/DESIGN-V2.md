@@ -299,7 +299,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - 动作：`ruleset_source_save`（新建或修改；URL 留空保留原 URL）、`ruleset_source_delete`（只删远端设置，文件保留；页面的“删除”先删文件再删设置）、`ruleset_update`（立即更新）。定时器 `vpn_rulesets` 每次只处理一条到期的来源。
 - 下载：`net.http.request`，直连时绑第一个上联接口，经出口时用该出口的本地接口（与经出口下载核心相同，出口没有应用时报 `ruleset_fetch_failed`）；超时 15 秒，宿主有 `control.http_large_response.v1` 时上限 8 MiB，否则 4 MiB，超过报 `ruleset_too_large`。错误信息里的 URL 一律换成 `[url]`，不会带出查询串里的令牌。
 - 校验与替换：内容按扩展名做与上传相同的检查（`files::check_rule_file`），另外拒绝 HTML 页面、没有 `payload:` 的 YAML、没有规则行的文本、没有 `rules` 数组的 sing-box 源格式；通过后 `files.put` 原子替换（插件自己写的文件不经过 `verify_action`，所以检查在插件里做）。失败时保留原文件，按 60 秒起翻倍、最多 1 小时退避重试。
-- 重载：内容的 SHA-256 变了（或第一次下载）时，找出配置读这个文件的已应用 Mihomo / sing-box 出口（`files::reads`），`process.stop` 后由修复计时器按已应用的配置重启，启动时宿主把新文件复制进工作目录。内容没变时不重启。
+- 重载：内容的 SHA-256 变了（或第一次下载）时，找出配置读这个文件的已应用 Mihomo / sing-box 出口（`files::reads`），把新文件交给它们：能热加载的核心不重启，其余 `process.stop` 后由修复计时器按已应用的配置重启（`0.19.0` 起，见 4.10；之前一律重启）。内容没变时什么都不做。
 - 测试：`rulesrc` 的单测（URL、下载内容检查、间隔），`vpn_remote_rule_sets_download_check_replace_and_restart_their_cores`（`src/tests.rs`），`dashboard.spec.js` 的“VPN rule sets and local cores”（远端设置、状态、令牌不出现在页面、核心管理页的状态与对齐）。
 
 ### 4.7 透明代理开关与按规则集分流 DNS（`0.18.0`）
@@ -335,6 +335,18 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **编辑页**：`form.groups` 非空时，“使用节点”和链式代理换成说明（主策略组名、组数、到“控制 API”切换、到订阅改回单节点）；保存仍带原来的 `selected` / `via`，后端有策略组时不用它们。组被清空后（订阅的策略组模式选“单节点”），下次打开编辑页恢复两项。
 - **折叠框**：宿主的 `<details>` 默认样式改为零权重；“分流与高级配置”这个带整圈边框的折叠框用 `.vpn-advanced.vpn-proxy-advanced { padding: 2px 16px }`、展开后底部 16 px，不再贴边。原来被宿主覆盖、从未生效的 `.vpn-advanced summary` 颜色和字号规则删除，外观保持不变。
 - 测试：宿主 `exec_work_dir_holds_files_and_is_removed`、`exec_work_dir_through_the_broker`、`validates_request`；插件 `the_core_check_gets_the_rule_sets_the_configuration_reads`、`rule_set_configurations_pass_the_real_core_check_in_a_work_dir`（真实 Mihomo / sing-box，旧参数在 `/` 下应报 no such file）；`plugin_pages.spec.js` 的带边框折叠框内边距检查和“VPN editor names the strategy group…”。
+
+### 4.10 规则集热更新（`0.19.0`）
+
+远端更新写入新内容后，`deliver_rule_set`（`src/rulesrc.rs`）对每个配置读到该文件的已应用出口选一种方式：
+
+- **换文件**：用正在运行的规格（`active_<key>`、`plan.core_path`、`files::process_files`，与修复路径相同）再调用一次 `process.start`。宿主对相同规格是幂等的：先把文件区里内容有变的文件逐个写临时文件再改名到 `veer-rulesets/<name>`，再返回原来的进程。所以不需要新的宿主接口，契约 32 起的宿主（v0.7.0）都能用。返回的 `started_at` 变了或状态不是 `running`，说明进程在中途退出，走重启。规格不同（例如启动之后又上传了配置会读的地理数据）时宿主报错，也走重启。
+- **sing-box**（`.srs`、`.json`）：1.10 起核心用 fswatch 监视本地规则集所在的目录，改名替换后 100 ms 内重新加载，成功不写日志，失败写 `reload rule-set <tag>: …` 并保留原来的规则。1.14.8 起监视改为共用一个监视器，只加载被规则引用的规则集，行为相同。插件先确认版本（控制 API `GET /version`，没有时用路径相同的 `process.binaryStatus`，都不知道就重启）和日志里没有 `watch rule-set file` / `create rule-set file watcher` 错误，换文件后从之前的游标起读 1.5 秒日志。所有 sing-box 出口一起等，不逐个等。
+- **Mihomo**（`.mrs`、`.yaml`、`.yml`、`.txt`、`.list`）：`files::rule_providers` 从运行中的配置（JSON，或块状 YAML 的 `rule-providers`）找出读该文件的 provider；`GET /providers/rules` 确认它们是 `File` 类型，换文件后逐个 `PUT /providers/rules/<name>`。204 为已加载，503 为内容无法解析（核心保留原来的规则）。文件还被别处引用（如 `proxy-providers`）、provider 不在列表里、类型不是 `File`（HTTP 类型的 PUT 会重新下载并覆盖文件）、没有控制 API 或请求失败时重启。
+- **地理数据**：核心只在启动时读取，总是重启。
+- **时限**：下载最多 15 秒，控制 API 的请求每个最多 3 秒，并且从更新开始 17 秒后不再发出，保证在 20 秒的 handler 期限内结束；来不及的出口走重启。
+- **结果**：来源记录的 `reloaded`、`restarted`（出口 key 列表，只在内容有变时更新）和 `refused`（`{key, error, started_at}`）。核心拒绝新内容时不重启：重启会让它读同一个文件而启动失败，连接也会断。之后下载到相同内容时，`started_at` 没变的 `refused` 保留，核心重新启动过的去掉。重启的原因写进插件日志。
+- 测试：`src/tests/reload.rs`，其中 `real_cores_load_a_changed_rule_set_and_keep_their_connections` 用真实 Mihomo / sing-box（CI 的 `vpn-cores`）验证一条打开的连接在更新前后不断、新连接按新规则走、无法解析的内容不改变规则、进程不变；宿主 `start_again_replaces_changed_files_of_the_running_process`；`dashboard.spec.js` 的“VPN rule sets and local cores”（四种结果的提示和卡片）。
 
 ## 5. 风险
 

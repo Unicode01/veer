@@ -921,7 +921,7 @@ test('VPN connection list rounds rates and lines up its columns across rows', as
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','core_api','core_api_call'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.19.0', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};
@@ -1034,6 +1034,8 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   // GeoSite.dat comes from a URL whose last download failed.
   const sources = {'GeoSite.dat':{name:'GeoSite.dat', url_display:'https://rules.example/geosite.dat', via_exit:'', interval_hours:24, state:'error',
     last_checked_at:Date.now() - 3600e3, last_updated_at:Date.now() - 2 * 86400e3, last_error:'[ruleset_fetch_failed] Download failed: i/o timeout', restarted:[]}};
+  const deliveries = [{reloaded:['hk']}, {reloaded:['hk'], restarted:['jp']}, {restarted:['hk', 'jp']},
+    {reloaded:['jp'], refused:[{key:'hk', error:'reload rule-set cn-ip: unsupported version: 9', started_at:1}]}];
   // sing-box is installed with an older version kept; Mihomo is not; Xray's install failed.
   const coreStates = {sing_box:{version:'1.14.9', previous:'1.14.8', versions:[{version:'1.14.9'}, {version:'1.14.8'}]},
     xray:{versions:[], install:{state:'failed', error:'no asset for linux-amd64'}}};
@@ -1095,9 +1097,9 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
         return answer({});
       }
       case 'ruleset_update': {
-        // The first download is new content and restarts hk; later ones find the same file.
-        const at = Date.now(), changed = !stored.rulesets.has(payload.name);
-        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, changed, last_error:''}, changed ? {last_updated_at:at, restarted:['hk']} : {});
+        // Each download is new content with what it did to the outlets; after the last one the file stays the same.
+        const at = Date.now(), next = deliveries.shift();
+        Object.assign(sources[payload.name], {state:'ready', last_checked_at:at, changed:!!next, last_error:''}, next ? {last_updated_at:at, reloaded:[], restarted:[], refused:[], ...next} : {});
         stored.rulesets.set(payload.name, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 9]));
         return answer({});
       }
@@ -1166,16 +1168,36 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
     ['ruleset_source_save', {name:'cn-ip.mrs', url:'https://rules.example/cn-ip.mrs?token=s3cret', via_exit:'hk', interval_hours:12}],
     ['ruleset_update', {name:'cn-ip.mrs'}]]);
   await expect(source).toBeHidden();
-  await seeToast(page, '出口 hk 已重启');
+  await seeToast(page, '已更新 cn-ip.mrs，出口 hk 已加载新规则，没有重启。');
   await expect(item('cn-ip.mrs').locator('.vpn-ruleset-source')).toContainText('已同步');
   await expect(item('cn-ip.mrs')).toContainText('https://rules.example/cn-ip.mrs?…');
   await expect(item('cn-ip.mrs')).not.toContainText('s3cret');
   await expect(item('cn-ip.mrs')).toContainText('经出口 hk · 每 12 小时更新');
-  await expect(item('cn-ip.mrs')).toContainText('这次更新重启了出口 hk');
-  // The same content again: the toast says so and nothing restarted.
-  await item('cn-ip.mrs').getByRole('button', {name:'立即更新', exact:true}).click();
-  await seeToast(page, 'cn-ip.mrs 已检查，内容没有变化，未重启。');
-  await expect(item('cn-ip.mrs')).not.toContainText('这次更新重启了出口 hk');
+  await expect(item('cn-ip.mrs')).toContainText('出口 hk 已加载这次更新的规则，没有重启。');
+  await expect(item('cn-ip.mrs')).not.toContainText('这次更新重启了出口');
+  // Some outlets load new content while they run, others restart for it.
+  const updateNow = item('cn-ip.mrs').getByRole('button', {name:'立即更新', exact:true});
+  await updateNow.click();
+  await seeToast(page, '已更新 cn-ip.mrs：出口 hk 已加载新规则，出口 jp 已重启载入新文件。');
+  await expect(item('cn-ip.mrs')).toContainText('出口 hk 已加载这次更新的规则，没有重启。');
+  await expect(item('cn-ip.mrs')).toContainText('这次更新重启了出口 jp。');
+  await updateNow.click();
+  await seeToast(page, '已更新 cn-ip.mrs，出口 hk, jp 已重启载入新文件。');
+  await pacePluginFrameRequests(page);
+  // One that does not take the content keeps its earlier rules; the card says so and why.
+  await updateNow.click();
+  await seeToast(page, '出口 hk 没有接受新内容，继续使用原来的规则');
+  const refused = item('cn-ip.mrs').locator('.vpn-error');
+  await expect(refused).toContainText('出口没有接受新内容');
+  await expect(refused).toContainText('hk: reload rule-set cn-ip: unsupported version: 9');
+  await expect(item('cn-ip.mrs')).toContainText('出口 jp 已加载这次更新的规则');
+  await expectNoPageOverflow(page);
+  await item('cn-ip.mrs').screenshot({path:testInfo.outputPath('vpn-rule-set-refused.png')});
+  // The same content again: the toast says so; what the core refused is still so.
+  await updateNow.click();
+  await seeToast(page, 'cn-ip.mrs 已检查，内容没有变化。');
+  await expect(item('cn-ip.mrs')).not.toContainText('已加载这次更新的规则');
+  await expect(refused).toHaveCount(1);
   // Its settings keep the stored URL when the field stays empty.
   await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
   await expect(source.getByLabel('文件名', {exact:true})).toHaveJSProperty('readOnly', true);
@@ -1287,7 +1309,7 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const ids = ['core_form','inspect','upstream_interfaces','health_status','steering_get','steering_stats','core_status','sub_list','sub_save','sub_refresh','sub_delete','sub_apply_to_profile'];
   const methods = ['list','get','create','update'];
-  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.18.2', status:'active', enabled:true,
+  const plugin = {id:'vpn_core', name:'VPN WAN', kind:'pipeline', stability:'lab', version:'0.19.0', status:'active', enabled:true,
     resources:[{id:'profiles', methods}, {id:'status', methods:['list','get']}], actions:ids.map(id => ({id})),
     ui:{entry:'index.html', page:'vpn', page_title:'VPN', resources:[{resource:'profiles', methods}, {resource:'status', methods:['list']}], actions:ids},
     asset_base_path:'/api/plugins/vpn_core/assets/', runtime:{mode:'control'}};

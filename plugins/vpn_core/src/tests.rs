@@ -3271,6 +3271,7 @@ fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
 }
 
 mod core;
+mod reload;
 mod steer;
 mod subs;
 mod wgserver;
@@ -3491,7 +3492,8 @@ fn hex(bytes: &[u8]) -> String {
 type Served = Arc<Mutex<BTreeMap<String, Result<Value, String>>>>;
 type Seen = Arc<Mutex<Vec<Value>>>;
 
-/// A host serving rule-set downloads by URL and keeping what files.put
+/// A host serving rule-set downloads by URL (the cores' control APIs do not
+/// answer, and those requests are not kept) and keeping what files.put
 /// writes (files.stat and files.read answer from it, reads in pieces of at
 /// most `max_bytes`); the digest follows the content.
 fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
@@ -3500,8 +3502,12 @@ fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
     let stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
     let (s, r) = (served.clone(), requests.clone());
     h.fake().adapter("net.http.request", move |args| {
+        let url = js::string(&args[0]["url"]);
+        if url.starts_with("http://127.0.0.1:") {
+            return Err("connect: connection refused".into());
+        }
         r.lock().unwrap().push(args[0].clone());
-        s.lock().unwrap().get(&js::string(&args[0]["url"])).cloned().unwrap_or_else(|| Err("no route to host".into()))
+        s.lock().unwrap().get(&url).cloned().unwrap_or_else(|| Err("no route to host".into()))
     });
     let info = |name: &Value, body: &[u8]| {
         use std::hash::{Hash, Hasher};
@@ -3551,7 +3557,8 @@ fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
     assert!(h.timers().contains_key("vpn_rulesets"));
 
     // The timer downloads it through the host routes, checks it, writes it
-    // and restarts the core that reads it; the restart copies the new file.
+    // and, as this core's control API does not answer, restarts the core;
+    // the restart copies the new file (tests/reload.rs has the reloads).
     served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0102"})));
     h.timer("vpn_rulesets");
     let request = requests.lock().unwrap().last().cloned().unwrap();

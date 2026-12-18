@@ -462,7 +462,8 @@ fn plugin_process_file_sha256(path: &str, bytes: i64) -> Option<String> {
 
 /// Copies the request's files into the work directory `dir`: a file
 /// already holding the source's bytes stays, any other is replaced
-/// atomically (0600). Reports how many were written.
+/// atomically (0600). Reports how many were written. The process may be
+/// running: a start with its own specification gives it changed files.
 pub fn materialize_plugin_process_files(dir: &str, files: &[PluginProcessFile], open: &dyn Fn(&str) -> Result<(crate::model::PluginFileInfo, std::fs::File)>) -> Result<usize> {
     use std::io::Read as _;
     let mut written = 0;
@@ -480,8 +481,10 @@ pub fn materialize_plugin_process_files(dir: &str, files: &[PluginProcessFile], 
         }
         let temp = format!("{target}.veer-{}.tmp", std::process::id());
         let result = (|| -> Result<()> {
+            // A new file, never one (or a link) the process put there.
+            let _ = std::fs::remove_file(&temp);
             let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;

@@ -408,7 +408,7 @@ pub fn generate(saved: &Value) -> Result<Value> {
 // ------------------------------------------------------------ Mihomo YAML
 
 /// A top-level mapping key of a block-style YAML document line.
-fn top_key(line: &str) -> Option<String> {
+pub(crate) fn top_key(line: &str) -> Option<String> {
     let first = line.chars().next()?;
     if first.is_whitespace() || matches!(first, '#' | '-' | '{' | '[' | '}' | ']' | '%') {
         return None;

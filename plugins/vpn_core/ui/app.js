@@ -2181,12 +2181,16 @@
   const sourceStates={never:['ruleset.source.state.never','off'],ready:['ruleset.source.state.ready','live'],error:['ruleset.source.state.error','error']};
   // Where a remote rule set comes from, how often, and how its last check went.
   function sourceView(s) {
+    const list=value=>Array.isArray(value)?value:[];
     const state=sourceStates[s.state] || sourceStates.never, fresh=s.last_updated_at && s.last_updated_at===s.last_checked_at;
     return h('div',{className:'vpn-ruleset-source'},[
       h('div',{className:'vpn-ruleset-source-line'},[pill(T(state[0]),state[1]),h('span',{className:F.classes.mono+' vpn-ruleset-url',text:s.url_display || ''})]),
       node('p','vpn-caption',(s.via_exit?T('core.via.exit',{key:s.via_exit}):T('core.via.direct'))+' · '+(s.interval_hours>0?T('ruleset.source.every',{hours:s.interval_hours}):T('ruleset.source.manual'))),
       h('p',{className:'vpn-caption'},[node('span','',T('ruleset.source.checked')+' '),when(s.last_checked_at),node('span','',' · '+T('ruleset.source.updated')+' '),when(s.last_updated_at)]),
-      fresh && Array.isArray(s.restarted) && s.restarted.length?node('p','vpn-caption',T('ruleset.source.restarted',{keys:s.restarted.join(', ')})):null,
+      fresh && list(s.reloaded).length?node('p','vpn-caption',T('ruleset.source.reloaded',{keys:list(s.reloaded).join(', ')})):null,
+      fresh && list(s.restarted).length?node('p','vpn-caption',T('ruleset.source.restarted',{keys:list(s.restarted).join(', ')})):null,
+      // A core that keeps its earlier rules, until it starts again.
+      ...list(s.refused).map(r=>errorView(errorInfo('[ruleset_refused] '+r.key+': '+r.error))),
       s.state==='error' && s.last_error?errorView(errorInfo(s.last_error)):null]);
   }
   const sourceBox=h('div',{className:'vpn-sub-card vpn-ruleset-source-editor',attrs:{hidden:true}});
@@ -2226,13 +2230,22 @@
     closeSourceEditor();
     if (update) await updateSource(name);else {say('ruleset.source.saved',{name});await loadRuleSets();}
   }
+  // What new content did to the outlets that use it.
+  function sourceMessage(name,s) {
+    const reloaded=s.reloaded || [], restarted=s.restarted || [], refused=s.refused || [];
+    if (refused.length) return ['ruleset.source.updatedRefused',{name,keys:refused.map(r=>r.key).join(', ')},'warning'];
+    if (reloaded.length && restarted.length) return ['ruleset.source.updatedMixed',{name,reloaded:reloaded.join(', '),restarted:restarted.join(', ')}];
+    if (restarted.length) return ['ruleset.source.updatedRestart',{name,keys:restarted.join(', ')}];
+    if (reloaded.length) return ['ruleset.source.updatedReload',{name,keys:reloaded.join(', ')}];
+    return ['ruleset.source.updatedOk',{name}];
+  }
   // The update runs in the action; its result comes back through the list.
   async function updateSource(name) {
     say('ruleset.source.updating',{name},'info');
     try {await F.action('ruleset_update',{name});}
     finally {await loadRuleSets().catch(()=>{});}
     const s=ruleSources[name] || {};
-    if (s.changed===true || (s.changed==null && s.last_updated_at && s.last_updated_at===s.last_checked_at)) say((s.restarted || []).length?'ruleset.source.updatedRestart':'ruleset.source.updatedOk',{name,keys:(s.restarted || []).join(', ')});
+    if (s.changed===true || (s.changed==null && s.last_updated_at && s.last_updated_at===s.last_checked_at)) say(...sourceMessage(name,s));
     else say('ruleset.source.unchanged',{name});
   }
   function closeRuleEditor() { ruleEditorBox.hidden=true;ruleEditing=null;ruleTextIn.value='';F.requestResize(); }

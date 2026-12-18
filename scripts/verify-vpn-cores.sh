@@ -20,14 +20,15 @@
 #                         internal/app/pluginworker/<triple>/veer-plugin-worker)
 #   VEER_VPN_PLUGIN_TEST  the vpn_core library test binary (cargo test
 #                         --no-run --lib -p veer-plugin-vpn-core): its
-#                         real-core configuration check runs from it
+#                         real-core tests (configuration checks, rule sets
+#                         reloaded in running cores) run from it
 # With all three binaries given, the source checks (the vpn_core Node test,
-# its real-core configuration check unless VEER_VPN_PLUGIN_TEST is given,
-# the native plugin build) are skipped.
+# its real-core tests unless VEER_VPN_PLUGIN_TEST is given, the native
+# plugin build) are skipped.
 #
 # usage: verify-vpn-cores.sh [all|cores|multi-exit]
-#   cores       the configuration check, the in-process tests, the core and
-#               chained-exit daemon tests and the delegated-cgroup limits
+#   cores       the plugin's real-core tests, the in-process tests, the core
+#               and chained-exit daemon tests and the delegated-cgroup limits
 #   multi-exit  the multi-exit daemon test
 #   all         both (default); CI runs the two in parallel
 set -eu
@@ -83,18 +84,24 @@ if [ -z "$APP_TEST" ] || [ -z "$DRIVER" ] || [ -z "$VEER" ]; then
     node --test plugins/vpn_core/test-share.test.js
     # The native control side generates the core configurations the cores check.
     if [ -z "$PLUGIN_TEST" ] && [ "$PART" != multi-exit ]; then
-        cargo test --locked -p veer-plugin-vpn-core generated_configurations_pass_the_real_core_check
+        cargo test --locked -p veer-plugin-vpn-core --lib real_core
     fi
     bash scripts/build-native-plugins.sh
 fi
 if [ -n "$PLUGIN_TEST" ] && [ "$PART" != multi-exit ]; then
     (
         cd "$ROOT_DIR/plugins/vpn_core"
-        "$PLUGIN_TEST" --exact tests::generated_configurations_pass_the_real_core_check --test-threads=1 >"$WORK_DIR/core-check.log" 2>&1
+        # generated_configurations_pass_the_real_core_check,
+        # rule_set_configurations_pass_the_real_core_check_in_a_work_dir,
+        # real_cores_load_a_changed_rule_set_and_keep_their_connections
+        "$PLUGIN_TEST" real_core --nocapture --test-threads=1 >"$WORK_DIR/core-check.log" 2>&1
     ) || { cat "$WORK_DIR/core-check.log"; exit 1; }
     cat "$WORK_DIR/core-check.log"
-    grep -q '^test result: ok. 1 passed; 0 failed' "$WORK_DIR/core-check.log" ||
-        { echo 'the real-core configuration check did not run' >&2; exit 1; }
+    if ! grep -q '^test result: ok. 3 passed; 0 failed' "$WORK_DIR/core-check.log" ||
+        [ "$(grep -c 'rule sets reloaded in the running core' "$WORK_DIR/core-check.log")" != 2 ]; then
+        echo 'the real-core tests of the plugin did not all run' >&2
+        exit 1
+    fi
 fi
 if [ -z "$APP_TEST" ]; then
     APP_TEST=$(cargo test --locked --no-run --lib -p veer-app --message-format=json-render-diagnostics |

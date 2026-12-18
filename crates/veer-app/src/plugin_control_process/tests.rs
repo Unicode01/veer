@@ -685,6 +685,71 @@ fn work_dir_persists_across_restarts_and_clears() {
     registry.close_all();
 }
 
+/// `process.start` again with the specification that runs: the changed
+/// files of the area replace those in the work directory, the process goes
+/// on. What it has open keeps its bytes, so it never reads half a file.
+#[test]
+fn start_again_replaces_changed_files_of_the_running_process() {
+    use crate::plugin_control_runtime::test_support::*;
+    let _lock = process_test_lock();
+    if !require_keeper() {
+        return;
+    }
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "process_files",
+        r#"{"api_version":"v1","id":"process_files","name":"Process Files","version":"1.0.0","kind":"control","stability":"lab","actions":[{"id":"run","runtime_update":"runtime_apply"}],"control":{"main":"control.js","permissions":["exec","files","kv"],"files":[{"area":"rulesets","max_bytes":65536,"max_files":4}]}}"#,
+    );
+    let mut req = managed_test_request("sleep");
+    // Says each content of a.srs as it changes, and then what the first one
+    // it opened holds.
+    let script = r#"cd veer-rulesets; exec 3< a.srs; echo "new=$(cat a.srs)"
+while [ "$(cat a.srs)" = one ]; do sleep 0.02; done
+echo "new=$(cat a.srs) old=$(cat <&3) b=$(cat b.srs)"; exec sleep 60"#;
+    req.args.as_vec_mut()[1] = script.into();
+    req.work_dir = true;
+    req.files = vec![
+        PluginProcessFile { name: "veer-rulesets/a.srs".into(), file: "rulesets/a.srs".into() },
+        PluginProcessFile { name: "veer-rulesets/b.srs".into(), file: "rulesets/b.srs".into() },
+    ]
+    .into();
+    let data = String::from_utf8(json::marshal(&req).unwrap()).unwrap();
+    write_plugin_control_script(
+        &dir.0,
+        "process_files",
+        &format!(
+            r#"exports.onAction=function(){{
+  var until=function(text){{ var t=Date.now(), out; do {{ out=process.logs('core').stdout; }} while(out.indexOf(text)<0 && Date.now()-t<5000); return out; }};
+  files.put({{area:'rulesets',name:'a.srs',text:'one'}});
+  files.put({{area:'rulesets',name:'b.srs',text:'b'}});
+  var first=process.start({data});
+  until('new=one');
+  files.put({{area:'rulesets',name:'a.srs',text:'two'}});
+  var again=process.start({data});
+  kv.set('result',{{first:first,again:again,now:process.status('core'),out:until('old=')}});
+}};"#
+        ),
+    );
+    let cfg = test_config(&dir.0);
+    let plugin = load_test_plugin_by_id(&cfg, "process_files");
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    rt.apply_action(&plugin, &plugin.actions[0], b"{}").unwrap();
+    let record = kv_data(&db, "process_files", "result").expect("result");
+    let value: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(value["out"], "new=one\nnew=two old=one b=b\n", "{record}");
+    for call in ["again", "now"] {
+        assert_eq!((&value[call]["pid"], &value[call]["started_at"], &value[call]["starts"]), (&value["now"]["pid"], &value["now"]["started_at"], &serde_json::json!(1)), "{record}");
+        assert_eq!(value[call]["state"], "running", "{record}");
+    }
+    let dir = plugin_process_work_dir(&plugin_process_state_root(Some(&cfg)).unwrap(), "process_files", "core");
+    let mut names: Vec<String> = std::fs::read_dir(format!("{dir}/veer-rulesets")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["a.srs", "b.srs"], "no temporary file stays");
+    rt.close_runtime().unwrap();
+}
+
 /// `process.logs(id, {since})` from a plugin: only what came after the
 /// cursor, nothing twice, a foreign cursor starts over, a bad one throws.
 #[test]
