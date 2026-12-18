@@ -149,6 +149,11 @@ command-fds = "0.3"
 # through command-fds ("net" adds memoffset).
 nix = { version = "0.31", default-features = false, features = ["net"] }
 
+# Is its own process keeper, as a build without a plugin host is.
+[[test]]
+name = "linked_keeper"
+harness = false
+
 [dev-dependencies]
 # Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
 # host's tests drive the plugin host API with small JavaScript plugins, as

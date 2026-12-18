@@ -516,7 +516,7 @@ run_portable_rust() {
 		cargo test --locked -p veer-store --no-default-features --features store-fs)
 	log "Rust tests of the embedded edition"
 	(cd "$ROOT_DIR" && cargo test --locked -p veer-builtin-plugins -p veer-app --lib \
-		--no-default-features --features "$EMBEDDED_APP_FEATURES")
+		--test config_fixtures --test linked_keeper --no-default-features --features "$EMBEDDED_APP_FEATURES")
 }
 
 # Lints, advisories, the deployment scripts, the Go driver's vet, the SDK

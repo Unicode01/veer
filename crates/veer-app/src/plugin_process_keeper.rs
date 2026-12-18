@@ -506,12 +506,13 @@ pub fn plugin_process_group_running(pgid: i64) -> bool {
 
 /// Go `pluginProcessKeeperExecutable`: the plugin worker binary, or this
 /// one when it has the worker's code linked in (veer_app::main looks at
-/// the name the program was started by).
+/// the name the program was started by; the unit tests' main does not, see
+/// tests/linked_keeper.rs).
 pub fn plugin_process_keeper_executable() -> Result<String> {
     if edition::PLUGIN_HOST {
         match crate::plugin_native_instance::plugin_native_worker_executable() {
             Ok(path) => return Ok(path),
-            Err(err) if !edition::LINKED_PLUGINS => return Err(anyhow!("process keeper: {err:#}")),
+            Err(err) if !edition::LINKED_PLUGINS || cfg!(test) => return Err(anyhow!("process keeper: {err:#}")),
             Err(_) => {}
         }
     }
