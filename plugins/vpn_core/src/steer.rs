@@ -9,7 +9,8 @@
 //! vpn_steer maps; a sync writes the difference to the maps, turns the steer
 //! hook on or off and evicts the flows of the clients whose choice changed.
 //! steer_config[0] holds the generation last written: an object reloaded
-//! with empty maps reads 0 and the map check writes everything again.
+//! with empty maps reads 0 and the map check writes everything again. The
+//! destinations that skip the exits are a table of their own (direct.rs).
 //!
 //! A bridge with ports is steered at its ports: Veer Core takes a bridge's
 //! Egress NAT at the ports, so IPv4 bound for the uplink never reaches the
@@ -22,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{json, Result, Value};
 
+use crate::direct;
 use crate::{fail, flag, iface, is_legacy, own_link_name, prefix, profile_key, text, u32hex, Ctx, Leases};
 
 pub(crate) const OBJECT: &str = "vpn_steer";
@@ -44,10 +46,10 @@ pub(crate) const MAX_INTERFACES: usize = 8;
 const F_DIRECT: u64 = 1;
 const F_BLOCK_V6: u64 = 2;
 const F_ROUTE_V6: u64 = 4;
-const MAPS: [&str; 7] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_bypass_v4", "steer_bypass_v6", "steer_ports"];
-const CONFIG_MAP: &str = "steer_config";
+const MAPS: [&str; 5] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_ports"];
+pub(crate) const CONFIG_MAP: &str = "steer_config";
 const STATE_KEY: &str = "steer_state";
-const TX_LIMIT: usize = 256;
+pub(crate) const TX_LIMIT: usize = 256;
 /// More changed clients than this are evicted per steered interface: one
 /// flow-table walk each instead of one per client.
 const EVICT_EACH_MAX: usize = 32;
@@ -65,13 +67,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn fnv(text: &str) -> String {
+pub(crate) fn fnv64(text: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in text.bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("{h:016x}")
+    h
+}
+
+fn fnv(text: &str) -> String {
+    format!("{:016x}", fnv64(text))
 }
 
 /// aa:bb:cc:dd:ee:ff, lowercase; accepts '-' separators. A source MAC is
@@ -207,7 +213,12 @@ pub(crate) fn normalize(raw: &Value, _previous: &Value, exits: &BTreeSet<String>
     if scoped && interfaces.is_empty() {
         return Err(fail("steer_interfaces_required", "Select the LAN interfaces that MAC and source rules apply on"));
     }
-    Ok(json!({"interfaces": interfaces, "bypass": bypass, "rules": rules}))
+    let mut plan = json!({"interfaces": interfaces, "bypass": bypass, "rules": rules});
+    let sets = direct::normalize(g(raw, "bypass_sets"))?;
+    if !sets.is_empty() {
+        plan["bypass_sets"] = json!(sets);
+    }
+    Ok(plan)
 }
 
 /// An applied exit: its egress target and WAN boundary.
@@ -326,13 +337,6 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
         return out;
     }
     let interfaces: Vec<String> = js::array(g(plan, "interfaces")).iter().map(js::string).collect();
-    let bypass: Vec<String> = js::array(g(plan, "bypass")).iter().map(js::string).collect();
-    for b in &bypass {
-        if let Ok(p) = prefix(&json!(b), false) {
-            let map = if p.family == '4' { "steer_bypass_v4" } else { "steer_bypass_v6" };
-            out.entries.insert((map.to_string(), lpm_key(&p)), u32hex(1));
-        }
-    }
     let mut steer: BTreeSet<String> = BTreeSet::new();
     let mut scope_bound: BTreeSet<String> = BTreeSet::new();
     if rules.iter().any(|r| text(r, "match") != "interface") {
@@ -346,7 +350,7 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
     }
     // A rule's clients move when the interfaces it is taken at change.
     let scope = scope_bound.iter().cloned().collect::<Vec<_>>().join(",");
-    let bypass_sig = bypass.join(",");
+    let bypass_sig = direct::of(plan).signature();
     for r in &rules {
         let (egress, flags) = if text(r, "action") == "direct" {
             (0, F_DIRECT)
@@ -413,7 +417,7 @@ fn saved_state(ctx: &Ctx) -> Result<(u64, BTreeMap<String, String>)> {
     Ok((if generation.is_finite() && generation > 0.0 { generation as u64 } else { 0 }, selectors))
 }
 
-fn not_loaded(err: &veer_plugin::Error) -> bool {
+pub(crate) fn not_loaded(err: &veer_plugin::Error) -> bool {
     err.to_string().contains("plugin runtime target is not loaded")
 }
 
@@ -596,6 +600,10 @@ impl<'a> Ctx<'a> {
             Err(err) if not_loaded(&err) => None,
             Err(err) => return Err(err),
         };
+        // Without its direct table the hook still runs: every destination
+        // then goes through the exit until the table is in place.
+        let destinations = direct::of(&plan);
+        let mut direct = self.direct_sync(&destinations);
         self.steer_bindings(&compiled)?;
         let next = match written {
             Some(n) => n,
@@ -607,13 +615,16 @@ impl<'a> Ctx<'a> {
                 generation
             }
         };
+        if direct.as_ref().is_err_and(not_loaded) {
+            direct = if active { self.direct_sync(&destinations) } else { Ok(false) };
+        }
         self.st.steer_active = active;
         let egress: Vec<u64> = exits(&leases, self.ipv6_route).values().map(|e| e.egress_id).collect();
         self.steer_evict(&old, &compiled, &egress)?;
         if next != generation || old != compiled.selectors {
             self.host.kv_set(STATE_KEY, &json!({"generation": next, "selectors": compiled.selectors}))?;
         }
-        Ok(())
+        direct.map(|_| ())
     }
 
     /// Whether the maps still hold what was last written; called by the map
@@ -719,7 +730,7 @@ impl<'a> Ctx<'a> {
             exits.iter().map(|(key, e)| json!({"key": key, "egress_id": e.egress_id, "interface": e.local, "ipv6_route": e.route_v6})).collect();
         Ok(json!({"plan": plan, "exits": exit_list, "targets": targets, "interfaces": candidates, "missing": compiled.missing,
             "missing_exits": compiled.missing_exits, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer,
-            "flow_cache": FLOW_CACHE_MODE, "ipv6_route_supported": self.ipv6_route}))
+            "flow_cache": FLOW_CACHE_MODE, "ipv6_route_supported": self.ipv6_route, "direct": self.direct_view(&plan)?}))
     }
 
     fn own_targets(&self) -> Value {
@@ -731,6 +742,7 @@ impl<'a> Ctx<'a> {
         let previous = self.steer_plan()?;
         let profiles = self.host.resources_list("profiles")?;
         let plan = normalize(js::or(g(payload, "plan"), payload), &previous, &exit_keys(&profiles))?;
+        self.direct_check_plan(&plan, &previous)?;
         if js::stable_json(&plan) != js::stable_json(&previous) {
             self.host.resources_set(RESOURCE, PLAN, &plan, true)?;
         }

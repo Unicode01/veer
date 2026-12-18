@@ -4,6 +4,7 @@
 //! map and durable operations.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use veer_plugin::testing::{FakeHost, Harness};
@@ -454,6 +455,11 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         let mut st = s.lock().unwrap();
         let ops = js::array(&args[0]["operations"]);
         assert!(ops.len() <= 256, "transaction of {} operations", ops.len());
+        // As the host: an entry once per transaction.
+        let slots: std::collections::BTreeSet<String> = ops.iter().map(|op| format!("{} {} {}", op["object"], op["map"], op["key"])).collect();
+        if slots.len() != ops.len() {
+            return Err("ebpf.mapTransaction: duplicate map slot".to_string());
+        }
         if ops.iter().any(|op| op["object"] == "vpn_steer") {
             if st.steer_unloaded {
                 return Err("ebpf.mapTransaction: plugin runtime target is not loaded".to_string());
@@ -3537,6 +3543,26 @@ fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
 
 fn unhex_test(text: &str) -> Vec<u8> {
     (0..text.len() / 2).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn downloads_without_an_exit_leave_by_the_default_uplink() {
+    let mut h = vpn_files("mihomo", &[]);
+    let (served, requests, _) = serve_rule_downloads(&h);
+    let link = |name: &str, addresses: Value| json!({"name": name, "kind": "device", "up": true, "addresses": addresses});
+    let links = json!([link("br-lan", json!(["192.168.1.1/24", "2001:db8:1::1/64"])), link("eth0", json!(["203.0.113.2/24"])), link("wan6", json!(["2001:db8:2::2/64"]))]);
+    h.fake().adapter("net.link.list", move |_| Ok(links.clone()));
+    served.lock().unwrap().insert("https://rules.example/cn.txt".into(), Ok(json!({"status_code": 200, "body_text": "1.0.1.0/24\n"})));
+    h.act("ruleset_source_save", json!({"name": "cn.txt", "url": "https://rules.example/cn.txt", "interval_hours": 0}));
+    let mut interface = |sources: fn() -> Vec<IpAddr>| {
+        h.h.plugin.default_sources = sources;
+        h.act("ruleset_update", json!({"name": "cn.txt"}));
+        js::string(&requests.lock().unwrap().last().unwrap()["interface"])
+    };
+    assert_eq!(interface(|| vec!["203.0.113.2".parse().unwrap(), "2001:db8:2::2".parse().unwrap()]), "eth0");
+    assert_eq!(interface(|| vec!["2001:db8:2::2".parse().unwrap()]), "wan6", "an IPv6-only uplink");
+    assert_eq!(interface(|| vec!["198.51.100.7".parse().unwrap()]), "br-lan", "unknown: the first one, as before");
+    assert_eq!(interface(Vec::new), "br-lan");
 }
 
 #[test]

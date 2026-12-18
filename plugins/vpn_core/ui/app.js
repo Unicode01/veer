@@ -5,7 +5,7 @@
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
   let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
   let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false, logsCursor='', logsStdout='', logsStderr='', logsNodes=null;
-  let steering=null, steerRules=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, apiPoll=null, apiAuto=true, apiFilter='', apiDelayTimeout=5000, apiConnPrev=null, shownConfig=null;
+  let steering=null, steerRules=[], steerSets=[], steerInterfaces=[], steerStats=null, targets=[], apiState=null, apiPoll=null, apiAuto=true, apiFilter='', apiDelayTimeout=5000, apiConnPrev=null, shownConfig=null;
   let subsList=[], subEditing=null, subApplying=null, subPreviewKey='';
   let ruleArea=null, ruleSetRules=[], ruleSetsTouched=false, formGroups=[], ruleEditing=null, viaSignature='';
   // Per-card runtime cells, updated in place so a poll never rebuilds buttons under the pointer.
@@ -1712,9 +1712,11 @@
   function steerPlan(plan) {
     plan=plan || {};
     steerInterfaces=[...(plan.interfaces || [])];bypassInput.value=(plan.bypass || []).join('\n');steerRules=(plan.rules || []).map(r=>({...r}));
+    steerSets=(plan.bypass_sets || []).map(s=>({file:s.file,value:s.value || ''}));
   }
   async function loadSteering() {
-    const r=(await F.action('steering_get',{})).result || {};
+    const [view,area]=await Promise.all([F.action('steering_get',{}),fileArea('rulesets')?F.files.list('rulesets'):null]);
+    const r=view.result || {};if(area)ruleArea=area;
     steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
     renderSteering();fillTargets();
     await loadStats();settled('steering');
@@ -1740,6 +1742,33 @@
         exitRule?field(T('steer.exit'),exit):null,exitRule?field(T('steer.ipv6'),ipv6):null,field(T('steer.remark'),remark)])
     ]);
   }
+  // Rule sets whose addresses go into the kernel's direct table.
+  const needsCountry=name=>{const k=M.ruleFile(name);return !!k && k.kind==='geo';};
+  const directFiles=()=>ruleFiles().map(f=>f.name).filter(name=>{const k=M.ruleFile(name);return !!k && (k.kind!=='geo' || k.name==='GeoIP.dat');});
+  function setRow(set,index,files) {
+    const names=set.file && !files.includes(set.file)?[...files,set.file]:files, geo=needsCountry(set.file);
+    const file=choice(T('steer.sets.file'),names.map(n=>[n,files.includes(n)?n:T('steer.sets.missing',{name:n})]),set.file || '',v=>{set.file=v;renderSteering();});
+    const country=input(T('steer.sets.country'),set.value || '');country.placeholder='cn';country.classList.add(F.classes.mono);
+    country.addEventListener('input',()=>{set.value=country.value;});
+    const value=geo?String(set.value || '').trim().toLowerCase():'', found=(((steering || {}).direct || {}).sets || []).find(s=>s.file===set.file && (s.value || '')===value);
+    return h('div',{className:'vpn-steer-rule vpn-steer-set'},[
+      h('div',{className:'vpn-heading'},[h('strong',{className:F.classes.mono,text:set.file || '—'}),button(T('steer.removeRule'),async()=>{steerSets.splice(index,1);renderSteering();},true)]),
+      h('div',{className:'vpn-steer-fields'},[field(T('steer.sets.file'),file),geo?field(T('steer.sets.country'),country):null]),
+      found && !found.error?node('p','vpn-caption',[T('steer.sets.found',{v4:found.v4,v6:found.v6}),found.skipped?T('steer.sets.skipped',{count:found.skipped}):''].filter(Boolean).join(' · ')):null,
+      found && found.error?errorView(errorInfo(found.error)):null]);
+  }
+  function setsView() {
+    if (!fileArea('rulesets')) return [];
+    const files=directFiles(), d=(steering || {}).direct || {}, max=d.max_sets || 16;
+    return [titleRow('h3',T('steer.sets'),T('steer.sets.help')),
+      steerSets.length?h('div',{className:'vpn-steer-rules'},steerSets.map((set,i)=>setRow(set,i,files))):node('p','vpn-subtle',T(files.length?'steer.sets.none':'steer.sets.noFiles')),
+      steerSets.length && d.max_v4 && (d.v4 || d.v6)?node('p','vpn-caption',T('steer.sets.usage',{v4:d.v4,maxV4:d.max_v4,v6:d.v6,maxV6:d.max_v6})):null,
+      files.length?actions([button(T('steer.sets.add'),async()=>{
+        if (steerSets.length>=max) throw new Error(T('steer.sets.max',{count:max}));
+        const next=files.find(n=>!steerSets.some(s=>s.file===n)) || files[0];
+        steerSets.push({file:next,value:needsCountry(next)?'cn':''});renderSteering();
+      },true)]):null];
+  }
   function renderSteering() {
     const s=steering || {}, exits=records.filter(r=>M.role(r.data)==='exit').map(r=>r.key), applied=new Set((s.exits || []).map(e=>e.key));
     const names=new Map();(s.interfaces || []).forEach(i=>names.set(i.name,i));
@@ -1764,6 +1793,7 @@
         steerRules.push({match:'mac',value:'',action:'exit',exit:exits[0] || '',ipv6:'block',enabled:true,remark:''});renderSteering();
       },true)]),
       field(T('steer.bypass'),bypassInput,T('steer.bypass.help'),true),
+      ...setsView(),
       h('div',{className:'vpn-savebar'},[actions([tip(T('steer.applyHint')),writeButton(T('steer.apply'),applySteering)])])
     );
     F.requestResize();
@@ -1777,6 +1807,7 @@
       if (text(r.remark)) out.remark=text(r.remark);
       return out;
     })};
+    if (steerSets.length) plan.bypass_sets=steerSets.map(s=>needsCountry(s.file)?{file:s.file,value:text(s.value)}:{file:s.file});
     // The host returns no result for an apply action: read the view back.
     await F.action('steering_apply',{plan});
     const r=(await F.action('steering_get',{})).result || {};
@@ -2237,6 +2268,7 @@
     if (reloaded.length && restarted.length) return ['ruleset.source.updatedMixed',{name,reloaded:reloaded.join(', '),restarted:restarted.join(', ')}];
     if (restarted.length) return ['ruleset.source.updatedRestart',{name,keys:restarted.join(', ')}];
     if (reloaded.length) return ['ruleset.source.updatedReload',{name,keys:reloaded.join(', ')}];
+    if (s.direct) return ['ruleset.source.updatedDirect',{name}];
     return ['ruleset.source.updatedOk',{name}];
   }
   // The update runs in the action; its result comes back through the list.

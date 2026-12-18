@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -303,6 +303,48 @@
               "id": "tc_steer",
               "section": "tc/veer/pre_forward",
               "type": "tc"
+            }
+          ],
+          "state_maps": [
+            {
+              "name": "steer_ifaces",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_macs",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_src_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_src_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_ports",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_bypass_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_bypass_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "steer_config",
+              "policy": "preserve",
+              "schema_version": 1
             }
           ]
         }

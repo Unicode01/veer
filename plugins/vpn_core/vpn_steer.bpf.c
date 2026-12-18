@@ -21,7 +21,9 @@
  * only frames addressed to the router are steered there, never those the
  * bridge switches between two LAN devices.
  *
- * The control plane writes every map. Empty maps steer nothing.
+ * The control plane writes every map. Empty maps steer nothing. Every map is
+ * kept over a reload of the object and a hot restart of the daemon, so steered
+ * clients never leave by the default uplink in between.
  */
 
 #ifndef BPF_MAP_TYPE_HASH
@@ -104,11 +106,15 @@ struct bpf_map_def SEC("maps") steer_ports = {
 	.max_entries = 256,
 };
 
+/* Destinations that skip the exits: the plan's own prefixes (value 1) and the
+ * addresses of its direct rule sets (value 2), such as geoip cn. A trie takes
+ * memory per entry, so an empty table costs nothing. src/direct.rs knows these
+ * sizes. */
 struct bpf_map_def SEC("maps") steer_bypass_v4 = {
 	.type = BPF_MAP_TYPE_LPM_TRIE,
 	.key_size = sizeof(struct steer_v4_key),
 	.value_size = sizeof(__u32),
-	.max_entries = 64,
+	.max_entries = 65536,
 	.map_flags = BPF_F_NO_PREALLOC,
 };
 
@@ -116,17 +122,18 @@ struct bpf_map_def SEC("maps") steer_bypass_v6 = {
 	.type = BPF_MAP_TYPE_LPM_TRIE,
 	.key_size = sizeof(struct steer_v6_key),
 	.value_size = sizeof(__u32),
-	.max_entries = 64,
+	.max_entries = 32768,
 	.map_flags = BPF_F_NO_PREALLOC,
 };
 
-/* Entry 0: the generation the control plane last wrote. A reloaded object
- * reads 0, which tells the control plane to write the maps again. */
+/* Entry 0: the generation the control plane last wrote. An object reloaded
+ * without its maps reads 0, which tells the control plane to write them again.
+ * Entry 1: a fingerprint of what the direct tables were built from. */
 struct bpf_map_def SEC("maps") steer_config = {
 	.type = BPF_MAP_TYPE_ARRAY,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(__u64),
-	.max_entries = 1,
+	.max_entries = 2,
 };
 
 VEER_DECLARE_PROG_CHAIN_V4();

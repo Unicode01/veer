@@ -24,19 +24,23 @@
 
 pub mod api_page;
 pub mod coreconf;
+mod direct;
 pub mod drivers;
 pub mod files;
 pub mod health;
 pub mod inbounds;
 pub mod service;
-pub mod rulesrc;
+mod ipset;
+mod rulesrc;
 pub mod tproxy;
 pub mod share;
 pub mod steer;
 pub mod subs;
 pub mod wgserver;
+mod zstd;
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, UdpSocket};
 
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, export_plugin, json, Error, Host, Map, Message, Outcome, Plugin, Result, Value};
@@ -116,9 +120,25 @@ pub struct VpnCore {
     steer_generation: u64,
     /// Whether the steer hook is bound.
     steer_active: bool,
+    /// The direct table built while a new plan was checked.
+    direct_ready: Option<direct::Table>,
     /// Set while a reconcile or repair applies several exits: they sync the
     /// steering once at the end.
     steer_batch: bool,
+    /// Where the router's own connections start (`default_sources`).
+    default_sources: fn() -> Vec<IpAddr>,
+}
+
+/// The source addresses the kernel gives a connection to a public IPv4 and
+/// IPv6 destination: those of the default uplink. Connecting a UDP socket
+/// looks the route up and sends nothing.
+fn default_sources() -> Vec<IpAddr> {
+    let source = |bind: &str, to: &str| {
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(to).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    };
+    [source("0.0.0.0:0", "1.1.1.1:53"), source("[::]:0", "[2606:4700:4700::1111]:53")].into_iter().flatten().collect()
 }
 
 impl Plugin for VpnCore {
@@ -131,7 +151,9 @@ impl Plugin for VpnCore {
             steer_written: None,
             steer_generation: 0,
             steer_active: false,
+            direct_ready: None,
             steer_batch: false,
+            default_sources,
         })
     }
 
@@ -1052,6 +1074,10 @@ impl<'a> Ctx<'a> {
         if name == rulesrc::TIMER {
             return self.rule_sources_tick();
         }
+        if name == direct::TIMER {
+            self.direct_refresh(None)?;
+            return Ok(());
+        }
         if name == MAP_TIMER {
             self.check_maps()?;
             return self.steer_check();
@@ -1188,7 +1214,7 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER, rulesrc::TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
             self.host.timer_clear(name)?;
         }
         self.st.expected_maps.clear();
@@ -2685,6 +2711,16 @@ impl<'a> Ctx<'a> {
         base["public_key"] = json!(self.command(WG, &["show", text(&p, "interface"), "public-key"], "")?.trim());
         base["peers"] = self.wg_peers(&p)?;
         Ok(base)
+    }
+
+    /// The interface a download without an exit leaves by: the one with the
+    /// address the kernel picks for a public destination. Failing that, the
+    /// first one offered as an upstream, which may be a LAN's.
+    fn direct_uplink(&self) -> Result<Option<String>> {
+        let items = self.upstream_interfaces()?;
+        let has = |item: &Value, ip: &IpAddr| js::array(g(item, "addresses")).iter().any(|a| js::string(a).split('/').next().and_then(|a| a.parse::<IpAddr>().ok()) == Some(*ip));
+        let by_route = (self.st.default_sources)().iter().find_map(|ip| items.iter().find(|item| g(item, "exit").is_null() && has(item, ip)));
+        Ok(by_route.or(items.first()).map(|item| js::text(g(item, "name"))).filter(|name| !name.is_empty()))
     }
 
     fn upstream_interfaces(&self) -> Result<Vec<Value>> {

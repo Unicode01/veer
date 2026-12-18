@@ -241,6 +241,7 @@ impl Ctx<'_> {
             "reloaded": js::array(g(&prev, "reloaded")),
             "restarted": js::array(g(&prev, "restarted")),
             "refused": js::array(g(&prev, "refused")),
+            "direct": g(&prev, "direct").as_bool().unwrap_or(false),
             "changed": g(&prev, "changed").as_bool().unwrap_or(false),
             "next_update_at": next,
             "consecutive_failures": g(&prev, "consecutive_failures").as_u64().unwrap_or(0),
@@ -287,7 +288,9 @@ impl Ctx<'_> {
         let outcome = match fetched {
             Ok((info, changed)) => {
                 let sha = js::text(g(&info, "sha256"));
-                // Only new content reaches the cores that read the file.
+                // Only new content reaches the kernel's direct table and the
+                // cores that read the file.
+                let direct = changed && self.direct_refresh(Some(&name))?;
                 let mut delivered = if changed { self.deliver_rule_set(&name, deadline)? } else { Delivered::default() };
                 if !changed {
                     // A core that refused this content still runs without it
@@ -306,6 +309,7 @@ impl Ctx<'_> {
                 if changed {
                     data["reloaded"] = json!(delivered.reloaded);
                     data["restarted"] = json!(delivered.restarted);
+                    data["direct"] = json!(direct);
                 }
                 data["refused"] = json!(delivered.refused);
                 data["state"] = json!("ready");
@@ -314,7 +318,7 @@ impl Ctx<'_> {
                 data["last_error"] = json!("");
                 data["consecutive_failures"] = json!(0);
                 data["next_update_at"] = json!(if interval > 0 { ts.saturating_add(interval * 3_600_000) } else { 0 });
-                Ok(json!({"name": name, "changed": changed, "bytes": data["bytes"], "reloaded": delivered.reloaded, "restarted": delivered.restarted, "refused": delivered.refused}))
+                Ok(json!({"name": name, "changed": changed, "bytes": data["bytes"], "reloaded": delivered.reloaded, "restarted": delivered.restarted, "refused": delivered.refused, "direct": direct}))
             }
             Err(err) => {
                 // The file in place stays; retries back off.
@@ -364,8 +368,7 @@ impl Ctx<'_> {
         };
         let url = validate_url(url)?;
         let (interface, source_ip) = if via_exit.is_empty() {
-            let first = self.upstream_interfaces()?.into_iter().map(|l| js::text(g(&l, "name"))).find(|n| !n.is_empty());
-            (first.ok_or_else(|| fail("ruleset_fetch_failed", "No uplink interface to download through"))?, None)
+            (self.direct_uplink()?.ok_or_else(|| fail("ruleset_fetch_failed", "No uplink interface to download through"))?, None)
         } else {
             self.exit_route(via_exit, "ruleset_fetch_failed")?
         };
@@ -421,6 +424,7 @@ impl Ctx<'_> {
         if let Ok(Some(info)) = self.stored_same(name, &content) {
             return Ok((info, false));
         }
+        self.direct_check_file(name, content.len() as u64, &|at, max| Ok(content.get(at as usize..).unwrap_or(&[]).iter().take(max).copied().collect()))?;
         let info = self.host.call("files.put", json!([put])).map_err(|err| fail("ruleset_write_failed", &format!("Could not store the rule set: {err}")))?;
         Ok((info, true))
     }

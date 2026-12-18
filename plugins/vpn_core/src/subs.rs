@@ -823,14 +823,10 @@ impl Ctx<'_> {
         if !configured.is_empty() {
             return Ok((configured, None));
         }
-        let upstreams = self.upstream_interfaces()?;
-        if let Some(first) = upstreams.first() {
-            let name = js::text(g(first, "name"));
-            if !name.is_empty() {
-                return Ok((name, None));
-            }
+        match self.direct_uplink()? {
+            Some(name) => Ok((name, None)),
+            None => Err(fail("sub_fetch_failed", "No uplink interface available to fetch subscription")),
         }
-        Err(fail("sub_fetch_failed", "No uplink interface available to fetch subscription"))
     }
 
     pub(crate) fn sub_refresh(&mut self, payload: &Value, read_only: bool) -> Result<Value> {

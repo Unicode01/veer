@@ -425,6 +425,9 @@ impl Ctx<'_> {
                 if let Some(profile) = self.rule_set_user(&name)? {
                     return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by {profile}; remove it from that profile's rule-set rules first")).to_string());
                 }
+                if self.direct_reads(&name)? {
+                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by steering; remove it from the direct destinations there first")).to_string());
+                }
             }
             return Ok(json!({"accept": true}));
         }
@@ -458,6 +461,15 @@ impl Ctx<'_> {
             },
             _ => Some(format!("Unknown file area {area:?}")),
         };
+        if reason.is_none() && area == RULESETS && self.direct_reads(&name)? {
+            // The kernel's direct table reads this file: its content has to
+            // work there, and the table takes it once it is in place.
+            let read = |offset: u64, max: usize| self.upload_bytes(&upload, offset as i64, max as i64);
+            if let Err(err) = self.direct_check_file(&name, bytes as u64, &read) {
+                return refuse(err.to_string());
+            }
+            self.host.timer_set_timeout(crate::direct::TIMER, crate::direct::TIMER_MS, &json!({}))?;
+        }
         match reason {
             Some(reason) => refuse(reason),
             None => Ok(json!({"accept": true})),

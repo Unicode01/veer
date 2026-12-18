@@ -2833,8 +2833,9 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
+ "miniz_oxide",
  "serde_json",
  "veer-plugin",
 ]

@@ -13,6 +13,14 @@ fn lan(h: &Env, name: &str, ifindex: u64) {
     h.st().links.push(json!({"ifname": name, "ifindex": ifindex, "ifalias": "", "linkinfo": {"info_kind": "bridge"}, "flags": ["UP"], "mtu": 1500}));
 }
 
+/// An applied exit on a host with plugin file areas.
+fn files_exit() -> Env {
+    let mut h = any_fixture("wireguard", Opts { features: Some(vec!["control.files.v1"]), ..Opts::default() });
+    lan(&h, "br-lan", 50);
+    h.apply();
+    h
+}
+
 fn wg_exit() -> Env {
     let mut h = fixture(profile(json!({})));
     lan(&h, "br-lan", 50);
@@ -228,9 +236,12 @@ fn a_reloaded_object_gets_its_maps_back_from_the_map_check() {
     h.st().steer.clear();
     h.timer("tunnel_maps");
     let mut restored = h.st().steer.clone();
-    assert_eq!(restored.remove("steer_config"), Some(BTreeMap::from([("00000000".to_string(), "0200000000000000".to_string())])));
+    assert_eq!(restored["steer_config"]["00000000"], "0200000000000000");
+    // The direct table (entry 1 is what it was built from) is back as well.
     let mut expected = expected;
-    expected.remove("steer_config");
+    for maps in [&mut restored, &mut expected] {
+        maps.get_mut("steer_config").unwrap().remove("00000000");
+    }
     assert_eq!(restored, expected);
     // A new worker instance finds the maps intact and leaves them.
     let writes = h.st().steer_writes;
@@ -238,6 +249,181 @@ fn a_reloaded_object_gets_its_maps_back_from_the_map_check() {
     h.timer("tunnel_maps");
     assert_eq!(h.st().steer_writes, writes);
     assert!(h.evictions().is_empty(), "restoring maps moves no flows");
+}
+
+/// A host with the files `cn.txt` (text), `cn.srs` and `GeoIP.dat`, and
+/// what the test puts there later.
+fn direct_files(h: &Env) -> (super::Served, super::Seen) {
+    let (served, _, puts) = serve_rule_downloads(h);
+    let put = |name: &str, body: &[u8]| {
+        h.h.fake.host().call("files.put", json!([{"area": "rulesets", "name": name, "payload_hex": hex(body)}])).unwrap();
+    };
+    put("cn.txt", b"1.0.1.0/24\n1.0.2.0/23\n10.1.0.0/16\n240e::/18\nfc00::/7\nDOMAIN-SUFFIX,cn\n");
+    put("domains.txt", b"DOMAIN-SUFFIX,cn\n");
+    // One country: cn with 36.0.0.0/8.
+    put("GeoIP.dat", &[0x0a, 14, 0x0a, 2, b'C', b'N', 0x12, 8, 0x0a, 4, 36, 0, 0, 0, 0x10, 8]);
+    puts.lock().unwrap().clear();
+    (served, puts)
+}
+
+fn entry(prefix: &str) -> String {
+    let (address, bits) = prefix.split_once('/').unwrap();
+    let bytes = match address.parse::<std::net::IpAddr>().unwrap() {
+        std::net::IpAddr::V4(a) => a.octets().to_vec(),
+        std::net::IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    format!("{:02x}000000{}", bits.parse::<u32>().unwrap(), hex(&bytes))
+}
+
+fn table(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries.iter().map(|(prefix, value)| (entry(prefix), format!("0{value}000000"))).collect()
+}
+
+#[test]
+fn direct_rule_sets_fill_the_kernel_table_and_follow_their_files() {
+    let mut h = files_exit();
+    let (served, _) = direct_files(&h);
+    let mut p = plan(json!([{"match": "mac", "value": MAC, "exit": "default"}]));
+    p["bypass_sets"] = json!([{"file": "cn.txt", "value": "ignored"}, {"file": "GeoIP.dat", "value": "CN"}, {"file": "cn.txt"}]);
+    let view = h.steer_apply(p.clone());
+    assert_eq!(view["plan"]["bypass_sets"], json!([{"file": "cn.txt"}, {"file": "GeoIP.dat", "value": "cn"}]));
+    // 10.1.0.0/16 is inside the plan's own 10.0.0.0/8; fc00::/7 never
+    // leaves by the default uplink.
+    assert_eq!(h.steer_map("steer_bypass_v4"), table(&[("10.0.0.0/8", "1"), ("1.0.1.0/24", "2"), ("1.0.2.0/23", "2"), ("36.0.0.0/8", "2")]));
+    assert_eq!(h.steer_map("steer_bypass_v6"), table(&[("240e::/18", "2")]));
+    assert_eq!(view["direct"]["v4"], 4);
+    assert_eq!(view["direct"]["max_v4"], 65_536);
+    assert_eq!(
+        view["direct"]["sets"],
+        json!([{"file": "cn.txt", "v4": 3, "v6": 1, "skipped": 1}, {"file": "GeoIP.dat", "value": "cn", "v4": 1, "v6": 0, "skipped": 0}])
+    );
+    h.evictions();
+
+    // Nothing changed: no file is read and nothing is written, also by a
+    // new worker.
+    let writes = h.st().steer_writes;
+    h.reconcile();
+    h.h.plugin.steer_written = None;
+    h.timer("tunnel_maps");
+    assert_eq!(h.st().steer_writes, writes);
+
+    // An update reaches the table at once, as a difference, and moves no
+    // connection.
+    let url = "https://rules.example/cn.txt";
+    let serve = |body: &str| served.lock().unwrap().insert(url.to_string(), Ok(json!({"status_code": 200, "body_text": body, "body_hex": ""})));
+    h.act("ruleset_source_save", json!({"name": "cn.txt", "url": url, "interval_hours": 0}));
+    serve("1.0.1.0/24\n1.0.4.0/22\n");
+    let outcome = h.act("ruleset_update", json!({"name": "cn.txt"}));
+    assert_eq!(outcome["changed"], true);
+    assert_eq!(outcome["direct"], true);
+    assert_eq!(h.fake().data("ruleset_sources", "cn.txt")["direct"], true, "the page reads the result from the record");
+    assert_eq!(h.steer_map("steer_bypass_v4"), table(&[("10.0.0.0/8", "1"), ("1.0.1.0/24", "2"), ("1.0.4.0/22", "2"), ("36.0.0.0/8", "2")]));
+    assert!(h.steer_map("steer_bypass_v6").is_empty());
+    assert_eq!(h.st().steer_writes, writes + 5, "two deletes, one put and the two marks");
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.act("ruleset_update", json!({"name": "cn.txt"}))["direct"], false, "the same content is no news");
+
+    // A download the table cannot use leaves the file and the table alone.
+    serve("DOMAIN-SUFFIX,cn\n");
+    let before = h.steer_map("steer_bypass_v4");
+    let err = h.act_err("ruleset_update", json!({"name": "cn.txt"}));
+    assert!(err.contains("steer_set_empty"), "{err}");
+    h.reconcile();
+    assert_eq!(h.steer_map("steer_bypass_v4"), before);
+
+    // Without a set only the plan's own prefixes stay; its clients move.
+    p["bypass_sets"] = json!([]);
+    h.steer_apply(p.clone());
+    assert_eq!(h.steer_map("steer_bypass_v4"), table(&[("10.0.0.0/8", "1")]));
+    assert_eq!(h.evictions().len(), 1);
+    // No exit rule: nothing is direct because nothing is steered.
+    p["rules"] = json!([]);
+    h.steer_apply(p);
+    assert!(h.steer_map("steer_bypass_v4").is_empty());
+    assert_eq!(h.steer_map("steer_config")["01000000"], "0000000000000000");
+}
+
+#[test]
+fn a_direct_rule_set_is_checked_before_it_is_used() {
+    let mut h = files_exit();
+    direct_files(&h);
+    let with = |sets: Value| {
+        let mut p = plan(json!([{"match": "mac", "value": MAC, "exit": "default"}]));
+        p["bypass_sets"] = sets;
+        p
+    };
+    for (sets, code) in [
+        (json!([{"file": "gone.txt"}]), "steer_set_missing"),
+        (json!([{"file": "domains.txt"}]), "steer_set_empty"),
+        (json!([{"file": "GeoIP.dat"}]), "steer_invalid"),
+        (json!([{"file": "GeoIP.dat", "value": "us"}]), "steer_set_no_country"),
+        (json!([{"file": "Country.mmdb", "value": "cn"}]), "steer_set_unsupported"),
+        (json!([{"file": "../x.txt"}]), "steer_set_unsupported"),
+        (json!((0..17).map(|i| json!({"file": format!("{i}.txt")})).collect::<Vec<_>>()), "steer_limit"),
+    ] {
+        let err = h.steer_err(with(sets.clone()));
+        assert!(err.contains(code), "{sets}: {err}");
+    }
+    assert!(h.steer_map("steer_bypass_v4").is_empty());
+
+    h.steer_apply(with(json!([{"file": "cn.txt"}])));
+    let verify = |h: &mut Env, op: &str, name: &str, body: &[u8]| {
+        let (body, bytes) = (body.to_vec(), body.len());
+        h.fake().adapter("files.read", move |args| {
+            assert_eq!(args[0]["upload"], "u1");
+            let offset = (js::number(&args[0]["offset"]) as usize).min(body.len());
+            Ok(json!({"payload_hex": hex(&body[offset..])}))
+        });
+        h.act("file_verify", json!({"op": op, "area": "rulesets", "name": name, "upload": "u1", "bytes": bytes}))
+    };
+    // A file in use stays; its new content has to work in the table and
+    // the table takes it right after the upload.
+    let reply = verify(&mut h, "delete", "cn.txt", b"");
+    assert!(js::string(&reply["error"]).contains("ruleset_in_use"), "{reply}");
+    assert_eq!(verify(&mut h, "delete", "domains.txt", b"")["accept"], true);
+    let reply = verify(&mut h, "put", "cn.txt", b"DOMAIN,example.cn\n");
+    assert!(js::string(&reply["error"]).contains("steer_set"), "{reply}");
+    assert!(!h.timers().contains_key("vpn_direct"));
+    assert_eq!(verify(&mut h, "put", "cn.txt", b"9.0.0.0/8\n")["accept"], true);
+    assert!(h.timers().contains_key("vpn_direct"));
+}
+
+#[test]
+fn an_upload_of_a_direct_rule_set_reaches_the_table() {
+    let mut h = files_exit();
+    direct_files(&h);
+    let mut p = plan(json!([{"match": "mac", "value": MAC, "exit": "default"}]));
+    p["bypass_sets"] = json!([{"file": "cn.txt"}]);
+    h.steer_apply(p);
+    let body = "9.0.0.0/8\n";
+    h.h.fake.host().call("files.put", json!([{"area": "rulesets", "name": "cn.txt", "text": body}])).unwrap();
+    h.timer("vpn_direct");
+    assert_eq!(h.steer_map("steer_bypass_v4"), table(&[("10.0.0.0/8", "1"), ("9.0.0.0/8", "2")]));
+}
+
+#[test]
+fn a_large_direct_rule_set_is_written_in_bounded_transactions() {
+    let mut h = files_exit();
+    direct_files(&h);
+    let list = |from: u32, count: u32| (from..from + count).map(|i| format!("{}.{}.{}.0/24\n", 1 + (i >> 15), i >> 7 & 255, i << 1 & 255)).collect::<String>();
+    let put = |h: &Env, body: String| h.h.fake.host().call("files.put", json!([{"area": "rulesets", "name": "big.txt", "text": body}])).unwrap();
+    put(&h, list(0, 20_000));
+    let mut p = plan(json!([{"match": "mac", "value": MAC, "exit": "default"}]));
+    p["bypass_sets"] = json!([{"file": "big.txt"}]);
+    let view = h.steer_apply(p.clone());
+    assert_eq!(view["direct"]["v4"], 20_001);
+    assert_eq!(h.steer_map("steer_bypass_v4").len(), 20_001);
+    let writes = h.st().steer_writes;
+    put(&h, list(100, 20_000));
+    h.timer("vpn_direct");
+    assert_eq!(h.st().steer_writes, writes + 202);
+    // More than the kernel's table holds is refused as a whole.
+    put(&h, list(0, 65_536));
+    p["bypass_sets"] = json!([{"file": "big.txt"}, {"file": "cn.txt"}]);
+    h.timer("vpn_direct");
+    let view = h.act("steering_get", json!({}));
+    assert!(js::string(&view["direct"]["sets"][0]["error"]).contains("steer_set_too_large"), "{}", view["direct"]);
+    assert_eq!(h.steer_map("steer_bypass_v4"), table(&[("10.0.0.0/8", "1")]), "what does not fit goes through the exit");
 }
 
 #[test]

@@ -56,6 +56,7 @@
 {
   "interfaces": ["br-lan"],
   "bypass": ["192.168.0.0/16", "10.0.0.0/8", "fd00::/8"],
+  "bypass_sets": [{"file": "geoip-cn.srs"}, {"file": "GeoIP.dat", "value": "cn"}],
   "rules": [
     {"id": "r1", "match": "mac", "value": "aa:bb:cc:dd:ee:01", "action": "exit", "exit": "hk", "ipv6": "block", "enabled": true, "remark": "电视"},
     {"id": "r2", "match": "source", "value": "192.168.1.64/27", "action": "exit", "exit": "us", "ipv6": "block", "enabled": true},
@@ -69,13 +70,14 @@
 - 优先级：MAC > 源地址（最长前缀）> 接口。命中 `direct` 即停止。
 - `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个成员口各写一条；成员口在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
 - `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
+- `bypass_sets`（`0.20.0`）：内容也进绕过名单的规则集文件，例如 geoip cn，见 4.11。没有规则集时不存这个字段。
 - `ipv6`：支持三种模式：
   - `block`（默认）：目的为全局单播（`2000::/3`）且不在 `bypass` 里的 IPv6 包在 Hook 里首包丢弃（不建 flow/缓存），防止从默认 WAN 泄露。
   - `route`（SDK contract 33，`dataplane.egress_targets.ipv6_route.v1`）：原生 IPv6 随 TUN / 双栈出口分流。插件对支持 IPv6 的出口（Mihomo / sing-box / Xray / TUN 及带 IPv6 地址的 WireGuard）在 `egress_target_plans` 声明 `"ipv6": {"mode": "route"}`，并为托管核心 TUN 分配内部 ULA 地址（`fdfe:dcba:9876:<slot>::1/126`）；`tc_steer` 对命中 `STEER_F_ROUTE_V6` 的全局单播 IPv6 调用 `veer_policy_select_egress(egress_id, 0)`（出口缺失黑洞 `64999` 时仍首包 `TC_ACT_SHOT` 保持 fail-closed），由 Veer Core 经每出口内核路由表（含 `unreachable default` fail-closed）路由进 TUN。
   - `allow`：不阻断、不换出口，照常走主路由 IPv6。
   ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
 - 旧版 `group` / `next_group` 字段在升级到 `flow_cache: "new_flows"` 后不再分配（输入时兼容忽略、保存时省去），避免阻断 TC 连接缓存。
-- 上限 256 条规则、64 个 bypass 前缀、8 个入口接口。
+- 上限 256 条规则、64 个 bypass 前缀、16 个直连规则集、8 个入口接口。
 
 动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态、`flow_cache: "new_flows"`，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，返回 `flow_cache: "new_flows"` 及按出口目标汇总的双向计数）。只读模式下宿主拒绝 `steering_apply`。
 
@@ -97,7 +99,10 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 | `steer_ports` | HASH 256 | 网桥成员口 ifindex → 网桥 MAC |
 | `steer_macs` | HASH 256 | MAC → choice |
 | `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
-| `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 64 | 目的前缀 → 1 |
+| `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 65536 / 32768（`0.20.0` 之前都是 64） | 目的前缀 → 1（名单里写的）或 2（来自规则集） |
+| `steer_config` | ARRAY 2 | 0：控制面最后写的代数；1：直连表的指纹 |
+
+这些 map 都声明了 `state_maps`（`preserve`）：对象重新加载和守护进程热重启时保留内容，不用重写几万条，中间也没有空表的时候。
 
 `choice = {egress_id, reserved0, flags, reserved1}`，`flags` 有 `DIRECT`（`0x1`）、`BLOCK_V6`（`0x2`）、`ROUTE_V6`（`0x4`）。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：IPv4 由 Core 找不到目标直接丢弃，IPv6 在 `ROUTE_V6` 下由 `tc_steer` 直接返回 `TC_ACT_SHOT`，双向均不回落。
 
@@ -109,6 +114,7 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 
 1. 规则编译成 map 条目，与当前 map 对比后一个事务写入（先写新、后删旧）。
 2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_interface}`（网桥连同各成员口：flow 记的是进入的成员口）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
+   `bypass_sets` 变化和 `bypass` 一样处理；同一个规则集的内容更新不驱逐，已有连接留在原来的路上，新连接按新表走。
 3. 出口删除、重建（目标内容变化）由宿主清理该目标的 flow；出口暂停时 flow 保留但丢包，恢复后继续。
 
 fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢包；边界消失 → 目标 `down` 丢包；被拉入出口设备的公网 IPv6 → Hook 丢弃。已知边界：没有命中任何出向 NAT 的包，Core 不处理、交给内核，出口选择不起作用（宿主 ABI 只在命中出向 NAT 时换出口）——设备要能上网本来就需要出向 NAT；插件停用时 Hook 随之卸下，流量回到默认 WAN（这是停用的本意）。路由器自身的 DNS（设备把路由器当 DNS）仍经路由器自己的上联解析，第二期"DNS 跟随出口"再处理。
@@ -121,7 +127,7 @@ fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢�
 
 #### 2.1.6 WebUI
 
-新"分流"页签：入口接口选择、规则表（类型 / 值 / 动作 / 出口 / IPv6 / 备注 / 启用 / 去程 / 回程 / 速率）、绕过名单、保存并应用。出口卡片显示其出口目标状态（`running` / `down` 及原因）与流量。只读时保存按钮锁定。
+新"分流"页签：入口接口选择、规则表（类型 / 值 / 动作 / 出口 / IPv6 / 备注 / 启用 / 去程 / 回程 / 速率）、绕过名单、直连规则集（4.11）、保存并应用。出口卡片显示其出口目标状态（`running` / `down` 及原因）与流量。只读时保存按钮锁定。
 
 ### 2.2 角色：出口、服务、WireGuard 服务端
 
@@ -297,7 +303,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **核心管理页**：左侧 Mihomo / sing-box / Xray 卡片直接显示状态（已安装 / 安装中 / 安装失败 / 未安装）和当前默认版本；打开页签时并行读三个核心的 `core_status`，没有手动选过时聚焦第一个已安装的核心。右侧依次是摘要（名称、状态、默认版本、上一版本、进度）、“已安装版本”区块（下拉框和“设为默认 / 回滚上一版本 / 删除版本”，没有任何版本时整块隐藏，没有上一版本时不显示回滚）、“安装新版本”区块（“在线安装 / 上传本地核心”两个平级的分段切换，各自的按钮紧跟各自的字段）。所有按钮行左对齐，不再撑满卡片宽度。
 - **远端规则集**：资源 `ruleset_sources`（每插件最多 64 条，`url` 是 `secret_fields`，HTTP / 页面读到的是 `__redacted__`，页面只显示去掉查询串的 `url_display`）。字段：`name`（规则集文件名，与上传文件同一命名规则）、`url`（http / https，没有用户名密码、`#` 片段和空白，最长 2048）、`via_exit`（空为直连，或已应用出口的 key）、`interval_hours`（0–168，0 只手动更新，默认 24），以及运行结果 `state`（never / ready / error）、`last_checked_at`、`last_updated_at`、`last_error`、`bytes`、`sha256`、`next_update_at`、`consecutive_failures`。
 - 动作：`ruleset_source_save`（新建或修改；URL 留空保留原 URL）、`ruleset_source_delete`（只删远端设置，文件保留；页面的“删除”先删文件再删设置）、`ruleset_update`（立即更新）。定时器 `vpn_rulesets` 每次只处理一条到期的来源。
-- 下载：`net.http.request`，直连时绑第一个上联接口，经出口时用该出口的本地接口（与经出口下载核心相同，出口没有应用时报 `ruleset_fetch_failed`）；超时 15 秒，宿主有 `control.http_large_response.v1` 时上限 8 MiB，否则 4 MiB，超过报 `ruleset_too_large`。错误信息里的 URL 一律换成 `[url]`，不会带出查询串里的令牌。
+- 下载：`net.http.request`，直连时绑默认路由所在的接口（`direct_uplink`：对公网地址做一次 UDP connect，不发包，看内核选的源地址在哪个接口上；`0.20.0` 之前是名字排第一的上联接口，可能选到 LAN 网桥），经出口时用该出口的本地接口（与经出口下载核心相同，出口没有应用时报 `ruleset_fetch_failed`）；超时 15 秒，宿主有 `control.http_large_response.v1` 时上限 8 MiB，否则 4 MiB，超过报 `ruleset_too_large`。错误信息里的 URL 一律换成 `[url]`，不会带出查询串里的令牌。
 - 校验与替换：内容按扩展名做与上传相同的检查（`files::check_rule_file`），另外拒绝 HTML 页面、没有 `payload:` 的 YAML、没有规则行的文本、没有 `rules` 数组的 sing-box 源格式；通过后 `files.put` 原子替换（插件自己写的文件不经过 `verify_action`，所以检查在插件里做）。失败时保留原文件，按 60 秒起翻倍、最多 1 小时退避重试。
 - 重载：内容的 SHA-256 变了（或第一次下载）时，找出配置读这个文件的已应用 Mihomo / sing-box 出口（`files::reads`），把新文件交给它们：能热加载的核心不重启，其余 `process.stop` 后由修复计时器按已应用的配置重启（`0.19.0` 起，见 4.10；之前一律重启）。内容没变时什么都不做。
 - 测试：`rulesrc` 的单测（URL、下载内容检查、间隔），`vpn_remote_rule_sets_download_check_replace_and_restart_their_cores`（`src/tests.rs`），`dashboard.spec.js` 的“VPN rule sets and local cores”（远端设置、状态、令牌不出现在页面、核心管理页的状态与对齐）。
@@ -347,6 +353,65 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **时限**：下载最多 15 秒，控制 API 的请求每个最多 3 秒，并且从更新开始 17 秒后不再发出，保证在 20 秒的 handler 期限内结束；来不及的出口走重启。
 - **结果**：来源记录的 `reloaded`、`restarted`（出口 key 列表，只在内容有变时更新）和 `refused`（`{key, error, started_at}`）。核心拒绝新内容时不重启：重启会让它读同一个文件而启动失败，连接也会断。之后下载到相同内容时，`started_at` 没变的 `refused` 保留，核心重新启动过的去掉。重启的原因写进插件日志。
 - 测试：`src/tests/reload.rs`，其中 `real_cores_load_a_changed_rule_set_and_keep_their_connections` 用真实 Mihomo / sing-box（CI 的 `vpn-cores`）验证一条打开的连接在更新前后不断、新连接按新规则走、无法解析的内容不改变规则、进程不变；宿主 `start_again_replaces_changed_files_of_the_running_process`；`dashboard.spec.js` 的“VPN rule sets and local cores”（四种结果的提示和卡片）。
+
+### 4.11 内核直连表：规则集直接进分流（`0.20.0`）
+
+选了出口的设备访问国内地址，原来有两种办法：在 `bypass` 里手写最多 64 个前缀；或者让全部流量进核心，由核心的规则选 DIRECT，每个包多走一趟 TUN 和用户态。现在可以把 geoip cn 这类地址规则集直接交给分流的直连表：命中的目的地址不选出口，走默认的出向 NAT，从第二个包起就在 TC 连接缓存里转发，不进核心。
+
+**表**：`steer_bypass_v4` 65,536 条，`steer_bypass_v6` 32,768 条，都是按需分配内存的 LPM_TRIE。geoip cn 合并后约 IPv4 几千段、IPv6 几千段，留有余量。值 1 是方案里自己写的前缀，2 来自规则集：4.12 的代理表只能把值 2 的地址拉回出口，用户明确写下的前缀永远直连。落在自己写的前缀里面的规则集条目不写进表，否则更长的前缀会把值 1 盖成 2。IPv6 只取 `2000::/3` 里的部分，其余地址分流本来就不管。
+
+**能用的文件**（`src/ipset.rs`，插件自己解析，不依赖核心）：
+
+| 文件 | 取什么 |
+| --- | --- |
+| `.txt` `.list` `.yaml` `.yml` | 每行一个地址或 CIDR，或 `IP-CIDR` / `IP-CIDR6` 规则 |
+| `.json` | sing-box 源规则集里的 `ip_cidr` |
+| `.srs` | sing-box 二进制规则集，版本 1–5（zlib，用 `miniz_oxide`） |
+| `.mrs` | Mihomo 二进制规则集，行为是 ipcidr 的（zstd，`src/zstd.rs` 自带的解码器） |
+| `GeoIP.dat` | 一个国家代码（`value`，如 `cn`） |
+
+只取单凭目的地址就能判断的规则。带域名、端口、进程等别的条件的规则、取反的规则、源地址规则都跳过，并把跳过的条数告诉用户，因为少直连几个地址只是绕远，多直连会漏出去。`GeoSite.dat`、`Country.mmdb` 和 ASN 库不支持。地址段去重、合并相邻的、拆成最少的前缀；一个文件最多给出表的容量那么多段。读文件按窗口读（每次 1 MiB），`GeoIP.dat` 只读需要的国家。
+
+**什么时候检查**：
+
+- `steering_apply`：新加的规则集逐个读一遍，文件不存在（`steer_set_missing`）、类型不支持（`steer_set_unsupported`）、没有能用的地址（`steer_set_empty`）、没有这个国家（`steer_set_no_country`）、合在一起放不下（`steer_set_too_large`）都拒绝整个方案。方案里原来就有的规则集后来坏了，不妨碍改别的。
+- 上传、在页面里改、远端更新：替换正在用的文件之前检查新内容，不能用就不替换，直连表保持原样。
+- 删除：方案还在用的文件不能删（`ruleset_in_use`）。
+
+**怎么写进内核**（`src/direct.rs` 的 `direct_sync`）：
+
+1. 指纹由格式版本、自己写的前缀和每个规则集的文件名、国家代码、SHA-256 算出，存在 `steer_config[1]`。指纹相同就什么都不做：每次同步只花一次 `files.stat` 和一次 map 读取。
+2. 不同时先把指纹写成 1（正在写），读文件、算出应有的表，再分页读内核里现在的表，只写差异：先加后删，新旧都在时多直连的只有旧表里本来就直连的地址。空位不够时先删。每个事务最多 256 条。写完再写新指纹。中途退出时指纹是 1，下次重来。
+3. 结果存 KV `steer_direct`（每个规则集给了几段、跳过几条、有没有错），`steering_get` 的 `direct` 和页面用它。
+4. 同步失败不影响别的：Hook 照常绑定，没进表的地址走出口；地图巡检会重试。
+
+**跟着规则集更新**：`ruleset_update` 和定时更新在写入新文件之后、通知核心之前刷新直连表；结果里有 `direct: true`，来源记录也有。上传和编辑 1 秒后由计时器 `vpn_direct` 刷新。
+
+**页面**：分流页“直连规则集”一节，每项选文件（只列能用的），`GeoIP.dat` 再填国家代码，下面显示给了多少段、忽略多少条或者错误，以及整个表的占用。
+
+**边界**：
+
+- 看的只是目的地址。同一个地址上既有国内又有海外域名时（CDN、云主机），海外域名也会直连，4.12 处理这一点。
+- 域名规则集用不上；要按域名直连，还是在核心里做或者用 dns_core。
+- 直连的连接不经过核心，核心的连接列表和流量统计里没有它们。
+
+**测试**：
+
+- 单元测试：`src/ipset.rs`（每种格式、跳过的规则、损坏的文件）、`src/zstd.rs`（35 个参考帧）、`src/direct.rs`（优先级、差异、空位不够时先删）、`src/tests/steer.rs`（写入、更新只写差异、拒绝、删除、上限、宿主读失败时重试）。`.srs` 和 `.mrs` 的样本由 sing-box 和 Mihomo 自己的代码写出（`src/tests/data/rulesets.go`），zstd 的样本来自 Python 3.14（`src/tests/data/zstd.py`）。
+- 校验器：clang 14 / 18 / 21 编译的 `vpn_steer.o` 在 5.10.0-32、5.15.0-25、5.15.0-203、6.12 上全部加载，最多 1,612 条指令。
+- 测试机（`scripts/vpn-box/direct.py`，真实 daemon、WireGuard 出口，两侧各有一台应答同样地址的服务器，从应答就知道走了哪边）。
+
+测试机结果（2026-12-18，内核 6.12，4 核）：
+
+| 项目 | 结果 |
+| --- | --- |
+| 14,002 个前缀的列表（合并后 IPv4 8,846、IPv6 4,991 段） | 应用 0.3 秒，内核内存 707 KiB；没有变化时再应用一次 14 ms |
+| 远端更新（换 119 段，含下载） | 0.19 秒；新连接立刻按新表走，两条已有连接各停顿不到 30 ms |
+| 65,000 段 | 应用 1.7 秒，3 MiB；再加 8,846 段被拒绝，原表不变 |
+| 单连接上传（veth） | 直连 18 Gbit/s，出口接口上 0 个包；经 WireGuard 出口 1.3 Gbit/s |
+| 每包开销（IPv6，每个包都过分流程序） | 命中 610 → 642 ns，不命中 488 → 506 ns（一条或空表 → 整张表）；IPv4 只在新连接的首包查表 |
+| 热重启 | 期间 2,540 次新连接没有一次走错路，1 次超时；已有连接最长停顿 0.23 秒；沿用同一张表，不重写 |
+| 冷重启 | 恢复后同样 8,846 段 |
 
 ## 5. 风险
 

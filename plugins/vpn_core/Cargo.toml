@@ -1,6 +1,6 @@
 [package]
 name = "veer-plugin-vpn-core"
-version = "0.19.0"
+version = "0.20.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -14,6 +14,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin" }
 serde_json.workspace = true
+# The zlib data of sing-box rule sets; pure Rust, already in the lock file.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }

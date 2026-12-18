@@ -193,7 +193,9 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
     userinfo: { upload: 5e9, download: 9.5e10, total: 2e11, expire: 1893456000 }, last_error: longError,
     nodes: Array.from({ length: 8 }, (_, i) => ({ name: longNode + ' #' + i, protocol: 'vless', server: longHost, port: 443, compatible_drivers: ['mihomo', 'sing_box', 'xray'] })) }];
   const plan = { interfaces: ['br-lan', 'br-guest-network-0'], bypass: [fullV6Prefix, '192.168.0.0/16'], rules: Array.from({ length: 4 }, (_, i) => ({ id: 'r' + i, group: i + 1, match: ['mac', 'src', 'iface', 'mac'][i],
-    value: ['aa:bb:cc:dd:ee:0' + i, fullV6Prefix, 'br-guest-network-0', 'aa:bb:cc:dd:ee:ff'][i], action: i === 3 ? 'direct' : 'exit', exit: 'mihomo_hk', ipv6: 'block', enabled: true, remark: 'Remark for a device with a long description ' + longKey })) };
+    value: ['aa:bb:cc:dd:ee:0' + i, fullV6Prefix, 'br-guest-network-0', 'aa:bb:cc:dd:ee:ff'][i], action: i === 3 ? 'direct' : 'exit', exit: 'mihomo_hk', ipv6: 'block', enabled: true, remark: 'Remark for a device with a long description ' + longKey })),
+    bypass_sets: [{ file: 'geoip-cn-with-a-long-name-' + 'a'.repeat(30) + '.mrs' }, { file: 'GeoIP.dat', value: 'cn' }] };
+  const direct = { v4: 65000, v6: 32000, max_v4: 65536, max_v6: 32768, max_sets: 16, sets: [{ ...plan.bypass_sets[0], v4: 8765, v6: 4321, skipped: 123456 }, { ...plan.bypass_sets[1], v4: 0, v6: 0, skipped: 0, error: '[steer_set_too_large] GeoIP.dat does not fit: ' + longError }] };
   const exitsView = Object.keys(records).filter((k) => records[k].data.role !== 'server' && records[k].data.role !== 'service').map((k, i) => ({ key: k, egress_id: 64001 + i, interface: statuses[k].local_interface || 'veerwg' + (i + 1) }));
   const targets = exitsView.map((e) => ({ egress_id: e.egress_id, record_key: e.key, out_interface: e.interface, status: 'running', bytes_in: 123456789012, bytes_out: 98765432101, active_flows: 1234 }));
   const { frame, header } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload, method }) => {
@@ -227,7 +229,7 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
         return { result: { status: 200, data: { delay: 87 }, truncated: false } };
       }
       case 'sub_list': return { result: { items: subs } };
-      case 'steering_get': return { result: { plan, exits: exitsView, targets, interfaces: [{ name: 'br-lan', kind: 'bridge', up: true }, { name: 'br-guest-network-0', kind: 'bridge', up: true }, { name: 'eth1', kind: 'ether', up: false }], missing: ['lan9-removed-port'], active: true, steer_interfaces: plan.interfaces } };
+      case 'steering_get': return { result: { plan, exits: exitsView, targets, interfaces: [{ name: 'br-lan', kind: 'bridge', up: true }, { name: 'br-guest-network-0', kind: 'bridge', up: true }, { name: 'eth1', kind: 'ether', up: false }], missing: ['lan9-removed-port'], active: true, steer_interfaces: plan.interfaces, direct } };
       case 'steering_stats': return { result: { rules: plan.rules.map((r) => ({ id: r.id, group: r.group, forward_packets: 123456789, forward_bytes: 98765432101, reply_packets: 87654321, reply_bytes: 123456789012 })), targets, at: Date.now() } };
       case 'health_check': case 'apply': case 'teardown': return { status: 'completed' };
     }
@@ -298,7 +300,8 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
   await page.screenshot({ path: testInfo.outputPath('vpn-subscriptions.png'), fullPage: true });
   await pacePluginFrameRequests(page);
   await frame.getByRole('tab', { name: /^(Steering|分流)$/ }).click();
-  await expect(frame.locator('.vpn-steer-rule')).toHaveCount(4);
+  await expect(frame.locator('.vpn-steer-rule:not(.vpn-steer-set)')).toHaveCount(4);
+  await expect(frame.locator('.vpn-steer-set')).toHaveCount(2);
   await expectCleanLayout(page, frame, 'steering');
   await page.screenshot({ path: testInfo.outputPath('vpn-steering.png'), fullPage: true });
   await pacePluginFrameRequests(page);
@@ -1775,6 +1778,68 @@ test('Firewall confirmation countdown ticks without replacing the Keep and Roll 
   fail = false;
   await expect(frame.locator('.fw-status-error')).toHaveCount(0, { timeout: 8000 });
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
+});
+
+test('VPN steering adds direct rule sets and shows what each one gave', async ({ page }, testInfo) => {
+  test.setTimeout(60000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const record = { key: 'wg1', revision: 1, enabled: true, data: { driver: 'wireguard', slot: 1, mtu: 1420, addresses: ['10.77.0.1/32'], peers: [{ public_key: key32(2), endpoint: 'vpn.example:51820', allowed_ips: ['0.0.0.0/0'], keepalive: 25 }] } };
+  const file = (name) => ({ area: 'rulesets', name, bytes: 100, sha256: 'ab'.repeat(32), updated_at: '2026-12-18T10:00:00Z' });
+  const rules = [{ id: 'r1', match: 'mac', value: 'aa:bb:cc:dd:ee:01', action: 'exit', exit: 'wg1', ipv6: 'block', enabled: true }];
+  let plan = { interfaces: ['br-lan'], bypass: [], rules }, direct = { v4: 0, v6: 0, max_v4: 65536, max_v6: 32768, max_sets: 16, sets: [] };
+  const applied = [];
+  const { frame } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload }) => {
+    if (kind === 'resources' && name === 'profiles' && !key) return { records: [record] };
+    if (kind === 'resources' && name === 'status') return { records: [{ key: 'wg1', data: { phase: 'applied', local_interface: 'veerwg1', profile_revision: 1 } }] };
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 400, files: ['geoip-cn.srs', 'GeoIP.dat', 'GeoSite.dat', 'Country.mmdb'].map(file) };
+    if (kind !== 'actions') return undefined;
+    if (name === 'health_status') return { result: { items: [] } };
+    if (name === 'steering_apply') {
+      applied.push(payload.plan);
+      const last = payload.plan.bypass_sets?.at(-1);
+      if (last && last.value === 'zz') return { status: 400, json: { error: '[steer_set_no_country] GeoIP.dat has no "zz"' } };
+      plan = { ...payload.plan, bypass_sets: (payload.plan.bypass_sets || []).map((s) => (s.value ? { ...s, value: s.value.toLowerCase() } : s)) };
+      direct = { ...direct, v4: 8766, v6: 12, sets: (plan.bypass_sets || []).map((s) => ({ ...s, v4: 8765, v6: 12, skipped: s.value ? 0 : 3 })) };
+      return { status: 'completed' };
+    }
+    if (name === 'steering_get') return { result: { plan, exits: [{ key: 'wg1', egress_id: 64001, interface: 'veerwg1' }], targets: [], interfaces: [{ name: 'br-lan', kind: 'bridge', up: true }], missing: [], active: true, steer_interfaces: ['br-lan'], direct } };
+    if (name === 'steering_stats') return { result: { rules: [], targets: [] } };
+    if (name === 'inspect') return { result: { phase: 'applied', driver: 'wireguard', local_interface: 'veerwg1', peers: [] } };
+    return undefined;
+  }, locale);
+  await frame.getByRole('tab', { name: text('分流', 'Steering'), exact: true }).click();
+  const sets = frame.locator('.vpn-steer-set'), add = frame.getByRole('button', { name: text('添加规则集', 'Add rule set'), exact: true });
+  const apply = frame.getByRole('button', { name: text('应用分流', 'Apply steering'), exact: true });
+  await expect(add).toBeVisible();
+  await expect(sets).toHaveCount(0);
+  await add.click();
+  await add.click();
+  await expect(sets).toHaveCount(2);
+  // Only files the kernel can match by address are offered.
+  const files = sets.nth(0).getByLabel(text('规则集', 'Rule set'), { exact: true });
+  await expect(files.locator('option')).toHaveText(['geoip-cn.srs', 'GeoIP.dat']);
+  await expect(files).toHaveValue('geoip-cn.srs');
+  const country = sets.nth(1).getByRole('textbox', { name: text('国家代码', 'Country code') });
+  await expect(country).toHaveValue('cn');
+  await expect(sets.nth(0).getByRole('textbox')).toHaveCount(0);
+  // A refused plan keeps what was typed.
+  await country.fill('zz');
+  await apply.click();
+  await expect(page.getByRole('alert')).toContainText(text('GeoIP.dat 里没有这个国家代码', 'GeoIP.dat has no such country code'));
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 400/.test(entry)));
+  await expect(country).toHaveValue('zz');
+  await country.fill(' CN ');
+  await apply.click();
+  await expect(sets.nth(0)).toContainText(text('IPv4 8765 段，IPv6 12 段 · 忽略 3 条', '8765 IPv4 and 12 IPv6 ranges · 3 rules'));
+  await expect(sets.nth(1)).toContainText(text('IPv4 8765 段，IPv6 12 段', '8765 IPv4 and 12 IPv6 ranges'));
+  await expect(frame.getByText(text('直连表共有 IPv4 8766 段（上限 65536）', 'The direct table holds 8766 of 65536 IPv4'))).toBeVisible();
+  expect(applied.at(-1).bypass_sets).toEqual([{ file: 'geoip-cn.srs' }, { file: 'GeoIP.dat', value: 'CN' }]);
+  await sets.nth(0).getByRole('button', { name: text('删除', 'Remove'), exact: true }).click();
+  await sets.nth(0).getByRole('button', { name: text('删除', 'Remove'), exact: true }).click();
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(3);
+  expect(applied.at(-1)).not.toHaveProperty('bypass_sets');
+  await expectCleanLayout(page, frame, 'direct rule sets');
 });
 
 test('VPN cards are not rebuilt by the starting poll while nothing changes', async ({ page }, testInfo) => {
