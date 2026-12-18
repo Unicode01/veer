@@ -17,6 +17,19 @@
 
 PPPoE 的增强 veth 兼容路径为 local 开启 GRO，并关闭 pipeline 的 TSO，使解封装后的 TCP 数据包经同 netns 的双向 veth peer 进入已有 NAPI/GRO。纯 ACK 保留原接收路径，避免拖慢反方向上传；UDP、ICMP、IPv4 分片和带扩展头的 IPv6 也使用原路径。GRO 未开启、peer 不符合条件或仍启用 TSO 时自动回落直接 local ingress。单口路径改用该 WAN 自身的 GRO cells，无需 peer，也保留纯 ACK 的快速接收路径。
 
+### 内核合并的 PPPoE 包（Linux 7.2 起）
+
+主线从 7.2 起带 PPPoE GRO/GSO（55a5d8fca836；6.18、7.0、7.1 没有，Ubuntu 的 7.0 也没有）。它由内核的 `pppoe` 模块注册：模块加载后（例如主机上有 pppd 的内核模式 PPPoE），物理网卡收到的同一会话 TCP 包在 TC 之前就被合并，一个 PPPoE 头后面最多跟 64 KB 负载。pppoe_client 1.13.5 和 helper 1.3.1 起接受这种包，更早的版本会丢掉或改坏它们，下行 TCP 只剩约 1 Mbit/s；在这样的内核上用旧版本时，`ethtool -K <物理 WAN> gro off` 可以避开。
+
+合并包带着分段长度和只算了伪首部的校验和，两者都按缓冲区里的位置记录，所以去掉 8 字节 PPPoE 头时后面的内容不能移动：基础数据面用 `bpf_skb_vlan_push` / `bpf_skb_vlan_pop` 把 PPPoE 头当作两层 VLAN 标签剥掉，helper 直接前移 skb 头部，并按分段长度检查 MTU。`scripts/verify-kfuncs-packets.py` 的 `merged` 检查用带 virtio 头的 tap 在任何内核上构造同样的包（IPv4/IPv6，最大 64 KB），要求拆开后每一段与发送方原来的帧逐字节相同；内核自己会合并时再跑一次下载。2026-12-18 在 7.2.0 虚拟机（基础数据面）和带同一段 GRO 代码的 6.12 虚拟机（基础数据面和 helper）上验证，单流下载：
+
+| 路径（6.12 虚拟机，物理口 GRO 合并到 64 KB） | 修复前 IPv4 / IPv6 | 修复后 IPv4 / IPv6 |
+| --- | --- | --- |
+| 基础 | 1 / 133 Mbit/s | 330 / 363 Mbit/s |
+| helper | 1 / 1 Mbit/s | 2864 / 2723 Mbit/s |
+
+同一虚拟机上不合并时基础路径约 390–590 Mbit/s、helper 约 1.8–2.7 Gbit/s：基础路径的发送端逐包封装，是这个拓扑的瓶颈，合并对它没有额外收益。
+
 ## 构建与部署
 
 使用一键部署时最简单：release 二进制已带支持，在目标机准备 make、内核使用的编译器和匹配的 headers 后执行下面的命令。bootstrap 会用下载的二进制运行 `veer kfuncs build`，把模块交给 deploy 安装：

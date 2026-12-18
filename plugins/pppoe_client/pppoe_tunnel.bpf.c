@@ -11,6 +11,14 @@
 #define BPF_FUNC_skb_change_tail 38
 #endif
 
+#ifndef BPF_FUNC_skb_vlan_push
+#define BPF_FUNC_skb_vlan_push 18
+#endif
+
+#ifndef BPF_FUNC_skb_vlan_pop
+#define BPF_FUNC_skb_vlan_pop 19
+#endif
+
 #ifndef BPF_FUNC_skb_load_bytes
 #define BPF_FUNC_skb_load_bytes 26
 #endif
@@ -69,6 +77,7 @@
 
 #define ETH_P_IP 0x0800
 #define ETH_P_IPV6 0x86dd
+#define ETH_P_8021Q 0x8100
 #define ETH_P_PPP_SES 0x8864
 #define ETH_P_PPP_DISC 0x8863
 #define PPPOE_CODE_PADT 0xa7
@@ -224,6 +233,8 @@ static int (*const bpf_l4_csum_replace)(struct __sk_buff *skb, __u32 offset, __u
 static int (*const bpf_redirect)(__u32 ifindex, __u64 flags) = (void *)BPF_FUNC_redirect;
 static int (*const bpf_skb_change_tail)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *)BPF_FUNC_skb_change_tail;
 static int (*const bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) = (void *)BPF_FUNC_skb_pull_data;
+static int (*const bpf_skb_vlan_push)(struct __sk_buff *skb, __u16 vlan_proto, __u16 vlan_tci) = (void *)BPF_FUNC_skb_vlan_push;
+static int (*const bpf_skb_vlan_pop)(struct __sk_buff *skb) = (void *)BPF_FUNC_skb_vlan_pop;
 static int (*const bpf_skb_adjust_room)(struct __sk_buff *skb, __s32 len_diff, __u32 mode, __u64 flags) = (void *)BPF_FUNC_skb_adjust_room;
 static long (*const pppoe_ringbuf_output)(void *ringbuf, void *data, __u64 size, __u64 flags) = (void *)BPF_FUNC_ringbuf_output;
 
@@ -803,6 +814,33 @@ static __always_inline int compact_pppoe_payload_to_l3(struct __sk_buff *skb, __
 	return 0;
 }
 
+/*
+ * Linux 7.2 and later merge the TCP frames of a PPPoE session on receive
+ * (PPPoE GRO, where the kernel's own pppoe code is present), as every kernel
+ * does for plain IP. Up to 64 KiB of payload then sit behind one header, in
+ * page fragments, and the checksum and segment fields of the packet name
+ * places in its buffer: the header has to go without moving what follows it.
+ * The VLAN helpers do that, four bytes at a time. So the EtherType and the
+ * PPPoE header become two VLAN tags and the EtherType of the payload, and
+ * four pops remove them. The helper only pops a packet that the kernel
+ * already knows as tagged, and this one is still PPPoE to it: the two pushes
+ * before put one tag next to the packet and one into it.
+ */
+static __always_inline int strip_merged_pppoe_header(struct __sk_buff *skb, __u16 eth_proto)
+{
+	__u16 tags[5] = { htons16(ETH_P_8021Q), 0, htons16(ETH_P_8021Q), 0, htons16(eth_proto) };
+
+	if (bpf_skb_store_bytes(skb, 12, tags, sizeof(tags), 0) < 0)
+		return -1;
+	if (bpf_skb_vlan_push(skb, htons16(ETH_P_8021Q), 0) < 0 ||
+		bpf_skb_vlan_push(skb, htons16(ETH_P_8021Q), 0) < 0)
+		return -1;
+	if (bpf_skb_vlan_pop(skb) < 0 || bpf_skb_vlan_pop(skb) < 0 ||
+		bpf_skb_vlan_pop(skb) < 0 || bpf_skb_vlan_pop(skb) < 0)
+		return -1;
+	return skb->protocol == htons16(eth_proto) ? 0 : -1;
+}
+
 static __always_inline int skb_matches_ifindex(struct __sk_buff *skb, __u32 ifindex)
 {
 	return skb->ifindex == ifindex;
@@ -1012,8 +1050,9 @@ static __always_inline int decap_pppoe_to_l3(struct __sk_buff *skb, struct pppoe
 	struct ethhdr *eth = data;
 	struct pppoe_ppp_hdr *packet_hdr;
 	__u16 ppp_len;
-	__u16 l3_len;
+	__u32 l3_len;
 	__u16 eth_proto = 0;
+	int merged;
 	__u64 adjust_flags = PPPOE_DECAP_ADJ_BASE_FLAGS;
 	struct pppoe_ppp_hdr hdr = {};
 	int act;
@@ -1063,13 +1102,21 @@ static __always_inline int decap_pppoe_to_l3(struct __sk_buff *skb, struct pppoe
 		return TC_ACT_UNSPEC;
 	}
 	ppp_len = ntohs16(hdr.length);
-	if (ppp_len < 2 || ppp_len > 1494)
-		return TC_ACT_UNSPEC;
-	l3_len = ppp_len - 2;
+	merged = skb->gso_size != 0;
+	if (merged) {
+		/* The packet tells its size: the field stops at 65535. */
+		if (skb->len <= 22)
+			return TC_ACT_UNSPEC;
+		l3_len = skb->len - 22;
+	} else {
+		if (ppp_len < 2 || ppp_len > 1494)
+			return TC_ACT_UNSPEC;
+		l3_len = ppp_len - 2;
+	}
 	/* Protocol-bound AF_PACKET sockets run after TC ingress. Keep DHCPv6
 	 * replies framed on the WAN so lease renewal remains reachable after
 	 * installing either tunnel path; tcpdump's ETH_P_ALL tap alone is not proof. */
-	if (eth_proto == ETH_P_IPV6 && pppoe_dhcpv6_to_client(skb, l3_len))
+	if (!merged && eth_proto == ETH_P_IPV6 && pppoe_dhcpv6_to_client(skb, l3_len))
 		return TC_ACT_UNSPEC;
 
 #ifdef VEER_KFUNCS
@@ -1085,8 +1132,14 @@ static __always_inline int decap_pppoe_to_l3(struct __sk_buff *skb, struct pppoe
 	} else bump_tunnel_stat(8);
 	return TC_ACT_SHOT;
 #else
+	if (merged) {
+		if (strip_merged_pppoe_header(skb, eth_proto) < 0) {
+			bump_tunnel_stat(11);
+			return TC_ACT_SHOT;
+		}
+		bump_tunnel_stat(10);
 	/* The helper rejects PPP session skb protocols before removing MAC room. */
-	if ((cfg->flags & PPPOE_TUNNEL_FLAG_MANUAL_DECAP) != 0 ||
+	} else if ((cfg->flags & PPPOE_TUNNEL_FLAG_MANUAL_DECAP) != 0 ||
 		(skb->protocol != htons16(ETH_P_IP) && skb->protocol != htons16(ETH_P_IPV6))) {
 		if (compact_pppoe_payload_to_l3(skb, l3_len) < 0) {
 			bump_tunnel_stat(11);

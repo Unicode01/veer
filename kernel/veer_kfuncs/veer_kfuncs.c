@@ -320,12 +320,20 @@ static int veer_pppoe_encap(struct sk_buff *skb, const struct veer_handoff_v1 *c
 	return 0;
 }
 
+/* Linux 7.2 and later merge the TCP frames of a session before TC sees them
+ * (PPPoE GRO, where pppoe.ko is present). Such a packet keeps its segment
+ * size and its partial checksum, which count from the buffer, not from the
+ * header removed here: the receiving device takes it like one merged from
+ * plain IP frames. Its length field holds at most 65535, so the packet itself
+ * tells the size, and it has no Ethernet padding.
+ */
 static int veer_pppoe_decap(struct sk_buff *skb, const struct veer_handoff_v1 *c)
 {
 	struct veer_pppoe ppp;
+	bool merged = skb_is_gso(skb);
 	__be16 proto;
 	u32 len;
-	if (skb_is_gso(skb) || !pskb_may_pull(skb, ETH_HLEN + sizeof(ppp)))
+	if (!pskb_may_pull(skb, ETH_HLEN + sizeof(ppp)))
 		return -EINVAL;
 	memcpy(&ppp, skb->data + ETH_HLEN, sizeof(ppp));
 	if (((struct ethhdr *)skb->data)->h_proto != htons(ETH_P_PPP_SES) ||
@@ -337,6 +345,13 @@ static int veer_pppoe_decap(struct sk_buff *skb, const struct veer_handoff_v1 *c
 		proto = htons(ETH_P_IPV6);
 	else
 		return -EPROTONOSUPPORT;
+	if (merged) {
+		if (skb_cow_head(skb, 0))
+			return -ENOMEM;
+		skb_pull(skb, sizeof(ppp));
+		veer_eth(skb, c, proto);
+		return skb_gso_validate_network_len(skb, c->mtu) ? 0 : -EMSGSIZE;
+	}
 	len = ntohs(ppp.length);
 	if (len < 2 || len > c->mtu + 2 || len > 1494 ||
 	    skb->len < ETH_HLEN + sizeof(ppp) + len - 2)
@@ -607,4 +622,4 @@ module_init(veer_kfuncs_init);
 module_exit(veer_kfuncs_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Optional Veer TC packet capabilities");
-MODULE_VERSION("1.3.0");
+MODULE_VERSION("1.3.1");

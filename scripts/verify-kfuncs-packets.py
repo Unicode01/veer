@@ -32,7 +32,7 @@ parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
 # The topology, plugin loaders and iperf3 server always come up; "setup" alone
 # runs nothing else. CI runs one check per step to see which one a runner that
 # stops responding was in.
-CHECKS = ["setup", "ping", "udp", "malformed", "nonlinear", "nonlinear-attached", "nonlinear-tailcalled", "gro", "throughput"]
+CHECKS = ["setup", "ping", "udp", "malformed", "nonlinear", "nonlinear-attached", "nonlinear-tailcalled", "merged", "gro", "throughput"]
 parser.add_argument("--checks", default="all", help="comma-separated subset of " + ",".join(CHECKS) + ", or all")
 args = parser.parse_args()
 if args.direct and args.mode == "bpf":
@@ -206,19 +206,12 @@ def malformed_frames(mode):
     )
 
 
-def nonlinear_frames(mode, clamp=True, linear=False, entry="wrapped"):
-    # NAPI_FRAGS preserves writev's first iovec as the skb's linear head.
-    # Short first iovecs force the real plugin to parse headers in skb frags.
-    # Echo the source skb after handoff to verify the kfunc's clone contract.
-    # entry is how tc_tunnel is reached: "wrapped", test_frags calls it as a
-    # function to guard the linear length and echo the source skb;
-    # "attached", tc_tunnel is the TC program; "tailcalled", test_tail
-    # tail-calls it, as the Veer core reaches plugins.
-    wrapped = entry == "wrapped"
-    label = mode + ("-linear" if linear else "-frags") + ("" if clamp else "-unclamped") + ("" if wrapped else "-" + entry)
+def capture_program(mode, label, guard, wrapped, obj):
+    # The plugin's program with two entries of the tests (test_frags and
+    # test_tail, see nonlinear_frames) and test_headers, which stands for the
+    # next TC program on the boundary and sends what it can parse to the
+    # capture.
     source = BASE / (label + ".c")
-    obj = BASE / (label + ".o")
-    guard = "!= skb->len" if linear else ">= 22"
     # Called as a function, tc_tunnel's continue tail call would run in a
     # subprogram, and the x86 JIT of 7.0.0-1019-azure oopses on that (a
     # garbage tail-call counter pointer). Veer only tail-calls from programs,
@@ -275,6 +268,20 @@ def nonlinear_frames(mode, clamp=True, linear=False, entry="wrapped"):
         + (["-DVEER_KFUNCS=1"] if mode == "kfuncs" else [])
         + ["-c", str(source), "-o", str(obj)]
     )
+
+
+def nonlinear_frames(mode, clamp=True, linear=False, entry="wrapped"):
+    # NAPI_FRAGS preserves writev's first iovec as the skb's linear head.
+    # Short first iovecs force the real plugin to parse headers in skb frags.
+    # Echo the source skb after handoff to verify the kfunc's clone contract.
+    # entry is how tc_tunnel is reached: "wrapped", test_frags calls it as a
+    # function to guard the linear length and echo the source skb;
+    # "attached", tc_tunnel is the TC program; "tailcalled", test_tail
+    # tail-calls it, as the Veer core reaches plugins.
+    wrapped = entry == "wrapped"
+    label = mode + ("-linear" if linear else "-frags") + ("" if clamp else "-unclamped") + ("" if wrapped else "-" + entry)
+    obj = BASE / (label + ".o")
+    capture_program(mode, label, "!= skb->len" if linear else ">= 22", wrapped, obj)
     tap = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
     loaders = []
     client = None
@@ -395,6 +402,176 @@ def nonlinear_frames(mode, clamp=True, linear=False, entry="wrapped"):
             procs.remove(loader)
         os.close(tap)
         run(["ip", "link", "del", "fragcap0"], check=False)
+
+
+def internet_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!" + "H" * (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 65535) + (total >> 16)
+    return (~total) & 65535
+
+
+def tcp_packet(v6, ip_id, seq, flags, options, payload, partial=False):
+    # One TCP packet from side 1 to side 0, complete or, as GRO leaves a
+    # merged one, with only the pseudo-header sum in its checksum field.
+    tcp = struct.pack("!HHIIBBHHH", 39994, 39993, seq, 200, (5 + options // 4) << 4, flags, 4096, 0, 0)
+    tcp += b"\x01" * options + payload
+    if v6:
+        addresses = socket.inet_pton(socket.AF_INET6, "fd90::2") + socket.inet_pton(socket.AF_INET6, "fd90::1")
+        pseudo = addresses + struct.pack("!I3xB", len(tcp), 6)
+        header = struct.pack("!IHBB", 6 << 28, len(tcp), 6, 64) + addresses
+    else:
+        header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), ip_id, 0, 64, 6, 0,
+                             socket.inet_aton("10.90.0.2"), socket.inet_aton("10.90.0.1"))
+        header = header[:10] + struct.pack("!H", internet_checksum(header)) + header[12:]
+        pseudo = header[12:20] + struct.pack("!BBH", 0, 6, len(tcp))
+    check = (~internet_checksum(pseudo)) & 65535 if partial else internet_checksum(pseudo + tcp)
+    return header + tcp[:16] + struct.pack("!H", check) + tcp[18:]
+
+
+def merged_frames(mode):
+    # Linux 7.2 and later merge the TCP frames of a PPPoE session before TC
+    # sees them. A tap with a virtio header makes the same packet on any
+    # kernel: one PPPoE header, a segment size and a partial checksum. Cut
+    # up again behind the decapsulation, every segment must be the frame the
+    # sender would have sent, which needs the checksum and segment fields of
+    # the packet to have come through in place.
+    label = mode + "-merged"
+    obj = BASE / (label + ".o")
+    capture_program(mode, label, ">= 22", False, obj)
+    tap = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+    loaders = []
+    client = None
+    try:
+        # IFF_TAP | IFF_NO_PI | IFF_VNET_HDR, TUNSETIFF.
+        fcntl.ioctl(tap, 0x400454CA, struct.pack("16sH", b"mergewan", 0x5002))
+        ip("link", "set", "mergewan", "address", idx("wan0")["address"], "up")
+        ip("link", "add", "mergecap0", "type", "veth", "peer", "name", "mergecap1")
+        # Nothing but complete frames leaves mergecap0.
+        run(["ethtool", "-K", "mergecap0", "tx", "off", "tso", "off", "gso", "off"])
+        run(["ethtool", "-K", "mergecap1", "gro", "off"])
+        for name in ["mergecap0", "mergecap1"]:
+            ip("link", "set", name, "up")
+        value = bytearray(cfg(None, "0"))
+        struct.pack_into("<I", value, 12, idx("mergewan")["ifindex"])
+        struct.pack_into("<I", value, 8, idx("mergecap0")["ifindex"])
+        for program, interface in [("tc_tunnel", "mergewan"), ("test_headers", "local0")]:
+            config = BASE / (label + "-" + program + ".json")
+            config.write_text(json.dumps({
+                "Object": str(obj), "Program": program, "Map": "pppoe_tunnel_config",
+                "Interfaces": [interface],
+                "Entries": [{"Key": "00000000", "Value": value.hex()}],
+                "TCX": args.tcx,
+            }))
+            loaders.append(proc([str(LOADER), str(config)], label + "-" + program))
+        wait_ready(loaders, "merged frame test loader")
+        client = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+        client.setsockopt(socket.SOL_SOCKET, 33, 8 << 20)  # SO_RCVBUFFORCE
+        client.bind(("mergecap1", 0))
+
+        def receive(count, timeout):
+            packets = []
+            deadline = time.monotonic() + timeout
+            while len(packets) < count and time.monotonic() < deadline:
+                client.settimeout(max(0.001, deadline - time.monotonic()))
+                try:
+                    frame = client.recv(65536)
+                except socket.timeout:
+                    break
+                # Only the test's connection: the interface has traffic of its own.
+                offset = {b"\x08\x00": 34, b"\x86\xdd": 54}.get(frame[12:14])
+                if offset and frame[offset:offset + 4] == struct.pack("!HH", 39994, 39993):
+                    packets.append(frame[14:])
+            return packets
+
+        eth = bytes.fromhex(idx("wan0")["address"].replace(":", ""))
+        eth += bytes.fromhex(idx("wan1", remote)["address"].replace(":", "")) + b"\x88\x64"
+        for v6 in [False, True]:
+            for options in [0, 12]:
+                headers = (40 if v6 else 20) + 20 + options
+                full = 1492 - headers
+                # Two short segments that fit one frame together, a few full
+                # ones, and the largest packet IP allows: there the PPPoE
+                # length field stops at 65535.
+                largest = 65535 - (headers - 40 if v6 else headers)
+                for size, length in [(300, 600), (full, 3 * full + 17), (full, largest)]:
+                    payload = os.urandom(length)
+                    seq, flags = 0xFFFFF000, 0x18
+                    merged = tcp_packet(v6, 7, seq, flags, options, payload, partial=True)
+                    ppp = struct.pack("!BBHHH", 0x11, 0, 1234, min(len(merged) + 2, 65535), 0x57 if v6 else 0x21)
+                    frame = eth + ppp + merged
+                    vnet = struct.pack("=BBHHHH", 1, 4 if v6 else 1, 22 + headers, size, 22 + headers - 20 - options, 16)
+                    wrong = eth + ppp[:2] + b"\x04\xd3" + ppp[4:] + merged
+                    os.write(tap, vnet + wrong)
+                    if receive(1, 0.1):
+                        raise RuntimeError("merged PPPoE packet of another session reached the next classifier")
+                    parts = [payload[i:i + size] for i in range(0, length, size)]
+                    expected = [
+                        tcp_packet(v6, 7 + i, (seq + i * size) & 0xFFFFFFFF, 0x18 if i == len(parts) - 1 else 0x10, options, part)
+                        for i, part in enumerate(parts)
+                    ]
+                    os.write(tap, vnet + frame)
+                    received = receive(len(expected), 2)
+                    if received != expected:
+                        bad = next((i for i, (a, b) in enumerate(zip(received, expected)) if a != b), None)
+                        raise RuntimeError(
+                            f"{mode}: merged IPv{6 if v6 else 4} PPPoE packet options={options} segment={size} payload={length}: "
+                            f"{len(received)} of {len(expected)} segments came through, first difference in segment {bad}"
+                        )
+        print(label, "IPv4/IPv6 merged PPPoE packets up to 64 KiB came through segment for segment", flush=True)
+    finally:
+        if client is not None:
+            client.close()
+        for loader in loaders:
+            loader.terminate()
+            loader.wait(timeout=4)
+            procs.remove(loader)
+        os.close(tap)
+        run(["ip", "link", "del", "mergecap0"], check=False)
+
+
+def merged_transfer(mode):
+    # The same with the kernel's own merging, where it has any (Linux 7.2 and
+    # later with the pppoe module loaded): downloads with GRO on the WAN
+    # device keep their speed.
+    run(["modprobe", "-q", "pppoe"], check=False)
+    run(["ethtool", "-K", "wan0", "gro", "on"])
+    try:
+        for destination in ["10.90.0.2", "fd90::2"]:
+            capture = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+            capture.bind(("wan0", 0))
+            capture.settimeout(0.1)
+            transfer = proc(["iperf3", "-c", destination, "-R", "-t", "2", "-J"], mode + "-merged-" + destination.replace(":", ""))
+            largest = 0
+            try:
+                deadline = time.monotonic() + 12
+                while transfer.poll() is None and time.monotonic() < deadline:
+                    try:
+                        frame, address = capture.recvfrom(131072)
+                    except socket.timeout:
+                        continue
+                    if address[2] != socket.PACKET_OUTGOING and frame[12:14] == b"\x88\x64":
+                        largest = max(largest, len(frame))
+                transfer.wait(timeout=3)
+            finally:
+                capture.close()
+            data = json.loads(pathlib.Path(logs[-1].name).read_text())
+            procs.remove(transfer)
+            assert "error" not in data, data
+            mbps = data["end"]["sum_received"]["bits_per_second"] / 1e6
+            retransmits = data["end"]["sum_sent"].get("retransmits")
+            if largest <= 1514:
+                print(mode, "kernel does not merge PPPoE frames: largest", largest, destination, round(mbps), "Mbit/s", flush=True)
+                continue
+            # A path that drops the merged packets leaves only the lone
+            # frames of each retransmission: about 1 Mbit/s.
+            assert mbps > 50, (destination, mbps, retransmits)
+            print(mode, "download over merged PPPoE frames passed:",
+                  {"destination": destination, "largest": largest, "mbps": round(mbps), "retransmits": retransmits}, flush=True)
+    finally:
+        run(["ethtool", "-K", "wan0", "gro", "off"])
 
 
 def nat_path():
@@ -767,6 +944,9 @@ try:
         for entry in ["attached", "tailcalled"]:
             if "nonlinear-" + entry in checks:
                 nonlinear_frames(mode, entry=entry)
+        if "merged" in checks:
+            merged_frames(mode)
+            merged_transfer(mode)
         if "gro" in checks and mode == "kfuncs":
             gro_paths()
         if "udp" in checks:

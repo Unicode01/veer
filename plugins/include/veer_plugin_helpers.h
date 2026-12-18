@@ -198,7 +198,7 @@ typedef int __s32;
 #define VEER_PACKET_METADATA_PENDING_LEN 0xffff
 
 #ifndef VEER_HAVE_KERNEL_BPF_TYPES
-/* Field order and offsets follow the kernel UAPI; only the prefix up to data_meta is declared. */
+/* Field order and offsets follow the kernel UAPI; only the prefix up to gso_size (Linux 5.7) is declared. */
 struct __sk_buff {
 	__u32 len;
 	__u32 pkt_type;
@@ -226,6 +226,12 @@ struct __sk_buff {
 	__u32 remote_port;
 	__u32 local_port;
 	__u32 data_meta;
+	__u64 flow_keys;
+	__u64 tstamp;
+	__u32 wire_len;
+	__u32 gso_segs;
+	__u64 sk;
+	__u32 gso_size;
 };
 
 struct xdp_md {
