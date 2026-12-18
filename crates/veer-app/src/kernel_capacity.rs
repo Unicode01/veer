@@ -18,7 +18,7 @@ pub use kernelcap::{
     EGRESS_NAT_AUTO_MAP_FLOOR as KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, FLOWS_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
     FLOWS_MAP_BASE_LIMIT as KERNEL_FLOWS_MAP_BASE_LIMIT, FLOWS_MAP_PER_ENTRY_FACTOR as KERNEL_FLOWS_MAP_PER_ENTRY_FACTOR,
     NAT_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_NAT_MAP_ADAPTIVE_MAX_LIMIT, NAT_MAP_BASE_LIMIT as KERNEL_NAT_MAP_BASE_LIMIT,
-    NAT_MAP_PER_ENTRY_FACTOR as KERNEL_NAT_MAP_PER_ENTRY_FACTOR, RULES_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_RULES_MAP_ADAPTIVE_MAX_LIMIT,
+    FLOW_ENTRIES_PER_NAT_MAPPING as KERNEL_FLOW_ENTRIES_PER_NAT_MAPPING, RULES_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_RULES_MAP_ADAPTIVE_MAX_LIMIT,
     RULES_MAP_BASE_LIMIT as KERNEL_RULES_MAP_BASE_LIMIT,
 };
 
@@ -95,9 +95,10 @@ pub fn effective_kernel_flows_map_limit(configured_limit: i64, requested_entries
     kernelcap::effective_flows_map_limit(configured_limit, requested_entries, current_kernel_adaptive_map_profile())
 }
 
-/// Go `effectiveKernelNATMapLimit`.
-pub fn effective_kernel_nat_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
-    kernelcap::effective_nat_map_limit(configured_limit, requested_entries, current_kernel_adaptive_map_profile())
+/// Go `effectiveKernelNATMapLimit`: half of `flows_limit`, the flow map's
+/// capacity, unless a limit is configured.
+pub fn effective_kernel_nat_map_limit(configured_limit: i64, flows_limit: i64, requested_entries: i64) -> i64 {
+    kernelcap::effective_nat_map_limit(configured_limit, flows_limit, requested_entries, current_kernel_adaptive_map_profile())
 }
 
 /// Go `adaptiveKernelMapLimitForLiveEntries`.
@@ -554,8 +555,9 @@ mod tests {
     fn kernel_egress_nat_auto_map_floors_follow_the_profile() {
         with_kernel_adaptive_map_profile_for_test(default_kernel_adaptive_map_profile(), || {
             assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, false), (0, 0));
-            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR));
-            assert_eq!(kernel_egress_nat_auto_map_floors(524288, 0, true), (524288, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR));
+            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR / 2));
+            assert_eq!(kernel_egress_nat_auto_map_floors(524288, 0, true), (524288, 262144));
+            assert_eq!(kernel_egress_nat_auto_map_floors(2097152, 0, true), (2097152, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR));
             assert_eq!(kernel_egress_nat_auto_map_floors(131072, 131072, true), (131072, 131072));
         });
     }
@@ -572,10 +574,10 @@ mod tests {
     #[test]
     fn kernel_adaptive_map_profile_for_total_memory_tiers() {
         for (name, total, flows, nat, floor) in [
-            ("unknown defaults", 0u64, 262144, 262144, 262144),
-            ("small memory", (1 << 30) + (512 << 20), 65536, 65536, 65536),
-            ("mid memory", 4 << 30, 131072, 131072, 131072),
-            ("large memory", 8 << 30, 262144, 262144, 262144),
+            ("unknown defaults", 0u64, 262144, 131072, 262144),
+            ("small memory", (1 << 30) + (512 << 20), 65536, 32768, 65536),
+            ("mid memory", 4 << 30, 131072, 65536, 131072),
+            ("large memory", 8 << 30, 262144, 131072, 262144),
         ] {
             let got = kernel_adaptive_map_profile_for_total_memory(total);
             assert_eq!((got.flows_base_limit, got.nat_base_limit, got.egress_nat_auto_floor), (flows, nat, floor), "{name}");
@@ -592,8 +594,8 @@ mod tests {
         };
         for (name, profile, want) in [
             ("default", profile(0, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT),
-            ("small", profile(1 << 30, 65536, 65536, 65536), KERNEL_ADAPTIVE_MAP_PROFILE_SMALL),
-            ("medium", profile(4 << 30, 131072, 131072, 131072), KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM),
+            ("small", profile(1 << 30, 65536, 32768, 65536), KERNEL_ADAPTIVE_MAP_PROFILE_SMALL),
+            ("medium", profile(4 << 30, 131072, 65536, 131072), KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM),
             ("large", profile(16 << 30, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_LARGE),
             ("custom", profile(0, 196608, 131072, 98304), KERNEL_ADAPTIVE_MAP_PROFILE_CUSTOM),
         ] {
@@ -647,13 +649,13 @@ mod tests {
 
     #[test]
     fn effective_kernel_map_limits_use_adaptive_startup_profile() {
-        let profile = KernelAdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: 65536, nat_base_limit: 65536, egress_nat_auto_floor: 65536 };
+        let profile = KernelAdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: 65536, nat_base_limit: 32768, egress_nat_auto_floor: 65536 };
         with_kernel_adaptive_map_profile_for_test(profile, || {
             assert_eq!(effective_kernel_flows_map_limit(0, 1), 65536);
-            assert_eq!(effective_kernel_nat_map_limit(0, 1), 65536);
-            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (65536, 65536));
+            assert_eq!(effective_kernel_nat_map_limit(0, 65536, 1), 32768);
+            assert_eq!(kernel_egress_nat_auto_map_floors(0, 0, true), (65536, 32768));
             assert_eq!(effective_kernel_flows_map_limit(131072, 1), 131072);
-            assert_eq!(effective_kernel_nat_map_limit(131072, 1), 131072);
+            assert_eq!(effective_kernel_nat_map_limit(131072, 65536, 1), 131072);
             assert_eq!(kernel_adaptive_egress_nat_auto_map_floor(), 65536);
         });
     }

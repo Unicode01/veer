@@ -578,6 +578,19 @@ Code: `internal/kernelcap/capacity.go`, `capacity_linux.go`; wrappers
   every old bank (`flows_old_*`, `nat_ports_old_*`, `nat_peers_old_*`) = 1
   (`OldBankPlaceholderEntries`, `capacity_linux.go:43`); when NAT is not
   needed (XDP without NAT rules) all NAT maps = 1.
+- Rust, since 2026-12-18: an adaptive NAT limit is half of the flows cap
+  (`effective_nat_map_limit`, `crates/veer-sys/src/kernelcap/capacity.rs`),
+  never more than the formula above gave. A NAT mapping always belongs to a
+  flow with two `flows` entries (a full-cone mapping to one wildcard front
+  and one reply entry, however many remotes it has), so half holds every
+  flow the flow map has room for, and the flow map fills up first. Shared
+  ports whose last mapping went stay in `nat_ports` until the second full
+  maintenance pass; while an active `nat_ports` map is more than half full
+  every pass is a full one (`nat_ports_crowded`). Per address family this
+  saves 13.1 MB (IPv4) and 15.2 MB (IPv6) of kernel memory at 131072 flow
+  entries, twice that at 262144. The adopted banks of a hot restart keep
+  their sizes until they drained. `reply_l2_cache_v4` has 1 entry unless
+  `kernel_tc_reply_l2_cache` is on (13.6 MB less).
 - Adopted maps override `MaxEntries` with the preserved map's value
   (`kernelCollectionSpecWithReplacementMapCapacities`,
   `kernel_runtime_hotrestart_linux.go:1115-1143`).

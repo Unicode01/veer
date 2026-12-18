@@ -113,6 +113,11 @@ pub struct KernelRuntimeMapCountSnapshot {
     pub nat_entries_v6: i64,
     pub nat_peer_entries: i64,
     pub nat_shared_ports: i64,
+    /// Every entry of the active nat_ports maps: the exclusive ports and
+    /// the shared ones, whether a mapping still uses them or not (see
+    /// `kernel_nat_ports_crowded`).
+    pub nat_ports_map_entries_v4: i64,
+    pub nat_ports_map_entries_v6: i64,
 }
 
 impl KernelRuntimeMapCountSnapshot {
@@ -1229,15 +1234,21 @@ pub struct KernelNATFamilyCounts {
     pub mappings: i64,
     pub peers: i64,
     pub shared_ports: i64,
+    /// Every entry of the active bank's nat_ports map (not in Go).
+    pub active_ports: i64,
 }
 
-/// Go `countKernelNATFamily`.
+/// Go `countKernelNATFamily`: `ports` and `peers` hold the active bank's
+/// map first.
 pub fn count_kernel_nat_family<K: Pod, PK: Pod>(ports: &[Option<&Map>], peers: &[Option<&Map>]) -> Result<KernelNATFamilyCounts> {
     let mut out = KernelNATFamilyCounts::default();
-    for &m in ports {
+    for (bank, &m) in ports.iter().enumerate() {
         let counts = count_kernel_nat_port_modes::<K>(m)?;
         out.mappings += counts.exclusive;
         out.shared_ports += counts.shared;
+        if bank == 0 {
+            out.active_ports = counts.exclusive + counts.shared;
+        }
     }
     for &m in peers {
         let count = count_kernel_runtime_map_entries_exact::<PK, TcNATPeerValue>(m)?;
@@ -1263,6 +1274,8 @@ pub fn count_kernel_runtime_nat_entry_details(refs: &KernelRuntimeMapRefs<'_>, c
     counts.nat_entries_v6 = v6.mappings;
     counts.nat_peer_entries = v4.peers + v6.peers;
     counts.nat_shared_ports = v4.shared_ports + v6.shared_ports;
+    counts.nat_ports_map_entries_v4 = v4.active_ports;
+    counts.nat_ports_map_entries_v6 = v6.active_ports;
     if refs.has_nat() {
         counts.nat_entries = v4.mappings + v6.mappings;
     }
@@ -1507,6 +1520,8 @@ pub fn count_tc_kernel_runtime_map_entry_details(
         counts.nat_entries_v6 = 0;
         counts.nat_peer_entries = 0;
         counts.nat_shared_ports = 0;
+        counts.nat_ports_map_entries_v4 = 0;
+        counts.nat_ports_map_entries_v6 = 0;
     }
 
     if exact {

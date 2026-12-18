@@ -1,11 +1,41 @@
 //! Differential test of the kernelcap capacity arithmetic against Go
 //! (tests/gocompat/kernelcap_fixture_test.go.txt generated the inputs and
-//! wrote tests/fixtures/kernelcap/results.jsonl). Every result must match.
+//! wrote tests/fixtures/kernelcap/results.jsonl). Every result must match,
+//! except the NAT capacities without a configured limit: they are half of
+//! the flow map's since 2026-12 (nat_map_limit_for_flows), where Go gave
+//! both the same size. `go_result` leaves those out or halves them, and the
+//! unit tests of capacity.rs cover them.
 
 use veer_sys::kernelcap::*;
 
 fn profile(v: &[i64]) -> AdaptiveMapProfile {
     AdaptiveMapProfile { total_memory_bytes: v[0] as u64, flows_base_limit: v[1], nat_base_limit: v[2], egress_nat_auto_floor: v[3] }
+}
+
+/// Go's result as this port has to give it, or None for a NAT capacity that
+/// no longer follows Go's formula.
+fn go_result(func: &str, i: &[i64], out: &str) -> Option<String> {
+    let fields = || out.split(' ').collect::<Vec<_>>();
+    match func {
+        "profile_for_total_memory" => {
+            let f = fields();
+            Some(format!("{} {} {} {}", f[0], f[1], f[2].parse::<i64>().unwrap() / 2, f[3]))
+        }
+        "profile_log_fields" => {
+            let nat = fields().into_iter().find_map(|f| f.strip_prefix("nat_base=")).unwrap();
+            Some(out.replace(&format!("nat_base={nat}"), &format!("nat_base={}", nat.parse::<i64>().unwrap() / 2)))
+        }
+        // The default profile's NAT base is half of Go's.
+        "profile_name" if out == "default" => None,
+        "effective_nat" if i[0] <= 0 => None,
+        "egress_nat_floors" if i[1] <= 0 && i[2] != 0 => None,
+        _ => Some(out.to_string()),
+    }
+}
+
+/// A `desired` result whose NAT capacity is not a configured limit alone.
+fn nat_capacity_is_adaptive(i: &[i64]) -> bool {
+    i[6] != 0 && (i[2] <= 0 || i[8] != 0)
 }
 
 fn eval(func: &str, i: &[i64]) -> String {
@@ -26,7 +56,7 @@ fn eval(func: &str, i: &[i64]) -> String {
         "effective_rules" => effective_rules_map_limit(i[0], i[1]).to_string(),
         "rules_reason" => rules_capacity_reason(i[0], i[1]),
         "effective_flows" => effective_flows_map_limit(i[0], i[1], profile(&i[3..])).to_string(),
-        "effective_nat" => effective_nat_map_limit(i[0], i[1], profile(&i[3..])).to_string(),
+        "effective_nat" => effective_nat_map_limit(i[0], FLOWS_MAP_BASE_LIMIT, i[1], profile(&i[3..])).to_string(),
         "adaptive_limit" => adaptive_map_limit(i[0], i[1], i[2]).to_string(),
         "adaptive_limit_live" => adaptive_map_limit_for_live_entries(i[0], i[1], i[2]).to_string(),
         "requested_for_usage" => requested_entries_for_target_usage(i[0], i[1], i[2]).to_string(),
@@ -54,13 +84,18 @@ fn kernelcap_capacity_matches_go() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         let func = v["fn"].as_str().unwrap();
         let input: Vec<i64> = serde_json::from_value(v["in"].clone()).unwrap();
-        let want = v["out"].as_str().unwrap();
-        let got = eval(func, &input);
+        let Some(mut want) = go_result(func, &input, v["out"].as_str().unwrap()) else { continue };
+        let mut got = eval(func, &input);
+        if func == "desired" && nat_capacity_is_adaptive(&input) {
+            for side in [&mut want, &mut got] {
+                side.truncate(side.rfind(' ').unwrap());
+            }
+        }
         if got != want {
             failures.push(format!("{func}{input:?}: go {want:?} rust {got:?}"));
         }
         count += 1;
     }
-    assert!(count > 10_000, "only {count} fixture lines");
+    assert!(count > 9_000, "only {count} fixture lines");
     assert!(failures.is_empty(), "{} of {count} differ:\n{}", failures.len(), failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }

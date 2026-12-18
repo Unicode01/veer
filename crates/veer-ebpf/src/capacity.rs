@@ -31,9 +31,9 @@ impl MapCapacities {
     pub const SMOKE: MapCapacities = MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
     /// The daemon on a host under 2 GiB (profile "small"), fewer than 16k
     /// rules, no live flows.
-    pub const SMALL: MapCapacities = MapCapacities { rules: 16384, flows: 65536, nat_ports: 65536, ipv6: true };
+    pub const SMALL: MapCapacities = MapCapacities { rules: 16384, flows: 65536, nat_ports: 32768, ipv6: true };
     /// The daemon's "large" profile (8 GiB and more).
-    pub const DEFAULT: MapCapacities = MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144, ipv6: true };
+    pub const DEFAULT: MapCapacities = MapCapacities { rules: 16384, flows: 262144, nat_ports: 131072, ipv6: true };
 
     pub fn named(name: &str) -> Option<MapCapacities> {
         match name {

@@ -1,6 +1,10 @@
 //! Port of internal/kernelcap/capacity.go and capacity_linux.go: the sizes
 //! of the kernel dataplane's maps, fixed by config or adapted to the rules,
 //! the live entries and the host's memory.
+//!
+//! Not as in Go: without a configured limit the NAT maps hold half as many
+//! entries as the flow map ([`nat_map_limit_for_flows`]); Go gave both the
+//! same size.
 
 use anyhow::{anyhow, Result};
 
@@ -9,9 +13,14 @@ pub const RULES_MAP_ADAPTIVE_MAX_LIMIT: i64 = 262144;
 pub const FLOWS_MAP_BASE_LIMIT: i64 = 262144;
 pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
 pub const FLOWS_MAP_PER_ENTRY_FACTOR: i64 = 4;
-pub const NAT_MAP_BASE_LIMIT: i64 = 262144;
+/// Every NAT mapping, an exclusive NAT port as well as one on a shared port,
+/// belongs to one flow, which has two entries in the flow map: the front
+/// entry and the reply entry (a full-cone mapping has the same two, for any
+/// number of remotes). So NAT maps of half the flow map's size hold a
+/// mapping for every flow the flow map has room for.
+pub const FLOW_ENTRIES_PER_NAT_MAPPING: i64 = 2;
+pub const NAT_MAP_BASE_LIMIT: i64 = FLOWS_MAP_BASE_LIMIT / FLOW_ENTRIES_PER_NAT_MAPPING;
 pub const NAT_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
-pub const NAT_MAP_PER_ENTRY_FACTOR: i64 = 4;
 pub const EGRESS_NAT_AUTO_MAP_FLOOR: i64 = 262144;
 pub const ADAPTIVE_MAP_TARGET_USAGE_PCT: i64 = 75;
 
@@ -51,7 +60,7 @@ pub fn adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> Adaptiv
     };
     if let Some(base) = base {
         profile.flows_base_limit = base;
-        profile.nat_base_limit = base;
+        profile.nat_base_limit = base / FLOW_ENTRIES_PER_NAT_MAPPING;
         profile.egress_nat_auto_floor = base;
     }
     profile
@@ -123,8 +132,9 @@ pub fn normalize_nat_map_limit(limit: i64) -> i64 {
     limit.max(0)
 }
 
-/// Go `EgressNATAutoMapFloors`: with egress NAT on, unset flow and NAT
-/// limits start at the profile's floor.
+/// Go `EgressNATAutoMapFloors`: with egress NAT on, an unset flow limit
+/// starts at the profile's floor and an unset NAT limit at what that flow
+/// limit needs, at most the floor.
 pub fn egress_nat_auto_map_floors(flows_configured_limit: i64, nat_configured_limit: i64, enabled: bool, profile: AdaptiveMapProfile) -> (i64, i64) {
     let profile = normalize_adaptive_map_profile(profile);
     let mut flows = normalize_flows_map_limit(flows_configured_limit);
@@ -136,9 +146,16 @@ pub fn egress_nat_auto_map_floors(flows_configured_limit: i64, nat_configured_li
         flows = profile.egress_nat_auto_floor;
     }
     if nat == 0 {
-        nat = profile.egress_nat_auto_floor;
+        nat = nat_map_limit_for_flows(flows).min(profile.egress_nat_auto_floor);
     }
     (flows, nat)
+}
+
+/// The NAT entries that the flows of a map of `flows_limit` entries can
+/// need ([`FLOW_ENTRIES_PER_NAT_MAPPING`]). At least two, because a map of
+/// one entry is the placeholder of an engine without NAT.
+pub fn nat_map_limit_for_flows(flows_limit: i64) -> i64 {
+    (flows_limit / FLOW_ENTRIES_PER_NAT_MAPPING).max(OLD_BANK_PLACEHOLDER_ENTRIES + 1)
 }
 
 pub fn effective_rules_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
@@ -160,15 +177,17 @@ pub fn effective_flows_map_limit(configured_limit: i64, requested_entries: i64, 
     adaptive_map_limit(target, base, FLOWS_MAP_ADAPTIVE_MAX_LIMIT)
 }
 
-pub fn effective_nat_map_limit(configured_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
-    let profile = normalize_adaptive_map_profile(profile);
+/// Go `EffectiveNATMapLimit`: the configured limit, else half of
+/// `flows_limit`, the flow map's capacity. A flow limit configured far
+/// above the size this host's flow map picks by itself does not raise the
+/// NAT maps beyond that size, which is what they had before they followed
+/// the flow map; from there they grow with their live entries.
+pub fn effective_nat_map_limit(configured_limit: i64, flows_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
     let configured_limit = normalize_nat_map_limit(configured_limit);
     if configured_limit > 0 {
         return configured_limit;
     }
-    let base = profile.nat_base_limit;
-    let target = scale_requested_entries(requested_entries, NAT_MAP_PER_ENTRY_FACTOR, NAT_MAP_ADAPTIVE_MAX_LIMIT).max(base);
-    adaptive_map_limit(target, base, NAT_MAP_ADAPTIVE_MAX_LIMIT)
+    nat_map_limit_for_flows(flows_limit).min(effective_flows_map_limit(0, requested_entries, profile))
 }
 
 /// Go `AdaptiveMapLimit`: `base` doubled until it holds `requested_entries`,
@@ -350,9 +369,11 @@ pub fn desired_map_capacities_with_occupancy(
         capacities.flows = capacities.flows.max(adaptive_map_limit_for_live_entries(counts.flows_entries, profile.flows_base_limit, FLOWS_MAP_ADAPTIVE_MAX_LIMIT));
     }
     if include_nat {
-        capacities.nat_ports = effective_nat_map_limit(nat_configured_limit, requested_entries, profile);
+        capacities.nat_ports = effective_nat_map_limit(nat_configured_limit, capacities.flows, requested_entries, profile);
         if adaptive_nat {
-            capacities.nat_ports = capacities.nat_ports.max(adaptive_map_limit_for_live_entries(counts.nat_entries, profile.nat_base_limit, NAT_MAP_ADAPTIVE_MAX_LIMIT));
+            // More than the flow map's flows need is never of use.
+            let live = adaptive_map_limit_for_live_entries(counts.nat_entries, profile.nat_base_limit, NAT_MAP_ADAPTIVE_MAX_LIMIT);
+            capacities.nat_ports = capacities.nat_ports.max(live.min(nat_map_limit_for_flows(capacities.flows)));
         }
     }
     capacities
@@ -485,8 +506,43 @@ mod tests {
         assert_eq!(format_adaptive_map_total_memory(512), "512B");
         assert_eq!(
             adaptive_map_profile_log_fields(&small),
-            "map_profile=small mem=1.0GiB flows_base=65536 nat_base=65536 egress_nat_floor=65536"
+            "map_profile=small mem=1.0GiB flows_base=65536 nat_base=32768 egress_nat_floor=65536"
         );
+    }
+
+    /// Without a configured limit the NAT maps hold a mapping for every flow
+    /// the flow map has room for, and never more entries than before they
+    /// followed the flow map (its size at the same rules and memory).
+    #[test]
+    fn nat_maps_take_half_of_the_flow_map() {
+        let desired = |flows_limit: i64, nat_limit: i64, rules: i64, flows: i64, nat: i64, egress_nat: bool, memory: u64| {
+            let profile = adaptive_map_profile_for_total_memory(memory);
+            let (flows_cfg, nat_cfg) = egress_nat_auto_map_floors(flows_limit, nat_limit, egress_nat, profile);
+            let counts = CountSnapshot { flows_entries: flows, nat_entries: nat };
+            let c = desired_map_capacities_with_occupancy(0, flows_cfg, nat_cfg, rules, counts, true, flows_limit == 0, nat_limit == 0, true, profile);
+            (c.flows, c.nat_ports)
+        };
+        for egress_nat in [false, true] {
+            for (memory, flows) in [(1u64 << 30, 65536), (4 << 30, 131072), (16 << 30, 262144), (0, 262144)] {
+                assert_eq!(desired(0, 0, 10, 0, 0, egress_nat, memory), (flows, flows / 2), "{memory} {egress_nat}");
+                // A configured NAT limit stays as it is, whatever the load.
+                assert_eq!(desired(0, 1000, 10, 100, 900, egress_nat, memory), (flows, 1000));
+                // A smaller flow map needs fewer NAT entries; a much larger
+                // one starts with the NAT maps it had and grows them live.
+                assert_eq!(desired(1000, 0, 10, 0, 0, egress_nat, memory), (1000, 500));
+                assert_eq!(desired(1 << 20, 0, 10, 0, 0, egress_nat, memory), (1 << 20, flows));
+                assert_eq!(desired(1 << 20, 0, 10, 800_000, 400_000, egress_nat, memory), (1 << 20, 1 << 19));
+            }
+            // Live flows grow both, each NAT mapping with two flow entries.
+            assert_eq!(desired(0, 0, 10, 196_000, 98_000, egress_nat, 16 << 30), (262144, 131072));
+            assert_eq!(desired(0, 0, 10, 200_000, 100_000, egress_nat, 16 << 30), (524288, 262144));
+            assert_eq!(desired(0, 0, 10, 1 << 20, 1 << 19, egress_nat, 16 << 30), (1 << 20, 1 << 19));
+            // Flows without NAT leave the NAT maps at what flows can need.
+            assert_eq!(desired(262144, 0, 10, 250_000, 120_000, egress_nat, 16 << 30), (262144, 131072));
+            assert_eq!(desired(2, 0, 1, 0, 0, egress_nat, 0), (2, 2), "never the placeholder");
+        }
+        // Many rules size the flow map, and the NAT maps with it.
+        assert_eq!(desired(0, 0, 100_000, 0, 0, false, 4 << 30), (524288, 262144));
     }
 
     #[test]
@@ -515,6 +571,7 @@ mod tests {
         );
         assert_eq!(set_collection_map_capacity(&mut spec, "rules", 1 << 33, true, "").unwrap_err().to_string(), "kernel map capacity 8589934592 exceeds uint32 limit");
         assert_eq!(egress_nat_auto_map_floors(0, 5, true, adaptive_map_profile_for_total_memory(1 << 30)), (65536, 5));
+        assert_eq!(egress_nat_auto_map_floors(0, 0, true, adaptive_map_profile_for_total_memory(1 << 30)), (65536, 32768));
         assert_eq!(rules_capacity_reason(10, 20), "kernel rules map capacity 10 is lower than requested entries 20");
         assert!(map_reusable_with_capacity(Some(100), 100) && !map_reusable_with_capacity(None, 0));
     }
@@ -553,17 +610,17 @@ mod tests {
         // one entry, the IPv4 maps keep their sizes.
         let mut spec = dual_stack_spec();
         let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, false, false, false, profile, &names).unwrap();
-        assert_eq!(c, MapCapacities { rules: 16384, flows: 262144, nat_ports: 262144, ipv6: false });
+        assert_eq!(c, MapCapacities { rules: 16384, flows: 262144, nat_ports: 131072, ipv6: false });
         for name in V6_MAPS {
             assert_eq!(spec[name], 1, "{name}");
         }
-        assert_eq!((spec["rules_v4"], spec["flows_v4"], spec["nat_ports_v4"], spec["nat_peers_v4"]), (16384, 262144, 262144, 262144));
+        assert_eq!((spec["rules_v4"], spec["flows_v4"], spec["nat_ports_v4"], spec["nat_peers_v4"]), (16384, 262144, 131072, 131072));
         assert_eq!(spec["flows_old_v6"], 1);
         // Wanted (an IPv6 rule, or the setting on): sized like IPv4.
         let mut spec = dual_stack_spec();
         let c = apply_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 10, counts, true, false, false, true, profile, &names).unwrap();
         assert!(c.ipv6);
-        assert_eq!((spec["rules_v6"], spec["flows_v6"], spec["nat_ports_v6"], spec["nat_peers_v6"]), (16384, 262144, 262144, 262144));
+        assert_eq!((spec["rules_v6"], spec["flows_v6"], spec["nat_ports_v6"], spec["nat_peers_v6"]), (16384, 262144, 131072, 131072));
         assert_eq!(spec["flows_old_v6"], 1, "the old bank stays a placeholder");
         // The NAT maps follow include_nat as before, IPv6 wanted or not.
         for ipv6 in [false, true] {

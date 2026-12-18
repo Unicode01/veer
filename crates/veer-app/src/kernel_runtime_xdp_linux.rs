@@ -540,17 +540,17 @@ impl XdpKernelRuleRuntime {
             st.observability.record_maintain(&started_at, GoTime::since(&started_at), &metrics, Some(&err));
             return Err(err);
         }
-        let mut pressure_active = st.pressure_state.active;
+        let mut scan_all = st.pressure_state.wants_full_maintenance();
         if st.tcp_idle_timeout.auto() {
             let pressure = st.refresh_pressure_locked(&started_at);
             let previous_timeout = st.tcp_idle_timeout.clone();
             if st.tcp_idle_timeout.observe_flow_usage(pressure.flows_entries, pressure.flows_capacity) {
                 log_kernel_tcp_idle_timeout_transition(KERNEL_ENGINE_XDP, &previous_timeout, &st.tcp_idle_timeout);
             }
-            pressure_active = pressure.active;
+            scan_all = pressure.wants_full_maintenance();
         }
         let tcp_idle_timeout_ns = st.tcp_idle_timeout.effective_timeout_ns();
-        let run_full = st.maintenance_state.should_run_full(pressure_active);
+        let run_full = st.maintenance_state.should_run_full(scan_all);
         let source = st.coll.clone();
         let map_snapshot = match snapshot_kernel_runtime_maps(source.as_deref(), run_full, false) {
             Ok(snapshot) => snapshot,
@@ -702,7 +702,7 @@ impl XdpKernelRuleRuntime {
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
         if run_full {
-            st.maintenance_state.observe_full(pressure_active, full_success, drift_detected);
+            st.maintenance_state.observe_full(scan_all, full_success, drift_detected);
         }
         st.invalidate_runtime_map_count_cache_locked();
         st.invalidate_pressure_state_locked();

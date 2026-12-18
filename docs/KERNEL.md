@@ -156,7 +156,7 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 
 ### IPv6 map 按需建立
 
-`kernel_ipv6_maps` 关闭（默认）时，TC、XDP 引擎各自决定：引擎没有 IPv6 规则期间，`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6` 只建 1 项（与 old bank 的占位 map 相同，均为 hash map，IPv6 程序不挂载），周期维护（flow/NAT 清理、计数、占用同步、压力和孤儿清理）跳过这些占位 map，IPv4 bank 拿到全部维护预算。NAT 的 IPv6 map 和以前一样只在需要 NAT map 时才按容量建。设为 `true` 时 IPv6 map 始终按容量建好。实测（内核 6.12、3.9 GB 内存、flow/NAT 各 131072 项、TC 引擎带出口 NAT）：四张 IPv6 map 按容量建好时占 69.6 MB 内核内存（全部 map 合计 149.8 MB），占位时合计 7 KB（全部 map 合计 80.2 MB）。
+`kernel_ipv6_maps` 关闭（默认）时，TC、XDP 引擎各自决定：引擎没有 IPv6 规则期间，`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6` 只建 1 项（与 old bank 的占位 map 相同，均为 hash map，IPv6 程序不挂载），周期维护（flow/NAT 清理、计数、占用同步、压力和孤儿清理）跳过这些占位 map，IPv4 bank 拿到全部维护预算。NAT 的 IPv6 map 和以前一样只在需要 NAT map 时才按容量建。设为 `true` 时 IPv6 map 始终按容量建好。实测（内核 6.12、3.9 GB 内存、flow/NAT 各 131072 项、TC 引擎带出口 NAT；自适应的 NAT map 后来改为 flow map 的一半，两个数字都相应更小）：四张 IPv6 map 按容量建好时占 69.6 MB 内核内存（全部 map 合计 149.8 MB），占位时合计 7 KB（全部 map 合计 80.2 MB）。
 
 第一条 IPv6 规则到来时，引擎不在原地写入占位 map，而是重建一次（与 map 扩容同一条路径），日志和运行时视图的 `last_reconcile_mode` 为 `rebuild`，之后引擎的 `ipv6_maps` 为 `true`：
 
