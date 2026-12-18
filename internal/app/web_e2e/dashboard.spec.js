@@ -2770,6 +2770,62 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel-old-kernel.png') });
 });
 
+test('diagnostics keeps the detail buttons at the bottom right of their cards', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const runtime = {
+    available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, kernel_tc_flow_cache: true,
+    active_rule_count: 2, active_range_count: 0, kernel_map_profile: 'medium', engines: [],
+    kernel_capabilities: { os: 'linux', arch: 'amd64', kernel_release: '6.12.0-1-amd64', tc: { available: true }, tcx_attach: { available: true } }
+  };
+  const memory = {
+    kernel_release: '6.12.0-1-amd64', accuracy: 'usage', total_bytes: 63000000, map_count: 1, map_bytes: 62200000, program_count: 40,
+    program_bytes: 800000, program_translated_bytes: 500000, program_jited_bytes: 300000, scanned_fds: 180,
+    maps: [{ name: 'flows_v4', id: 1, type: 'Hash', key_size: 20, value_size: 104, max_entries: 131072, bytes: 62200000, owner: 'tc' }],
+    cpu: { bpf_stats_enabled: false }
+  };
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: memory }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const cards = page.locator('#kernelRuntimeSummary .kernel-runtime-card');
+  const triggers = ['.kernel-runtime-status-trigger', '.kernel-memory-trigger'];
+
+  // Distances from each button to the content edge of its own card.
+  const corner = (index) => cards.nth(index).evaluate((card, selector) => {
+    const button = card.querySelector(selector).getBoundingClientRect();
+    const box = card.getBoundingClientRect();
+    const style = getComputedStyle(card);
+    return {
+      right: box.right - parseFloat(style.paddingRight) - button.right,
+      bottom: box.bottom - parseFloat(style.paddingBottom) - button.bottom,
+      top: box.top,
+      line: button.bottom
+    };
+  }, triggers[index]);
+  const widths = testInfo.project.name.startsWith('desktop') ? [1440, 1080, 1000, 700] : [375];
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 1000 });
+    // No CPU line and a short card, then a status card that is the taller one: the line stays shared.
+    for (const order of [['tc'], ['tc', 'xdp', 'userspace']]) {
+      runtime.configured_order = order;
+      await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+      await expect(cards.nth(0).locator(triggers[0])).toBeVisible();
+      await expect(cards.nth(1).locator(triggers[1])).toBeVisible();
+      const [status, kernelMemory] = [await corner(0), await corner(1)];
+      for (const at of [status, kernelMemory]) {
+        expect(Math.abs(at.right), `right edge at ${width}px`).toBeLessThanOrEqual(1);
+        expect(Math.abs(at.bottom), `bottom edge at ${width}px`).toBeLessThanOrEqual(1);
+      }
+      if (width >= 680) {
+        expect(Math.abs(status.top - kernelMemory.top), `one row at ${width}px`).toBeLessThanOrEqual(1);
+        expect(Math.abs(status.line - kernelMemory.line), `one line at ${width}px`).toBeLessThanOrEqual(1);
+      }
+    }
+    await expectNoPageOverflow(page);
+    await page.locator('#kernelRuntimeSummary').screenshot({ path: testInfo.outputPath(`detail-buttons-${width}.png`) });
+  }
+});
+
 test('diagnostics counts the traffic steered to a plugin exit', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const zh = testInfo.project.name.startsWith('desktop');

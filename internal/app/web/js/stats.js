@@ -807,7 +807,8 @@
     return list;
   }
 
-  function kernelRuntimeSummaryCard(labelKey, value, subtext) {
+  // trigger, the card's detail button, goes into a foot that stays at the card's bottom right.
+  function kernelRuntimeSummaryCard(labelKey, value, subtext, trigger) {
     const card = app.createNode('article', { className: 'kernel-runtime-card' });
     card.appendChild(app.createNode('div', {
       className: 'kernel-runtime-label',
@@ -823,6 +824,7 @@
       app.appendNodeContent(subNode, subtext);
       card.appendChild(subNode);
     }
+    if (trigger) card.appendChild(app.createNode('div', { className: 'kernel-runtime-card-foot', children: [trigger] }));
     return card;
   }
 
@@ -1622,9 +1624,8 @@
     return sections;
   }
 
-  function kernelMemorySummaryNode(memory) {
+  function kernelMemoryDetailsNode(memory) {
     if (!memory || !(Number(memory.total_bytes || 0) > 0)) return null;
-    const footprint = memory.accuracy === 'footprint';
     const button = app.createNode('button', {
       className: 'kernel-runtime-detail-trigger kernel-memory-trigger',
       text: app.t('kernel.memory.details'),
@@ -1637,6 +1638,12 @@
         app.createNode('div', { className: 'popover-sections', children: kernelMemoryPanelSections(current) })
       ];
     }, app.t('kernel.memory.title'));
+    return button;
+  }
+
+  function kernelMemorySummaryNode(memory) {
+    if (!memory || !(Number(memory.total_bytes || 0) > 0)) return null;
+    const footprint = memory.accuracy === 'footprint';
     return kernelRuntimeSummaryInline([
       app.createNode('span', { className: 'kernel-memory-total', text: app.t('kernel.memory.summary', { total: app.formatBytes(memory.total_bytes || 0) }) }),
       footprint
@@ -1645,8 +1652,7 @@
       app.createNode('span', {
         className: 'stat-muted kernel-memory-split',
         text: app.t('kernel.memory.split', { maps: app.formatBytes(memory.map_bytes || 0), programs: app.formatBytes(memory.program_bytes || 0) })
-      }),
-      button
+      })
     ].filter(Boolean));
   }
 
@@ -1962,9 +1968,9 @@
               app.createNode('span', { className: 'kernel-runtime-sub-label', text: app.t('kernel.summary.capabilities') }),
               app.createNode('span', { className: 'kernel-runtime-capabilities', text: capabilitySummary })
             ])
-          : null,
-        statusDetails ? kernelRuntimeSummaryInline([statusDetails]) : null
-      ].filter(Boolean)
+          : null
+      ].filter(Boolean),
+      statusDetails
     ));
     summaryFragment.appendChild(kernelRuntimeSummaryCard(
       'kernel.summary.activeKernel',
@@ -1982,7 +1988,8 @@
         ]),
         kernelMemorySummaryNode(kernelMemoryState().data),
         kernelCpuSummaryNode(kernelMemoryState().data, kernelMemoryState().cpuRate)
-      ].filter(Boolean)
+      ].filter(Boolean),
+      kernelMemoryDetailsNode(kernelMemoryState().data)
     ));
     summaryFragment.appendChild(kernelRuntimeSummaryCard(
       'kernel.summary.pressure',

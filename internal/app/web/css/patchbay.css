@@ -294,7 +294,8 @@
 /* Label and value on one line; a long value (the capability summary) wraps under itself, not under the label. */
 .kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-sub-label) { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 2px 10px; }
 .kernel-runtime-engine-order { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-.kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-status-trigger) { margin-top: 4px; }
+/* The cards of a row are equally tall, so the detail buttons share one line at their bottom right. */
+.kernel-runtime-card-foot { display: flex; justify-content: flex-end; margin-top: auto; }
 @media (max-width: 479px) {
     .kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-sub-label) { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
@@ -305,7 +306,7 @@
 }
 @media (max-width: 679px) {
     .kernel-runtime-summary { grid-template-columns: minmax(0, 1fr); }
-    .kernel-runtime-card { padding-left: 0; border-left: 0; }
+    .kernel-runtime-card { padding-inline: 0; border-left: 0; }
     .kernel-runtime-card + .kernel-runtime-card { border-top: 1px solid var(--line); }
 }
 @media (max-width: 679px) {

@@ -787,6 +787,29 @@ test('the kernel assignments card shows kernel memory and marks an estimate', ()
   assert.ok(!text.includes('kernel.memory') && !text.includes('kernel.cpu'), text);
 });
 
+test('the status and kernel assignments cards end in a foot that holds the detail button', () => {
+  const { app } = createHarness();
+  const triggerOf = (card) => {
+    const foot = card.childNodes[card.childNodes.length - 1];
+    assert.equal(foot.className, 'kernel-runtime-card-foot');
+    assert.equal(new Set(foot.childNodes).size, 1);
+    return String(foot.childNodes[0].className);
+  };
+  app.state.kernelRuntime.data = Object.assign(baseRuntimeData(), { kernel_capabilities: { tc: { available: true } } });
+  app.applyKernelMemory(kernelMemoryData());
+  app.renderKernelRuntime();
+  const cards = app.el.kernelRuntimeSummary.childNodes;
+  assert.ok(triggerOf(cards[0]).includes('kernel-runtime-status-trigger'));
+  assert.ok(triggerOf(cards[1]).includes('kernel-memory-trigger'));
+  const feet = () => collectNodes(app.el.kernelRuntimeSummary, (node) => node.className === 'kernel-runtime-card-foot').length;
+  assert.equal(feet(), 2, 'cards without a detail button have no foot');
+
+  // Without memory data there is no button, so no empty foot either.
+  app.applyKernelMemory({});
+  app.renderKernelRuntime();
+  assert.equal(feet(), 1);
+});
+
 test('the memory panel lists the largest maps and folds the rest', () => {
   const { app } = createHarness();
   app.popoverSection = (opts) => makeNode('section', { className: opts.className, text: opts.title + (opts.summary ? ' ' + opts.summary : ''), children: opts.children, attrs: opts.open ? { open: true } : {} });
