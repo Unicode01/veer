@@ -8,7 +8,7 @@ pub mod capacity;
 mod xdp_native;
 
 #[cfg(target_os = "linux")]
-mod bpf;
+pub mod bpf;
 pub mod btf;
 #[cfg(target_os = "linux")]
 mod detect;

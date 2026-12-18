@@ -25,7 +25,7 @@
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/ and qos/, for pppoe also wan_core/ and pppoe_client/, each
 # plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are kept),
-# QOS_WAN (ipoe), QOS_PARTS (base sqm fair path rate state idle),
+# QOS_WAN (ipoe), QOS_PARTS (base sqm fair up path rate state idle),
 # QOS_LOAD_SECS (40) and QOS_LOAD_STREAMS (16): how long and with how many
 # TCP streams the line is loaded in the base and sqm parts. (With 8 streams
 # for 20 s TCP has not filled the download queue yet: the unshaped line
@@ -36,7 +36,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-sqm}
-PARTS=${QOS_PARTS:-base sqm fair path rate state idle}
+PARTS=${QOS_PARTS:-base sqm fair up path rate state idle}
 WAN=${QOS_WAN:-ipoe}
 SECS=${QOS_LOAD_SECS:-40}
 STREAMS=${QOS_LOAD_STREAMS:-16}
@@ -495,7 +495,7 @@ if has sqm; then
 	check "tc: wan0 kind and rate (bytes/s)" "$(tcq wan0 "q['kind']")/$(tcq wan0 "q['options']['bandwidth']")" "cake/$((SET_UP * 125))"
 	check "tc: br-lan kind and rate (bytes/s)" "$(tcq br-lan "q['kind']")/$(tcq br-lan "q['options']['bandwidth']")" "cake/$((SET_DOWN * 125))"
 	t=$(tc qdisc show dev wan0 root)
-	contains "tc: wan0 flows" "$t" "triple-isolate"
+	contains "tc: wan0 flows" "$t" "dual-srchost"
 	contains "tc: wan0 diffserv" "$t" "diffserv3"
 	contains "tc: wan0 overhead" "$t" "overhead $OVERHEAD_UP "
 	contains "tc: wan0 mpu" "$t" "mpu 84"
@@ -544,6 +544,38 @@ if has fair; then
 	b=$(py "round(d['end']['sum_received']['bits_per_second'] / 1000)" <"$OUT/fair-cl2.json")
 	echo "  1 stream: ${a:-?} kbit/s, 8 streams: ${b:-?} kbit/s"
 	between "the client with 1 stream gets about half (percent)" $((${a:-0} * 100 / (${a:-0} + ${b:-0} + 1))) 40 60
+fi
+
+if has up; then
+	echo "--- up: one client with 1 stream, the other with 8, both uploading"
+	# The share of the client with 1 stream, in percent of both.
+	up_share() { # name for the logs
+		ip netns exec cli iperf3 -c 8.8.8.8 -p 5201 -t 15 -P 1 -J >"$OUT/$1-cli.json" 2>&1 &
+		f1=$!
+		ip netns exec cl2 iperf3 -c 8.8.8.8 -p 5202 -t 15 -P 8 -J >"$OUT/$1-cl2.json" 2>&1 &
+		f2=$!
+		wait $f1
+		wait $f2
+		a=$(py "round(d['end']['sum_received']['bits_per_second'] / 1000)" <"$OUT/$1-cli.json")
+		b=$(py "round(d['end']['sum_received']['bits_per_second'] / 1000)" <"$OUT/$1-cl2.json")
+		echo "  1 stream: ${a:-?} kbit/s, 8 streams: ${b:-?} kbit/s" >&2
+		echo $((${a:-0} * 100 / (${a:-0} + ${b:-0} + 1)))
+	}
+	check "settings" "$(qos_on $SET_UP 0)" 200
+	wait_if wan0 active >/dev/null
+	cake=$(tcq wan0 "q['handle']")
+	contains "tc: the upload's cake has the classifier" "$(tc filter show dev wan0 parent "$cake")" veer_lan_sender
+	check "tc: hosts by source address" "$(tcq wan0 "q['options']['flowmode']")" dual-srchost
+	between "the client with 1 stream gets about half (percent)" "$(up_share up)" 40 60
+	# The same cake without the classifier knows only flows.
+	tc filter del dev wan0 parent "$cake" prio 1
+	sleep 0.5
+	between "without the classifier it gets about a ninth (percent)" "$(up_share up-flows)" 5 25
+	check "daemon log: the marks went on, then off" "$(grep -c 'carry a mark for their LAN sender, for' "$OUT/veer.log")/$(grep -c 'no longer carry a mark' "$OUT/veer.log")" 1/1
+	check "settings off" "$(qos_off)" 200
+	check "settings" "$(qos_on $SET_UP $SET_DOWN)" 200
+	wait_if wan0 active >/dev/null
+	contains "tc: the classifier is back" "$(tc filter show dev wan0 parent "$(tcq wan0 "q['handle']")")" veer_lan_sender
 fi
 
 if has path; then

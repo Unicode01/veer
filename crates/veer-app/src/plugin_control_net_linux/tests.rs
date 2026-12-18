@@ -1030,6 +1030,58 @@ fn root_qdisc_cake_create_change_delete_matches_tc() {
     });
 }
 
+/// `veer_nat`: the classifier comes and goes with the option and stays
+/// through a change in place; a failure to attach it leaves the root as it
+/// was.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_veer_nat_puts_a_classifier_on_the_cake() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qdd0", "qdd1");
+        let admin = LinuxPluginControlNetAdmin::default();
+        if !cake_available(&admin, "qdd0") {
+            return;
+        }
+        let filters = |parent: &str| {
+            let out = Command::new("tc").args(["filter", "show", "dev", "qdd0", "parent", parent]).output().expect("run tc");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let request = |base_rate: u64, nat: bool, veer_nat: bool| crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest {
+            veer_nat,
+            ..cake_request("qdd0", CakeOptions { base_rate, nat, ..Default::default() })
+        };
+        let handle = tcq::handle_string(qdisc_root_of(&admin, "qdd0").handle);
+        assert!(!qdisc_root_of(&admin, "qdd0").veer_nat && filters(&handle).trim().is_empty());
+        for (rate, veer_nat) in [(1_000_000, true), (2_000_000, true), (3_000_000, false), (4_000_000, true)] {
+            admin.qdisc_replace(&request(rate, false, veer_nat)).unwrap();
+            let root = qdisc_root_of(&admin, "qdd0");
+            assert_eq!((root.cake.unwrap().base_rate, root.veer_nat), (rate, veer_nat), "{root:?}");
+            assert_eq!(tcq::handle_string(root.handle), handle, "changed in place");
+            assert_eq!(filters(&handle).matches("handle 0x1 veer_lan_sender").count(), veer_nat as usize, "{}", filters(&handle));
+        }
+        // Deleted with its classifier; a new one starts without.
+        let root = qdisc_root_of(&admin, "qdd0");
+        assert!(admin.qdisc_delete("qdd0", root.handle).unwrap());
+        assert!(!qdisc_root_of(&admin, "qdd0").veer_nat);
+        admin.qdisc_replace(&request(5_000_000, true, false)).unwrap();
+        let root = qdisc_root_of(&admin, "qdd0");
+        assert!(!root.veer_nat);
+
+        // Another classifier where Veer's goes: refused, nothing changed.
+        let handle = tcq::handle_string(root.handle);
+        tc(&["filter", "add", "dev", "qdd0", "parent", &handle, "protocol", "all", "prio", "1", "matchall", "classid", &format!("{handle}1")]);
+        let err = format!("{:#}", admin.qdisc_replace(&request(6_000_000, false, true)).unwrap_err());
+        assert!(err.contains("cake veer_nat") && err.contains("classifier"), "{err}");
+        let after = qdisc_root_of(&admin, "qdd0");
+        assert_eq!((after.cake, after.veer_nat, after.handle), (root.cake, false, root.handle), "put back");
+    });
+}
+
 fn qdisc_test_host(interfaces: &[&str]) -> (std::sync::Arc<crate::plugin_control_runtime::PluginControlHost>, crate::db::test_support::TestDb) {
     let mut plugin = crate::model::LoadedPlugin::default();
     plugin.plugin_manifest_id = "probe".into();

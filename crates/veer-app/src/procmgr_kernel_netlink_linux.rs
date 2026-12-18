@@ -361,9 +361,9 @@ impl ProcessManager {
                         ended!("qdisc");
                     }
                     Some(update) => {
-                        // Only a root qdisc can matter (to a bridge); the
-                        // check reads no kernel state.
-                        if update.is_root() {
+                        // Only a root qdisc or a filter on a qdisc can
+                        // matter; the check reads no kernel state.
+                        if update.is_root() || update.is_filter() {
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || pm.handle_kernel_netlink_qdisc_event(update)).await;
                         }
@@ -395,11 +395,15 @@ impl ProcessManager {
 
     /// A qdisc event, not in Go: the bridge port mirror makes a whole pass
     /// when a root qdisc came or went on a bridge it knows (3.5 of
-    /// docs/plugins/qos/DESIGN.md). It blocks for that pass, never for a
+    /// docs/plugins/qos/DESIGN.md), and the LAN sender marks follow the
+    /// shapers that read them (5.2 there). It blocks for that, never for a
     /// reconcile.
     fn handle_kernel_netlink_qdisc_event(&self, update: QdiscUpdate) {
         if let Some(runtime) = self.kernel_runtime.as_deref() {
-            runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+            if update.is_root() {
+                runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+            }
+            runtime.note_shaper_classifiers();
         }
     }
 

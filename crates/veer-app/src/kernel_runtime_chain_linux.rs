@@ -697,6 +697,12 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    fn note_shaper_classifiers(&self) {
+        for item in &self.entries {
+            item.rt.note_shaper_classifiers();
+        }
+    }
+
     /// The engines' counts summed; None when no engine keeps terminals.
     fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
         let mut out: Option<BTreeMap<u32, u64>> = None;

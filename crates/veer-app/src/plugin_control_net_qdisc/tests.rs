@@ -20,13 +20,13 @@ fn object(text: &str) -> hv::Object {
 }
 
 fn parse(text: &str) -> std::result::Result<CakeOptions, String> {
-    parse_plugin_control_cake_options(Some(&object(text))).map_err(|err| format!("{err:#}"))
+    parse_plugin_control_cake_options(Some(&object(text))).map(|o| o.kernel).map_err(|err| format!("{err:#}"))
 }
 
 #[test]
 fn options_default_to_a_plain_cake() {
     let want = CakeOptions::default();
-    assert_eq!(parse_plugin_control_cake_options(None).unwrap(), want);
+    assert_eq!(parse_plugin_control_cake_options(None).unwrap(), PluginControlCakeOptions { kernel: want, veer_nat: false });
     assert_eq!(parse("{}").unwrap(), want);
     // null is "not given".
     assert_eq!(parse(r#"{"bandwidth_bps": null, "raw": null}"#).unwrap(), want);
@@ -123,6 +123,7 @@ fn options_refuse_unknown_names_and_wrong_types() {
         (r#"{"overhead": true}"#, "option overhead must be an integer"),
         (r#"{"nat": 1}"#, "option nat must be a boolean"),
         (r#"{"raw": "yes"}"#, "option raw must be a boolean"),
+        (r#"{"veer_nat": 1}"#, "option veer_nat must be a boolean"),
         (r#"{"diffserv": 3}"#, "option diffserv must be a string, one of diffserv3, diffserv4, diffserv8, besteffort, precedence"),
         (r#"{"diffserv": "diffserv5"}"#, r#"option diffserv must be one of diffserv3, diffserv4, diffserv8, besteffort, precedence, not "diffserv5""#),
         (
@@ -146,11 +147,11 @@ fn options_map_round_trips() {
         parse(r#"{"bandwidth_bps": 100000000, "overhead": -20, "flow_mode": "srchost", "nat": true, "rtt_us": 20000}"#).unwrap(),
         parse(r#"{"overhead": 0, "diffserv": "precedence", "ack_filter": "on", "link_layer": "atm", "memory_limit": 1048576}"#).unwrap(),
     ];
-    for o in cases {
-        let GoValue::Object(map) = plugin_control_cake_options_map(&o) else { panic!("not a map") };
+    for (o, veer_nat) in cases.into_iter().flat_map(|o| [(o, false), (o, true)]) {
+        let GoValue::Object(map) = plugin_control_cake_options_map(&o, veer_nat) else { panic!("not a map") };
         assert_eq!(map.len(), CAKE_OPTION_NAMES.len());
         let text = String::from_utf8(json::marshal(&GoValue::Object(map)).unwrap()).unwrap();
-        assert_eq!(parse(&text).unwrap(), o, "{text}");
+        assert_eq!(parse_plugin_control_cake_options(Some(&object(&text))).unwrap(), PluginControlCakeOptions { kernel: o, veer_nat }, "{text}");
     }
 }
 
@@ -296,6 +297,26 @@ fn replace_takes_over_a_default_root() {
     assert!(probe_leases(&db).is_empty());
     assert_eq!(call(&host, "net.qdisc.delete", r#"[{"interface": "eth0"}]"#).unwrap(), "false");
     assert_eq!(qdisc_calls(&admin), ["qdiscReplace:eth0:cake", "qdiscReplace:eth0:cake", "qdiscDelete:eth0:80010000"]);
+}
+
+/// `veer_nat` is off unless given, reported like the others, and only for
+/// the namespace Veer forwards in.
+#[test]
+fn replace_passes_veer_nat_to_the_kernel() {
+    let (admin, host, _db) = writer();
+    for (options, want) in [(r#"{"veer_nat": true}"#, true), ("{}", false)] {
+        let got = call(&host, "net.qdisc.replace", &format!(r#"[{{"interface": "eth0", "kind": "cake", "options": {options}}}]"#)).unwrap();
+        assert!(got.contains(&format!(r#""veer_nat":{want}"#)), "{got}");
+        assert_eq!(admin.qdisc_root("eth0").veer_nat, want);
+        let listed = call(&host, "net.qdisc.list", r#"[{"interface": "eth0"}]"#).unwrap();
+        assert!(listed.contains(&format!(r#""veer_nat":{want}"#)), "{listed}");
+    }
+    let calls = qdisc_calls(&admin).len();
+    assert_eq!(
+        call(&host, "net.qdisc.replace", r#"[{"namespace": "veer-x", "interface": "eth0", "kind": "cake", "options": {"veer_nat": true}}]"#).unwrap_err(),
+        "net.qdisc.replace: option veer_nat works only in the host namespace, where Veer forwards"
+    );
+    assert_eq!(qdisc_calls(&admin).len(), calls);
 }
 
 /// A root set outside the plugin is refused and left alone; delete leaves

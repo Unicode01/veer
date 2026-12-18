@@ -25,6 +25,9 @@ struct World {
     lan_core: bool,
     /// The kernel has no sch_cake.
     no_cake: bool,
+    /// The host knows cake's `veer_nat`; the kernel cannot do it.
+    veer_nat: bool,
+    no_classifier: bool,
     engine_order: Vec<&'static str>,
 }
 
@@ -66,6 +69,12 @@ fn fixture() -> (Harness<Qos>, Shared) {
         let mut world = w.lock().unwrap();
         if world.no_cake {
             return Err("net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)".into());
+        }
+        match &request["options"]["veer_nat"] {
+            Value::Null => {}
+            _ if !world.veer_nat => return Err("net.qdisc.replace: unsupported cake option \"veer_nat\"".into()),
+            on if *on == true && world.no_classifier => return Err("net.qdisc.replace: cake veer_nat: attach the classifier: no such file or directory".into()),
+            _ => {}
         }
         let Some(item) = world.qdiscs.get_mut(&interface) else {
             return Err(format!("net.qdisc.replace: link {interface} not found"));
@@ -109,7 +118,11 @@ fn fixture() -> (Harness<Qos>, Shared) {
         Ok(Value::Array(w.lock().unwrap().lan.clone()))
     });
     let w = world.clone();
-    fake.adapter("plugin.host", move |_| Ok(json!({"os": "linux", "kernel_engine_order": w.lock().unwrap().engine_order, "features": []})));
+    fake.adapter("plugin.host", move |_| {
+        let world = w.lock().unwrap();
+        let features: &[&str] = if world.veer_nat { &[VEER_NAT_FEATURE] } else { &[] };
+        Ok(json!({"os": "linux", "kernel_engine_order": world.engine_order, "features": [], "available_features": features}))
+    });
     let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
     (h, world)
 }
@@ -186,7 +199,7 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
     ];
     for (link, driver, want) in cases {
         let settings = Settings { enabled: true, lines: vec![plain_line(19_000, 0, link)], ..Default::default() };
-        let plan = build(&settings, &[up("eth0", driver)], &[], &present(&["eth0"]), false);
+        let plan = build(&settings, &[up("eth0", driver)], &[], &present(&["eth0"]), HostView::default());
         let o = &plan.shapers[0].options;
         assert_eq!(json!([o["overhead"], o["mpu"], o["link_layer"], o["raw"]]), want, "{link:?} {driver:?}");
         let resolved = if link == Link::Auto { if driver == "pppoe" { "pppoe" } else { "ethernet" } } else { link.as_str() };
@@ -197,17 +210,17 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
     custom.overhead = Some(-4);
     custom.mpu = Some(64);
     custom.link_layer = Some("atm");
-    let plan = build(&Settings { enabled: true, lines: vec![custom], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+    let plan = build(&Settings { enabled: true, lines: vec![custom], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
     let o = &plan.shapers[0].options;
     assert_eq!(json!([o["overhead"], o["mpu"], o["link_layer"], o["raw"]]), json!([-4, 64, "atm", false]));
     let mut tuned = plain_line(19_000, 0, Link::Ethernet);
     tuned.overhead = Some(42);
-    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
     assert_eq!(json!([plan.shapers[0].options["overhead"], plan.shapers[0].options["mpu"]]), json!([42, 84]));
     // The line's own overhead counts from the IP packet too.
     let mut tuned = plain_line(19_000, 0, Link::Custom);
     tuned.overhead = Some(44);
-    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "pppoe")], &[], &present(&["eth0"]), false);
+    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "pppoe")], &[], &present(&["eth0"]), HostView::default());
     assert_eq!(plan.shapers[0].options["overhead"], 44 + PPPOE_UPLOAD_OVERHEAD_ADJUST);
     assert_eq!(PPPOE_UPLOAD_OVERHEAD_ADJUST, -8);
 }
@@ -216,7 +229,7 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
 fn upload_and_download_get_the_decided_cake_settings() {
     let settings = Settings { enabled: true, lines: vec![plain_line(19_000, 95_000, Link::Auto)], ..Default::default() };
     let lans = [Lan { id: "lan".into(), bridge: "br-lan".into() }];
-    let plan = build(&settings, &[up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.len(), 2);
     let upload = &plan.shapers[0].options;
     assert_eq!(plan.shapers[0].interface, "eth0");
@@ -243,7 +256,7 @@ fn the_ack_filter_follows_the_line_asymmetry_unless_forced() {
     let ack = |upload: u64, download: u64, mode: AckFilter| {
         let mut line = plain_line(upload, download, Link::Ethernet);
         line.ack_filter = mode;
-        let plan = build(&Settings { enabled: true, lines: vec![line], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+        let plan = build(&Settings { enabled: true, lines: vec![line], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
         js::text(&plan.shapers[0].options["ack_filter"])
     };
     assert_eq!(ack(19_000, 95_000, AckFilter::Auto), "off", "5 times");
@@ -268,7 +281,7 @@ fn lans_split_the_download_by_their_shares() {
     assert_eq!(lan_bandwidths(&lans(&["a", "b"]), &shares(&[("a", 100)]), 100_000), [100_000, 100]);
 
     let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], lan_shares: shares(&[("a", 100)]) };
-    let plan = build(&settings, &[up("eth0", "")], &lans(&["a", "b"]), &present(&["eth0", "br-a", "br-b"]), false);
+    let plan = build(&settings, &[up("eth0", "")], &lans(&["a", "b"]), &present(&["eth0", "br-a", "br-b"]), HostView::default());
     assert_eq!(plan.warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["lan_shares"]);
     assert_eq!(plan.shapers.iter().map(|s| s.options["bandwidth_bps"].clone()).collect::<Vec<_>>(), [json!(100_000_000), json!(100_000)]);
 }
@@ -281,7 +294,7 @@ fn usable_lines_sum_their_download_and_lines_on_one_interface_share_an_upload_sh
     let settings = Settings { enabled: true, lines: lines.clone(), ..Default::default() };
     let lans = [Lan { id: "lan".into(), bridge: "br-lan".into() }];
     // Two PPPoE sessions on one NIC: one upload shaper with both rates.
-    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.len(), 2);
     assert_eq!(plan.shapers[0].options["bandwidth_bps"], 24_000_000);
     assert_eq!(plan.entries[0].lines, ["wan", "wan2"]);
@@ -290,19 +303,19 @@ fn usable_lines_sum_their_download_and_lines_on_one_interface_share_an_upload_sh
     assert_eq!(plan.shapers[1].options["bandwidth_bps"], 145_000_000);
     // Separate interfaces: separate shapers; a line that is down gives no download.
     let down = LineView { usable: false, reason: "WAN wan2 is not usable".into(), ..Default::default() };
-    let plan = build(&settings, &[up("eth0", "pppoe"), down], &lans, &present(&["eth0", "eth1", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), down], &lans, &present(&["eth0", "eth1", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.iter().map(|s| (s.interface.as_str(), s.options["bandwidth_bps"].as_u64().unwrap())).collect::<Vec<_>>(), [("eth0", 19_000_000), ("br-lan", 95_000_000)]);
     assert_eq!((plan.entries[0].state, plan.entries[0].message.as_str()), ("waiting", "WAN wan2 is not usable"));
-    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth1", "dhcp")], &lans, &present(&["eth0", "eth1", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth1", "dhcp")], &lans, &present(&["eth0", "eth1", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>(), ["eth0", "eth1", "br-lan"]);
 }
 
 #[test]
 fn the_xdp_engine_is_warned_about() {
     let settings = Settings { enabled: true, ..Default::default() };
-    let plan = build(&settings, &[], &[], &present(&[]), true);
+    let plan = build(&settings, &[], &[], &present(&[]), HostView { xdp: true, ..Default::default() });
     assert_eq!(plan.warnings[0].code, "xdp_engine");
-    assert!(build(&settings, &[], &[], &present(&[]), false).warnings.is_empty());
+    assert!(build(&settings, &[], &[], &present(&[]), HostView::default()).warnings.is_empty());
 }
 
 // ---- settings ---------------------------------------------------------
@@ -496,6 +509,58 @@ fn a_root_qdisc_someone_else_set_and_a_kernel_without_cake_are_reported() {
     write(&mut h, json!({"enabled": true, "lines": [line(19_000, 95_000)]})).unwrap();
     let states: Vec<Value> = js::array(&status(&h)["interfaces"]).iter().map(|entry| entry["state"].clone()).collect();
     assert_eq!(states, [json!("unsupported"), json!("unsupported")]);
+}
+
+/// With a host that can tell the devices behind the NAT apart, the upload is
+/// shared between devices; without one the option is not sent.
+#[test]
+fn the_upload_is_shared_between_devices_where_the_host_can() {
+    let (mut h, world) = home();
+    write(&mut h, json!({"enabled": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    let options = |world: &Shared, interface: &str| root(world, interface)["options"].clone();
+    assert_eq!(options(&world, "eth0")["flow_mode"], "triple-isolate");
+    assert!(options(&world, "eth0")["veer_nat"].is_null() && options(&world, "br-lan")["veer_nat"].is_null());
+
+    // The daemon was updated: the next reconcile moves the upload over.
+    world.lock().unwrap().veer_nat = true;
+    h.reconcile().unwrap();
+    assert_eq!(json!([options(&world, "eth0")["flow_mode"], options(&world, "eth0")["veer_nat"]]), json!(["dual-srchost", true]));
+    assert_eq!(json!([options(&world, "br-lan")["flow_mode"], options(&world, "br-lan")["veer_nat"]]), json!(["dual-dsthost", false]));
+    assert_eq!(status(&h)["warnings"], json!([]));
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty());
+}
+
+/// A kernel that cannot hold the classifier: the lines are shaped all the
+/// same, shared between connections, with a notice and no retry timer.
+#[test]
+fn a_kernel_without_the_classifier_shapes_per_flow() {
+    let (mut h, world) = home();
+    wan(&world, "wan2", true, "eth1", "dhcp");
+    world.lock().unwrap().veer_nat = true;
+    world.lock().unwrap().no_classifier = true;
+    let lines = json!([line(19_000, 95_000), {"wan": "wan2", "upload_kbps": 8000, "download_kbps": 0}]);
+    write(&mut h, json!({"enabled": true, "lines": lines})).unwrap();
+    for interface in ["eth0", "eth1"] {
+        let options = root(&world, interface)["options"].clone();
+        assert_eq!(json!([options["flow_mode"], options["veer_nat"]]), json!(["triple-isolate", false]), "{interface}");
+    }
+    assert!(js::array(&status(&h)["interfaces"]).iter().all(|entry| entry["state"] == "active"), "{}", status(&h));
+    assert_eq!(status(&h)["warnings"], json!([{"code": "upload_per_flow", "message": "net.qdisc.replace: cake veer_nat: attach the classifier: no such file or directory"}]));
+    assert!(h.fake.timers().is_empty());
+    // Asked once, not at every reconcile.
+    assert_eq!(h.fake.calls_to("net.qdisc.replace").len(), 4);
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty());
+    assert_eq!(status(&h)["warnings"][0]["code"], "upload_per_flow");
+
+    // Saving again tries again.
+    world.lock().unwrap().no_classifier = false;
+    write(&mut h, json!({"enabled": true, "lines": lines})).unwrap();
+    assert_eq!(root(&world, "eth1")["options"]["flow_mode"], "dual-srchost");
+    assert_eq!(status(&h)["warnings"], json!([]));
 }
 
 #[test]
@@ -714,9 +779,9 @@ fn hardening_rejects_bad_ids_and_interfaces_disables_broken_records_and_retries_
     // Duplicate bridge warning in plan::build + safe handling of truncated views slice.
     let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], ..Default::default() };
     let dup_lans = vec![Lan { id: "a".into(), bridge: "br0".into() }, Lan { id: "b".into(), bridge: "br0".into() }];
-    let p = build(&settings, &[up("eth0", "")], &dup_lans, &present(&["eth0", "br0"]), false);
+    let p = build(&settings, &[up("eth0", "")], &dup_lans, &present(&["eth0", "br0"]), HostView::default());
     assert!(p.warnings.iter().any(|w| w.code == "duplicate_bridge"));
-    let empty_views_plan = build(&settings, &[], &dup_lans, &present(&["eth0", "br0"]), false);
+    let empty_views_plan = build(&settings, &[], &dup_lans, &present(&["eth0", "br0"]), HostView::default());
     assert!(empty_views_plan.shapers.is_empty());
 
     // Disabling an invalid settings record still cleanly disables QoS and removes shapers.

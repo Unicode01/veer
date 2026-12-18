@@ -2454,8 +2454,8 @@ test('QoS page shows the shapers and live counters and saves the lines', async (
   let reading = 0;
   const qosReading = () => {
     reading += 1;
-    const item = (name, bytes, drops) => ({ interface: name, kind: 'cake', handle: '8001:', options: {}, stats: { bytes: bytes * reading, packets: 100 * reading, drops: drops * reading, backlog_bytes: 3000, cake: { tins: [{ avg_delay_us: 1200, peak_delay_us: 4800, ecn_marked_packets: 2 * reading }] } } });
-    return { status, interfaces: [item('br-lan', 5000000, 4), item('eth0', 2500000, 0)], sampled_at_ms: 1765600000000 + 2000 * reading };
+    const item = (name, bytes, drops, flow_mode) => ({ interface: name, kind: 'cake', handle: '8001:', options: { flow_mode }, stats: { bytes: bytes * reading, packets: 100 * reading, drops: drops * reading, backlog_bytes: 3000, cake: { tins: [{ avg_delay_us: 1200, peak_delay_us: 4800, ecn_marked_packets: 2 * reading }] } } });
+    return { status, interfaces: [item('br-lan', 5000000, 4, 'dual-dsthost'), item('eth0', 2500000, 0, 'triple-isolate')], sampled_at_ms: 1765600000000 + 2000 * reading };
   };
   const writes = [];
   await openDashboard(page, testInfo);
@@ -2487,6 +2487,10 @@ test('QoS page shows the shapers and live counters and saves the lines', async (
   await expect(shapers.locator('tbody tr')).toHaveCount(3);
   await expect(shapers.locator('tbody tr').first()).toContainText('eth0');
   await expect(shapers.locator('tbody tr').first()).toContainText('19.0 Mbit/s');
+  // Who the rate is shared between, from the options in force; nothing while not shaped.
+  await expect(shapers.locator('tbody tr').first().locator('td').nth(4)).toHaveText(text('按连接', 'Connection'));
+  await expect(shapers.locator('tbody tr').nth(1).locator('td').nth(4)).toHaveText(text('按设备', 'Device'));
+  await expect(shapers.locator('tbody tr').nth(2).locator('td').nth(4)).toHaveText('—');
   await expect(shapers.locator('tbody tr').nth(2).locator('.veer-status')).toHaveAttribute('data-tone', 'error');
   await expect(shapers).toContainText('refusing to replace it');
   await expect(frame.locator('.qos-note')).toHaveCount(2);

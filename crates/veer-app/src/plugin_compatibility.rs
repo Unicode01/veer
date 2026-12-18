@@ -48,6 +48,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.netns_provider.v1",
     "control.netns_scoped.v1",
     "control.net_policy.v1",
+    "control.net_qdisc.veer_nat.v1",
     "control.net_transactions.v1",
     "control.durable_operations.v1",
     "control.tuntap_provider.v1",

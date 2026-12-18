@@ -54,8 +54,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.dns_resolvers.v1`). 37: `process.exec` with `work_dir` runs
 /// in a new private directory, removed when the command ends, holding the
 /// request's `files` of the plugin's file areas; `{work_dir}` in args
-/// names it (`control.exec.work_dir.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 37;
+/// names it (`control.exec.work_dir.v1`). 38: the cake option `veer_nat`
+/// of `net.qdisc.replace` and `net.qdisc.list`
+/// (`control.net_qdisc.veer_nat.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 38;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

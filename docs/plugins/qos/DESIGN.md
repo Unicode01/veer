@@ -1,6 +1,6 @@
 # QoS / 智能流控 设计
 
-状态：2a（宿主 `net.qdisc`）已实现并验收（第 2 节按实现修订过）。插件 `qos`（2b）的设计是第 3 节，已实现并验收。按终端限速（2c）的设计在 [DEVICES.md](../../DEVICES.md)（第 4 节）。
+状态：2a（宿主 `net.qdisc`）已实现并验收（第 2 节按实现修订过）。插件 `qos`（2b）的设计是第 3 节，已实现并验收。按终端限速（2c）的设计在 [DEVICES.md](../../DEVICES.md)（第 4 节）。上行按终端平分（2d）是第 5 节，已实现。
 
 ## 1. 目标与分工
 
@@ -8,7 +8,9 @@
 - **2b**：插件 `qos`（SQM）。上行在 WAN 物理口的出口挂 cake；下行在 LAN 网桥的出口挂 cake（Veer 在 WAN 入口就把包重定向走了，IFB 接不到包，所以下行只能在 LAN 出口整形）。
 - **2c**：按终端限速，用 core 数据面的终端表做令牌桶，不走 qdisc。
 
-本文第 2 节是 2a，第 3 节是 2b，第 4 节指向 2c 的设计。
+- **2d**：上行在 NAT 之后仍然按终端平分：转发程序在改写源地址之前给包打上终端的标记，cake 上的分类器读它。
+
+本文第 2 节是 2a，第 3 节是 2b，第 4 节指向 2c 的设计，第 5 节是 2d。
 
 ## 2. 宿主接口 `net.qdisc`（2a）
 
@@ -61,6 +63,7 @@ Veer 自己的 TC 程序挂在 `clsact` 上，和 root qdisc 互不相干。出�
 | `diffserv` | `besteffort` / `diffserv3` / `diffserv4` / `diffserv8` / `precedence`；默认 `diffserv3` | `TCA_CAKE_DIFFSERV_MODE` |
 | `flow_mode` | `flowblind` / `srchost` / `dsthost` / `hosts` / `flows` / `dual-srchost` / `dual-dsthost` / `triple-isolate`；默认 `triple-isolate` | `TCA_CAKE_FLOW_MODE` |
 | `nat` | 布尔：按 conntrack 里 NAT 之前的地址分主机；默认关（见上文） | `TCA_CAKE_NAT` |
+| `veer_nat` | 布尔：按 Veer 的 NAT 之前的地址分主机（第 5 节）；默认关，只在宿主命名空间可用 | 不是 cake 的属性：cake 上名为 `veer_lan_sender` 的 cls_bpf 过滤器 |
 | `ack_filter` | `off` / `on` / `aggressive`；默认 `off` | `TCA_CAKE_ACK_FILTER` |
 | `overhead` | 整数 -64…256，每个包加的字节数；默认 0 | `TCA_CAKE_OVERHEAD` |
 | `mpu` | 整数 0…256，最小包长；默认 0 | `TCA_CAKE_MPU` |
@@ -72,7 +75,7 @@ Veer 自己的 TC 程序挂在 `clsact` 上，和 root qdisc 互不相干。出�
 | `ingress` | 布尔：按入向整形的口径算丢包；默认关 | `TCA_CAKE_INGRESS` |
 | `split_gso` | 布尔；默认开 | `TCA_CAKE_SPLIT_GSO` |
 | `autorate_ingress` | 布尔；默认关 | `TCA_CAKE_AUTORATE` |
-| `fwmark` | 整数掩码 0…4294967295（给以后按终端公平用）；默认 0 | `TCA_CAKE_FWMARK` |
+| `fwmark` | 整数掩码 0…4294967295：用标记里的这几位选优先级 tin。它不能用来分主机，按终端平分用 `veer_nat`；默认 0 | `TCA_CAKE_FWMARK` |
 
 不认识的选项名、越界的值、类型不对（整数要整数，布尔要布尔，枚举要字符串），一律拒绝并指出是哪一项，不悄悄丢掉；`null` 当作没给。`kind` 不在白名单里也拒绝。
 
@@ -142,7 +145,7 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
 
 - **上行**：cake 挂在 WAN 的**物理口**出口（WAN Core 状态里的 `real_interface`）。PPPoE 的封装在 Veer 的数据面里完成，发到物理口时已经是 PPPoE 帧，cake 的流分类器（内核 flow dissector）认得 PPPoE session 里的 IP。
 - **下行**：cake 挂在 **LAN 网桥**的出口（LAN Core 状态里的网桥）。Veer 在 WAN 入口就把包重定向走了，IFB 接不到包，所以下行在包离开路由器、进 LAN 的地方整形。这是在瓶颈之后整形，cake 开 `ingress` 模式（丢掉的包也算进速率，和 IFB 上的入向整形同一个口径）。
-- 上行在 NAT 之后，cake 只看得到路由器自己的 WAN 地址，所以上行只有按流公平（`triple-isolate`，源主机都是同一个，实际退化成按流和按目的主机）。cake 的 `nat` 选项查的是 conntrack，Veer 的 NAT 不在 conntrack 里，用不上。上行按终端公平是 2d。
+- 上行在 NAT 之后，cake 只看得到路由器自己的 WAN 地址，本来只能按流公平（`triple-isolate`，源主机都是同一个，实际退化成按流和按目的主机）。cake 的 `nat` 选项查的是 conntrack，Veer 的 NAT 不在 conntrack 里，用不上。宿主有 `veer_nat`（第 5 节）时上行用 `dual-srchost` 加 `veer_nat`：先在终端之间公平，再在每个终端的流之间公平；旧宿主、或内核不能在 cake 上挂 cls_bpf 时仍是 `triple-isolate`，后一种情况在状态里有一条 `upload_per_flow` 提示。
 - 下行的目的地址就是终端，用 `dual-dsthost`：先在终端之间公平，再在每个终端的流之间公平。
 
 不整形的流量，写进文档和页面说明：
@@ -237,9 +240,9 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
 
 下一跳在网桥后面的快路径记录直接发往成员端口，不经过网桥设备（b0b82f3）；网桥上有非默认 qdisc 时守护进程不再镜像这个网桥，记录作废，包重新走网桥。现在这个判断只在整体核对时做（reconcile 之后、链路变化时、每 30 秒），所以 cake 刚挂上的头 30 秒里，已有连接的下行还在绕过它。
 
-改动：netlink 监视器加订阅 `RTNLGRP_TC`。收到 `RTM_NEWQDISC` / `RTM_DELQDISC`，且是 root（parent 为 `TC_H_ROOT`）、所在接口是上一次核对认识的网桥时，立刻做一次整体核对（`resync_held`）。Veer 自己的 clsact 和过滤器变化不满足这个条件，不触发。手工 `tc qdisc add` 也因此立即生效，不只是插件挂的。
+改动：netlink 监视器加订阅 `RTNLGRP_TC`。收到 `RTM_NEWQDISC` / `RTM_DELQDISC`，且是 root（parent 为 `TC_H_ROOT`）、所在接口是上一次核对认识的网桥时，立刻做一次整体核对（`resync_held`）。Veer 自己的 clsact 和挂在它上面的过滤器不满足这个条件，不触发。手工 `tc qdisc add` 也因此立即生效，不只是插件挂的。
 
-实现：`veer-sys` 的 `qdisc_subscribe_with_options` 订阅这个组，只把 `RTM_NEWQDISC` / `RTM_DELQDISC` 解析成 `QdiscUpdate` 交出来（class 和 filter 消息直接丢掉）。监视器在自己的循环里先丢掉非 root 的（clsact 的 parent 是 `TC_H_CLSACT`），root 的交给 `spawn_blocking` 去调运行时的 `note_bridge_qdisc`，监视器不等它；`BridgePortMirror::note_qdisc` 只取镜像自己的锁，用上一次核对留下的链路表判断这个 ifindex 是不是网桥（被镜像的和因为别的原因跳过的都算），是才调 `resync_held`，从不等 reconcile。订阅断了按其他订阅的办法重订，重订成功后做一次完整 reconcile。在 Linux 上的检查办法：daemon 运行时 `tc qdisc replace dev br-lan root cake bandwidth 100mbit`，日志在 1 秒内出现 `next hops behind br-lan are sent through the bridge: qdisc cake`（以前最长要等 30 秒）；`tc qdisc del dev br-lan root` 后立即出现 `sent straight to its member ports`。
+实现：`veer-sys` 的 `qdisc_subscribe_with_options` 订阅这个组，只把 `RTM_NEWQDISC` / `RTM_DELQDISC` 和挂在 qdisc 上的过滤器的消息（第 5 节用）解析成 `QdiscUpdate` 交出来，class 消息和 clsact / ingress 上的过滤器直接丢掉。监视器在自己的循环里先丢掉非 root 的 qdisc（clsact 的 parent 是 `TC_H_CLSACT`），root 的交给 `spawn_blocking` 去调运行时的 `note_bridge_qdisc`，监视器不等它；`BridgePortMirror::note_qdisc` 只取镜像自己的锁，用上一次核对留下的链路表判断这个 ifindex 是不是网桥（被镜像的和因为别的原因跳过的都算），是才调 `resync_held`，从不等 reconcile。订阅断了按其他订阅的办法重订，重订成功后做一次完整 reconcile。在 Linux 上的检查办法：daemon 运行时 `tc qdisc replace dev br-lan root cake bandwidth 100mbit`，日志在 1 秒内出现 `next hops behind br-lan are sent through the bridge: qdisc cake`（以前最长要等 30 秒）；`tc qdisc del dev br-lan root` 后立即出现 `sent straight to its member ports`。
 
 代价写进文档：LAN 网桥挂了整形之后，下行不再走“直达成员端口”的捷径（这是整形的前提，包必须经过网桥的队列）。
 
@@ -247,7 +250,7 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
 
 `ui/index.html`，和其他自带插件同一套样式与只读模式处理：
 
-- 顶部状态：每个接口一行（方向、接口、速率、状态、原因）。
+- 顶部状态：每个接口一行（方向、接口、速率、按设备还是按连接平分、状态、原因）。
 - 表单：启用开关；每条 WAN 一行：上行 / 下行（Mbit/s，页面换算成 kbit/s）、线路类型；“高级”里是 overhead / mpu / link_layer / ACK 过滤；多个 LAN 时出现额度分配。提示“填实测速率的 90%–95%”。
 - 实时：每个接口的吞吐、丢包、ECN 标记、各 tin 的平均 / 峰值排队延迟（页面可见时轮询 `stats`）。
 - 警告条：XDP 引擎、cake 不可用、冲突。
@@ -298,3 +301,49 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
 ## 4. 按终端限速（2c）
 
 按终端计数、限速和断流不是 `qos` 插件的一部分：它在 core 的 TC 数据面里（终端表，配置 `device_table`），由宿主的 `/api/devices` 接口管理，设计、接口和验收见 [DEVICES.md](../../DEVICES.md)。它和 cake 互不依赖，可以同时开：终端限速在 TC 里先丢超限的包，cake 再在接口队列上调度剩下的流量。
+
+## 5. 上行按终端平分（2d）
+
+### 5.1 怎么做
+
+上行的 cake 挂在 WAN 口，那里所有 IPv4 包的源地址都已经是路由器的。cake 自己有三种办法分主机，前两种用不上：按包里的地址（都一样）、按 conntrack（`nat`，Veer 的 NAT 不在里面）、按 tc 过滤器的结果。cake 的 `fwmark` 选项只选优先级 tin，和主机无关。第三种可行：root cake 上的过滤器返回的 classid，主号 1…1024 就是主机编号，次号 0 表示流照常散列（tc-cake(8) “OVERRIDING CLASSIFICATION WITH TC FILTERS”）。所以分两步：
+
+- **标记**（`internal/app/ebpf/forward-tc-bpf.c` 的 `mark_lan_sender_v4`）：转发程序改写源地址之前写 `skb->mark = 0x76660000 + 编号`，编号是源地址折叠成 10 位再加 1，同一个 /22 里的地址编号都不同。更大的 LAN 里两台设备可能同号，它们合占一份。打标记的是：出向 NAT 的上行包（对称和全锥、完整路径和连接缓存）；端口转发的回程包（LAN 里的服务器发出去的数据也是它的上行，完整 NAT 和透明转发都算）；这些包的后续分片。下行不打。
+- **分类器**（`crates/veer-app/src/lan_sender_mark_linux.rs`）：cake 上一个 9 条指令的 cls_bpf 过滤器 `veer_lan_sender`，标记高 16 位是 `0x7666` 时返回 `编号 << 16`，否则返回 0（没匹配，cake 按包里的地址散列）。
+
+标记的高 16 位 `0x7666` 归宿主所有，插件不要使用（`0x7665` 是 IPv6 出口目标的，见 [PLUGIN.md](../../PLUGIN.md)）。标记在 `bpf_redirect` 和同一命名空间的 veth 里保留，所以分段模式的 PPPoE（`veerl0` → `veerp0` → 物理口）一样有效；穿过命名空间时内核会清掉它，所以 `veer_nat` 只能用在宿主命名空间。
+
+按包里的地址就能分开的不需要标记：没有经过 NAT 的 IPv6（NPTv6 也是一对一），cake 的 `dual-srchost` 直接用源地址。
+
+### 5.2 开关
+
+没有 cake 读标记时不打标记，默认就是这样。开关不单独保存，以内核里的状态为准：宿主命名空间里有任何一个 root cake 带这个过滤器，标记就开。守护进程在每次 reconcile 之后、收到 root qdisc 或 qdisc 过滤器的 `RTNLGRP_TC` 消息时、带过滤器的接口被删时重新看一遍，把结果写进 `nat_config_v4` 的标志位（完整路径）和 `tc_flow_cache_state_v4.enabled` 的一位（连接缓存）；连接缓存的记录不作废。重启和热重启之后 cake 和过滤器还在，第一次 reconcile 就能找回来。日志在开关变化时各有一行（`packets to the uplinks carry a mark for their LAN sender`）。
+
+### 5.3 接口
+
+`net.qdisc.replace` 的 cake 选项 `veer_nat`（布尔，默认 false），`net.qdisc.list` 在 `options` 里报告它。和其他选项一样是整体值：没给就拿掉。过滤器挂不上时（内核没有 `cls_bpf`，或优先级 1 的位置已经有别的过滤器）整个 `replace` 失败，cake 恢复成原来的设置，错误里写明 `cake veer_nat`。运行时特性 `control.net_qdisc.veer_nat.v1`（SDK contract 38）。
+
+### 5.4 边界
+
+- 经 VPN 核心出去的流量从路由器自己的进程发出，和路由器自己的流量一起算一台设备。
+- 同一台终端的 IPv4 和 IPv6 算两台（cake 按地址认主机）。
+- XDP 引擎转发的包不经过 qdisc，和 3.1 一样。
+
+### 5.5 测试与验收
+
+- 单元测试：编号范围和同一 /22 内不重复；选项解析、往返、命名空间限制；插件在有特性、没有特性、内核挂不上过滤器三种情况下的选项和提示。
+- root 测试（`lan_sender_mark_linux/tests.rs`、`plugin_control_net_linux/tests.rs`）：分类器对各种标记的返回值；真实流量逐包核对标记（对称 / 全锥 × 有无连接缓存、分片、完整 NAT 和透明转发的回程），没有 cake 要求时一个都不打；开关随 cake 增删、重启找回、接口删除；过滤器随选项增删、原地修改时保留、挂不上时恢复。
+- 测试机（`scripts/qos-box`，部分 `up`）：两个客户端同时上传，一个 1 条流、一个 8 条流，应当各得约一半；去掉过滤器之后按流平分（1 条流的只得约九分之一）。IPoE 和 PPPoE 各跑一遍。
+- 开销（`QOS_AB_VARIANTS="marks flows" run.sh bpftime`）：同样的 cake，一组由插件挂（有标记和过滤器），一组手工用 tc 挂（都没有），UDP 上传 200 Mbit/s，比较每个包的 TC 程序时间。
+- 校验器：`forward-tc` 在 clang 14 / 18 / 21 编译、内核 5.10.0-32、5.15.0-25、5.15.0-203、6.12 上全部加载；最大的程序从 598,874 条指令涨到 648,364 条（上限 100 万）。
+
+实测（2026-12-18，测试机，内核 6.12，线路 20 / 100 Mbit/s，上行整形到 19 Mbit/s）：
+
+| 同时上传（kbit/s） | 1 条流的客户端 | 8 条流的客户端 |
+| --- | --- | --- |
+| IPoE，有过滤器 | 9,024 | 8,864 |
+| IPoE，去掉过滤器 | 1,929 | 15,963 |
+| PPPoE，有过滤器 | 8,918 | 8,873 |
+| PPPoE，去掉过滤器 | 1,965 | 15,833 |
+
+每个上行包的 TC 程序时间从 577 ns 涨到 668 ns（各 6 次的中位数，多出来的约 90 ns 里包括过滤器自己的一次运行）。没有整形上行、或者整形用的是没有过滤器的 cake 时不打标记，没有这笔开销。满载时的往返延迟、吞吐和空闲唤醒和 3.7 的结果一致。

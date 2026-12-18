@@ -489,6 +489,7 @@ impl PluginControlNetQdiscAdmin for PluginControlNetAdminTest {
         }
         info.kind = req.kind.clone();
         info.cake = Some(req.cake);
+        info.veer_nat = req.veer_nat;
         self.qdiscs.lock().unwrap().insert(req.interface.clone(), info);
         Ok(())
     }

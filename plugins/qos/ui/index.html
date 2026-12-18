@@ -63,11 +63,14 @@
           'state.on': '已启用',
           'state.off': '未启用',
           'shaped.title': '整形器',
-          'shaped.desc': '每个接口一行：上行在 WAN 物理口，下行在 LAN 网桥。',
+          'shaped.desc': '每个接口一行：上行在 WAN 物理口，下行在 LAN 网桥。“按设备”是先在设备之间平分，再在每台设备的连接之间平分；经代理核心出去的上行算作一台设备。',
           'col.role': '方向',
           'col.interface': '接口',
           'col.source': '线路 / LAN',
           'col.rate': '速率',
+          'col.fair': '平分',
+          'fair.device': '按设备',
+          'fair.flow': '按连接',
           'col.link': '线路类型',
           'col.state': '状态',
           'col.message': '原因',
@@ -130,6 +133,7 @@
           'warn.xdp_engine': 'XDP 转发引擎直接把包交给网卡驱动，不经过 qdisc：走 XDP 的流量不被整形。',
           'warn.lan_shares': '各 LAN 的下行额度加起来超过可用线路的下行总额：没有分到额度的 LAN 按最小速率算。',
           'warn.remove_failed': '有整形器没能摘掉：{{message}}',
+          'warn.upload_per_flow': '内核不能在 cake 上挂分类器（模块 cls_bpf），上行只能按连接平分，不能按设备平分。',
           'warn.unsupported': '内核没有 cake（模块 sch_cake 不可用）：{{interfaces}} 没有整形。',
           'warn.conflict': '{{interfaces}} 上有不属于本插件的队列，没有整形。',
           'action.save': '保存设置',
@@ -171,11 +175,14 @@
           'state.on': 'Enabled',
           'state.off': 'Off',
           'shaped.title': 'Shapers',
-          'shaped.desc': 'One row per interface: the upload on the WAN\'s physical interface, the download on the LAN bridge.',
+          'shaped.desc': 'One row per interface: the upload on the WAN\'s physical interface, the download on the LAN bridge. "Device" shares the rate between devices first, then between each device\'s connections; what a proxy core sends counts as one device.',
           'col.role': 'Direction',
           'col.interface': 'Interface',
           'col.source': 'Line / LAN',
           'col.rate': 'Rate',
+          'col.fair': 'Shared by',
+          'fair.device': 'Device',
+          'fair.flow': 'Connection',
           'col.link': 'Line Type',
           'col.state': 'State',
           'col.message': 'Reason',
@@ -238,6 +245,7 @@
           'warn.xdp_engine': 'The XDP forwarding engine hands packets straight to the NIC driver, past the qdiscs: traffic it forwards is not shaped.',
           'warn.lan_shares': 'The LANs\' download shares add up to more than the usable lines\' download: a LAN without a share gets the smallest rate.',
           'warn.remove_failed': 'A shaper could not be removed: {{message}}',
+          'warn.upload_per_flow': 'The kernel cannot put a classifier on cake (module cls_bpf): the upload is shared between connections, not between devices.',
           'warn.unsupported': 'The kernel has no cake (module sch_cake is not available): {{interfaces}} not shaped.',
           'warn.conflict': '{{interfaces}} has a queue this plugin did not set, so it is not shaped.',
           'action.save': 'Save Settings',
@@ -809,6 +817,13 @@
           if (names.length) warningsBody.appendChild(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
         });
       }
+      // Who gets an equal part on an interface, from the options in force.
+      function fairText(name) {
+        const items = view && Array.isArray(view.interfaces) ? view.interfaces : [];
+        const item = items.find(function (item) { return item.interface === name; });
+        if (!item || !item.options) return '—';
+        return T(['dual-srchost', 'dual-dsthost'].includes(item.options.flow_mode) ? 'fair.device' : 'fair.flow');
+      }
       function renderShaped() {
         shapedBody.replaceChildren();
         const list = entries();
@@ -818,7 +833,7 @@
         }
         const tones = { active: 'live', waiting: 'warn', conflict: 'error', unsupported: 'error', error: 'error' };
         shapedBody.appendChild(nodeTable(
-          [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.link'), T('col.state'), T('col.message')],
+          [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.fair'), T('col.link'), T('col.state'), T('col.message')],
           list.map(function (entry) {
             const source = entry.role === 'upload' ? (Array.isArray(entry.lines) && entry.lines.length ? entry.lines.join(', ') : entry.line) : entry.lan;
             return [
@@ -826,12 +841,13 @@
               mono(F.h('span', { text: String(entry.interface || '—') })),
               String(source || '—'),
               rateText(entry.bandwidth_kbps),
+              entry.state === 'active' ? fairText(entry.interface) : '—',
               LINKS.includes(entry.link) ? T('link.' + entry.link) : String(entry.link || '—'),
               pill(T('entry.' + (tones[entry.state] ? entry.state : 'error')), tones[entry.state] || 'error'),
               entry.message ? F.h('span', { className: 'qos-message', text: String(entry.message) }) : '—'
             ];
           }),
-          [null, null, null, null, null, 'status', null]
+          [null, null, null, null, null, null, 'status', null]
         ));
       }
       function renderLive() {

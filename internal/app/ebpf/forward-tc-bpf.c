@@ -206,9 +206,16 @@ struct tc_l2_value_v4 {
 struct tc_flow_cache_state_v4 {
 	/* A fast-path record made under another generation is stale. */
 	__u32 generation;
-	/* Whether the core records fast-path records at all (kernel_tc_flow_cache). */
+	/*
+	 * Whether the core records fast-path records at all (kernel_tc_flow_cache):
+	 * 0, or FORWARD_TC_FLOW_CACHE_ON with the settings the fast paths read here.
+	 */
 	__u32 enabled;
 };
+
+#define FORWARD_TC_FLOW_CACHE_ON 0x1U
+/* FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER, for the fast paths. */
+#define FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER 0x2U
 
 struct rule_key_v6 {
 	__u32 ifindex;
@@ -782,6 +789,13 @@ struct tc_plugin_metric_value {
 #define FORWARD_TC_FLOW_BANK_OLD 1
 #define FORWARD_NAT_CONFIG_FLAG_TC_REDIRECT_NEIGH_FAST 0x1U
 #define FORWARD_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE 0x2U
+/* A shaper reads the marks of mark_lan_sender_v4. */
+#define FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER 0x4U
+/*
+ * skb->mark of a packet whose source address is no longer its LAN sender's:
+ * this, plus 1 to 1024 for the sender (mark_lan_sender_v4).
+ */
+#define FORWARD_LAN_SENDER_MARK 0x76660000U
 #define FORWARD_TC_FLOW_BANK_MASK 0x1
 #define FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT 0x80
 #define FORWARD_TC_FLOW_MIGRATION_V4_OLD 0x1
@@ -3377,6 +3391,21 @@ static __always_inline int prefer_reply_l2_cache(__u32 nat_cfg_flags)
 	return (nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE) != 0;
 }
 
+/*
+ * Names the LAN host a packet comes from, before its source address becomes
+ * the router's: cake on the uplink shares the upload between hosts by this
+ * mark (crates/veer-app/src/lan_sender_mark_linux.rs attaches the classifier
+ * that reads it). The number is the address folded to 10 bits, so that the
+ * hosts of one /22 never share one. Only while a shaper asks for it (on).
+ */
+static __always_inline void mark_lan_sender_v4(struct __sk_buff *skb, __u32 sender, __u32 on)
+{
+	if (!on)
+		return;
+	sender = bpf_ntohl(sender);
+	skb->mark = FORWARD_LAN_SENDER_MARK + ((sender ^ (sender >> 10) ^ (sender >> 20)) & 0x3ff) + 1;
+}
+
 static __always_inline void update_reply_l2_cache_v4(struct __sk_buff *skb, const struct flow_key_v4 *reply_key, __u32 nat_cfg_flags)
 {
 	struct reply_l2_value_v4 value = {};
@@ -5266,6 +5295,7 @@ static __always_inline int redirect_egress_nat_forward(struct __sk_buff *skb, co
 
 	if (action != FORWARD_TC_MTU_FITS)
 		return action;
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 	return send_egress_nat_forward(skb, ctx, rule, front_value->nat_addr, front_value->nat_port,
@@ -5811,6 +5841,7 @@ static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, co
 		add_rule_traffic_bytes(rule->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
 	if (!prefer_reply_l2_cache(nat_cfg_flags) && nat_addr == front_flow->nat_addr)
 		remember_flow_fast_v4(skb, ctx, live, front_flow->session_id, l2, bpf_ntohl(ctx->dst_addr), 0);
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, nat_addr, front_flow->nat_port) < 0)
 		return TC_ACT_SHOT;
 	if (l2)
@@ -6140,6 +6171,7 @@ static __always_inline int handle_egress_nat_forward_full_cone_new(struct __sk_b
 		if (action != FORWARD_TC_MTU_FITS)
 			return action;
 	}
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 	/* The packet's own destination selects the next hop. */
@@ -6313,6 +6345,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct __sk_buff 
 		if (action != FORWARD_TC_MTU_FITS)
 			return action;
 	}
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 
@@ -6454,6 +6487,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	if (FORWARD_FLOW_TRAFFIC_ENABLED(flow_value))
 		add_rule_traffic_bytes(flow_value->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
 
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, flow_value->front_addr, flow_value->front_port) < 0)
 		return TC_ACT_SHOT;
 	if (l2)
@@ -6546,6 +6580,8 @@ static __always_inline int try_fullnat_reply_fast(struct __sk_buff *skb, const s
 		remember_flow_fast_v4(skb, ctx, lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, reply_key),
 			flow->session_id, l2, 0, 0);
 	if (!full_cone) {
+		if (!is_egress_nat_flow(flow))
+			mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (rewrite_l4_snat(skb, ctx, flow->front_addr, flow->front_port) < 0)
 			return TC_ACT_SHOT;
 	}
@@ -6709,6 +6745,8 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		add_rule_traffic_bytes(reply_value->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
 
 	if (!full_cone) {
+		if (!is_egress_nat_flow(reply_value))
+			mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (rewrite_l4_snat(skb, ctx, reply_value->front_addr, reply_value->front_port) < 0)
 			return TC_ACT_SHOT;
 	}
@@ -7817,6 +7855,8 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, FORWARD_GET_PAYLOAD_LEN(&ctx), 0);
+	if (!port_forward)
+		mark_lan_sender_v4(skb, ctx.src_addr, state->enabled & FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, &ctx, nat_addr, nat_port) < 0)
 		return TC_ACT_SHOT;
 	if (port_forward && rewrite_l4_dnat(skb, &ctx, backend_addr, backend_port) < 0)
@@ -7848,6 +7888,7 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	int counted;
 	int full_cone;
 	int transparent;
+	int port_forward;
 
 	if (!state || !flow_fast_packet_v4(skb, &ctx))
 		return FORWARD_TC_SLOW_PATH;
@@ -7875,6 +7916,8 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	if (!flow_fast_matches_v4(skb, &ctx, &flow->fast))
 		return FORWARD_TC_SLOW_PATH;
 	full_cone = is_full_cone_flow(flow);
+	/* The reply of a port forward is its LAN backend's upload. */
+	port_forward = !is_egress_nat_flow(flow);
 	front_addr = flow->front_addr;
 	front_port = flow->front_port;
 	client_addr = flow->client_addr;
@@ -7889,6 +7932,8 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, 0, FORWARD_GET_PAYLOAD_LEN(&ctx));
+	if (port_forward)
+		mark_lan_sender_v4(skb, ctx.src_addr, state->enabled & FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER);
 	if (!full_cone && rewrite_l4_snat(skb, &ctx, front_addr, front_port) < 0)
 		return TC_ACT_SHOT;
 	if (!transparent && rewrite_l4_dnat(skb, &ctx, client_addr, client_port) < 0)
@@ -9708,6 +9753,7 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 	const struct iphdr *iph;
 	int l3_off = sizeof(struct ethhdr);
 	int check_off = l3_off + offsetof(struct iphdr, check);
+	__u32 nat_cfg_flags = load_kernel_nat_config_flags();
 	__be32 new_addr;
 
 	if (skb->protocol != bpf_htons(ETH_P_IP))
@@ -9741,6 +9787,7 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 
 	new_addr = bpf_htonl(target.src_addr);
 	if (new_addr != key.src_addr) {
+		mark_lan_sender_v4(skb, key.src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (bpf_l3_csum_replace(skb, check_off, key.src_addr, new_addr, sizeof(new_addr)) < 0 ||
 		    bpf_skb_store_bytes(skb, l3_off + offsetof(struct iphdr, saddr), &new_addr, sizeof(new_addr), 0) < 0)
 			return TC_ACT_SHOT;
@@ -9752,7 +9799,7 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 	}
 	tc_diag_fragment_forwarded();
-	return redirect_ifindex_l2(skb, &ctx, &target, load_kernel_nat_config_flags(), 0);
+	return redirect_ifindex_l2(skb, &ctx, &target, nat_cfg_flags, 0);
 }
 
 SEC("classifier/fragment_forward_v4")

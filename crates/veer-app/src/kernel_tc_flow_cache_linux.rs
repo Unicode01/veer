@@ -42,9 +42,16 @@ veer_ebpf::pod! {
     #[derive(Debug, PartialEq, Eq, Hash)]
     pub struct TcFlowCacheStateV4 {
         pub generation: u32,
+        /// 0 while the cache is off, else TC_FLOW_CACHE_ON with the
+        /// settings the fast paths read here.
         pub enabled: u32,
     }
 }
+
+/// FORWARD_TC_FLOW_CACHE_ON.
+pub const TC_FLOW_CACHE_ON: u32 = 0x1;
+/// FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER (crate::lan_sender_mark_linux).
+pub const TC_FLOW_CACHE_MARK_LAN_SENDER: u32 = 0x2;
 
 /// Go `kernelTCFlowCacheDisabledBy`: the experimental feature that keeps a
 /// configured flow cache off, or "". With the reply L2 cache or the
@@ -109,10 +116,31 @@ fn random_u32() -> u32 {
 /// collection record fast-path records. Entries carried over from the
 /// previous collection keep their records, so a new collection starts at a
 /// random generation, which those records do not carry.
-pub fn configure_kernel_tc_flow_cache(m: Option<&Map>, enabled: bool) -> Result<()> {
+pub fn configure_kernel_tc_flow_cache(m: Option<&Map>, enabled: bool, mark_lan_sender: bool) -> Result<()> {
     let Some(m) = m else { return Ok(()) };
-    let state = TcFlowCacheStateV4 { generation: random_u32(), enabled: enabled as u32 };
+    let state = TcFlowCacheStateV4 { generation: random_u32(), enabled: flow_cache_enabled_value(enabled, mark_lan_sender) };
     m.put(&0u32, &state).map_err(anyhow::Error::from)
+}
+
+fn flow_cache_enabled_value(enabled: bool, mark_lan_sender: bool) -> u32 {
+    match (enabled, mark_lan_sender) {
+        (false, _) => 0,
+        (true, false) => TC_FLOW_CACHE_ON,
+        (true, true) => TC_FLOW_CACHE_ON | TC_FLOW_CACHE_MARK_LAN_SENDER,
+    }
+}
+
+/// Switches the fast paths' marks (crate::lan_sender_mark_linux) while the
+/// cache is on; the records stay good.
+pub fn set_kernel_tc_flow_cache_lan_sender_marks(m: Option<&Map>, on: bool) {
+    let Some(m) = m else { return };
+    let _bump = KERNEL_TC_FLOW_CACHE_BUMP_MU.lock();
+    let Ok(mut state) = m.lookup::<u32, TcFlowCacheStateV4>(&0u32) else { return };
+    let enabled = flow_cache_enabled_value(state.enabled != 0, on);
+    if enabled != state.enabled {
+        state.enabled = enabled;
+        let _ = m.put(&0u32, &state);
+    }
 }
 
 /// Go `kernelTCFlowCacheBumpMu`: makes each generation bump a single step.
@@ -517,12 +545,12 @@ mod tests {
             section: veer_ebpf::spec::MapSection::Maps,
         })
         .unwrap();
-        configure_kernel_tc_flow_cache(Some(&m), false).unwrap();
+        configure_kernel_tc_flow_cache(Some(&m), false, true).unwrap();
         let off: TcFlowCacheStateV4 = m.lookup(&0u32).unwrap();
         assert_eq!(off.enabled, 0);
         assert!(!invalidate_kernel_tc_flow_cache(Some(&m)));
         assert_eq!(m.lookup::<u32, TcFlowCacheStateV4>(&0u32).unwrap(), off);
-        configure_kernel_tc_flow_cache(Some(&m), true).unwrap();
+        configure_kernel_tc_flow_cache(Some(&m), true, false).unwrap();
         let on: TcFlowCacheStateV4 = m.lookup(&0u32).unwrap();
         assert_eq!(on.enabled, 1);
         assert!(invalidate_kernel_tc_flow_cache(Some(&m)));
@@ -532,7 +560,7 @@ mod tests {
         std::thread::sleep(KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE * 4);
         assert_eq!(m.lookup::<u32, TcFlowCacheStateV4>(&0u32).unwrap().generation, on.generation.wrapping_add(3));
         assert!(!invalidate_kernel_tc_flow_cache(None));
-        configure_kernel_tc_flow_cache(None, true).unwrap();
+        configure_kernel_tc_flow_cache(None, true, true).unwrap();
     }
 }
 

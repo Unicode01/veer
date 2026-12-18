@@ -116,12 +116,26 @@ pub fn resolve_link(line: &Line, view: &LineView) -> Link {
     }
 }
 
+/// What the host says that the plan depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostView {
+    /// The configured core engine order has the XDP engine.
+    pub xdp: bool,
+    /// Whether an uplink's cake can tell the LAN devices behind Veer's NAT
+    /// apart (the option `veer_nat`). None: the host does not know the
+    /// option. Some(false): it does, but the kernel did not take it.
+    pub veer_nat: Option<bool>,
+}
+
 /// The full option set of a cake shaper, every option `net.qdisc.list`
 /// reports, so the result compares with what it lists and replaces the
-/// whole state. `compensation` None is raw.
-pub fn cake_options(bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, ingress: bool, ack_filter: bool, compensation: Option<Compensation>) -> Value {
+/// whole state. `compensation` None is raw; `veer_nat` None leaves the
+/// option out (see [`HostView`]).
+pub fn cake_options(
+    bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, veer_nat: Option<bool>, ingress: bool, ack_filter: bool, compensation: Option<Compensation>,
+) -> Value {
     let (overhead, mpu, link_layer) = compensation.map(|c| (c.overhead.clamp(-64, 256), c.mpu, c.link_layer)).unwrap_or((0, 0, "none"));
-    json!({
+    let mut options = json!({
         "bandwidth_bps": bandwidth_kbps * 1000,
         "diffserv": diffserv,
         "flow_mode": flow_mode,
@@ -138,7 +152,11 @@ pub fn cake_options(bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, ingres
         "split_gso": true,
         "autorate_ingress": false,
         "fwmark": 0,
-    })
+    });
+    if let Some(veer_nat) = veer_nat {
+        options["veer_nat"] = json!(veer_nat);
+    }
+    options
 }
 
 /// Whether the options a list item reports are the ones wanted.
@@ -172,11 +190,10 @@ pub fn lan_bandwidths(lans: &[Lan], shares: &BTreeMap<String, u64>, total: u64) 
         .collect()
 }
 
-/// The plan. `present` are the interfaces that exist; `xdp` says the
-/// configured core engine order has the XDP engine.
-pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BTreeSet<String>, xdp: bool) -> Plan {
+/// The plan. `present` are the interfaces that exist.
+pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BTreeSet<String>, host: HostView) -> Plan {
     let mut plan = Plan::default();
-    if xdp {
+    if host.xdp {
         plan.warnings.push(Warning {
             code: "xdp_engine",
             message: "the XDP forwarding engine is in kernel_engine_order: traffic it forwards bypasses the qdiscs and is not shaped".into(),
@@ -220,6 +237,10 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             None => groups.push((view.interface.clone(), vec![index])),
         }
     }
+    // After the NAT every IPv4 packet has the line's address. With veer_nat
+    // cake still knows the devices: fair between them, then between each
+    // one's flows. Without it only flows can be told apart.
+    let upload_flow_mode = if host.veer_nat == Some(true) { "dual-srchost" } else { "triple-isolate" };
     for (interface, members) in groups {
         let first = &settings.lines[members[0]];
         let view = &views[members[0]];
@@ -239,7 +260,7 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
         let message = if names.len() > 1 { format!("shared by lines {}", names.join(", ")) } else { String::new() };
         plan.shapers.push(Shaper {
             interface: interface.clone(),
-            options: cake_options(upload, "diffserv3", "triple-isolate", false, ack, compensation),
+            options: cake_options(upload, "diffserv3", upload_flow_mode, host.veer_nat, false, ack, compensation),
             entry: plan.entries.len(),
         });
         plan.entries.push(Entry { interface, role: "upload", lines: names, lan: String::new(), state: "active", bandwidth_kbps: upload, link: link.as_str(), message });
@@ -310,7 +331,7 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             entry.state = "active";
             plan.shapers.push(Shaper {
                 interface: lan.bridge.clone(),
-                options: cake_options(bandwidth, "besteffort", "dual-dsthost", true, false, compensation),
+                options: cake_options(bandwidth, "besteffort", "dual-dsthost", host.veer_nat.map(|_| false), true, false, compensation),
                 entry: plan.entries.len(),
             });
         }

@@ -378,7 +378,7 @@ mod tests {
         }
 
         // Flow cache state, local networks, occupancy.
-        configure_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), true).unwrap();
+        configure_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), true, false).unwrap();
         let state: TcFlowCacheStateV4 = coll.maps[KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME].lookup(&0u32).unwrap();
         assert_eq!(state.enabled, 1);
         let nets = &coll.maps[crate::kernel_runtime_linux::KERNEL_LOCAL_NETS_MAP_NAME];

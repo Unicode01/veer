@@ -1,5 +1,5 @@
 {
-  "version": 37,
+  "version": 38,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -62,6 +62,7 @@
       "control.netns_provider.v1",
       "control.netns_scoped.v1",
       "control.net_policy.v1",
+      "control.net_qdisc.veer_nat.v1",
       "control.net_transactions.v1",
       "control.durable_operations.v1",
       "control.tuntap_provider.v1",

@@ -10,7 +10,8 @@
 #         blocking (docs/DEVICES.md)
 #   bpftime bpftime.sh: what the terminal table costs per packet (kernel
 #         program statistics; QOS_BASE_VEER names an older daemon to
-#         compare with)
+#         compare with; QOS_AB_VARIANTS="marks flows" for the marks of
+#         docs/plugins/qos/DESIGN.md, section 5)
 #
 # Staged next to this file:
 #
@@ -35,7 +36,7 @@
 #
 # usage: run.sh [api|sqm|limit|bpftime] ["parts"]
 #   api parts: api (default)
-#   sqm parts: base sqm fair path rate state idle (default: all, about 8
+#   sqm parts: base sqm fair up path rate state idle (default: all, about 9
 #              minutes); QOS_WAN=pppoe runs it over PPPoE
 #   limit parts: list counters down up info block delete restart off
 #              (default: all, about 4 minutes)

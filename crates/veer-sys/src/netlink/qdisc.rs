@@ -462,8 +462,10 @@ pub fn qdisc_deserialize(m: &[u8]) -> Result<Qdisc> {
     Ok(q)
 }
 
-/// A qdisc notification of the `RTNLGRP_TC` group: `ty` is
-/// `RTM_NEWQDISC` (added or changed) or `RTM_DELQDISC`.
+/// A notification of the `RTNLGRP_TC` group about a qdisc (`ty` is
+/// `RTM_NEWQDISC`, added or changed, or `RTM_DELQDISC`) or about a filter on
+/// a qdisc (`RTM_NEWTFILTER`, `RTM_DELTFILTER`; `qdisc` then holds the
+/// filter's handle and kind, and the qdisc's handle as the parent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QdiscUpdate {
     pub ty: u16,
@@ -473,17 +475,27 @@ pub struct QdiscUpdate {
 impl QdiscUpdate {
     /// The root qdisc of its link (not a child, `clsact` or `ingress`).
     pub fn is_root(&self) -> bool {
-        self.qdisc.parent == TC_H_ROOT
+        !self.is_filter() && self.qdisc.parent == TC_H_ROOT
+    }
+
+    /// A filter on a qdisc other than `clsact` and `ingress`.
+    pub fn is_filter(&self) -> bool {
+        matches!(self.ty, nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER)
     }
 }
 
 /// The update one message of the `RTNLGRP_TC` group carries, or None for a
-/// message about a class or a filter (the group delivers those too).
+/// message about a class, or about a filter of `clsact` or `ingress` (the
+/// group delivers those too).
 pub fn qdisc_update(ty: u16, data: &[u8]) -> Option<Result<QdiscUpdate>> {
-    if ty != nl::RTM_NEWQDISC && ty != nl::RTM_DELQDISC {
-        return None;
+    match ty {
+        nl::RTM_NEWQDISC | nl::RTM_DELQDISC => Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc })),
+        // The handles of clsact and ingress, and a shared block's, have
+        // this major; Veer's own programs hang there.
+        nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER if Tcmsg::deserialize(data).parent & TC_H_MAJ_MASK == TC_H_MAJ_MASK => None,
+        nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER => Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc })),
+        _ => None,
     }
-    Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc }))
 }
 
 fn tcmsg_data(ifindex: i32, handle: u32, parent: u32) -> RequestData {
@@ -765,8 +777,16 @@ mod tests {
         // clsact and ingress hang below their own parent, not the root.
         let clsact = qdisc_update(nl::RTM_NEWQDISC, &message(0xFFFF_0000, 0xFFFF_FFF1, b"clsact\0")).unwrap().unwrap();
         assert!(!clsact.is_root());
-        for ty in [40u16, 41, 44, 45] {
+        for ty in [40u16, 41] {
             assert!(qdisc_update(ty, &cake).is_none(), "message type {ty}");
+        }
+        // A filter on the cake, but none of clsact's.
+        assert_eq!((nl::RTM_NEWTFILTER, nl::RTM_DELTFILTER), (44, 45));
+        for ty in [44u16, 45] {
+            let filter = qdisc_update(ty, &message(1, 0x8001_0000, b"bpf\0")).unwrap().unwrap();
+            assert!(filter.is_filter() && !filter.is_root());
+            assert_eq!((filter.qdisc.ifindex, filter.qdisc.parent, filter.qdisc.kind.as_str()), (7, 0x8001_0000, "bpf"));
+            assert!(qdisc_update(ty, &message(1, 0xFFFF_FFF2, b"bpf\0")).is_none());
         }
         assert!(qdisc_update(nl::RTM_NEWQDISC, &[0u8; 4]).unwrap().is_err());
     }

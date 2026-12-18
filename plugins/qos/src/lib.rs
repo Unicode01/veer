@@ -23,7 +23,7 @@ use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::{bail, export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};
 
 use config::Settings;
-use plan::{Lan, LineView, Plan};
+use plan::{HostView, Lan, LineView, Plan};
 
 const PLUGIN_ID: &str = "qos";
 const RECORD_KEY: &str = "default";
@@ -33,6 +33,8 @@ const EVENT_DELAY_MS: u64 = 250;
 /// Tries again while a shaper could not be set.
 const RETRY_TIMER: &str = "qos_retry";
 const RETRY_DELAY_MS: u64 = 30_000;
+/// The host has cake's option `veer_nat`.
+const VEER_NAT_FEATURE: &str = "control.net_qdisc.veer_nat.v1";
 /// The most LAN Core status records read.
 const MAX_LANS: u64 = 64;
 
@@ -41,11 +43,14 @@ pub struct Qos {
     active: bool,
     /// The interfaces the plan in force names.
     watched: BTreeSet<String>,
+    /// The kernel did not take `veer_nat` (the host's error); settings
+    /// written again try it again.
+    veer_nat_refused: Option<String>,
 }
 
 impl Plugin for Qos {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(Qos { active: false, watched: BTreeSet::new() })
+        Ok(Qos { active: false, watched: BTreeSet::new(), veer_nat_refused: None })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
@@ -57,6 +62,7 @@ impl Plugin for Qos {
             }
             "onResourceApply" => {
                 if js::text(g(g(ctx, "resource"), "id")) == "settings" {
+                    self.veer_nat_refused = None;
                     self.reconcile(host)?;
                 }
                 Ok(Outcome::Done)
@@ -222,11 +228,10 @@ fn read_lans(host: &Host) -> Vec<Lan> {
     lans
 }
 
-/// Whether the configured core engine order has the XDP engine.
-fn xdp_engine(host: &Host) -> bool {
-    host.call("plugin.host", json!([]))
-        .map(|info| js::array(g(&info, "kernel_engine_order")).iter().any(|engine| engine.as_str() == Some("xdp")))
-        .unwrap_or(false)
+fn host_view(host: &Host) -> HostView {
+    let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
+    let has = |list: &str, name: &str| js::array(g(&info, list)).iter().any(|item| item.as_str() == Some(name));
+    HostView { xdp: has("kernel_engine_order", "xdp"), veer_nat: has("available_features", VEER_NAT_FEATURE).then_some(true) }
 }
 
 /// What a refused replace means for the status.
@@ -279,9 +284,14 @@ impl Qos {
         let present: BTreeSet<String> = current.keys().cloned().collect();
         let views = line_views(host, &settings, &present);
         let lans = if settings.lines.iter().any(|line| line.download_kbps > 0) { read_lans(host) } else { Vec::new() };
-        let Plan { shapers, mut entries, mut warnings, watched } = plan::build(&settings, &views, &lans, &present, xdp_engine(host));
+        let mut host_view = host_view(host);
+        if self.veer_nat_refused.is_some() {
+            host_view.veer_nat = host_view.veer_nat.map(|_| false);
+        }
+        let Plan { mut shapers, mut entries, mut warnings, watched } = plan::build(&settings, &views, &lans, &present, host_view);
         let mut refused = false;
-        for shaper in &shapers {
+        for index in 0..shapers.len() {
+            let shaper = &shapers[index];
             let item = current.get(&shaper.interface);
             let in_force = item.is_some_and(|item| {
                 js::is_true(g(item, "owned")) && js::text(g(item, "kind")) == "cake" && plan::options_match(g(item, "options"), &shaper.options)
@@ -289,14 +299,28 @@ impl Qos {
             if in_force {
                 continue;
             }
-            let request = json!([{"interface": shaper.interface, "kind": "cake", "options": shaper.options}]);
-            if let Err(err) = host.call("net.qdisc.replace", request) {
+            let replace = |shaper: &plan::Shaper| host.call("net.qdisc.replace", json!([{"interface": shaper.interface, "kind": "cake", "options": shaper.options}]));
+            let mut set = replace(shaper);
+            if let Err(err) = &set {
+                // Only the part that tells the devices apart failed: shape
+                // without it, here and on the other lines.
+                if err.to_string().contains("veer_nat") && shaper.options["veer_nat"] == true {
+                    self.veer_nat_refused = Some(err.to_string());
+                    host_view.veer_nat = Some(false);
+                    shapers = plan::build(&settings, &views, &lans, &present, host_view).shapers;
+                    set = replace(&shapers[index]);
+                }
+            }
+            if let Err(err) = set {
                 refused = true;
                 let message = err.to_string();
-                let entry = &mut entries[shaper.entry];
+                let entry = &mut entries[shapers[index].entry];
                 entry.state = failure_state(&message);
                 entry.message = message;
             }
+        }
+        if let Some(reason) = self.veer_nat_refused.as_ref().filter(|_| shapers.iter().any(|shaper| entries[shaper.entry].role == "upload")) {
+            warnings.push(plan::Warning { code: "upload_per_flow", message: reason.clone() });
         }
         let keep: BTreeSet<String> = shapers.iter().map(|shaper| shaper.interface.clone()).collect();
         let removed_warnings = remove_owned_from(host, &current, &keep);

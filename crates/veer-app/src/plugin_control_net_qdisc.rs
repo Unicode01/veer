@@ -51,7 +51,9 @@ pub trait PluginControlNetQdiscAdmin: Send + Sync {
     /// The root qdisc of `interface`, or of every link when it is empty
     /// (sorted by name).
     fn qdisc_list(&self, interface: &str) -> Result<Vec<PluginControlNetQdiscInfo>>;
-    /// `tc qdisc replace dev <interface> root <kind> <options>`.
+    /// `tc qdisc replace dev <interface> root <kind> <options>`, with the
+    /// classifier of `veer_nat` put on the new root or taken off it. A
+    /// failure leaves the root as it was.
     fn qdisc_replace(&self, req: &PluginControlNetQdiscRequest) -> Result<()>;
     /// Deletes the root of `interface` if its handle is `handle`; false
     /// when it is not there (another handle, or the kernel's default).
@@ -68,6 +70,9 @@ pub struct PluginControlNetQdiscInfo {
     pub handle: u32,
     /// The options, for a cake.
     pub cake: Option<CakeOptions>,
+    /// The option `veer_nat`: the cake has the classifier that reads the
+    /// marks of the forwarding programs (crate::lan_sender_mark_linux).
+    pub veer_nat: bool,
     pub stats: Option<QdiscStats>,
     /// The cake xstats, for a cake.
     pub cake_stats: Option<CakeStats>,
@@ -92,6 +97,8 @@ pub struct PluginControlNetQdiscRequest {
     pub interface: String,
     pub kind: String,
     pub cake: CakeOptions,
+    /// See [`PluginControlNetQdiscInfo::veer_nat`].
+    pub veer_nat: bool,
 }
 
 // ======== the cake options ========
@@ -131,6 +138,7 @@ pub const CAKE_OPTION_NAMES: &[&str] = &[
     "diffserv",
     "flow_mode",
     "nat",
+    "veer_nat",
     "ack_filter",
     "overhead",
     "mpu",
@@ -181,13 +189,22 @@ fn bool_value(name: &str, value: &Value) -> Result<bool> {
     }
 }
 
+/// A request's cake options: the kernel's, and the one Veer adds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginControlCakeOptions {
+    pub kernel: CakeOptions,
+    /// See [`PluginControlNetQdiscInfo::veer_nat`].
+    pub veer_nat: bool,
+}
+
 /// The cake settings of a request's `options` (None = none given): every
 /// option not given takes the value a cake added without options has, so
 /// a replace sets the whole state, not a merge. Unknown names, values of
 /// the wrong type and values out of range are refused by name.
-pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result<CakeOptions> {
+pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result<PluginControlCakeOptions> {
     let mut o = CakeOptions::default();
-    let Some(options) = options else { return Ok(o) };
+    let mut veer_nat = false;
+    let Some(options) = options else { return Ok(PluginControlCakeOptions::default()) };
     let mut given: BTreeMap<String, Value> = BTreeMap::new();
     for key in options.keys() {
         if !CAKE_OPTION_NAMES.contains(&key.as_str()) {
@@ -208,6 +225,7 @@ pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result
             "diffserv" => o.diffserv_mode = enum_value(DIFFSERV_NAMES, name, value)?,
             "flow_mode" => o.flow_mode = enum_value(FLOW_MODE_NAMES, name, value)?,
             "nat" => o.nat = bool_value(name, value)?,
+            "veer_nat" => veer_nat = bool_value(name, value)?,
             "ack_filter" => o.ack_filter = enum_value(ACK_FILTER_NAMES, name, value)?,
             "overhead" => {
                 o.overhead = int_value(name, value, -64, 256)? as i32;
@@ -244,17 +262,18 @@ pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result
         Some(flag) => flag,
         None => !overhead_given,
     };
-    Ok(o)
+    Ok(PluginControlCakeOptions { kernel: o, veer_nat })
 }
 
 /// The `options` of a list item: every option, under its request name, so
 /// that the map given back to replace sets the same state.
-pub fn plugin_control_cake_options_map(o: &CakeOptions) -> GoValue {
+pub fn plugin_control_cake_options_map(o: &CakeOptions, veer_nat: bool) -> GoValue {
     let mut out: BTreeMap<String, GoValue> = BTreeMap::new();
     out.insert("bandwidth_bps".into(), GoValue::Uint(o.base_rate.saturating_mul(8)));
     out.insert("diffserv".into(), enum_name(DIFFSERV_NAMES, o.diffserv_mode));
     out.insert("flow_mode".into(), enum_name(FLOW_MODE_NAMES, o.flow_mode));
     out.insert("nat".into(), GoValue::Bool(o.nat));
+    out.insert("veer_nat".into(), GoValue::Bool(veer_nat));
     out.insert("ack_filter".into(), enum_name(ACK_FILTER_NAMES, o.ack_filter));
     out.insert("overhead".into(), GoValue::Int(o.overhead as i64));
     out.insert("mpu".into(), GoValue::Int(o.mpu as i64));
@@ -326,7 +345,7 @@ pub fn plugin_control_qdisc_info_map(info: &PluginControlNetQdiscInfo, owned: bo
     out.insert("owned".into(), GoValue::Bool(owned));
     if plugin_control_net_qdisc_kind_allowed(&info.kind) {
         if let Some(cake) = &info.cake {
-            out.insert("options".into(), plugin_control_cake_options_map(cake));
+            out.insert("options".into(), plugin_control_cake_options_map(cake, info.veer_nat));
         }
     }
     if with_stats {
@@ -462,10 +481,14 @@ impl PluginControlHost {
             Value::Object(options) if options.class_name() == "Object" => Some(options),
             _ => throwf!("{API}: options must be an object"),
         };
-        let cake = match parse_plugin_control_cake_options(options.as_ref()) {
+        let PluginControlCakeOptions { kernel: cake, veer_nat } = match parse_plugin_control_cake_options(options.as_ref()) {
             Ok(cake) => cake,
             Err(err) => return Err(api_error(API, &err)),
         };
+        // A packet loses its mark on the way into another namespace.
+        if veer_nat && normalize_plugin_control_namespace(&namespace) != "host" {
+            throwf!("{API}: option veer_nat works only in the host namespace, where Veer forwards");
+        }
         let admin = self.net_admin_in_namespace_or_throw(&namespace, API)?;
         require_net_access(self, "qdisc.write", &interface, API)?;
         let qdisc = qdisc_admin(admin.as_ref(), API)?;
@@ -512,7 +535,7 @@ impl PluginControlHost {
                 Err(err) => return Err(api_error(API, &err)),
             }
         };
-        let req = PluginControlNetQdiscRequest { namespace: namespace.clone(), interface: interface.clone(), kind, cake };
+        let req = PluginControlNetQdiscRequest { namespace: namespace.clone(), interface: interface.clone(), kind, cake, veer_nat };
         if let Err(err) = qdisc.qdisc_replace(&req) {
             // One qdisc change is atomic in the kernel: nothing to undo but
             // the lease this call took.
@@ -601,8 +624,11 @@ mod linux {
 
     use super::{PluginControlNetQdiscAdmin, PluginControlNetQdiscInfo, PluginControlNetQdiscRequest};
     use crate::config::go_trim_space;
+    use crate::lan_sender_mark_linux::{lan_sender_classifier_attached, set_lan_sender_classifier};
     use crate::plugin_control_net_linux::{plugin_control_net_link_by_name, plugin_control_net_retry_dump, LinuxPluginControlNetAdmin};
 
+    /// A link's item. A root cake takes one more request, for its
+    /// classifiers.
     fn info_of(link: &Link, root: Option<&tc::Qdisc>) -> PluginControlNetQdiscInfo {
         let mut info = PluginControlNetQdiscInfo { interface: link.attrs.name.clone(), if_index: link.attrs.index as i64, ..Default::default() };
         let Some(root) = root else {
@@ -618,6 +644,7 @@ mod linux {
             if !root.app_stats.is_empty() {
                 info.cake_stats = tc::decode_cake_stats(&root.app_stats).ok();
             }
+            info.veer_nat = !root.is_default() && lan_sender_classifier_attached(link.attrs.index, root.handle);
         }
         info
     }
@@ -648,16 +675,29 @@ mod linux {
                 return Err(anyhow!("unsupported qdisc kind {}", veer_gocompat::fmt::quote(&req.kind)));
             }
             let link = plugin_control_net_link_by_name(go_trim_space(&req.interface))?;
+            let index = link.attrs.index;
             let qdiscs = plugin_control_net_retry_dump(netlink::qdisc_list)?;
+            let current = root_of(&qdiscs, index)
+                .filter(|q| q.kind == "cake" && !q.is_default())
+                .and_then(|q| tc::decode_cake_options(&q.options).ok());
             // A cake with nat on changed in place needs nat turned off; NAT
             // is sent only then or when wanted (see cake_options_attr).
-            let current_nat = root_of(&qdiscs, link.attrs.index)
-                .filter(|q| q.kind == "cake" && q.handle & tc::TC_H_MAJ_MASK != 0)
-                .and_then(|q| tc::decode_cake_options(&q.options).ok())
-                .is_some_and(|o| o.nat);
-            let options = tc::cake_options_attr(&req.cake, current_nat);
-            match netlink::qdisc_replace_root(link.attrs.index, "cake", Some(options)) {
-                Ok(()) => Ok(()),
+            let options = tc::cake_options_attr(&req.cake, current.is_some_and(|o| o.nat));
+            match netlink::qdisc_replace_root(index, "cake", Some(options)) {
+                Ok(()) => {
+                    let handle = netlink::qdisc_root(index)?.filter(|q| q.kind == "cake").map(|q| q.handle).unwrap_or_default();
+                    let Err(err) = set_lan_sender_classifier(index, handle, req.veer_nat) else { return Ok(()) };
+                    // Back to what was there: one change or none.
+                    let undone = match &current {
+                        Some(before) => netlink::qdisc_replace_root(index, "cake", Some(tc::cake_options_attr(before, req.cake.nat))),
+                        None => netlink::qdisc_delete_root(index, handle),
+                    };
+                    let err = err.context("cake veer_nat");
+                    Err(match undone {
+                        Ok(()) => err,
+                        Err(undo) => err.context(format!("the qdisc could not be put back ({undo:#})")),
+                    })
+                }
                 Err(err) if netlink::errno_is(&err, errno(rustix::io::Errno::NOENT)) => {
                     Err(anyhow!("the kernel has no cake qdisc (module sch_cake is not available)"))
                 }

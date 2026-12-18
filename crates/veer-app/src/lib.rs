@@ -153,6 +153,8 @@ pub mod kernel_tc_egress_nat_new_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tc_flow_cache_linux;
 #[cfg(target_os = "linux")]
+pub mod lan_sender_mark_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_tc_fragment_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_tc_icmp_error_linux;

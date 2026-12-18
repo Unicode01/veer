@@ -235,6 +235,8 @@ pub const TC_FLOW_MIGRATION_FLAG_V6_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_V
 
 pub const KERNEL_NAT_CONFIG_FLAG_TC_REDIRECT_NEIGH_FAST: u32 = 0x1;
 pub const KERNEL_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE: u32 = 0x2;
+/// A shaper reads the LAN sender marks (crate::lan_sender_mark_linux).
+pub const KERNEL_NAT_CONFIG_FLAG_MARK_LAN_SENDER: u32 = 0x4;
 
 /// Go `kernelTCAttachmentProgramMode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -966,6 +968,16 @@ pub struct TcRuntimeState {
     /// Called with each new collection before its programs attach
     /// (crate::device_table); set only while the terminal table is on.
     pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
+    /// The runtime's `lan_sender_marks`.
+    pub lan_sender_marks: Arc<crate::lan_sender_mark_linux::LanSenderMarks>,
+}
+
+impl TcRuntimeState {
+    /// The flags for nat_config_v4: the fixed settings' and the switch of
+    /// the LAN sender marks.
+    fn nat_config_flags_locked(&self) -> u32 {
+        self.conf.nat_config_flags() | if self.lan_sender_marks.on() { KERNEL_NAT_CONFIG_FLAG_MARK_LAN_SENDER } else { 0 }
+    }
 }
 
 /// Go `linuxKernelRuleRuntime`, the TC engine.
@@ -978,6 +990,9 @@ pub struct LinuxKernelRuleRuntime {
     /// Not in Go: the member ports the fast path sends on. Locks itself and
     /// is driven outside `state` (kernel_tc_bridge_ports_linux.rs).
     pub bridge_ports: crate::kernel_tc_bridge_ports_linux::BridgePortMirror,
+    /// Not in Go: whether packets to the uplinks carry a mark for their LAN
+    /// sender. Locks itself, like `bridge_ports`.
+    pub lan_sender_marks: Arc<crate::lan_sender_mark_linux::LanSenderMarks>,
     /// Go `lastPluginSnapshot` (an `atomic.Pointer`): the plugin state the
     /// last plugin view saw, served while a reconcile holds the lock.
     pub last_plugin_snapshot: Mutex<Option<Arc<PluginRuntimeSnapshot>>>,
@@ -1030,8 +1045,10 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
     let bridge_ports = crate::kernel_tc_bridge_ports_linux::BridgePortMirror::default();
     bridge_ports.set_bridge_kfunc(conf.enable_bridge_kfunc);
     let conf = Arc::new(conf);
+    let lan_sender_marks = Arc::new(crate::lan_sender_mark_linux::LanSenderMarks::default());
     let state = TcRuntimeState {
         conf: conf.clone(),
+        lan_sender_marks: lan_sender_marks.clone(),
         attachment_mode: KernelTCAttachmentProgramMode::Legacy,
         tcp_idle_timeout: new_kernel_tcp_idle_timeout_state(tcp_idle_timeout_seconds),
         ..Default::default()
@@ -1042,6 +1059,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         reconciling: KernelReconcileGate::default(),
         bridge_neighbors: BridgeNeighborKeepalive::default(),
         bridge_ports,
+        lan_sender_marks,
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
         egress_target_exits: Mutex::new(BTreeMap::new()),
@@ -1196,6 +1214,7 @@ impl LinuxKernelRuleRuntime {
         // The collection may be new, and what the reconcile attached may
         // sit on a bridge's egress.
         self.bridge_ports.resync(&GoTime::now(), coll.as_deref());
+        self.lan_sender_marks.adopt(coll.as_deref());
         results
     }
 
@@ -1442,10 +1461,17 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
 
     fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, bridge_or_vlan: bool) {
         self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, bridge_or_vlan);
+        if deleted {
+            self.lan_sender_marks.note_link_deleted(link_index);
+        }
     }
 
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
+    }
+
+    fn note_shaper_classifiers(&self) {
+        self.lan_sender_marks.refresh();
     }
 
     /// Both IPv4 flow banks; the IPv6 flows carry no terminal.
@@ -2429,14 +2455,14 @@ impl TcRuntimeState {
         if let Err(err) = sync_kernel_occupancy_map_from_collection_exact(coll, true) {
             log::printf!("kernel dataplane reconcile: sync tc occupancy counters failed before attach: {err:#}");
         }
-        if let Err(err) = configure_kernel_tc_flow_cache(coll_map(coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), self.conf.enable_flow_cache) {
+        if let Err(err) = configure_kernel_tc_flow_cache(coll_map(coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), self.conf.enable_flow_cache, self.lan_sender_marks.on()) {
             log::printf!("kernel dataplane reconcile: configure tc flow cache failed, leaving it off: {err:#}");
         }
         if let Err(err) = sync_kernel_nat_config_map(
             coll_map(coll, KERNEL_NAT_CONFIG_MAP_NAME),
             self.conf.nat_port_min,
             self.conf.nat_port_max,
-            self.conf.nat_config_flags(),
+            self.nat_config_flags_locked(),
         ) {
             let msg = format!("sync kernel nat config map: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane nat config map sync failed: {err:#}"));
@@ -2887,7 +2913,7 @@ impl TcRuntimeState {
             coll_map(&coll, KERNEL_NAT_CONFIG_MAP_NAME),
             self.conf.nat_port_min,
             self.conf.nat_port_max,
-            self.conf.nat_config_flags(),
+            self.nat_config_flags_locked(),
         ) {
             return fail(self, &created_attachments, err.context("sync kernel nat config map"));
         }
