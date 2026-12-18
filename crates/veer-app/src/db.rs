@@ -37,10 +37,12 @@ pub fn init_db(path: &str) -> Result<Db> {
     store::init_db(path)
 }
 
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_table(db: &Db, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     store::ensure_table(db, table, columns)
 }
 
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_constraint_indexes(db: &Db, indexes: &[DbConstraintIndexDefinition]) -> Result<()> {
     store::ensure_constraint_indexes(db, indexes)
 }
@@ -699,7 +701,7 @@ mod tests {
 
     use veer_store::{ExecResult, GoRow, RuleStore};
 
-    use super::test_support::{open_test_db, TempDir};
+    use super::test_support::open_test_db;
     use super::*;
 
     /// Go `countingRuleStore`: counts successful queries.
@@ -727,7 +729,7 @@ mod tests {
         }
     }
 
-    use rusqlite::types::ToSql;
+    use veer_store::ToSql;
 
     fn index_names(db: &Db) -> BTreeSet<String> {
         let mut got = BTreeSet::new();
@@ -757,10 +759,11 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "store-sqlite")]
     #[test]
     fn ensure_constraint_indexes_skips_dirty_duplicate_data() {
         // Go openSchemaOnlyTestDB: the tables without any index.
-        let dir = TempDir::new();
+        let dir = super::test_support::TempDir::new();
         let db = Db::open(&(dir.join("forward-schema-only.db") + "?_pragma=journal_mode(WAL)"));
         for (table, cols) in SCHEMA {
             ensure_table(&db, table, cols).unwrap_or_else(|e| panic!("ensureTable({table}) error = {e:#}"));

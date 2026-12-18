@@ -32,6 +32,10 @@ pub fn kernel_load_settings_tag(settings: KernelLoadSettings) -> String {
 }
 
 #[cfg(test)]
+#[path = "../build/line_info.rs"]
+mod line_info;
+
+#[cfg(test)]
 mod tests {
     //! kernel_load_settings_linux_test.go (the instruction-level fold tests
     //! are veer-ebpf's fold::tests).
@@ -78,6 +82,31 @@ mod tests {
             assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 0, "a second fold found reads left");
             assert_eq!(spec.variable_value(KERNEL_LOAD_TRAFFIC_STATS_VARIABLE).unwrap(), &(traffic_stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(KERNEL_LOAD_TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
+        }
+    }
+
+    /// VEER_EBPF_LINE_INFO=0 (build.rs) takes the source lines out and
+    /// nothing else.
+    #[test]
+    fn an_object_without_line_info_loads_the_same_programs() {
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        if object.is_empty() {
+            eprintln!("skipped: forward-tc-bpf.o was not embedded");
+            return;
+        }
+        let Some(stripped) = line_info::without_line_info(object) else {
+            return; // This build has taken them out.
+        };
+        assert!(stripped.len() * 2 < object.len(), "{} of {} bytes left", stripped.len(), object.len());
+        assert!(line_info::without_line_info(&stripped).is_none());
+        let (full, small) = (CollectionSpec::from_bytes(object).unwrap(), CollectionSpec::from_bytes(&stripped).unwrap());
+        assert_eq!(full.programs.keys().collect::<Vec<_>>(), small.programs.keys().collect::<Vec<_>>());
+        assert_eq!(full.maps.keys().collect::<Vec<_>>(), small.maps.keys().collect::<Vec<_>>());
+        for (name, program) in &full.programs {
+            let other = &small.programs[name];
+            assert_eq!(format!("{:?}", program.instructions), format!("{:?}", other.instructions), "{name}");
+            assert_eq!(format!("{:?}", program.func_info), format!("{:?}", other.func_info), "{name}");
+            assert!(!program.line_info.is_empty() && other.line_info.is_empty(), "{name}");
         }
     }
 

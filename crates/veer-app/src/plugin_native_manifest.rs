@@ -12,6 +12,7 @@ use veer_gocompat::fmt::quote;
 use veer_gocompat::json::{self, Decoder, GoMap, GoValue, RawJson};
 
 use crate::config::go_trim_space;
+use crate::edition;
 use crate::model::{LoadedPlugin, PluginControl, PluginHostFeatureStatus, PluginNativeLibrary, PluginNativeRegisterCondition, PluginNativeRegistration};
 use crate::plugin_json::reject_plugin_duplicate_json_keys;
 use crate::plugin_manifest::pending::*;
@@ -226,7 +227,7 @@ pub fn plugin_native_register_calls(plugin: &LoadedPlugin, available: &[String])
     }
     let ui = std::slice::from_ref(&register.ui);
     let mut sections: Vec<(&str, &[RawJson])> = register_sections(register).to_vec();
-    if !register.ui.is_empty() {
+    if edition::PLUGIN_PAGES && !register.ui.is_empty() {
         sections.push(("ui.register", ui));
     }
     for (method, entries) in sections {
@@ -262,6 +263,7 @@ pub fn resolve_plugin_native_control(plugin: &mut LoadedPlugin) -> Result<()> {
 /// sha256 must match.
 pub fn resolve_plugin_native_control_for(plugin: &mut LoadedPlugin, host_triple: &str) -> Result<()> {
     let root_dir = plugin.root_dir.clone();
+    let id = plugin.id().to_string();
     let Some(control) = plugin.plugin_manifest__control.as_deref_mut() else {
         return Err(anyhow!("control is missing"));
     };
@@ -285,6 +287,18 @@ pub fn resolve_plugin_native_control_for(plugin: &mut LoadedPlugin, host_triple:
             let real_path = eval_symlinks(&join_native(&root_dir, &library.path)).map_err(|err| anyhow!("library {triple}: {err}"))?;
             plugin.native_library_path = real_path;
             plugin.native_library_sha256 = got;
+        }
+    }
+    if !edition::PLUGIN_HOST {
+        // Nothing here loads a library from a file.
+        plugin.native_library_path = String::new();
+        plugin.native_library_sha256 = String::new();
+    }
+    if plugin.native_library_path.is_empty() && !control.library.is_empty() {
+        if let Some((library, digest)) = crate::plugin_builtin::linked_library(&id, &root_dir) {
+            digests.push(format!("{library}={digest}"));
+            plugin.native_library_path = library;
+            plugin.native_library_sha256 = digest;
         }
     }
     let mut manifest_path = join_native(&root_dir, PLUGIN_MANIFEST_FILE);

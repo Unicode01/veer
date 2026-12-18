@@ -95,6 +95,7 @@ use veer_gocompat::time::{GoDuration, GoTime};
 use veer_store::Db;
 
 use crate::dataplane_policy::EgressTarget;
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 use crate::host_network::InterfaceInfo;
 use crate::model::{
@@ -828,9 +829,11 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         drop(ln);
         let _ = std::fs::remove_file(&sock_path);
     };
-    if let Err(err) = recover_plugin_package_state_if_present(&cfg, &db) {
-        abandon(ln);
-        return Err(err.context("recover plugin package state"));
+    if edition::PLUGIN_HOST {
+        if let Err(err) = recover_plugin_package_state_if_present(&cfg, &db) {
+            abandon(ln);
+            return Err(err.context("recover plugin package state"));
+        }
     }
     if let Err(err) = recover_pending_plugin_resource_migrations(&db) {
         abandon(ln);
@@ -917,7 +920,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     pm.managed_runtime_reload_loop.store(true, Ordering::SeqCst);
     runtime.spawn(pm.clone().managed_runtime_reload_loop());
     runtime.spawn(pm.clone().redistribute_loop());
-    if cfg.plugins_enabled() {
+    if edition::PLUGIN_HOST && cfg.plugins_enabled() {
         runtime.spawn(pm.clone().plugin_repository_refresh_loop());
     } else {
         pm.plugin_repository_refresh_done.close();

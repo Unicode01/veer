@@ -17,6 +17,7 @@ forward-linux-arm64
 /veer.exe
 veer-linux-amd64
 veer-linux-arm64
+veer-embedded-linux-*
 veer-plugins.tar.gz
 veer-plugin-sdk.tar.gz
 *.test

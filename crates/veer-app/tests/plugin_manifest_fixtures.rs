@@ -580,6 +580,7 @@ fn run_case(case: &Case) -> Option<anyhow::Result<RawJson>> {
     })
 }
 
+#[cfg_attr(not(feature = "webui"), ignore = "a build without the panel registers no pages")]
 #[test]
 fn plugin_manifest_matches_go() {
     let mut cases: GoSlice<Case> = GoSlice::nil();

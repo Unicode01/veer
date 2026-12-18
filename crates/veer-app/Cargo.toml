@@ -15,7 +15,10 @@ veer-model = { path = "../veer-model" }
 anyhow = { workspace = true }
 veer-sys = { path = "../veer-sys" }
 # internal/store (db.go wraps it; the ProcessManager holds the pool).
-veer-store = { path = "../veer-store" }
+veer-store = { path = "../veer-store", default-features = false }
+# The plugins linked into this binary (the plugin-<id> features); without
+# one of those an empty list.
+veer-builtin-plugins = { path = "../veer-builtin-plugins" }
 # internal/managednet (runtime_support.go's addr-reload check, the managed
 # network runtime and its support files).
 veer-managednet = { path = "../veer-managednet" }
@@ -147,9 +150,6 @@ command-fds = "0.3"
 nix = { version = "0.31", default-features = false, features = ["net"] }
 
 [dev-dependencies]
-# Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
-# same crate and features veer-store builds, so nothing extra compiles).
-rusqlite = { workspace = true }
 # Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
 # host's tests drive the plugin host API with small JavaScript plugins, as
 # the Go tests did with goja. Pure Rust; no default features (Temporal,
@@ -157,6 +157,31 @@ rusqlite = { workspace = true }
 boa_engine = { version = "0.22", default-features = false }
 
 [features]
+# What the binary contains (docs/EDITIONS.md; src/edition.rs).
+default = ["webui", "plugin-host", "store-sqlite"]
+# The panel's files, and the plugins' pages of the linked plugins.
+webui = ["veer-builtin-plugins/webui"]
+# Plugins installed and loaded at run time, in worker processes.
+plugin-host = []
+# The database: SQLite, or one file kept by veer-store itself. With both,
+# SQLite.
+store-sqlite = ["veer-store/store-sqlite"]
+store-fs = ["veer-store/store-fs"]
+# Plugins linked into the binary. Any of them sets linked-plugins.
+linked-plugins = []
+plugin-ddns = ["linked-plugins", "veer-builtin-plugins/plugin-ddns"]
+plugin-dns-core = ["linked-plugins", "veer-builtin-plugins/plugin-dns-core"]
+plugin-firewall = ["linked-plugins", "veer-builtin-plugins/plugin-firewall"]
+plugin-lan-core = ["linked-plugins", "veer-builtin-plugins/plugin-lan-core"]
+plugin-multiwan = ["linked-plugins", "veer-builtin-plugins/plugin-multiwan"]
+plugin-packet-observer = ["linked-plugins", "veer-builtin-plugins/plugin-packet-observer"]
+plugin-pppoe-client = ["linked-plugins", "veer-builtin-plugins/plugin-pppoe-client"]
+plugin-qos = ["linked-plugins", "veer-builtin-plugins/plugin-qos"]
+plugin-router-wizard = ["linked-plugins", "veer-builtin-plugins/plugin-router-wizard"]
+plugin-upnp = ["linked-plugins", "veer-builtin-plugins/plugin-upnp"]
+plugin-vpn-core = ["linked-plugins", "veer-builtin-plugins/plugin-vpn-core"]
+plugin-vtolocal = ["linked-plugins", "veer-builtin-plugins/plugin-vtolocal"]
+plugin-wan-core = ["linked-plugins", "veer-builtin-plugins/plugin-wan-core"]
 # Go build tag `veer_kfuncs`: embed the optional veer_kfuncs kernel module's
 # ABI probes and source (kernel_module_linux.rs instead of
 # kernel_module_disabled.rs on Linux).

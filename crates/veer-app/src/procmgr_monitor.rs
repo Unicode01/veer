@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 
 use veer_gocompat::log;
@@ -161,9 +162,11 @@ impl PmState {
             due.push(due_after(&catalog.plugin_catalog_check_at, PLUGIN_CATALOG_DRIFT_SAFETY_EVERY, now));
         }
         let pr = &self.plugin_reconcile;
-        let probation_idle = plugin_package_probation_check_idle(pr.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now);
-        let probation_every = if probation_idle { PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY } else { PLUGIN_PACKAGE_PROBATION_CHECK_EVERY };
-        due.push(due_after(&pr.plugin_probation_check_at, probation_every, now));
+        if edition::PLUGIN_HOST {
+            let probation_idle = plugin_package_probation_check_idle(pr.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now);
+            let probation_every = if probation_idle { PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY } else { PLUGIN_PACKAGE_PROBATION_CHECK_EVERY };
+            due.push(due_after(&pr.plugin_probation_check_at, probation_every, now));
+        }
         if !go_trim_space(&pr.plugin_reconcile_last_error).is_empty() {
             due.push(if pr.plugin_reconcile_next_retry_at.is_zero() { GoDuration(0) } else { pr.plugin_reconcile_next_retry_at.sub(now) });
         }
@@ -311,7 +314,8 @@ impl ProcessManager {
     /// See [`PmState::monitor_next_delay_locked`]. Also hands the plugin
     /// directory watch (which a pass may have opened) the wake.
     pub fn monitor_next_delay(&self) -> GoDuration {
-        let plugins_enabled = self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
+        // Without a plugin host there is no directory to watch.
+        let plugins_enabled = edition::PLUGIN_HOST && self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
         let st = self.state.lock();
         if let Some(watch) = &st.plugin_catalog.plugin_catalog_watch {
             let wake = self.monitor_wake.clone();
@@ -398,7 +402,7 @@ impl ProcessManager {
                 st.plugin_catalog.plugin_catalog_check_at = now.clone();
             }
             let probation_at = &st.plugin_reconcile.plugin_probation_check_at;
-            if probation_at.is_zero() || now.sub(probation_at) >= PLUGIN_PACKAGE_PROBATION_CHECK_EVERY {
+            if edition::PLUGIN_HOST && (probation_at.is_zero() || now.sub(probation_at) >= PLUGIN_PACKAGE_PROBATION_CHECK_EVERY) {
                 check_plugin_probations = true;
                 st.plugin_reconcile.plugin_probation_check_at = now.clone();
             }
@@ -647,10 +651,10 @@ impl ProcessManager {
         if check_managed_runtime_drift {
             self.detect_managed_network_runtime_drift();
         }
-        if check_plugin_catalog_drift {
+        if edition::PLUGIN_HOST && check_plugin_catalog_drift {
             self.start_plugin_catalog_drift_check();
         }
-        if check_plugin_probations {
+        if edition::PLUGIN_HOST && check_plugin_probations {
             self.check_plugin_package_probations(&now);
         }
 

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::{
     arg_refs, bool_to_int, db_int64_args, db_sql_placeholders, normalize_positive_int64_values,

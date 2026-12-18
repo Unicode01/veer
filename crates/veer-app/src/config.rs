@@ -5,6 +5,7 @@ use anyhow::{anyhow, Result};
 
 use crate::config_web_auth::normalize_web_auth_config;
 use crate::dataplane::{is_valid_rule_engine_preference, normalize_rule_engine_preference, RULE_ENGINE_AUTO};
+use crate::edition;
 use crate::goerr::path_error;
 use crate::ip_family::normalize_kernel_nat_port_range;
 use crate::kernel_capacity::{normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, normalize_kernel_rules_map_limit};
@@ -261,11 +262,13 @@ impl Config {
     }
 
     pub fn plugins_enabled(&self) -> bool {
-        self.plugins_enabled_setting.as_deref().copied().unwrap_or(false)
+        // A build without a plugin host and without linked plugins has none
+        // to enable.
+        (edition::PLUGIN_HOST || edition::LINKED_PLUGINS) && self.plugins_enabled_setting.as_deref().copied().unwrap_or(edition::PLUGINS_DEFAULT)
     }
 
     pub fn plugins_dataplane_enabled(&self) -> bool {
-        self.plugins_dataplane_setting.as_deref().copied().unwrap_or(false)
+        self.plugins_dataplane_setting.as_deref().copied().unwrap_or(edition::PLUGINS_DEFAULT)
     }
 
     pub fn plugin_minimum_sandbox_level(&self) -> String {
@@ -284,7 +287,7 @@ impl Config {
     /// package management and arbitrary host execution must never be
     /// enabled together.
     pub fn plugin_remote_install_enabled(&self) -> bool {
-        self.plugins_remote_install_enabled
+        edition::PLUGIN_HOST && self.plugins_remote_install_enabled
     }
 
     pub fn plugin_exec_enabled(&self) -> bool {

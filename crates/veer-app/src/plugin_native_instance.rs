@@ -20,8 +20,10 @@ use veer_gocompat::log;
 use veer_gocompat::time::GoTime;
 
 use crate::config::go_trim_space;
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 use crate::model::{LoadedPlugin, PluginNativeWorkerState};
+use crate::plugin_builtin::{linked_group, linked_library_plugin, LINKED_GROUP_PREFIX};
 use crate::plugin_host_runtime::{bounded_plugin_host_error, plugin_host_process_error, PluginHostProcessExited};
 use crate::plugin_native_manifest::{plugin_native_host_triple, PLUGIN_NATIVE_ABI_MAJOR};
 use crate::plugin_native_protocol::*;
@@ -152,9 +154,19 @@ pub fn plugin_native_worker_executable() -> Result<String> {
 
 /// Go `startPluginNativeWorker`: spawns the worker for `group`, puts it in
 /// its cgroup, and waits for its HELLO.
+///
+/// The worker of a group of linked plugins runs in this process instead
+/// (plugin_builtin.rs): it has no cgroup, no stderr and no PID of its own.
 pub fn start_plugin_native_worker(pool: &Arc<PluginNativeWorkerPool>, group: &str, deadline: Instant) -> Result<Arc<PluginNativeWorker>> {
-    let executable = plugin_native_worker_executable()?;
-    let spawned = platform::spawn_plugin_native_worker(&executable, group, pool.cfg.as_deref())?;
+    let linked = linked_group(group);
+    let spawned = if linked {
+        platform::serve_linked_plugins()?
+    } else if edition::PLUGIN_HOST {
+        let executable = plugin_native_worker_executable()?;
+        platform::spawn_plugin_native_worker(&executable, group, pool.cfg.as_deref())?
+    } else {
+        return Err(anyhow!(edition::NO_PLUGIN_HOST));
+    };
     let worker = Arc::new_cyclic(|self_ref| PluginNativeWorker {
         self_ref: self_ref.clone(),
         pool: Arc::downgrade(pool),
@@ -173,7 +185,7 @@ pub fn start_plugin_native_worker(pool: &Arc<PluginNativeWorkerPool>, group: &st
         stopping: AtomicBool::new(false),
         broken: AtomicBool::new(false),
     });
-    if pool.cfg.is_some() {
+    if pool.cfg.is_some() && !linked {
         // A delegated service cgroup can only enable controllers for the
         // worker cgroups once Veer itself has moved into a leaf of its own.
         let limits = crate::plugin_host_sandbox::plugin_host_resource_limits_from_config(pool.cfg.as_deref());
@@ -207,18 +219,21 @@ pub fn start_plugin_native_worker(pool: &Arc<PluginNativeWorkerPool>, group: &st
         let _ = std::thread::Builder::new().name("veer-worker-stderr".into()).spawn(move || plugin_native_worker_stderr_loop(&group_name, stderr));
     }
     let waiter = worker.clone();
-    let mut child = spawned.child;
-    let _ = std::thread::Builder::new().name("veer-worker-wait".into()).spawn(move || {
-        let status = child.wait();
+    let run = spawned.run;
+    let started = std::thread::Builder::new().name(if linked { "veer-plugins" } else { "veer-worker-wait" }.into()).spawn(move || {
+        let failure = run();
         waiter.process.set_reaped();
         waiter.exited.set();
-        let err = match status {
-            Ok(status) if status.success() => anyhow!("plugin worker {} exited", waiter.group),
-            Ok(status) => anyhow!("plugin worker {} exited: {}", waiter.group, veer_sys::cmdexec::exit_status_text(&status)),
-            Err(err) => anyhow!("plugin worker {} exited: {}", waiter.group, veer_gocompat::os::io_text(&err)),
-        };
-        waiter.finish(Some(err));
+        waiter.finish(Some(match failure {
+            None => anyhow!("plugin worker {} exited", waiter.group),
+            Some(text) => anyhow!("plugin worker {} exited: {text}", waiter.group),
+        }));
     });
+    if let Err(err) = started {
+        // For linked plugins this thread is the worker.
+        worker.finish(Some(anyhow!("start plugin worker {group}: {}", veer_gocompat::os::io_text(&err))));
+        return Err(worker.failure());
+    }
 
     let mut wait = deadline.saturating_duration_since(Instant::now());
     if wait.is_zero() || wait > PLUGIN_NATIVE_WORKER_START_TIMEOUT {
@@ -439,7 +454,7 @@ impl PluginNativeWorker {
             frame_type: PLUGIN_NATIVE_FRAME_LOAD,
             instance: id,
             id: request_id,
-            name: plugin.native_library_path.as_bytes().to_vec(),
+            name: linked_library_plugin(&plugin.native_library_path).unwrap_or(&plugin.native_library_path).as_bytes().to_vec(),
             payload: config,
             ..Default::default()
         };
@@ -537,6 +552,10 @@ impl PluginNativeWorker {
             ..Default::default()
         };
         state.pid = self.pid();
+        if linked_group(&self.group) {
+            // The process is the daemon: its memory is not the plugins'.
+            return state;
+        }
         if let Ok(rss) = crate::plugin_host_sandbox::plugin_host_process_rss(state.pid) {
             state.rss_bytes = rss;
         }
@@ -547,7 +566,12 @@ impl PluginNativeWorker {
 /// The rule of [`PluginNativeWorker::restarts_plugins_on_exit`] for a worker
 /// of `group` that the host retired (`retired`) or that ended otherwise.
 pub fn plugin_native_exit_restarts_plugins(group: &str, retired: bool) -> bool {
-    !retired && group.starts_with("dedicated:")
+    !retired && plugin_native_group_dedicated(group)
+}
+
+/// Whether `group` is one plugin's own worker.
+pub fn plugin_native_group_dedicated(group: &str) -> bool {
+    group.strip_prefix(LINKED_GROUP_PREFIX).unwrap_or(group).starts_with("dedicated:")
 }
 
 /// The LOAD config of an instance (Go's `json.Marshal(map[string]any{...})`).
@@ -829,7 +853,7 @@ impl PluginNativeInstance {
     /// worker down.
     fn note_worker_failure(&self, reason: &str) {
         let Some(worker) = &self.worker else { return };
-        if !worker.group.starts_with("dedicated:") {
+        if !plugin_native_group_dedicated(&worker.group) {
             if let Some(pool) = worker.pool.upgrade() {
                 pool.demote(&self.plugin_id, reason);
             }

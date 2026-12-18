@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/veer",
     "crates/veer-app",
+    "crates/veer-builtin-plugins",
     "crates/veer-ebpf",
     "crates/veer-gocompat",
     "crates/veer-icmp",

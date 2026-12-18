@@ -219,6 +219,8 @@ veer_gocompat::go_json_struct! {
         pub platform: String => "platform",
         pub kernel_helper: bool => "kernel_helper",
         pub module_version: String => "module_version" [omitempty],
+        /// How the build differs from the full edition (edition.rs).
+        pub edition: String => "edition" [omitempty],
     }
 }
 

@@ -86,6 +86,8 @@ fn derived(cfg: &Config) -> Derived {
     }
 }
 
+// Linked plugins are on by default in a build without a plugin host.
+#[cfg_attr(not(feature = "plugin-host"), ignore = "the defaults of plugins_* are others")]
 #[test]
 fn load_config_matches_go() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
@@ -116,4 +118,21 @@ fn load_config_matches_go() {
     }
     std::fs::remove_dir_all(&tmp).ok();
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
+}
+
+/// A build without a plugin host runs the plugins it was built with unless
+/// the configuration says no, and installs none.
+#[cfg(all(feature = "linked-plugins", not(feature = "plugin-host")))]
+#[test]
+fn linked_plugins_are_on_by_default() {
+    let path = std::env::temp_dir().join(format!("veer-config-linked-{}.json", std::process::id()));
+    let load = |extra: &str| {
+        std::fs::write(&path, format!(r#"{{"web_port":8080,"web_token":"0123456789abcdef0123456789abcdef"{extra}}}"#)).unwrap();
+        let cfg = load_config(path.to_str().unwrap()).unwrap();
+        (cfg.plugins_enabled(), cfg.plugins_dataplane_enabled(), cfg.plugin_remote_install_enabled())
+    };
+    assert_eq!(load(""), (true, true, false));
+    assert_eq!(load(r#","plugins_enabled":false"#), (false, true, false));
+    assert_eq!(load(r#","plugins_dataplane_enabled":false,"plugins_remote_install_enabled":true"#), (true, false, false));
+    std::fs::remove_file(&path).ok();
 }

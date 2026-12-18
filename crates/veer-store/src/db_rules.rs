@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::{
     append_exact_string_condition, append_int64_set_condition, append_lower_string_set_condition,

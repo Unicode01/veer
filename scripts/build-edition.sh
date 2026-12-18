@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Builds a veer with only the parts asked for (docs/EDITIONS.md). Without
+# options: the embedded edition, one static binary with no panel, no plugin
+# host and no SQLite, with the router plugins linked in.
+#
+# Usage: scripts/build-edition.sh [options]
+#   --arch amd64|arm64       the target (default: this host's)
+#   --plugins "id id ..."    the linked plugins, "all" or "none"
+#                            (default: "wan_core lan_core pppoe_client")
+#   --webui                  with the panel
+#   --plugin-host            with installable plugins; their worker comes from
+#                            scripts/build-native-plugins.sh
+#   --sqlite                 with SQLite instead of the file store
+#   --kfuncs                 with the optional kernel module's helper
+#   --line-info              keep the source lines in the eBPF objects, for
+#                            readable verifier errors (5 MB)
+#   --skip-ebpf              use the eBPF objects that are there
+#   --output FILE            default: veer-embedded-linux-<arch>
+#
+# Needs cargo with the target <arch>-unknown-linux-musl, cargo-zigbuild and
+# zig (0.15.2, as release.sh), and clang for the eBPF objects.
+# VEER_EBPF_OBJECT_DIR: where veer's own objects are read from.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=/dev/null
+. "$ROOT/scripts/rust-env.sh"
+
+die() {
+    echo "build-edition.sh: $*" >&2
+    exit 1
+}
+
+case "$(uname -m)" in
+    aarch64 | arm64) arch=arm64 ;;
+    *) arch=amd64 ;;
+esac
+plugins="wan_core lan_core pppoe_client"
+features=()
+store=store-fs
+ebpf=1
+line_info=0
+output=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --arch) arch="${2:?--arch needs a value}"; shift ;;
+        --plugins) plugins="${2?--plugins needs a value}"; shift ;;
+        --webui) features+=(webui) ;;
+        --plugin-host) features+=(plugin-host) ;;
+        --sqlite) store=store-sqlite ;;
+        --kfuncs) features+=(veer_kfuncs) ;;
+        --line-info) line_info=1 ;;
+        --skip-ebpf) ebpf=0 ;;
+        --output) output="${2:?--output needs a value}"; shift ;;
+        -h | --help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+        *) die "unknown option $1 (--help lists them)" ;;
+    esac
+    shift
+done
+case "$arch" in
+    amd64) target=x86_64-unknown-linux-musl ;;
+    arm64) target=aarch64-unknown-linux-musl ;;
+    *) die "unknown --arch $arch (amd64 or arm64)" ;;
+esac
+features+=("$store")
+
+# A linked plugin is a plugins directory with a Cargo.toml.
+known=()
+for manifest in "$ROOT"/plugins/*/Cargo.toml; do
+    known+=("$(basename "$(dirname "$manifest")")")
+done
+case "$plugins" in
+    all) plugins="${known[*]}" ;;
+    none) plugins="" ;;
+esac
+for id in $plugins; do
+    [ -f "$ROOT/plugins/$id/Cargo.toml" ] || die "no plugin $id (there are: ${known[*]})"
+    features+=("plugin-${id//_/-}")
+done
+
+cd "$ROOT"
+if [ "$ebpf" = 1 ]; then
+    [ -n "${VEER_EBPF_OBJECT_DIR:-}" ] || sh scripts/build-ebpf.sh
+    for id in $plugins; do
+        [ ! -f "plugins/$id/build.sh" ] || sh "plugins/$id/build.sh"
+    done
+fi
+export VEER_EBPF_OBJECT_DIR="${VEER_EBPF_OBJECT_DIR:-$ROOT/internal/app/ebpf}"
+[ -s "$VEER_EBPF_OBJECT_DIR/forward-tc-bpf.o" ] || die "no eBPF objects in $VEER_EBPF_OBJECT_DIR (leave out --skip-ebpf)"
+
+list="$(IFS=,; echo "${features[*]}")"
+echo "==> veer for $target with: $list"
+nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+flags="--remap-path-prefix=$ROOT=veer --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
+VEER_BUILD_NONCE="$nonce" VEER_EBPF_LINE_INFO="$line_info" RUSTFLAGS="$flags ${RUSTFLAGS:-}" \
+    cargo zigbuild --locked --release --target "$target" -p veer --no-default-features --features "$list"
+
+target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+output="${output:-$ROOT/veer-embedded-linux-$arch}"
+install -m 0755 "$target_dir/$target/release/veer" "$output"
+echo "==> $output ($(du -h "$output" | cut -f1))"

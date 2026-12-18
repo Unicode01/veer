@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::arg_refs;
 use crate::db_plugin_records::PLUGIN_NOW_SQL;

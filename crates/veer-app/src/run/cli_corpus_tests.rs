@@ -192,6 +192,14 @@ fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
         if crate::kernel_module_status::OPTIONAL_KERNEL_MODULE_COMPILED {
             *text = text.replace("  kernel helper:  no\n", "  kernel helper:  yes (veer kfuncs status)\n").replace("\"kernel_helper\": false", "\"kernel_helper\": true");
         }
+        // A trimmed build says so in a last line (docs/EDITIONS.md).
+        let edition = crate::edition::summary();
+        if !edition.is_empty() {
+            *text = text.replace("\n}\n", &format!(",\n  \"edition\": \"{edition}\"\n}}\n"));
+            if text.contains("  kernel helper:") {
+                text.push_str(&format!("  edition:        {edition}\n"));
+            }
+        }
     }
     want
 }

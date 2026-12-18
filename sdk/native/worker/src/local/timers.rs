@@ -62,10 +62,12 @@ impl LocalTimers {
         self.timers.clear();
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.timers.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.timers.is_empty()
     }

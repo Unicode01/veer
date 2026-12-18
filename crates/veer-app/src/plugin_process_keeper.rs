@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use veer_gocompat::json;
 
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 pub use crate::model::PluginKeeperMessage;
 use crate::plugin_control_process::{PluginManagedProcess, PluginProcessLog};
@@ -503,9 +504,21 @@ pub fn plugin_process_group_running(pgid: i64) -> bool {
     }
 }
 
-/// Go `pluginProcessKeeperExecutable`: the plugin worker binary.
+/// Go `pluginProcessKeeperExecutable`: the plugin worker binary, or this
+/// one when it has the worker's code linked in (veer_app::main looks at
+/// the name the program was started by).
 pub fn plugin_process_keeper_executable() -> Result<String> {
-    crate::plugin_native_instance::plugin_native_worker_executable().map_err(|err| anyhow!("process keeper: {err:#}"))
+    if edition::PLUGIN_HOST {
+        match crate::plugin_native_instance::plugin_native_worker_executable() {
+            Ok(path) => return Ok(path),
+            Err(err) if !edition::LINKED_PLUGINS => return Err(anyhow!("process keeper: {err:#}")),
+            Err(_) => {}
+        }
+    }
+    if edition::LINKED_PLUGINS {
+        return Ok("/proc/self/exe".to_string());
+    }
+    Err(anyhow!("process keeper: {}", edition::NO_PLUGIN_HOST))
 }
 
 /// Go `dialPluginKeeper`: attaches to a keeper the previous daemon handed

@@ -488,6 +488,10 @@ prepare_portable() {
 	fi
 }
 
+# The embedded edition's features (scripts/build-edition.sh), as cargo takes
+# them for more than one package.
+EMBEDDED_APP_FEATURES=veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-lan-core,veer-app/plugin-pppoe-client
+
 # The workspace's Rust tests.
 run_portable_rust() {
 	for command_name in python3 sh cargo; do
@@ -503,6 +507,16 @@ run_portable_rust() {
 
 	log "Rust tests"
 	(cd "$ROOT_DIR" && VEER_REQUIRE_NATIVE_PLUGINS=$native_required cargo test --locked --workspace)
+
+	# The trimmed builds (docs/EDITIONS.md): the file store alone and next to
+	# SQLite, which its results are compared with, then veer without the
+	# panel, the plugin host and SQLite, with three plugins linked in.
+	log "Rust tests of the file store"
+	(cd "$ROOT_DIR" && cargo test --locked -p veer-store --features store-fs &&
+		cargo test --locked -p veer-store --no-default-features --features store-fs)
+	log "Rust tests of the embedded edition"
+	(cd "$ROOT_DIR" && cargo test --locked -p veer-builtin-plugins -p veer-app --lib \
+		--no-default-features --features "$EMBEDDED_APP_FEATURES")
 }
 
 # Lints, advisories, the deployment scripts, the Go driver's vet, the SDK
@@ -520,6 +534,8 @@ run_portable_checks() {
 	# warnings still needs the workspace's clippy counts).
 	log "Rust lints"
 	(cd "$ROOT_DIR" && cargo clippy --locked --workspace --all-targets -- -D clippy::correctness)
+	(cd "$ROOT_DIR" && cargo clippy --locked -p veer --no-default-features \
+		--features store-fs,plugin-wan-core,plugin-lan-core,plugin-pppoe-client -- -D clippy::correctness)
 
 	log "Rust dependency advisories"
 	(cd "$ROOT_DIR" && cargo audit)

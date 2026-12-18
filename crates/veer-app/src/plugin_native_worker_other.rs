@@ -4,7 +4,7 @@
 //! engine build everywhere; none of them can be made off Linux.
 
 use std::io;
-use std::process::{Child, ChildStderr};
+use std::process::ChildStderr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -57,13 +57,18 @@ impl PluginNativeProcess {
 /// What a spawn would start (never made off Linux).
 pub struct SpawnedPluginNativeWorker {
     pub process: Arc<PluginNativeProcess>,
-    pub child: Child,
+    pub run: Box<dyn FnOnce() -> Option<String> + Send>,
     pub conn: Arc<PluginNativeSocket>,
     pub stderr: Option<ChildStderr>,
 }
 
 /// Go `spawnPluginNativeWorker`.
 pub fn spawn_plugin_native_worker(_executable: &str, _group: &str, _cfg: Option<&Config>) -> Result<SpawnedPluginNativeWorker> {
+    Err(err_plugin_native_unsupported())
+}
+
+/// The worker of the plugins linked into this binary.
+pub fn serve_linked_plugins() -> Result<SpawnedPluginNativeWorker> {
     Err(err_plugin_native_unsupported())
 }
 

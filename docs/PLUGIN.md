@@ -1535,6 +1535,8 @@ socket 生命周期不受单次 handler 结束影响，但一次拨号、手工�
 
 ## 随仓库维护的插件
 
+这些插件也可以不安装，而是直接编进 veer 主程序：见[编译裁剪](EDITIONS.md)。两种方式用同一份源码和清单。
+
 可选 `veer_kfuncs` 模块为 TC 插件提供 `dataplane.kfuncs.handoff.v1`，按探测结果另行发布 `dataplane.kfuncs.handoff_ingress.v1` 和 `dataplane.kfuncs.wan.v1`。插件必须根据宿主实际发布的 available_features 选择独立增强对象，缺少能力时保留基础路径；其 skb 所有权、GSO/GRO、编译/部署与生命周期契约见 [KERNEL.md](KERNEL.md)。这项能力默认不编译、不部署。
 
 - `wan_core`（stable）：消费标准化 WAN session；direct 模式管理本地 L3 dummy，`segmented_veth` 管理 local/pipeline veth 边界，`direct_gro` 管理可选 helper 的单口 GRO 边界。

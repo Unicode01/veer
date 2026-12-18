@@ -466,6 +466,8 @@ fn exchange(rt: &tokio::runtime::Runtime, p: &Profile, c: &Value, saved: &BTreeM
     testclient::raw_exchange(p.addr, &request, head).ok()
 }
 
+// The corpus asks for the panel's files and counts the plugins.
+#[cfg_attr(not(all(feature = "webui", not(feature = "linked-plugins"))), ignore = "needs the panel and no linked plugins")]
 #[test]
 fn api_fixture_corpus_matches_go() {
     let go_results = std::env::var("RIIR_API_GO_RESULTS").ok().map(|path| std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")));

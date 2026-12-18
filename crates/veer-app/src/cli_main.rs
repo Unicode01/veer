@@ -145,6 +145,7 @@ pub fn veer_build_info(stamp: &BuildStamp) -> VeerBuildInformation {
     info.revision = stamp.revision.clone();
     info.modified = stamp.modified;
     info.commit_time = stamp.commit_time.clone();
+    info.edition = crate::edition::summary();
     info
 }
 
@@ -198,6 +199,9 @@ pub fn write_veer_build_info(w: &mut dyn Write, info: &VeerBuildInformation) {
     out.push_str(&format!("  rust:           {} {}\n", info.go_version, info.platform));
     let helper = if info.kernel_helper { "yes (veer kfuncs status)" } else { "no" };
     out.push_str(&format!("  kernel helper:  {helper}\n"));
+    if !info.edition.is_empty() {
+        out.push_str(&format!("  edition:        {}\n", info.edition));
+    }
     let _ = w.write_all(out.as_bytes());
 }
 

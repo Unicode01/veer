@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::{
     arg_refs, bool_to_int, db_sql_placeholders, db_string_args, normalize_non_empty_string_values,

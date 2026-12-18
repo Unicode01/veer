@@ -55,6 +55,7 @@ use crate::api_plugin_install_policy::plugin_installation_policy_middleware;
 use crate::api_pprof::register_pprof_handlers;
 use crate::api_tls::setup_panel_tls;
 use crate::config::{go_trim_space, normalize_web_bind};
+use crate::edition;
 use crate::gohttp::fs::{EmbedFs, FileServer};
 use crate::gohttp::mux::ServeMux;
 use crate::gohttp::server::ServerParams;
@@ -368,12 +369,36 @@ pub struct ApiHandlers {
 pub fn build_api_handlers(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>, read_only: Option<Arc<crate::api_read_only::ReadOnlyMode>>) -> ApiHandlers {
     let mux = build_api_mux(Arc::clone(&cfg), db, pm, &auth);
     let routes: BoxHandler = Arc::new(mux);
-    let policy = plugin_installation_policy_middleware(&cfg, Arc::clone(&routes));
+    // Without a plugin host the routes themselves refuse.
+    let policy = if edition::PLUGIN_HOST { plugin_installation_policy_middleware(&cfg, Arc::clone(&routes)) } else { Arc::clone(&routes) };
     let gated = match &read_only {
         Some(mode) => crate::api_read_only::read_only_gate_middleware(Arc::clone(mode), policy),
         None => policy,
     };
     ApiHandlers { tcp: security_headers_middleware(auth.middleware(gated)), local: crate::api_local::local_api_middleware(read_only, routes) }
+}
+
+/// The routes for installing plugins in a build without a plugin host: the
+/// panel's look at what was installed finds nothing, the rest answers 501.
+fn register_no_plugin_host_routes(mux: &mut ServeMux, cfg: &Arc<Config>) {
+    for name in ["history", "provenance", "probations", "probation-groups"] {
+        let nothing = |w: &mut ResponseWriter, r: &mut Request| match r.method.as_str() {
+            "GET" => write_json(w, 200, &GoValue::Array(Vec::new())),
+            _ => method_not_allowed(w),
+        };
+        mux.handle(&format!("/api/plugin-packages/{name}"), auth_middleware(cfg, Arc::new(nothing)));
+    }
+    for pattern in [
+        "/api/plugins/reload",
+        "/api/plugin-packages/",
+        "/api/plugin-trust",
+        "/api/plugin-repositories",
+        "/api/plugin-repositories/",
+        "/api/plugin-repository-policies",
+    ] {
+        let refused = |w: &mut ResponseWriter, _r: &mut Request| write_json(w, 501, &string_map(&[("error", edition::NO_PLUGIN_HOST)]));
+        mux.handle(pattern, auth_middleware(cfg, Arc::new(refused)));
+    }
 }
 
 /// The routes of [`build_api_handlers`].
@@ -415,7 +440,7 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
     auth_route(&mut mux, "/metrics", &d, |w, r, d| plugin_metrics::handle_plugin_prometheus_metrics(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     register_pprof_handlers(&mut mux, &cfg);
 
-    let web_ui_enabled = cfg.web_ui_enabled();
+    let web_ui_enabled = edition::WEB_UI && cfg.web_ui_enabled();
     let static_file_server = FileServer { root: web_fs() };
     mux.handle_func("/", move |w, r| {
         if r.url.path.starts_with("/api/") || !web_ui_enabled {
@@ -495,56 +520,60 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
         }
         write_json(w, 200, &crate::plugin_sdk_contract::current_plugin_sdk_api_contract());
     });
-    admin_route(&mut mux, "/api/plugins/reload", &d, |w, r, d| {
-        if r.method != "POST" {
-            method_not_allowed(w);
-            return;
-        }
-        plugin_data::handle_plugins_reload(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| pkg::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    admin_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| pkg::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    admin_route(&mut mux, "/api/plugin-packages/apply-batch", &d, |w, r, d| {
-        pkg::handle_plugin_package_batch_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-packages/history", &d, |w, r, d| {
-        pkg::handle_plugin_package_history_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-packages/provenance", &d, |w, r, d| {
-        pkg::handle_plugin_package_provenance_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-packages/probations", &d, |w, r, d| {
-        pkg::handle_plugin_package_probations_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-packages/probation-groups", &d, |w, r, d| {
-        pkg::handle_plugin_package_probation_groups_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-packages/rollback", &d, |w, r, d| {
-        pkg::handle_plugin_package_rollback_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-packages/uninstall", &d, |w, r, d| {
-        pkg::handle_plugin_package_uninstall_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-trust", &d, |w, r, d| pkg::handle_plugin_trust_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/plugin-repositories", &d, |w, r, d| repo::handle_plugin_repositories_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/plugin-repositories/catalog", &d, |w, r, d| {
-        repo::handle_plugin_repository_catalog_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-repositories/refresh", &d, |w, r, d| {
-        repo::handle_plugin_repository_refresh_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-repositories/stage", &d, |w, r, d| {
-        repo::handle_plugin_repository_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    admin_route(&mut mux, "/api/plugin-repositories/plan", &d, |w, r, d| {
-        repo::handle_plugin_repository_plan_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-repository-policies", &d, |w, r, d| {
-        repo::handle_plugin_repository_policies_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/plugin-repositories/updates", &d, |w, r, d| {
-        repo::handle_plugin_repository_updates_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
-    });
+    if edition::PLUGIN_HOST {
+        admin_route(&mut mux, "/api/plugins/reload", &d, |w, r, d| {
+            if r.method != "POST" {
+                method_not_allowed(w);
+                return;
+            }
+            plugin_data::handle_plugins_reload(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| pkg::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        admin_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| pkg::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        admin_route(&mut mux, "/api/plugin-packages/apply-batch", &d, |w, r, d| {
+            pkg::handle_plugin_package_batch_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-packages/history", &d, |w, r, d| {
+            pkg::handle_plugin_package_history_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-packages/provenance", &d, |w, r, d| {
+            pkg::handle_plugin_package_provenance_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-packages/probations", &d, |w, r, d| {
+            pkg::handle_plugin_package_probations_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-packages/probation-groups", &d, |w, r, d| {
+            pkg::handle_plugin_package_probation_groups_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-packages/rollback", &d, |w, r, d| {
+            pkg::handle_plugin_package_rollback_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-packages/uninstall", &d, |w, r, d| {
+            pkg::handle_plugin_package_uninstall_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-trust", &d, |w, r, d| pkg::handle_plugin_trust_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/plugin-repositories", &d, |w, r, d| repo::handle_plugin_repositories_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/plugin-repositories/catalog", &d, |w, r, d| {
+            repo::handle_plugin_repository_catalog_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-repositories/refresh", &d, |w, r, d| {
+            repo::handle_plugin_repository_refresh_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-repositories/stage", &d, |w, r, d| {
+            repo::handle_plugin_repository_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        admin_route(&mut mux, "/api/plugin-repositories/plan", &d, |w, r, d| {
+            repo::handle_plugin_repository_plan_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-repository-policies", &d, |w, r, d| {
+            repo::handle_plugin_repository_policies_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/plugin-repositories/updates", &d, |w, r, d| {
+            repo::handle_plugin_repository_updates_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
+        });
+    } else {
+        register_no_plugin_host_routes(&mut mux, &cfg);
+    }
     auth_route(&mut mux, "/api/plugin-audit", &d, |w, r, d| plugin_audit::handle_plugin_audit_api(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/plugin-event-dead-letters", &d, |w, r, d| plugin_events::handle_plugin_event_dead_letters_api(w, r, d.db.as_ref()));
     admin_route(&mut mux, "/api/plugin-event-dead-letters/retry", &d, |w, r, d| {

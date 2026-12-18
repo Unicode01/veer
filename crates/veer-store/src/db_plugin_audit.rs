@@ -5,11 +5,15 @@ use anyhow::Result;
 use crate::db_plugin_records::PLUGIN_NOW_SQL;
 use crate::sql::{query_rows, RuleStore};
 use crate::types::PluginAuditLog;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::arg_refs;
 
+#[cfg(feature = "store-sqlite")]
 const PLUGIN_AUDIT_LOG_RETENTION: i64 = 10000;
+/// The file store keeps its rows in memory.
+#[cfg(not(feature = "store-sqlite"))]
+const PLUGIN_AUDIT_LOG_RETENTION: i64 = 1000;
 
 /// Go `AddPluginAuditLog`: insert, then trim to the newest 10000 rows (two
 /// autocommit statements). A nil store (`None`) is a no-op.

@@ -817,6 +817,7 @@ impl LogRow {
     }
 }
 
+#[cfg_attr(not(feature = "plugin-host"), ignore = "loads plugins from a directory")]
 #[test]
 fn plugin_control_events_match_go() {
     let cases: Vec<Case> = json::from_slice(CASES).unwrap();

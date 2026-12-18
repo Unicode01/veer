@@ -323,6 +323,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugin-event-dead-letters/retry`（插件管理员）
 - `POST /api/plugin-event-dead-letters/discard`（插件管理员）
 
+[裁剪掉插件宿主](EDITIONS.md)的 veer 不能安装插件：`/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`，只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
+
 ### 规则
 
 - `GET /api/rules`

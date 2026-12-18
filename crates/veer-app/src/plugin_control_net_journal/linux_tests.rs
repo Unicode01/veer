@@ -983,12 +983,14 @@ fn run_plugin_net_transaction_crash_recovery_helper() -> Result<Db> {
 /// fsynced SQLite write) and no kernel replace (its event starts the next
 /// repair). A default route or an IPv6 route never matched its kernel state,
 /// which turned every repair into a write that started the next one.
+#[cfg(feature = "store-sqlite")] // counts the writes with triggers
 #[test]
 #[ignore = "needs root: a network namespace of its own (in /run/netns)"]
 fn root_wan_boundary_in_place_writes_nothing() {
     in_new_netns(wan_boundary_in_place_writes_nothing);
 }
 
+#[cfg(feature = "store-sqlite")]
 fn wan_boundary_in_place_writes_nothing() {
     use crate::plugin_control_runtime::test_support::TempDir;
     use crate::plugin_resource_ownership::test_support::{count_plugin_net_store_writes, write_network_lease_plugin, LeaseTestRuntime};

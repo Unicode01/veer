@@ -436,6 +436,38 @@ fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
 }
 
 #[test]
+fn a_build_without_a_plugin_host_refuses_installs() {
+    let cfg = cfg("test-token");
+    let mut mux = ServeMux::new();
+    register_no_plugin_host_routes(&mut mux, &cfg);
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| mux.serve_http(w, r));
+    let call = |path: &str| {
+        let mut req = Request::new("GET", path, Vec::new());
+        req.header.set("Authorization", "Bearer test-token");
+        serve(&handler, req)
+    };
+    let rec = call("/api/plugin-packages/history?plugin_id=x");
+    assert_eq!((rec.code(), rec.body_string().as_str()), (200, "[]\n"));
+    for path in ["/api/plugin-packages/stage", "/api/plugin-repositories/plan", "/api/plugin-trust", "/api/plugins/reload"] {
+        let rec = call(path);
+        assert_eq!(rec.code(), 501, "{path}");
+        assert!(rec.body_string().contains("no plugin host"), "{path}");
+    }
+    assert_eq!(serve(&handler, Request::new("GET", "/api/plugin-trust", Vec::new())).code(), 401);
+}
+
+#[cfg(not(feature = "webui"))]
+#[test]
+fn a_build_without_the_panel_serves_no_page() {
+    let db = open_test_db();
+    let handler = build_api_handler(cfg("test-token"), Some(db.db.clone()), None);
+    assert!(WEB_FILES.is_empty());
+    assert_eq!(get(&handler, "/").code(), 404);
+    assert_eq!(get(&handler, "/healthz").code(), 200);
+}
+
+#[cfg(feature = "webui")]
+#[test]
 fn embedded_web_ui_is_served_like_go() {
     let db = open_test_db();
     let handler = build_api_handler(cfg("test-token"), Some(db.db.clone()), None);

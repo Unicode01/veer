@@ -1,0 +1,54 @@
+[package]
+name = "veer-builtin-plugins"
+version = "0.0.1"
+description = "The bundled plugins compiled into veer (its plugin-<id> features)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# Embeds the manifest, the eBPF objects and the page of each plugin.
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Embed the plugins' pages too.
+webui = []
+# One per bundled plugin. Any of them turns on the SDK's "static" feature
+# (through the worker), so do not build the plugins' own libraries (.so) in
+# the same cargo call.
+plugin-ddns = ["linked", "dep:veer-plugin-ddns"]
+plugin-dns-core = ["linked", "dep:veer-plugin-dns-core"]
+plugin-firewall = ["linked", "dep:veer-plugin-firewall"]
+plugin-lan-core = ["linked", "dep:veer-plugin-lan-core"]
+plugin-multiwan = ["linked", "dep:veer-plugin-multiwan"]
+plugin-packet-observer = ["linked", "dep:veer-plugin-packet-observer"]
+plugin-pppoe-client = ["linked", "dep:veer-plugin-pppoe-client"]
+plugin-qos = ["linked", "dep:veer-plugin-qos"]
+plugin-router-wizard = ["linked", "dep:veer-plugin-router-wizard"]
+plugin-upnp = ["linked", "dep:veer-plugin-upnp"]
+plugin-vpn-core = ["linked", "dep:veer-plugin-vpn-core"]
+plugin-vtolocal = ["linked", "dep:veer-plugin-vtolocal"]
+plugin-wan-core = ["linked", "dep:veer-plugin-wan-core"]
+# Set by the plugin features.
+linked = ["dep:veer-plugin-worker"]
+
+[dependencies]
+veer-plugin-worker = { path = "../../sdk/native/worker", default-features = false, features = ["static"], optional = true }
+veer-plugin-ddns = { path = "../../plugins/ddns", optional = true }
+veer-plugin-dns-core = { path = "../../plugins/dns_core", optional = true }
+veer-plugin-firewall = { path = "../../plugins/firewall", optional = true }
+veer-plugin-lan-core = { path = "../../plugins/lan_core", optional = true }
+veer-plugin-multiwan = { path = "../../plugins/multiwan", optional = true }
+veer-plugin-packet-observer = { path = "../../plugins/packet_observer", optional = true }
+veer-plugin-pppoe-client = { path = "../../plugins/pppoe_client", optional = true }
+veer-plugin-qos = { path = "../../plugins/qos", optional = true }
+veer-plugin-router-wizard = { path = "../../plugins/router_wizard", optional = true }
+veer-plugin-upnp = { path = "../../plugins/upnp", optional = true }
+veer-plugin-vpn-core = { path = "../../plugins/vpn_core", optional = true }
+veer-plugin-vtolocal = { path = "../../plugins/vtolocal", optional = true }
+veer-plugin-wan-core = { path = "../../plugins/wan_core", optional = true }
+
+[build-dependencies]
+serde_json = { workspace = true }

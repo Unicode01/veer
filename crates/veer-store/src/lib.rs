@@ -1,12 +1,15 @@
 //! Port of internal/store (and, later, internal/app/db_*.go).
 //!
 //! `sql` reproduces the Go `database/sql` + `modernc.org/sqlite` layer the
-//! store runs on; the `db_*` modules port the Go files of the same name.
+//! store runs on, over SQLite or (`store-fs`) a small engine of its own; the `db_*` modules port the Go files of the same name.
 //! Go functions become snake_case functions taking `&dyn RuleStore` (a
 //! [`Db`] or a [`Tx`]); Go `(*T, error)` lookups that report `sql.ErrNoRows`
 //! keep doing so (check with [`is_no_rows`]), and Go's `...OrNil` lookups
 //! return `Option`. Functions that Go guards with `if db == nil` take an
 //! `Option` store.
+
+#[cfg(not(any(feature = "store-sqlite", feature = "store-fs")))]
+compile_error!("veer-store needs an engine: feature store-sqlite or store-fs");
 
 mod goshim;
 
@@ -28,7 +31,11 @@ pub mod db_plugin_states;
 pub mod db_ranges;
 pub mod db_rules;
 pub mod db_sites;
+#[cfg(feature = "store-fs")]
+pub mod fs;
 pub mod sql;
+#[cfg(feature = "store-sqlite")]
+mod sqlite;
 pub mod types;
 
 pub use db::*;
@@ -52,6 +59,6 @@ pub use db_sites::*;
 pub use goshim::set_log_output;
 pub use sql::{
     is_no_rows, query_row, query_rows, sqlite_error_code, Db, ErrDbClosed, ErrNoRows, ErrTxDone, ExecResult,
-    GoRow, GoText, RuleStore, SqliteError, Tx, SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE,
+    GoRow, GoText, RuleStore, SqliteError, ToSql, Tx, SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE,
 };
 pub use types::*;

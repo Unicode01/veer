@@ -20,16 +20,21 @@
 //! (scripts/build-native-plugins.sh), as for the Go build. A Linux build
 //! embeds the ones of its architecture that exist there (gnu and musl; the
 //! host's libc picks one at run time) and lists them in
-//! OUT_DIR/plugin_native_workers.rs; without any, nothing is embedded and
+//! OUT_DIR/plugin_native_workers.rs (only with the `plugin-host` feature);
+//! without any, nothing is embedded and
 //! the worker comes from VEER_PLUGIN_WORKER or a file next to the
 //! executable, as in Go.
 //!
 //! The WebUI (Go api.go `//go:embed web`, 3d-2a): internal/app/web is
-//! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs.
+//! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs, with
+//! the `webui` feature.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "build/line_info.rs"]
+mod line_info;
 
 /// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs,
 /// the XDP plugin dispatcher of kernel_plugin_xdp_linux.rs);
@@ -94,20 +99,32 @@ fn embed_plugin_workers(manifest: &Path, out: &Path, linux: bool) {
     fs::write(out.join("plugin_native_workers.rs"), code).expect("write plugin_native_workers.rs");
 }
 
+fn feature(name: &str) -> bool {
+    env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
+}
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let linux = env::var("CARGO_CFG_TARGET_OS").map(|os| os == "linux").unwrap_or(false);
-    let kfuncs = env::var_os("CARGO_FEATURE_VEER_KFUNCS").is_some();
+    let kfuncs = feature("VEER_KFUNCS");
     println!("cargo:rerun-if-env-changed=VEER_EBPF_OBJECT_DIR");
     let dir = env::var_os("VEER_EBPF_OBJECT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("..").join("..").join("internal").join("app").join("ebpf"));
+    println!("cargo:rerun-if-env-changed=VEER_EBPF_LINE_INFO");
+    let line_info = env::var("VEER_EBPF_LINE_INFO").map(|value| value != "0").unwrap_or(true);
     for name in OBJECTS {
-        copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
+        let copy = out.join(name);
+        copy_or_empty(&dir.join(name), &copy, linux, "eBPF object");
+        if !line_info {
+            if let Some(object) = line_info::without_line_info(&fs::read(&copy).expect("read embedded file")) {
+                fs::write(&copy, object).expect("write embedded file");
+            }
+        }
     }
-    embed_plugin_workers(&manifest, &out, linux);
-    embed_web_ui(&manifest, &out);
+    embed_plugin_workers(&manifest, &out, linux && feature("PLUGIN_HOST"));
+    embed_web_ui(&manifest, &out, feature("WEBUI"));
     if kfuncs {
         for name in KFUNCS_OBJECTS {
             copy_or_empty(&dir.join(name), &out.join(name), linux, "eBPF object");
@@ -124,7 +141,7 @@ fn main() {
 /// The WebUI (Go internal/app/api.go `//go:embed web`): every file under
 /// internal/app/web except names starting with '.' or '_' (Go's rule for
 /// a directory pattern), listed in OUT_DIR/web_files.rs for api.rs.
-fn embed_web_ui(manifest: &Path, out: &Path) {
+fn embed_web_ui(manifest: &Path, out: &Path, enabled: bool) {
     fn collect(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
@@ -143,9 +160,11 @@ fn embed_web_ui(manifest: &Path, out: &Path) {
         }
     }
     let root = manifest.join("..").join("..").join("internal").join("app").join("web");
-    println!("cargo:rerun-if-changed={}", root.display());
     let mut files = Vec::new();
-    collect(&root, "", &mut files);
+    if enabled {
+        println!("cargo:rerun-if-changed={}", root.display());
+        collect(&root, "", &mut files);
+    }
     files.sort();
     let mut src = String::from("/// internal/app/web as Go embeds it (`//go:embed web`).\npub static WEB_FILES: &[(&str, &[u8])] = &[\n");
     for (rel, path) in &files {

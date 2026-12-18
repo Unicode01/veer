@@ -1,5 +1,7 @@
-//! Worker process: one control socket to the host (fd 3), plus one socket
-//! per plugin instance that the host passes along with each LOAD frame.
+//! The worker: one control socket to the host (fd 3 of the worker process;
+//! one end of a socket pair in the daemon's own process, [`serve_linked`]),
+//! plus one socket per plugin instance that the host passes along with each
+//! LOAD frame.
 //!
 //! The control socket carries LOAD and SHUTDOWN from the host, and HELLO,
 //! POST and LOG to it. Each instance socket is request/response only: the
@@ -14,18 +16,23 @@
 //! (SCM_RIGHTS), which the instance keeps for map reads in those handlers.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+#[cfg(feature = "libraries")]
+use std::ffi::{c_char, CString};
+use std::ffi::{c_int, c_void, CStr};
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, ThreadId};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use veer_plugin::sys::*;
 use veer_plugin::Value;
 
 use crate::frame::{self, Frame};
 use crate::local::Local;
+use crate::LinkedPlugin;
 
 const MAX_HOST_FRAME: usize = 72 << 20;
 const MAX_KEPT_REPLY_BUFFER: usize = 256 << 10;
@@ -39,14 +46,23 @@ const LOCAL_TIMERS_PER_WAKE: usize = 8;
 /// Request ids of onLocalTimer handlers (never sent to the host).
 const LOCAL_REQUEST: u64 = 1 << 63;
 const MSG_TIMER: u32 = 4;
+/// How long a worker inside the daemon waits for its instances to end: less
+/// than the host waits for the worker (500 ms).
+const LINKED_STOP_WAIT: Duration = Duration::from_millis(400);
+#[cfg(feature = "libraries")]
 const RTLD_NOW: c_int = 2;
+#[cfg(feature = "libraries")]
 const PR_SET_PDEATHSIG: c_int = 1;
+#[cfg(feature = "libraries")]
 const PR_SET_NAME: c_int = 15;
+#[cfg(feature = "libraries")]
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
 /// The kernel names a process after the file it executes, and the worker
 /// built into veer runs from /proc/self/fd/N, so ps and top would show the
 /// descriptor number. At most 15 bytes plus the terminating NUL.
+#[cfg(feature = "libraries")]
 const PROCESS_NAME: &[u8] = b"veer-plugins\0";
+#[cfg(feature = "libraries")]
 const SIGKILL: u64 = 9;
 const CLOCK_MONOTONIC: c_int = 1;
 const SOL_SOCKET: c_int = 1;
@@ -86,13 +102,17 @@ struct Cmsghdr {
     kind: c_int,
 }
 
+#[cfg(feature = "libraries")]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *mut c_char;
+    fn prctl(option: c_int, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> c_int;
+}
+
+extern "C" {
     fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
-    fn prctl(option: c_int, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> c_int;
     fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int;
     fn getpid() -> c_int;
     fn recvmsg(fd: c_int, msg: *mut Msghdr, flags: c_int) -> isize;
@@ -100,7 +120,7 @@ extern "C" {
 }
 
 // glibc before 2.34 keeps dlopen in libdl; musl has it in libc.
-#[cfg(target_env = "gnu")]
+#[cfg(all(target_env = "gnu", feature = "libraries"))]
 #[link(name = "dl")]
 extern "C" {}
 
@@ -248,6 +268,8 @@ impl FrameReader {
     }
 }
 
+/// The worker process.
+#[cfg(feature = "libraries")]
 pub fn run() -> i32 {
     unsafe {
         // Die with the host, and never gain privileges through exec.
@@ -258,12 +280,45 @@ pub fn run() -> i32 {
     }
     let fd: RawFd = std::env::var("VEER_PLUGIN_WORKER_FD").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    serve(stream, &Source::Libraries(Libraries::default()), &mut Vec::new())
+}
+
+/// The worker in the daemon's own process, for the plugins linked into it:
+/// the same protocol on `stream`, until the host closes it or asks for the
+/// end. The instances are then told to stop and waited for, so what they
+/// held (a listening socket, say) is free for the worker that follows; one
+/// stuck in a handler is left behind after LINKED_STOP_WAIT and ends when
+/// the handler returns, for its socket is closed.
+pub fn serve_linked(stream: UnixStream, plugins: &'static [LinkedPlugin]) -> i32 {
+    let Ok(control) = stream.try_clone() else { return 1 };
+    let mut instances = Vec::new();
+    let status = serve(stream, &Source::Linked(plugins), &mut instances);
+    for running in &instances {
+        let _ = running.socket.shutdown(Shutdown::Both);
+    }
+    let deadline = Instant::now() + LINKED_STOP_WAIT;
+    while instances.iter().any(|running| !running.thread.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The host reads the end of the worker from this socket, which an
+    // instance left behind still holds.
+    let _ = control.shutdown(Shutdown::Both);
+    status
+}
+
+/// An instance and the handle that ends it.
+struct Running {
+    thread: JoinHandle<()>,
+    socket: UnixStream,
+}
+
+fn serve(stream: UnixStream, source: &Source, instances: &mut Vec<Running>) -> i32 {
+    let fd = stream.as_raw_fd();
     let control = Arc::new(Control { stream: Mutex::new(stream) });
     if !control.send(frame::HELLO, 0, 0, hello_payload().as_bytes()) {
         eprintln!("veer-plugin-worker: host socket is closed");
         return 1;
     }
-    let libraries: Libraries = Arc::new(Mutex::new(HashMap::new()));
     let mut reader = FrameReader::new(fd, 64 << 10);
     loop {
         let incoming = match reader.read_frame() {
@@ -283,12 +338,19 @@ pub fn run() -> i32 {
                 let socket = unsafe { UnixStream::from_raw_fd(instance_fd) };
                 let instance = incoming.instance;
                 let thread_control = control.clone();
-                let thread_libraries = libraries.clone();
+                let thread_source = source.clone();
+                let ender = if matches!(source, Source::Linked(_)) { socket.try_clone().ok() } else { None };
                 let spawned = thread::Builder::new()
                     .name(format!("veer-plugin-{instance}"))
-                    .spawn(move || run_instance(incoming, socket, thread_control, thread_libraries));
-                if let Err(err) = spawned {
-                    eprintln!("veer-plugin-worker: spawn instance thread: {err}");
+                    .spawn(move || run_instance(incoming, socket, thread_control, thread_source));
+                match (spawned, ender) {
+                    (Err(err), _) => eprintln!("veer-plugin-worker: spawn instance thread: {err}"),
+                    (Ok(thread), Some(socket)) => {
+                        instances.retain(|running| !running.thread.is_finished());
+                        instances.push(Running { thread, socket });
+                    }
+                    // The end of the process ends it.
+                    (Ok(_), None) => {}
                 }
             }
             frame::SHUTDOWN => return 0,
@@ -359,7 +421,32 @@ struct Glue {
     ctx: HostCtx,
 }
 
+/// The libraries a worker process mapped: path to digest.
 type Libraries = Arc<Mutex<HashMap<String, String>>>;
+
+/// Where a worker finds its plugins.
+#[derive(Clone)]
+enum Source {
+    #[cfg_attr(not(feature = "libraries"), allow(dead_code))]
+    Libraries(Libraries),
+    Linked(&'static [LinkedPlugin]),
+}
+
+impl Source {
+    /// The table of the plugin a LOAD frame names.
+    fn table(&self, name: &str, digest: &str) -> Result<*const veer_plugin_v1, (i32, String)> {
+        match self {
+            #[cfg(feature = "libraries")]
+            Source::Libraries(libraries) => load_library(name, digest, libraries),
+            #[cfg(not(feature = "libraries"))]
+            Source::Libraries(_) => Err((VEER_ERROR, format!("{name}: this build loads no plugin libraries ({digest})"))),
+            Source::Linked(plugins) => match plugins.iter().find(|plugin| plugin.name == name) {
+                Some(plugin) => plugin_table(name, plugin.entry),
+                None => Err((VEER_ERROR, format!("{name} is not built into this binary"))),
+            },
+        }
+    }
+}
 
 unsafe fn reserve(buf: *mut veer_buf, cap: usize) -> i32 {
     if buf.is_null() {
@@ -512,6 +599,7 @@ unsafe extern "C" fn host_monotonic_ns(_ctx: *mut c_void) -> u64 {
     (now.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(now.tv_nsec as u64)
 }
 
+#[cfg(feature = "libraries")]
 fn dl_error() -> String {
     unsafe {
         let text = dlerror();
@@ -525,8 +613,10 @@ fn dl_error() -> String {
 
 /// Status the host reads as "restart this worker": a library file changed
 /// after this process already mapped an older copy of it.
+#[cfg(feature = "libraries")]
 const STATUS_RESTART_REQUIRED: i32 = VEER_ESHUTDOWN;
 
+#[cfg(feature = "libraries")]
 fn load_library(path: &str, digest: &str, libraries: &Libraries) -> Result<*const veer_plugin_v1, (i32, String)> {
     {
         let loaded = libraries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -546,6 +636,14 @@ fn load_library(path: &str, digest: &str, libraries: &Libraries) -> Result<*cons
         return Err((VEER_ERROR, format!("{path} does not export veer_plugin_entry")));
     }
     let entry: veer_plugin_entry_fn = unsafe { std::mem::transmute::<*mut c_void, veer_plugin_entry_fn>(symbol) };
+    let table = plugin_table(path, entry)?;
+    libraries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path.to_string(), digest.to_string());
+    Ok(table)
+}
+
+/// The table `entry` returns for this ABI, checked; `path` names the plugin
+/// in an error.
+fn plugin_table(path: &str, entry: veer_plugin_entry_fn) -> Result<*const veer_plugin_v1, (i32, String)> {
     let table = unsafe { entry(VEER_PLUGIN_ABI_MAJOR) };
     if table.is_null() {
         return Err((VEER_ERROR, format!("{path} does not support plugin ABI {VEER_PLUGIN_ABI_MAJOR}")));
@@ -557,11 +655,10 @@ fn load_library(path: &str, digest: &str, libraries: &Libraries) -> Result<*cons
     if table_ref.create.is_none() || table_ref.destroy.is_none() || table_ref.handle.is_none() {
         return Err((VEER_ERROR, format!("{path} plugin table is incomplete")));
     }
-    libraries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path.to_string(), digest.to_string());
     Ok(table)
 }
 
-fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, libraries: Libraries) {
+fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, source: Source) {
     let instance = load.instance;
     let writer = match socket.try_clone() {
         Ok(writer) => writer,
@@ -576,7 +673,7 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, librarie
     let expected_id = config.pointer("/plugin/id").and_then(Value::as_str).unwrap_or("").to_string();
     let digest = config.get("library_sha256").and_then(Value::as_str).unwrap_or("").to_string();
 
-    let table = match load_library(&path, &digest, &libraries) {
+    let table = match source.table(&path, &digest) {
         Ok(table) => table,
         Err((status, message)) => {
             channel.send(frame::LOADED, instance, 0, load.id, status, b"", message.as_bytes());

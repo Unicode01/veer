@@ -387,7 +387,7 @@ fn handle_add_ipv6_assignment_ignores_disabled_overlap() {
 #[test]
 fn db_get_ipv6_assignment_synthesizes_assigned_prefix_from_legacy_columns() {
     let db = open_test_db();
-    let args: [&dyn rusqlite::ToSql; 7] = [&"vmbr0", &"tap100i0", &"2001:db8::/64", &"2001:db8::1234", &128i64, &"legacy", &1i64];
+    let args: [&dyn veer_store::ToSql; 7] = [&"vmbr0", &"tap100i0", &"2001:db8::/64", &"2001:db8::1234", &128i64, &"legacy", &1i64];
     veer_store::RuleStore::exec(
         &db.db,
         "INSERT INTO ipv6_assignments (parent_interface, target_interface, parent_prefix, address, prefix_len, remark, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",

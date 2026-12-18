@@ -28,6 +28,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::GoTime;
 
 use crate::cli_main::{exit_on_veer_cli_error, run_veer_info_cli, write_veer_usage, BuildStamp, VEER_CLI_DATABASE_FILE};
+use crate::edition;
 use crate::procmgr_shutdown::elapsed_ms;
 
 /// Go `apiServerShutdownTimeout`.
@@ -270,7 +271,14 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         return;
     }
     let clis: [(&str, Cli); 5] = [
-        ("plugin", crate::plugin_package_cli::run_plugin_package_cli),
+        (
+            "plugin",
+            if edition::PLUGIN_HOST {
+                crate::plugin_package_cli::run_plugin_package_cli
+            } else {
+                crate::plugin_package_cli::run_linked_plugin_cli
+            },
+        ),
         ("kfuncs", crate::kernel_module_cli::run_kernel_helper_cli),
         ("hot-restart", crate::hot_restart_cli::run_hot_restart_cli),
         ("tls", crate::tls_cli::run_tls_cli),
@@ -359,16 +367,18 @@ pub fn run_daemon(config_path: &str) {
     }
 
     phase_started_at = GoTime::now();
-    let restore = match crate::plugin_state_restore::recover_pending_plugin_state_restore(VEER_CLI_DATABASE_FILE, &cfg.plugins_dir) {
-        Ok(result) => result,
-        Err(err) => log::fatalf!("recover plugin state restore: {err:#}"),
-    };
-    if restore.applied {
-        log::printf!("plugin state restore {} applied", restore.id);
-    } else if restore.failed {
-        log::printf!("plugin state restore {} was rolled back: {}", restore.id, restore.error);
+    if edition::PLUGIN_HOST {
+        let restore = match crate::plugin_state_restore::recover_pending_plugin_state_restore(VEER_CLI_DATABASE_FILE, &cfg.plugins_dir) {
+            Ok(result) => result,
+            Err(err) => log::fatalf!("recover plugin state restore: {err:#}"),
+        };
+        if restore.applied {
+            log::printf!("plugin state restore {} applied", restore.id);
+        } else if restore.failed {
+            log::printf!("plugin state restore {} was rolled back: {}", restore.id, restore.error);
+        }
+        log_startup_phase("plugin state restore recovery", &phase_started_at, &startup_started_at);
     }
-    log_startup_phase("plugin state restore recovery", &phase_started_at, &startup_started_at);
 
     phase_started_at = GoTime::now();
     let db = match crate::db::init_db(VEER_CLI_DATABASE_FILE) {
