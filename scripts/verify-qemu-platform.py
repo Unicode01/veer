@@ -71,7 +71,7 @@ def image_for(profile, directory, cache=None):
     else:
         image = directory / "base.qcow2"
     print(f"download pinned {profile} cloud image", flush=True)
-    run(["curl", "-fL", "--retry", "3", "--connect-timeout", "30",
+    run(["curl", "-fL", "--retry", "3", "--retry-all-errors", "--connect-timeout", "30",
          "--max-time", "600", "--output", str(image), url])
     if checksum(image, algorithm) != expected:
         raise RuntimeError(f"{profile} image checksum mismatch")
