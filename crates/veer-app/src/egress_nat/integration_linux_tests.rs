@@ -166,6 +166,8 @@ veer_ebpf::pod! {
         src_mac: [u8; 6],
         out_if_index: u32,
         max_len: u32,
+        pad: u32,
+        confirmed_ns: u64,
     }
 }
 

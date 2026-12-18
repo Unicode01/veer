@@ -314,8 +314,8 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `nat_port_cursor` | 820 | ARRAY | 1 | u32 / u64 | BPF only (where shared NAT reservations start probing; `forward_common.h`; also in the XDP object) | no |
 | `nat_port_retry` | 828 | LRU_HASH | 8192 | u32 (flow hash) / u32 (port, time) | BPF only (the port a shared NAT reservation took, for its SYN sent again after a reset; `forward_common.h`; also in the XDP object) | no |
 | `reply_l2_cache_v4` | 835 | LRU_HASH | 131072, 1 unless `kernel_tc_reply_l2_cache` is on (Rust) | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
-| `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(20) | BPF only | no |
-| `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(20) | BPF only | no |
+| `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(32) | BPF only | no |
+| `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(32) | BPF only | no |
 | `tc_flow_cache_state_v4` | 883 | ARRAY | 1 | u32 / `tc_flow_cache_state_v4`(8) | Go -> BPF | no |
 | `tc_ifindex_hints` | 912 | ARRAY | 65536 | u32 ifindex / u32 hints | Go -> BPF | no |
 | `scratch_flow_v4` | 919 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
@@ -532,7 +532,10 @@ is an internal marker (`forward-tc-bpf.c:712-717`).
 `tc_ifindex_hints` bits (`forward-tc-bpf.c:898-910`; Go
 `internal/app/kernel_tc_ifindex_hints_linux.go:12-24`): v4 rule forms
 `EXACT 0x1, ANY_ADDR 0x2, ANY_PORT 0x4, ANY 0x8` (v6 forms shifted by 4),
-`HAS_PARENT 0x100, FULL_CONE 0x200, HAIRPIN 0x400, KNOWN 0x80000000`. An entry
+`HAS_PARENT 0x100, FULL_CONE 0x200, HAIRPIN 0x400, KNOWN 0x80000000`, and
+where an IPv4 packet's flow can be: `TRANSPARENT 0x800` (a transparent port
+forward receives packets there), `FRONT 0x1000` (a full NAT or egress NAT rule
+does, whose flows have front entries). An entry
 without `KNOWN` (fresh map, ifindex >= 65536) makes BPF try every form
 (`forward-tc-bpf.c:2712-2731`). Go writes all 65536 entries each sync
 (`kernel_tc_ifindex_hints_linux.go:100-116`), widening before map changes and
@@ -1067,6 +1070,18 @@ or `kernel_tc_redirect_neigh_fast` is on (`kernelTCFlowCacheDisabledBy`,
 `kernel_tc_flow_cache_linux.go:42-51`). Go writes a random generation at
 each new collection, bumps it under a mutex on every in-place change and
 again after 25 ms (`settleKernelTCFlowCache`, `:102-147`).
+
+Full NAT forward records also cover rules that name their next hop
+(`BRIDGE_L2`, `PREPARED_L2`). Forward packets of IPv4 transparent port
+forwards have no entry of their own to record in, only the one keyed by the
+reply. The dispatchers, and `forward_ingress`, the program for rule sets that
+are all transparent, find it through the rule
+(`try_transparent_forward_fast_v4`, on interfaces with the `TRANSPARENT` hint)
+and send a packet inside the entry's fast-path window with the rule's next
+hop, or with one in `tc_l2_cache_v4` that the FIB confirmed less than a window
+ago (`confirmed_ns`). The reply direction's fast path asks for the same
+confirmation: both directions renew one entry, so the window alone no longer
+says when a direction's next hop was looked up.
 
 ### 5.8 Hairpin
 

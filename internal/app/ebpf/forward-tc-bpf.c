@@ -195,6 +195,12 @@ struct tc_l2_value_v4 {
 	__u32 out_ifindex;
 	/* Largest non-GSO IPv4 length the FIB accepted for this next hop. */
 	__u32 max_len;
+	__u32 pad;
+	/*
+	 * When the FIB last named this next hop, in the entries of transparent
+	 * forwards (TC_REDIRECT_CONFIRM); 0 in the others'.
+	 */
+	__u64 confirmed_ns;
 };
 
 struct tc_flow_cache_state_v4 {
@@ -983,6 +989,10 @@ struct bpf_map_def SEC("maps") tc_flow_cache_state_v4 = {
 #define FORWARD_TC_IFINDEX_HINT_FULL_CONE 0x200
 /* An egress NAT rule receives packets here, which may be hairpin traffic. */
 #define FORWARD_TC_IFINDEX_HINT_HAIRPIN 0x400
+/* A transparent IPv4 port forward receives packets here. */
+#define FORWARD_TC_IFINDEX_HINT_TRANSPARENT 0x800
+/* An IPv4 rule whose flows have front entries (full NAT) receives packets here. */
+#define FORWARD_TC_IFINDEX_HINT_FRONT 0x1000
 #define FORWARD_TC_IFINDEX_HINT_KNOWN 0x80000000U
 
 struct bpf_map_def SEC("maps") tc_ifindex_hints = {
@@ -1162,15 +1172,20 @@ struct bpf_map_def SEC("maps") terminal_stats = {
  *
  * Each field has one user at a time: l2_key and l2_value are the next-hop
  * cache's (lookup_tc_l2_v4, remember_tc_l2_v4, egress_nat_check_mtu_v4),
- * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
- * nat_key handle_egress_nat_forward_existing's, which it holds across the
- * fast path and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's
- * and bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
+ * rule_hop port_forward_rule_hop's, rule_key and transparent_key
+ * try_transparent_forward_fast_v4's, fast_reply_key
+ * try_egress_nat_forward_fast's, front_key, reply_key and nat_key
+ * handle_egress_nat_forward_existing's, which it holds across the fast path
+ * and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's and
+ * bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
  * terminal_key terminal_of_source's.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
 	struct tc_l2_value_v4 l2_value;
+	struct tc_l2_value_v4 rule_hop;
+	struct rule_key_v4 rule_key;
+	struct flow_key_v4 transparent_key;
 	struct flow_key_v4 fast_reply_key;
 	struct flow_key_v4 front_key;
 	struct flow_key_v4 reply_key;
@@ -3387,8 +3402,11 @@ static __always_inline void build_tc_l2_key_v4(__u32 ifindex, __u32 src_addr, __
 	key->dst_addr = dst_addr;
 }
 
-/* Records the next hop fib resolved for the path keys->l2_key names. */
-static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+/*
+ * Records the next hop fib resolved for the path keys->l2_key names, and with
+ * confirmed_ns when it did (see lookup_confirmed_tc_l2_v4).
+ */
+static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len, __u64 confirmed_ns)
 {
 	struct tc_l2_value_v4 *current;
 
@@ -3396,23 +3414,26 @@ static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, 
 	if (current && current->out_ifindex == out_ifindex && mac_equal(current->dmac, fib->dmac) && mac_equal(current->smac, fib->smac)) {
 		if (tot_len > current->max_len)
 			current->max_len = tot_len;
+		if (confirmed_ns)
+			current->confirmed_ns = confirmed_ns;
 		return;
 	}
 	__builtin_memcpy(keys->l2_value.dmac, fib->dmac, ETH_ALEN);
 	__builtin_memcpy(keys->l2_value.smac, fib->smac, ETH_ALEN);
 	keys->l2_value.out_ifindex = out_ifindex;
 	keys->l2_value.max_len = tot_len;
+	keys->l2_value.confirmed_ns = confirmed_ns;
 	bpf_map_update_elem(&tc_l2_cache_v4, &keys->l2_key, &keys->l2_value, BPF_ANY);
 }
 
-static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len, __u64 confirmed_ns)
 {
 	struct tc_scratch_keys *keys = lookup_scratch_keys();
 
 	if (!keys)
 		return;
 	build_tc_l2_key_v4(target->ifindex, target->src_addr, target->dst_addr, &keys->l2_key);
-	remember_tc_l2_key_v4(keys, fib, out_ifindex, tot_len);
+	remember_tc_l2_key_v4(keys, fib, out_ifindex, tot_len, confirmed_ns);
 }
 
 static __always_inline void forget_tc_l2_v4(const struct redirect_target_v4 *target)
@@ -3479,6 +3500,23 @@ static __always_inline const struct tc_l2_value_v4 *lookup_tc_l2_v4(struct __sk_
 		return 0;
 	/* max_len is the largest wire length the FIB accepted for this path. */
 	if (tc_wire_len_v4(skb, ctx) > value->max_len)
+		return 0;
+	return value;
+}
+
+/*
+ * lookup_tc_l2_v4 for the two directions of a transparent forward, which
+ * share one flow entry: its window, which either direction renews, does not
+ * tell when this one last asked the FIB. The next hop must therefore have
+ * been confirmed within a window itself.
+ */
+static __always_inline const struct tc_l2_value_v4 *lookup_confirmed_tc_l2_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 ifindex, __u32 src_addr, __u32 dst_addr, __u64 now)
+{
+	const struct tc_l2_value_v4 *value = lookup_tc_l2_v4(skb, ctx, ifindex, src_addr, dst_addr);
+
+	/* See fullnat_forward_fast_hop_v4. */
+	asm volatile("" : "+r"(value));
+	if (!value || now - value->confirmed_ns >= FORWARD_TC_FAST_PATH_WINDOW_NS)
 		return 0;
 	return value;
 }
@@ -3589,16 +3627,18 @@ static __always_inline int tc_bridge_tag(struct __sk_buff *skb, __u16 vlan)
 /* redirect_ifindex_l2's how. */
 #define TC_REDIRECT_REMEMBER 0x1
 #define TC_REDIRECT_BRIDGE_PORT 0x2
+#define TC_REDIRECT_CONFIRM (TC_REDIRECT_REMEMBER | 0x4)
 
 /*
  * how, TC_REDIRECT_REMEMBER: also record a successful FIB result in
  * tc_l2_cache_v4 for the fast paths, and drop a recorded next hop the FIB no
- * longer confirms. TC_REDIRECT_BRIDGE_PORT: a next hop behind a bridge is
- * sent straight to the member port tc_bridge_ports names for it, for a path
- * that never reaches the flow cache (a transparent forward's packets toward
- * the backend), or to the port and with the VLAN tag the kernel module
- * resolves; the record keeps the bridge, which flow_fast_out_ifindex maps
- * itself.
+ * longer confirms. TC_REDIRECT_CONFIRM: and when it was confirmed (see
+ * lookup_confirmed_tc_l2_v4). TC_REDIRECT_BRIDGE_PORT: a next hop behind a
+ * bridge is sent straight to the member port tc_bridge_ports names for it, or
+ * to the port and with the VLAN tag the kernel module resolves, for a path
+ * without a fast-path record (a transparent forward's packets toward the
+ * backend); tc_l2_cache_v4 keeps the bridge, which the fast paths map
+ * themselves.
  */
 static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags, int how)
 {
@@ -3643,7 +3683,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 		if (act == BPF_FIB_LKUP_RET_SUCCESS) {
 			out_ifindex = fib->ifindex ? fib->ifindex : target->ifindex;
 			if ((how & TC_REDIRECT_REMEMBER) && ctx->l3_off != 0)
-				remember_tc_l2_v4(target, fib, out_ifindex, wire);
+				remember_tc_l2_v4(target, fib, out_ifindex, wire, (how & TC_REDIRECT_CONFIRM) == TC_REDIRECT_CONFIRM ? bpf_ktime_get_ns() : 0);
 			if (how & TC_REDIRECT_BRIDGE_PORT)
 				out_ifindex = tc_bridge_port_of(skb, out_ifindex, fib->dmac, &vlan);
 			if (rewrite_eth_addrs(skb, fib->dmac, fib->smac) < 0 || tc_bridge_tag(skb, vlan) < 0) {
@@ -3727,7 +3767,7 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	fib->ifindex = rule->out_ifindex;
 	act = bpf_fib_lookup(skb, fib, sizeof(*fib), BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_OUTPUT);
 	if (act == BPF_FIB_LKUP_RET_SUCCESS) {
-		remember_tc_l2_key_v4(keys, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire);
+		remember_tc_l2_key_v4(keys, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire, 0);
 		return FORWARD_TC_MTU_FITS;
 	}
 	if (act != BPF_FIB_LKUP_RET_FRAG_NEEDED) {
@@ -4860,8 +4900,8 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 	flow_key->src_port = ctx->src_port;
 	flow_key->dst_port = rule->backend_port;
 	{
-		/* No record serves these packets: see TC_REDIRECT_BRIDGE_PORT. */
-		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT);
+		/* These packets have no fast-path record: see TC_REDIRECT_BRIDGE_PORT. */
+		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT | TC_REDIRECT_CONFIRM);
 
 		if (close_complete && action == TC_ACT_REDIRECT &&
 			delete_flow_v4_session_in_bank(flow_bank, &close_key, close_session_id) == 0) {
@@ -4907,12 +4947,32 @@ static __always_inline int redirect_fullnat_forward(struct __sk_buff *skb, const
 }
 
 /*
+ * The next hop a port forward's rule names itself (BRIDGE_L2: the member port
+ * its bridge learned for the backend; PREPARED_L2), for the flow cache's
+ * record. The core sends such packets whatever their length
+ * (redirect_prepared_l2_ifindex), so the record takes any length too.
+ */
+static __always_inline const struct tc_l2_value_v4 *port_forward_rule_hop(__u32 out_ifindex, const __u8 *dst_mac, const __u8 *src_mac)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+
+	if (!keys || !out_ifindex)
+		return 0;
+	__builtin_memcpy(keys->rule_hop.dmac, dst_mac, ETH_ALEN);
+	__builtin_memcpy(keys->rule_hop.smac, src_mac, ETH_ALEN);
+	keys->rule_hop.out_ifindex = out_ifindex;
+	keys->rule_hop.max_len = 0xffff;
+	return &keys->rule_hop;
+}
+
+/*
  * A port forward's full-NAT packet inside its front entry's fast-path window
  * (the window's first packet looked the next hop up): the next hop the FIB
  * resolved, if the packet fits it, and the flow cache's record of it in the
- * front entry, with the backend the dispatcher translates to. Packets that
- * change TCP state, first fragments and rules with a prepared next hop take
- * the full path. front is a checked copy of the entry under front_key.
+ * front entry, with the backend the dispatcher translates to. A rule that
+ * names its next hop is recorded with that one. Packets that change TCP state
+ * and first fragments take the full path. front is a checked copy of the
+ * entry under front_key.
  */
 static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, const struct flow_value_v4 *front, __u8 bank, const struct flow_key_v4 *front_key)
 {
@@ -4920,10 +4980,12 @@ static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v4(
 
 	if (tcp_packet_changes_state(ctx) || (ctx->ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) != 0)
 		return 0;
-	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0 ||
-		prefer_redirect_neigh_fast(load_kernel_nat_config_flags()))
+	if (prefer_redirect_neigh_fast(load_kernel_nat_config_flags()))
 		return 0;
-	l2 = lookup_tc_l2_v4(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
+	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+		l2 = port_forward_rule_hop(rule->out_ifindex, rule->dst_mac, rule->src_mac);
+	else
+		l2 = lookup_tc_l2_v4(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
 	/*
 	 * lookup_tc_l2_v4 returns 0 on several paths; clang 14 then tests one
 	 * register and reads l2 from a spilled copy the old verifiers take for
@@ -5296,7 +5358,7 @@ static __always_inline struct flow_value_v4 *flow_fast_live_v4(struct flow_value
  * names for the MAC. Where tc_bridge_ports has that port, the record names it
  * and the fast path's packets go straight to it. The slow path keeps sending
  * through the bridge (but for a transparent forward's packets toward the
- * backend, which no record serves: TC_REDIRECT_BRIDGE_PORT), so a record is
+ * backend, which have no record: TC_REDIRECT_BRIDGE_PORT), so a record is
  * at most one fast-path window behind a station that moved (user space also
  * retires the records, see settle_kernel_tc_flow_cache), and a next hop the
  * map does not have is sent through the bridge as before.
@@ -5479,6 +5541,8 @@ static __always_inline int flow_fast_current_v6(const struct flow_value_v6 *flow
 
 /* A fast path declined the packet; run the full handler. */
 #define FORWARD_TC_SLOW_PATH (-2)
+/* No rule of the interface takes the packet: the core has nothing to do. */
+#define FORWARD_TC_NO_RULE (-3)
 
 /* Whether a flow entry was fully processed recently enough to trust its partner. */
 static __always_inline int flow_within_fast_path_window(const struct flow_value_v4 *flow, __u64 now)
@@ -5519,9 +5583,12 @@ static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v6(
 {
 	const struct tc_l2_value_v4 *l2;
 
-	if (tcp_packet_changes_state_v6(ctx) || (rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+	if (tcp_packet_changes_state_v6(ctx))
 		return 0;
-	l2 = lookup_tc_l2_v6(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
+	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+		l2 = port_forward_rule_hop(rule->out_ifindex, rule->dst_mac, rule->src_mac);
+	else
+		l2 = lookup_tc_l2_v6(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
 	/* See fullnat_forward_fast_hop_v4. */
 	asm volatile("" : "+r"(l2));
 	if (!l2)
@@ -6284,11 +6351,11 @@ static __always_inline __u32 resolve_reply_redirect_ifindex(const struct flow_va
  * A transparent reply inside its entry's fast-path window (the window's first
  * packet looked the next hop up): the next hop the FIB resolved, if the
  * packet fits it, and the flow cache's record of it in the entry. Only this
- * direction is recorded: the entry is keyed by the reply, so the dispatcher
- * finds no entry for a forward packet before its rule lookup. flow is a
+ * direction is recorded: the entry is keyed by the reply, and a forward packet
+ * finds it through its rule (try_transparent_forward_fast_v4). flow is a
  * checked copy of the entry under flow_key.
  */
-static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_value_v4 *flow, __u8 bank, const struct flow_key_v4 *flow_key, __u32 nat_cfg_flags)
+static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_value_v4 *flow, __u8 bank, const struct flow_key_v4 *flow_key, __u32 nat_cfg_flags, __u64 now)
 {
 	const struct tc_l2_value_v4 *l2;
 
@@ -6298,7 +6365,7 @@ static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v
 		return 0;
 	if (prefer_reply_l2_cache(nat_cfg_flags) || prefer_redirect_neigh_fast(nat_cfg_flags))
 		return 0;
-	l2 = lookup_tc_l2_v4(skb, ctx, resolve_reply_redirect_ifindex(flow), flow->front_addr, bpf_ntohl(ctx->dst_addr));
+	l2 = lookup_confirmed_tc_l2_v4(skb, ctx, resolve_reply_redirect_ifindex(flow), flow->front_addr, bpf_ntohl(ctx->dst_addr), now);
 	/* See fullnat_forward_fast_hop_v4. */
 	asm volatile("" : "+r"(l2));
 	if (!l2)
@@ -6380,7 +6447,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	} else if (touch_flow) {
 		touch_flow_v4(flow_live ? flow : lookup_flow_v4_in_bank(bank, flow_key), flow_value->session_id, now);
 	} else if (!close_complete && flow_within_fast_path_window(flow_value, now)) {
-		l2 = transparent_reply_fast_hop_v4(skb, ctx, flow_value, bank, flow_key, nat_cfg_flags);
+		l2 = transparent_reply_fast_hop_v4(skb, ctx, flow_value, bank, flow_key, nat_cfg_flags, now);
 	}
 	if (count_tcp_now)
 		bump_rule_tcp_active(flow_value->rule_id);
@@ -6413,7 +6480,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	redirect.src_port = flow_value->front_port;
 	redirect.dst_port = ctx->dst_port;
 	{
-		int action = redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, 1);
+		int action = redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, TC_REDIRECT_CONFIRM);
 
 		if (close_complete && action == TC_ACT_REDIRECT &&
 			delete_flow_v4_session_in_bank(bank, flow_key, flow_value->session_id) == 0) {
@@ -7476,9 +7543,10 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
  * of an established NAT flow, or a transparent flow's reply, whose
  * active-bank entry holds a current fast-path record (remember_flow_fast_v4)
  * is sent the way the record says, straight from the flow lookup and before
- * the rule lookup. Any packet the
- * record does not describe exactly goes on to the dispatcher, which looks
- * the flow up again, now warm, and may record it. Packets that change TCP
+ * the rule lookup. Any packet the record does not describe exactly goes on to
+ * the dispatcher, which looks the flow up again, now warm, and may record it.
+ * A transparent flow's other direction has no record and is sent from its
+ * rule and entry (try_transparent_forward_fast_v4). Packets that change TCP
  * state, ICMP, fragments and tagged frames never qualify.
  */
 static __always_inline int flow_fast_packet_v4(struct __sk_buff *skb, struct packet_ctx *ctx)
@@ -7565,8 +7633,122 @@ static __always_inline const struct tc_flow_cache_state_v4 *flow_fast_enabled_v4
 }
 
 /*
+ * A transparent port forward's packet toward the backend. The flow's only
+ * entry is keyed by the replies, so the packet finds it through its rule, and
+ * nothing is recorded for this direction: rule and entry are read live, and a
+ * next hop the rule does not name is the one the FIB confirmed within a
+ * fast-path window. Inside the entry's window the core
+ * (handle_transparent_forward) would change nothing in it. hints are the
+ * interface's.
+ *
+ * Returns FORWARD_TC_NO_RULE when no rule of the interface takes the packet.
+ */
+static __always_inline int try_transparent_forward_fast_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 hints)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	const struct tc_l2_value_v4 *l2;
+	const struct rule_value_v4 *rule = 0;
+	const struct flow_value_v4 *flow;
+	struct flow_fast_hop_v4 hop;
+	__u32 backend_addr;
+	__u32 rule_id;
+	__u16 backend_port;
+	__u16 rule_flags;
+	__u64 session_id;
+	__u64 now;
+	int wildcard = 0;
+
+	if (!keys)
+		return FORWARD_TC_SLOW_PATH;
+	keys->rule_key.ifindex = skb->ifindex;
+	keys->rule_key.dst_addr = bpf_ntohl(ctx->dst_addr);
+	keys->rule_key.dst_port = ctx->dst_port;
+	keys->rule_key.proto = ctx->proto;
+	keys->rule_key.pad = 0;
+	/* The order of lookup_rule_v4, whose other forms are no port's. */
+	if (hints & FORWARD_TC_IFINDEX_HINT_RULE_EXACT)
+		rule = bpf_map_lookup_elem(&rules_v4, &keys->rule_key);
+	if (!rule && (hints & FORWARD_TC_IFINDEX_HINT_RULE_ANY_ADDR)) {
+		keys->rule_key.dst_addr = 0;
+		rule = bpf_map_lookup_elem(&rules_v4, &keys->rule_key);
+		wildcard = 1;
+	}
+	/* Chosen by a condition: hide it before its null test (see
+	 * flow_fast_live_v4). */
+	asm volatile("" : "+r"(rule));
+	if (!rule)
+		return (hints & (FORWARD_TC_IFINDEX_HINT_RULE_ANY_PORT | FORWARD_TC_IFINDEX_HINT_RULE_ANY)) != 0 ?
+			FORWARD_TC_SLOW_PATH : FORWARD_TC_NO_RULE;
+	/* All of the rule is read here, as the core copies it: its element may
+	 * hold another rule once user space deletes this one. */
+	rule_flags = rule->flags;
+	rule_id = rule->rule_id;
+	backend_addr = rule->backend_addr;
+	backend_port = rule->backend_port;
+	hop.out_ifindex = rule->out_ifindex;
+	__builtin_memcpy(hop.dmac, rule->dst_mac, ETH_ALEN);
+	__builtin_memcpy(hop.smac, rule->src_mac, ETH_ALEN);
+	hop.vlan = 0;
+	if ((rule_flags & (FORWARD_RULE_FLAG_FULL_NAT | FORWARD_RULE_FLAG_EGRESS_NAT | FORWARD_RULE_FLAG_PASSTHROUGH)) != 0 ||
+	    !hop.out_ifindex || local_dst_mac_mismatch(skb, wildcard))
+		return FORWARD_TC_SLOW_PATH;
+	keys->transparent_key.ifindex = resolve_parent_ifindex(hop.out_ifindex);
+	keys->transparent_key.src_addr = backend_addr;
+	keys->transparent_key.dst_addr = bpf_ntohl(ctx->src_addr);
+	keys->transparent_key.src_port = backend_port;
+	keys->transparent_key.dst_port = ctx->src_port;
+	keys->transparent_key.proto = ctx->proto;
+	__builtin_memset(keys->transparent_key.pad, 0, sizeof(keys->transparent_key.pad));
+	flow = bpf_map_lookup_elem(&flows_v4, &keys->transparent_key);
+	if (!flow)
+		return FORWARD_TC_SLOW_PATH;
+	now = bpf_ktime_get_ns();
+	session_id = flow_v4_session(flow);
+	FORWARD_COMPILER_BARRIER();
+	/* transparent_flow_matches_rule_v4, on what was read of the rule. */
+	if ((flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) != 0 || flow->rule_id != rule_id ||
+	    flow->front_addr != bpf_ntohl(ctx->dst_addr) || flow->front_port != ctx->dst_port ||
+	    flow->in_ifindex != skb->ifindex || !flow_v4_names_key(flow, &keys->transparent_key) ||
+	    !flow_within_fast_path_window(flow, now))
+		return FORWARD_TC_SLOW_PATH;
+	FORWARD_COMPILER_BARRIER();
+	if (flow_v4_session(flow) != session_id)
+		return FORWARD_TC_SLOW_PATH;
+	if ((rule_flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) == 0) {
+		l2 = lookup_confirmed_tc_l2_v4(skb, ctx, hop.out_ifindex, bpf_ntohl(ctx->src_addr), backend_addr, now);
+		/* See fullnat_forward_fast_hop_v4. */
+		asm volatile("" : "+r"(l2));
+		if (!l2)
+			return FORWARD_TC_SLOW_PATH;
+		__builtin_memcpy(hop.dmac, l2->dmac, ETH_ALEN);
+		__builtin_memcpy(hop.smac, l2->smac, ETH_ALEN);
+		hop.out_ifindex = tc_bridge_port_of(skb, l2->out_ifindex, l2->dmac, &hop.vlan);
+	}
+	if (FORWARD_TRAFFIC_STATS_ON && (rule_flags & FORWARD_RULE_FLAG_TRAFFIC_STATS) != 0)
+		add_rule_traffic_bytes(rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
+	if (rewrite_l4_dnat(skb, ctx, backend_addr, backend_port) < 0)
+		return TC_ACT_SHOT;
+	return send_flow_fast_v4(skb, &hop);
+}
+
+/* try_transparent_forward_fast_v4 where no other kind of IPv4 rule exists. */
+static __always_inline int try_transparent_only_fast_v4(struct __sk_buff *skb)
+{
+	struct packet_ctx ctx = {};
+	__u32 hints;
+
+	if (!flow_fast_enabled_v4())
+		return FORWARD_TC_SLOW_PATH;
+	hints = lookup_tc_ifindex_hints(skb->ifindex);
+	if ((hints & FORWARD_TC_IFINDEX_HINT_TRANSPARENT) == 0 || !flow_fast_packet_v4(skb, &ctx))
+		return FORWARD_TC_SLOW_PATH;
+	return try_transparent_forward_fast_v4(skb, &ctx, hints);
+}
+
+/*
  * The forward direction: the front entry by its exact key or, where a
- * full-cone rule receives packets, by its full-cone key.
+ * full-cone rule receives packets, by its full-cone key; where a transparent
+ * port forward does, the flow its rule names.
  */
 static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 {
@@ -7575,7 +7757,7 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	struct flow_fast_hop_v4 hop;
 	struct packet_ctx ctx = {};
 	struct flow_key_v4 key = {};
-	const struct flow_value_v4 *flow;
+	const struct flow_value_v4 *flow = 0;
 	__u32 nat_addr;
 	__u16 nat_port;
 	__u32 backend_addr;
@@ -7595,15 +7777,20 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	if (!flow_fast_packet_v4(skb, &ctx))
 		return FORWARD_TC_SLOW_PATH;
 	build_front_flow_key(skb, &ctx, &key);
-	flow = bpf_map_lookup_elem(&flows_v4, &key);
-	if (!flow) {
-		if ((hints & (FORWARD_TC_IFINDEX_HINT_KNOWN | FORWARD_TC_IFINDEX_HINT_FULL_CONE)) == FORWARD_TC_IFINDEX_HINT_KNOWN)
-			return FORWARD_TC_SLOW_PATH;
+	if ((hints & (FORWARD_TC_IFINDEX_HINT_TRANSPARENT | FORWARD_TC_IFINDEX_HINT_FRONT)) != FORWARD_TC_IFINDEX_HINT_TRANSPARENT)
+		flow = bpf_map_lookup_elem(&flows_v4, &key);
+	if (!flow && (hints & (FORWARD_TC_IFINDEX_HINT_KNOWN | FORWARD_TC_IFINDEX_HINT_FULL_CONE)) != FORWARD_TC_IFINDEX_HINT_KNOWN) {
 		build_full_cone_front_flow_key(skb, &ctx, &key);
 		flow = bpf_map_lookup_elem(&flows_v4, &key);
 		full_cone = 1;
 	}
-	if (!flow || !flow_fast_read_begin_v4(flow, &key, state, &read))
+	/* Chosen by a condition: hide it before its null test (see
+	 * flow_fast_live_v4). */
+	asm volatile("" : "+r"(flow));
+	if (!flow)
+		return (hints & FORWARD_TC_IFINDEX_HINT_TRANSPARENT) != 0 ?
+			try_transparent_forward_fast_v4(skb, &ctx, hints) : FORWARD_TC_SLOW_PATH;
+	if (!flow_fast_read_begin_v4(flow, &key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	if (!is_fullnat_front_flow(flow) || is_full_cone_flow(flow) != full_cone)
 		return FORWARD_TC_SLOW_PATH;
@@ -7881,6 +8068,8 @@ static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
 {
 	int fast = try_front_flow_fast_v4(skb);
 
+	if (fast == FORWARD_TC_NO_RULE)
+		return TC_ACT_UNSPEC;
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
 	return dispatch_forward_ingress_slow_v4(skb);
@@ -8011,7 +8200,8 @@ static __always_inline int dispatch_forward_pipeline_v4(struct __sk_buff *skb, _
 	 */
 	if (allowed) {
 		fast = try_front_flow_fast_v4(skb);
-		if (fast != FORWARD_TC_SLOW_PATH)
+		/* Hooks still see a packet no rule takes. */
+		if (fast != FORWARD_TC_SLOW_PATH && fast != FORWARD_TC_NO_RULE)
 			return fast;
 	}
 	if (first) {
@@ -8881,9 +9071,19 @@ static __always_inline int handle_reply_ingress_v4_fullnat(struct __sk_buff *skb
 	return handle_fullnat_reply(skb, &dispatch->ctx, &dispatch->flow_key, &dispatch->flow_value, dispatch->flow_bank | FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT);
 }
 
+/*
+ * Attached when every IPv4 rule is transparent: of the fast paths of
+ * try_front_flow_fast_v4 only that one can serve a packet here.
+ */
 SEC("classifier/forward_ingress")
 int forward_ingress(struct __sk_buff *skb)
 {
+	int fast = try_transparent_only_fast_v4(skb);
+
+	if (fast == FORWARD_TC_NO_RULE)
+		return TC_ACT_UNSPEC;
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
 	return handle_forward_ingress_v4(skb);
 }
 

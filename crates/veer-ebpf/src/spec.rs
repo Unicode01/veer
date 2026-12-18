@@ -740,8 +740,8 @@ mod tests {
 
     /// The TC object's calls of the bridge path kfunc (one per inlined
     /// next hop lookup) and reads of its setting. Clang 14, 18 and 21 agree.
-    const TC_BRIDGE_KFUNC_CALLS: usize = 62;
-    const TC_BRIDGE_KFUNC_READS: usize = 162;
+    const TC_BRIDGE_KFUNC_CALLS: usize = 66;
+    const TC_BRIDGE_KFUNC_READS: usize = 170;
 
     #[test]
     fn tc_object_folds_and_switches_like_go() {
@@ -770,15 +770,19 @@ mod tests {
             // inlined fragment records (remember_ipv4_fragment): 218. The
             // terminal table adds 61 reads of its own setting and, in each
             // of the 37 places its limiter is inlined, a clock call of its
-            // own (terminal_admit): 255. Clang 14, 18 and 21 agree. The
-            // bridge path kfunc adds TC_BRIDGE_KFUNC_READS reads of its
-            // setting: 417 + those.
+            // own (terminal_admit): 255. The transparent forwards' fast path
+            // (try_transparent_forward_fast_v4), inlined in forward_ingress
+            // and the three forward dispatchers, adds 11 reads and 4 clock
+            // calls, and the time of the next hops they confirm
+            // (TC_REDIRECT_CONFIRM) 20 calls: 279. Clang 14, 18 and 21
+            // agree. The bridge path kfunc adds TC_BRIDGE_KFUNC_READS reads
+            // of its setting: 428 + those.
             let settings = fold::LoadSettings { traffic_stats: stats, terminals, bridge_kfunc };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 417 + TC_BRIDGE_KFUNC_READS);
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 428 + TC_BRIDGE_KFUNC_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 255);
+            assert_eq!(spec.use_coarse_clock(), 279);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // any setting is left.
             for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
@@ -807,7 +811,7 @@ mod tests {
         // Each setting folds on its own: the terminal table's reads are its
         // 61, and folding the traffic statistics leaves them in place.
         let mut only_terminals = spec.clone();
-        assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 356);
+        assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 367);
         assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 61);
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
         assert_eq!(only_terminals.fold_variable(fold::BRIDGE_KFUNC_VARIABLE, 1).unwrap(), TC_BRIDGE_KFUNC_READS);
