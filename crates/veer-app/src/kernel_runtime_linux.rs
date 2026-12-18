@@ -851,6 +851,15 @@ impl TcRuntimeConf {
         KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table, bridge_kfunc: self.enable_bridge_kfunc }
     }
 
+    /// The embedded object as this configuration loads it: its load-time
+    /// settings and the maps whose size follows them.
+    pub fn load_collection_spec(&self) -> Result<CollectionSpec> {
+        let mut spec = load_embedded_kernel_collection_spec_with_settings(self.load_settings())?;
+        veer_ebpf::capacity::apply_reply_l2_cache_capacity(&mut spec, self.enable_reply_l2_cache)
+            .map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
+        Ok(spec)
+    }
+
     /// Go `useTCX`: whether the core programs attach through tcx.
     pub fn use_tcx(&self) -> bool {
         self.tcx_allowed && kernel_tcx_supported()
@@ -1979,7 +1988,7 @@ impl TcRuntimeState {
     ) -> KernelRuleApplyResults {
         let conf = self.conf.clone();
         let rules = plan.rules;
-        let mut spec = match load_embedded_kernel_collection_spec_with_settings(conf.load_settings()) {
+        let mut spec = match conf.load_collection_spec() {
             Ok(spec) => spec,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -6515,6 +6524,21 @@ mod tests {
             assert_eq!(sizes, if terminals { vec![4095, 4096, 4096] } else { vec![1, 1, 1] });
             let conf = TcRuntimeConf { enable_device_table: terminals, ..Default::default() };
             assert_eq!(conf.load_settings(), settings);
+        }
+    }
+
+    /// The reply next-hop cache is a placeholder unless its experimental
+    /// path is on; the programs test the same flag before they use it.
+    #[test]
+    fn the_reply_l2_cache_is_sized_only_for_its_experimental_path() {
+        let Some(object) = embedded_spec() else { return };
+        let full = object.maps[names::REPLY_L2_CACHE_V4].max_entries;
+        assert_eq!(full, 131072);
+        for enable_reply_l2_cache in [false, true] {
+            let conf = TcRuntimeConf { enable_reply_l2_cache, ..Default::default() };
+            let spec = conf.load_collection_spec().unwrap();
+            assert_eq!(spec.maps[names::REPLY_L2_CACHE_V4].max_entries, if enable_reply_l2_cache { full } else { 1 });
+            assert_eq!(conf.nat_config_flags() & KERNEL_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE != 0, enable_reply_l2_cache);
         }
     }
 

@@ -62,6 +62,9 @@ pub mod names {
     pub const TERMINAL_IDS: &str = "terminal_ids";
     pub const TERMINALS: &str = "terminals";
     pub const TERMINAL_STATS: &str = "terminal_stats";
+    /// The next hops of the experimental reply path, programs only; never
+    /// preserved.
+    pub const REPLY_L2_CACHE_V4: &str = "reply_l2_cache_v4";
 }
 
 use names::*;

@@ -164,6 +164,18 @@ pub fn apply_terminal_capacities(spec: &mut CollectionSpec, terminals: bool) -> 
     Ok(())
 }
 
+/// The reply next-hop cache holds one entry while its experimental path is
+/// off (config `kernel_tc_reply_l2_cache`): the programs test the flag of
+/// nat_config_v4 before every access, so nothing reaches it then, and its
+/// 131072 entries are 13.6 MB of kernel memory. On, it keeps the object's
+/// size.
+pub fn apply_reply_l2_cache_capacity(spec: &mut CollectionSpec, enabled: bool) -> Result<()> {
+    if enabled {
+        return Ok(());
+    }
+    set_collection_map_capacity(spec, names::REPLY_L2_CACHE_V4, 1, false, "reply L2 cache")
+}
+
 /// MapReusableWithCapacity: a live map can stay when it holds at least the
 /// desired number of entries.
 pub fn map_reusable_with_capacity(max_entries: Option<u32>, desired_limit: i64) -> bool {

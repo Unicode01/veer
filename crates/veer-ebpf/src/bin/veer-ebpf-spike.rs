@@ -214,6 +214,7 @@ mod linux {
             folded = spec.set_kernel_load_settings(settings)?;
             if capacities.is_some() {
                 capacity::apply_terminal_capacities(&mut spec, settings.terminals)?;
+                capacity::apply_reply_l2_cache_capacity(&mut spec, false)?;
             }
         }
         let mut switched = 0;

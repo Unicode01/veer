@@ -313,7 +313,7 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `nat_peers_old_v4` | 812 | HASH | -> 1 or adopted | same | same | if old bank |
 | `nat_port_cursor` | 820 | ARRAY | 1 | u32 / u64 | BPF only (where shared NAT reservations start probing; `forward_common.h`; also in the XDP object) | no |
 | `nat_port_retry` | 828 | LRU_HASH | 8192 | u32 (flow hash) / u32 (port, time) | BPF only (the port a shared NAT reservation took, for its SYN sent again after a reset; `forward_common.h`; also in the XDP object) | no |
-| `reply_l2_cache_v4` | 835 | LRU_HASH | 131072 | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
+| `reply_l2_cache_v4` | 835 | LRU_HASH | 131072, 1 unless `kernel_tc_reply_l2_cache` is on (Rust) | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
 | `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(20) | BPF only | no |
 | `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(20) | BPF only | no |
 | `tc_flow_cache_state_v4` | 883 | ARRAY | 1 | u32 / `tc_flow_cache_state_v4`(8) | Go -> BPF | no |

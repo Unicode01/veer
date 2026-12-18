@@ -1871,7 +1871,7 @@ perf report
   "scanned_fds": 149,
   "maps": [
     {"name": "flows_v4", "id": 812, "type": "Hash", "key_size": 20, "value_size": 104, "max_entries": 131072, "bytes": 25167584, "owner": "tc"},
-    {"name": "reply_l2_cache_", "id": 828, "type": "LRUHash", "key_size": 20, "value_size": 12, "max_entries": 131072, "bytes": 13632512, "owner": "tc"}
+    {"name": "reply_l2_cache_", "id": 828, "type": "LRUHash", "key_size": 20, "value_size": 12, "max_entries": 1, "bytes": 1128, "owner": "tc"}
   ],
   "cpu": {"bpf_stats_enabled": false}
 }
