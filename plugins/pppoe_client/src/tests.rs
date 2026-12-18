@@ -15,6 +15,9 @@ const SESSION_ID: u64 = 0x0010;
 const PEER_LCP_ID: u64 = 0x31;
 const PEER_IPCP_ID: u64 = 0x61;
 const PEER_IPV6CP_ID: u64 = 0x62;
+const PEER_ECHO_ID: u64 = 0x53;
+// Compression Control Protocol, which pppd offers and the client does not have.
+const PPP_CCP: u64 = 0x80fd;
 const LOCAL_MAC: &str = "02:00:00:00:00:01";
 const AC_MAC: &str = "02:00:00:00:00:02";
 const LOCAL_BOUNDARY_MAC: &str = "02:00:00:00:10:01";
@@ -106,6 +109,16 @@ struct Opts {
     peer_lcp_restart_ms: u64,
     // The AC answers PADR but nothing in the session.
     silent_lcp: bool,
+    // What the AC sends on its own right before its answer to the client's
+    // first IPCP request: its CCP request and an LCP echo.
+    frames_before_ipcp_answer: bool,
+    // That answer is lost, as when it comes between two of the client's
+    // receives.
+    lost_ipcp_answer: bool,
+    // The AC answers no IPCP request.
+    silent_ipcp: bool,
+    // The AC has no IPv6CP and says so.
+    ipv6cp_protocol_reject: bool,
     terminate_on_padt: bool,
     pads_timeout: bool,
     // Fails PPP session frame exchanges (after PADS) with this error.
@@ -183,6 +196,9 @@ struct World {
     peer_lcp_resend: Option<(Value, u32)>,
     sent_peer_lcp_request: bool,
     client_lcp_requests: u32,
+    // The identifiers of the client's IPCP requests, resends included.
+    client_ipcp_requests: Vec<u64>,
+    client_ipv6cp_requests: u32,
     peer_lcp_requests: u32,
     client_ipcp_acked: bool,
     recvs_at_client_ipcp_ack: usize,
@@ -461,23 +477,26 @@ impl World {
             return vec![session_frame(PPP_CHAP, &cp_packet(3, cp.identifier, &string_hex("ok")))];
         }
         if parsed.protocol == PPP_IPCP && cp.code == 1 {
-            let requested = parse_cp_options(&cp.data_hex);
-            if self.o.ipcp_dns && !self.ipcp_nak_sent {
-                self.ipcp_nak_sent = true;
-                assert!(requested.iter().any(|item| item.ty == 129), "IPCP should request primary DNS");
-                assert!(requested.iter().any(|item| item.ty == 131), "IPCP should request secondary DNS");
-                let nak = format!("{}{}{}", cp_option_ipv4(3, "198.51.100.10"), cp_option_ipv4(129, "223.5.5.5"), cp_option_ipv4(131, "1.1.1.1"));
-                return vec![session_frame(PPP_IPCP, &cp_packet(3, cp.identifier, &nak))];
+            self.client_ipcp_requests.push(cp.identifier);
+            if self.o.silent_ipcp {
+                return vec![];
             }
-            if self.o.ipcp_reject_dns && !self.ipcp_nak_sent {
-                self.ipcp_nak_sent = true;
-                let rejected: String =
-                    requested.iter().filter(|item| item.ty == 129 || item.ty == 131).map(|item| cp_option_hex(item.ty, &item.value_hex)).collect();
-                return vec![session_frame(PPP_IPCP, &cp_packet(4, cp.identifier, &rejected))];
+            if self.client_ipcp_requests.len() == 1 && (self.o.frames_before_ipcp_answer || self.o.lost_ipcp_answer) {
+                let mut frames = vec![];
+                if self.o.frames_before_ipcp_answer {
+                    frames.push(session_frame(PPP_CCP, &cp_packet(1, 1, "1a047800")));
+                    frames.push(session_frame(PPP_LCP, &cp_packet(9, PEER_ECHO_ID, "00000000")));
+                }
+                if !self.o.lost_ipcp_answer {
+                    frames.extend(self.ipcp_answer(&cp));
+                }
+                return frames;
             }
-            self.client_ipcp_acked = true;
-            self.recvs_at_client_ipcp_ack = self.l2_recvs.len();
-            return vec![session_frame(PPP_IPCP, &cp_packet(2, cp.identifier, &cp.data_hex))];
+            return self.ipcp_answer(&cp);
+        }
+        if parsed.protocol == PPP_IPV6CP && cp.code == 1 && self.o.ipv6cp_protocol_reject {
+            self.client_ipv6cp_requests += 1;
+            return vec![session_frame(PPP_LCP, &cp_packet(8, 0x21, &format!("{}{}", u16hex(PPP_IPV6CP), parsed.payload)))];
         }
         if parsed.protocol == PPP_IPV6CP && cp.code == 1 {
             return vec![session_frame(PPP_IPV6CP, &cp_packet(2, cp.identifier, &cp.data_hex))];
@@ -514,6 +533,27 @@ impl World {
             }
         }
         vec![]
+    }
+
+    /// The AC's answer to the client's IPCP request.
+    fn ipcp_answer(&mut self, cp: &Cp) -> Vec<Value> {
+        let requested = parse_cp_options(&cp.data_hex);
+        if self.o.ipcp_dns && !self.ipcp_nak_sent {
+            self.ipcp_nak_sent = true;
+            assert!(requested.iter().any(|item| item.ty == 129), "IPCP should request primary DNS");
+            assert!(requested.iter().any(|item| item.ty == 131), "IPCP should request secondary DNS");
+            let nak = format!("{}{}{}", cp_option_ipv4(3, "198.51.100.10"), cp_option_ipv4(129, "223.5.5.5"), cp_option_ipv4(131, "1.1.1.1"));
+            return vec![session_frame(PPP_IPCP, &cp_packet(3, cp.identifier, &nak))];
+        }
+        if self.o.ipcp_reject_dns && !self.ipcp_nak_sent {
+            self.ipcp_nak_sent = true;
+            let rejected: String =
+                requested.iter().filter(|item| item.ty == 129 || item.ty == 131).map(|item| cp_option_hex(item.ty, &item.value_hex)).collect();
+            return vec![session_frame(PPP_IPCP, &cp_packet(4, cp.identifier, &rejected))];
+        }
+        self.client_ipcp_acked = true;
+        self.recvs_at_client_ipcp_ack = self.l2_recvs.len();
+        vec![session_frame(PPP_IPCP, &cp_packet(2, cp.identifier, &cp.data_hex))]
     }
 
     /// The AC's own LCP request on its restart timer, while it lacks the
@@ -1563,6 +1603,58 @@ fn lost_peer_lcp_request_waits_for_the_resend() {
     // timeout_ms windows with gaps between them.
     let longest = t.w().l2_recvs.iter().map(|req| js::number(&req["timeout_ms"])).fold(0.0, f64::max);
     assert!(longest > 500.0, "longest session receive = {longest} ms");
+}
+
+// After authentication the AC sends on its own as well: its requests of
+// every network protocol and its LCP echoes. When some of it comes before the
+// answer to the client's IPCP request, the client serves it and goes on
+// waiting; it once took the first such frame for the answer and left the
+// session without an address.
+#[test]
+fn frames_before_the_ipcp_answer_do_not_end_the_negotiation() {
+    let mut t = T::new(Opts { frames_before_ipcp_answer: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert!(t.sent_control(PPP_LCP, 10, PEER_ECHO_ID), "the echo is answered meanwhile");
+    assert_eq!(t.w().client_ipcp_requests.len(), 1, "the answer came: no resend");
+}
+
+// The answer is lost behind such a frame: the request goes again, the same
+// one, and the rejected DNS options still lead to a second request.
+#[test]
+fn a_lost_ipcp_answer_is_asked_for_again() {
+    for frames_before_ipcp_answer in [true, false] {
+        let mut t = T::new(Opts { frames_before_ipcp_answer, lost_ipcp_answer: true, ipcp_reject_dns: true, ..auth("none") });
+        t.run("traffic_probe", ipv4_dial(json!({})));
+        let session = t.data("sessions", "last");
+        assert_eq!(session["ipcp"]["up"], true, "{session}");
+        let requests = t.w().client_ipcp_requests.clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0], requests[1], "a resend keeps its identifier");
+    }
+}
+
+// An AC without IPCP ends the negotiation after a few requests.
+#[test]
+fn a_silent_ipcp_peer_bounds_the_requests() {
+    let mut t = T::new(Opts { silent_ipcp: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({})));
+    assert_eq!(t.data("sessions", "last")["ipcp"]["phase"], "timeout");
+    let w = t.w();
+    assert_eq!(w.client_ipcp_requests.len(), 3);
+    assert_eq!(w.client_ipcp_requests[0], w.client_ipcp_requests[2]);
+}
+
+// An AC without IPv6CP rejects the protocol: one request, no wait for more.
+#[test]
+fn a_rejected_ipv6cp_ends_at_once() {
+    let mut t = T::new(Opts { ipv6cp_protocol_reject: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({"negotiate_ipv6": true})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert_eq!(session["ipv6cp"]["phase"], "protocol_reject", "{session}");
+    assert_eq!(t.w().client_ipv6cp_requests, 1);
 }
 
 // The AC's answer to the first LCP request is lost: the client sends the
