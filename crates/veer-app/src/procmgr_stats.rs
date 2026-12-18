@@ -16,11 +16,12 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC;
+use crate::dataplane_policy::EgressTarget;
 use crate::egress_nat::{protocol_mask_from_string, PROTOCOL_MASK_ICMP, PROTOCOL_MASK_TCP, PROTOCOL_MASK_UDP, WORKER_KIND_EGRESS_NAT};
 use crate::kernel_runtime::{empty_kernel_rule_stats_snapshot, kernel_runtime_reconcile_in_progress, KernelRuleStatsSnapshot};
 use crate::model::{EgressNATStatsReport, KernelRuntimeResponse, RangeStatsReport, RuleStatsReport, SiteStatsReport};
 use crate::procmgr::{
-    Latch, PmState, ProcessManager, KERNEL_RUNTIME_SNAPSHOT_SHARE_TTL, KERNEL_STATS_DEMAND_WINDOW, KERNEL_STATS_REFRESH_INTERVAL, KERNEL_STATS_SNAPSHOT_SHARE_TTL,
+    KernelCandidateOwner, KernelState, Latch, PmState, ProcessManager, KERNEL_RUNTIME_SNAPSHOT_SHARE_TTL, KERNEL_STATS_DEMAND_WINDOW, KERNEL_STATS_REFRESH_INTERVAL, KERNEL_STATS_SNAPSHOT_SHARE_TTL,
     WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED,
 };
 
@@ -166,7 +167,8 @@ pub fn apply_kernel_egress_nat_traffic_speeds(dst: &mut BTreeMap<i64, EgressNATS
 }
 
 /// The maps of [`ProcessManager::collect_current_conn_stats`]: rules,
-/// ranges, sites (active connections), egress NATs.
+/// ranges, sites (active connections), egress NATs (with the egress targets
+/// by kernel rule ID).
 pub type CurrentConnStats = (
     BTreeMap<i64, CurrentConnProtocolStats>,
     BTreeMap<i64, CurrentConnProtocolStats>,
@@ -174,15 +176,39 @@ pub type CurrentConnStats = (
     BTreeMap<i64, CurrentConnProtocolStats>,
 );
 
+impl KernelState {
+    /// Whether the kernel counts anything for someone: a rule, a range, an
+    /// Egress NAT or an egress target.
+    pub fn has_stats_owners(&self) -> bool {
+        !self.kernel_rules.is_empty() || !self.kernel_ranges.is_empty() || !self.kernel_egress_nats.is_empty() || !self.egress_targets.is_empty()
+    }
+
+    /// Whom each kernel rule ID counts for: the flow owners, and each egress
+    /// target as an Egress NAT whose ID is the target's rule ID.
+    fn stats_owners(&self) -> BTreeMap<u32, KernelCandidateOwner> {
+        let mut owners = self.kernel_flow_owners.clone();
+        owners.extend(self.egress_targets.iter().map(|target| {
+            let rule_id = target.rule_id();
+            (rule_id, KernelCandidateOwner { kind: WORKER_KIND_EGRESS_NAT.into(), id: i64::from(rule_id) })
+        }));
+        owners
+    }
+}
+
 impl PmState {
     /// Go `buildEmptyKernelStatsLocked`: a zero entry for every kernel
-    /// owner.
+    /// owner and egress target.
     pub fn build_empty_kernel_stats_locked(&self) -> (BTreeMap<i64, RuleStatsReport>, BTreeMap<i64, RangeStatsReport>, BTreeMap<i64, EgressNATStatsReport>) {
         let k = &self.kernel;
         (
             k.kernel_rules.keys().map(|id| (*id, RuleStatsReport { rule_id: *id, ..Default::default() })).collect(),
             k.kernel_ranges.keys().map(|id| (*id, RangeStatsReport { range_id: *id, ..Default::default() })).collect(),
-            k.kernel_egress_nats.keys().map(|id| (*id, EgressNATStatsReport { egress_natid: *id, ..Default::default() })).collect(),
+            k.kernel_egress_nats
+                .keys()
+                .copied()
+                .chain(k.egress_targets.iter().map(|target| i64::from(target.rule_id())))
+                .map(|id| (id, EgressNATStatsReport { egress_natid: id, ..Default::default() }))
+                .collect(),
         )
     }
 }
@@ -235,9 +261,16 @@ impl ProcessManager {
         result
     }
 
-    /// Go `collectEgressNATStats`.
+    /// Go `collectEgressNATStats`: the Egress NATs by ID, and the egress
+    /// targets by kernel rule ID.
     pub fn collect_egress_nat_stats(&self) -> BTreeMap<i64, EgressNATStatsReport> {
         self.state.lock().kernel_stats.kernel_egress_nat_stats.clone()
+    }
+
+    /// The egress targets by kernel rule ID, the ID their entries have in
+    /// [`collect_egress_nat_stats`](Self::collect_egress_nat_stats).
+    pub fn egress_targets_by_rule_id(&self) -> BTreeMap<i64, EgressTarget> {
+        self.state.lock().kernel.egress_targets.iter().map(|target| (i64::from(target.rule_id()), target.clone())).collect()
     }
 
     /// Go `collectSiteStats`: the shared proxy's, then the draining
@@ -255,7 +288,8 @@ impl ProcessManager {
     }
 
     /// Go `collectCurrentConnStats`: the open connections of every rule,
-    /// range, site and egress NAT, from the workers and the kernel flows.
+    /// range, site, egress NAT and egress target, from the workers and the
+    /// kernel flows.
     /// Blocks (kernel snapshot).
     pub fn collect_current_conn_stats(&self) -> Result<CurrentConnStats> {
         let mut rule_result = BTreeMap::new();
@@ -293,7 +327,7 @@ impl ProcessManager {
                     *site_result.entry(s.site_id).or_default() += s.active_conns;
                 }
             }
-            st.kernel.kernel_flow_owners.clone()
+            st.kernel.stats_owners()
         };
         if self.kernel_runtime.is_none() {
             return Ok((rule_result, range_result, site_result, egress_nat_result));
@@ -441,7 +475,7 @@ impl ProcessManager {
         let (owner_index, prev_rule_stats, prev_range_stats, prev_egress_nat_stats, prev_stats_at, (mut rule_stats, mut range_stats, mut egress_nat_stats)) = {
             let st = self.state.lock();
             (
-                st.kernel.kernel_flow_owners.clone(),
+                st.kernel.stats_owners(),
                 st.kernel_stats.kernel_rule_stats.clone(),
                 st.kernel_stats.kernel_range_stats.clone(),
                 st.kernel_stats.kernel_egress_nat_stats.clone(),
@@ -589,7 +623,7 @@ impl PmState {
             return false;
         }
         let now = if now.is_zero() { GoTime::now() } else { now.clone() };
-        if self.kernel.kernel_rules.is_empty() && self.kernel.kernel_ranges.is_empty() && self.kernel.kernel_egress_nats.is_empty() {
+        if !self.kernel.has_stats_owners() {
             return false;
         }
         let ks = &self.kernel_stats;

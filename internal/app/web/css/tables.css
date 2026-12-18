@@ -1772,8 +1772,10 @@ tr.row-pending td {
     width: 100%;
 }
 
-#egressNATStatsTable {
-    table-layout: fixed;
+/* A plugin's egress target shows the plugin's ID here, which may be long. */
+#egressNATStatsTable td:nth-child(1) {
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 @media (min-width: 961px) {
@@ -1799,8 +1801,13 @@ tr.row-pending td {
         white-space: nowrap;
     }
 
+    /* Fixed widths only where thirteen columns fit; a narrower page scrolls the table at its own widths. */
+    #egressNATStatsTable {
+        table-layout: fixed;
+    }
+
     #egressNATStatsTable th {
-        white-space: nowrap;
+        white-space: normal;
         line-height: 1.25;
         font-size: var(--fs-xs);
     }
@@ -1874,7 +1881,7 @@ tr.row-pending td {
 
     #egressNATStatsTable th:nth-child(1),
     #egressNATStatsTable td:nth-child(1) {
-        width: 44px;
+        width: 76px;
         white-space: nowrap;
     }
 
@@ -1925,8 +1932,7 @@ tr.row-pending td {
     #egressNATStatsTable td:nth-child(8),
     #egressNATStatsTable th:nth-child(9),
     #egressNATStatsTable td:nth-child(9) {
-        width: 72px;
-        white-space: nowrap;
+        width: 88px;
     }
 
     #egressNATStatsTable th:nth-child(10),
@@ -1938,7 +1944,6 @@ tr.row-pending td {
     #egressNATStatsTable th:nth-child(13),
     #egressNATStatsTable td:nth-child(13) {
         width: 82px;
-        white-space: nowrap;
     }
 
     #egressNATStatsTable td:nth-child(n+8) {

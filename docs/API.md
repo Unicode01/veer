@@ -1967,6 +1967,36 @@ perf report
 - `protocol`
 - `nat_type`
 
+插件声明的出口目标（`egress_target_plans`，例如 `vpn_core` 的出口）也在列表里，和 Egress NAT 一起排序、分页。命中 Egress NAT 后被分流到出口目标的流量只计入目标，不计入那条 Egress NAT。目标的项多这几个字段（普通 Egress NAT 没有）：
+
+- `egress_id`：目标编号
+- `plugin_id`：声明它的插件
+- `remark`：目标的备注，没有时省略
+
+目标的 `egress_nat_id` 是它的内核规则 ID（`0xFFFF0000 | egress_id`，即 `GET /api/egress-targets` 的 `rule_id`）；`parent_interface`、`child_interface`、`protocol`、`nat_type` 为空，它们取决于各条流量命中的 Egress NAT。
+
+```json
+{
+  "egress_nat_id": 4294965761,
+  "active_conns": 30,
+  "total_conns": 1840,
+  "bytes_in": 734003200,
+  "bytes_out": 8589934592,
+  "speed_in": 1572864,
+  "speed_out": 20971520,
+  "nat_table_size": 12,
+  "parent_interface": "",
+  "child_interface": "",
+  "out_interface": "veervpn1",
+  "out_source_ip": "",
+  "protocol": "",
+  "nat_type": "",
+  "egress_id": 64001,
+  "plugin_id": "vpn_core",
+  "remark": "VPN exit-hk"
+}
+```
+
 ### 10.4 站点统计
 
 `GET /api/sites/stats`
@@ -2006,10 +2036,17 @@ perf report
     {
       "egress_nat_id": 1,
       "current_conns": 4
+    },
+    {
+      "egress_nat_id": 4294965761,
+      "current_conns": 42,
+      "egress_id": 64001
     }
   ]
 }
 ```
+
+带 `egress_id` 的是插件的出口目标，`egress_nat_id` 与 10.3 相同（目标的内核规则 ID）；数量是它的 TCP 连接、UDP 和 ICMP 会话之和。
 
 用途：
 

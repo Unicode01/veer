@@ -644,6 +644,9 @@ veer_gocompat::go_json_struct! {
     pub struct EgressNATCurrentConnsReport ["app.EgressNATCurrentConnsReport"] {
         pub egress_natid: i64 => "egress_nat_id" as "int64",
         pub current_conns: i64 => "current_conns" as "int64",
+        /// Set for a plugin's egress target, whose `egress_nat_id` is its
+        /// kernel rule ID (not in Go).
+        pub egress_id: u32 => "egress_id" [omitempty] as "uint32",
     }
 }
 
@@ -673,6 +676,11 @@ veer_gocompat::go_json_struct! {
         pub out_source_ip: String => "out_source_ip",
         pub protocol: String => "protocol",
         pub nat_type: String => "nat_type",
+        /// Set for a plugin's egress target, whose `egress_nat_id` is its
+        /// kernel rule ID (not in Go, like the two fields below).
+        pub egress_id: u32 => "egress_id" [omitempty] as "uint32",
+        pub plugin_id: String => "plugin_id" [omitempty],
+        pub remark: String => "remark" [omitempty],
     }
     extra {
         /// Go `CurrentConns` (not in JSON).

@@ -19,7 +19,7 @@ use crate::dataplane::{
     RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE,
 };
 use crate::host_network::InterfaceInfo;
-use crate::kernel_rule_id::{kernel_rule_stable_owner_matches, snapshot_kernel_candidate_rules, stabilize_kernel_candidate_rule_ids};
+use crate::kernel_rule_id::{kernel_rule_id_reserved_for_egress_targets, kernel_rule_stable_owner_matches, snapshot_kernel_candidate_rules, stabilize_kernel_candidate_rule_ids};
 use crate::kernel_runtime::{KernelHandoffRetentionRuntime, KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStatsSnapshot};
 use crate::kernel_runtime_log::{kernel_rule_log_kind, kernel_rule_log_owner_id};
 use crate::kernel_runtime_pressure::snapshot_kernel_runtime_pressure;
@@ -112,13 +112,15 @@ pub fn retain_kernel_range_stats_reports(prev: &BTreeMap<i64, RangeStatsReport>,
         .collect()
 }
 
-/// Go `retainKernelEgressNATStatsReports`.
+/// Go `retainKernelEgressNATStatsReports`; the egress targets in `prev` stay
+/// too, since only a full reconcile replaces them.
 pub fn retain_kernel_egress_nat_stats_reports(
     prev: &BTreeMap<i64, EgressNATStatsReport>,
     active: &BTreeMap<i64, bool>,
 ) -> BTreeMap<i64, EgressNATStatsReport> {
     active
         .keys()
+        .chain(prev.keys().filter(|&&id| kernel_rule_id_reserved_for_egress_targets(id)))
         .map(|&id| {
             let mut item = prev.get(&id).cloned().unwrap_or_default();
             item.egress_natid = id;
@@ -128,21 +130,17 @@ pub fn retain_kernel_egress_nat_stats_reports(
 }
 
 /// Go `retainKernelStatsSnapshot`: the counters of kernel rule IDs that
-/// still belong to the same owner.
+/// still belong to the same owner, and those of the egress targets, which
+/// only a full reconcile replaces.
 pub fn retain_kernel_stats_snapshot(
     prev: &KernelRuleStatsSnapshot,
     previous_owners: &BTreeMap<u32, Owner>,
     next_owners: &BTreeMap<u32, Owner>,
 ) -> KernelRuleStatsSnapshot {
     let mut snapshot = KernelRuleStatsSnapshot::default();
-    if prev.by_rule_id.is_empty() || previous_owners.is_empty() || next_owners.is_empty() {
-        return snapshot;
-    }
     for (rule_id, counts) in &prev.by_rule_id {
-        let (Some(prev_owner), Some(next_owner)) = (previous_owners.get(rule_id), next_owners.get(rule_id)) else {
-            continue;
-        };
-        if next_owner == prev_owner {
+        let same_owner = previous_owners.get(rule_id).is_some_and(|owner| next_owners.get(rule_id) == Some(owner));
+        if same_owner || kernel_rule_id_reserved_for_egress_targets(i64::from(*rule_id)) {
             snapshot.by_rule_id.insert(*rule_id, *counts);
         }
     }

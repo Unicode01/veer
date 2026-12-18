@@ -37,7 +37,21 @@
     });
   }
 
-  function egressNATStatsIDCellContent(id) {
+  // A plugin's egress target: traffic steered to it counts for the target, not for the Egress NAT it matched.
+  function isEgressTargetStats(item) {
+    return Number(item.egress_id) > 0;
+  }
+
+  function egressNATStatsIDCellContent(item) {
+    if (isEgressTargetStats(item)) {
+      const title = app.t('stats.egressNATs.id.target.title', { plugin: item.plugin_id, id: item.egress_id });
+      return app.createNode('span', {
+        className: 'stat-muted',
+        text: item.plugin_id || String(item.egress_id),
+        title: item.remark ? title + ' · ' + item.remark : title
+      });
+    }
+    const id = item.egress_nat_id;
     const numericID = Number(id);
     if (!Number.isFinite(numericID) || numericID >= 0) {
       return String(id);
@@ -1562,6 +1576,7 @@
     const largest = maps.slice(0, kernelMemoryLargestMaps);
     const rest = maps.slice(kernelMemoryLargestMaps);
     const footprint = memory.accuracy === 'footprint';
+    const cpuOff = !!memory.cpu && !memory.cpu.bpf_stats_enabled;
     const sections = [
       app.popoverSection({
         className: 'kernel-memory-totals',
@@ -1582,7 +1597,8 @@
             value: app.t(footprint ? 'kernel.memory.accuracyFootprint' : 'kernel.memory.accuracyUsage'),
             hint: footprint ? app.t('kernel.memory.estimateHint') : '',
             tone: footprint ? 'warn' : ''
-          }
+          },
+          cpuOff ? { label: app.t('kernel.cpu.label'), value: app.t('kernel.cpu.notCounted'), hint: app.t('kernel.cpu.off') } : null
         ])]
       })
     ];
@@ -1636,10 +1652,8 @@
 
   function kernelCpuSummaryNode(memory, rate) {
     const cpu = memory && memory.cpu;
-    if (!cpu) return null;
-    if (!cpu.bpf_stats_enabled) {
-      return app.createNode('div', { className: 'stat-muted kernel-cpu-off', text: app.t('kernel.cpu.off') });
-    }
+    // Without the kernel's statistic there is nothing to show here; the memory details say why.
+    if (!cpu || !cpu.bpf_stats_enabled) return null;
     if (rate) {
       return app.createNode('div', {
         className: 'kernel-cpu-rate',
@@ -2277,26 +2291,29 @@
 
     const fragment = document.createDocumentFragment();
     list.forEach((s) => {
+      // A target has no LAN side, protocol or NAT type of its own.
+      const target = isEgressTargetStats(s);
       const tr = document.createElement('tr');
       tr.appendChild(app.createCell(
-        egressNATStatsIDCellContent(s.egress_nat_id),
-        Number(s.egress_nat_id) < 0 ? '' : 'stat-mono'
+        egressNATStatsIDCellContent(s),
+        target || Number(s.egress_nat_id) < 0 ? '' : 'stat-mono'
       ));
       tr.appendChild(app.createCell(s.parent_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(
-        typeof app.formatEgressNATStatsChildScope === 'function'
+        !target && typeof app.formatEgressNATStatsChildScope === 'function'
           ? app.formatEgressNATStatsChildScope(s.child_interface, s.parent_interface)
           : (s.child_interface || app.emptyCellNode('stat-muted'))
       ));
       tr.appendChild(app.createCell(s.out_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(s.out_source_ip || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(
-        egressNATStatsProtocolNode(s.protocol || '')
+        target ? app.emptyCellNode('stat-muted') : egressNATStatsProtocolNode(s.protocol || '')
       ));
       tr.appendChild(app.createCell(
-        typeof app.formatEgressNATNatType === 'function'
-          ? app.formatEgressNATNatType(s.nat_type || '')
-          : String(s.nat_type || '')
+        target ? app.emptyCellNode('stat-muted')
+          : typeof app.formatEgressNATNatType === 'function'
+            ? app.formatEgressNATNatType(s.nat_type || '')
+            : String(s.nat_type || '')
       ));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
@@ -2462,6 +2479,9 @@
       st.data = ((payload && payload.items) || []).map((s) => {
         return {
           egress_nat_id: s.egress_nat_id,
+          egress_id: s.egress_id || 0,
+          plugin_id: s.plugin_id || '',
+          remark: s.remark || '',
           parent_interface: s.parent_interface || '',
           child_interface: s.child_interface || '',
           out_interface: s.out_interface || '',

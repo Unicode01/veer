@@ -151,8 +151,7 @@ impl PmState {
                 due.push(due_after(&self.kernel_retry.kernel_retry_at, KERNEL_FALLBACK_RETRY_INTERVAL, now));
             }
             let ks = &self.kernel_stats;
-            let owners = !k.kernel_rules.is_empty() || !k.kernel_ranges.is_empty() || !k.kernel_egress_nats.is_empty();
-            if owners && !ks.kernel_stats_demand_at.is_zero() && now.sub(&ks.kernel_stats_demand_at) <= crate::procmgr::KERNEL_STATS_DEMAND_WINDOW {
+            if k.has_stats_owners() && !ks.kernel_stats_demand_at.is_zero() && now.sub(&ks.kernel_stats_demand_at) <= crate::procmgr::KERNEL_STATS_DEMAND_WINDOW {
                 due.push(due_after(&ks.kernel_stats_at, KERNEL_STATS_REFRESH_INTERVAL, now));
             }
         }

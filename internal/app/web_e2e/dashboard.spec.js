@@ -2748,17 +2748,75 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await expect(panel.locator('.kernel-memory-maps dt')).toHaveCount(8);
   await expect(panel.locator('.kernel-memory-maps dt').first()).toContainText('flows_v4');
   await expect(panel.locator('.kernel-memory-other-maps')).not.toHaveAttribute('open', /.*/);
+  await expect(panel).not.toContainText('eBPF CPU');
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel.png') });
   await page.keyboard.press('Escape');
 
-  // An older kernel with the statistic off: the estimate mark and the line naming the sysctl.
+  // An older kernel with the statistic off: the estimate mark, no CPU line; the details name the sysctl.
   cpu = { bpf_stats_enabled: false };
   await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: Object.assign(memory(), { accuracy: 'footprint', kernel_release: '5.15.0-203-generic' }) }));
   await page.evaluate(() => window.VeerApp.loadKernelRuntime());
   await expect(card.locator('.kernel-memory-estimate')).toBeVisible();
-  await expect(card.locator('.kernel-cpu-off')).toContainText('kernel.bpf_stats_enabled');
+  await expect(card.locator('.kernel-cpu-rate')).toHaveCount(0);
+  await expect(card).not.toContainText('eBPF');
+  await expect(card).not.toContainText('bpf_stats_enabled');
   await expectNoPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-card-old-kernel.png') });
+  await card.locator('.kernel-memory-trigger').click();
+  const cpuNote = panel.locator('.kernel-memory-totals');
+  await expect(cpuNote).toContainText(zh ? '未统计' : 'not counted');
+  await expect(cpuNote).toContainText('kernel.bpf_stats_enabled');
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel-old-kernel.png') });
+});
+
+test('diagnostics counts the traffic steered to a plugin exit', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const zh = testInfo.project.name.startsWith('desktop');
+  // The LAN's traffic matches the Egress NAT and is steered to the VPN exit: it counts for the exit only.
+  const targetID = 0xffff0000 + 64001;
+  const items = [
+    {
+      egress_nat_id: 3, parent_interface: 'vmbr1', child_interface: '', out_interface: 'eno1', out_source_ip: '', protocol: 'tcp+udp+icmp', nat_type: 'symmetric',
+      active_conns: 0, nat_table_size: 0, total_conns: 0, speed_in: 0, speed_out: 0, bytes_in: 0, bytes_out: 0
+    },
+    {
+      egress_nat_id: targetID, egress_id: 64001, plugin_id: 'vpn_core', remark: 'VPN exit-hk', parent_interface: '', child_interface: '',
+      out_interface: 'veervpn1', out_source_ip: '', protocol: '', nat_type: '',
+      active_conns: 30, nat_table_size: 12, total_conns: 1840, speed_in: 1572864, speed_out: 20971520, bytes_in: 734003200, bytes_out: 8589934592
+    }
+  ];
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: true, engines: [] } }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {} }));
+  await page.route('**/api/egress-nats/stats?*', (route) => route.fulfill({ json: { page: 1, page_size: 20, total: items.length, sort_asc: true, items } }));
+  await page.route('**/api/stats/current-conns', (route) => route.fulfill({ json: {
+    rules: [], ranges: [], sites: [], egress_nats: [{ egress_nat_id: 3, current_conns: 0 }, { egress_nat_id: targetID, current_conns: 42, egress_id: 64001 }]
+  } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  await page.evaluate(() => window.VeerApp.loadEgressNATStats());
+  const section = page.locator('#egressNATStatsSection');
+  const row = section.locator('tbody tr').filter({ hasText: 'veervpn1' });
+  await expect(row).toHaveCount(1);
+  await section.locator('.refresh-current-conns-btn').click();
+  const cells = row.locator('td');
+  await expect(cells).toHaveCount(13);
+  await expect(cells.nth(0)).toHaveText('vpn_core');
+  await expect(cells.nth(0).locator('span')).toHaveAttribute('title', zh ? '插件 vpn_core 的出口目标 64001 · VPN exit-hk' : 'Egress target 64001 of the vpn_core plugin · VPN exit-hk');
+  await expect(cells.nth(7)).toHaveText('42');
+  await expect(cells.nth(8)).toHaveText('1840');
+  const shown = await page.evaluate((item) => [item.speed_in, item.speed_out].map(window.VeerApp.formatSpeed).concat([item.bytes_in, item.bytes_out].map(window.VeerApp.formatBytes)), items[1]);
+  for (const [index, text] of shown.entries()) await expect(cells.nth(9 + index)).toHaveText(text);
+  await expect(section.locator('tbody tr').filter({ hasText: 'eno1' }).locator('td').nth(7)).toHaveText('0');
+  // Thirteen columns never run into each other, in both languages; on a phone they scroll in the table's box.
+  for (const locale of ['zh-CN', 'en-US']) {
+    await page.evaluate((next) => window.VeerApp.setLocale(next), locale);
+    const overflowing = await section.locator('#egressNATStatsTable').evaluate((table) => [...table.querySelectorAll('thead th, tbody tr:last-child td')]
+      .filter((cell) => cell.scrollWidth > cell.clientWidth + 1).map((cell) => cell.cellIndex + ' ' + cell.textContent.trim()));
+    expect(overflowing, locale).toEqual([]);
+    await expectNoPageOverflow(page);
+    await section.screenshot({ path: testInfo.outputPath('egress-target-stats-' + locale + '.png') });
+  }
 });
 
 test('diagnostics notes the module build Veer runs after a kernel upgrade', async ({ page }, testInfo) => {

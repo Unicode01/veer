@@ -21,6 +21,7 @@ use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::controlplane_reconcile::{is_dataplane_reconcile_superseded, ErrDataplaneReconcileSuperseded};
 use crate::dataplane::new_rule_dataplane_planner;
+use crate::dataplane_policy::EgressTarget;
 use crate::db::{db_get_ranges, db_get_rules, db_get_sites};
 use crate::effective_network_plan::{load_effective_network_plan, EffectiveNetworkPlanLoadOptions};
 use crate::egress_nat::{build_egress_nat_kernel_candidates_with_snapshot, collect_dynamic_egress_nat_parents_with_snapshot, enabled_egress_nat_ids, WORKER_KIND_EGRESS_NAT};
@@ -387,6 +388,12 @@ impl ProcessManager {
             engines.insert(id, merged);
         }
 
+        // The egress targets as the dataplane took them, for their statistics.
+        let egress_targets: Vec<EgressTarget> = kernel_runtime
+            .and_then(|runtime| runtime.as_policy())
+            .map(|policy| policy.egress_target_statuses().into_iter().map(|status| status.target).collect())
+            .unwrap_or_default();
+
         // The LAN interfaces of the terminal table and the device inventory:
         // the parents of the egress NAT entries the kernel runtime took.
         let device_lan: Vec<String> = {
@@ -421,6 +428,7 @@ impl ProcessManager {
             st.kernel.kernel_range_engines = kernel_applied_range_engines;
             st.kernel.kernel_egress_nat_engines = kernel_applied_egress_nat_engines;
             st.kernel.kernel_flow_owners = kernel_flow_owners;
+            st.kernel.egress_targets = egress_targets;
             let (rule_stats, range_stats, egress_nat_stats) = st.build_empty_kernel_stats_locked();
             st.kernel_stats.kernel_rule_stats = rule_stats;
             st.kernel_stats.kernel_range_stats = range_stats;

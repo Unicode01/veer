@@ -5,8 +5,9 @@
 //! the choice changes, the rebind flag, fail-closed drops for a missing and
 //! a failed target, a failed target keeping its flows until it recovers,
 //! the purge of a removed target's flows, flow eviction by egress, client
-//! MAC and address, and the accounting groups of both directions. One more
-//! runs the process manager's netlink monitor over a target whose exit no
+//! MAC and address, and the accounting groups of both directions. Another
+//! reads the statistics of a target through the process manager, as the
+//! API does. One more runs the process manager's netlink monitor over a target whose exit no
 //! rule uses: the target follows that exit's address changes, loss and
 //! re-creation by itself.
 //!
@@ -31,14 +32,14 @@ use crate::dataplane_policy::{
     egress_target_rule_id, parse_flow_evict_request, EgressTarget, KernelPolicyRuntime, EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_RUNNING,
 };
 use crate::db::test_support::TempDir;
-use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_SYMMETRIC};
+use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_SYMMETRIC, WORKER_KIND_EGRESS_NAT};
 use crate::kernel_dualstack_maps_linux::KERNEL_FLOWS_MAP_NAME_V4;
 use crate::kernel_policy_linux::NetlinkFlowEvictResolver;
 use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KERNEL_ENGINE_TC};
 use crate::kernel_runtime_linux::{KernelTCAttachmentProgramMode, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_FRONT_ENTRY};
 use crate::model::{EgressNAT, Rule};
 use crate::plugin_integration_test_support::{bundled_plugins_source_dir, copy_dir_for_test};
-use crate::procmgr::ProcessManager;
+use crate::procmgr::{KernelCandidateOwner, ProcessManager};
 
 /// The ports the plugin classifies: 24100 + slot, one steer_ports entry each.
 const STEER_PORT_BASE: u16 = 24100;
@@ -698,6 +699,69 @@ impl KernelRuleRuntime for SharedTc {
     fn as_policy(&self) -> Option<&dyn KernelPolicyRuntime> {
         Some(&self.0 .0)
     }
+}
+
+/// What the statistics routes read (crate::procmgr_stats): a steered
+/// connection, its bytes and its speed are the target's, not those of the
+/// Egress NAT it matched.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_egress_target_statistics_reach_the_process_manager() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, false) {
+        return;
+    }
+    let mut cfg = pipeline_cfg(&plugins_root.0);
+    cfg.experimental.insert(crate::config::EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
+    let rt = Arc::new(Tc::new(&cfg));
+    let rule = egress_nat_rule(t);
+    reconcile(&rt, &rule, vec![target(2, &wan2.host_if)], "initial");
+    wait_for_target(&rt, 2, EGRESS_TARGET_STATUS_RUNNING, WAN2_HOST_ADDR).unwrap();
+
+    // The owners a reconcile of the manager would leave: Egress NAT 7 on
+    // the rule, and the target.
+    let pm = ProcessManager { cfg: Some(Arc::new(cfg)), kernel_runtime: Some(Arc::new(SharedTc(rt.clone()))), ..ProcessManager::bare() };
+    {
+        let mut st = pm.state.lock();
+        st.kernel.kernel_egress_nats.insert(7, true);
+        st.kernel.kernel_flow_owners.insert(rule.id as u32, KernelCandidateOwner { kind: WORKER_KIND_EGRESS_NAT.into(), id: 7 });
+        st.kernel.egress_targets = rt.egress_target_statuses().into_iter().map(|status| status.target).collect();
+    }
+    let target_id = i64::from(egress_target_rule_id(2));
+    pm.refresh_kernel_stats_cache();
+
+    let (plain, steered) = (STEER_PORT_BASE, STEER_PORT_BASE + 1);
+    steer(&rt, steered, 2, 0, 0, 0);
+    let listeners = [backend_listen(t, plain), backend_listen(t, steered)];
+    let mut direct = Conn::open(t, &listeners[0], plain);
+    let mut conns: Vec<Conn> = (0..3).map(|_| Conn::open(t, &listeners[1], steered)).collect();
+    assert_eq!(direct.seen.ip().to_string(), EGRESS_NAT_UPLINK_ADDR);
+    direct.echo(Duration::from_secs(3)).unwrap();
+    for conn in &mut conns {
+        assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR);
+        conn.echo(Duration::from_secs(3)).unwrap();
+    }
+
+    // The shared sample is a second old at most.
+    std::thread::sleep(Duration::from_millis(1100));
+    let (_, _, _, open) = pm.collect_current_conn_stats().unwrap();
+    assert_eq!((open[&target_id].active_conns, open[&7].active_conns), (3, 1), "{open:?}");
+    pm.refresh_kernel_stats_cache();
+    let stats = pm.collect_egress_nat_stats();
+    let (of_target, of_nat) = (&stats[&target_id], &stats[&7]);
+    assert!(of_target.active_conns == 3 && of_target.total_conns == 3 && of_nat.active_conns == 1 && of_nat.total_conns == 1, "{stats:?}");
+    assert!(of_target.bytes_in > of_nat.bytes_in && of_nat.bytes_in > 0 && of_target.bytes_out > of_nat.bytes_out && of_nat.bytes_out > 0, "{stats:?}");
+    assert!(of_target.speed_in > 0 && of_target.speed_out > 0, "{stats:?}");
+    let shown = pm.egress_target_status_values();
+    assert_eq!((shown[0]["bytes_in"].as_i64(), shown[0]["active_flows"].as_i64()), (Some(of_target.bytes_in), Some(3)), "GET /api/egress-targets counts the same: {shown:?}");
 }
 
 /// The target's state and address once it settles, or what it has at the

@@ -645,6 +645,23 @@ fn stats_are_retained_for_owners_that_stay() {
     assert!(retain_kernel_stats_snapshot(&snapshot, &BTreeMap::new(), &next).by_rule_id.is_empty());
 }
 
+// Not in Go. A partial reconcile does not touch the egress targets: their
+// counters stay, or the next sample would show all their bytes as new.
+#[test]
+fn stats_of_egress_targets_survive_a_partial_reconcile() {
+    let rule_id = crate::dataplane_policy::egress_target_rule_id(64001);
+    let id = i64::from(rule_id);
+    let prev = BTreeMap::from([(7, EgressNATStatsReport::default()), (id, EgressNATStatsReport { egress_natid: id, bytes_in: 5, ..Default::default() })]);
+    let kept = retain_kernel_egress_nat_stats_reports(&prev, &BTreeMap::from([(9, true)]));
+    assert_eq!(kept.keys().copied().collect::<Vec<_>>(), vec![9, id]);
+    assert_eq!(kept[&id].bytes_in, 5);
+
+    let counts = KernelRuleStats { total_conns: 3, ..Default::default() };
+    let snapshot = KernelRuleStatsSnapshot { by_rule_id: BTreeMap::from([(10, counts), (rule_id, counts)]) };
+    let retained = retain_kernel_stats_snapshot(&snapshot, &BTreeMap::new(), &BTreeMap::new());
+    assert_eq!(retained.by_rule_id.keys().copied().collect::<Vec<_>>(), vec![rule_id]);
+}
+
 #[test]
 fn userspace_assignments_are_indexed_by_worker() {
     use crate::procmgr::WorkerInfo;

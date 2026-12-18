@@ -94,6 +94,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 use veer_store::Db;
 
+use crate::dataplane_policy::EgressTarget;
 use crate::gosync::{Condvar, Mutex};
 use crate::host_network::InterfaceInfo;
 use crate::model::{
@@ -548,6 +549,10 @@ pub struct KernelState {
     pub kernel_range_engines: BTreeMap<i64, String>,
     pub kernel_egress_nat_engines: BTreeMap<i64, String>,
     pub kernel_flow_owners: BTreeMap<u32, KernelCandidateOwner>,
+    /// The plugins' egress targets the last reconcile gave the dataplane.
+    /// The flows steered to one count under its own rule ID, not under the
+    /// Egress NAT they matched.
+    pub egress_targets: Vec<EgressTarget>,
     pub kernel_maintenance_at: GoTime,
     pub kernel_attachment_check_at: GoTime,
     pub kernel_attachment_heal_at: GoTime,
@@ -564,6 +569,7 @@ pub struct KernelState {
 pub struct KernelStatsState {
     pub kernel_rule_stats: BTreeMap<i64, RuleStatsReport>,
     pub kernel_range_stats: BTreeMap<i64, RangeStatsReport>,
+    /// The Egress NATs by ID, and the egress targets by kernel rule ID.
     pub kernel_egress_nat_stats: BTreeMap<i64, EgressNATStatsReport>,
     /// Go initializes it with `emptyKernelRuleStatsSnapshot()`.
     pub kernel_stats_snapshot: KernelRuleStatsSnapshot,

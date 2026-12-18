@@ -25,6 +25,7 @@ use crate::api_request::API_JSON_BATCH_BODY_MAX_BYTES;
 use crate::api_validation::summarize_rule_issues;
 use crate::config::{EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG, EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE, EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC, KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_FIXED};
 use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane_policy::{egress_target_rule_id, EgressTarget, EgressTargetStatus, FlowEvictFilter, FlowEvictResult, KernelPolicyRuntime};
 use crate::db::test_support::open_test_db;
 use crate::db::{db_add_egress_nat, db_add_managed_network, db_add_range, db_add_rule, db_add_site, db_get_ranges, db_get_rule, db_get_rules, db_get_site};
 use crate::egress_nat::{EGRESS_NAT_TYPE_FULL_CONE, EGRESS_NAT_TYPE_SYMMETRIC, WORKER_KIND_EGRESS_NAT};
@@ -553,6 +554,139 @@ fn handle_list_current_conns_includes_synthetic_managed_network_egress_nats() {
     let resp: CurrentConnsResponse = decode(&w);
     assert_eq!(resp.egress_nats.len(), 1);
     assert_eq!((resp.egress_nats[0].egress_natid, resp.egress_nats[0].current_conns), (synthetic, 9));
+}
+
+/// A kernel runtime that takes egress targets and counts for them.
+#[derive(Default)]
+struct TargetRuntime {
+    targets: StdMutex<Vec<EgressTarget>>,
+    stats: StdMutex<KernelRuleStatsSnapshot>,
+}
+
+impl KernelRuleRuntime for TargetRuntime {
+    fn available(&self) -> (bool, String) {
+        (true, "ok".into())
+    }
+    fn reconcile(&self, _rules: &[Rule]) -> Result<KernelRuleApplyResults> {
+        Ok(KernelRuleApplyResults::new())
+    }
+    fn snapshot_stats(&self) -> Result<KernelRuleStatsSnapshot> {
+        Ok(self.stats.lock().unwrap().clone())
+    }
+    fn maintain(&self) -> Result<()> {
+        Ok(())
+    }
+    fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
+        BTreeMap::new()
+    }
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    fn as_policy(&self) -> Option<&dyn KernelPolicyRuntime> {
+        Some(self)
+    }
+}
+
+impl KernelPolicyRuntime for TargetRuntime {
+    fn set_egress_targets(&self, targets: Vec<EgressTarget>) -> bool {
+        *self.targets.lock().unwrap() = targets;
+        true
+    }
+    fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
+        self.targets.lock().unwrap().iter().map(|target| EgressTargetStatus { target: target.clone(), ..Default::default() }).collect()
+    }
+    fn evict_flows(&self, _filter: &FlowEvictFilter) -> Result<FlowEvictResult> {
+        Ok(Default::default())
+    }
+}
+
+// Not in Go: a plugin's egress targets in both statistics routes, from its
+// records through a reconcile.
+#[test]
+fn egress_targets_of_plugins_are_in_the_egress_nat_statistics() {
+    let dir = crate::db::test_support::TempDir::new();
+    crate::plugin_control_runtime::test_support::write_test_plugin(
+        &dir.0,
+        "vpn_exit",
+        r#"{"api_version":"v1","id":"vpn_exit","name":"VPN Exit","version":"0.1.0","kind":"control",
+  "resources":[{"id":"egress_target_plans","methods":["list","get","create","update","delete"],"runtime_update":"manual"}]}"#,
+    );
+    let db = open_test_db();
+    let nat = db_add_egress_nat(&db.db, &EgressNAT { enabled: false, ..egress("vmbr1", "", "vmbr0", "198.51.100.40", "tcp", EGRESS_NAT_TYPE_SYMMETRIC) }).unwrap();
+    for (key, data) in [
+        ("hk", r#"{"egress_id":64001,"out_interface":"veervpn1","remark":"VPN hk"}"#),
+        ("jp", r#"{"egress_id":64002,"out_interface":"veervpn2","out_source_ip":"10.9.0.2"}"#),
+    ] {
+        let record = veer_store::PluginRecord {
+            plugin_id: "vpn_exit".into(),
+            resource_id: crate::dataplane_policy::PLUGIN_EGRESS_TARGET_PLANS_RESOURCE_ID.into(),
+            record_key: key.into(),
+            data_json: data.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        veer_store::add_plugin_record(&db.db, &record).unwrap();
+    }
+    let mut cfg = plugin_cfg(&dir.0, None, RULE_ENGINE_KERNEL);
+    cfg.experimental.insert(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
+    let hk = i64::from(egress_target_rule_id(64001));
+    let jp = i64::from(egress_target_rule_id(64002));
+    let count = |bytes: i64| KernelRuleStats { tcp_active_conns: 2, udp_nat_entries: 3, icmp_nat_entries: 1, total_conns: 11, bytes_in: bytes, bytes_out: 2 * bytes };
+    let runtime = Arc::new(TargetRuntime::default());
+    runtime.stats.lock().unwrap().by_rule_id = BTreeMap::from([(egress_target_rule_id(64002), count(1000))]);
+    let p = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::new(cfg)), kernel_runtime: Some(runtime.clone()), ..ProcessManager::bare() });
+    p.redistribute_workers();
+
+    // No Egress NAT is in the kernel: the targets alone fill the list, the
+    // idle one with zeros.
+    let w = get(handle_list_egress_nat_stats, "/api/egress-nats/stats", &db.db, &p);
+    assert_eq!(w.code(), 200, "{}", w.body_string());
+    let resp: EgressNATStatsListResponse = decode(&w);
+    assert_eq!(resp.items.iter().map(|item| item.egress_nat_stats_report__egress_natid).collect::<Vec<_>>(), vec![hk, jp], "{}", w.body_string());
+    assert_eq!(
+        (resp.items[0].egress_id, resp.items[0].plugin_id.as_str(), resp.items[0].remark.as_str(), resp.items[0].out_interface.as_str()),
+        (64001, "vpn_exit", "VPN hk", "veervpn1")
+    );
+    let item = &resp.items[1];
+    assert_eq!((item.out_interface.as_str(), item.out_source_ip.as_str(), item.egress_id), ("veervpn2", "10.9.0.2", 64002));
+    assert_eq!((item.parent_interface.as_str(), item.protocol.as_str(), item.nat_type.as_str()), ("", "", ""), "what the matched Egress NAT decides stays empty");
+    assert_eq!((item.egress_nat_stats_report__active_conns, item.egress_nat_stats_report__nat_table_size, item.egress_nat_stats_report__total_conns), (2, 4, 11));
+    assert_eq!((item.egress_nat_stats_report__bytes_in, item.egress_nat_stats_report__bytes_out), (1000, 2000));
+
+    let w = get(handle_list_current_conns, "/api/stats/current-conns", &db.db, &p);
+    assert_eq!(w.body_string(), format!("{{\"rules\":[],\"ranges\":[],\"sites\":[],\"egress_nats\":[{{\"egress_nat_id\":{jp},\"current_conns\":6,\"egress_id\":64002}}]}}\n"));
+
+    // Two seconds later, next to an Egress NAT: speeds, and both sorts that
+    // look at every item (by connections, by a field of the metadata).
+    {
+        let mut st = p.state.lock();
+        st.kernel_stats.kernel_stats_at = GoTime::now().add(-GoDuration::from_secs(6));
+        st.kernel_stats.kernel_stats_snapshot_at = GoTime::default();
+        st.kernel.kernel_egress_nats.insert(nat, true);
+        st.kernel.kernel_flow_owners.insert(33, KernelCandidateOwner { kind: WORKER_KIND_EGRESS_NAT.into(), id: nat });
+    }
+    runtime.stats.lock().unwrap().by_rule_id =
+        BTreeMap::from([(egress_target_rule_id(64002), count(61000)), (33, KernelRuleStats { tcp_active_conns: 5, ..Default::default() })]);
+    let list = |query: &str| -> EgressNATStatsListResponse { decode(&get(handle_list_egress_nat_stats, &format!("/api/egress-nats/stats?{query}"), &db.db, &p)) };
+    let top = list("page_size=1&sort_key=current_conns&sort_asc=false");
+    assert_eq!((top.total, top.items[0].egress_nat_stats_report__egress_natid, top.items[0].plugin_id.as_str()), (3, jp, "vpn_exit"));
+    let speed = top.items[0].egress_nat_stats_report__speed_in;
+    assert!((9000..=10000).contains(&speed), "60000 bytes in 6 s: {speed}");
+    let by_exit = list("sort_key=out_interface");
+    assert_eq!(by_exit.items.iter().map(|item| item.out_interface.as_str()).collect::<Vec<_>>(), vec!["veervpn1", "veervpn2", "vmbr0"]);
+    let plain = by_exit.items.iter().find(|item| item.egress_nat_stats_report__egress_natid == nat).unwrap();
+    assert_eq!((plain.parent_interface.as_str(), plain.egress_id, plain.plugin_id.as_str()), ("vmbr1", 0, ""));
+    let body = get(handle_list_egress_nat_stats, "/api/egress-nats/stats?page_size=1", &db.db, &p).body_string();
+    assert!(!body.contains("egress_id") && !body.contains("plugin_id") && !body.contains("remark"), "a plain Egress NAT keeps its fields: {body}");
+
+    // The plugin drops its records: the next reconcile ends their entries.
+    for key in ["hk", "jp"] {
+        veer_store::delete_plugin_record(&db.db, "vpn_exit", crate::dataplane_policy::PLUGIN_EGRESS_TARGET_PLANS_RESOURCE_ID, key).unwrap();
+    }
+    p.redistribute_workers();
+    assert_eq!(list("").total, 0);
+    let w = get(handle_list_current_conns, "/api/stats/current-conns", &db.db, &p);
+    assert!(w.body_string().contains("\"egress_nats\":[]"), "{}", w.body_string());
 }
 
 #[test]
