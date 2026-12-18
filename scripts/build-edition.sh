@@ -37,7 +37,7 @@ case "$(uname -m)" in
 esac
 plugins="wan_core lan_core pppoe_client"
 features=()
-store=store-fs
+store="store-fs"
 ebpf=1
 line_info=0
 output=""
@@ -47,7 +47,7 @@ while [ "$#" -gt 0 ]; do
         --plugins) plugins="${2?--plugins needs a value}"; shift ;;
         --webui) features+=(webui) ;;
         --plugin-host) features+=(plugin-host) ;;
-        --sqlite) store=store-sqlite ;;
+        --sqlite) store="store-sqlite" ;;
         --kfuncs) features+=(veer_kfuncs) ;;
         --line-info) line_info=1 ;;
         --skip-ebpf) ebpf=0 ;;

@@ -490,7 +490,7 @@ prepare_portable() {
 
 # The embedded edition's features (scripts/build-edition.sh), as cargo takes
 # them for more than one package.
-EMBEDDED_APP_FEATURES=veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-lan-core,veer-app/plugin-pppoe-client
+EMBEDDED_APP_FEATURES="veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-lan-core,veer-app/plugin-pppoe-client"
 
 # The workspace's Rust tests.
 run_portable_rust() {
