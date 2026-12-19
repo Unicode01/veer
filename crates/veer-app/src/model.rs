@@ -2635,6 +2635,7 @@ veer_gocompat::go_json_struct! {
         pub interface: String => "interface",
         pub interfaces: GoSlice<String> => "interfaces",
         pub tc_egress: Option<Box<bool>> => "tc_egress" [omitempty],
+        pub idle_maps: GoSlice<String> => "idle_maps" [omitempty],
     }
 }
 
@@ -4275,6 +4276,11 @@ veer_gocompat::go_json_struct! {
         pub flow_cache: String => "flow_cache" [omitempty],
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
+    }
+    extra {
+        /// The maps of the hook's object nothing uses yet, from the hook's
+        /// binding record (crate::plugin_hook_bindings).
+        pub idle_maps: Vec<String>,
     }
 }
 

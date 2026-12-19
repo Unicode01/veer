@@ -1,5 +1,5 @@
 {
-  "version": 39,
+  "version": 40,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -103,6 +103,7 @@
       "dataplane.tc_pipeline.v2",
       "dataplane.hook_order.v1",
       "dataplane.hook_bindings.v1",
+      "dataplane.idle_maps.v1",
       "dataplane.xdp_pipeline.v1",
       "dataplane.xdp_tc_fallback.v1",
       "dataplane.xdp_tc_egress.v1",

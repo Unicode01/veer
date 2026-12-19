@@ -134,6 +134,8 @@ pub struct LoadedPluginObjectRef {
     pub object_path: String,
     pub object_sha256: String,
     pub state_maps: Vec<PluginObjectStateMap>,
+    /// The maps loaded as placeholders (`idle_maps` of the hook bindings).
+    pub idle_maps: Vec<String>,
     pub migrations: Vec<PluginEBPFStateMigration>,
     pub spec: Option<Arc<CollectionSpec>>,
     pub coll: Option<Arc<Collection>>,

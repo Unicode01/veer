@@ -11,7 +11,7 @@ use veer_store::PluginRecord;
 
 use crate::config::go_trim_space;
 use crate::db::SqlRuleStore;
-use crate::model::{LoadedPlugin, PluginCatalog, PluginHookBindingRecordData};
+use crate::model::{LoadedPlugin, PluginCatalog, PluginHook, PluginHookBindingRecordData};
 use crate::plugin_manifest::pending::{plugin_id_matches, PLUGIN_ENGINE_NETFILTER, PLUGIN_STATUS_ACTIVE};
 use crate::plugin_manifest::{normalize_plugin_interface_names, trim_lower};
 
@@ -23,6 +23,8 @@ pub struct PluginHookBindingSet {
     pub interfaces: BTreeMap<String, Vec<String>>,
     pub disabled: BTreeSet<String>,
     pub no_tc_egress: BTreeSet<String>,
+    /// By hook: the maps of its object it does not need yet.
+    pub idle_maps: BTreeMap<String, Vec<String>>,
 }
 
 /// Go `applyPluginHookBindingsFromDB`: active plugins that declare the
@@ -73,12 +75,27 @@ pub fn apply_plugin_hook_bindings_from_db(mut catalog: PluginCatalog, db: Option
                 if bindings.no_tc_egress.contains(&hook_id) {
                     hook.tc_egress = String::new();
                 }
+                hook.idle_maps = bindings.idle_maps.get(&hook_id).cloned().unwrap_or_default();
             }
             hooks.push(hook);
         }
+        settle_idle_maps(&mut hooks);
         plugin.hooks = hooks.into();
     }
     catalog
+}
+
+/// The hooks of an object share its maps, so a map is idle only when every
+/// one of them says so.
+fn settle_idle_maps(hooks: &mut [PluginHook]) {
+    let object = |hook: &PluginHook| hook.program.split(':').next().unwrap_or_default().to_string();
+    let mut idle: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for hook in hooks.iter() {
+        idle.entry(object(hook)).and_modify(|maps| maps.retain(|name| hook.idle_maps.contains(name))).or_insert_with(|| hook.idle_maps.clone());
+    }
+    for hook in hooks.iter_mut() {
+        hook.idle_maps = idle.get(&object(hook)).cloned().unwrap_or_default();
+    }
 }
 
 /// Go `pluginHasResource`.
@@ -132,10 +149,12 @@ pub fn plugin_hook_bindings_from_records(plugin_id: &str, records: &[PluginRecor
         }
         out.interfaces.insert(hook_id.clone(), interfaces.into_vec());
         if data.tc_egress.as_deref() == Some(&false) {
-            out.no_tc_egress.insert(hook_id);
+            out.no_tc_egress.insert(hook_id.clone());
         } else {
             out.no_tc_egress.remove(&hook_id);
         }
+        let idle: BTreeSet<String> = data.idle_maps.iter().map(|name| go_trim_space(name).to_string()).filter(|name| !name.is_empty()).collect();
+        out.idle_maps.insert(hook_id, idle.into_iter().collect());
     }
     out
 }
@@ -145,7 +164,7 @@ mod tests {
     use super::*;
     use crate::db::test_support::open_test_db;
     use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
-    use crate::model::{PluginHook, PluginManifest, PluginResource};
+    use crate::model::{PluginManifest, PluginResource};
     use crate::plugin_manifest::normalize_plugin_hook;
 
     fn hook_ids(hooks: &[PluginHook]) -> Vec<(String, Vec<String>)> {
@@ -275,7 +294,26 @@ mod tests {
         assert_eq!(set.interfaces.get("a").unwrap(), &["eth0", "eth1", "eth2"]);
         assert_eq!(set.interfaces.get("b").unwrap(), &["vpn0"]);
         assert!(set.no_tc_egress.contains("b"));
+        assert!(set.idle_maps.values().all(Vec::is_empty));
         assert!(set.disabled.contains("c") && !set.interfaces.contains_key("c"));
         assert_eq!(set.interfaces.len(), 2);
+    }
+
+    #[test]
+    fn a_map_is_idle_when_every_hook_of_its_object_says_so() {
+        let set = plugin_hook_bindings_from_records(
+            "p",
+            &[binding_record("a", r#"{"interfaces":["eth0"],"idle_maps":["rates"," bans ","","rates"]}"#, true), binding_record("b", r#"{"interfaces":["eth0"]}"#, true)],
+        );
+        assert_eq!(set.idle_maps["a"], ["bans", "rates"]);
+        assert!(set.idle_maps["b"].is_empty());
+        let hook = |program: &str, idle: &[&str]| PluginHook { program: program.into(), idle_maps: idle.iter().map(|name| name.to_string()).collect(), ..Default::default() };
+        let mut hooks = [hook("fw:in", &["bans", "rates"]), hook("fw:out", &["rates"]), hook("other:in", &["bans"]), hook("busy:in", &["x"]), hook("busy:out", &[])];
+        settle_idle_maps(&mut hooks);
+        assert_eq!(hooks.map(|hook| hook.idle_maps), [vec!["rates"], vec!["rates"], vec!["bans"], vec![], vec![]]);
+        // The record's, never the manifest's.
+        let mut hook = PluginHook::default();
+        json::unmarshal(br#"{"id":"a","idle_maps":["rates"]}"#, &mut hook).unwrap();
+        assert!(hook.idle_maps.is_empty());
     }
 }

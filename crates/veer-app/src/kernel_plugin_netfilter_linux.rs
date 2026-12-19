@@ -393,6 +393,7 @@ impl NetfilterPluginState {
                     object_path: plan.object_path.clone(),
                     object_sha256: plan.object_sha256.clone(),
                     state_maps: plan.object_state_maps.clone(),
+                    idle_maps: Vec::new(),
                     migrations: object.migrations.clone(),
                     spec: Some(object.spec.clone()),
                     coll: object.coll.clone(),
@@ -739,7 +740,7 @@ pub fn load_kernel_netfilter_plugin_object(
     unchanged: bool,
 ) -> Result<LoadedPluginObject> {
     let spec = load_verified_plugin_object_collection_spec(&plan.object_path, &plan.object_sha256)?;
-    let replacements = plugin_pipeline_map_replacements(&spec, Default::default(), &plan.object_state_maps, previous, unchanged)?;
+    let replacements = plugin_pipeline_map_replacements(&spec, Default::default(), &plan.object_state_maps, &[], previous, unchanged)?;
     let migrations =
         plan_plugin_object_state_migrations(&plan.plugin_id, &plan.object_id, &plan.object_state_maps, previous.map(|p| p as &dyn PluginObjectMigrationRef))?;
     let coll = match Collection::new_with_options(&spec, &CollectionOptions::kernel(replacements)) {

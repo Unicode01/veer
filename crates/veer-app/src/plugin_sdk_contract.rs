@@ -59,8 +59,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.net_qdisc.veer_nat.v1`). 39: `ebpf.mapShare` and the
 /// `plugin` option of `ebpf.mapOpen`: a plugin's worker reads and writes a
 /// map another plugin shares with it (`ebpf.map_share.v1`); replies of
-/// `ebpf.mapOpen` name the map's kernel `id`.
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 39;
+/// `ebpf.mapOpen` name the map's kernel `id`. 40: the `idle_maps` field of
+/// `hook_bindings` records: the maps of the hook's object nothing uses yet,
+/// which then take no memory (`dataplane.idle_maps.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 40;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

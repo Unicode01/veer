@@ -647,13 +647,13 @@ fn plugin_pipeline_versioned_map_replacements_require_explicit_reset() {
         coll: Some(Arc::new(Collection::default())),
         ..Default::default()
     };
-    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &[], Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &[], &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("declare policy=reset"), "{err:#}");
     let changed = [PluginObjectStateMap { name: "sessions".into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 2, ..Default::default() }];
-    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &changed, Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &changed, &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("schema changed from 1 to 2"), "{err:#}");
     let reset = [PluginObjectStateMap { name: "sessions".into(), policy: PLUGIN_OBJECT_MAP_RESET.into(), ..Default::default() }];
-    assert!(plugin_pipeline_map_replacements(&spec, HashMap::new(), &reset, Some(&previous), false).unwrap().is_empty());
+    assert!(plugin_pipeline_map_replacements(&spec, HashMap::new(), &reset, &[], Some(&previous), false).unwrap().is_empty());
 }
 
 fn test_hash_map(name: &str, value_size: u32) -> Map {
@@ -682,13 +682,56 @@ fn root_plugin_pipeline_versioned_map_replacements_reuse_compatible_state_map_fd
     coll.maps.insert("sessions".into(), state);
     let previous = LoadedPluginObjectRef { state_maps: contract.clone(), coll: Some(Arc::new(coll)), ..Default::default() };
     let Some(next) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 16)]) else { return };
-    let replacements = plugin_pipeline_map_replacements(&next, HashMap::new(), &contract, Some(&previous), false).unwrap();
+    let replacements = plugin_pipeline_map_replacements(&next, HashMap::new(), &contract, &[], Some(&previous), false).unwrap();
     let kept = replacements["sessions"];
     assert_eq!(kept.id().unwrap(), previous.map("sessions").unwrap().id().unwrap());
     assert_eq!(kept.lookup::<u32, u64>(&7).unwrap(), 99);
     let Some(incompatible) = spec_with_maps(&[("sessions", MapType::HASH, 4, 16, 16)]) else { return };
-    let err = plugin_pipeline_map_replacements(&incompatible, HashMap::new(), &contract, Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&incompatible, HashMap::new(), &contract, &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("preserve state map"), "{err:#}");
+}
+
+// A map a hook binding calls idle is a placeholder of one entry; in use
+// again it is made anew, and back. The object's other maps stay.
+#[test]
+#[ignore = "needs root (creates kernel maps)"]
+fn root_idle_plugin_maps_are_made_anew_in_the_other_size() {
+    let contract: Vec<PluginObjectStateMap> = ["sessions", "bans"]
+        .map(|name| PluginObjectStateMap { name: name.into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 1, ..Default::default() })
+        .to_vec();
+    let Some(spec) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 16), ("bans", MapType::LRU_HASH, 4, 8, 1024), ("stats", MapType::ARRAY, 4, 8, 4)]) else { return };
+    let idle = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let loaded = |idle_maps: &[String]| {
+        let mut spec = spec.clone();
+        shrink_idle_plugin_maps(&mut spec, &HashMap::new(), idle_maps);
+        let mut coll = Collection::default();
+        for (name, map) in &spec.maps {
+            coll.maps.insert(name.clone(), Map::new(map).expect("create map"));
+        }
+        (spec, LoadedPluginObjectRef { state_maps: contract.clone(), idle_maps: idle_maps.to_vec(), coll: Some(Arc::new(coll)), ..Default::default() })
+    };
+    // "stats" is an array and "other" is no map: neither can be idle.
+    let quiet = idle(&["bans", "stats", "other"]);
+    let (idle_spec, idle_object) = loaded(&quiet);
+    let (full_spec, full_object) = loaded(&[]);
+    assert_eq!(["bans", "sessions", "stats"].map(|name| idle_spec.maps[name].max_entries), [1, 16, 4]);
+    // (next object, its idle maps, the object before, the maps kept of it)
+    for unchanged in [false, true] {
+        let kept = |spec: &CollectionSpec, idle: &[String], previous: &LoadedPluginObjectRef| {
+            let mut kept: Vec<String> = plugin_pipeline_map_replacements(spec, HashMap::new(), &contract, idle, Some(previous), unchanged).unwrap().into_keys().collect();
+            kept.retain(|name| name != "stats"); // no state map: kept with an unchanged object only
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept(&idle_spec, &quiet, &idle_object), ["bans", "sessions"]);
+        assert_eq!(kept(&full_spec, &[], &full_object), ["bans", "sessions"]);
+        assert_eq!(kept(&full_spec, &[], &idle_object), ["sessions"], "in use again");
+        assert_eq!(kept(&idle_spec, &quiet, &full_object), ["sessions"], "not in use any more");
+    }
+    // Of another size for another reason: refused as before.
+    let Some(other) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 32), ("bans", MapType::LRU_HASH, 4, 8, 1024)]) else { return };
+    let err = plugin_pipeline_map_replacements(&other, HashMap::new(), &contract, &[], Some(&idle_object), false).unwrap_err();
+    assert!(format!("{err:#}").contains("sessions"), "{err:#}");
 }
 
 fn rebuild_state(state: Map, prog: Option<Program>) -> TcRuntimeState {

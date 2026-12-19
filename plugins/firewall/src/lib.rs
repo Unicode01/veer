@@ -64,6 +64,7 @@ const MAX_SET_TIMEOUT: f64 = 30.0 * 86400.0;
 const BOGON_MODES: [&str; 3] = ["off", "reserved", "all"];
 const URPF_MODES: [&str; 3] = ["off", "loose", "strict"];
 const TC_EGRESS_FEATURE: &str = "dataplane.xdp_tc_egress.v1";
+const IDLE_MAPS_FEATURE: &str = "dataplane.idle_maps.v1";
 
 fn array_zero(map: &str) -> String {
     match map {
@@ -90,6 +91,8 @@ pub struct Firewall {
     /// It depends only on what the kernel supports, so it holds for the
     /// life of the instance, like the objects the host registered for it.
     tc_egress: Option<bool>,
+    /// Whether the host leaves out the maps a binding calls idle.
+    idle_maps: bool,
     /// The latest sampled drops, oldest first.
     drop_log: VecDeque<Value>,
     /// When the prune timer this instance set is due (wall ms).
@@ -98,15 +101,18 @@ pub struct Firewall {
 
 impl Plugin for Firewall {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(Firewall { tc_egress: None, drop_log: VecDeque::new(), prune_due: Cell::new(None) })
+        Ok(Firewall { tc_egress: None, idle_maps: false, drop_log: VecDeque::new(), prune_due: Cell::new(None) })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
         if self.tc_egress.is_none() {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
-            self.tc_egress = Some(js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(TC_EGRESS_FEATURE)));
+            let features = js::array(g(&info, "available_features"));
+            let has = |name: &str| features.iter().any(|feature| feature.as_str() == Some(name));
+            self.tc_egress = Some(has(TC_EGRESS_FEATURE));
+            self.idle_maps = has(IDLE_MAPS_FEATURE);
         }
-        let fw = Fw { host, tc_egress: self.tc_egress.unwrap_or(false), prune_due: &self.prune_due };
+        let fw = Fw { host, tc_egress: self.tc_egress.unwrap_or(false), idle_maps: self.idle_maps, prune_due: &self.prune_due };
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             "onReconcile" => {
@@ -209,6 +215,7 @@ impl From<RulesetErrors> for Error {
 struct Fw<'a> {
     host: &'a Host,
     tc_egress: bool,
+    idle_maps: bool,
     prune_due: &'a Cell<Option<f64>>,
 }
 
@@ -700,10 +707,14 @@ impl<'a> Fw<'a> {
     }
 
     /// Points the XDP hook at the interfaces; only a change touches the
-    /// record. tc_egress turns the egress program on with connection tracking.
-    fn bind_interfaces(&self, names: &[String], tracking: bool) -> Result<bool> {
+    /// record. tc_egress turns the egress program on with connection tracking;
+    /// idle names the maps nothing uses (see [`Fw::idle_maps`]).
+    fn bind_interfaces(&self, names: &[String], tracking: bool, idle: Option<Value>) -> Result<bool> {
         let current = self.host.resources_get("hook_bindings", HOOK)?;
-        let data = json!({"hook_id": HOOK, "interfaces": names, "tc_egress": tracking && self.tc_egress});
+        let mut data = json!({"hook_id": HOOK, "interfaces": names, "tc_egress": tracking && self.tc_egress});
+        if let Some(idle) = idle {
+            data["idle_maps"] = idle;
+        }
         let enabled = !names.is_empty();
         if let Some(current) = &current {
             if js::strict_eq(g(current, "enabled"), &json!(enabled)) && same_json(g(current, "data"), &data) {
@@ -712,6 +723,27 @@ impl<'a> Fw<'a> {
         }
         self.host.call("resources.set", json!(["hook_bindings", HOOK, data, enabled, true]))?;
         Ok(true)
+    }
+
+    /// The large maps neither this rule set nor the confirmed one, which a
+    /// rollback returns to, has a use for: fw_ct without connection tracking,
+    /// fw_rate and fw_ban without a SYN limit. The host loads them empty and
+    /// small (about 28 MB less). None on a host that cannot.
+    fn idle_maps(&self, snapshot: &Value) -> Result<Option<Value>> {
+        if !self.idle_maps {
+            return Ok(None);
+        }
+        let confirmed = self.read_snapshot("confirmed")?;
+        let in_use = |used: &dyn Fn(&Value) -> bool| used(snapshot) || confirmed.as_ref().is_some_and(used);
+        let mut idle = Vec::new();
+        if !in_use(&|snapshot| js::is_true(g(g(snapshot, "settings"), "connection_tracking"))) {
+            idle.push("fw_ct");
+        }
+        let limited = |policy: &Value| truthy(g(policy, "enabled")) && truthy(g(g(policy, "data"), "syn_limit"));
+        if !in_use(&|snapshot| js::array(g(snapshot, "policies")).iter().any(limited)) {
+            idle.extend(["fw_ban", "fw_rate"]);
+        }
+        Ok(Some(json!(idle)))
     }
 
     fn read_config(&self) -> Result<(u64, u64)> {
@@ -873,7 +905,7 @@ impl<'a> Fw<'a> {
     fn install(&self, snapshot: &Value, change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
         let st = self.load_state()?;
         let check = self.build_ruleset(snapshot, &u32_map(&st["slots"]), &u32_map(&st["set_ids"]))?;
-        self.bind_interfaces(&check.settings.interfaces, check.settings.connection_tracking)?;
+        self.bind_interfaces(&check.settings.interfaces, check.settings.connection_tracking, self.idle_maps(snapshot)?)?;
         let mut st = self.load_state()?;
         change(&mut st)?;
         let ruleset = self.build_ruleset(snapshot, &u32_map(&st["slots"]), &u32_map(&st["set_ids"]))?;
@@ -1009,7 +1041,11 @@ impl<'a> Fw<'a> {
         st["pending"] = Value::Null;
         st["confirmed_at"] = js::num(now());
         self.host.timer_clear(CONFIRM_TIMER)?;
-        self.save_state(&st)
+        self.save_state(&st)?;
+        // Nothing goes back to the rule set before this one: the maps only it
+        // used can go.
+        self.bind_interfaces(&settings.interfaces, settings.connection_tracking, self.idle_maps(&applied)?)?;
+        Ok(())
     }
 
     fn rollback(&self, reason: &str) -> Result<()> {
@@ -1049,13 +1085,18 @@ impl<'a> Fw<'a> {
         if let Some((generation, _)) = config {
             if !fresh && !dirty && generation as f64 == js::number(g(&st, "generation")) {
                 // A binding written by 1.0 has no tc_egress, which the host
-                // takes as on: add the field.
+                // takes as on, and one from before 1.2.6, or from a host
+                // without the feature, no idle_maps: add the fields.
+                let idle = self.idle_maps(&applied)?;
                 if let Some(binding) = self.host.resources_get("hook_bindings", HOOK)? {
                     let data = g(&binding, "data");
-                    if truthy(data) && data.get("tc_egress").is_none() {
+                    if truthy(data) && (data.get("tc_egress").is_none() || idle.as_ref().is_some_and(|idle| data.get("idle_maps") != Some(idle))) {
                         let settings = normalize_settings(js::or(g(&applied, "settings"), &json!({}))).ok();
                         let tracking = settings.map(|s| s.connection_tracking).unwrap_or(false) && self.tc_egress;
-                        let next = json!({"hook_id": HOOK, "interfaces": js::or(g(data, "interfaces"), &json!([])), "tc_egress": tracking});
+                        let mut next = json!({"hook_id": HOOK, "interfaces": js::or(g(data, "interfaces"), &json!([])), "tc_egress": tracking});
+                        if let Some(idle) = idle {
+                            next["idle_maps"] = idle;
+                        }
                         self.host.call("resources.set", json!(["hook_bindings", HOOK, next, binding["enabled"], true]))?;
                     }
                 }

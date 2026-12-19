@@ -33,7 +33,7 @@ use crate::gosync::Mutex;
 use crate::kernel_plugin_pipeline_linux::{
     clone_plugin_runtime_snapshot, join_plugin_runtime_text, kernel_plugin_pipeline_manifest_only_snapshot, log_kernel_verifier_details,
     plugin_dataplane_stability_allowed, plugin_has_hook_engine, plugin_packet_metrics, plugin_pipeline_map_replacements, plugin_program_for_attach,
-    plugin_runtime_error_state, sorted_plugin_attachment_states, verified_plugin_objects, LoadedPluginObject, LoadedPluginObjectRef,
+    plugin_runtime_error_state, shrink_idle_plugin_maps, sorted_plugin_attachment_states, verified_plugin_objects, LoadedPluginObject, LoadedPluginObjectRef,
     PluginProgramHandle, PluginRuntimeSnapshot, KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD,
     KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE,
 };
@@ -175,6 +175,9 @@ veer_gocompat::go_json_struct! {
         pub object_path: String => "object_path",
         pub object_sha256: String => "object_sha256" [omitempty],
         pub object_state_maps: Vec<PluginObjectStateMap> => "object_state_maps" [omitempty],
+        /// The object's maps nothing uses yet, loaded as placeholders. Not
+        /// in Go.
+        pub idle_maps: Vec<String> => "idle_maps" [omitempty],
         pub program_ref: String => "program_ref",
         pub program_section: String => "program_section",
         pub tc_fallback_ref: String => "tc_fallback_ref" [omitempty],
@@ -719,6 +722,7 @@ impl XdpPluginState {
                     object_path: plan.object_path.clone(),
                     object_sha256: plan.object_sha256.clone(),
                     state_maps: plan.object_state_maps.clone(),
+                    idle_maps: plan.idle_maps.clone(),
                     migrations: object.migrations.clone(),
                     spec: Some(object.spec.clone()),
                     coll: object.coll.clone(),
@@ -1116,6 +1120,7 @@ pub fn kernel_xdp_plugin_can_preserve_desired(current: &[KernelXDPPluginDesiredP
         left.plugin_id == right.plugin_id
             && left.hook_id == right.hook_id
             && left.object_id == right.object_id
+            && left.idle_maps == right.idle_maps
             && left.tc_fallback_ref == right.tc_fallback_ref
             && left.tc_egress_ref == right.tc_egress_ref
             && left.stage == right.stage
@@ -1326,6 +1331,7 @@ fn build_kernel_xdp_plugin_desired_plugin_with(
             object_path: real_path,
             object_sha256: object.resolved_sha256.clone(),
             object_state_maps: object.state_maps.to_vec(),
+            idle_maps: hook.idle_maps.clone(),
             program_ref,
             program_section: program.section.clone(),
             tc_fallback_ref: fallback.id,
@@ -1596,7 +1602,7 @@ pub fn load_kernel_xdp_plugin_object(
     previous: Option<&LoadedPluginObjectRef>,
     unchanged: bool,
 ) -> Result<LoadedPluginObject> {
-    let spec = load_verified_plugin_object_collection_spec(&plan.object_path, &plan.object_sha256)?;
+    let mut spec = load_verified_plugin_object_collection_spec(&plan.object_path, &plan.object_sha256)?;
     if spec
         .maps
         .get(KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAP_NAME)
@@ -1608,7 +1614,8 @@ pub fn load_kernel_xdp_plugin_object(
         ));
     }
     let shared = [(KERNEL_XDP_PLUGIN_PROGRAM_CHAIN_MAP_NAME.to_string(), pieces.prog_chain)].into_iter().collect();
-    let replacements = plugin_pipeline_map_replacements(&spec, shared, &plan.object_state_maps, previous, unchanged)?;
+    shrink_idle_plugin_maps(&mut spec, &shared, &plan.idle_maps);
+    let replacements = plugin_pipeline_map_replacements(&spec, shared, &plan.object_state_maps, &plan.idle_maps, previous, unchanged)?;
     let migrations =
         plan_plugin_object_state_migrations(&plan.plugin_id, &plan.object_id, &plan.object_state_maps, previous.map(|p| p as &dyn PluginObjectMigrationRef))?;
     let coll = match Collection::new_with_options(&spec, &CollectionOptions::kernel(replacements)) {

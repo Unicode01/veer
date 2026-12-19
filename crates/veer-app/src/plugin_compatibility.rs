@@ -89,6 +89,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.tc_pipeline.v2",
     "dataplane.hook_order.v1",
     "dataplane.hook_bindings.v1",
+    "dataplane.idle_maps.v1",
     "dataplane.xdp_pipeline.v1",
     "dataplane.xdp_tc_fallback.v1",
     "dataplane.xdp_tc_egress.v1",

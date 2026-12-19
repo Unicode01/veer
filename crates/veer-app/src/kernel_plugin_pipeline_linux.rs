@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
-use veer_ebpf::{Collection, CollectionOptions, CollectionSpec, Map, MapType};
+use veer_ebpf::{Collection, CollectionOptions, CollectionSpec, Map, MapSpec, MapType};
 use veer_gocompat::fmt::quote;
 use veer_gocompat::json::GoSlice;
 use veer_gocompat::log;
@@ -372,6 +372,8 @@ pub struct KernelPluginPipelineHookPlan {
     pub object_path: String,
     pub object_sha256: String,
     pub object_state_maps: Vec<PluginObjectStateMap>,
+    /// The object's maps nothing uses yet, loaded as placeholders. Not in Go.
+    pub idle_maps: Vec<String>,
     pub program_ref: String,
     pub program_section: String,
     pub stage: String,
@@ -844,6 +846,7 @@ impl TcRuntimeState {
                         needs_policy,
                         &metadata_bindings,
                         &plan.object_state_maps,
+                        &plan.idle_maps,
                         previous,
                         unchanged,
                     )
@@ -944,6 +947,7 @@ impl TcRuntimeState {
                 object_path: item.plan.object_path.clone(),
                 object_sha256: item.plan.object_sha256.clone(),
                 state_maps: item.plan.object_state_maps.clone(),
+                idle_maps: item.plan.idle_maps.clone(),
                 migrations: object.migrations.clone(),
                 spec: Some(object.spec.clone()),
                 coll: Some(coll),
@@ -1733,6 +1737,7 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
             object_path: real_path,
             object_sha256: object.resolved_sha256.clone(),
             object_state_maps: object.state_maps.to_vec(),
+            idle_maps: hook.idle_maps.clone(),
             program_ref,
             program_section: program.section.clone(),
             stage,
@@ -1862,11 +1867,14 @@ pub fn previous_kernel_plugin_pipeline_object<'a>(
 
 /// Go `pluginPipelineMapReplacements`: the host-shared maps, plus the maps
 /// kept from the previous object: all of them when it is unchanged, the
-/// preserved state maps of a compatible contract otherwise.
+/// preserved state maps of a compatible contract otherwise. A map that
+/// becomes idle or stops being so (`idle`, see [`shrink_idle_plugin_maps`])
+/// is made anew in its other size.
 pub fn plugin_pipeline_map_replacements<'a>(
     spec: &CollectionSpec,
     shared: HashMap<String, &'a Map>,
     state_maps: &[PluginObjectStateMap],
+    idle: &[String],
     previous: Option<&'a LoadedPluginObjectRef>,
     unchanged: bool,
 ) -> Result<HashMap<String, &'a Map>> {
@@ -1874,7 +1882,7 @@ pub fn plugin_pipeline_map_replacements<'a>(
     let Some(previous) = previous else { return Ok(replacements) };
     let Some(previous_coll) = previous.coll.as_deref() else { return Ok(replacements) };
     if !unchanged {
-        return plugin_pipeline_versioned_map_replacements(spec, replacements, state_maps, previous, previous_coll);
+        return plugin_pipeline_versioned_map_replacements(spec, replacements, state_maps, idle, previous, previous_coll);
     }
     let names: Vec<&String> = previous_coll.maps.keys().filter(|name| !replacements.contains_key(name.as_str())).collect();
     for name in names {
@@ -1882,10 +1890,32 @@ pub fn plugin_pipeline_map_replacements<'a>(
         let Some(next_spec) = spec.maps.get(name) else {
             return Err(anyhow!("preserve plugin map {}: map is missing from the unchanged object", quote(name)));
         };
+        if resized_idle_plugin_map(name, idle, previous, next_spec, old_map) {
+            continue;
+        }
         next_spec.compatible(&old_map.descriptor()).map_err(|err| anyhow!("preserve plugin map {}: {err}", quote(name)))?;
         replacements.insert(name.clone(), old_map);
     }
     Ok(replacements)
+}
+
+/// Gives the maps a hook binding lists in `idle_maps` one entry each, so
+/// that a feature nobody turned on takes no memory. Only maps that start out
+/// empty, and none that the host shares with the object.
+pub fn shrink_idle_plugin_maps(spec: &mut CollectionSpec, shared: &HashMap<String, &Map>, idle: &[String]) {
+    for name in idle.iter().filter(|name| !shared.contains_key(name.as_str())) {
+        if let Some(map) = spec.maps.get_mut(name) {
+            if [MapType::HASH, MapType::LRU_HASH, MapType::PER_CPU_HASH, MapType::LPM_TRIE].contains(&map.map_type) {
+                map.max_entries = 1;
+            }
+        }
+    }
+}
+
+/// Whether the loaded map is the placeholder of one in use now, or the
+/// other way round.
+fn resized_idle_plugin_map(name: &String, idle: &[String], previous: &LoadedPluginObjectRef, next: &MapSpec, old: &Map) -> bool {
+    (idle.contains(name) || previous.idle_maps.contains(name)) && old.max_entries() != next.max_entries
 }
 
 /// Go `pluginPipelineVersionedMapReplacements`.
@@ -1893,6 +1923,7 @@ fn plugin_pipeline_versioned_map_replacements<'a>(
     spec: &CollectionSpec,
     mut replacements: HashMap<String, &'a Map>,
     state_maps: &[PluginObjectStateMap],
+    idle: &[String],
     previous: &LoadedPluginObjectRef,
     previous_coll: &'a Collection,
 ) -> Result<HashMap<String, &'a Map>> {
@@ -1929,6 +1960,9 @@ fn plugin_pipeline_versioned_map_replacements<'a>(
         let (Some(old_map), Some(next_spec)) = (previous_coll.maps.get(name), spec.maps.get(name)) else {
             return Err(anyhow!("preserve state map {}: map is missing from an object version", quote(name)));
         };
+        if resized_idle_plugin_map(name, idle, previous, next_spec, old_map) {
+            continue;
+        }
         next_spec
             .compatible(&old_map.descriptor())
             .map_err(|err| anyhow!("preserve state map {} schema version {}: {err}", quote(name), next_contract.schema_version))?;
@@ -1952,6 +1986,7 @@ pub fn load_plugin_object_for_pipeline(
     needs_policy: bool,
     metadata_bindings: &[KernelPluginPacketMetadataBinding],
     state_maps: &[PluginObjectStateMap],
+    idle_maps: &[String],
     previous: Option<&LoadedPluginObjectRef>,
     unchanged: bool,
 ) -> Result<LoadedPluginObject> {
@@ -1975,7 +2010,7 @@ pub fn load_plugin_object_for_pipeline(
         }
         return Ok(object.clone());
     }
-    let spec = load_verified_plugin_object_collection_spec(object_path, expected_sha256)
+    let mut spec = load_verified_plugin_object_collection_spec(object_path, expected_sha256)
         .map_err(|err| anyhow!("load plugin object spec {object_path}: {err:#}"))?;
     let Some(chain_spec) = spec.maps.get(KERNEL_TC_PROGRAM_CHAIN_MAP_NAME) else {
         return Err(anyhow!(
@@ -2032,8 +2067,9 @@ pub fn load_plugin_object_for_pipeline(
             }
         }
     }
+    shrink_idle_plugin_maps(&mut spec, &shared, idle_maps);
     let mut replacements =
-        plugin_pipeline_map_replacements(&spec, shared, state_maps, previous, unchanged).map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
+        plugin_pipeline_map_replacements(&spec, shared, state_maps, idle_maps, previous, unchanged).map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
     let migrations = plan_plugin_object_state_migrations(plugin_id, object_id, state_maps, previous.map(|p| p as &dyn PluginObjectMigrationRef))
         .map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
     replacements.remove(KERNEL_TC_PACKET_METADATA_BINDINGS_MAP_NAME);
@@ -2556,6 +2592,7 @@ veer_gocompat::go_json_struct! {
         object_path: String => "object_path",
         object_sha256: String => "object_sha256" [omitempty],
         object_state_maps: Vec<PluginObjectStateMap> => "object_state_maps" [omitempty],
+        idle_maps: Vec<String> => "idle_maps" [omitempty],
         program_ref: String => "program_ref",
         program_section: String => "program_section",
         stage: String => "stage",
@@ -2621,6 +2658,7 @@ pub fn kernel_plugin_pipeline_fingerprint(
             object_path: kernel_plugin_pipeline_fingerprint_object_path(hook),
             object_sha256: hook.object_sha256.clone(),
             object_state_maps: hook.object_state_maps.clone(),
+            idle_maps: hook.idle_maps.clone(),
             program_ref: hook.program_ref.clone(),
             program_section: hook.program_section.clone(),
             stage: hook.stage.clone(),

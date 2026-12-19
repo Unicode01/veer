@@ -510,7 +510,7 @@ fn drop_events_decode_icmp_other_protocols_and_the_new_reasons() {
 // ------------------------------------------------------------ control
 
 const TC_EGRESS: &str = "dataplane.xdp_tc_egress.v1";
-const ALL_FEATURES: [&str; 3] = ["dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", TC_EGRESS];
+const ALL_FEATURES: [&str; 4] = ["dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", TC_EGRESS, "dataplane.idle_maps.v1"];
 
 type Maps = Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>;
 type Counters = Arc<Mutex<Box<dyn Fn(&str) -> Vec<String> + Send>>>;
@@ -741,7 +741,7 @@ fn apply_writes_the_inactive_generation_binds_the_hook_and_waits() {
     env.act("apply", json!({}));
     assert_eq!(env.cfg(), Some((1, 2 | 4)));
     let binding = env.binding();
-    assert_eq!(binding["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false}));
+    assert_eq!(binding["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     assert_eq!(binding["enabled"], true);
     assert_eq!(env.keys_of("fw_ports", 1).len(), 1);
     assert_eq!(env.keys_of("fw_src4", 1), strings(&["3800000001000001c6336400", "4000000001000000c000020a"]));
@@ -1301,13 +1301,13 @@ fn connection_tracking_turns_on_the_egress_program_and_needs_it_attached() {
     assert!(env.act_err("apply", json!({})).contains("出向程序没挂上 eth0"));
     assert_eq!(env.state()["rollback_reason"], "attach_failed");
     // Nothing was confirmed yet: the rollback unbinds.
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": [], "tc_egress": false}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": [], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     attachments.lock().unwrap()["attachments"]
         .as_array_mut()
         .unwrap()
         .push(json!({"hook_id": "wan-filter", "engine": "xdp", "attach": "egress", "interface": "eth0", "status": "attached", "xdp_mode": "tc"}));
     env.act("apply", json!({}));
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": true}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": true, "idle_maps": ["fw_ban", "fw_rate"]}));
     let gcfg = env.map("fw_gcfg")[&c::u32le(env.generation() as u64)].clone();
     assert_eq!(u8::from_str_radix(&gcfg[0..2], 16).unwrap() & 1, 1);
     assert_ne!(&gcfg[8..12], "0000", "the catch-all class");
@@ -1330,12 +1330,52 @@ fn a_reconcile_over_kept_maps_fixes_a_1_0_binding_and_leaves_a_pending_prune_alo
     assert!(env.timer("set_prune").is_some(), "apply arms the prune timer");
     env.fake().edit_timer("set_prune", |timer| timer["delay_ms"] = json!(1234)); // tells a re-armed timer apart
     env.reconcile();
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 1234, "a pending prune is not pushed back");
     // A new process has no timers: the reconcile arms it again.
     env.fake().clear_timers();
     env.reconcile();
     assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 60000);
+}
+
+#[test]
+fn maps_only_optional_features_use_are_idle_until_a_rule_set_needs_them() {
+    let idle = |env: &Env| env.binding()["data"]["idle_maps"].clone();
+    let mut env = basic();
+    env.act("apply", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct", "fw_ban", "fw_rate"]));
+    env.act("confirm", json!({}));
+
+    // They are there before the rule set that uses them is.
+    env.fake().put_record("policies", "ssh", limited()["data"].clone(), true);
+    env.set_settings(with(settings_data(), json!({"connection_tracking": true})));
+    env.act("apply", json!({}));
+    assert_eq!(idle(&env), json!([]));
+    env.act("confirm", json!({}));
+
+    // A draft that stops using them may still be rolled back: the tracked
+    // connections and the bans stay until it is confirmed.
+    env.set_settings(settings_data());
+    env.act("apply", json!({}));
+    assert_eq!(env.binding()["data"]["tc_egress"], false);
+    assert_eq!(idle(&env), json!([]));
+    env.act("rollback", json!({}));
+    assert_eq!(env.binding()["data"]["tc_egress"], true);
+    assert_eq!(idle(&env), json!([]));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct"]));
+
+    // A disabled policy's limit does not count.
+    env.fake().put_record("policies", "ssh", limited()["data"].clone(), false);
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct", "fw_ban", "fw_rate"]));
+
+    // A host that does not know them is not told.
+    let mut old = Env::with_features(json!({"policies": {"ssh": ssh()}, "settings": {"default": settings()}}), &ALL_FEATURES[..3]);
+    old.act("apply", json!({}));
+    assert!(old.binding()["data"].get("idle_maps").is_none());
 }
 
 #[test]

@@ -100,6 +100,7 @@ fn root_plugin_map_handoff_keeps_preserved_maps() {
     let contracts = vec![contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("dropped", PLUGIN_OBJECT_MAP_RESET, 0)];
     let reference = test_ref(contracts.clone());
     reference.map("kept").unwrap().put(&1u32, &7u32).unwrap();
+    let reference = LoadedPluginObjectRef { idle_maps: vec!["kept".into()], ..reference };
     hand_off_plugin_state_maps(std::slice::from_ref(&reference)).expect("hand off");
     let dir = kernel_hot_restart_engine_dir(PLUGIN_MAP_HANDOFF_ENGINE);
     assert!(dir.join(test_pin("kept")).exists(), "kept map not pinned");
@@ -110,12 +111,13 @@ fn root_plugin_map_handoff_keeps_preserved_maps() {
     let previous = plugin_map_handoff_previous("firewall", "firewall").expect("previous object");
     assert!(previous.map("kept").is_some() && previous.map("dropped").is_none());
     assert_eq!(previous.map("kept").unwrap().lookup::<u32, u32>(&1).unwrap(), 7);
+    assert_eq!(previous.idle_maps, ["kept"], "the successor knows which maps are placeholders");
     assert!(plugin_map_handoff_previous("firewall", "other").is_none(), "an object that handed nothing off got a previous object");
 
     let mut spec = empty_spec();
     spec.maps.insert("kept".into(), hash_spec("kept"));
     spec.maps.insert("dropped".into(), hash_spec("dropped"));
-    let replacements = crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &contracts, Some(&previous), false)
+    let replacements = crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &contracts, &[], Some(&previous), false)
         .expect("map replacements");
     assert!(replacements.contains_key("kept") && !replacements.contains_key("dropped"), "replacements = {:?}", replacements.keys());
 
@@ -125,7 +127,7 @@ fn root_plugin_map_handoff_keeps_preserved_maps() {
     let object = load_plugin_object_with_handoff("firewall", "firewall", None, false, &mut |previous, unchanged| {
         calls.push(previous.is_some());
         if let Some(previous) = previous {
-            crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &migrated, Some(previous), unchanged)?;
+            crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &migrated, &[], Some(previous), unchanged)?;
         }
         Ok(LoadedPluginObject { path: String::new(), spec: Arc::new(empty_spec()), coll: None, migrations: Vec::new() })
     });
@@ -190,6 +192,7 @@ fn plugin_map_handoff_metadata_encodes_like_go() {
             object_id: "firewall".into(),
             object_sha256: String::new(),
             state_maps: vec![contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1)].into(),
+            idle_maps: Vec::new(),
             maps: vec![PluginMapHandoffMap {
                 name: "kept".into(),
                 pin: test_pin("kept"),

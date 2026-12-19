@@ -58,6 +58,8 @@ veer_gocompat::go_json_struct! {
         pub object_id: String => "object_id",
         pub object_sha256: String => "object_sha256" [omitempty],
         pub state_maps: GoSlice<PluginObjectStateMap> => "state_maps",
+        /// The maps loaded as placeholders. Not in Go.
+        pub idle_maps: Vec<String> => "idle_maps" [omitempty],
         pub maps: GoSlice<PluginMapHandoffMap> => "maps",
     }
 }
@@ -149,6 +151,7 @@ pub fn hand_off_plugin_state_maps(refs: &[LoadedPluginObjectRef]) -> Result<()> 
             object_id: reference.object_id.clone(),
             object_sha256: reference.object_sha256.clone(),
             state_maps: GoSlice::appended(reference.state_maps.clone()),
+            idle_maps: reference.idle_maps.clone(),
             maps: GoSlice::nil(),
         };
         for contract in reference.state_maps.iter().filter(|contract| plugin_map_kept_across_restart(&contract.policy)) {
@@ -312,6 +315,7 @@ pub fn plugin_map_handoff_previous(plugin_id: &str, object_id: &str) -> Option<L
         object_id: object_id.to_string(),
         object_sha256: entry.object.object_sha256.clone(),
         state_maps,
+        idle_maps: entry.object.idle_maps.clone(),
         coll: Some(Arc::new(coll)),
         ..Default::default()
     })
