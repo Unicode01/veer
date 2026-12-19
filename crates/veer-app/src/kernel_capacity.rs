@@ -519,9 +519,19 @@ mod linux {
 
         #[test]
         fn adaptive_counts_raise_the_flows_capacity() {
-            let counts = KernelMapCountSnapshot { flows_entries: 900_000, nat_entries: 0 };
-            let c = desired_kernel_map_capacities_with_occupancy(0, 0, 0, 1, counts, true, true, true, true);
-            assert_eq!(c.flows, crate::kernel_capacity::KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT);
+            use crate::kernel_capacity::{
+                kernel_adaptive_map_profile_for_total_memory, with_kernel_adaptive_map_profile_for_test, KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
+            };
+            // As far as the host's memory allows; a configured limit stays.
+            for (memory, flows) in [(1u64 << 30, 262144), (4 << 30, 524288), (16 << 30, KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT)] {
+                with_kernel_adaptive_map_profile_for_test(kernel_adaptive_map_profile_for_total_memory(memory), || {
+                    let counts = KernelMapCountSnapshot { flows_entries: 900_000, nat_entries: 450_000 };
+                    let c = desired_kernel_map_capacities_with_occupancy(0, 0, 0, 1, counts, true, true, true, true);
+                    assert_eq!((c.flows, c.nat_ports), (flows, flows / 2), "{memory}");
+                    let c = desired_kernel_map_capacities_with_occupancy(0, 2097152, 1048576, 1, counts, true, false, false, true);
+                    assert_eq!((c.flows, c.nat_ports), (2097152, 1048576), "{memory}");
+                });
+            }
             assert!(!kernel_map_reusable_with_capacity(None, 1));
         }
     }
@@ -573,14 +583,15 @@ mod tests {
 
     #[test]
     fn kernel_adaptive_map_profile_for_total_memory_tiers() {
-        for (name, total, flows, nat, floor) in [
-            ("unknown defaults", 0u64, 262144, 131072, 262144),
-            ("small memory", (1 << 30) + (512 << 20), 65536, 32768, 65536),
-            ("mid memory", 4 << 30, 131072, 65536, 131072),
-            ("large memory", 8 << 30, 262144, 131072, 262144),
+        for (name, total, flows, nat, floor, max) in [
+            ("unknown defaults", 0u64, 262144, 131072, 262144, 1048576),
+            ("small memory", (1 << 30) + (512 << 20), 65536, 32768, 65536, 262144),
+            ("mid memory", 4 << 30, 131072, 65536, 131072, 524288),
+            ("large memory", 8 << 30, 262144, 131072, 262144, 1048576),
         ] {
             let got = kernel_adaptive_map_profile_for_total_memory(total);
             assert_eq!((got.flows_base_limit, got.nat_base_limit, got.egress_nat_auto_floor), (flows, nat, floor), "{name}");
+            assert_eq!((got.flows_adaptive_max_limit, got.nat_adaptive_max_limit), (max, max), "{name}");
         }
     }
 
@@ -591,6 +602,7 @@ mod tests {
             flows_base_limit: flows,
             nat_base_limit: nat,
             egress_nat_auto_floor: floor,
+            ..Default::default()
         };
         for (name, profile, want) in [
             ("default", profile(0, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT),
@@ -649,7 +661,7 @@ mod tests {
 
     #[test]
     fn effective_kernel_map_limits_use_adaptive_startup_profile() {
-        let profile = KernelAdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: 65536, nat_base_limit: 32768, egress_nat_auto_floor: 65536 };
+        let profile = KernelAdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: 65536, nat_base_limit: 32768, egress_nat_auto_floor: 65536, ..Default::default() };
         with_kernel_adaptive_map_profile_for_test(profile, || {
             assert_eq!(effective_kernel_flows_map_limit(0, 1), 65536);
             assert_eq!(effective_kernel_nat_map_limit(0, 65536, 1), 32768);

@@ -4,14 +4,27 @@
 //!
 //! Not as in Go: without a configured limit the NAT maps hold half as many
 //! entries as the flow map ([`nat_map_limit_for_flows`]); Go gave both the
-//! same size.
+//! same size. And how far the maps grow by themselves depends on the host's
+//! memory ([`AdaptiveMapProfile::flows_adaptive_max_limit`]); Go let every
+//! host grow them to 1048576 entries.
 
 use anyhow::{anyhow, Result};
 
 pub const RULES_MAP_BASE_LIMIT: i64 = 16384;
 pub const RULES_MAP_ADAPTIVE_MAX_LIMIT: i64 = 262144;
 pub const FLOWS_MAP_BASE_LIMIT: i64 = 262144;
+/// How far a flow map without a configured limit grows on a host with
+/// [`ADAPTIVE_MAP_MEMORY_TIER_LARGE`] of memory or more, or of unknown size.
+/// Below that the two limits after it apply. All three are four times the
+/// tier's base. The maps are preallocated hash maps, so a size costs its
+/// memory at once: an engine's flow and NAT maps take 292 bytes per flow
+/// entry for IPv4 and 396 for IPv6 (measured on 6.12). At this limit that
+/// is 292 MiB, or 688 MiB with both, more than a small host can give.
 pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+/// Below [`ADAPTIVE_MAP_MEMORY_TIER_SMALL`]: 73 MiB, or 172 MiB with IPv6.
+pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT_SMALL: i64 = 262144;
+/// Below [`ADAPTIVE_MAP_MEMORY_TIER_LARGE`]: 146 MiB, or 344 MiB with IPv6.
+pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM: i64 = 524288;
 pub const FLOWS_MAP_PER_ENTRY_FACTOR: i64 = 4;
 /// Every NAT mapping, an exclusive NAT port as well as one on a shared port,
 /// belongs to one flow, which has two entries in the flow map: the front
@@ -20,7 +33,12 @@ pub const FLOWS_MAP_PER_ENTRY_FACTOR: i64 = 4;
 /// mapping for every flow the flow map has room for.
 pub const FLOW_ENTRIES_PER_NAT_MAPPING: i64 = 2;
 pub const NAT_MAP_BASE_LIMIT: i64 = FLOWS_MAP_BASE_LIMIT / FLOW_ENTRIES_PER_NAT_MAPPING;
+/// How far NAT maps without a configured limit grow with their live
+/// entries. An adaptive flow map keeps them at half its own limit, so these
+/// decide only under a configured flow limit above the host's adaptive one.
 pub const NAT_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_SMALL: i64 = 262144;
+pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM: i64 = 524288;
 pub const EGRESS_NAT_AUTO_MAP_FLOOR: i64 = 262144;
 pub const ADAPTIVE_MAP_TARGET_USAGE_PCT: i64 = 75;
 
@@ -40,28 +58,43 @@ pub struct AdaptiveMapProfile {
     pub flows_base_limit: i64,
     pub nat_base_limit: i64,
     pub egress_nat_auto_floor: i64,
+    /// The largest size the flow maps take by themselves, for many rules or
+    /// many live flows. A configured limit is not held to it. 0, as in a
+    /// profile written without it, is FLOWS_MAP_ADAPTIVE_MAX_LIMIT.
+    pub flows_adaptive_max_limit: i64,
+    /// The same for the NAT maps (NAT_MAP_ADAPTIVE_MAX_LIMIT).
+    pub nat_adaptive_max_limit: i64,
 }
 
 pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
-    AdaptiveMapProfile { total_memory_bytes: 0, flows_base_limit: FLOWS_MAP_BASE_LIMIT, nat_base_limit: NAT_MAP_BASE_LIMIT, egress_nat_auto_floor: EGRESS_NAT_AUTO_MAP_FLOOR }
+    AdaptiveMapProfile {
+        total_memory_bytes: 0,
+        flows_base_limit: FLOWS_MAP_BASE_LIMIT,
+        nat_base_limit: NAT_MAP_BASE_LIMIT,
+        egress_nat_auto_floor: EGRESS_NAT_AUTO_MAP_FLOOR,
+        flows_adaptive_max_limit: FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
+        nat_adaptive_max_limit: NAT_MAP_ADAPTIVE_MAX_LIMIT,
+    }
 }
 
-/// Go `AdaptiveMapProfileForTotalMemory`: smaller bases below 2 GiB and
-/// 8 GiB of memory.
+/// Go `AdaptiveMapProfileForTotalMemory`: smaller bases, and smaller sizes
+/// to grow to, below 2 GiB and 8 GiB of memory.
 pub fn adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> AdaptiveMapProfile {
     let mut profile = default_adaptive_map_profile();
     profile.total_memory_bytes = total_memory_bytes;
-    let base = if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
-        Some(65536)
+    let tier = if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
+        Some((65536, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_SMALL, NAT_MAP_ADAPTIVE_MAX_LIMIT_SMALL))
     } else if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_LARGE {
-        Some(131072)
+        Some((131072, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM, NAT_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM))
     } else {
         None
     };
-    if let Some(base) = base {
+    if let Some((base, flows_max, nat_max)) = tier {
         profile.flows_base_limit = base;
         profile.nat_base_limit = base / FLOW_ENTRIES_PER_NAT_MAPPING;
         profile.egress_nat_auto_floor = base;
+        profile.flows_adaptive_max_limit = flows_max;
+        profile.nat_adaptive_max_limit = nat_max;
     }
     profile
 }
@@ -172,9 +205,9 @@ pub fn effective_flows_map_limit(configured_limit: i64, requested_entries: i64, 
     if configured_limit > 0 {
         return configured_limit;
     }
-    let base = profile.flows_base_limit;
-    let target = scale_requested_entries(requested_entries, FLOWS_MAP_PER_ENTRY_FACTOR, FLOWS_MAP_ADAPTIVE_MAX_LIMIT).max(base);
-    adaptive_map_limit(target, base, FLOWS_MAP_ADAPTIVE_MAX_LIMIT)
+    let (base, max) = (profile.flows_base_limit, profile.flows_adaptive_max_limit);
+    let target = scale_requested_entries(requested_entries, FLOWS_MAP_PER_ENTRY_FACTOR, max).max(base);
+    adaptive_map_limit(target, base, max)
 }
 
 /// Go `EffectiveNATMapLimit`: the configured limit, else half of
@@ -282,6 +315,15 @@ fn normalize_adaptive_map_profile(mut profile: AdaptiveMapProfile) -> AdaptiveMa
     if profile.egress_nat_auto_floor <= 0 {
         profile.egress_nat_auto_floor = d.egress_nat_auto_floor;
     }
+    if profile.flows_adaptive_max_limit <= 0 {
+        profile.flows_adaptive_max_limit = d.flows_adaptive_max_limit;
+    }
+    if profile.nat_adaptive_max_limit <= 0 {
+        profile.nat_adaptive_max_limit = d.nat_adaptive_max_limit;
+    }
+    // A map never starts above what it may grow to.
+    profile.flows_adaptive_max_limit = profile.flows_adaptive_max_limit.max(profile.flows_base_limit);
+    profile.nat_adaptive_max_limit = profile.nat_adaptive_max_limit.max(profile.nat_base_limit);
     profile
 }
 
@@ -366,13 +408,13 @@ pub fn desired_map_capacities_with_occupancy(
         ipv6: ipv6_maps,
     };
     if adaptive_flows {
-        capacities.flows = capacities.flows.max(adaptive_map_limit_for_live_entries(counts.flows_entries, profile.flows_base_limit, FLOWS_MAP_ADAPTIVE_MAX_LIMIT));
+        capacities.flows = capacities.flows.max(adaptive_map_limit_for_live_entries(counts.flows_entries, profile.flows_base_limit, profile.flows_adaptive_max_limit));
     }
     if include_nat {
         capacities.nat_ports = effective_nat_map_limit(nat_configured_limit, capacities.flows, requested_entries, profile);
         if adaptive_nat {
             // More than the flow map's flows need is never of use.
-            let live = adaptive_map_limit_for_live_entries(counts.nat_entries, profile.nat_base_limit, NAT_MAP_ADAPTIVE_MAX_LIMIT);
+            let live = adaptive_map_limit_for_live_entries(counts.nat_entries, profile.nat_base_limit, profile.nat_adaptive_max_limit);
             capacities.nat_ports = capacities.nat_ports.max(live.min(nat_map_limit_for_flows(capacities.flows)));
         }
     }
@@ -523,15 +565,16 @@ mod tests {
             (c.flows, c.nat_ports)
         };
         for egress_nat in [false, true] {
-            for (memory, flows) in [(1u64 << 30, 65536), (4 << 30, 131072), (16 << 30, 262144), (0, 262144)] {
+            for (memory, flows, nat_max) in [(1u64 << 30, 65536, 1 << 18), (4 << 30, 131072, 1 << 19), (16 << 30, 262144, 1 << 20), (0, 262144, 1 << 20)] {
                 assert_eq!(desired(0, 0, 10, 0, 0, egress_nat, memory), (flows, flows / 2), "{memory} {egress_nat}");
                 // A configured NAT limit stays as it is, whatever the load.
                 assert_eq!(desired(0, 1000, 10, 100, 900, egress_nat, memory), (flows, 1000));
                 // A smaller flow map needs fewer NAT entries; a much larger
-                // one starts with the NAT maps it had and grows them live.
+                // one starts with the NAT maps it had and grows them live,
+                // up to the host's adaptive limit.
                 assert_eq!(desired(1000, 0, 10, 0, 0, egress_nat, memory), (1000, 500));
                 assert_eq!(desired(1 << 20, 0, 10, 0, 0, egress_nat, memory), (1 << 20, flows));
-                assert_eq!(desired(1 << 20, 0, 10, 800_000, 400_000, egress_nat, memory), (1 << 20, 1 << 19));
+                assert_eq!(desired(1 << 20, 0, 10, 800_000, 400_000, egress_nat, memory), (1 << 20, nat_max.min(1 << 19)));
             }
             // Live flows grow both, each NAT mapping with two flow entries.
             assert_eq!(desired(0, 0, 10, 196_000, 98_000, egress_nat, 16 << 30), (262144, 131072));
@@ -543,6 +586,87 @@ mod tests {
         }
         // Many rules size the flow map, and the NAT maps with it.
         assert_eq!(desired(0, 0, 100_000, 0, 0, false, 4 << 30), (524288, 262144));
+    }
+
+    /// What a host of this memory gives an engine: (rules, flows, NAT).
+    fn desired_on(memory: u64, limits: (i64, i64), rules: i64, flows: i64, nat: i64, egress_nat: bool) -> (i64, i64) {
+        let profile = adaptive_map_profile_for_total_memory(memory);
+        let (flows_cfg, nat_cfg) = egress_nat_auto_map_floors(limits.0, limits.1, egress_nat, profile);
+        let counts = CountSnapshot { flows_entries: flows, nat_entries: nat };
+        let c = desired_map_capacities_with_occupancy(0, flows_cfg, nat_cfg, rules, counts, true, limits.0 == 0, limits.1 == 0, true, profile);
+        (c.flows, c.nat_ports)
+    }
+
+    #[test]
+    fn growth_stops_at_the_limit_of_the_memory_tier() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        for (memory, base, max) in [
+            (256 * MIB, 65536, 262144),
+            (967 * MIB, 65536, 262144),
+            (2 * GIB - 1, 65536, 262144),
+            (2 * GIB, 131072, 524288),
+            (8 * GIB - 1, 131072, 524288),
+            (8 * GIB, 262144, 1048576),
+            (64 * GIB, 262144, 1048576),
+            // Unknown memory: as before.
+            (0, 262144, 1048576),
+        ] {
+            let p = adaptive_map_profile_for_total_memory(memory);
+            assert_eq!((p.flows_base_limit, p.flows_adaptive_max_limit, p.nat_adaptive_max_limit), (base, max, max), "{memory}");
+            for egress_nat in [false, true] {
+                let desired = |rules, flows, nat| desired_on(memory, (0, 0), rules, flows, nat, egress_nat);
+                // A connection flood: live entries as in a full map, and more
+                // than any map holds.
+                for flows in [max * 3 / 4, max, 4 * max, i64::MAX / 200] {
+                    assert_eq!(desired(10, flows, flows / 2), (max, max / 2), "{memory} {egress_nat} {flows}");
+                }
+                // The steps on the way there are the old ones.
+                assert_eq!(desired(10, base / 2, base / 4), (base, base / 2));
+                assert_eq!(desired(10, base, base / 2), (2 * base, base));
+                // Many rules stop at the same limit. With egress NAT its floor
+                // is the size to start at, and only live flows raise it.
+                let many_rules = if egress_nat { base } else { max };
+                assert_eq!(desired(250_000, 0, 0), (many_rules, many_rules / 2), "{memory} {egress_nat}");
+                // The wanted size of a map at the limit is its own size, so a
+                // full map asks for no rebuild.
+                let (flows, nat) = desired(10, max, max / 2);
+                assert!(map_reusable_with_capacity(Some(max as u32), flows) && map_reusable_with_capacity(Some(max as u32 / 2), nat));
+            }
+        }
+    }
+
+    /// The limits of the memory tiers are for maps that size themselves.
+    #[test]
+    fn configured_limits_pass_the_limit_of_the_memory_tier() {
+        for memory in [512u64 << 20, 1 << 30, 4 << 30, 16 << 30, 0] {
+            for egress_nat in [false, true] {
+                for (flows, nat) in [(1 << 20, 1 << 20), (4 << 20, 2 << 20), (1000, 500)] {
+                    for (rules, live) in [(10, 0), (10, 4 << 20), (250_000, 0)] {
+                        assert_eq!(desired_on(memory, (flows, nat), rules, live, live / 2, egress_nat), (flows, nat), "{memory} {egress_nat} {rules} {live}");
+                    }
+                }
+                // One of the two configured: the other goes on by itself.
+                let max = adaptive_map_profile_for_total_memory(memory).flows_adaptive_max_limit;
+                assert_eq!(desired_on(memory, (0, 3 << 20), 10, 4 << 20, 2 << 20, egress_nat), (max, 3 << 20));
+                assert_eq!(desired_on(memory, (8 << 20, 0), 10, 8 << 20, 4 << 20, egress_nat), (8 << 20, max));
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_without_growth_limits_grows_as_before() {
+        let counts = CountSnapshot { flows_entries: 4 << 20, nat_entries: 2 << 20 };
+        let desired = |profile| {
+            let c = desired_map_capacities_with_occupancy(0, 0, 0, 10, counts, true, true, true, true, profile);
+            (c.flows, c.nat_ports)
+        };
+        let old = AdaptiveMapProfile { total_memory_bytes: 1 << 30, flows_base_limit: 65536, nat_base_limit: 32768, egress_nat_auto_floor: 65536, ..Default::default() };
+        assert_eq!(desired(old), (1 << 20, 1 << 19));
+        // A base above the limit stays the size, and does not shrink to it.
+        let large_base = AdaptiveMapProfile { flows_base_limit: 1 << 19, flows_adaptive_max_limit: 1 << 18, ..default_adaptive_map_profile() };
+        assert_eq!(desired(large_base), (1 << 19, 1 << 18));
+        assert_eq!(effective_flows_map_limit(0, 10, large_base), 1 << 19);
     }
 
     #[test]

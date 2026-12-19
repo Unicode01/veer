@@ -4,12 +4,14 @@
 //! except the NAT capacities without a configured limit: they are half of
 //! the flow map's since 2026-12 (nat_map_limit_for_flows), where Go gave
 //! both the same size. `go_result` leaves those out or halves them, and the
-//! unit tests of capacity.rs cover them.
+//! unit tests of capacity.rs cover them. The profiles of the inputs carry no
+//! growth limits, so the maps grow to Go's here; the limits by memory are in
+//! the unit tests too.
 
 use veer_sys::kernelcap::*;
 
 fn profile(v: &[i64]) -> AdaptiveMapProfile {
-    AdaptiveMapProfile { total_memory_bytes: v[0] as u64, flows_base_limit: v[1], nat_base_limit: v[2], egress_nat_auto_floor: v[3] }
+    AdaptiveMapProfile { total_memory_bytes: v[0] as u64, flows_base_limit: v[1], nat_base_limit: v[2], egress_nat_auto_floor: v[3], ..Default::default() }
 }
 
 /// Go's result as this port has to give it, or None for a NAT capacity that

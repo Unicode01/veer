@@ -786,7 +786,7 @@ fn plan(fallback: &str) -> RuleDataplanePlan {
 
 #[test]
 fn handle_kernel_runtime_includes_fallback_summary() {
-    let profile = KernelAdaptiveMapProfile { total_memory_bytes: 4 << 30, flows_base_limit: 131072, nat_base_limit: 131072, egress_nat_auto_floor: 131072 };
+    let profile = KernelAdaptiveMapProfile { total_memory_bytes: 4 << 30, flows_base_limit: 131072, nat_base_limit: 131072, egress_nat_auto_floor: 131072, ..Default::default() };
     crate::kernel_capacity::with_kernel_adaptive_map_profile_for_test(profile, || {
         let retry_at = GoTime::unix(1712200000, 0).utc();
         let snapshot_at = retry_at.add(GoDuration::SECOND * 15);
