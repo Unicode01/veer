@@ -23,8 +23,8 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-latest
-    # Most of it is the two release builds of veer (LTO, one codegen unit):
-    # about 14 minutes each on 8 cores, one core for the last stretch.
+    # Most of it is the two release builds of veer: with LTO, and veer-app,
+    # the largest crate, in 16 codegen units (Cargo.toml).
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7

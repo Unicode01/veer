@@ -69,3 +69,9 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# The largest crate in 16 units: with one, its code generation and the
+# link-time pass over it ran on one thread and took most of a release build
+# (24 minutes, now 15). The binary is 1.6 % larger.
+[profile.release.package.veer-app]
+codegen-units = 16
