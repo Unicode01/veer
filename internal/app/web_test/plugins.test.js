@@ -756,8 +756,9 @@ test('plugin page panel creates its refresh control without row state dependenci
     entry: 'index.html'
   });
   const refresh = findNodes(panel, (node) => String(node.className || '').includes('btn-reload-plugin-page'));
-  assert.equal(refresh.length, 1);
-  assert.equal(refresh[0].dataset.pluginTab, 'plugin-observe');
+  // One in the header, one in the notice shown when the page's records could not be read.
+  assert.equal(refresh.length, 2);
+  assert.ok(refresh.every((node) => node.dataset.pluginTab === 'plugin-observe'));
 });
 
 test('plugin page ignores a duplicate load while its first request is pending', async () => {
@@ -1856,6 +1857,95 @@ test('plugin iframe RPC returns runtime error payload and rejects plugin id mism
   });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(frameWindow.messages.length, 1);
+});
+
+test('a plugin page saves nothing until its records have been read', async () => {
+  const app = createHarness();
+  const frameWindow = { messages: [], postMessage(message) { this.messages.push(message); } };
+  const notice = { hidden: true };
+  const frame = app.el.pluginUIFrame;
+  frame.dataset.pluginFrame = '1';
+  frame.dataset.pluginId = 'packet_observer';
+  frame.contentWindow = frameWindow;
+  frame.closest = () => ({ querySelector: (selector) => selector === '.plugin-page-notice' ? notice : null });
+  app.state.plugins.data = [{
+    id: 'packet_observer',
+    ui: { resources: [{ resource: 'bindings', methods: ['list', 'get', 'create', 'update', 'delete'] }, { resource: 'notes', methods: ['create'] }], actions: ['apply', 'stats'] },
+    resources: [{ id: 'bindings', methods: ['list', 'get', 'create', 'update', 'delete'] }, { id: 'notes', methods: ['create'] }],
+    actions: [{ id: 'apply', runtime_update: 'runtime_apply' }, { id: 'stats', runtime_update: 'runtime_query' }]
+  }];
+  let answer;
+  const writes = [];
+  app.apiCall = async function apiCall(method, reqPath) {
+    if (method === 'GET') return answer();
+    if (!reqPath.endsWith('/stats')) writes.push(method + ' ' + reqPath);
+    return {};
+  };
+  const handler = app.__windowListeners.message[0];
+  let serial = 0;
+  const send = async (op, payload) => {
+    handler({ source: frameWindow, data: { type: 'veer-plugin-rpc', pluginId: 'packet_observer', id: 'rpc-' + (++serial), op, payload } });
+    await new Promise((resolve) => setImmediate(resolve));
+    return frameWindow.messages.at(-1);
+  };
+  const fail = (status) => () => { const error = new Error('restarting'); error.status = status; throw error; };
+  const update = { resource: 'bindings', key: 'alpha', data: {} };
+
+  // A network error has no status, a daemon that is starting answers 503.
+  for (const status of [0, 503]) {
+    answer = fail(status);
+    assert.equal((await send('data.list', { resource: 'bindings' })).ok, false);
+    assert.equal(notice.hidden, false);
+    for (const [op, payload] of [['data.update', update], ['data.create', update], ['data.delete', update], ['action', { action: 'apply' }]]) {
+      const refused = await send(op, payload);
+      assert.equal(refused.ok, false, op);
+      assert.equal(refused.error_payload.code, 'plugin_ui_not_loaded', op);
+    }
+  }
+  assert.deepEqual(writes, []);
+  // Reading, and a resource the page never asked for, are not held back.
+  assert.equal((await send('action', { action: 'stats' })).ok, true);
+  assert.equal((await send('data.create', { resource: 'notes', data: {} })).ok, true);
+
+  // "No such record" is an answer: there is nothing to overwrite.
+  answer = fail(404);
+  await send('data.get', { resource: 'bindings', key: 'alpha' });
+  assert.equal(notice.hidden, true);
+  assert.equal((await send('data.update', update)).ok, true);
+  assert.equal((await send('action', { action: 'apply' })).ok, true);
+
+  // A later refresh that fails leaves what was read in the form.
+  answer = fail(503);
+  await send('data.list', { resource: 'bindings' });
+  assert.equal(notice.hidden, true);
+  assert.equal((await send('data.update', update)).ok, true);
+  assert.equal(writes.length, 4);
+});
+
+test('a plugin page cannot save while its first read is under way', async () => {
+  const app = createHarness();
+  const frameWindow = { messages: [], postMessage(message) { this.messages.push(message); } };
+  app.el.pluginUIFrame.dataset.pluginFrame = '1';
+  app.el.pluginUIFrame.dataset.pluginId = 'packet_observer';
+  app.el.pluginUIFrame.contentWindow = frameWindow;
+  app.state.plugins.data = [{
+    id: 'packet_observer',
+    ui: { resources: [{ resource: 'bindings', methods: ['list', 'update'] }] },
+    resources: [{ id: 'bindings', methods: ['list', 'update'] }]
+  }];
+  let finish;
+  app.apiCall = (method) => method === 'GET' ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve({});
+  const handler = app.__windowListeners.message[0];
+  const send = async (id, op, payload) => {
+    handler({ source: frameWindow, data: { type: 'veer-plugin-rpc', pluginId: 'packet_observer', id, op, payload } });
+    await new Promise((resolve) => setImmediate(resolve));
+    return frameWindow.messages.at(-1);
+  };
+  await send('1', 'data.list', { resource: 'bindings' });
+  assert.equal((await send('2', 'data.update', { resource: 'bindings', key: 'a', data: {} })).error_payload.code, 'plugin_ui_not_loaded');
+  finish({ records: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await send('3', 'data.update', { resource: 'bindings', key: 'a', data: {} })).ok, true);
 });
 
 test('plugin iframe RPC ignores foreign or malformed messages before API calls', async () => {

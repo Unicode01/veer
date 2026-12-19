@@ -669,12 +669,45 @@
     if (!container) return;
 
     const opts = options || {};
+    const unread = app.listUnread(container);
+    const failed = unread && container.dataset.loaded === 'failed';
     const title = container.querySelector('.empty-title');
-    if (title) title.textContent = opts.message || '';
-    if (opts.actionButton) opts.actionButton.hidden = !opts.showAction;
+    if (title) title.textContent = failed ? app.t('common.listFailed') : unread ? app.t('common.loading') : opts.message || '';
+    if (opts.actionButton) opts.actionButton.hidden = unread || !opts.showAction;
+    let retry = container.dataset && container.dataset.load ? container.querySelector('.empty-retry') : null;
+    if (failed && !retry) {
+      retry = app.createNode('button', { className: 'mini-btn empty-retry', text: app.t('common.retry'), attrs: { type: 'button' } });
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        try {
+          await app[container.dataset.load]();
+        } finally {
+          retry.disabled = false;
+        }
+      });
+      container.appendChild(retry);
+    }
+    if (retry) {
+      retry.hidden = !failed;
+      retry.textContent = app.t('common.retry');
+    }
 
-    container.classList.toggle('is-filtered-empty', !!opts.filtered);
+    container.classList.toggle('is-filtered-empty', !!opts.filtered && !unread);
     container.style.display = 'block';
+  };
+
+  // "Nothing here yet" may only be said of a list that was read. The hint of a
+  // list from the API names its loader (data-load), which records each answer
+  // here; a refresh that fails later leaves the rows that were read.
+  app.listUnread = function listUnread(container) {
+    return !!(container && container.dataset && container.dataset.load && container.dataset.loaded !== '1');
+  };
+
+  app.noteListLoad = function noteListLoad(container, error) {
+    if (!container || !container.dataset || (error && container.dataset.loaded === '1')) return false;
+    if (error && error.message === 'unauthorized') return false;
+    container.dataset.loaded = error ? 'failed' : '1';
+    return true;
   };
 
   app.hideEmptyState = function hideEmptyState(container) {
@@ -1175,7 +1208,7 @@
     const total = typeof totalCount === 'number' ? totalCount : (state.data || []).length;
     const shown = typeof visibleCount === 'number' ? visibleCount : total;
     if (target.meta) {
-      target.meta.hidden = false;
+      target.meta.hidden = app.listUnread(app.el['no' + table.charAt(0).toUpperCase() + table.slice(1)] || (table === 'ipv6Assignments' ? app.el.noIPv6Assignments : null));
       target.meta.textContent = filtered
         ? app.t('filter.summary.filtered', { visible: shown, total: total })
         : app.t('filter.summary.all', { count: total });

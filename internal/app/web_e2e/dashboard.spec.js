@@ -1693,7 +1693,7 @@ test('bundled plugin pages share host actions and themes at desktop and 375px', 
     const root = path.resolve(__dirname, '../../../plugins', id);
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
     const ui = manifest.control.register.ui;
-    return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + id + '/assets/', runtime: { mode: 'control' } };
+    return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: manifest.control.register.actions, control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + id + '/assets/', runtime: { mode: 'control' } };
   });
   await openDashboard(page, testInfo);
   await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins } }));
@@ -1737,7 +1737,7 @@ test('bundled plugin pages share host actions and themes at desktop and 375px', 
 test('LAN traffic card totals the member ports and starts over when the port set changes', async ({ page }, testInfo) => {
   const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
   const ui = manifest.control.register.ui;
-  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: manifest.control.register.actions, control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
   // Each answer is 5 s after the one before and every port has moved on at
   // its own rate, so it does not matter how often the page asks. The bridge
   // device stands still: the dataplane takes packets from the ports and
@@ -1821,7 +1821,7 @@ test('LAN traffic card totals the member ports and starts over when the port set
 test('LAN page offers this router as DNS only where DNS Core serves the bridge and shows the local DNS state', async ({ page }, testInfo) => {
   const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/lan_core/plugin.json'), 'utf8'));
   const ui = manifest.control.register.ui;
-  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
+  const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: manifest.control.register.actions, control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/lan_core/assets/', runtime: { mode: 'control' } };
   // What dns_local_status answers for br-lan; the other bridges are not served.
   const unlisted = (name) => ({ available: false, managed: false, bound: false, code: 'not_listed', reason: name + " is not one of DNS Core's listen interfaces.", ipv4: [], ipv6: [] });
   let served = unlisted('br-lan');
@@ -4206,7 +4206,7 @@ test('firewall page edits ICMP and catch-all policies, sets and connection track
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
   const ui = manifest.control.register.ui;
   const plugin = { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })),
-    actions: ui.actions.map((id) => ({ id })), asset_base_path: '/api/plugins/firewall/assets/', runtime: { mode: 'dataplane' } };
+    actions: manifest.control.register.actions, asset_base_path: '/api/plugins/firewall/assets/', runtime: { mode: 'dataplane' } };
   const resources = {
     policies: {
       all: { key: 'all', enabled: true, data: { name: 'inbound', protocol: 'any', default_action: 'drop' } },
@@ -4382,4 +4382,100 @@ test('a build without sites and userspace forwarding leaves their pages out and 
   expect(reason).toBe(mobile ? 'Only the kernel forwards in this build: choose both the inbound and the outbound interface.' : '当前版本只由内核转发，入接口和出接口都要选定。');
   await expectNoPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('kernel-only.png'), fullPage: true });
+});
+
+test('the live throughput adds up every page of the statistics', async ({ page }, testInfo) => {
+  await installDashboardFixtures(page, testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN');
+  const speeds = [1, 2, 4, 8, 16].map((share, index) => ({ rule_id: index + 1, speed_in: share * 1000, speed_out: 0 }));
+  const pages = [];
+  await page.route('**/api/rules/stats**', (route) => {
+    const number = Number(new URL(route.request().url()).searchParams.get('page'));
+    pages.push(number);
+    return route.fulfill({ json: { page: number, page_size: 2, total: speeds.length, sort_asc: true, items: speeds.slice(2 * (number - 1), 2 * number) } });
+  });
+  await page.goto('/#rules');
+  const hero = page.locator('.kpi-hero');
+  const total = await page.evaluate(() => window.VeerApp.formatSpeed(31000));
+  await expect(hero).toContainText(total.split(' ')[0]);
+  expect(pages.slice(0, 3)).toEqual([1, 2, 3]);
+});
+
+test('lists say that they are loading or could not be read, never that they are empty', async ({ page }, testInfo) => {
+  const zh = !testInfo.project.name.startsWith('mobile');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await installDashboardFixtures(page, zh ? 'zh-CN' : 'en-US');
+  const lists = { rules: '/api/rules', sites: '/api/sites', ranges: '/api/ranges', 'managed-networks': '/api/managed-networks', 'egress-nats': '/api/egress-nats', 'ipv6-assignments': '/api/ipv6-assignments', devices: '/api/devices**', plugins: '/api/plugins' };
+  let answer = 'hold';
+  const held = [];
+  for (const path of Object.values(lists)) {
+    await page.route('**' + path, async (route) => {
+      if (answer === 'hold') await new Promise((resolve) => held.push(resolve));
+      if (answer === 'fail') return route.fulfill({ status: 503, json: { error: 'restarting' } });
+      return route.fulfill({ json: path === '/api/plugins' ? { plugins: [] } : path.startsWith('/api/devices') ? { enabled: true, devices: [] } : [] });
+    });
+  }
+  await page.goto('/');
+  await expect(page.locator('#app')).toBeVisible();
+  const hint = page.locator('#noRules');
+  await expect(hint.locator('.empty-title')).toHaveText(zh ? '正在加载…' : 'Loading…');
+  await expect(hint.getByRole('button')).toHaveCount(0);
+  await expect(page.locator('.kpi:not(.kpi-hero) .kpi-value').filter({ hasText: /0/ })).toHaveCount(0);
+
+  answer = 'fail';
+  held.splice(0).forEach((resolve) => resolve());
+  for (const tab of Object.keys(lists)) {
+    if (tab !== 'rules') await navigatePage(page, tab);
+    const empty = page.locator('#tab-' + tab + ' .empty-hint').filter({ hasText: zh ? '没有读取成功' : 'could not be read' }).first();
+    await expect(empty, tab).toBeVisible();
+    await expect(empty.getByRole('button', { name: zh ? '重试' : 'Retry' }), tab).toBeVisible();
+    await expect(empty.getByRole('button'), tab).toHaveCount(1);
+    await expect(page.locator('.kpi:not(.kpi-hero) .kpi-value:visible').filter({ hasText: /0/ }), tab).toHaveCount(0);
+  }
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('failed-list.png') });
+
+  answer = 'ok';
+  await navigatePage(page, 'rules');
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  if (await hint.getByRole('button', { name: zh ? '重试' : 'Retry' }).isVisible()) await hint.getByRole('button', { name: zh ? '重试' : 'Retry' }).click();
+  await expect(hint.locator('.empty-title')).toHaveText(zh ? '暂无转发规则' : 'No forwarding rules yet.');
+  await expect(hint.locator('.empty-retry')).toBeHidden();
+  await expect(page.locator('#emptyAddRuleBtn')).toBeVisible();
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 503|restarting/.test(entry)));
+});
+
+test('rows with IPv6 addresses, long remarks and long tags stay inside the list', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  const v6 = '2001:db8:3272:d8d0:be24:11ff:fe5a:9c31', remark = 'HTTPS admin page of the NAS at home, reachable from outside', tag = 'minecraft-server-'.repeat(5);
+  const common = { tag, enabled: true, transparent: false, status: 'running', effective_engine: 'kernel', effective_kernel_engine: 'tc' };
+  await page.route('**/api/rules', (route) => route.fulfill({ json: [
+    { ...common, id: 1, in_interface: 'enp3s0f1', in_ip: v6, in_port: 10000, out_interface: 'enp3s0f1', out_ip: v6, out_source_ip: v6, out_port: 65535, protocol: 'tcp+udp', remark },
+    { ...common, id: 2, in_interface: 'eth0', in_ip: '0.0.0.0', in_port: 80, out_interface: '', out_ip: '10.0.0.2', out_port: 80, protocol: 'tcp', remark: 'web', tag: 'prod' }] }));
+  await page.route('**/api/sites', (route) => route.fulfill({ json: [{ ...common, id: 1, domain: 'pve-node-03.lan.example.com', listen_ip: v6, listen_interface: 'enp3s0f1', backend_ip: v6, backend_http_port: 65535, backend_https_port: 65535, quic: true }] }));
+  await page.route('**/api/ranges', (route) => route.fulfill({ json: [{ ...common, id: 1, in_interface: 'enp3s0f1', in_ip: v6, start_port: 10000, end_port: 65535, out_interface: 'enp3s0f1', out_ip: v6, out_start_port: 10000, protocol: 'tcp+udp', remark }] }));
+  const widths = testInfo.project.name.startsWith('mobile') ? [320, 375, 430] : [700, 1024, 1280, 1366, 1440, 1920];
+  for (const [tab, table] of [['rules', 'rulesTable'], ['sites', 'sitesTable'], ['ranges', 'rangesTable']]) {
+    await navigatePage(page, tab);
+    await page.evaluate(() => window.VeerApp.refreshActiveTab());
+    await expect(page.locator('#' + table + ' .tag-badge').first()).toBeVisible();
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      const row = await page.locator('#' + table).evaluate((table) => {
+        const box = (el) => el.getBoundingClientRect();
+        const tr = table.querySelector('tbody tr'), name = tr.querySelector('.resource-name');
+        const inner = name.querySelector('.resource-name-content strong'), badge = name.querySelector('.tag-badge'), route = tr.querySelector('.resource-route');
+        return { over: table.parentElement.scrollWidth - table.parentElement.clientWidth, remark: box(inner).width, past: box(badge).right - box(name).right,
+          route: Math.max(...[...route.querySelectorAll('.port-label')].map((el) => box(el).right)) - box(route).right, title: badge.title };
+      });
+      const where = tab + ' at ' + width;
+      expect(row.over, where + ' table scrolls sideways').toBeLessThanOrEqual(1);
+      expect(row.remark, where + ' remark is readable').toBeGreaterThanOrEqual(50);
+      expect(row.past, where + ' tag leaves its cell').toBeLessThanOrEqual(1);
+      expect(row.route, where + ' route leaves its cell').toBeLessThanOrEqual(1);
+      expect(row.title).toBe(tag);
+      await expectNoPageOverflow(page);
+    }
+    if (tab === 'rules') await page.screenshot({ path: testInfo.outputPath('ipv6-rows.png') });
+  }
 });

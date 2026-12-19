@@ -1892,3 +1892,41 @@ test('VPN cards are not rebuilt by the starting poll while nothing changes', asy
   await expect(card).not.toContainText(text('启动中', 'Starting'), { timeout: 10000 });
   expect(await edit.evaluate((el) => el.isConnected)).toBe(false);
 });
+
+// A page whose records cannot be read shows its defaults. Saving or applying those would
+// replace the stored configuration, so the panel refuses until a reload has read it.
+for (const id of ['qos', 'vtolocal', 'wan_core', 'router_wizard', 'multiwan', 'dns_core', 'lan_core']) {
+  test('The ' + id + ' page saves nothing while its configuration could not be read', async ({ page }, testInfo) => {
+    let failing = true;
+    const queries = new Set(bundledPluginEntry(id).actions.filter((action) => action.runtime_update === 'runtime_query').map((action) => action.id));
+    const { frame, panel, calls } = await openPlugin(page, testInfo, id, (call) => {
+      if (failing && (call.method === 'GET' || queries.has(call.name))) return { status: 503, json: { error: 'Veer is restarting' } };
+      return call.method === 'GET' && !call.key ? { records: [] } : call.method === 'GET' ? { status: 404, json: { error: 'record not found' } } : { ok: true, result: {} };
+    }, undefined, ['wan_core', 'lan_core'].filter((item) => item !== id));
+    const writes = () => calls.filter((call) => call.method !== 'GET' && !queries.has(call.name)).map((call) => call.method + ' ' + call.endpoint);
+    const notice = panel.locator('.plugin-page-notice');
+    await expect(notice).toBeVisible();
+    const save = /^(保存|应用|Save|Apply)/;
+    const buttons = [panel.locator('.plugin-header-actions button').filter({ hasText: save }), frame.locator('button').filter({ hasText: save })];
+    let clicked = 0;
+    for (const group of buttons) {
+      for (const button of await group.all()) {
+        if (!await button.isVisible() || await button.isDisabled()) continue;
+        await button.click({ timeout: 3000 });
+        clicked++;
+      }
+    }
+    expect(clicked, 'a save or apply button was tried').toBeGreaterThan(0);
+    await expect(page.locator('#toastStack')).toContainText(localeOf(testInfo) === 'zh-CN' ? '不能保存' : 'Nothing can be saved');
+    expect(writes()).toEqual([]);
+    await expectNoPageOverflow(page);
+    await page.screenshot({ path: testInfo.outputPath('not-loaded.png') });
+
+    failing = false;
+    await notice.getByRole('button').click();
+    await expect(notice).toBeHidden();
+    await expect(frame.locator('main')).toBeVisible();
+    expect(writes()).toEqual([]);
+    browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of (503|404)/.test(entry)));
+  });
+}

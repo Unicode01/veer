@@ -232,6 +232,16 @@ pub fn kernel_only_refusals(
     refusals
 }
 
+/// The longest remark and the longest tag or name the API stores. They are
+/// labels: the lists carry every one of them in each poll.
+pub const MAX_REMARK_CHARS: usize = 500;
+pub const MAX_LABEL_CHARS: usize = 100;
+
+/// Why a label is refused for its length, if it is.
+pub fn text_length_refusal(value: &str, max: usize) -> Option<String> {
+    (value.chars().count() > max).then(|| format!("must be at most {max} characters"))
+}
+
 /// [`kernel_only_refusals`] of a port range, which has no engine of its own:
 /// the first one, as the range validation words it ("" without one).
 pub fn kernel_only_range_refusal(pr: &PortRange, host_addrs: &HostInterfaceAddrs) -> String {
@@ -271,6 +281,14 @@ pub fn normalize_and_validate_rule(
         }
     } else if rule.id != 0 {
         issue(&mut issues, "id", "must be omitted when creating a rule");
+    }
+    // A plan's remark is the plugin's own text: its traffic does not stop for it.
+    if scope != "plugin" {
+        for (field, value, max) in [("remark", &rule.remark, MAX_REMARK_CHARS), ("tag", &rule.tag, MAX_LABEL_CHARS)] {
+            if let Some(message) = text_length_refusal(value, max) {
+                issue(&mut issues, field, &message);
+            }
+        }
     }
 
     let mut in_family = "";
@@ -368,6 +386,10 @@ pub fn normalize_and_validate_range(mut pr: PortRange, require_id: bool, known_i
 
     if require_id && pr.id == 0 {
         return (pr, "id is required".into());
+    }
+    let too_long = |field: &str, value: &str, max| text_length_refusal(value, max).map(|message| format!("{field} {message}"));
+    if let Some(message) = too_long("remark", &pr.remark, MAX_REMARK_CHARS).or_else(|| too_long("tag", &pr.tag, MAX_LABEL_CHARS)) {
+        return (pr, message);
     }
     if pr.in_ip.is_empty() || pr.start_port == 0 || pr.end_port == 0 || pr.out_ip.is_empty() {
         return (pr, "in_ip, start_port, end_port, out_ip are required".into());

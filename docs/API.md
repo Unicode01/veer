@@ -116,6 +116,8 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 - `field`: 出错字段
 - `message`: 原始错误信息
 
+文字长度有上限：`remark` 最多 500 个字符，规则、站点和端口范围的 `tag` 以及托管网络的 `name` 最多 100 个字符；超出时按上面的格式返回错误，不会截断。已经保存的更长内容照常生效，下次修改那一条时需要先缩短。
+
 需要注意：
 
 - `401` 和部分 `405` 仍可能是纯文本响应
@@ -1898,7 +1900,7 @@ perf report
 查询参数：
 
 - `page`
-- `page_size`
+- `page_size`（默认 20，最大 `5000`，超出按最大值；10.2、10.3 相同）
 - `sort_key`
 - `sort_asc`
 

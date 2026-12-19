@@ -747,10 +747,12 @@
   app.loadIPv6Assignments = async function loadIPv6Assignments() {
     try {
       app.state.ipv6Assignments.data = await app.apiCall('GET', '/api/ipv6-assignments');
+      app.noteListLoad(app.el.noIPv6Assignments);
       app.markDataFresh();
       app.renderIPv6AssignmentsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load ipv6 assignments:', e);
+      if (app.noteListLoad(app.el.noIPv6Assignments, e)) app.renderIPv6AssignmentsTable();
     }
   };
 

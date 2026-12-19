@@ -618,7 +618,7 @@
 {"profile":"core","name":"core rule stats bytes_out desc","method":"GET","target":"/api/rules/stats?page_size=3&sort_asc=false&sort_key=bytes_out","headers":[["Authorization","Bearer {{token}}"]]},
 {"profile":"core","name":"core rule stats page 2","method":"GET","target":"/api/rules/stats?page=2&page_size=2","headers":[["Authorization","Bearer {{token}}"]]},
 {"profile":"core","name":"core rule stats clamped","method":"GET","target":"/api/rules/stats?page=99&page_size=4","headers":[["Authorization","Bearer {{token}}"]]},
-{"profile":"core","name":"core rule stats max size","method":"GET","target":"/api/rules/stats?page_size=600&sort_asc=0","headers":[["Authorization","Bearer {{token}}"]]},
+{"profile":"core","name":"core rule stats max size","method":"GET","target":"/api/rules/stats?page_size=6000&sort_asc=0","headers":[["Authorization","Bearer {{token}}"]]},
 {"profile":"core","name":"core rule stats bad page","method":"GET","target":"/api/rules/stats?page=0","headers":[["Authorization","Bearer {{token}}"]]},
 {"profile":"core","name":"core rule stats bad size","method":"GET","target":"/api/rules/stats?page_size=-1","headers":[["Authorization","Bearer {{token}}"]]},
 {"profile":"core","name":"core rule stats bad sort key","method":"GET","target":"/api/rules/stats?sort_key=range_id","headers":[["Authorization","Bearer {{token}}"]]},

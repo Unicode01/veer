@@ -1090,10 +1090,12 @@
   app.loadManagedNetworkReservationCandidates = async function loadManagedNetworkReservationCandidates() {
     try {
       app.state.managedNetworkReservationCandidates.data = await app.apiCall('GET', '/api/managed-network-reservation-candidates');
+      app.noteListLoad(app.el.noManagedNetworkReservationCandidates);
       normalizeManagedNetworkReservationCandidateSelections(app.state.managedNetworkReservationCandidates.data);
       app.renderManagedNetworkReservationCandidatesTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load managed network reservation candidates:', e);
+      if (app.noteListLoad(app.el.noManagedNetworkReservationCandidates, e)) app.renderManagedNetworkReservationCandidatesTable();
     }
   };
 
@@ -1744,6 +1746,7 @@
       : Promise.resolve();
     try {
       app.state.managedNetworks.data = await app.apiCall('GET', '/api/managed-networks');
+      app.noteListLoad(app.el.noManagedNetworks);
       app.markDataFresh();
       if (typeof app.refreshManagedNetworkReservationNetworkOptions === 'function') {
         app.refreshManagedNetworkReservationNetworkOptions();
@@ -1758,6 +1761,7 @@
       await runtimeStatusPromise;
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load managed networks:', e);
+      if (app.noteListLoad(app.el.noManagedNetworks, e)) app.renderManagedNetworksTable();
     }
   };
 
@@ -2128,9 +2132,11 @@
   app.loadManagedNetworkReservations = async function loadManagedNetworkReservations() {
     try {
       app.state.managedNetworkReservations.data = await app.apiCall('GET', '/api/managed-network-reservations');
+      app.noteListLoad(app.el.noManagedNetworkReservations);
       app.renderManagedNetworkReservationsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load managed network reservations:', e);
+      if (app.noteListLoad(app.el.noManagedNetworkReservations, e)) app.renderManagedNetworkReservationsTable();
     }
   };
 

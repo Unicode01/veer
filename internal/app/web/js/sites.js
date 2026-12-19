@@ -275,11 +275,13 @@
     if (!app.hasPart('sites')) return;
     try {
       app.state.sites.data = await app.apiCall('GET', '/api/sites');
+      app.noteListLoad(app.el.noSites);
       app.markDataFresh();
       app.renderSitesTable();
       if (typeof app.renderSiteStatsTable === 'function') app.renderSiteStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load sites:', e);
+      if (app.noteListLoad(app.el.noSites, e)) app.renderSitesTable();
     }
   };
 

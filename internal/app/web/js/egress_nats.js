@@ -700,10 +700,12 @@
   app.loadEgressNATs = async function loadEgressNATs() {
     try {
       app.state.egressNATs.data = await app.apiCall('GET', '/api/egress-nats');
+      app.noteListLoad(app.el.noEgressNATs);
       app.markDataFresh();
       app.renderEgressNATsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load egress nats:', e);
+      if (app.noteListLoad(app.el.noEgressNATs, e)) app.renderEgressNATsTable();
     }
   };
 

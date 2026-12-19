@@ -290,7 +290,7 @@
     }
     const none = app.t('common.dash');
     box.replaceChildren(
-      kpi(app.t('devices.kpi.online'), online.toLocaleString() + ' / ' + list.length.toLocaleString()),
+      kpi(app.t('devices.kpi.online'), app.listUnread(app.el.noDevices) ? none : online.toLocaleString() + ' / ' + list.length.toLocaleString()),
       kpi(app.t('devices.kpi.upload'), up == null ? none : app.formatSpeed(up)),
       kpi(app.t('devices.kpi.download'), down == null ? none : app.formatSpeed(down)),
       kpi(app.t('devices.kpi.connections'), connections == null ? none : connections.toLocaleString())
@@ -431,6 +431,7 @@
       // A late answer to an older request: keep the newer list.
       if (at && st.rates.at && at < st.rates.at) return;
       st.data = Array.isArray(list && list.devices) ? list.devices : [];
+      app.noteListLoad(app.el.noDevices);
       st.enabled = !!(list && list.enabled);
       st.cleanup = list && list.cleanup && typeof list.cleanup === 'object' ? list.cleanup : null;
       st.rates = app.nextDeviceRates(st.rates, list);
@@ -439,6 +440,7 @@
       app.renderDevicesTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load devices:', e);
+      if (app.noteListLoad(app.el.noDevices, e)) app.renderDevicesTable();
     }
   };
 

@@ -222,7 +222,7 @@
                     <div class="form-row">
                         <div class="form-group" style="flex:2">
                             <label data-i18n="form.remark">Remark</label>
-                            <input type="text" id="ruleRemark" data-i18n-placeholder="rule.form.remark.placeholder" placeholder="Optional, e.g. Web server forwarding" spellcheck="false">
+                            <input type="text" id="ruleRemark" maxlength="500" data-i18n-placeholder="rule.form.remark.placeholder" placeholder="Optional, e.g. Web server forwarding" spellcheck="false">
                         </div>
                         <div class="form-group">
                             <label data-i18n="form.tag">Tag</label>
@@ -335,9 +335,9 @@
                     </table>
                 </div>
                 <div id="rulesPagination" class="table-pagination" hidden></div>
-                <div id="noRules" class="empty-hint">
-                    <p class="empty-title" data-i18n="rule.list.empty">No forwarding rules yet.</p>
-                    <button type="button" id="emptyAddRuleBtn" class="mini-btn" data-i18n="empty.action.rule">Create First Rule</button>
+                <div id="noRules" class="empty-hint" data-load="loadRules">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddRuleBtn" class="mini-btn" hidden data-i18n="empty.action.rule">Create First Rule</button>
                 </div>
             </section>
         </div>
@@ -444,9 +444,9 @@
                     </table>
                 </div>
                 <div id="sitesPagination" class="table-pagination" hidden></div>
-                <div id="noSites" class="empty-hint">
-                    <p class="empty-title" data-i18n="site.list.empty">No sites yet.</p>
-                    <button type="button" id="emptyAddSiteBtn" class="mini-btn" data-i18n="empty.action.site">Create First Site</button>
+                <div id="noSites" class="empty-hint" data-load="loadSites">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddSiteBtn" class="mini-btn" hidden data-i18n="empty.action.site">Create First Site</button>
                 </div>
             </section>
         </div>
@@ -460,7 +460,7 @@
                     <div class="form-row">
                         <div class="form-group" style="flex:2">
                             <label data-i18n="form.remark">Remark</label>
-                            <input type="text" id="rangeRemark" data-i18n-placeholder="range.form.remark.placeholder" placeholder="Optional, e.g. game server ports" spellcheck="false">
+                            <input type="text" id="rangeRemark" maxlength="500" data-i18n-placeholder="range.form.remark.placeholder" placeholder="Optional, e.g. game server ports" spellcheck="false">
                         </div>
                         <div class="form-group">
                             <label data-i18n="form.tag">Tag</label>
@@ -568,9 +568,9 @@
                     </table>
                 </div>
                 <div id="rangesPagination" class="table-pagination" hidden></div>
-                <div id="noRanges" class="empty-hint">
-                    <p class="empty-title" data-i18n="range.list.empty">No range mappings yet.</p>
-                    <button type="button" id="emptyAddRangeBtn" class="mini-btn" data-i18n="empty.action.range">Create First Mapping</button>
+                <div id="noRanges" class="empty-hint" data-load="loadRanges">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddRangeBtn" class="mini-btn" hidden data-i18n="empty.action.range">Create First Mapping</button>
                 </div>
             </section>
         </div>
@@ -584,11 +584,11 @@
                     <div class="form-row">
                         <div class="form-group" style="flex:1.5">
                             <label data-i18n="managedNetwork.form.name">Name</label>
-                            <input type="text" id="managedNetworkName" data-i18n-placeholder="managedNetwork.form.name.placeholder" placeholder="vm100-lan" spellcheck="false" autocapitalize="off" autocomplete="off" required>
+                            <input type="text" id="managedNetworkName" maxlength="100" data-i18n-placeholder="managedNetwork.form.name.placeholder" placeholder="vm100-lan" spellcheck="false" autocapitalize="off" autocomplete="off" required>
                         </div>
                         <div class="form-group" style="flex:2">
                             <label data-i18n="form.remark">Remark</label>
-                            <input type="text" id="managedNetworkRemark" data-i18n-placeholder="managedNetwork.form.remark.placeholder" placeholder="Optional, e.g. VM 100 private LAN" spellcheck="false" autocapitalize="off" autocomplete="off">
+                            <input type="text" id="managedNetworkRemark" maxlength="500" data-i18n-placeholder="managedNetwork.form.remark.placeholder" placeholder="Optional, e.g. VM 100 private LAN" spellcheck="false" autocapitalize="off" autocomplete="off">
                         </div>
                     </div>
                       <div class="form-row">
@@ -740,9 +740,9 @@
                     </table>
                 </div>
                 <div id="managedNetworksPagination" class="table-pagination" hidden></div>
-                <div id="noManagedNetworks" class="empty-hint">
-                    <p class="empty-title" data-i18n="managedNetwork.list.empty">No managed networks yet.</p>
-                    <button type="button" id="emptyAddManagedNetworkBtn" class="mini-btn" data-i18n="empty.action.managedNetwork">Create First Managed Network</button>
+                <div id="noManagedNetworks" class="empty-hint" data-load="loadManagedNetworks">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddManagedNetworkBtn" class="mini-btn" hidden data-i18n="empty.action.managedNetwork">Create First Managed Network</button>
                 </div>
             </section>
 
@@ -770,7 +770,7 @@
                     <div class="form-row">
                         <div class="form-group" style="flex:2">
                             <label data-i18n="form.remark">Remark</label>
-                            <input type="text" id="managedNetworkReservationRemark" data-i18n-placeholder="managedNetworkReservation.form.remark.placeholder" placeholder="Optional, e.g. VM 100 LAN" spellcheck="false" autocapitalize="off" autocomplete="off">
+                            <input type="text" id="managedNetworkReservationRemark" maxlength="500" data-i18n-placeholder="managedNetworkReservation.form.remark.placeholder" placeholder="Optional, e.g. VM 100 LAN" spellcheck="false" autocapitalize="off" autocomplete="off">
                         </div>
                         <div class="form-group form-actions">
                             <button type="submit" id="managedNetworkReservationSubmitBtn" data-i18n="managedNetworkReservation.form.submit.add">Add Fixed Lease</button>
@@ -808,8 +808,8 @@
                     </table>
                 </div>
                 <div id="managedNetworkReservationCandidatesPagination" class="table-pagination" hidden></div>
-                <div id="noManagedNetworkReservationCandidates" class="empty-hint">
-                    <p class="empty-title" data-i18n="managedNetworkCandidate.list.empty">No guest MAC candidates discovered yet.</p>
+                <div id="noManagedNetworkReservationCandidates" class="empty-hint" data-load="loadManagedNetworkReservationCandidates">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
                 </div>
             </section>
 
@@ -839,9 +839,9 @@
                     </table>
                 </div>
                 <div id="managedNetworkReservationsPagination" class="table-pagination" hidden></div>
-                <div id="noManagedNetworkReservations" class="empty-hint">
-                    <p class="empty-title" data-i18n="managedNetworkReservation.list.empty">No fixed DHCPv4 leases yet.</p>
-                    <button type="button" id="emptyAddManagedNetworkReservationBtn" class="mini-btn" data-i18n="empty.action.managedNetworkReservation">Create First Fixed Lease</button>
+                <div id="noManagedNetworkReservations" class="empty-hint" data-load="loadManagedNetworkReservations">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddManagedNetworkReservationBtn" class="mini-btn" hidden data-i18n="empty.action.managedNetworkReservation">Create First Fixed Lease</button>
                 </div>
             </section>
         </div>
@@ -945,9 +945,9 @@
                     </table>
                 </div>
                 <div id="egressNATsPagination" class="table-pagination" hidden></div>
-                <div id="noEgressNATs" class="empty-hint">
-                    <p class="empty-title" data-i18n="egressNAT.list.empty">No egress NAT takeover rules yet.</p>
-                    <button type="button" id="emptyAddEgressNATBtn" class="mini-btn" data-i18n="empty.action.egressNAT">Create First Takeover</button>
+                <div id="noEgressNATs" class="empty-hint" data-load="loadEgressNATs">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddEgressNATBtn" class="mini-btn" hidden data-i18n="empty.action.egressNAT">Create First Takeover</button>
                 </div>
             </section>
         </div>
@@ -961,7 +961,7 @@
                     <div class="form-row">
                         <div class="form-group" style="flex:2">
                             <label data-i18n="form.remark">Remark</label>
-                            <input type="text" id="ipv6AssignmentRemark" data-i18n-placeholder="ipv6.form.remark.placeholder" placeholder="Optional, e.g. VM 100 delegated IPv6" spellcheck="false" autocapitalize="off" autocomplete="off">
+                            <input type="text" id="ipv6AssignmentRemark" maxlength="500" data-i18n-placeholder="ipv6.form.remark.placeholder" placeholder="Optional, e.g. VM 100 delegated IPv6" spellcheck="false" autocapitalize="off" autocomplete="off">
                         </div>
                         <div class="form-group">
                             <label data-i18n="ipv6.form.parentInterface">Parent Interface</label>
@@ -1026,9 +1026,9 @@
                     </table>
                 </div>
                 <div id="ipv6AssignmentsPagination" class="table-pagination" hidden></div>
-                <div id="noIPv6Assignments" class="empty-hint">
-                    <p class="empty-title" data-i18n="ipv6.list.empty">No IPv6 assignments yet.</p>
-                    <button type="button" id="emptyAddIPv6AssignmentBtn" class="mini-btn" data-i18n="empty.action.ipv6Assignment">Create First Assignment</button>
+                <div id="noIPv6Assignments" class="empty-hint" data-load="loadIPv6Assignments">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyAddIPv6AssignmentBtn" class="mini-btn" hidden data-i18n="empty.action.ipv6Assignment">Create First Assignment</button>
                 </div>
             </section>
         </div>
@@ -1081,7 +1081,7 @@
                     </table>
                 </div>
                 <div id="pluginsPagination" class="table-pagination" hidden></div>
-                <p id="noPlugins" class="empty-hint" data-i18n="plugins.empty">No plugins matched.</p>
+                <div id="noPlugins" class="empty-hint" data-load="loadPlugins"><p class="empty-title" data-i18n="common.loading">Loading...</p></div>
             </section>
         </div>
 
@@ -1120,8 +1120,8 @@
                     </table>
                 </div>
                 <div id="devicesPagination" class="table-pagination" hidden></div>
-                <div id="noDevices" class="empty-hint">
-                    <p class="empty-title" data-i18n="devices.list.empty">No devices yet.</p>
+                <div id="noDevices" class="empty-hint" data-load="loadDevices">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
                 </div>
             </section>
         </div>
@@ -1297,9 +1297,9 @@
                     </table>
                 </div>
                 <div id="workersPagination" class="table-pagination" hidden></div>
-                <div id="noWorkers" class="empty-hint">
-                    <p class="empty-title" data-i18n="workers.empty">No workers yet.</p>
-                    <button type="button" id="emptyRefreshWorkersBtn" class="mini-btn" data-i18n="workers.refresh">Refresh Workers</button>
+                <div id="noWorkers" class="empty-hint" data-load="loadWorkers">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                    <button type="button" id="emptyRefreshWorkersBtn" class="mini-btn" hidden data-i18n="workers.refresh">Refresh Workers</button>
                 </div>
             </section>
         </div>

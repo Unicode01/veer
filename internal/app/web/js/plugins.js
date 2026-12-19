@@ -3035,6 +3035,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const header = iframe.closest && iframe.closest('.plugin-page-tab-content');
     const actions = header && header.querySelector && header.querySelector('.plugin-header-actions');
     if (actions) actions.replaceChildren();
+    updatePluginPageNotice(iframe, null);
     securePluginFrame(iframe);
     iframe.style.height = '';
     if (iframe.dataset) {
@@ -3237,7 +3238,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   function pluginFrameRPCState(frame) {
     let state = pluginFrameRPCStates.get(frame);
     if (!state) {
-      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [] };
+      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [], reads: new Map() };
       pluginFrameRPCStates.set(frame, state);
     }
     return state;
@@ -3278,6 +3279,47 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       state.pendingBytes = Math.max(0, state.pendingBytes - bytes);
       state.ids.delete(data.id);
     };
+  }
+
+  // A page fills its form from its own records. Until the first read of a
+  // resource has an answer the form shows defaults, and saving those would
+  // replace what is stored, so the panel refuses the write whatever the page
+  // does. An answer of "no such record" counts as read.
+  function pluginFrameReadResource(data) {
+    if (data.op !== 'data.list' && data.op !== 'data.get') return '';
+    return String(data.payload && data.payload.resource || '');
+  }
+
+  function pluginFrameReadAnswered(error) {
+    const status = Number(error && error.status) || 0;
+    return status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status);
+  }
+
+  function notePluginFrameRead(frame, state, resource, result) {
+    if (!resource || state.reads.get(resource) === 'loaded') return;
+    state.reads.set(resource, result);
+    // A reply to a page that was reloaded meanwhile says nothing about the new one.
+    if (pluginFrameRPCStates.get(frame) === state) updatePluginPageNotice(frame, state);
+  }
+
+  function updatePluginPageNotice(frame, state) {
+    const panel = frame && typeof frame.closest === 'function' ? frame.closest('.plugin-page-tab-content') : null;
+    const notice = panel && typeof panel.querySelector === 'function' ? panel.querySelector('.plugin-page-notice') : null;
+    if (notice) notice.hidden = !(state && Array.from(state.reads.values()).includes('failed'));
+  }
+
+  function requirePluginFrameReads(pluginId, state, data) {
+    const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
+    let reads = [];
+    if (data.op === 'data.create' || data.op === 'data.update' || data.op === 'data.delete') {
+      reads = [state.reads.get(String(payload.resource || ''))];
+    } else if (data.op === 'action') {
+      const plugin = pluginUIByID(pluginId);
+      const action = (Array.isArray(plugin && plugin.actions) ? plugin.actions : []).find((item) => item && item.id === payload.action);
+      if (action && action.runtime_update !== 'runtime_query') reads = Array.from(state.reads.values());
+    }
+    if (reads.includes('failed')) throw pluginRPCFailure(app.t('plugins.page.notLoaded'), 409, 'plugin_ui_not_loaded');
+    if (reads.includes('pending')) throw pluginRPCFailure(app.t('plugins.page.stillLoading'), 409, 'plugin_ui_not_loaded');
   }
 
   function normalizePluginUIAssetPath(value) {
@@ -3736,8 +3778,12 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (typeof data.id !== 'string' || data.id.length < 1 || data.id.length > 128) return;
     if (typeof data.op !== 'string' || data.op.length < 1 || data.op.length > 64) return;
     let release;
+    const state = pluginFrameRPCState(frame);
+    const read = pluginFrameReadResource(data);
     try {
       release = admitPluginFrameRPC(frame, data);
+      requirePluginFrameReads(pluginId, state, data);
+      if (read && !state.reads.has(read)) state.reads.set(read, 'pending');
       let lastProgress = 0;
       const progress = (loaded, total) => {
         const now = Date.now();
@@ -3750,8 +3796,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         }
       };
       const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress);
+      notePluginFrameRead(frame, state, read, 'loaded');
       postPluginRPCResult(event.source, pluginId, data.id, true, result, '');
     } catch (e) {
+      notePluginFrameRead(frame, state, read, pluginFrameReadAnswered(e) ? 'loaded' : 'failed');
       postPluginRPCResult(event.source, pluginId, data.id, false, null, e.message || String(e), e.payload || null, e.status || 0);
     } finally {
       if (release) release();
@@ -3815,6 +3863,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
             dataset: { pluginTab: page.tabID }
           })
         ]
+      }),
+      app.createNode('div', {
+        className: 'plugin-page-notice',
+        attrs: { role: 'alert', hidden: '' },
+        children: [
+          app.createNode('span', { text: app.t('plugins.page.notLoaded') }),
+          app.createNode('button', {
+            className: 'mini-btn btn-reload-plugin-page',
+            text: app.t('plugins.page.reload'),
+            dataset: { pluginTab: page.tabID }
+          })
+        ]
       })
     ];
     children.push(app.createNode('iframe', {
@@ -3848,14 +3908,12 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 
   function setPluginPageLoadingState(tabID, loading) {
     const selector = '.btn-reload-plugin-page[data-plugin-tab="' + String(tabID || '').replace(/"/g, '\\"') + '"]';
-    let button = null;
-    const panel = typeof document.getElementById === 'function' ? document.getElementById('tab-' + tabID) : null;
-    if (panel && typeof panel.querySelector === 'function') button = panel.querySelector(selector);
-    if (!button && typeof document.querySelector === 'function') button = document.querySelector(selector);
-    if (!button) return;
-    button.disabled = !!loading;
-    if (button.classList && typeof button.classList.toggle === 'function') button.classList.toggle('is-busy', !!loading);
-    button.setAttribute('aria-busy', loading ? 'true' : 'false');
+    if (typeof document.querySelectorAll !== 'function') return;
+    Array.from(document.querySelectorAll(selector)).forEach((button) => {
+      button.disabled = !!loading;
+      if (button.classList && typeof button.classList.toggle === 'function') button.classList.toggle('is-busy', !!loading);
+      button.setAttribute('aria-busy', loading ? 'true' : 'false');
+    });
   }
 
   function pluginTabShown(tabID) {
@@ -4497,6 +4555,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const resp = await app.apiCall('GET', '/api/plugins');
       app.state.plugins.catalog = resp || {};
       app.state.plugins.data = Array.isArray(resp && resp.plugins) ? resp.plugins : [];
+      app.noteListLoad(app.el.noPlugins);
       renderPluginPageTabs();
       app.renderPluginsTable();
       if (opts.notify) app.notify('success', app.t('toast.refreshed', { item: app.t('plugins.title') }));
@@ -4504,6 +4563,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     } catch (e) {
       if (e.message !== 'unauthorized') {
         console.error('load plugins:', e);
+        if (app.noteListLoad(app.el.noPlugins, e)) app.renderPluginsTable();
         if (opts.notify) app.notify('error', app.t('errors.actionFailed', {
           action: app.t('plugins.refresh'),
           message: app.translateValidationMessage(e.message)

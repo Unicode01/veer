@@ -24,6 +24,9 @@ pub fn normalize_and_validate_site(mut site: Site, require_id: bool, known_iface
     if site.domain.is_empty() || site.backend_ip.is_empty() {
         return (site, "domain and backend_ip are required".into());
     }
+    if let Some(message) = text_length_refusal(&site.tag, MAX_LABEL_CHARS) {
+        return (site, format!("tag {message}"));
+    }
     match normalize_shared_site_domain(&site.domain) {
         Err(err) => return (site, error_text(&err)),
         Ok(domain) => site.domain = domain,

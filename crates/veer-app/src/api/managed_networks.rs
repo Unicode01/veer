@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::write_json;
 use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
-use crate::api_validation::{has_validation_message, single_validation_issue};
+use crate::api_validation::{has_validation_message, single_validation_issue, text_length_refusal, MAX_LABEL_CHARS, MAX_REMARK_CHARS};
 use crate::config::go_trim_space;
 use crate::db::{
     db_add_managed_network, db_delete_managed_network, db_get_enabled_egress_nats, db_get_enabled_ipv6_assignments, db_get_managed_network,
@@ -181,6 +181,11 @@ pub fn validate_managed_network_bridge_host_state(item: &ManagedNetwork) -> Resu
 fn validate_managed_network_fields(item: &ManagedNetwork, scope: &str, id: i64) -> Result<Vec<RuleValidationIssue>> {
     if item.name.is_empty() {
         return Ok(single_validation_issue(scope, id, "name", "is required"));
+    }
+    for (field, value, max) in [("name", &item.name, MAX_LABEL_CHARS), ("remark", &item.remark, MAX_REMARK_CHARS)] {
+        if let Some(message) = text_length_refusal(value, max) {
+            return Ok(single_validation_issue(scope, id, field, &message));
+        }
     }
     if item.bridge.is_empty() {
         return Ok(single_validation_issue(scope, id, "bridge", "is required"));

@@ -758,7 +758,7 @@
           setStatus('status.saved');
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
-          if (e && e.status && e.status !== 404) {
+          if (!e || e.status !== 404) {
             setStatus('status.failed');
             if (!options.silent) notifyError(e);
             throw e;

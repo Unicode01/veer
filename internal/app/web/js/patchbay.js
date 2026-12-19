@@ -70,10 +70,12 @@
   }
 
   function routeNode(cfg, item) {
-    const parts = routeParts(cfg, item);
+    const labels = routeParts(cfg, item).map(portLabel);
+    // Two IPv6 addresses do not fit one line beside the other columns: the route breaks between its labels.
+    const wide = labels.reduce((length, label) => length + label.textContent.length, 0) > 64;
     return node('div', {
-      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : ''),
-      children: [portLabel(parts[0]), node('span', { className: 'patch-cable', attrs: { 'aria-hidden': 'true' } }), portLabel(parts[1])]
+      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : '') + (wide ? ' is-wide' : ''),
+      children: [labels[0], node('span', { className: 'patch-cable', attrs: { 'aria-hidden': 'true' } }), labels[1]]
     });
   }
 
@@ -96,11 +98,17 @@
     store.busy = true;
     store.at = Date.now();
     try {
-      const query = cfg.state === 'sites' ? '' : '?page=1&page_size=500';
-      const response = await app.authFetch(cfg.stats + query, { cache: 'no-store' }, { background: true });
-      if (!response.ok) return;
-      const payload = await response.json();
-      const items = Array.isArray(payload) ? payload : (payload && payload.items) || [];
+      // Every row counts in the total: the pages are read to the end.
+      const items = [];
+      for (let page = 1, total = 1; items.length < total; page++) {
+        const query = cfg.state === 'sites' ? '' : '?page=' + page + '&page_size=5000';
+        const response = await app.authFetch(cfg.stats + query, { cache: 'no-store' }, { background: true });
+        if (!response.ok) return;
+        const payload = await response.json();
+        const part = Array.isArray(payload) ? payload : (payload && payload.items) || [];
+        items.push(...part);
+        total = part.length && !Array.isArray(payload) ? Number(payload.total) || 0 : 0;
+      }
       const seen = new Set();
       let totalIn = 0;
       let totalOut = 0;
@@ -196,8 +204,13 @@
     return box;
   }
 
+  const emptyHints = { rules: 'noRules', sites: 'noSites', ranges: 'noRanges', managedNetworks: 'noManagedNetworks', egressNATs: 'noEgressNATs', ipv6Assignments: 'noIPv6Assignments' };
+  function unread(state) { return app.listUnread(app.$(emptyHints[state])); }
+
   function renderKPIs(cfg) {
     const rows = app.state[cfg.state].data || [];
+    // No figure before the list was read: a zero would say the rules are gone.
+    const figure = (value) => unread(cfg.state) ? '—' : value.toLocaleString();
     const count = (key) => rows.filter((item) => tone(item) === key).length;
     const live = count('live');
     const attention = count('attention');
@@ -211,11 +224,11 @@
         chart: sparkline(store.total, { width: 160, height: 32, live: store.in + store.out > 0 })
       }));
     } else {
-      items.push(kpiNode(text('patchbay.status.total'), rows.length.toLocaleString()));
+      items.push(kpiNode(text('patchbay.status.total'), figure(rows.length)));
     }
-    items.push(kpiNode(text('patchbay.kpi.liveOf'), live.toLocaleString() + ' / ' + rows.length.toLocaleString()));
-    items.push(kpiNode(text('patchbay.kpi.attention'), attention.toLocaleString(), { className: attention ? 'kpi-alert' : '' }));
-    items.push(kpiNode(text('patchbay.kpi.paused'), paused.toLocaleString()));
+    items.push(kpiNode(text('patchbay.kpi.liveOf'), unread(cfg.state) ? '—' : figure(live) + ' / ' + figure(rows.length)));
+    items.push(kpiNode(text('patchbay.kpi.attention'), figure(attention), { className: attention ? 'kpi-alert' : '' }));
+    items.push(kpiNode(text('patchbay.kpi.paused'), figure(paused)));
     shell.kpis.replaceChildren(...items);
   }
 
@@ -442,8 +455,8 @@
   // The sidebar badge: a resource's rows, the plugins, and the devices the
   // router knows (devices.js keeps their count).
   function navCount(id, resource) {
-    if (resource) return (app.state[resource.state].data || []).length;
-    if (id === 'plugins') return (app.state.plugins.data || []).length;
+    if (resource) return unread(resource.state) ? null : (app.state[resource.state].data || []).length;
+    if (id === 'plugins') return app.listUnread(app.el.noPlugins) ? null : (app.state.plugins.data || []).length;
     if (id === 'devices') {
       const devices = app.state.devices;
       return devices && Number.isFinite(devices.count) ? devices.count : null;
@@ -845,7 +858,7 @@
     const rows = state.data || [];
     chips.replaceChildren(...['all', 'live', 'attention', 'off'].map((key) => {
       const count = key === 'all' ? rows.length : rows.filter((item) => tone(item) === key).length;
-      const button = node('button', { className: 'status-chip', attrs: { type: 'button', 'aria-pressed': String((state.statusFilter || 'all') === key) }, children: [node('span', { text: text('patchbay.status.' + key) }), node('span', { className: 'mono', text: String(count) })] });
+      const button = node('button', { className: 'status-chip', attrs: { type: 'button', 'aria-pressed': String((state.statusFilter || 'all') === key) }, children: [node('span', { text: text('patchbay.status.' + key) }), node('span', { className: 'mono', text: unread(cfg.state) ? '—' : String(count) })] });
       button.addEventListener('click', () => { state.statusFilter = key; state.page = 1; app[cfg.render](); });
       return button;
     }));

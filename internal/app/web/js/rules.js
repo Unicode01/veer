@@ -419,6 +419,8 @@
       'must be a specific non-loopback IPv4 address': app.t('validation.sourceIPSpecific'),
       'must be omitted when transparent mode is enabled': app.t('validation.sourceIPTransparent'),
       'must be between 1 and 65535': app.t('validation.portRange'),
+      'must be at most 100 characters': app.t('validation.textTooLong', { max: 100 }),
+      'must be at most 500 characters': app.t('validation.textTooLong', { max: 500 }),
       'must be tcp, udp, or tcp+udp': app.t('validation.protocol'),
       'must include one or more of tcp, udp, icmp': app.t('validation.egressNATProtocol'),
       'must be symmetric or full_cone': app.t('validation.egressNATNatType'),
@@ -699,12 +701,14 @@
   app.loadRules = async function loadRules() {
     try {
       app.state.rules.data = await app.apiCall('GET', '/api/rules');
+      app.noteListLoad(app.el.noRules);
       app.pruneRuleSelection();
       app.markDataFresh();
       app.renderRulesTable();
       if (typeof app.renderRuleStatsTable === 'function') app.renderRuleStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load rules:', e);
+      if (app.noteListLoad(app.el.noRules, e)) app.renderRulesTable();
     }
   };
 

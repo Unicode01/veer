@@ -314,11 +314,13 @@
   app.loadRanges = async function loadRanges() {
     try {
       app.state.ranges.data = await app.apiCall('GET', '/api/ranges');
+      app.noteListLoad(app.el.noRanges);
       app.markDataFresh();
       app.renderRangesTable();
       if (typeof app.renderRangeStatsTable === 'function') app.renderRangeStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load ranges:', e);
+      if (app.noteListLoad(app.el.noRanges, e)) app.renderRangesTable();
     }
   };
 

@@ -354,6 +354,7 @@
       const resp = await app.apiCall('GET', '/api/workers');
       app.state.workers.masterHash = resp.binary_hash || '';
       app.state.workers.data = resp.workers || [];
+      app.noteListLoad(app.el.noWorkers);
       app.markDataFresh();
 
       if (app.el.masterVersion) {
@@ -367,6 +368,7 @@
     } catch (e) {
       if (e.message !== 'unauthorized') {
         console.error('load workers:', e);
+        if (app.noteListLoad(app.el.noWorkers, e)) app.renderWorkersTable();
         if (opts.notify) app.notify('error', app.t('errors.actionFailed', {
           action: app.t('workers.refresh'),
           message: app.translateValidationMessage(e.message)

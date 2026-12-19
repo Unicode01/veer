@@ -25,7 +25,7 @@ use crate::model::{
 use crate::procmgr_stats::{current_conn_count_for_protocol_datagrams, current_conn_count_for_protocol_with_icmp};
 
 /// Go `maxStatsPageSize`.
-pub const MAX_STATS_PAGE_SIZE: i64 = 500;
+pub const MAX_STATS_PAGE_SIZE: i64 = 5000;
 
 /// Go `statsListQuery`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl Default for StatsListQuery {
 }
 
 /// Go `parseStatsListQuery`: page (default 1), page_size (default 20, at
-/// most 500), sort_key (one of `allowed`), sort_asc (default true).
+/// most 5000), sort_key (one of `allowed`), sort_asc (default true).
 pub fn parse_stats_list_query(r: &Request, allowed_sort_keys: &[&str]) -> Result<StatsListQuery, String> {
     let mut query = StatsListQuery::default();
     let values = r.query();

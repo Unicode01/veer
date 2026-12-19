@@ -394,7 +394,7 @@ fn handle_list_range_stats_rejects_invalid_query_and_sorts_by_current_conns() {
         assert_eq!((w.code(), w.body_string()), (400, format!("{{\"error\":\"{message}\"}}\n")), "{query}");
     }
     let w = get(handle_list_range_stats, "/api/ranges/stats?page_size=9999", &db.db, &p);
-    assert_eq!(w.body_string(), "{\"page\":1,\"page_size\":500,\"total\":0,\"sort_asc\":true,\"items\":[]}\n");
+    assert_eq!(w.body_string(), "{\"page\":1,\"page_size\":5000,\"total\":0,\"sort_asc\":true,\"items\":[]}\n");
 
     let a = db_add_range(&db.db, &PortRange { remark: "tcp-range".into(), ..port_range("198.51.100.21", 12001, 12001, "203.0.113.21", 22001, "tcp") }).unwrap();
     let b = db_add_range(&db.db, &PortRange { remark: "icmp-range".into(), ..port_range("198.51.100.22", 12002, 12002, "203.0.113.22", 22002, "icmp") }).unwrap();

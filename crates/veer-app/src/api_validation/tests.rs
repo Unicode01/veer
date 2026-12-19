@@ -391,6 +391,29 @@ fn normalize_and_validate_rule_allows_userspace_ipv6_tcp() {
     }
 }
 
+// Labels travel in every poll of a list: characters count, not bytes, and a
+// plugin's plan keeps forwarding whatever it wrote into its remark.
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn labels_have_a_longest_length() {
+    let (known, host) = no_host();
+    let labelled = |remark: usize, tag: usize| Rule { remark: "长".repeat(remark), tag: "标".repeat(tag), ..rule("0.0.0.0", 8080, "192.0.2.10", 80, "tcp") };
+    let check = |remark, tag, scope: &str| normalize_and_validate_rule(labelled(remark, tag), scope, 1, false, &known, &host).1;
+    assert!(check(MAX_REMARK_CHARS, MAX_LABEL_CHARS, "create").is_empty());
+    let issues = check(MAX_REMARK_CHARS + 1, MAX_LABEL_CHARS + 1, "create");
+    let found: Vec<_> = issues.iter().map(|issue| (issue.field.as_str(), issue.message.as_str())).collect();
+    assert_eq!(found, [("remark", "must be at most 500 characters"), ("tag", "must be at most 100 characters")]);
+    assert!(check(MAX_REMARK_CHARS + 1, 0, "plugin").is_empty());
+
+    let pr = PortRange { in_ip: "0.0.0.0".into(), start_port: 1, end_port: 2, out_ip: "192.0.2.1".into(), remark: "r".repeat(MAX_REMARK_CHARS + 1), ..Default::default() };
+    assert_eq!(normalize_and_validate_range(pr, false, &known, &host).1, "remark must be at most 500 characters");
+    #[cfg(feature = "sites")]
+    {
+        let site = Site { domain: "example.com".into(), backend_ip: "192.0.2.1".into(), backend_http: 80, tag: "t".repeat(MAX_LABEL_CHARS + 1), ..Default::default() };
+        assert_eq!(normalize_and_validate_site(site, false, &known, &host).1, "tag must be at most 100 characters");
+    }
+}
+
 #[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn normalize_and_validate_rule_ipv6_checks() {
