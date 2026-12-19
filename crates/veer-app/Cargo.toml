@@ -154,6 +154,10 @@ nix = { version = "0.31", default-features = false, features = ["net"] }
 name = "linked_keeper"
 harness = false
 
+# build.rs: the panel files are embedded compressed.
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
 # Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
 # host's tests drive the plugin host API with small JavaScript plugins, as

@@ -27,10 +27,12 @@
 //!
 //! The WebUI (Go api.go `//go:embed web`, 3d-2a): internal/app/web is
 //! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs, with
-//! the `webui` feature.
+//! the `webui` feature. A file that gets smaller is embedded as gzip
+//! (OUT_DIR/web/), which is also how browsers get it.
 
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[path = "build/line_info.rs"]
@@ -166,11 +168,23 @@ fn embed_web_ui(manifest: &Path, out: &Path, enabled: bool) {
         collect(&root, "", &mut files);
     }
     files.sort();
-    let mut src = String::from("/// internal/app/web as Go embeds it (`//go:embed web`).\npub static WEB_FILES: &[(&str, &[u8])] = &[\n");
-    for (rel, path) in &files {
+    let packed = out.join("web");
+    let mut src = String::from("/// internal/app/web as Go embeds it (`//go:embed web`).\npub static WEB_FILES: &[EmbeddedFile] = &[\n");
+    for (index, (rel, path)) in files.iter().enumerate() {
         println!("cargo:rerun-if-changed={}", path.display());
-        let abs = path;
-        src.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", abs.display().to_string()));
+        let data = fs::read(path).expect("read a WebUI file");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&data).expect("compress a WebUI file");
+        let gzip = encoder.finish().expect("compress a WebUI file");
+        let (file, size) = if gzip.len() < data.len() / 10 * 9 {
+            fs::create_dir_all(&packed).expect("create OUT_DIR/web");
+            let file = packed.join(format!("{index}.gz"));
+            fs::write(&file, gzip).expect("write a compressed WebUI file");
+            (file, Some(data.len()))
+        } else {
+            (path.clone(), None)
+        };
+        src.push_str(&format!("    EmbeddedFile {{ name: {rel:?}, data: include_bytes!({:?}), gzip_of: {size:?} }},\n", file.display().to_string()));
     }
     src.push_str("];\n");
     fs::write(out.join("web_files.rs"), src).expect("write web_files.rs");

@@ -144,6 +144,17 @@ impl ResponseWriter {
         Ok(data.len())
     }
 
+    /// Puts `body`, the written one encoded as `encoding`, in its place.
+    pub(crate) fn replace_body(&mut self, body: Vec<u8>, encoding: &str) {
+        let Some((_, header)) = self.wrote.as_mut() else { return };
+        header.set("Content-Encoding", encoding);
+        header.set("Vary", "Accept-Encoding");
+        header.set("Content-Length", &body.len().to_string());
+        self.content_length = body.len() as i64;
+        self.written = body.len() as i64;
+        self.body = body;
+    }
+
     /// Go `io.WriteString(w, s)` / `fmt.Fprint(w, s)`, errors ignored.
     pub fn write_str(&mut self, s: &str) {
         let _ = self.write(s.as_bytes());

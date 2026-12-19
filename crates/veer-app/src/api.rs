@@ -57,7 +57,7 @@ use crate::api_pprof::register_pprof_handlers;
 use crate::api_tls::setup_panel_tls;
 use crate::config::{go_trim_space, normalize_web_bind};
 use crate::edition;
-use crate::gohttp::fs::{EmbedFs, FileServer};
+use crate::gohttp::fs::{EmbedFs, EmbeddedFile, FileServer};
 use crate::gohttp::mux::ServeMux;
 use crate::gohttp::server::ServerParams;
 use crate::gohttp::{self, BoxHandler, Handler, Request, ResponseWriter};
@@ -356,7 +356,7 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
 
 /// The two ways into one route table (not in Go).
 pub struct ApiHandlers {
-    /// The panel and API over TCP: security headers -> web login ->
+    /// The panel and API over TCP: security headers -> gzip -> web login ->
     /// read-only mode (with `read_only`) -> plugin installation policy ->
     /// routes.
     pub tcp: BoxHandler,
@@ -376,7 +376,7 @@ pub fn build_api_handlers(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<Proce
         Some(mode) => crate::api_read_only::read_only_gate_middleware(Arc::clone(mode), policy),
         None => policy,
     };
-    ApiHandlers { tcp: security_headers_middleware(auth.middleware(gated)), local: crate::api_local::local_api_middleware(read_only, routes) }
+    ApiHandlers { tcp: security_headers_middleware(gohttp::gzip::gzip_middleware(auth.middleware(gated))), local: crate::api_local::local_api_middleware(read_only, routes) }
 }
 
 /// The routes for installing plugins in a build without a plugin host: the

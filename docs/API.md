@@ -30,6 +30,7 @@ Veer 当前不只是规则转发 API，还包含：
 - 性能剖析端点: `/debug/pprof/` 不使用 `/api` 前缀，但仍需要 Bearer Token
 - 本机 API socket: 安装目录下的 `api.sock`，只服务本机 root，`veer` 命令用它，见[本机 API socket 与命令行](#本机-api-socket-与命令行)
 - 只读模式: 开启后经网络的所有写操作返回 `423`，见[只读模式](#只读模式)
+- 响应压缩: 客户端声明 `Accept-Encoding: gzip` 时，JSON、HTML、CSS、JavaScript 等文本响应以 gzip 返回（`Content-Encoding: gzip`）；约 1.4 KB 以下的响应和本机 API socket 不压缩
 
 `web_token` 来自 `config.json`：
 

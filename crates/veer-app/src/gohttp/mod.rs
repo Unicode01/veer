@@ -20,6 +20,7 @@
 
 pub mod cookie;
 pub mod fs;
+pub mod gzip;
 pub mod header;
 pub mod mime;
 pub mod mux;

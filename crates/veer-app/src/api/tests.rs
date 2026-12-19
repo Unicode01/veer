@@ -489,6 +489,42 @@ fn embedded_web_ui_is_served_like_go() {
     assert_eq!((rec.code(), rec.result_header().get("Cache-Control")), (404, ""), "serveError drops Cache-Control");
     assert_eq!(rec.result_header().get("Pragma"), "no-cache");
     assert_eq!(get(&handler, "/api/").code(), 404);
-    assert!(WEB_FILES.iter().all(|(name, _)| !name.split('/').any(|p| p.starts_with('.') || p.starts_with('_'))));
-    assert!(WEB_FILES.iter().any(|(name, _)| *name == "fonts/LICENSE.txt"));
+    assert!(WEB_FILES.iter().all(|file| !file.name.split('/').any(|p| p.starts_with('.') || p.starts_with('_'))));
+    assert!(WEB_FILES.iter().any(|file| file.name == "fonts/LICENSE.txt"));
+}
+
+// The files are embedded compressed: a browser gets those bytes, everyone
+// else the text, and a range is always of the text.
+#[cfg(feature = "webui")]
+#[test]
+fn the_panel_is_sent_compressed_to_a_browser() {
+    use std::io::Read as _;
+    let db = open_test_db();
+    let handler = build_api_handler(cfg("test-token"), Some(db.db.clone()), None);
+    let ask = |method: &str, target: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::new(method, target, Vec::new());
+        for (name, value) in headers {
+            r.header.set(name, value);
+        }
+        serve(&handler, r)
+    };
+    let browser = ("Accept-Encoding", "gzip, deflate, br, zstd");
+    for (target, name, ctype) in [("/", "index.html", "text/html; charset=utf-8"), ("/js/core.js", "js/core.js", "text/javascript; charset=utf-8"), ("/css/tables.css", "css/tables.css", "text/css; charset=utf-8")] {
+        let text = web_fs().get(name).unwrap();
+        let rec = ask("GET", target, &[browser]);
+        let h = rec.result_header();
+        assert_eq!((rec.code(), h.get("Content-Type"), h.get("Content-Encoding"), h.get("Vary")), (200, ctype, "gzip", "Accept-Encoding"), "{target}");
+        assert_eq!((h.get("Cache-Control"), h.get("Content-Length")), ("no-store, no-cache, must-revalidate", rec.body().len().to_string().as_str()));
+        assert!(rec.body().len() * 2 < text.len(), "{target}: {} of {}", rec.body().len(), text.len());
+        let mut got = Vec::new();
+        flate2::read::GzDecoder::new(rec.body()).read_to_end(&mut got).unwrap();
+        assert!(got == text, "{target}");
+        let rec = ask("GET", target, &[]);
+        assert!(rec.body() == text && !rec.result_header().has("Content-Encoding"), "{target}");
+        let rec = ask("GET", target, &[browser, ("Range", "bytes=0-99")]);
+        assert_eq!((rec.code(), rec.body(), rec.result_header().get("Content-Encoding")), (206, &text[..100], ""), "{target}");
+    }
+    let font = WEB_FILES.iter().find(|file| file.name.ends_with(".woff2")).expect("a font");
+    let rec = ask("GET", &format!("/{}", font.name), &[browser]);
+    assert!(font.gzip_of.is_none() && rec.body() == font.data && !rec.result_header().has("Content-Encoding"));
 }
