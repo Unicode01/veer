@@ -331,23 +331,29 @@ def main():
                 code, body = api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": 2300, "out_interface": "br-lan", "out_ip": address,
                                                         "out_port": 7777, "protocol": "tcp", **more})
                 check(what + " is refused", (code, word in body and "this build of veer" in body), (400, True))
-            sh("ip", "link", "add", "gone0", "type", "dummy")
-            sh("ip", "link", "set", "gone0", "up")
-            check("a rule to an interface that goes away", api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": 2301, "out_interface": "gone0",
-                                                                                      "out_ip": "198.18.9.9", "out_port": 80, "protocol": "tcp"})[0], 200)
-            sh("ip", "link", "del", "gone0")
+
+        print("--- an interface goes away and comes back")
+        sh("ip", "link", "add", "gone0", "type", "dummy")
+        sh("ip", "link", "set", "gone0", "up")
+        check("a rule to an interface that goes away", api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": 2301, "out_interface": "gone0",
+                                                                                  "out_ip": "198.18.9.9", "out_port": 80, "protocol": "tcp"})[0], 200)
+        sh("ip", "link", "del", "gone0")
+        if kernel_only:
             check("is an error", wait(lambda: rule_status(2301)[:2] == ("error", "none"), 30), True)
             print("     " + rule_status(2301)[2])
             check("and says why", rule_status(2301)[2].startswith("not forwarded: "), True)
-            check("the other rule goes on, in one process", ("c0 sees" in forwarded(), len(veer.tree())), (True, 1))
-            sh("ip", "link", "add", "gone0", "type", "dummy")
-            sh("ip", "link", "set", "gone0", "up")
-            sh("ip", "addr", "add", "198.18.9.1/24", "dev", "gone0")
-            sh("ip", "neigh", "replace", "198.18.9.9", "lladdr", "02:00:00:00:09:09", "dev", "gone0", "nud", "permanent")
-            check("the interface back, the rule is in the kernel", wait(lambda: rule_status(2301)[:2] == ("running", "kernel"), 15), True)
-            sh("ip", "link", "del", "gone0")
-            gone = next(rule["id"] for rule in get("/api/rules") if rule["in_port"] == 2301)
-            check("delete it", api("DELETE", f"/api/rules?id={gone}")[0], 200)
+            check("in one process", len(veer.tree()), 1)
+        else:
+            check("is a worker's", wait(lambda: rule_status(2301)[1] == "userspace", 30), True)
+        check("the other rule goes on", "c0 sees" in forwarded(), True)
+        sh("ip", "link", "add", "gone0", "type", "dummy")
+        sh("ip", "link", "set", "gone0", "up")
+        sh("ip", "addr", "add", "198.18.9.1/24", "dev", "gone0")
+        sh("ip", "neigh", "replace", "198.18.9.9", "lladdr", "02:00:00:00:09:09", "dev", "gone0", "nud", "permanent")
+        check("the interface back, the rule is in the kernel", wait(lambda: rule_status(2301)[:2] == ("running", "kernel"), 15), True)
+        sh("ip", "link", "del", "gone0")
+        gone = next(rule["id"] for rule in get("/api/rules") if rule["in_port"] == 2301)
+        check("delete it", api("DELETE", f"/api/rules?id={gone}")[0], 200)
 
         print("--- a plugin off and on")
         check("disable pppoe_client", api("POST", "/api/plugins/pppoe_client/state", {"enabled": False})[0], 200)

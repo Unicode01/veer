@@ -20,9 +20,10 @@ use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::go_trim_space;
 use crate::dataplane::{
-    kernel_rule_family_fallback_reason_from_ips, kernel_transient_fallback_metadata_for_rule, KernelTransientFallbackMetadata, RangeDataplanePlan,
-    RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_AUTO, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL,
+    kernel_rule_family_fallback_reason_from_ips, kernel_transient_fallback_metadata_for_rule, new_rule_dataplane_planner, KernelTransientFallbackMetadata,
+    RangeDataplanePlan, RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_AUTO, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL,
 };
+use crate::db::{db_get_ranges, db_get_rules};
 use crate::edition;
 use crate::egress_nat::WORKER_KIND_EGRESS_NAT;
 use crate::kernel_capacity::{effective_kernel_rules_map_limit, kernel_rules_capacity_reason};
@@ -32,9 +33,10 @@ use crate::kernel_runtime_pressure::{KernelRuntimePressureLevel, KernelRuntimePr
 use crate::model::{EgressNAT, PortRange, Rule};
 use crate::port_validation::validate_port_range_ports;
 use crate::procmgr::{
-    KernelCandidateOwner, PlanState, PmState, KERNEL_FALLBACK_RETRY_LOG_EVERY, KERNEL_NETLINK_RETRY_DEBOUNCE, REDISTRIBUTE_RETRY_DELAY, WORKER_KIND_RANGE,
-    WORKER_KIND_RULE,
+    KernelCandidateOwner, PlanState, PmState, ProcessManager, KERNEL_FALLBACK_RETRY_LOG_EVERY, KERNEL_NETLINK_RETRY_DEBOUNCE, REDISTRIBUTE_RETRY_DELAY,
+    WORKER_KIND_RANGE, WORKER_KIND_RULE,
 };
+use crate::procmgr_kernel_netlink::KernelNetlinkRecoveryTrigger;
 
 type Owner = KernelCandidateOwner;
 /// Go `map[int64]ruleDataplanePlan` (and `rangeDataplanePlan`, the same type).
@@ -474,6 +476,9 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
         }
         rule_plans.insert(rule.id, plan);
     }
+    for rule in rules.iter().filter(|rule| !rule.enabled) {
+        rule_plans.entry(rule.id).or_default().disabled = true;
+    }
 
     let range_preferred = planner.resolve_preferred_engine("");
     for pr in ranges {
@@ -567,6 +572,9 @@ pub fn build_kernel_candidate_rules_with_reserved_entries(
             plan.fallback_reason = "kernel dataplane synthetic rule expansion failed".into();
         }
         candidates.truncate(candidate_start);
+    }
+    for pr in ranges.iter().filter(|pr| !pr.enabled) {
+        range_plans.entry(pr.id).or_default().disabled = true;
     }
 
     (candidates, rule_plans, range_plans)
@@ -950,13 +958,12 @@ fn eligible_fallback(plan: &RuleDataplanePlan) -> bool {
     plan.effective_engine != RULE_ENGINE_KERNEL && plan.kernel_eligible
 }
 
-/// Without userspace forwarding: whether the kernel does not carry the owner
-/// because of the machine's state - an interface, address or route that can
-/// come later, or come back - rather than because of the rule. Nothing else
-/// carries it meanwhile. (With userspace forwarding a worker does, until the
-/// next change of the rules.)
+/// Whether the kernel does not carry the owner because of the machine's
+/// state - an interface, address or route that can come later, or come back -
+/// rather than because of the rule. A userspace worker carries it meanwhile;
+/// without userspace forwarding, nothing does.
 pub fn waits_for_the_host(plan: &RuleDataplanePlan) -> bool {
-    if edition::USERSPACE_FORWARD || plan.effective_engine == RULE_ENGINE_KERNEL {
+    if plan.disabled || plan.effective_engine == RULE_ENGINE_KERNEL {
         return false;
     }
     let text = to_lower(go_trim_space(&plan.fallback_reason));
@@ -965,26 +972,27 @@ pub fn waits_for_the_host(plan: &RuleDataplanePlan) -> bool {
         || is_transient_kernel_fallback_reason(&text)
 }
 
-/// A fallback the periodic retry evaluates again.
-fn retried_fallback(plan: &RuleDataplanePlan) -> bool {
-    waits_for_the_host(plan) || eligible_fallback(plan) && is_transient_kernel_fallback_reason(&plan.fallback_reason)
-}
-
 impl PmState {
     /// Go `hasTransientKernelFallbacksLocked`.
     pub fn has_transient_kernel_fallbacks_locked(&self) -> bool {
         let plans = &self.plans;
-        plans.rule_plans.values().chain(plans.range_plans.values()).any(retried_fallback)
+        plans.rule_plans.values().chain(plans.range_plans.values()).any(waits_for_the_host)
     }
 
     /// When to distribute the rules again after a change of the machine's
-    /// interfaces or addresses at `now`: None without an owner that waits for
-    /// one ([`waits_for_the_host`]), or when a request that will see the
-    /// change is due already. At most every 3 seconds, and a burst's last
-    /// change is not lost.
-    pub fn redistribute_for_host_change_locked(&mut self, now: &GoTime) -> Option<GoDuration> {
-        let plans = &self.plans;
-        if !plans.rule_plans.values().chain(plans.range_plans.values()).any(waits_for_the_host) {
+    /// interfaces or addresses (`trigger`) at `now`: None without an owner
+    /// that waits for one ([`waits_for_the_host`]), or when a request that
+    /// will see the change is due already. At most every 3 seconds, and a
+    /// burst's last change is not lost.
+    pub fn redistribute_for_host_change_locked(&mut self, trigger: &KernelNetlinkRecoveryTrigger, now: &GoTime) -> Option<GoDuration> {
+        let links = trigger.has_source("link") || trigger.has_source("netlink");
+        if !links && !trigger.has_source("addr") {
+            return None;
+        }
+        // Every router advertisement renews IPv6 addresses: no news for a
+        // rule between IPv4 addresses.
+        let concerns = |plan: &RuleDataplanePlan| waits_for_the_host(plan) && (links || trigger.matches_addr_family(&plan.addr_refresh.family));
+        if !self.plans.rule_plans.values().chain(self.plans.range_plans.values()).any(concerns) {
             return None;
         }
         let last = &self.kernel_netlink.host_change_redistribute_at;
@@ -1038,13 +1046,45 @@ impl PmState {
     }
 }
 
+impl ProcessManager {
+    /// Whether distributing the rules again can put an owner that waits for
+    /// the machine ([`waits_for_the_host`]) into the kernel. The periodic
+    /// retry asks first: a distribution looks at everything else too and
+    /// starts the traffic rates over, every 30 seconds for as long as, say,
+    /// an interface stays away. It blocks (store, netlink).
+    pub fn kernel_may_take_a_waiting_owner(&self) -> bool {
+        let (Some(runtime), Some(db)) = (self.kernel_runtime.clone(), self.db.as_ref()) else { return true };
+        let (rule_ids, range_ids) = {
+            let st = self.state.lock();
+            let waiting = |plans: &Plans| plans.iter().filter(|(_, plan)| waits_for_the_host(plan)).map(|(id, plan)| (*id, plan.kernel_eligible)).collect::<BTreeMap<i64, bool>>();
+            (waiting(&st.plans.rule_plans), waiting(&st.plans.range_plans))
+        };
+        // The planner takes these: what failed is the kernel's own attempt,
+        // and only another one tells.
+        if rule_ids.values().chain(range_ids.values()).any(|eligible| *eligible) {
+            return true;
+        }
+        let (Ok(mut rules), Ok(mut ranges)) = (db_get_rules(db), db_get_ranges(db)) else { return true };
+        rules.retain(|rule| rule_ids.contains_key(&rule.id));
+        ranges.retain(|range| range_ids.contains_key(&range.id));
+        if rules.len() < rule_ids.len() || ranges.len() < range_ids.len() {
+            // A plugin's rule: it is not in the store.
+            return true;
+        }
+        let (default_engine, limit) = self.cfg.as_deref().map_or((RULE_ENGINE_AUTO, 0), |cfg| (cfg.default_engine.as_str(), cfg.kernel_rules_map_limit));
+        let planner = new_rule_dataplane_planner(Some(runtime), default_engine);
+        let (_, rule_plans, range_plans) = build_kernel_candidate_rules(&rules, &ranges, &planner, limit);
+        rule_plans.values().chain(range_plans.values()).any(|plan| !plan.disabled && plan.effective_engine == RULE_ENGINE_KERNEL)
+    }
+}
+
 /// The body of [`PmState::summarize_transient_kernel_fallbacks_locked`].
 pub fn summarize_transient_kernel_fallback_plans(rule_plans: &Plans, range_plans: &Plans) -> String {
     let mut reason_counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut count = |plans: &Plans| {
         let mut n = 0i64;
         for plan in plans.values() {
-            if !retried_fallback(plan) {
+            if !waits_for_the_host(plan) {
                 continue;
             }
             n += 1;

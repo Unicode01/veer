@@ -8,6 +8,11 @@
 //! current connection counts, traffic speeds, retry delays). Every line
 //! must match byte for byte. The generator mirrors Go's evaluation order,
 //! including loop bounds Go re-evaluates on every iteration.
+//!
+//! One thing differs from Go on purpose: the periodic retry also looks at
+//! owners the planner turned down for a missing interface, address or route
+//! (Go left them in a worker). The "reasons" family compares the summary of
+//! the others only.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -381,11 +386,13 @@ fn reasons_case(g: &mut Lcg, i: i64) -> Vec<String> {
         }
         j += 1;
     }
+    let pressure = st.has_pressure_triggered_kernel_fallbacks_locked();
+    st.plans.rule_plans.retain(|_, plan| plan.kernel_eligible);
+    st.plans.range_plans.retain(|_, plan| plan.kernel_eligible);
     out.push(format!(
-        "summary={} transient={} pressure={}",
+        "summary={} transient={} pressure={pressure}",
         st.summarize_transient_kernel_fallbacks_locked(),
         st.has_transient_kernel_fallbacks_locked(),
-        st.has_pressure_triggered_kernel_fallbacks_locked()
     ));
     let mut now = GoTime::unix(1_700_000_000, 0);
     for _ in 0..4 {

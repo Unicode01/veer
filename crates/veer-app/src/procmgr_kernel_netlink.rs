@@ -805,9 +805,7 @@ impl ProcessManager {
                 st.kernel.kernel_attachment_check_at = GoTime::default();
             }
             if self.kernel_runtime.is_some() {
-                if ["link", "addr", "netlink"].iter().any(|kind| trigger.has_source(kind)) {
-                    redistribute_in = st.redistribute_for_host_change_locked(&now);
-                }
+                redistribute_in = st.redistribute_for_host_change_locked(&trigger, &now);
                 let mut force_retry = false;
                 if !trigger.has_source("addr") || trigger.sources.len() > 1 {
                     summary = st.summarize_netlink_triggered_kernel_fallbacks_locked();

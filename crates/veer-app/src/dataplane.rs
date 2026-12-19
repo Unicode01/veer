@@ -305,6 +305,8 @@ pub struct RuleDataplanePlan {
     pub fallback_reason: String,
     pub transient_fallback: KernelTransientFallbackMetadata,
     pub addr_refresh: KernelAddressRefreshMetadata,
+    /// The rule or range is switched off: no engine is to carry it.
+    pub disabled: bool,
 }
 
 /// Go `rangeDataplanePlan = ruleDataplanePlan`.

@@ -611,15 +611,16 @@ fn owner_filters_and_counts_match_go() {
 }
 
 #[test]
-fn unmatched_fallbacks_and_retained_plans_are_preserved() {
+fn untried_fallbacks_and_retained_plans_are_preserved() {
     let fallback = RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: "x".into(), ..Default::default() };
     let kernel = RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_KERNEL.into(), ..Default::default() };
-    let prev = BTreeMap::from([(1, fallback.clone()), (2, fallback.clone())]);
-    let mut rules = BTreeMap::from([(1, kernel.clone()), (2, RuleDataplanePlan::default())]);
-    let mut ranges = BTreeMap::new();
-    preserve_unmatched_netlink_fallback_plans(&prev, &BTreeMap::new(), &mut rules, &mut ranges);
-    assert_eq!(rules[&1], fallback, "an unmatched owner keeps its fallback");
-    assert_eq!(rules[&2], RuleDataplanePlan::default());
+    let prev = BTreeMap::from([(1, fallback.clone()), (2, fallback.clone()), (3, fallback.clone()), (4, kernel.clone()), (5, fallback.clone())]);
+    let mut rules = BTreeMap::from([(1, kernel.clone()), (2, RuleDataplanePlan::default()), (3, kernel.clone()), (4, kernel.clone())]);
+    keep_untried_fallback_plans(WORKER_KIND_RULE, &prev, &[owner(WORKER_KIND_RULE, 3), owner(WORKER_KIND_RANGE, 1)].into(), &mut rules);
+    assert_eq!(rules[&1], fallback, "an owner that is not tried keeps its fallback");
+    assert_eq!(rules[&2], RuleDataplanePlan::default(), "a new reason replaces the old one");
+    assert_eq!((&rules[&3], &rules[&4]), (&kernel, &kernel));
+    assert_eq!(rules.len(), 4, "a rule that is gone does not come back");
     let mut next = BTreeMap::new();
     restore_retained_egress_nat_plans(&mut next, &BTreeMap::from([(9, kernel.clone())]), &[owner(WORKER_KIND_EGRESS_NAT, 9), owner(WORKER_KIND_RULE, 1)].into());
     assert_eq!(next, BTreeMap::from([(9, kernel)]));
@@ -1166,6 +1167,78 @@ fn retry_netlink_triggered_kernel_fallback_owners_refreshes_active_kernel_rule_o
     assert_eq!((result.matched_rule_owners, result.attempted_rule_owners, result.recovered_rule_owners), (1, 1, 1), "{result:?}");
     assert_eq!(engine_of(&rt.s.lock().assignments, rule.id), KERNEL_ENGINE_TC, "the rule was not refreshed");
     assert!(flag(&pm.state.lock().kernel.kernel_rules, rule.id), "the rule is not active after the addr refresh");
+}
+
+// What the 30 s retry asks before it distributes everything again.
+#[test]
+fn the_periodic_retry_asks_whether_the_kernel_takes_a_waiting_rule() {
+    let (db, _rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.30", 11001, "198.51.100.30", 21001), tcp_rule("192.0.2.31", 11002, "198.51.100.31", 21002));
+    let gone = RuleDataplanePlan {
+        effective_engine: RULE_ENGINE_FALLBACK.into(),
+        fallback_reason: r#"tc: resolve outbound interface "eno2": Link not found"#.into(),
+        ..Default::default()
+    };
+    let supported = |yes: bool| rt.s.lock().supported_rules.as_mut().unwrap().insert(rule2.id, yes);
+    let plan = |id: i64, plan: RuleDataplanePlan| pm.state.lock().plans.rule_plans.insert(id, plan);
+    plan(rule2.id, gone.clone());
+    supported(false);
+    assert!(!pm.kernel_may_take_a_waiting_owner(), "its interface is still away");
+    supported(true);
+    assert!(pm.kernel_may_take_a_waiting_owner(), "its interface is there");
+    // Someone switched it off meanwhile: the write distributes by itself.
+    crate::db::db_set_rule_enabled(&*db, rule2.id, false).unwrap();
+    assert!(!pm.kernel_may_take_a_waiting_owner());
+    crate::db::db_set_rule_enabled(&*db, rule2.id, true).unwrap();
+    supported(false);
+    // The kernel's own attempt failed, not the plan: only another one tells.
+    plan(rule2.id, RuleDataplanePlan { kernel_eligible: true, ..gone.clone() });
+    assert!(pm.kernel_may_take_a_waiting_owner());
+    plan(rule2.id, gone.clone());
+    plan(900, gone);
+    assert!(pm.kernel_may_take_a_waiting_owner(), "a plugin's rule is not in the store");
+}
+
+// The interface of rule 2 is there again, and the event makes the retry refresh
+// rule 1 only: rule 2 stays with its worker. It used to lose the worker for a
+// place in the kernel that this retry does not give it: it was forwarded by
+// neither until the next change of the rules.
+#[test]
+fn a_rule_the_retry_does_not_try_keeps_its_worker() {
+    let fallback = |reason: &str| RuleDataplanePlan { effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: reason.into(), ..Default::default() };
+    let neighbor = neighbor_fallback_plan("198.51.100.31", "eno2", true);
+    for (name, plan, cooldown) in [
+        ("another reason", fallback(r#"tc: resolve outbound interface "eno3": Link not found"#), false),
+        ("pressure", fallback("kernel dataplane pressure: flows 242000/262144 (92.3%) exceeded 92% high watermark"), false),
+        ("a cooldown", neighbor, true),
+    ] {
+        let (_db, rule1, rule2, rt, pm) = two_rule_fixture(tcp_rule("192.0.2.30", 11001, "198.51.100.30", 21001), tcp_rule("192.0.2.31", 11002, "198.51.100.31", 21002));
+        {
+            let mut st = pm.state.lock();
+            st.plans.rule_plans.get_mut(&rule1.id).unwrap().addr_refresh = ipv4_addr_refresh("eno2");
+            st.plans.rule_plans.insert(rule2.id, plan.clone());
+            if cooldown {
+                let until = GoTime::now().add(GoDuration::MINUTE);
+                let state = KernelNetlinkOwnerRetryCooldownState { until, source: "neighbor".into() };
+                st.kernel_netlink.kernel_netlink_owner_retry_cooldown_until.insert(owner(WORKER_KIND_RULE, rule2.id), state);
+            }
+        }
+        let (_, _, slots, _) = crate::procmgr_assign::build_userspace_assignments(&[rule1.clone(), rule2.clone()], &[], &pm.state.lock().plans.rule_plans.clone(), &BTreeMap::new(), 3);
+        pm.apply_rule_assignments(slots);
+        let in_workers = || pm.state.lock().workers.rule_workers.values().flat_map(|wi| wi.rules.iter().map(|rule| rule.id)).collect::<Vec<_>>();
+        let want: Vec<i64> = if crate::edition::USERSPACE_FORWARD { vec![rule2.id] } else { vec![] };
+        assert_eq!(in_workers(), want, "{name}");
+
+        let mut trigger = addr_trigger("eno2");
+        if cooldown {
+            trigger.add_source("neighbor");
+            trigger.add_backend_ip("198.51.100.31");
+        }
+        let result = pm.retry_netlink_triggered_kernel_fallback_owners_for_trigger(trigger);
+        assert!(result.handled && result.recovered_rule_owners == 1, "{name}: {result:?}");
+        assert_eq!(plan_of(&pm.state.lock().plans.rule_plans, rule2.id), plan, "{name}");
+        assert_eq!(in_workers(), want, "{name}");
+        assert_eq!(rt.s.lock().assignments.keys().copied().collect::<Vec<_>>(), [rule1.id], "{name}");
+    }
 }
 
 // TestRetryNetlinkTriggeredKernelFallbackOwnersRecoversSourceIPFallbackOnAddrChange.

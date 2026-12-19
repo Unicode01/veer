@@ -618,7 +618,7 @@ impl ProcessManager {
         if !kernel_attachment_recovered.is_empty() {
             log::printf!("kernel dataplane attachments recovered: {kernel_attachment_recovered}");
         }
-        if retry_kernel_fallbacks {
+        if retry_kernel_fallbacks && self.kernel_may_take_a_waiting_owner() {
             self.request_redistribute_workers(REDISTRIBUTE_RETRY_DELAY);
         }
         if recover_pressure_fallbacks {

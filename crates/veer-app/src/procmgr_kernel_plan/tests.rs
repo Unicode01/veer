@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::*;
-use crate::dataplane::new_rule_dataplane_planner;
 use crate::kernel_runtime::{
     empty_kernel_rule_stats_snapshot, KernelRuleApplyResult, KernelRuleRuntime, KernelRuleStatsSnapshot, KernelRuleSupportRuntime, KERNEL_ENGINE_TC,
 };
@@ -416,6 +415,86 @@ fn summarize_transient_kernel_fallbacks_locked_counts_classes() {
     st.plans.range_plans.insert(3, fallback(r#"xdp: skip; tc: resolve outbound path on "vmbr2": no forwarding database entry matched the backend MAC"#));
     assert_eq!(st.summarize_transient_kernel_fallbacks_locked(), "rules=2 ranges=1 reasons=fdb_missing=2,neighbor_missing=1");
     assert_eq!(PmState::default().summarize_transient_kernel_fallbacks_locked(), "");
+}
+
+// An interface that comes back, or comes after the daemon: nothing else would
+// look at the rule again before the next change of the rules. Until then it
+// stays in its userspace worker, or without one is not forwarded at all.
+#[test]
+fn a_rule_that_waits_for_the_machine_is_tried_again() {
+    use crate::kernel_runtime_view::count_rule_plan_fallbacks;
+    use crate::procmgr_kernel_netlink::new_kernel_netlink_recovery_trigger;
+    use veer_gocompat::time::GoDuration;
+    let plan = |engine: &str, reason: &str| RuleDataplanePlan { effective_engine: engine.into(), fallback_reason: reason.into(), ..Default::default() };
+    for (reason, waits) in [
+        (r#"tc: resolve outbound interface "ppp0": Link not found"#, true),
+        (r#"tc: resolve inbound interface "ppp0": Link not found"#, true),
+        (r#"tc: resolve outbound nat ip on "lan0": route lookup returned no usable source IPv4"#, true),
+        ("tc: kernel dataplane bridge ingress expansion produced no attachable member interfaces", true),
+        (r#"xdp: xdp dataplane requires a learned IPv4 neighbor entry for 198.18.0.9 on "lan0""#, true),
+        ("kernel dataplane does not support mixed IPv4/IPv6 forwarding", false),
+        ("kernel dataplane does not forward to an address of this host", false),
+        ("the rule asks for the userspace engine", false),
+        ("", false),
+    ] {
+        assert_eq!(waits_for_the_host(&plan(RULE_ENGINE_FALLBACK, reason)), waits, "{reason}");
+    }
+    let gone = plan(RULE_ENGINE_FALLBACK, r#"tc: resolve outbound interface "ppp0": Link not found"#);
+    assert!(!waits_for_the_host(&RuleDataplanePlan { effective_engine: RULE_ENGINE_KERNEL.into(), ..gone.clone() }));
+    assert!(!waits_for_the_host(&RuleDataplanePlan { disabled: true, ..gone.clone() }), "a rule that is switched off");
+
+    let off = Rule { id: 1, in_ip: "192.0.2.1".into(), in_port: 80, out_ip: "198.51.100.1".into(), out_port: 80, protocol: "tcp".into(), ..Default::default() };
+    let rules = [off.clone(), Rule { id: 2, enabled: true, ..off }];
+    let planner = new_rule_dataplane_planner(Some(Arc::new(CountingKernelSupportRuntime::default())), RULE_ENGINE_AUTO);
+    let ranges = [PortRange { enabled: false, ..benchmark_port_range(1, 10000, 2, "tcp") }, benchmark_port_range(2, 11000, 2, "tcp")];
+    let (_, rule_plans, range_plans) = build_kernel_candidate_rules_with_reserved_entries(&rules, &ranges, &planner, 0, 0);
+    for plans in [rule_plans, range_plans] {
+        assert_eq!((plans[&1].disabled, plans[&2].disabled), (true, false));
+    }
+
+    let pm = ProcessManager { kernel_runtime: Some(Arc::new(CountingKernelSupportRuntime::default())), ..ProcessManager::bare() };
+    let pending = || {
+        let mut st = pm.state.lock();
+        st.kernel_netlink.host_change_redistribute_at = GoTime::default();
+        std::mem::take(&mut st.redistribute.redistribute_pending)
+    };
+    let event = |kind: &str| pm.handle_kernel_netlink_recovery_trigger(new_kernel_netlink_recovery_trigger(kind));
+    event("link");
+    assert!(!pending(), "no rule waits");
+    let mut waiting = BTreeMap::from([(1, gone)]);
+    waiting.get_mut(&1).unwrap().addr_refresh.family = crate::ip_family::IP_FAMILY_IPV4.into();
+    assert_eq!(count_rule_plan_fallbacks(&waiting), (1, 1));
+    {
+        let mut st = pm.state.lock();
+        st.plans.rule_plans = waiting;
+        assert!(st.has_transient_kernel_fallbacks_locked(), "the periodic retry leaves it out");
+        assert_eq!(st.summarize_transient_kernel_fallbacks_locked(), "rules=1 ranges=0 reasons=host_lookup_failed=1");
+    }
+    event("neighbor");
+    assert!(!pending(), "a neighbour is not what it waits for");
+    for kind in ["link", "addr", "netlink"] {
+        event(kind);
+        assert!(pending(), "{kind}");
+    }
+    // Every router advertisement renews IPv6 addresses.
+    for (family, want) in [(crate::ip_family::IP_FAMILY_IPV6, false), (crate::ip_family::IP_FAMILY_IPV4, true)] {
+        let mut trigger = new_kernel_netlink_recovery_trigger("addr");
+        trigger.add_addr_family(family);
+        pm.handle_kernel_netlink_recovery_trigger(trigger);
+        assert_eq!(pending(), want, "{family}");
+    }
+
+    // A burst: one request covers it, and the change after that request gets
+    // one of its own, 3 seconds later.
+    let link = new_kernel_netlink_recovery_trigger("link");
+    let mut st = pm.state.lock();
+    let start = GoTime::now();
+    let mut at = |ms: i64| st.redistribute_for_host_change_locked(&link, &start.add(GoDuration::from_millis(ms)));
+    assert_eq!(at(0), Some(REDISTRIBUTE_RETRY_DELAY));
+    assert_eq!(at(100), None);
+    assert_eq!(at(300), Some(GoDuration(KERNEL_NETLINK_RETRY_DEBOUNCE.0 - GoDuration::from_millis(50).0)));
+    assert_eq!(at(1000), None);
+    assert_eq!(at(60_000), Some(REDISTRIBUTE_RETRY_DELAY));
 }
 
 // TestTakeKernelRetryLogLineLocked.
