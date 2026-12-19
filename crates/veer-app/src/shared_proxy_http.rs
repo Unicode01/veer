@@ -46,7 +46,7 @@ use crate::shared_proxy::{
     SharedProxyRoute, SiteStats, SHARED_PROXY_INITIAL_READ_TIMEOUT, SHARED_PROXY_MAX_HEADER_BYTES,
 };
 use crate::userspace_accept::{accept_userspace_tcp, TcpBudgetPermit};
-use crate::worker::gonet::set_go_tcp_conn_options;
+use crate::worker::gonet::set_go_tcp_accepted_options;
 use crate::worker::tcp_relay::proxy_streams;
 
 /// Go's `IdleTimeout` of the server and `IdleConnTimeout` of the backend
@@ -616,7 +616,7 @@ impl SharedProxyEngine {
         loop {
             let Ok((conn, peer)) = accept_userspace_tcp(ctx, || ln.accept()).await else { return };
             let Some(permit) = TcpBudgetPermit::try_acquire() else { continue };
-            set_go_tcp_conn_options(&conn);
+            set_go_tcp_accepted_options(&conn);
             tokio::spawn(serve_http_conn(self.clone(), conn, peer, permit));
         }
     }

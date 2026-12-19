@@ -35,7 +35,7 @@ use crate::shared_site_domain::normalize_shared_site_domain;
 use crate::shared_proxy_tls::{peek_shared_proxy_client_hello, PeekReader};
 use crate::userspace_accept::{accept_userspace_tcp, TcpBudgetPermit};
 use crate::userspace_transparent_dial::configure_transparent_tcp_dialer;
-use crate::worker::gonet::{go_dial_tcp, go_listen_tcp, join_host_port, set_go_tcp_conn_options};
+use crate::worker::gonet::{go_dial_tcp, go_listen_tcp, join_host_port, set_go_tcp_accepted_options};
 use crate::worker::ipc::{run_ipc_loop, signal_context, IpcClient, IpcDialer, IpcFlow, IpcHandler, UnixSocketDialer};
 use crate::worker::tcp_relay::proxy_tcp_bidirectional;
 use crate::worker::{compute_binary_hash, drain_ticker, run_worker_runtime, sorted_int64_set_keys, USERSPACE_TCP_DIAL_TIMEOUT};
@@ -418,7 +418,7 @@ impl SharedProxyEngine {
         loop {
             let Ok((conn, peer)) = accept_userspace_tcp(ctx, || ln.accept()).await else { return };
             let Some(permit) = TcpBudgetPermit::try_acquire() else { continue };
-            set_go_tcp_conn_options(&conn);
+            set_go_tcp_accepted_options(&conn);
             let (engine, ctx) = (self.clone(), ctx.clone());
             tokio::spawn(async move {
                 let _permit = permit;

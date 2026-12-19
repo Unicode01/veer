@@ -181,6 +181,9 @@ pub fn go_listen_tcp(network: &str, addr: &str, control: Option<&ControlFn>) -> 
         control(SockRef::from(&socket)).map_err(|err| fail(io_text(&err)))?;
     }
     socket.bind(&SockAddr::from(sockaddr)).map_err(|err| fail(syscall_text("bind", &err)))?;
+    // Linux hands the options on to every connection the socket accepts.
+    #[cfg(target_os = "linux")]
+    set_go_tcp_conn_options(&socket);
     socket.listen(max_listener_backlog()).map_err(|err| fail(syscall_text("listen", &err)))?;
     Ok(socket.into())
 }
@@ -216,6 +219,16 @@ pub fn set_go_tcp_conn_options<S: veer_sys::socketio::AsSock>(conn: &S) {
         keepalive = keepalive.with_retries(9);
     }
     let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+/// [`set_go_tcp_conn_options`] for a connection a [`go_listen_tcp`]
+/// listener accepted: on Linux it has them from the listener, which saves
+/// five system calls per connection.
+pub fn set_go_tcp_accepted_options<S: veer_sys::socketio::AsSock>(conn: &S) {
+    #[cfg(not(target_os = "linux"))]
+    set_go_tcp_conn_options(conn);
+    #[cfg(target_os = "linux")]
+    let _ = conn;
 }
 
 /// The text of a Go dial error: `dial tcp 192.0.2.1:0->198.51.100.1:80:
@@ -289,6 +302,20 @@ pub fn go_dial_udp(dialer: &Dialer, network: &str, target: &SocketAddr) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accepted_connections_have_the_listeners_options() {
+        let ln = go_listen_tcp("tcp", "127.0.0.1:0", None).unwrap();
+        ln.set_nonblocking(false).unwrap();
+        let _client = std::net::TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+        let (conn, _) = ln.accept().unwrap();
+        set_go_tcp_accepted_options(&conn);
+        let sock = SockRef::from(&conn);
+        assert!(sock.tcp_nodelay().unwrap() && sock.keepalive().unwrap());
+        assert_eq!((sock.tcp_keepalive_time().unwrap(), sock.tcp_keepalive_interval().unwrap()), (Duration::from_secs(15), Duration::from_secs(15)));
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 9);
+    }
 
     #[test]
     fn families_follow_go() {

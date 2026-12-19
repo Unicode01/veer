@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use veer_gocompat::log;
 use veer_sys::socketio::Dialer;
 
-use super::gonet::{go_dial_tcp, go_listen_tcp, go_listen_udp, join_host_port, resolve_literal_addr, set_go_tcp_conn_options};
+use super::gonet::{go_dial_tcp, go_listen_tcp, go_listen_udp, join_host_port, resolve_literal_addr, set_go_tcp_accepted_options};
 use super::tcp_relay::proxy_tcp_bidirectional;
 use super::{compute_binary_hash, dial_transparent_udp, engine, ipc, run_worker_runtime, UdpListener, USERSPACE_TCP_DIAL_TIMEOUT};
 use crate::gocontext::Ctx;
@@ -287,7 +287,7 @@ pub async fn serve_tcp(ctx: &Ctx, closer: &Ctx, ln: std::net::TcpListener, rule:
             inc(&stats, |s| &s.rejected_conns, 1);
             continue;
         };
-        set_go_tcp_conn_options(&src);
+        set_go_tcp_accepted_options(&src);
         let (ctx, rule, stats, target) = (ctx.clone(), rule.clone(), stats.clone(), target.clone());
         tokio::spawn(async move {
             let _permit = permit;
