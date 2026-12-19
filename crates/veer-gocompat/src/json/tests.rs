@@ -204,3 +204,32 @@ fn struct_name_of_type() {
     assert_eq!(go_struct_name("struct { A int }"), "");
     assert_eq!(go_struct_name("Config"), "Config");
 }
+
+/// Everything that decodes shares the scanner's limit, and the deepest value
+/// it lets through fits a small stack in a debug build, read and written.
+#[test]
+fn nesting_is_limited_before_the_stack_is() {
+    let nested = |depth: usize| ["[".repeat(depth), "]".repeat(depth)].concat();
+    let objects = |depth: usize| [r#"{"a":"#.repeat(depth), "1".to_string(), "}".repeat(depth)].concat();
+    let limit = super::scanner::MAX_NESTING_DEPTH;
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for text in [nested(limit), objects(limit)] {
+                let mut value = GoValue::Nil;
+                unmarshal(text.as_bytes(), &mut value).unwrap();
+                assert_eq!(marshal_string(&value).unwrap(), text);
+            }
+            for text in [nested(limit + 1), objects(limit + 1), nested(1_000_000)] {
+                let mut value = GoValue::Nil;
+                let err = unmarshal(text.as_bytes(), &mut value).unwrap_err().to_string();
+                assert!(err.ends_with("exceeded max depth"), "{err}");
+                let mut decoder = Decoder::new(text.as_bytes());
+                assert!(decoder.decode(&mut value).is_err());
+                assert!(!valid(text.as_bytes()));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
