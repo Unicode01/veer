@@ -1908,15 +1908,18 @@ for (const id of ['qos', 'vtolocal', 'wan_core', 'router_wizard', 'multiwan', 'd
     await expect(notice).toBeVisible();
     const save = /^(保存|应用|Save|Apply)/;
     const buttons = [panel.locator('.plugin-header-actions button').filter({ hasText: save }), frame.locator('button').filter({ hasText: save })];
-    let clicked = 0;
-    for (const group of buttons) {
-      for (const button of await group.all()) {
-        if (!await button.isVisible() || await button.isDisabled()) continue;
-        await button.click({ timeout: 3000 });
-        clicked++;
+    const usable = async () => {
+      const found = [];
+      for (const group of buttons) {
+        for (const button of await group.all()) {
+          if (await button.isVisible() && await button.isEnabled()) found.push(button);
+        }
       }
-    }
-    expect(clicked, 'a save or apply button was tried').toBeGreaterThan(0);
+      return found;
+    };
+    // The panel's notice can come before the page has drawn its buttons or let go of them.
+    await expect.poll(async () => (await usable()).length, { message: 'a save or apply button can be used' }).toBeGreaterThan(0);
+    for (const button of await usable()) await button.click({ timeout: 3000 });
     await expect(page.locator('#toastStack')).toContainText(localeOf(testInfo) === 'zh-CN' ? '不能保存' : 'Nothing can be saved');
     expect(writes()).toEqual([]);
     await expectNoPageOverflow(page);
