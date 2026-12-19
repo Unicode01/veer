@@ -21,6 +21,7 @@ pub mod api_tls;
 pub mod api_validation;
 pub mod cli_main;
 pub mod config;
+pub mod config_check;
 pub mod config_web_auth;
 pub mod controlplane_reconcile;
 pub mod dataplane;

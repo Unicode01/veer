@@ -82,7 +82,7 @@ ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 
 空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、插件宿主、SQLite、用户态转发或站点，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.md)。
 
-部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
+部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint`、`veer config check` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
 
 部署后默认访问：
 
@@ -232,6 +232,8 @@ Authorization: Bearer <web_token>
 
 完整示例见 [config.example.json](../config.example.json)。使用指南不再复制整份 JSON，避免示例配置和实际默认值漂移。
 
+改完配置可以先检查再重启：`veer config check`（或 `--config FILE`）按 daemon 的方式读取配置，不改动文件，也不影响正在运行的服务。daemon 无法用它启动时报错退出；能启动但有不起作用的内容时逐条列出：拼错的配置项（会提示最接近的名字）、不存在的引擎名、超出范围而被替换的数值。daemon 启动时也会把这些写进日志（`config: …`）。以前版本留下、现在已无作用的配置项（如 `plugins_isolation`）只在检查命令里列出，可以删除；重新部署时脚本会自动去掉它。
+
 关键字段：
 
 - `web_bind`：Web UI / API 监听地址，默认 `127.0.0.1`
@@ -246,6 +248,8 @@ Authorization: Bearer <web_token>
 - `web_trusted_proxies`：可信反向代理的地址或网段（如 `["127.0.0.1", "10.0.0.0/24"]`）。只有来自这些地址的请求，才采信 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`
 - `default_engine`：`auto`、`userspace`、`kernel`
 - `kernel_engine_order`：Linux 内核引擎尝试顺序；省略时默认 `["tc"]`
+- `max_workers`：用户态转发进程数，`0`（默认）按 CPU 核数，最少 3 个；规则和端口范围各占其中一部分，只有实际需要用户态转发的规则才会启动进程
+- `drain_timeout_hours`：配置变化后，旧的用户态转发进程为已有连接继续保留的最长时间，默认 24 小时；连接都结束后提前退出
 - `managed_network_auto_repair`：托管网络链路变化后的自动修复
 - `plugins_enabled`：是否扫描并运行外部插件；默认关闭，必须手动设为 `true` 才会启动外部插件控制面；内置 `veer_core` 始终可见
 - `plugins_dataplane_enabled`：是否允许外部插件进入数据面；默认关闭。开启后可使用按 priority 围绕 `Veer Core` 排序的 forward/reply TC 链、XDP Dispatcher 和原生 Netfilter Hook

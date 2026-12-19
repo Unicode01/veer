@@ -35,6 +35,7 @@ pub const VEER_USAGE: &str = r#"Usage:
   veer hot-restart check   tell whether the next hot restart keeps kernel NAT state
   veer tls <command>       panel certificate fingerprint and renewal
   veer token <command>     keep panel tokens as SHA-256 only, or issue new ones
+  veer config check        find misspelled and ineffective settings in config.json
   veer version [--json]    show build information
   veer help                show this help
 

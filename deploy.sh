@@ -1520,6 +1520,8 @@ hardcoded_defaults = OrderedDict([
     ("web_bind", os.environ["FORWARD_DEPLOY_DEFAULT_WEB_BIND"]),
     ("web_ui_enabled", env_bool("FORWARD_DEPLOY_DEFAULT_WEB_UI_ENABLED")),
     ("web_tls", True),
+    ("web_tls_cert_file", ""),
+    ("web_tls_key_file", ""),
     ("web_port", env_int("FORWARD_DEPLOY_DEFAULT_WEB_PORT")),
     ("web_token", os.environ["FORWARD_DEPLOY_DEFAULT_WEB_TOKEN"]),
     ("plugin_admin_token", os.environ["FORWARD_DEPLOY_DEFAULT_PLUGIN_ADMIN_TOKEN"]),
@@ -1534,7 +1536,6 @@ hardcoded_defaults = OrderedDict([
     ("managed_network_auto_repair", True),
     ("plugins_enabled", False),
     ("plugins_dataplane_enabled", False),
-    ("plugins_isolation", True),
     ("plugins_min_sandbox_level", "full"),
     ("plugins_require_signed_packages", True),
     ("plugins_remote_install_enabled", False),
@@ -1581,6 +1582,8 @@ hardcoded_defaults = OrderedDict([
     ("kernel_nat_port_max", 65535),
     ("kernel_tc_flow_cache", True),
     ("xdp_generic", True),
+    ("device_table", False),
+    ("kernel_ipv6_maps", False),
     ("experimental_features", OrderedDict([
         ("bridge_xdp", False),
         ("kernel_traffic_stats", False),
@@ -1747,7 +1750,9 @@ if bind_exposes_remote_clients(result["web_bind"]):
 
 # Hashed tokens take the place of their plaintext member. An empty
 # plugin_admin_token (the API off) stays plaintext: there is nothing to hide.
-dropped_keys = set()
+# plugins_isolation does nothing any more (plugins always run in their own
+# processes), but earlier versions of this script wrote it into every config.
+dropped_keys = {"plugins_isolation"}
 for plain_key, hashed_key in TOKEN_FIELDS:
     if plain_key not in hashed_tokens:
         continue

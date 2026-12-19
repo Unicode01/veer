@@ -173,7 +173,6 @@ try:
         "kernel_engine_order": ["tc"],
         "plugins_enabled": True,
         "plugins_dataplane_enabled": True,
-        "plugins_isolation": False,
         "plugins_min_sandbox_level": "none",
         "plugins_require_signed_packages": False,
         "plugins_remote_install_enabled": False,

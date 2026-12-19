@@ -272,7 +272,7 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
-    let clis: [(&str, Cli); 5] = [
+    let clis: [(&str, Cli); 6] = [
         (
             "plugin",
             if edition::PLUGIN_HOST {
@@ -285,6 +285,7 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         ("hot-restart", crate::hot_restart_cli::run_hot_restart_cli),
         ("tls", crate::tls_cli::run_tls_cli),
         ("token", crate::token_cli::run_token_cli),
+        ("config", crate::config_check::run_config_cli),
     ];
     for (command, cli) in clis {
         let (handled, result) = cli(rest, &mut stdout, &mut stderr);
@@ -389,6 +390,11 @@ pub fn run_daemon(config_path: &str) {
     };
     for warning in crate::config::remote_management_token_warnings(Some(&cfg)).iter() {
         log::printf!("security warning: {warning}");
+    }
+    if let Ok(data) = std::fs::read(config_path) {
+        for warning in crate::config_check::check_config(&data, &cfg).warnings {
+            log::printf!("config: {warning}");
+        }
     }
     log_startup_phase("load config", &phase_started_at, &startup_started_at);
     let features = cfg.enabled_experimental_features();
