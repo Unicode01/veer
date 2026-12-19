@@ -1,7 +1,7 @@
 #!/bin/sh
 # veer_kfuncs with DKMS and the daemon's build after a kernel upgrade, on a
-# test machine (docs/KERNEL.md "内核升级后自动重编"). Runs as root inside
-# netns_wrap.sh; run.sh starts it.
+# test machine (docs/KERNEL.md "Rebuilding automatically after a kernel
+# upgrade"). Runs as root inside netns_wrap.sh; run.sh starts it.
 #
 #   dkms     `veer kfuncs dkms install` with the real dkms: registered, built
 #            for the running kernel with BTF and handed to Veer; another

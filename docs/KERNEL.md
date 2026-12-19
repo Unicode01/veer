@@ -1,241 +1,243 @@
-# 可选内核扩展
+# Optional Kernel Extension
 
-`veer_kfuncs.ko` 为 TC/eBPF 插件提供版本化包处理能力。GitHub Release 的二进制带模块支持（内嵌 probe 与模块源码），但不附带 `.ko`；本地 `release.sh` 默认不带支持。两种构建都不调用 kbuild，也不增加模块加载权限；没有为任何内核安装过模块的主机照常使用基础数据面，不提示重建。基础 PPPoE/WG 插件继续使用原 eBPF 路径。
+English | [简体中文](KERNEL.zh-CN.md)
 
-## 数据路径
+`veer_kfuncs.ko` gives TC/eBPF plugins versioned packet processing capabilities. The binaries of GitHub Releases support the module (the probe and the module sources are embedded) but do not include a `.ko`; a local `release.sh` builds without support by default. Neither build calls kbuild or adds the privilege to load modules, and a host that never had the module installed for any kernel uses the basic dataplane as usual and is not asked to rebuild. The basic PPPoE/WG plugins keep using the original eBPF path.
 
-控制面、Veer NAT/flow/策略和插件编排保持现有分工。JavaScript 选择对象、准备接口和维护配置；逐包操作由 TC 与内核完成。
+## Data path
 
-| 操作 | 模块承担的工作 |
+The control plane, Veer's NAT/flows/policies and the plugin orchestration keep their existing division of work. The plugin's control plane chooses the object, prepares interfaces and maintains the configuration; the work per packet is done by TC and the kernel.
+
+| Operation | What the module does |
 | --- | --- |
-| PPPoE 出站 | 接收 GSO skb，在 C 内分段，逐段补 PPPoE 长度和校验和，再发到物理 WAN |
-| PPPoE 入站 | 校验会话与长度，去除 padding，调整 skb 头部，经单口 GRO cells 或兼容 veth GRO 后交给 local ingress |
-| WG 出站 | 去除 Ethernet 头，把 L3 skb 交给内核 WireGuard，保留 GSO |
-| WG 入站 | 补 Ethernet 头，经 WAN Core 本机边界回到核心 reply flow，允许 GRO/GSO |
+| PPPoE egress | Takes a GSO skb, segments it in C, adds the PPPoE length and checksum to each segment and sends it to the physical WAN |
+| PPPoE ingress | Checks the session and length, removes padding, adjusts the skb header, and hands the packet to local ingress through single-interface GRO cells or the compatible veth GRO |
+| WG egress | Removes the Ethernet header and hands the L3 skb to the kernel's WireGuard, keeping GSO |
+| WG ingress | Adds an Ethernet header and returns to the core's reply flow through WAN Core's local border, with GRO/GSO allowed |
 
-新 helper 允许 VPN 与 PPPoE 使用单口 WAN 边界，兼容路径继续保留 local/pipeline veth。NAT 和接口租约统一由 WAN Core 管理。收益来自减少交接层、延后分段、减少逐段 BPF 调用和包体搬移；模块仍使用独立 skb clone，必要时 COW。
+The new helper lets VPN and PPPoE use a single-interface WAN border; the compatible path keeps the local/pipeline veth. NAT and interface leases are managed by WAN Core in both cases. The gain comes from fewer handover layers, later segmentation, and fewer BPF calls and packet moves per segment; the module still works on an skb clone of its own, with COW where needed.
 
-PPPoE 的增强 veth 兼容路径为 local 开启 GRO，并关闭 pipeline 的 TSO，使解封装后的 TCP 数据包经同 netns 的双向 veth peer 进入已有 NAPI/GRO。纯 ACK 保留原接收路径，避免拖慢反方向上传；UDP、ICMP、IPv4 分片和带扩展头的 IPv6 也使用原路径。GRO 未开启、peer 不符合条件或仍启用 TSO 时自动回落直接 local ingress。单口路径改用该 WAN 自身的 GRO cells，无需 peer，也保留纯 ACK 的快速接收路径。
+The enhanced veth-compatible path of PPPoE turns GRO on for local and TSO off for pipeline, so that decapsulated TCP data packets enter the existing NAPI/GRO through the two-way veth peer in the same netns. Pure ACKs keep the original receive path, so that uploads in the other direction are not slowed down; UDP, ICMP, IPv4 fragments and IPv6 with extension headers use the original path too. When GRO is off, the peer does not qualify or TSO is still on, it falls back to direct local ingress automatically. The single-interface path uses the GRO cells of that WAN itself, needs no peer, and also keeps the fast receive path for pure ACKs.
 
-### 内核合并的 PPPoE 包（Linux 7.2 起）
+### PPPoE packets merged by the kernel (Linux 7.2 and later)
 
-主线从 7.2 起带 PPPoE GRO/GSO（55a5d8fca836；6.18、7.0、7.1 没有，Ubuntu 的 7.0 也没有）。它由内核的 `pppoe` 模块注册：模块加载后（例如主机上有 pppd 的内核模式 PPPoE），物理网卡收到的同一会话 TCP 包在 TC 之前就被合并，一个 PPPoE 头后面最多跟 64 KB 负载。pppoe_client 1.13.5 和 helper 1.3.1 起接受这种包，更早的版本会丢掉或改坏它们，下行 TCP 只剩约 1 Mbit/s；在这样的内核上用旧版本时，`ethtool -K <物理 WAN> gro off` 可以避开。
+Mainline has PPPoE GRO/GSO from 7.2 on (55a5d8fca836; 6.18, 7.0 and 7.1 do not have it, nor does Ubuntu's 7.0). It is registered by the kernel's `pppoe` module: once that is loaded (because pppd uses kernel mode PPPoE on the host, for example), TCP packets of one session that arrive on the physical card are merged before TC, with up to 64 KB of payload behind one PPPoE header. pppoe_client 1.13.5 and helper 1.3.1 and later accept such packets; earlier versions drop or damage them, and TCP downloads are left with about 1 Mbit/s. With an old version on such a kernel, `ethtool -K <physical WAN> gro off` avoids the problem.
 
-合并包带着分段长度和只算了伪首部的校验和，两者都按缓冲区里的位置记录，所以去掉 8 字节 PPPoE 头时后面的内容不能移动：基础数据面用 `bpf_skb_vlan_push` / `bpf_skb_vlan_pop` 把 PPPoE 头当作两层 VLAN 标签剥掉，helper 直接前移 skb 头部，并按分段长度检查 MTU。`scripts/verify-kfuncs-packets.py` 的 `merged` 检查用带 virtio 头的 tap 在任何内核上构造同样的包（IPv4/IPv6，最大 64 KB），要求拆开后每一段与发送方原来的帧逐字节相同；内核自己会合并时再跑一次下载。2026-12-18 在 7.2.0 虚拟机（基础数据面）和带同一段 GRO 代码的 6.12 虚拟机（基础数据面和 helper）上验证，单流下载：
+A merged packet carries a segment length and a checksum of the pseudo-header only, both recorded by position in the buffer, so what follows the 8-byte PPPoE header must not move when the header is removed. The basic dataplane strips the PPPoE header as if it were two VLAN tags, with `bpf_skb_vlan_push` / `bpf_skb_vlan_pop`; the helper moves the skb head forward directly and checks the MTU by the segment length. The `merged` check of `scripts/verify-kfuncs-packets.py` builds the same packets on any kernel with a tap that has virtio headers (IPv4/IPv6, up to 64 KB) and requires every segment, once split again, to equal the sender's original frame byte for byte; on a kernel that merges by itself it also runs a download. Verified on 2026-12-18 in a 7.2.0 virtual machine (basic dataplane) and in a 6.12 virtual machine with the same GRO code (basic dataplane and helper), single-flow download:
 
-| 路径（6.12 虚拟机，物理口 GRO 合并到 64 KB） | 修复前 IPv4 / IPv6 | 修复后 IPv4 / IPv6 |
+| Path (6.12 virtual machine, physical port merging with GRO up to 64 KB) | IPv4 / IPv6 before the fix | IPv4 / IPv6 after the fix |
 | --- | --- | --- |
-| 基础 | 1 / 133 Mbit/s | 330 / 363 Mbit/s |
+| Basic | 1 / 133 Mbit/s | 330 / 363 Mbit/s |
 | helper | 1 / 1 Mbit/s | 2864 / 2723 Mbit/s |
 
-同一虚拟机上不合并时基础路径约 390–590 Mbit/s、helper 约 1.8–2.7 Gbit/s：基础路径的发送端逐包封装，是这个拓扑的瓶颈，合并对它没有额外收益。
+Without merging, the same virtual machine reaches about 390–590 Mbit/s on the basic path and about 1.8–2.7 Gbit/s with the helper: the sender of the basic path encapsulates packet by packet and is the bottleneck of this topology, so merging gives it nothing extra.
 
-## 构建与部署
+## Building and deployment
 
-使用一键部署时最简单：release 二进制已带支持，在目标机准备 make、内核使用的编译器和匹配的 headers 后执行下面的命令。bootstrap 会用下载的二进制运行 `veer kfuncs build`，把模块交给 deploy 安装：
+The one-command deployment is the easiest: release binaries already support the module. Install make, the compiler the kernel uses and matching headers on the target host, then run the command below. bootstrap runs `veer kfuncs build` with the downloaded binary and hands the module to deploy for installation:
 
 ```sh
 VEER_BUILD_KERNEL_MODULE=1 VEER_INSTALL_KERNEL_MODULE=1 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)
 ```
 
-自行构建时，在目标 Linux 主机或匹配的构建环境准备编译器、clang、kmod、pahole 和**精确匹配目标内核**的 headers/build tree。增强路径要求 Linux 6.1+，以及启用 BPF syscall/JIT、内核 BTF、模块、模块 BTF 和 `CONFIG_GRO_CELLS`；最终以实际 kfunc probe 为准。发行版签名策略、Secure Boot/lockdown 也可能阻止加载，需由管理员签名及信任模块。
+To build it yourself, prepare a compiler, clang, kmod, pahole and the headers/build tree that **match the target kernel exactly**, on the target Linux host or in a matching build environment. The enhanced path needs Linux 6.1+ with the BPF syscall/JIT, kernel BTF, modules, module BTF and `CONFIG_GRO_CELLS` enabled; what counts in the end is the actual kfunc probe. A distribution's signing policy or Secure Boot/lockdown may also prevent loading; the administrator then has to sign and trust the module.
 
 ```sh
-# 原构建方式仍默认不带模块。
+# The original way of building still has no module by default.
 bash release.sh amd64
 
-# 只要带支持的二进制、不编译 .ko（发布构建使用）；模块到目标机用 veer kfuncs build 构建。
+# Only a binary with support, without compiling a .ko (used by release builds); build the module on the target host with veer kfuncs build.
 VEER_KFUNCS_SUPPORT=1 bash release.sh amd64 arm64
 
-# 可选：原生构建匹配当前内核的模块、probe 和带支持的二进制。
+# Optional: natively build the module for the running kernel, the probe and a binary with support.
 VEER_BUILD_KERNEL_MODULE=1 bash release.sh amd64
 
-# 将二进制、部署脚本、配置和 kernel/<release>/veer_kfuncs.ko 一并上传。
+# Upload the binary, the deployment script, the configuration and kernel/<release>/veer_kfuncs.ko together.
 VEER_INSTALL_KERNEL_MODULE=1 bash deploy.sh
 ```
 
-ARM64 主机使用 `arm64`。veer 二进制可以交叉构建；`.ko` 必须匹配目标架构、内核配置、符号版本和 vermagic，不能把一台主机的模块作为通用 Linux 发布物。内核更新后的重建见下文“内核升级”。bootstrap 不自动安装构建模块所需的 headers 和工具。
+On ARM64 hosts use `arm64`. The veer binary can be cross-built; the `.ko` must match the target architecture, kernel configuration, symbol versions and vermagic, so a module built on one host is not something to distribute for Linux in general. Rebuilding after a kernel update is described in "Kernel upgrades" below. bootstrap does not install the headers and tools needed to build the module.
 
-单独构建及非默认 build tree：
+Building it alone, and with a build tree in another place:
 
 ```sh
 KDIR=/lib/modules/$(uname -r)/build sh scripts/build-kernel-module.sh
 cargo build --release -p veer --features veer_kfuncs   # target/release/veer
 ```
 
-若 headers 包缺少 vmlinux，脚本仅在模块尚无 BTF 时，使用匹配的 base BTF、pahole 和 `resolve_btfids` 补齐，兼容工具原地更新 ELF 和输出独立 BTF 文件的两种方式。原生构建默认读取 `/sys/kernel/btf/vmlinux`；跨内核必须显式提供 `VMLINUX_BTF`。发行版没打包工具时可从对应内核源码构建 `tools/bpf/resolve_btfids`，通过 `RESOLVE_BTFIDS=/absolute/path/resolve_btfids` 指定。不能使用其他内核的 base BTF 冒充匹配版本。
+If the headers package has no vmlinux, the script uses a matching base BTF, pahole and `resolve_btfids` to add the BTF, only while the module has none; both tools that update the ELF in place and tools that write a separate BTF file are supported. A native build reads `/sys/kernel/btf/vmlinux` by default; for another kernel `VMLINUX_BTF` must be given explicitly. If the distribution does not package the tool, build `tools/bpf/resolve_btfids` from the matching kernel source and name it with `RESOLVE_BTFIDS=/absolute/path/resolve_btfids`. The base BTF of another kernel cannot stand in for the matching one.
 
-Veer 加载 `<Veer 可执行文件目录>/kernel/<uname -r>/veer_kfuncs.ko`，要求 root 所有、普通文件、无 group/world 写权限。systemd 单元在任一内核版本已部署模块时增加 `CAP_SYS_MODULE`，并准备 `/run/veer-kfuncs`；默认部署不增加此权限。模块缺失、加载被拒绝、ABI/probe 不兼容时记录原因，使用基础路径。
+Veer loads `<directory of the veer executable>/kernel/<uname -r>/veer_kfuncs.ko`, which must be a regular file owned by root without write permission for group or world. The systemd unit adds `CAP_SYS_MODULE` and prepares `/run/veer-kfuncs` once a module has been deployed for any kernel version; the default deployment does not add this privilege. When the module is missing, loading is refused, or the ABI/probe is incompatible, the reason is recorded and the basic path is used.
 
-`VEER_INSTALL_KERNEL_MODULE=1` 安装上传目录中所有 `kernel/<release>/veer_kfuncs.ko`，逐个校验目录名与 vermagic 一致；至少需要一个版本，缺少当前内核的模块时只警告。校验在修改配置/插件前完成，模块文件原子替换；更新失败回滚时恢复每个旧模块文件或删除新增的文件。已经加载的模块遵循下面的引用与卸载规则，不会强制替换运行中的代码。
+`VEER_INSTALL_KERNEL_MODULE=1` installs every `kernel/<release>/veer_kfuncs.ko` in the upload directory and checks for each that the directory name matches the vermagic. At least one version is needed; a missing module for the running kernel is only a warning. The check is done before the configuration or plugins are changed, and module files are replaced atomically; when a failed update is rolled back, every old module file is restored and added files are deleted. A module that is already loaded follows the reference and unload rules below; running code is never replaced by force.
 
-### 内核升级
+### Kernel upgrades
 
-带 `-tags veer_kfuncs` 构建的二进制内嵌了与自身 probe 匹配的模块源码。内核升级并重启后，新版本目录下没有模块，Veer 照常启动并使用基础数据面；已为其他内核安装过模块时，启动日志、`GET /api/kernel/runtime` 的 `kernel_helper_module` 和 WebUI 内核运行时页会给出缺失的内核版本、已有模块的版本和重建命令。安装新内核的 headers 后在主机上执行：
+A binary built with `--features veer_kfuncs` embeds the module sources that match its own probe. After a kernel upgrade and a reboot there is no module in the directory of the new version, and Veer starts as usual with the basic dataplane. If a module was installed for another kernel before, the start-up log, `kernel_helper_module` in `GET /api/kernel/runtime` and the kernel runtime page of the WebUI name the missing kernel version, the versions that have a module and the command to rebuild. Install the headers of the new kernel, then run on the host:
 
 ```sh
-veer kfuncs status       # 未链接进 PATH 时用 /opt/veer/veer
+veer kfuncs status       # use /opt/veer/veer if it is not linked into PATH
 veer kfuncs build
 systemctl restart veer   # OpenRC: rc-service veer restart
 ```
 
-`build` 需要 root、make、内核使用的编译器和 headers（Debian/Ubuntu `linux-headers-<release>`、Proxmox VE `proxmox-headers-<release>`、RHEL/Fedora `kernel-devel-<release>`）；headers 不带 vmlinux 时还需要 pahole 和 `resolve_btfids`（pahole 经 binutils 的 objcopy 写入 BTF，与 kbuild 相同，不需要 LLVM），并以运行中内核的 `/sys/kernel/btf/vmlinux` 生成模块 BTF，因此默认在新内核启动后执行。源码解压到私有临时目录构建，产物校验模块名、vermagic 和 BTF 后原子安装为 root 所有的 0644 文件；模块已存在时需 `--force`。重启 Veer 后新拨号的 PPPoE 会话才切到单口边界。
+`build` needs root, make, the compiler the kernel uses and the headers (`linux-headers-<release>` on Debian/Ubuntu, `proxmox-headers-<release>` on Proxmox VE, `kernel-devel-<release>` on RHEL/Fedora); when the headers have no vmlinux it also needs pahole and `resolve_btfids` (pahole writes the BTF through objcopy of binutils, like kbuild, so LLVM is not needed). The module BTF is made from `/sys/kernel/btf/vmlinux` of the running kernel, so by default the command is run after booting the new kernel. The sources are unpacked and built in a private temporary directory; after the module name, vermagic and BTF have been checked, the result is installed atomically as a 0644 file owned by root. `--force` is needed when the module already exists. After restarting Veer, newly dialled PPPoE sessions use the single-interface border.
 
-也可以在重启前为待启动内核预构建：`--kernel <release>` 加上该内核的 `--vmlinux-btf`（例如调试包中的 vmlinux），`--kdir` 指定非默认 build tree；或在其他主机构建后放入上传目录的 `kernel/<release>/` 交给 deploy 安装。
+You can also build for a kernel before booting it: `--kernel <release>` with that kernel's `--vmlinux-btf` (a vmlinux from a debug package, for example), and `--kdir` for a build tree in another place; or build on another host, put the result into `kernel/<release>/` of the upload directory and let deploy install it.
 
-默认不自动编译：那需要在主机上常驻工具链和匹配 headers。需要时用下一节的 `veer kfuncs dkms install` 打开。跨大版本时编译和 probe 通过也不代表 GRO/skb 语义未变，升级大版本前仍应在测试机运行 `scripts/verify-kernel-module.sh`。
+Nothing is compiled automatically by default, because that needs a toolchain and matching headers on the host all the time. If you want it, turn it on with `veer kfuncs dkms install` of the next section. Even when compiling and the probe succeed across major versions, this does not prove that the GRO/skb semantics are unchanged; run `scripts/verify-kernel-module.sh` on a test machine before upgrading to another major version.
 
-### 内核升级后自动重编（DKMS）
+### Rebuilding automatically after a kernel upgrade (DKMS)
 
 ```sh
-apt install dkms proxmox-default-headers   # Debian 用 linux-headers-amd64（cloud 内核 linux-headers-cloud-amd64），Ubuntu linux-headers-generic
-veer kfuncs dkms install                   # 取消: veer kfuncs dkms remove
+apt install dkms proxmox-default-headers   # Debian: linux-headers-amd64 (cloud kernel: linux-headers-cloud-amd64), Ubuntu: linux-headers-generic
+veer kfuncs dkms install                   # to undo: veer kfuncs dkms remove
 ```
 
-`install` 把二进制内嵌的模块源码登记到 DKMS（`/usr/src/veer_kfuncs-<版本>/`），在 Veer 目录写下 `kernel/dkms.json`，再让 DKMS 为当前内核构建一次，整条链在这时就验证过。headers 元包让每个新内核都带上自己的 headers。之后内核升级分两步：
+`install` registers the module sources embedded in the binary with DKMS (`/usr/src/veer_kfuncs-<version>/`), writes `kernel/dkms.json` in Veer's directory, and has DKMS build once for the running kernel, so the whole chain is verified right then. The headers meta package makes every new kernel come with its headers. Later kernel upgrades have two steps:
 
-1. **装新内核时（DKMS）**：DKMS 运行源码目录里的 `dkms-build.sh`，它调用 Veer 二进制 `veer kfuncs build --dkms-output`，用二进制内嵌的源码（与它的 ABI probe 一致）为新内核编译。新内核还没启动，拿不到它的 BTF：只有 headers 带 vmlinux，或者找得到该内核的 vmlinux（`/usr/lib/debug/boot/vmlinux-<版本>`、`/usr/lib/debug/lib/modules/<版本>/vmlinux`、`/boot/vmlinux-<版本>`）时，编出带 BTF 的模块并装进 Veer 目录，新内核一启动就能用。Debian 12/13 的 headers 带一份只含 BTF 的 vmlinux，装内核时就编好可用的模块；Proxmox VE 的 headers 不带，靠下一步。否则这次只检查源码能否在新内核上编过，结果记在 `kernel/<版本>/auto-build.json`。编译失败时装一个不会加载的占位模块，DKMS 照常完成：可选模块不应挡住内核升级。DKMS 装进 `/lib/modules/<版本>/updates/dkms/` 的那份 Veer 从不加载。
-2. **开机后（主路径）**：daemon 照常启动，当前内核没有模块就用基础数据面，联网不等编译。就绪 10 秒后，若当前内核没有模块、也没有已加载的模块，daemon 在后台线程以 nice 19 运行与 `veer kfuncs build` 相同的构建（BTF 取自运行中内核），装进 Veer 目录后写热重启标记并正常退出；服务管理器（systemd `Restart=always`、OpenRC supervise-daemon）把它拉起，新进程热启动并加载模块，连接与内核 NAT 状态保留。新进程就绪后删除这次写的标记。
+1. **When the new kernel is installed (DKMS)**: DKMS runs `dkms-build.sh` in the source directory, which calls the Veer binary with `veer kfuncs build --dkms-output` to compile the sources embedded in the binary (the ones that match its ABI probe) for the new kernel. The new kernel is not running yet, so its BTF cannot be read from it. Only when the headers include a vmlinux, or the kernel's vmlinux can be found (`/usr/lib/debug/boot/vmlinux-<release>`, `/usr/lib/debug/lib/modules/<release>/vmlinux`, `/boot/vmlinux-<release>`), is a module with BTF built and put into Veer's directory, ready as soon as the new kernel boots. The headers of Debian 12/13 include a vmlinux that has only the BTF, so a usable module is built when the kernel is installed; those of Proxmox VE do not, which leaves it to the next step. Otherwise this run only checks that the sources compile for the new kernel and records the result in `kernel/<release>/auto-build.json`. If compiling fails, a placeholder module that is never loaded is installed and DKMS completes as usual: an optional module must not block a kernel upgrade. Veer never loads the copy that DKMS puts into `/lib/modules/<release>/updates/dkms/`.
+2. **After booting (the main path)**: the daemon starts as usual and uses the basic dataplane when there is no module for the running kernel, so the network does not wait for compiling. 10 seconds after it is ready, if the running kernel has no module and none is loaded, the daemon runs the same build as `veer kfuncs build` in a background thread at nice 19 (with the BTF of the running kernel), installs the module into Veer's directory, writes the hot restart marker and exits normally. The service manager (systemd `Restart=always`, OpenRC supervise-daemon) starts it again; the new process hot-starts and loads the module, with connections and the kernel's NAT state kept. Once the new process is ready it deletes the marker written this time.
 
-失败（没有 headers、编译或生成 BTF 失败）时原因写进 `kernel/<版本>/auto-build.json`，`GET /api/kernel/runtime` 的 `kernel_helper_module.auto_build`、`veer kfuncs status` 和 WebUI 内核运行时页显示它和重建命令。同一份源码在同一内核上开机构建失败过就不再自动重试，免得每次启动都编译；失败原因是缺 headers 而现在已经装上时例外。手动 `veer kfuncs build` 随时可以。
+When this fails (no headers, or compiling or making the BTF fails), the reason is written to `kernel/<release>/auto-build.json`, and `kernel_helper_module.auto_build` in `GET /api/kernel/runtime`, `veer kfuncs status` and the kernel runtime page of the WebUI show it with the command to rebuild. Once the same sources have failed to build on the same kernel after booting, they are not tried again automatically, so that not every start compiles; the exception is a failure for missing headers when the headers have been installed since. `veer kfuncs build` can be run by hand at any time.
 
-- DKMS 包名 `veer_kfuncs`，版本 `<MODULE_VERSION>-<源码 SHA-256 前 8 位>`。重新登记先移除 Veer 登记过的旧版本，只认带 `.veer` 签名文件的源码目录。`remove` 取消登记、删除源码目录和 `kernel/dkms.json`，已装进 Veer 目录的模块保留。
-- `kernel/dkms.json` 存在时 deploy.sh 给服务加 `CAP_SYS_MODULE` 并准备 `/run/veer-kfuncs`；更新 Veer 后源码变了时运行 `veer kfuncs dkms install --refresh` 重新登记（不编译）。在从未装过模块的主机上第一次 `install` 后，重新部署一次服务才有加载模块的权限；在那之前 daemon 照样在后台编好模块，但不为它热重启，日志说明原因。
-- 自行重启需要服务管理器在进程退出后拉起它，并配置了热重启标记（`VEER_HOT_RESTART_MARKER`，deploy.sh 的单元都有）；否则 daemon 只记录“已编好，重启 Veer 后加载”。deploy.sh 的 systemd 单元把 75 当作正常退出（`SuccessExitStatus=75`），日志里不出现失败。
-- headers 元包要和实际启动的内核同一 flavour：Debian cloud 镜像装 `linux-image-amd64` 时会顺带升级 `linux-image-cloud-amd64`，GRUB 默认启动版本号相同的 cloud 内核，它没有 headers 时状态页给出要装的包名。
-- Veer 二进制被移走后 `dkms-build.sh` 直接编登记时的源码（不带 BTF），仍不会让内核安装失败。
-- 在开机时运行 `dkms autoinstall` 的发行版（如 Fedora 的 dkms.service），装内核时没编过的内核会在开机联网前编译一次；Debian/Ubuntu/PVE 只在装内核时运行。
+- The DKMS package is named `veer_kfuncs` with the version `<MODULE_VERSION>-<first 8 digits of the sources' SHA-256>`. Registering again first removes the old versions Veer registered, recognizing only source directories with the signature file `.veer`. `remove` unregisters, deletes the source directory and `kernel/dkms.json`, and keeps the modules already installed in Veer's directory.
+- While `kernel/dkms.json` exists, deploy.sh gives the service `CAP_SYS_MODULE` and prepares `/run/veer-kfuncs`; when an update of Veer changes the sources it runs `veer kfuncs dkms install --refresh` to register them again (without compiling). After the first `install` on a host that never had the module, the service needs one more deployment before it may load modules. Until then the daemon still builds the module in the background but does not hot-restart for it, and the log says why.
+- Restarting itself needs a service manager that starts the process again after it exits, and a configured hot restart marker (`VEER_HOT_RESTART_MARKER`, which all units of deploy.sh have); otherwise the daemon only records "built, restart Veer to load it". The systemd unit of deploy.sh treats 75 as a normal exit (`SuccessExitStatus=75`), so the log shows no failure.
+- The headers meta package must be of the same flavour as the kernel that actually boots: on a Debian cloud image, installing `linux-image-amd64` also upgrades `linux-image-cloud-amd64`, and GRUB boots the cloud kernel of the same version by default. When that one has no headers, the status page names the package to install.
+- If the Veer binary has been moved away, `dkms-build.sh` compiles the registered sources directly (without BTF) and still does not make the kernel installation fail.
+- Distributions that run `dkms autoinstall` at boot (such as Fedora's dkms.service) compile once, before the network is up, for a kernel that was not built when it was installed; Debian/Ubuntu/PVE run it only when a kernel is installed.
 
-验收脚本 `scripts/kfuncs-box/run.sh`（真实 dkms，netns 中的 Egress NAT 和一条 20 ms 一次的 TCP 流，服务管理器用 3 秒后拉起的循环模拟）。2026-12-14 在测试机（Debian 12，6.12.117 cloud，4 核，dkms 3.0.10）63/63 通过：
+The acceptance script `scripts/kfuncs-box/run.sh` (real dkms, egress NAT in a netns with a TCP flow that ticks every 20 ms, and a loop that restarts after 3 seconds in place of the service manager) passed 63/63 on the test machine on 2026-12-14 (Debian 12, 6.12.117 cloud, 4 cores, dkms 3.0.10):
 
-- `dkms install` 7.1 秒，为运行中内核编出带 BTF 的模块并交给 Veer；另一个已装内核 6.12.74 的 headers 带 vmlinux 时同样交给 Veer，拿掉 vmlinux 后只做编译检查（记录 `checked`，Veer 目录里没有它的模块）。去掉 Veer 二进制时 `dkms-build.sh` 编登记的源码；源码编不过或 Veer 构建失败时都装上占位模块，退出码 0。
-- 开机路径：daemon 启动 5.0 秒后客户端经基础数据面的 NAT 连上；API 应答后 10.1 秒开始编译，编译 3.7 秒，随后以 75 退出；从退出到新进程 API 应答 8.4 秒（其中 3 秒是拉起延迟），模块已加载、标记已删、只编了一次。这条 TCP 连接始终是同一条，没有断开，tick 最长间隔 26 ms。
-- 没有 headers：记录 `failed`、`headers_missing`，API 的 `reason` 末尾带上原因，进程不重启；下次启动不再编译并在日志说明；headers 装回后再次启动即编译、热重启、加载。
-- `dkms remove` 后 dkms 中、`/usr/src`、`/lib/modules/*/updates/dkms` 都没有残留，Veer 目录里的模块保留。
-- 运行中内核的 headers 不带 vmlinux、主机没有 llvm-objcopy（脚本用一个总是失败的同名程序顶替）时照样编出带 BTF 的模块。
+- `dkms install` took 7.1 seconds and built a module with BTF for the running kernel and handed it to Veer. Another installed kernel, 6.12.74, was handed over as well when its headers had a vmlinux; with the vmlinux taken away only the compile check ran (recorded as `checked`, no module for it in Veer's directory). Without the Veer binary `dkms-build.sh` compiled the registered sources; when the sources did not compile or Veer's build failed, the placeholder module was installed with exit code 0.
+- The path after booting: 5.0 seconds after the daemon started, the client was connected through the basic dataplane's NAT; compiling started 10.1 seconds after the API answered and took 3.7 seconds, then the process exited with 75. From the exit until the new process's API answered took 8.4 seconds (3 of them the restart delay), with the module loaded, the marker deleted and exactly one build. The TCP connection was the same one throughout and never broke; the longest gap between ticks was 26 ms.
+- Without headers: `failed` and `headers_missing` are recorded, `reason` in the API ends with the cause, and the process does not restart. The next start does not compile again and says so in the log; after the headers are back, the next start compiles, hot-restarts and loads.
+- After `dkms remove` nothing is left in dkms, `/usr/src` or `/lib/modules/*/updates/dkms`, and the modules in Veer's directory are kept.
+- With headers of the running kernel that have no vmlinux and a host without llvm-objcopy (the script puts a program of the same name in its place that always fails), a module with BTF is still built.
 
-真实升级与重启：2026-12-14 在一次性 PVE 虚拟机（Debian 13 cloud 镜像，4 核 4 GB，dkms 3.2.2，测试网络在 `veer.service` 之前建好，客户端经 Egress NAT 收一条 20 ms 一次的 TCP 流）上：
+A real upgrade with reboots: on 2026-12-14 in a throwaway PVE virtual machine (Debian 13 cloud image, 4 cores, 4 GB, dkms 3.2.2; the test network was set up before `veer.service`, and the client received a TCP flow ticking every 20 ms through egress NAT):
 
-- 通用内核 6.12.117 上 `dkms install` 14.4 秒，重新部署后模块加载。
-- 升级到 6.12.121（`apt-get install linux-image-amd64 linux-headers-amd64`，45 秒）：DKMS 用 headers 里的 vmlinux 编好带 BTF 的模块交给 Veer。重启后 Veer 在开机 9.1 秒启动即加载模块，客户端 15.1 秒连上，之后没有断开。
-- 6.12.121 cloud，headers 的 vmlinux 用 dpkg-divert 拿掉（与 Proxmox VE 相同）：装 headers 时 DKMS 只做检查。重启后 Veer 开机 8.3 秒启动，基础数据面 8.9 秒就绪，客户端 13.9 秒连上；23.5 秒开始后台编译，4.3 秒编好，以 75 退出，3 秒后被拉起，36.8 秒热重启加载模块。这条连接始终是同一条，tick 最长间隔 21 ms。再次启动这个内核时直接加载，不再编译。
-- 这一步第一次失败：pahole 默认用 llvm-objcopy 写入 BTF，主机没有 LLVM（测试机装着 LLVM，所以没暴露）。`build.sh` 现在像 kbuild 一样让 pahole 使用 objcopy。
-- 没有 headers 的 6.12.100 cloud：客户端开机 13.4 秒连上，23.4 秒记录 `failed`、`headers_missing`，API 和 `veer kfuncs status` 给出要装的包名，进程没有重启（NRestarts=0）。
+- On the generic kernel 6.12.117 `dkms install` took 14.4 seconds, and the module was loaded after redeploying.
+- Upgrade to 6.12.121 (`apt-get install linux-image-amd64 linux-headers-amd64`, 45 seconds): DKMS built a module with BTF from the vmlinux in the headers and handed it to Veer. After the reboot Veer started 9.1 seconds after boot and loaded the module at once; the client connected at 15.1 seconds and was not interrupted afterwards.
+- 6.12.121 cloud, with the vmlinux of the headers taken away with dpkg-divert (as on Proxmox VE): when the headers were installed DKMS only ran the check. After the reboot Veer started at 8.3 seconds, the basic dataplane was ready at 8.9 and the client connected at 13.9; the background build started at 23.5 seconds, took 4.3 seconds and the process exited with 75, was started again 3 seconds later, and at 36.8 seconds had hot-restarted with the module loaded. The connection was the same one throughout, with a longest gap between ticks of 21 ms. Starting this kernel again loads the module directly without compiling.
+- This step failed the first time: pahole uses llvm-objcopy by default to write the BTF, and the host had no LLVM (the test machine has it, so the problem had not shown). `build.sh` now makes pahole use objcopy, as kbuild does.
+- 6.12.100 cloud without headers: the client connected 13.4 seconds after boot, `failed` and `headers_missing` were recorded at 23.4 seconds, the API and `veer kfuncs status` named the package to install, and the process did not restart (NRestarts=0).
 
-## 生命周期与插件契约
+## Life cycle and the contract with plugins
 
-Veer 在启动插件之前加载并探测模块。宿主只有在 probe 实际调用成功后才发布 `dataplane.kfuncs.handoff.v1`；另行调用接收注入 probe 成功后发布 `dataplane.kfuncs.handoff_ingress.v1`，旧模块不会误报。插件通过 `plugin.host().available_features` 选择对象。VPN 有基础、`-kfuncs.o` 和 `-direct.o` 三份对象；只有新能力与 direct 对象均可用才省去 veth peer。构建插件对象本身不需要模块 headers。
+Veer loads and probes the module before it starts plugins. The host publishes `dataplane.kfuncs.handoff.v1` only after the probe has really called the function, and `dataplane.kfuncs.handoff_ingress.v1` only after another probe has called the receive injection, so an old module is never reported wrongly. Plugins choose their object through `plugin.host().available_features`. VPN has three objects, the basic one, `-kfuncs.o` and `-direct.o`; the veth peer is left out only when both the new capability and the direct object are available. Building plugin objects does not need the module's headers.
 
-能力是运行中模块实例的结果，不等同于编译标签。模块出现、移除或重新加载后，能力查询按实例重新探测。已经附加的程序不因一次查询切换对象，需正常重载/重启以协调对象和接口设置。
+A capability is the result of the module instance that is running, not the same as a build option. When a module appears, goes away or is loaded again, the capability query probes again for that instance. Programs that are attached do not change their object because of one query; a normal reload or restart is needed to coordinate objects and interface settings.
 
-helper 1.2.0 增加 `veerwan` 单口边界。独立 probe 实际调用 `veer_kfuncs_wan_v1()` 成功后，宿主发布 `dataplane.kfuncs.wan.v1`。PPPoE 1.8.0 与 WAN Core 1.6.0 在新建会话时选用 `direct_gro`：本机 TC egress 封装并执行 GSO 分段，物理 WAN TC ingress 解封装后进入该口专属的 GRO cells；纯 ACK 绕过聚合队列。每个 PPPoE WAN 只新增一个接口，且保留下行 GRO。没有这项能力时继续使用原 veth 路径。已在线的 veth 会话不会因插件升级而被拆除，重新拨号才切换边界。
+helper 1.2.0 adds the single-interface border `veerwan`. After a separate probe has really called `veer_kfuncs_wan_v1()`, the host publishes `dataplane.kfuncs.wan.v1`. PPPoE 1.8.0 and WAN Core 1.6.0 use `direct_gro` for new sessions: local TC egress encapsulates and segments GSO, and TC ingress of the physical WAN decapsulates into the GRO cells of that interface; pure ACKs bypass the merging queue. Each PPPoE WAN adds only one interface and keeps GRO for downloads. Without this capability the original veth path stays in use. A veth session that is online is not taken down by a plugin upgrade; the border changes only when the session is dialled again.
 
-`net.link.ensureHelperWAN()` 使用与其他建口 API 相同的 `net.admin`、`link.create` 接口范围、所有权和回滚限制。GRO 队列与各自网口共同创建和销毁，普通 dummy/veth 不受影响；单口缺失、类型不匹配或 helper 不可用时仅停用对应隧道并保留配置重试。模块卸载会注销其所有 `veerwan`，因此仍须先正常释放活动数据面引用。
+`net.link.ensureHelperWAN()` has the same `net.admin` and `link.create` interface scope, ownership and rollback rules as the other APIs that create interfaces. The GRO queues are created and destroyed together with their interface, and ordinary dummy/veth devices are not affected. When the interface is missing, has the wrong type or the helper is unavailable, only the tunnel concerned is disabled, and its configuration is kept and tried again. Unloading the module unregisters all its `veerwan` devices, so the references of the active dataplane must still be released normally first.
 
-### 网桥路径（helper 1.3.0）
+### Bridge paths (helper 1.3.0)
 
-helper 1.3.0 增加 `veer_bridge_path_v1()`：给出网桥（或网桥上的 802.1Q 设备）的 ifindex 和目的 MAC，用 `dev_fill_forward_path`（nft flowtable 使用的同一个内核接口）读出这一帧离开网桥的成员口，以及它在该口上的 VLAN 标签（0 为不打标签）。只认 802.1Q，两层标签、802.1ad 和交换芯片代打的标签都返回 `-EOPNOTSUPP`；成员口须在运行且有载波。daemon 启动时先加载模块，再用独立 probe 实际调用它，成功后 TC 对象以加载时设置 `forward_load_bridge_kfunc=1` 加载。probe 不成功（没有模块、旧模块）时，加载前把这些调用改写成 verifier 走不到的 poison 调用，程序不引用模块，行为与没有这项功能时完全相同。daemon 运行中才加载的模块在下次启动或热更新时生效；热更新预检按即将生效的设置比对。程序引用模块期间模块无法卸载，引用随程序释放（几秒内）。
+helper 1.3.0 adds `veer_bridge_path_v1()`: given the ifindex of a bridge (or of an 802.1Q device on a bridge) and a destination MAC, it uses `dev_fill_forward_path` (the same kernel interface nft flowtable uses) to read which member port the frame leaves the bridge through and its VLAN tag on that port (0 means untagged). Only 802.1Q is recognized; two tags, 802.1ad and tags added by a switch chip all return `-EOPNOTSUPP`. The member port must be running and have a carrier. At start the daemon first loads the module, then really calls the function with a separate probe, and after that succeeds it loads the TC object with the load-time setting `forward_load_bridge_kfunc=1`. When the probe fails (no module or an old one), these calls are rewritten before loading into poison calls the verifier can never reach, the program has no reference to the module, and the behaviour is exactly the same as without this feature. A module loaded while the daemon is running takes effect at the next start or hot update; the hot update preflight compares with the setting that is about to take effect. While programs refer to the module it cannot be unloaded; the references are released with the programs (within a few seconds).
 
-有了它，[README](README.md)“网桥后面的下一跳”不再只限于普通网桥：
+With it, "Next hops behind a bridge" in the [README](README.md) is no longer limited to ordinary bridges:
 
-- 开启 VLAN 过滤或 STP 的网桥，以及直达端口的网桥上的 802.1Q 设备，下一跳改由内核解析。连接缓存记录和端口转发的直达都写成员口和标签，发出前用 `bpf_skb_vlan_push` 打上标签（PCP 为 0）；该 VLAN 在端口上是 untagged 时不打。普通网桥仍查用户态镜像的（网桥，MAC）表，和没有模块时一样。
-- STP 端口状态是网桥的私有数据，内核里读它要持 RTNL，kfunc 不读。守护进程从链路信息读每个成员口的状态（`IFLA_BRPORT_STATE`），把可用的端口写进 `tc_bridge_links`（最多 4096 项）：up、处于 forwarding、不是网桥、MTU 不小于网桥。程序只往这张表里的端口发，内核解析出的端口不在表里时照旧经网桥发出。端口状态变化时内核会发链路事件，守护进程立即核对；端口失去资格、网桥不再由内核解析时，所有记录立即作废。
-- 内核解析的网桥不往（网桥，MAC）表写站点，守护进程仍在内存里记住每个站点（网桥，MAC，VLAN）所在的端口，站点换到别的端口时所有记录立即作废。
-- 保持原路径的情况（日志写明原因）：开启了按 VLAN 生成树（MST）的网桥、802.1ad VLAN 过滤、802.1ad VLAN 设备、带出口优先级映射（`egress-qos-map`）的 VLAN 设备，以及网桥或 VLAN 设备上有非默认 qdisc、出口过滤器或程序的。
+- For bridges with VLAN filtering or STP, and for 802.1Q devices on a bridge that sends straight to its ports, the kernel resolves the next hop. Flow cache records and direct port forwards store the member port and the tag, and the tag is added with `bpf_skb_vlan_push` before sending (PCP 0); it is not added when the VLAN is untagged on the port. An ordinary bridge still uses the (bridge, MAC) table mirrored in userspace, as without the module.
+- A port's STP state is private data of the bridge, and reading it in the kernel needs RTNL, so the kfunc does not read it. The daemon reads each member port's state from the link information (`IFLA_BRPORT_STATE`) and writes the usable ports into `tc_bridge_links` (4096 entries at most): up, forwarding, not a bridge, MTU no smaller than the bridge's. Programs send only to ports in this table; when the port the kernel resolved is not in it, the packet goes through the bridge as before. The kernel sends a link event when a port's state changes and the daemon compares at once; when a port no longer qualifies, or a bridge is no longer resolved by the kernel, all records are invalidated at once.
+- For bridges resolved by the kernel no stations are written into the (bridge, MAC) table, but the daemon still remembers in memory which port each station (bridge, MAC, VLAN) is on, and invalidates all records at once when a station moves to another port.
+- The original path is kept (with the reason in the log) for bridges with spanning trees per VLAN (MST), 802.1ad VLAN filtering, 802.1ad VLAN devices, VLAN devices with an egress priority map (`egress-qos-map`), and whenever the bridge or the VLAN device has a qdisc other than the default, an egress filter or a program.
 
-测试机（内核 6.12，4 vCPU）的 root 测试，egress NAT 的回程，每秒约 1.2–1.6 万个包，各跑 3 轮：同时开启 VLAN 过滤和 STP 的网桥、端口的 PVID 为 untagged 时，回程全部从成员口发出、不打标签，经网桥发送路径的每秒 2–3 个；客户端在 VLAN 7、路由器地址在网桥的 802.1Q 设备上时，回程从成员口带标签 7 发出（客户端只在它的 VLAN 设备上收得到），经网桥和 VLAN 设备的每秒 6–7 个；STP 还在 learning 的端口、两个端口成环时被 STP 阻塞的那个不写进表；站点换到另一个端口，0.2–0.3 ms 内记录改指新端口，之后一秒旧端口发 0–1 个包；手动禁用（`state 0`）的端口在之后的第二秒发包为 0。没有 STP 的网桥上，手动设为 blocking 的端口会被内核立即放回 forwarding（`br_port_state_selection`），所以手动阻塞要用 disabled。
+Root tests on the test machine (kernel 6.12, 4 vCPUs), with replies of egress NAT at about 12,000–16,000 packets per second, 3 rounds each. On a bridge with both VLAN filtering and STP, with the port's PVID untagged, all replies left from the member port without a tag, with 2–3 per second through the bridge's transmit path. With the client in VLAN 7 and the router's address on an 802.1Q device of the bridge, replies left from the member port with tag 7 (the client receives them only on its VLAN device), with 6–7 per second through the bridge and the VLAN device. A port still learning under STP, and the one blocked by STP when two ports form a loop, were not written into the table. When a station moved to another port, the records pointed to the new port within 0.2–0.3 ms, and the old port sent 0–1 packets in the following second. A port disabled by hand (`state 0`) sent 0 packets from the second second on. On a bridge without STP the kernel immediately puts a port set to blocking by hand back to forwarding (`br_port_state_selection`), so use disabled to block by hand.
 
-校验器矩阵：clang 14/18/21 × 6.12、5.10.0-32、5.15.0-25、5.15.0-203 全部加载，6.12 上另外加载模块、以 `forward_load_bridge_kfunc=1` 加载；最大的程序在 5.15.0-203（clang 14）由 547,494 条增至 552,401 条。对象里有 62 处 kfunc 调用、162 处读取这个设置。
+Verifier matrix: clang 14/18/21 × 6.12, 5.10.0-32, 5.15.0-25 and 5.15.0-203 all load, and on 6.12 also with the module loaded and `forward_load_bridge_kfunc=1`. The largest program on 5.15.0-203 (clang 14) grew from 547,494 to 552,401 instructions. The object has 62 kfunc calls and reads this setting in 162 places.
 
-每包开销（`scripts/qos-box` 的 bpftime，普通网桥后两个终端，4 条 50 Mbit/s TCP，关闭分段卸载，8 轮轮换取中位数）：6a 基线下行 311.5 / 上行 312.4 ns，新版不加载模块 311.4 / 316.3 ns，加载模块 314.9 / 310.6 ns，差别都在 ±1.8% 内，与单次采样 ±4% 的波动相当。普通网桥仍走用户态镜像，模块在时只多一次 `tc_bridge_links` 查找。
+Cost per packet (bpftime of `scripts/qos-box`, two devices behind an ordinary bridge, 4 TCP flows of 50 Mbit/s, segmentation offloads off, median of 8 alternating rounds): the 6a baseline took 311.5 ns down / 312.4 ns up, the new version without the module 311.4 / 316.3 ns, with the module 314.9 / 310.6 ns. All differences are within ±1.8%, comparable to the ±4% variation of single samples. An ordinary bridge still uses the userspace mirror, and with the module present there is only one more lookup in `tc_bridge_links`.
 
-限制：标签的 PCP 固定为 0；MST、802.1ad 不由内核解析；模块在 daemon 运行中才加载时，下次启动或热更新才生效。
+Limits: the tag's PCP is always 0; MST and 802.1ad are not resolved by the kernel; a module loaded while the daemon is running takes effect only at the next start or hot update.
 
-PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，会通过 WAN Core 的 `apply_session` 更新其持有的接口 offload 租约；不会重新拨号或把在线 WAN 标为 prepared/down。接口准备失败就清空 tunnel map，保留配置重试。WG 在 apply/repair 时同样根据实际选中的对象协调 GSO/GRO。
+PPPoE keeps the non-secret preparation parameters of a live session. If the mode changes during recovery, the interface offload leases it holds are updated through `apply_session` of WAN Core; it does not dial again or mark an online WAN as prepared/down. When preparing an interface fails, the tunnel map is emptied and the configuration is kept and tried again. WG likewise coordinates GSO/GRO by the object actually selected during apply/repair.
 
-共享 daemon lease 避免重叠启动/升级互相卸载。只有最后一个正常退出的 Veer 才尝试卸载自己加载的模块；boot ID 与模块每次加载生成的随机 instance 共同标记所有权。手动加载或替换后的模块不由 Veer 卸载。BPF 引用仍在、权限不足等情况下保留模块并记录日志，不强制卸载。
+A shared daemon lease keeps overlapping starts and upgrades from unloading each other's module. Only the last Veer that exits normally tries to unload the module, and only if it loaded it itself: the boot ID and a random instance made at every load of the module mark the ownership together. A module that was loaded by hand or replaced is not unloaded by Veer. While BPF references remain or privileges are missing, the module is kept and the log says so; it is never unloaded by force.
 
-热更新保留模块和既有 BPF/session 引用，继任进程接管生命周期。替换磁盘 `.ko` 不会热替换运行中的模块代码；需要结束旧引用并完成正常停止/卸载后，新启动才加载新模块。异常退出也不强制拆除活动数据面，继任者可通过所有权记录恢复管理。
+A hot update keeps the module and the existing BPF/session references, and the successor takes over their life cycle. Replacing the `.ko` on disk does not replace the code of the running module; a new start loads the new module only after the old references have ended and the module has been stopped and unloaded normally. An abnormal exit does not take down the active dataplane by force either; the successor can resume management through the ownership record.
 
-模块带 `MODULE_VERSION`，modpost 因此记录 `srcversion`（按模块源码算出的哈希），加载后同一个值出现在 `/sys/module/veer_kfuncs/srcversion`。`veer kfuncs status` 比对已加载模块和当前内核的模块文件，显示两者的版本、srcversion 和 `same sources`；不一致时给出加载新文件的办法。`veer kfuncs build` 安装后也做同样比对：源码相同时不需要重启，模块未加载时任何启动（包括热更新）都会加载它，已加载的是其他源码时需要完整重启。完整重启指不带热更新标记的 `systemctl restart veer`，它会清空内核 NAT 与流表状态并重启插件进程；也可以重启主机。完整重启后模块仍未卸载（不是 Veer 加载的，或仍有引用）时，停止 Veer 后执行 `rmmod veer_kfuncs`。daemon 启动时沿用的模块与文件不一致会记录一行日志，`GET /api/kernel/runtime` 的 `kernel_helper_module` 也给出这两个 srcversion 和 `reload_hint`。
+The module has a `MODULE_VERSION`, so modpost records `srcversion` (a hash computed from the module's sources), and after loading the same value appears in `/sys/module/veer_kfuncs/srcversion`. `veer kfuncs status` compares the loaded module with the module file of the running kernel and shows the versions and srcversions of both and `same sources`; when they differ it says how to load the new file. `veer kfuncs build` makes the same comparison after installing: with the same sources no restart is needed, when no module is loaded any start (including a hot update) loads it, and when a module from other sources is loaded a full restart is needed. A full restart is `systemctl restart veer` without the hot update marker; it clears the kernel's NAT and flow state and restarts the plugin processes. Rebooting the host works too. If the module is still loaded after a full restart (because Veer did not load it, or it still has references), stop Veer and run `rmmod veer_kfuncs`. When the module the daemon found loaded at start differs from the file, it logs one line, and `kernel_helper_module` in `GET /api/kernel/runtime` also gives both srcversions and `reload_hint`.
 
-## 热更新预检
+## Hot update preflight
 
-热更新时旧进程把 flow、NAT 和 stats map pin 到 `/sys/fs/bpf/forward/hot-restart/<engine>`，新进程用自己的对象逐个比对。任一 map 的类型、key/value 大小或 flags 与新对象不同，或兼容 token 不一致（`kernel_traffic_stats` 开关变化），新进程就放弃交接、改用新 map，日志记为 `... (cold restart)`，内核 NAT 连接和规则计数随之丢失。容量不影响结果：flow/NAT bank 按保留时的大小接管，stats 容量不足时复制内容。
+During a hot update the old process pins its flow, NAT and stats maps under `/sys/fs/bpf/forward/hot-restart/<engine>`, and the new process compares them one by one with its own object. If the type, key/value size or flags of any map differ from the new object, or the compatibility token does not match (`kernel_traffic_stats` was switched), the new process gives up the handover and uses new maps, which the log records as `... (cold restart)`; the kernel's NAT connections and rule counters are lost. Capacity does not matter: flow/NAT banks are taken over at the size they had, and stats are copied when the capacity is too small.
 
-`device_table`（终端表）开关不进兼容 token，开或关都不改变结论：连接表布局不变，连接照常接管；开关只进对象哈希，新进程重新加载程序。终端表的三张 map 不 pin、不交接，新进程按数据库里保存的编号重新写入，旧连接在一秒内对上终端（见 [DEVICES.md](DEVICES.md) 第 3.1、3.3 节）。
+The switch of `device_table` (the device table) is not part of the compatibility token, and turning it on or off does not change the result: the layout of the connection table stays the same and connections are taken over as usual. The switch only enters the object hash, so the new process loads the programs again. The three maps of the device table are neither pinned nor handed over; the new process writes them again with the numbers stored in the database, and old connections are matched to their devices within a second (see sections 3.1 and 3.3 of [DEVICES.md](DEVICES.md)).
 
-value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，新进程不接管这个 map，而是建一个新布局的 map，把条目逐个复制过去，追加部分填零，日志记为 `copied pinned tc maps: ...`。目前有 TC 的两种连接表项：`flow_value_v4` 在 64 字节之后追加了 40 字节的连接缓存记录（d9041cb），`flow_value_v6` 在 112 字节之后追加了 56 字节的 IPv6 连接缓存记录。从更早的版本升级时，旧进程的 `flows_v4`、`flows_v6` 按此复制进新进程的 old bank，连接不断。复制在新集合加载后做一次，此时旧程序仍在旧 map 上处理包；新程序挂载后再对一遍，补上这段时间旧程序新建、更新和关闭的条目，新程序已经改过的条目不覆盖。允许复制的 map 和旧 value 大小列在 `tc_layout_rule`（`crates/veer-ebpf/src/hotrestart.rs`）。以后再扩展保留 map 的 value，只能在末尾追加、零值表示“未设置”的字段，并把原大小加入该表；其他改动仍然冷重启。
+The exception is a value that only had fields appended: the old value is then a prefix of the new layout, and instead of taking the map over the new process creates one with the new layout and copies the entries, with the appended part zero. The log records `copied pinned tc maps: ...`. At present this concerns the two kinds of TC connection entries: `flow_value_v4` had a 40-byte flow cache record appended after 64 bytes (d9041cb), and `flow_value_v6` a 56-byte IPv6 record after 112 bytes. When upgrading from an earlier version, the old process's `flows_v4` and `flows_v6` are copied this way into the new process's old bank, and connections are kept. The copy is made once after the new set is loaded, while the old programs are still processing packets on the old maps; after the new programs are attached it is compared once more to add what the old programs created, updated and closed in the meantime, without overwriting entries the new programs have changed. Which maps may be copied, and the sizes of their old values, are listed in `tc_layout_rule` (`crates/veer-ebpf/src/hotrestart.rs`). To extend the value of a kept map again, only append fields for which zero means "not set", and add the old size to this table; any other change is still a cold restart.
 
-### IPv6 map 按需建立
+### IPv6 maps on demand
 
-`kernel_ipv6_maps` 关闭（默认）时，TC、XDP 引擎各自决定：引擎没有 IPv6 规则期间，`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6` 只建 1 项（与 old bank 的占位 map 相同，均为 hash map，IPv6 程序不挂载），周期维护（flow/NAT 清理、计数、占用同步、压力和孤儿清理）跳过这些占位 map，IPv4 bank 拿到全部维护预算。NAT 的 IPv6 map 和以前一样只在需要 NAT map 时才按容量建。设为 `true` 时 IPv6 map 始终按容量建好。实测（内核 6.12、3.9 GB 内存、flow/NAT 各 131072 项、TC 引擎带出口 NAT；自适应的 NAT map 后来改为 flow map 的一半，两个数字都相应更小）：四张 IPv6 map 按容量建好时占 69.6 MB 内核内存（全部 map 合计 149.8 MB），占位时合计 7 KB（全部 map 合计 80.2 MB）。
+With `kernel_ipv6_maps` off (the default) the TC and XDP engines each decide for themselves: while an engine has no IPv6 rules, `rules_v6`, `flows_v6`, `nat_ports_v6` and `nat_peers_v6` have only 1 entry (like the placeholder maps of the old bank; all are hash maps, and the IPv6 programs are not attached). The periodic maintenance (cleanup of flows/NAT, counting, usage, pressure and orphan cleanup) skips these placeholders, and the IPv4 bank gets the whole maintenance budget. As before, the IPv6 NAT maps get their capacity only when NAT maps are needed. With `true` the IPv6 maps always have the full capacity. Measured (kernel 6.12, 3.9 GB of memory, 131072 entries each for flows and NAT, TC engine with egress NAT; the adaptive NAT map was later halved to half of the flow map, so both numbers are smaller now): the four IPv6 maps at full capacity take 69.6 MB of kernel memory (149.8 MB for all maps), as placeholders 7 KB together (80.2 MB for all maps).
 
-第一条 IPv6 规则到来时，引擎不在原地写入占位 map，而是重建一次（与 map 扩容同一条路径），日志和运行时视图的 `last_reconcile_mode` 为 `rebuild`，之后引擎的 `ipv6_maps` 为 `true`：
+When the first IPv6 rule arrives, the engine does not write into the placeholders in place but rebuilds once (the same path as growing a map); the log and `last_reconcile_mode` in the runtime view say `rebuild`, and `ipv6_maps` of the engine is `true` from then on:
 
-- 旧 bank 空闲时（没有迁移中的 old bank），和每次重建一样，当前的 flow/NAT map 转为 old bank，新的 active map 按容量建好；IPv4 连接在 old bank 里继续命中，不断开。
-- 旧 bank 仍在排空时，IPv4 map 原样保留；IPv6 old bank 空闲就把占位 map 移入 IPv6 old bank、新建按容量的 IPv6 map（日志 `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`）。IPv6 old bank 也被占用时（只发生在先缩回占位又立即需要 IPv6 的情况）保留占位 map，引擎显示降级（`live_preserve`）；IPv6 old bank 排空后引擎视图的 `ipv6_maps_growth_ready` 变为 `true`，监控循环每 30 秒检查一次并触发重建（日志 `old IPv6 bank is empty and its IPv6 maps can be sized`），不必等 IPv4 bank 空闲，规则没有变化也会重建。这样的重建之后 IPv6 map 仍是占位时，引擎视图的 `map_growth_backoff` 为 `true`，10 分钟内不再为此重建。
+- When the old bank is free (nothing being migrated), the current flow/NAT maps become the old bank, as in every rebuild, and new active maps are created at full capacity; IPv4 connections go on matching in the old bank and are not interrupted.
+- While the old bank is still draining, the IPv4 maps stay as they are. If the IPv6 old bank is free, the placeholders move there and IPv6 maps of the full capacity are created (log: `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`). If the IPv6 old bank is taken too (only when the maps have just shrunk back to placeholders and IPv6 is needed again at once), the placeholders stay and the engine shows as degraded (`live_preserve`). Once the IPv6 old bank has drained, `ipv6_maps_growth_ready` in the engine view becomes `true`; the monitoring loop checks every 30 seconds and triggers the rebuild (log: `old IPv6 bank is empty and its IPv6 maps can be sized`) without waiting for the IPv4 bank, even if no rule has changed. If the IPv6 maps are still placeholders after such a rebuild, `map_growth_backoff` in the engine view is `true` and no rebuild is made for this reason for 10 minutes.
 
-运行中的 map 从不原地缩小：最后一条 IPv6 规则删除后，IPv6 map 保持原样，直到下次因其他原因重建时才换回占位 map（旧的进入 old bank 排空）。
+A map in use never shrinks in place: after the last IPv6 rule is deleted the IPv6 maps stay as they are, and only the next rebuild for another reason goes back to placeholders (the old ones drain in the old bank).
 
-热重启时容量仍不影响兼容结论。新进程没有 IPv6 规则、前任的 IPv6 flow/NAT map 都为空时，新进程建自己的占位 map，不接管前任的空 map（无论前任是占位还是按容量）；不为空时照常接管（转入 old bank，或在 old bank 排空中原样保留）。新进程需要按容量的 IPv6 map 而前任留下占位 map 时，占位 map 转入 old bank（old bank 排空中且 IPv6 old bank 空闲时同样移入），新进程按容量新建；IPv6 old bank 被占用时保留占位 map 并显示降级，old bank 排空后同样由监控循环触发重建补上。`hot-restart check` 按需要 IPv6 map 的新进程比对，列出所有保留的 IPv6 map。
+In a hot restart the capacity still does not affect compatibility. When the new process has no IPv6 rules and the predecessor's IPv6 flow/NAT maps are all empty, it creates its own placeholders and does not take over the empty maps (whether they were placeholders or of full capacity); when they are not empty they are taken over as usual (into the old bank, or kept unchanged while the old bank drains). When the new process needs IPv6 maps of full capacity and the predecessor left placeholders, the placeholders go into the old bank (also while the old bank drains, if the IPv6 old bank is free) and the new process creates full ones. If the IPv6 old bank is taken, the placeholders stay and the engine shows as degraded, and the monitoring loop makes up for it with a rebuild once the old bank has drained. `hot-restart check` compares as a new process that needs the IPv6 maps and lists every kept IPv6 map.
 
-重启前用即将安装的二进制预检：
+Check beforehand with the binary that is about to be installed:
 
 ```sh
 ./veer-linux-amd64 hot-restart check --install-dir /opt/veer
-/opt/veer/veer hot-restart check     # 检查已安装的版本
+/opt/veer/veer hot-restart check     # checks the installed version
 ```
 
-预检需要 root，只读：按 `<install-dir>/config.json` 的设置加载本二进制内嵌的 TC/XDP 对象；daemon 运行时从它持有的 BPF 程序找出停止时会 pin 的 map，daemon 已停止而交接尚未被接管时读取 pin；再用新进程的接管规则逐个比对，列出每个 map 是接管（`ok`）、复制（`copy`，JSON 中 `copied: true`）还是不兼容及原因，最后给出 `hot`、`cold` 或 `nothing pinned`（没有需要保留的状态）。`--json` 输出同样内容，`verdict` 为 `hot`、`cold`、`none` 或 `unknown`；`--no-inherit-stats` 对应 deploy.sh 的同名参数。bootstrap.sh 在执行部署前运行预检并打印结论，不改变部署流程。
+The preflight needs root and only reads. It loads the TC/XDP objects embedded in this binary with the settings of `<install-dir>/config.json`. While the daemon is running it finds the maps that would be pinned on stopping from the BPF programs the daemon holds; when the daemon has stopped and the handover has not been taken yet it reads the pins. It then compares them one by one by the new process's takeover rules and lists for each map whether it is taken over (`ok`), copied (`copy`, `copied: true` in the JSON) or incompatible, with the reason, and ends with `hot`, `cold` or `nothing pinned` (there is no state to keep). `--json` prints the same, with `verdict` being `hot`, `cold`, `none` or `unknown`; `--no-inherit-stats` corresponds to the parameter of the same name of deploy.sh. bootstrap.sh runs the preflight before deploying and prints the result, which does not change the deployment.
 
-预检不加载程序，verifier 拒绝新对象这类加载阶段的失败仍会在重启时回退。daemon 自本版本起在运行时元数据中记录兼容 token；更早的 daemon 没有记录，预检假定其 `kernel_traffic_stats` 与配置一致并给出提示。XDP 插件 dispatcher 的交接不在预检范围内。
+The preflight does not load programs, so failures while loading, such as the verifier rejecting the new object, still fall back during the restart. From this version on the daemon records the compatibility token in its runtime metadata; an earlier daemon has no such record, and the preflight assumes that its `kernel_traffic_stats` matches the configuration and says so. The handover of the XDP plugin dispatcher is outside the scope of the preflight.
 
-## 内核内存与 eBPF CPU
+## Kernel memory and eBPF CPU
 
-诊断页“当前内核承载”卡片显示 daemon 全部 eBPF map 和程序占用的内核内存（map、程序指令和 JIT 机器码分开），“映射明细”列出最大的 map 及所属引擎（包括上文的 IPv6 占位 map），其余折叠。数据来自 `GET /api/kernel/memory`（见 [API](API.md) 9.4 节），只在诊断页打开时随运行时视图读取，结果复用 5 秒，数据面没有额外开销。内核 6.4 起 map 大小是实际占用；更早的内核是创建时的容量，卡片标为“估算”。
+The card "Kernel Assignments" on the diagnostics page shows the kernel memory used by all eBPF maps and programs of the daemon (maps, program instructions and JIT machine code separately). "Maps" lists the largest maps and their engines (including the IPv6 placeholders above) and folds the rest. The data comes from `GET /api/kernel/memory` (section 9.4 of the [API](API.md)), is read with the runtime view only while the diagnostics page is open, and is reused for 5 seconds; the dataplane has no extra cost. From kernel 6.4 on a map's size is what it really uses; on earlier kernels it is the capacity it was created with, and the card says "estimated".
 
-`kernel.bpf_stats_enabled` 为 1 时，卡片再显示一行 eBPF CPU：两次刷新之间程序运行时间占单核的比例、每秒运行次数和平均每次耗时（tail call 计入入口程序）。为 0（默认）时卡片不显示这一行，“映射明细”里注明未统计和原因：开启它会让每次程序运行多读两次时钟，Veer 不会替用户开启，需要时可临时执行 `sysctl -w kernel.bpf_stats_enabled=1`，看完改回 0。软中断和整机 CPU 无法归到 Veer 头上，不显示。
+When `kernel.bpf_stats_enabled` is 1, the card has one more line for the eBPF CPU: the share of one core the programs ran between two refreshes, the runs per second and the average time of a run (tail calls count with the entry program). When it is 0 (the default) the card leaves the line out, and "Maps" says that nothing is counted and why: with it on, every program run reads the clock twice more, so Veer does not turn it on for you. If you need it, run `sysctl -w kernel.bpf_stats_enabled=1` for a while and set it back to 0 afterwards. Softirq and the CPU of the whole machine cannot be attributed to Veer and are not shown.
 
-## kfunc 开发边界
+## Boundaries for kfunc development
 
-公共声明在 [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h)：`veer_kfuncs_abi_v1()`、`veer_skb_handoff_v1()`，以及可选的 `veer_skb_handoff_ingress_v1()`、`veer_bridge_path_v1()`（只读，不修改 skb，见上文“网桥路径”）。后者仅接受 `VEER_L3_TO_ETH`，补 Ethernet 后送入目标设备接收路径，执行目标 TC ingress；原函数发送语义与 ABI 保持不变。handoff 配置为 28 字节，仅含标量，当前只注册给 `BPF_PROG_TYPE_SCHED_CLS`。
+The public declarations are in [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h): `veer_kfuncs_abi_v1()`, `veer_skb_handoff_v1()`, and the optional `veer_skb_handoff_ingress_v1()` and `veer_bridge_path_v1()` (read-only, does not change the skb, see "Bridge paths" above). The ingress variant accepts only `VEER_L3_TO_ETH`: it adds the Ethernet header, puts the packet into the target device's receive path and runs the target's TC ingress; the sending semantics and the ABI of the original function stay the same. The handoff configuration has 28 bytes, contains only scalars, and is registered only for `BPF_PROG_TYPE_SCHED_CLS` at present.
 
-handoff 不修改或释放调用方的 skb；所有修改都作用于独立 clone。调用后 **BPF 必须终止当前路径，让 TC 释放原 skb**：成功返回 `veer_tc_consumed()`（`plugins/include/veer_plugin_helpers.h`，即不带目标设备的重定向），失败返回 `TC_ACT_SHOT`，避免原包重复发送或回落宿主路由。ingress 调用方也可以在成功后返回 `TC_ACT_SHOT`；本机 egress 成功时必须返回 `veer_tc_consumed()`，否则内核会把已转交的包当作发送失败，本机 TCP 无法正确推进发送序号。不要返回 `TC_ACT_STOLEN`：核心程序通过 tcx 挂载时，tcx 把它当作“交给下一个程序”，原包会继续被发送。目标只能是同 netns 的有效、启用、类型匹配且不同于源设备的接口。模块校验参数、PPPoE 会话/长度，限制发送递归，并处理必要的 checksum/MSS。调用权限仍受宿主插件加载和 BPF 特权边界约束；这不是向不可信插件开放任意内核执行。
+A handoff neither changes nor frees the caller's skb; all changes are made to a separate clone. After the call **the BPF program must end its current path and let TC free the original skb**: return `veer_tc_consumed()` on success (`plugins/include/veer_plugin_helpers.h`, a redirect without a target device) and `TC_ACT_SHOT` on failure, so that the original packet is not sent twice or falls back to the host's routing. A caller on ingress may also return `TC_ACT_SHOT` after a success; on the host's own egress a success must return `veer_tc_consumed()`, or the kernel takes the packet that was handed over for a failed transmission and local TCP cannot advance its sequence numbers correctly. Do not return `TC_ACT_STOLEN`: when the core programs are attached through tcx, tcx treats it as "continue with the next program" and the original packet is still sent. The target must be a valid, enabled interface of a matching type in the same netns and different from the source device. The module checks the parameters and the PPPoE session/length, limits recursion when sending, and handles the checksum/MSS where needed. Calling it is still bound by the host's plugin loading and the BPF privilege boundary; this does not open arbitrary kernel execution to untrusted plugins.
 
-Veer 自己的 `v1` 约定不代表 Linux 内部 ABI 稳定。增加操作或改变所有权语义需重新审查 verifier、skb/offload 和生命周期，不能把任意 skb 修改函数直接暴露为 kfunc。
+Veer's own `v1` contract does not mean that Linux's internal ABI is stable. Adding an operation or changing the ownership semantics needs a new review of the verifier, skb/offload and life cycle aspects; a function that changes arbitrary skbs must not simply be exposed as a kfunc.
 
-## 验证与收益
+## Verification and gains
 
-仅在独立、无已加载 veer_kfuncs 的 root Linux 测试机执行：
+Run this only on a separate Linux test machine as root, without veer_kfuncs loaded:
 
 ```sh
 sh scripts/verify-kernel-module.sh
 ```
 
-该门禁构建模块和两套插件对象，执行实际 ABI probe、生命周期单测、PPPoE IPv4/IPv6/TCP/UDP/UDP GSO/畸形包测试，以及真实 Veer TC NAT + 内核 WG 集成。PPPoE 还检查真实 GRO 聚合、GRO/TSO 不满足条件时的回落、纯 ACK 绕过，以及线性/非线性原始 skb 在 handoff 后逐字节不变（包含 MSS 修改）。WG 测试包含单 socket 长连接跨热更新、异常重启、接口消失、修复和拆除后重新应用。测试结束释放引用和模块；不在业务主机运行。
+The gate builds the module and both sets of plugin objects, and runs the actual ABI probe, life cycle unit tests, PPPoE tests with IPv4/IPv6/TCP/UDP/UDP GSO/malformed packets, and the integration of the real Veer TC NAT with kernel WG. For PPPoE it also checks real GRO merging, the fallback when the GRO/TSO conditions are not met, the bypass for pure ACKs, and that the linear/non-linear original skb is unchanged byte for byte after a handoff (including MSS changes). The WG tests include a long connection on one socket across a hot update, an abnormal restart, an interface that disappears, repair, and applying again after removal. References and the module are released at the end; do not run it on a production host.
 
-脚本也可按阶段分步运行（`build packets-bpf load module packets-kfuncs packets-veer wireguard vpn unload`），`VEER_KMOD_WORK` 在步骤之间保留产物，`VEER_PACKET_CHECKS` 对应 `verify-kfuncs-packets.py --checks`。CI 每个阶段一个步骤：runner 因内核崩溃失去响应时日志会丢失，但各步骤的起止时间仍在，能看出停在哪一步。要看崩溃本身，`sh scripts/verify-kfuncs-guest.sh <loader> --mode bpf --checks <check>` 在 QEMU 客户机里启动本机内核运行检查，客户机控制台（Oops、soft lockup 报告）留在输出中。已知 Ubuntu `7.0.0-1019-azure` 的 x86 JIT 在 BPF 子程序内执行 tail call 时会解引用无效的计数指针；Veer 只在程序本身中 tail call，测试也避开了这种写法。
+The script can also be run stage by stage (`build packets-bpf load module packets-kfuncs packets-veer wireguard vpn unload`); `VEER_KMOD_WORK` keeps the results between stages, and `VEER_PACKET_CHECKS` corresponds to `verify-kfuncs-packets.py --checks`. CI has one step per stage: when a kernel crash makes the runner stop responding the logs are lost, but the start and end times of the steps remain and show where it stopped. To see the crash itself, `sh scripts/verify-kfuncs-guest.sh <loader> --mode bpf --checks <check>` boots the local kernel in a QEMU guest and runs the check there, with the guest's console (Oops and soft lockup reports) in the output. It is known that the x86 JIT of Ubuntu's `7.0.0-1019-azure` dereferences an invalid counter pointer when a BPF subprogram makes a tail call; Veer makes tail calls only in the program itself, and the tests avoid this pattern too.
 
-性能复测使用 `scripts/verify-kfuncs-packets.py --loader <loader> --performance --output <json>`；loader 可用 `cargo build --release -p veer-ebpf --bin veer-kfuncs-test-loader` 构建（`target/release/veer-kfuncs-test-loader`）。WG 使用 `python3 scripts/benchmark-wireguard.py --runtime <directory>`，目录内放 `veer` 和 `plugins/{wan_core,vpn_core}`，增强模式另放匹配 `.ko`。分别用当前源码的普通/带标签二进制执行，保存 results.json；脚本使用独立 netns，WG 实际经过核心 NAT 和加解密。
+To repeat the performance measurements use `scripts/verify-kfuncs-packets.py --loader <loader> --performance --output <json>`; build the loader with `cargo build --release -p veer-ebpf --bin veer-kfuncs-test-loader` (`target/release/veer-kfuncs-test-loader`). For WG use `python3 scripts/benchmark-wireguard.py --runtime <directory>`, with `veer` and `plugins/{wan_core,vpn_core}` in the directory, plus the matching `.ko` for the enhanced mode. Run each with the ordinary binary and the one with module support built from the current sources, and keep results.json; the script uses a separate netns, and WG really passes the core's NAT and the encryption.
 
-PPPoE 单口使用同一脚本附加 `--direct` 复测，与原 helper + veth 路径使用相同的 IPv4/IPv6、TCP/UDP、UDP GSO、畸形包、原始 skb 不变和真实 GRO 聚合检查。单口本机 TCP 测试同时验证 TC egress 成功交接的发送完成语义。
+For the PPPoE single interface, repeat the same script with `--direct`; it uses the same checks of IPv4/IPv6, TCP/UDP, UDP GSO, malformed packets, the unchanged original skb and real GRO merging as the original helper + veth path. The local TCP test on the single interface also verifies that a successful handover at TC egress completes the transmission correctly.
 
-2026-11-01 在 Linux 7.0.14-8-pve 的隔离 KVM（4 vCPU、4 GiB）中，以 `--mode kfuncs --performance` 和 `--direct --performance` 各测三轮，单流中位数由 veth 的 TX/RX 4.23/4.35 Gbps 提高到单口的 4.90/5.04 Gbps；整机忙 CPU 分别约 1.30/1.28 核和 1.31/1.32 核。这是同机 PPPoE 段的对照，不包含 Veer NAT。额外的 `--direct --veer <binary>` 检查实际 TC prepared-L2 NAT 的 TCP 双向传输和 UDP 源地址转换。恢复测试反复删除、重建 helper 网口，验证同名错误类型接口保护、所有权更新和其他 WAN 保持不变。
+On 2026-11-01, in an isolated KVM guest with Linux 7.0.14-8-pve (4 vCPUs, 4 GiB), with three rounds each of `--mode kfuncs --performance` and `--direct --performance`, the single-flow median rose from 4.23/4.35 Gbps TX/RX with veth to 4.90/5.04 Gbps with the single interface; the machine was busy with about 1.30/1.28 and 1.31/1.32 cores. This compares the PPPoE segment on one machine and does not include Veer's NAT. An additional `--direct --veer <binary>` checks two-way TCP and UDP source translation through the actual TC prepared-L2 NAT. The recovery tests delete and recreate the helper interface repeatedly and verify the protection against an interface of the same name with the wrong type, the update of ownership, and that other WANs stay unchanged.
 
-2026-10-31，Linux 6.12、4 vCPU、约 967 MiB 的独立虚拟机，同机 namespace 单流、每方向 3 轮中位数。下表 PPPoE 为直接隧道测试，未经过 Veer NAT；WG 包含真实核心 NAT 和加解密，不能把两种拓扑的数字直接比较：
+2026-10-31, Linux 6.12, a separate virtual machine with 4 vCPUs and about 967 MiB, namespaces on one machine, single flow, median of 3 rounds per direction. In the table below PPPoE is a direct tunnel test without Veer's NAT, while WG includes the real core NAT and encryption, so the numbers of the two topologies cannot be compared directly:
 
-| 路径 | 基础 | 增强 | 倍率 |
+| Path | Basic | Enhanced | Ratio |
 | --- | --- | --- | --- |
-| PPPoE TX，MTU 1492 | 1.26 Gbps | 3.98 Gbps | 3.16× |
-| PPPoE RX，MTU 1492 | 1.25 Gbps | 4.05 Gbps | 3.24× |
-| WG 上传，MTU 1420 | 0.99 Gbps | 2.20 Gbps | 2.22× |
-| WG 下载，MTU 1420 | 1.63 Gbps | 1.63 Gbps | 1.00× |
+| PPPoE TX, MTU 1492 | 1.26 Gbps | 3.98 Gbps | 3.16× |
+| PPPoE RX, MTU 1492 | 1.25 Gbps | 4.05 Gbps | 3.24× |
+| WG upload, MTU 1420 | 0.99 Gbps | 2.20 Gbps | 2.22× |
+| WG download, MTU 1420 | 1.63 Gbps | 1.63 Gbps | 1.00× |
 
-PPPoE 两侧 WAN veth 均关闭 TX checksum offload，模拟真实线上的 PPPoE 帧。整机忙 CPU 约 1.46–1.52 核降至 1.39–1.49 核。WG 上传忙 CPU 约 2.81 核增至 3.37 核，单位吞吐 CPU 降低；下载 CPU 与吞吐基本持平。
+TX checksum offload was off on the WAN veth of both PPPoE sides, to imitate PPPoE frames on a real line. The machine's busy CPU went from about 1.46–1.52 cores down to 1.39–1.49. For WG uploads it rose from about 2.81 to 3.37 cores, with less CPU per unit of throughput; for downloads CPU and throughput stayed about the same.
 
-随后在同机完整 PPPoE + NAT 拓扑中，对 pppd、基础 BPF、原增强版和本次 GRO 优化版进行了三轮共 72 项轮换复测。原增强版 → 优化版的单流下行中位数为 2.19 → 3.41 Gbps，四流下行为 2.78 → 4.04 Gbps；上行中位数变化为 +1.2% / +0.4%。固定 1 Gbps 下行的四核整机总 CPU 从 5.42% 降至 2.42%，该口径包含 client、AC、server 和 router。
+Afterwards, pppd, the basic BPF, the original enhanced version and this GRO-optimized version were measured again in a complete PPPoE + NAT topology on one machine, 72 alternating runs in three rounds. From the original enhanced version to the optimized one, the median single-flow download went from 2.19 to 3.41 Gbps and with four flows from 2.78 to 4.04 Gbps; the median upload changed by +1.2% / +0.4%. At a fixed 1 Gbps download the total CPU of the four-core machine fell from 5.42% to 2.42%; this includes the client, AC, server and router.
 
-这些是同机数据面实验，包含虚拟机调度/steal 和 TCP 重传，不是公网带宽或目标物理网卡的性能保证，也不能替代运营商 PPPoE 长时间稳定性验证。当前优化主要覆盖 PPPoE 包处理与 WG 适配，WireGuard 加密本身仍消耗 CPU。
+These are dataplane experiments on one machine, with virtual machine scheduling/steal and TCP retransmissions. They do not guarantee Internet bandwidth or the performance of your physical card, and they do not replace a long-term stability test with an operator's PPPoE. The current optimizations mainly cover PPPoE packet processing and the WG adapter; WireGuard's encryption itself still costs CPU.
 
-参考：[kfunc 与 verifier 契约](https://docs.kernel.org/bpf/kfuncs.html)、[外部模块构建](https://docs.kernel.org/kbuild/modules.html)、[GSO/GRO 语义](https://docs.kernel.org/networking/segmentation-offloads.html)。
+References: [kfuncs and the verifier's contract](https://docs.kernel.org/bpf/kfuncs.html), [building external modules](https://docs.kernel.org/kbuild/modules.html), [GSO/GRO semantics](https://docs.kernel.org/networking/segmentation-offloads.html).

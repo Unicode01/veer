@@ -1,110 +1,112 @@
-# 编译裁剪：完整版与嵌入式版
+# Editions: Full and Embedded
 
-同一份代码可以编译出不同的 veer。默认是完整版，也就是 release 里的二进制；空间和内存紧张的设备（软路由、工控盒子）可以去掉用不到的部分，只留下转发核心和需要的插件。
+English | [简体中文](EDITIONS.zh-CN.md)
 
-嵌入式版的默认组合：没有网页面板、没有插件宿主、不带 SQLite，也没有用户态转发和站点代理，只由内核转发；把 `wan_core`、`lan_core`、`pppoe_client` 三个插件直接编进主程序，得到一个静态链接的可执行文件。
+The same code can be compiled into different veers. The default is the full edition, the binary in the releases. Devices short of space and memory (small routers, industrial boxes) can leave out what they do not use and keep only the forwarding core and the plugins they need.
+
+The default combination of the embedded edition has no web panel, no plugin host, no SQLite, no userspace forwarding and no site proxy; only the kernel forwards. The plugins `wan_core`, `lan_core` and `pppoe_client` are linked straight into the main program, which gives a single statically linked executable.
 
 ```bash
-scripts/build-edition.sh                                  # 默认组合，本机架构
+scripts/build-edition.sh                                  # the default combination, for this host's architecture
 scripts/build-edition.sh --arch arm64 --plugins "wan_core lan_core qos"
-scripts/build-edition.sh --webui                          # 再加上面板
-scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态转发和站点
+scripts/build-edition.sh --webui                          # with the panel as well
+scripts/build-edition.sh --userspace-forward --sites      # with userspace forwarding and sites as well
 ```
 
-`scripts/build-edition.sh --help` 列出全部选项。需要的工具和 `release.sh` 相同：Rust、cargo-zigbuild、zig，以及编译 eBPF 的 clang。
+`scripts/build-edition.sh --help` lists all options. It needs the same tools as `release.sh`: Rust, cargo-zigbuild, zig, and clang to compile the eBPF programs.
 
-`veer version` 会写明这个二进制和完整版的差别；完整版没有这一行：
+`veer version` states how the binary differs from the full edition; the full edition does not print this line:
 
 ```text
   edition:        no webui, no plugin host, no userspace forwarding, no sites, file store, plugins lan_core pppoe_client wan_core
 ```
 
-## 开关
+## Switches
 
-都是 `crates/veer` 的 Cargo feature。完整版等于默认的 `webui,plugin-host,store-sqlite,userspace-forward,sites`。
+They are Cargo features of `crates/veer`. The full edition is the default, `webui,plugin-host,store-sqlite,userspace-forward,sites`.
 
-| feature | 默认 | 去掉以后 |
+| feature | Default | Without it |
 |---|---|---|
-| `webui` | 开 | 不含面板文件，`/` 返回 404。管理 API、登录、HTTPS 和 `veer` 命令照常。编入的插件也不带页面 |
-| `plugin-host` | 开 | 不能安装、更新、加载外部插件：不读 `plugins_dir`，没有插件 worker 程序，安装类接口返回 501，`veer plugin` 只剩管理命令（`list`、`enable`、`action` 等） |
-| `userspace-forward` | 开 | 没有用户态转发进程，规则和端口范围只由内核转发，见[只由内核转发](#只由内核转发) |
-| `sites` | 开 | 没有站点的 HTTP、TLS、QUIC 代理，见[没有站点](#没有站点) |
-| `store-sqlite` | 开 | 不含 SQLite。必须改用 `store-fs` |
-| `store-fs` | 关 | 用文件存储代替 SQLite；两个都开时用 SQLite |
-| `plugin-<id>` | 关 | 把这个插件编进主程序，例如 `plugin-wan-core`。`plugins/` 下的 13 个插件都有对应的开关，彼此独立 |
+| `webui` | on | No panel files; `/` returns 404. The management API, sign-in, HTTPS and the `veer` commands work as usual. Linked plugins have no pages either |
+| `plugin-host` | on | External plugins cannot be installed, updated or loaded: `plugins_dir` is not read, there is no plugin worker program, the installation APIs return 501, and `veer plugin` has only the management commands (`list`, `enable`, `action` and so on) |
+| `userspace-forward` | on | No userspace forwarding processes; rules and port ranges are forwarded by the kernel only, see [Forwarding in the kernel only](#forwarding-in-the-kernel-only) |
+| `sites` | on | No HTTP, TLS and QUIC proxy for sites, see [Without sites](#without-sites) |
+| `store-sqlite` | on | No SQLite. `store-fs` must be used instead |
+| `store-fs` | off | A file store in place of SQLite; with both on, SQLite is used |
+| `plugin-<id>` | off | Links this plugin into the main program, for example `plugin-wan-core`. Each of the 13 plugins under `plugins/` has its switch, independent of the others |
 
-直接用 cargo 时：
+With cargo directly:
 
 ```bash
 cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer \
   --no-default-features --features store-fs,plugin-wan-core,plugin-lan-core,plugin-pppoe-client
 ```
 
-eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）；缺少时 cargo 会给出警告。`VEER_EBPF_LINE_INFO=0` 去掉核心 eBPF 对象里的源码行号，二进制小 5 MB，内核里的程序也少占内存；代价是校验器报错时不再附带源码行。`build-edition.sh` 默认这样做，`--line-info` 保留行号。`VEER_PLUGINS_SOURCE_DIR` 可以指定从哪里读插件的清单和对象，默认是仓库的 `plugins/`。同一条 cargo 命令里不要既编译带 `plugin-<id>` 的 veer 又编译插件自己的 `.so`：前者会让插件不再导出 `.so` 需要的入口。
+The eBPF objects have to be compiled first (`scripts/build-ebpf.sh`, `plugins/<id>/build.sh`); cargo warns when they are missing. `VEER_EBPF_LINE_INFO=0` removes the source line numbers from the core eBPF objects, which makes the binary 5 MB smaller and the programs take less kernel memory; in return, verifier errors no longer come with source lines. `build-edition.sh` does this by default, and `--line-info` keeps the line numbers. `VEER_PLUGINS_SOURCE_DIR` sets where the manifests and objects of plugins are read from, the repository's `plugins/` by default. Do not compile a veer with `plugin-<id>` and the plugin's own `.so` in the same cargo command: the former makes the plugin stop exporting the entry points the `.so` needs.
 
-## 只由内核转发
+## Forwarding in the kernel only
 
-完整版里，内核转发不了的规则由用户态进程接手。去掉 `userspace-forward` 以后没有这条退路：
+In the full edition, a userspace process takes over rules the kernel cannot forward. Without `userspace-forward` there is no such way out:
 
-- **内核不可能转发的规则，创建、修改和启用时直接拒绝**，错误信息指明字段：指定了 `userspace` 引擎、没有写明入接口或出接口、入站地址和目标地址不是同一地址族、目标是本机地址。端口范围相同。
-- **其余转发不了的规则显示为错误**，例如接口被删掉、内核的表放不下：`status` 是 `error`，`effective_engine` 是 `none`，`runtime_error` 写明原因。网卡或地址恢复后几秒内自动重新接入，其他原因（例如路由）消失后最迟约 30 秒。其他规则不受影响，也不会启动任何进程。
-- **内核的表接近满时，已有规则留在内核里。** 完整版这时会把一部分规则挪到用户态；这里挪出去就等于断流，所以不挪。表满以后新连接会失败，已有连接继续。
-- 配置里的 `default_engine: userspace` 按 `auto` 处理，日志里有说明。
-- `veer --worker` 和 `veer --range-worker`（平时由 daemon 自己启动）报错退出。
-- 出向 NAT、托管网络、插件的数据面本来就只在内核里，没有变化。
+- **Rules the kernel can never forward are refused when they are created, changed or enabled**, with the field named in the error: the `userspace` engine was chosen, the ingress or egress interface is missing, the inbound and target addresses are of different address families, or the target is an address of the host. The same applies to port ranges.
+- **Other rules that cannot be forwarded show as errors**, for example when an interface was deleted or the kernel's tables have no room: `status` is `error`, `effective_engine` is `none` and `runtime_error` gives the reason. They are attached again automatically, within a few seconds after the interface or address comes back and within about 30 seconds after other reasons (such as a route) are gone. Other rules are not affected, and no process is started.
+- **When the kernel's tables are nearly full, existing rules stay in the kernel.** The full edition moves some rules to userspace then; here that would cut their traffic, so they are not moved. Once the tables are full new connections fail while existing ones go on.
+- `default_engine: userspace` in the configuration is treated as `auto`, with a note in the log.
+- `veer --worker` and `veer --range-worker` (normally started by the daemon itself) end with an error.
+- Outbound NAT, managed networks and the dataplane of plugins are in the kernel anyway and do not change.
 
-## 没有站点
+## Without sites
 
-去掉 `sites` 以后，`/api/sites` 和它下面的接口返回 `501`，面板隐藏站点页，`veer --shared-proxy` 报错退出。管理 API、HTTPS 和登录不受影响。80 和 443 端口可以给普通规则用。
+Without `sites`, `/api/sites` and everything under it return `501`, the panel hides the sites page, and `veer --shared-proxy` ends with an error. The management API, HTTPS and sign-in are not affected. Ports 80 and 443 can be used by ordinary rules.
 
-站点代理按 HTTP 的 Host、TLS 的 SNI 和 QUIC 的 SNI 转发，不解密 TLS，也不申请证书，所以没有专属的 TLS 或 ACME 依赖可以去掉。它直接依赖的 `aes`、`idna` 已经随开关变成可选，但插件密钥的加密和清单校验也要用到，二进制里仍然有。省下来的是代理自己的代码。
+The site proxy forwards by the Host of HTTP and the SNI of TLS and QUIC; it does not decrypt TLS or request certificates, so there is no TLS or ACME dependency of its own to remove. Its direct dependencies `aes` and `idna` are now optional with the switch, but the encryption of plugin secrets and the manifest checks use them too, so they are still in the binary. What is saved is the proxy's own code.
 
-## 换版本
+## Changing editions
 
-从带用户态转发、站点的版本换成不带的，数据不会丢：存着的规则和站点都留在数据库里。内核转发的规则在热重启期间不断流；原来由用户态转发的规则变成错误状态，可以停用或删除；站点不再生效，启动日志写明有几个。换回原来的版本后全部恢复。两个版本用的存储要相同，见[文件存储](#文件存储)。
+Changing from an edition with userspace forwarding and sites to one without loses no data: stored rules and sites stay in the database. Rules forwarded by the kernel are not interrupted during a hot restart. Rules that were forwarded in userspace become errors and can be disabled or deleted; sites no longer work, and the start-up log says how many there are. Everything comes back when you return to the original edition. Both editions must use the same store, see [File storage](#file-storage).
 
-## 体积和内存
+## Size and memory
 
-2026-12-19 在测试机上用正式构建实测（x86_64，内核 6.12），两边都运行 `wan_core`、`lan_core`、`pppoe_client`，刚启动、没有规则：
+Measured on the test machine on 2026-12-19 with release builds (x86_64, kernel 6.12), both running `wan_core`, `lan_core` and `pppoe_client`, right after start and without rules:
 
-| | 完整版 | 嵌入式版 | 嵌入式版加 `--userspace-forward --sites` |
+| | Full edition | Embedded edition | Embedded edition with `--userspace-forward --sites` |
 |---|---|---|---|
-| 可执行文件 | 31.7 MB，另加三个插件库 3.0 MB | 21.7 MB | 22.6 MB |
-| 用 xz 压缩后（不含插件库） | 7.8 MB | 6.3 MB | 6.6 MB |
-| 进程 | 2（主程序和插件 worker） | 1 | 1 |
-| 内存（PSS） | 31.1 MB | 19.7 MB | 20.4 MB |
-| 其中私有内存 | 4.2 MB | 2.9 MB | 3.0 MB |
-| 空闲 CPU | 0.00% | 0.00% | 0.00% |
+| Executable | 31.7 MB, plus three plugin libraries of 3.0 MB | 21.7 MB | 22.6 MB |
+| Compressed with xz (without the plugin libraries) | 7.8 MB | 6.3 MB | 6.6 MB |
+| Processes | 2 (the main program and the plugin worker) | 1 | 1 |
+| Memory (PSS) | 31.1 MB | 19.7 MB | 20.4 MB |
+| Of that, private memory | 4.2 MB | 2.9 MB | 3.0 MB |
+| Idle CPU | 0.00% | 0.00% | 0.00% |
 
-嵌入式版加上约 160 条端口转发后是 21.9 MB。PSS 的大部分是可执行文件自身被读进内存的页，内存紧张时内核可以回收；eBPF map 的内核内存不在表里，三个版本一样。最后一列没有算转发进程和站点代理：有规则退回用户态、或者启用了站点时，它们是另外的进程，内存另计。
+With about 160 port forwards the embedded edition takes 21.9 MB. Most of the PSS is pages of the executable itself that were read into memory, which the kernel can reclaim when memory is short. The kernel memory of the eBPF maps is not in the table and is the same for all three. The last column does not include forwarding processes and the site proxy: when a rule falls back to userspace or a site is enabled, they are processes of their own with memory of their own.
 
-## 编入的插件
+## Linked plugins
 
-编入的插件和安装的插件走同一条路：同样的清单、权限检查、动作、资源和 API，`veer plugin list` 里也一样。不同的是：
+Linked plugins take the same way as installed ones: the same manifests, permission checks, actions, resources and API, and they look the same in `veer plugin list`. The differences are:
 
-- **没有单独的进程。** 插件在主程序的线程里运行，省掉 worker 进程。代价是没有 cgroup 限制，也没有可以单独结束的进程：插件里的 panic 会被接住，但会让进程崩溃的错误会带走整个 veer；处理函数卡死时，宿主会重新启动这个插件，卡住的线程要等它自己返回才会消失。
-- **默认启用。** 没有插件宿主的版本里，`plugins_enabled` 和 `plugins_dataplane_enabled` 不写就是 `true`；写了 `false` 照样关闭。完整版加 `plugin-<id>` 时仍然默认关闭。
-- **可以被替换。** 完整版里，安装同一个 id 的插件以后用安装的那个，卸载后又回到编入的。
-- **需要外部程序的插件仍然需要它们**，例如 `vpn_core` 的 sing-box、Mihomo。负责看护这些程序的进程由主程序自己充当。
+- **No process of their own.** The plugins run in threads of the main program, which saves the worker process. In return there are no cgroup limits and no process that could be ended on its own: a panic in a plugin is caught, but an error that crashes a process takes the whole veer with it. When a handler hangs, the host starts the plugin again, and the hung thread goes away only when it returns by itself.
+- **Enabled by default.** In an edition without the plugin host, `plugins_enabled` and `plugins_dataplane_enabled` are `true` when left out; writing `false` still turns them off. In the full edition with `plugin-<id>` they are still off by default.
+- **They can be replaced.** In the full edition, after a plugin with the same id is installed the installed one is used, and after it is removed the linked one is back.
+- **Plugins that need external programs still need them**, for example sing-box or Mihomo for `vpn_core`. The main program itself acts as the process that looks after these programs.
 
-## 文件存储
+## File storage
 
-`store-fs` 把全部数据放在内存里，落盘为一个文件，仍叫 `forward.db`：每次提交在末尾追加一条带校验的记录并同步到磁盘，写到一半断电时，下次启动会丢掉不完整的那条；文件变大后自动整理。它实现的是 veer 用到的那部分 SQL，同一组测试会在两种存储上各跑一遍并比较结果。
+`store-fs` keeps all data in memory and writes it to one file, still named `forward.db`. Every commit appends a record with a checksum and syncs it to disk; when the power fails halfway through a write, the next start drops the incomplete record. The file is compacted automatically when it grows. It implements the part of SQL that veer uses, and the same set of tests runs on both stores and compares the results.
 
-- 和 SQLite 的文件**不能互换**。用一种存储打开另一种的 `forward.db` 会报错退出，不会改动文件。换版本时需要重新配置，或先导出配置再导入。
-- 全部数据常驻内存，所以插件日志和审计记录保留得更少：每个插件 500 条日志，总共 4000 条（SQLite 是 5000 和 50000）；审计 1000 条（SQLite 是 10000）。
-- 和 SQLite 一样，daemon 与 `veer` 命令可以同时打开它，写入依次进行。
+- Its file and SQLite's **cannot be exchanged**. Opening the `forward.db` of one store with the other ends with an error and does not change the file. When changing editions, configure again, or export the configuration first and import it.
+- All data stays in memory, so fewer plugin logs and audit records are kept: 500 log lines per plugin and 4000 in total (5000 and 50000 with SQLite), and 1000 audit records (10000 with SQLite).
+- As with SQLite, the daemon and the `veer` commands can have it open at the same time, and writes are made one after another.
 
-## 安装
+## Installation
 
-`deploy.sh` 和 `bootstrap.sh` 只用于完整版，不要用它们安装裁剪过的二进制。嵌入式版只有一个文件，放进 `/opt/veer`，旁边准备一份最小的 `config.json`，从该目录启动即可：
+`deploy.sh` and `bootstrap.sh` are for the full edition only; do not install a trimmed binary with them. The embedded edition is a single file: put it into `/opt/veer`, with a minimal `config.json` next to it, and start it from that directory:
 
 ```json
 {
   "web_bind": "127.0.0.1",
   "web_port": 8080,
-  "web_token": "换成随机的长字符串",
-  "plugin_admin_token": "换成另一个随机的长字符串"
+  "web_token": "replace with a long random string",
+  "plugin_admin_token": "replace with another long random string"
 }
 ```
 
@@ -112,4 +114,4 @@ eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）�
 cd /opt/veer && ./veer --config config.json
 ```
 
-`forward.db` 写在启动时所在的目录。没有面板时用[管理 API](API.md) 或本机的 `veer` 命令配置，例如 `veer plugin list`、`veer plugin record-set`；换了目录时给命令加上 `--install-dir`。
+`forward.db` is written to the directory it is started in. Without the panel, configure it through the [management API](API.md) or with the `veer` commands on the host, such as `veer plugin list` and `veer plugin record-set`; add `--install-dir` to the command when the directory is another one.

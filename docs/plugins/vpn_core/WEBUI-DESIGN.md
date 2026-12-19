@@ -1,102 +1,104 @@
-# VPN 页面配置流程研究
+# Study of the Configuration Flow on the VPN Page
 
-当前 `vpn_core` 已实现出口卡片、按类型显示的配置表单、多 Peer WG 配置、wg.conf 粘贴导入和独立核心管理。0.7.2 支持粘贴 SS / VMess / VLESS / Trojan / Hysteria2 / AnyTLS 链接及整体 Base64 内容，导入一组节点并选择其中一个，自动生成完整 Mihomo / sing-box 配置。直连网段、域名、DNS 和原生 JSON 位于可折叠高级栏；编辑仅读取名称、协议、所选序号和高级设置，凭据不回填。节点集合按出口保存在加密 Secret 内，重新粘贴整体替换，不是共享节点目录；切换仍需显式应用并重建连接。
+English | [简体中文](WEBUI-DESIGN.zh-CN.md)
 
-WireGuard 地址使用填写或导入的值；Mihomo / sing-box 和外部 TUN 的内部 WAN 地址可留空，由后端避开本机网段、非默认路由、其他草稿和活动租约自动分配并固定。内部 WAN 地址覆盖、WG 监听端口和宿主内网路由只在对应类型的高级设置出现。高级出口 JSON 与加密核心 JSON 继续支持。**下文是后续完整订阅/目录方案**，涉及远程订阅获取、共享节点目录、自动上联选择和运行时切换的部分尚未实现。
+`vpn_core` now has exit cards, configuration forms by type, WG configurations with several peers, importing a pasted wg.conf, and separate management of cores. 0.7.2 supports pasting SS / VMess / VLESS / Trojan / Hysteria2 / AnyTLS links and content that is Base64 as a whole, imports a group of nodes, lets you choose one of them and generates the complete Mihomo / sing-box configuration. Direct networks, domains, DNS and native JSON are in a collapsible advanced section; editing reads only names, protocols, the chosen index and the advanced settings, and credentials are not shown again. The set of nodes is stored per exit in an encrypted Secret, pasting again replaces it as a whole, and it is not a shared node directory; switching still needs an explicit apply and rebuilds the connections.
 
-0.8.0 已加入通过已应用 WAN 的异步 HTTP / HTTPS 链路检测；0.8.1 将界面收敛为卡片上的一个“健康检测”按钮，点击即测，结果和耗时原地显示。默认仅手动检测，目标与可选定时检测可通过 API 设置，不重新应用出口。检测失败只更新显示，不重启核心或切换出口。目标遵循核心分流规则，结果不替代下游 LAN / NAT 和其他目标的连通性检查，详见 [README](README.md#链路健康检测080)。
+WireGuard addresses are the entered or imported values; the internal WAN address of Mihomo / sing-box and external TUNs can be left empty, and the backend then assigns and fixes one automatically that avoids the machine's networks, non-default routes, other drafts and active leases. The override of the internal WAN address, the WG listening port and the host's routes to internal networks appear only in the advanced settings of the type they belong to. Advanced exit JSON and encrypted core JSON are still supported. **What follows is a later, complete design for subscriptions and a directory**; the parts about fetching remote subscriptions, a shared node directory, choosing the uplink automatically and switching at run time are not implemented yet.
 
-## 页面与主流程
+0.8.0 added asynchronous HTTP / HTTPS link checks through an applied WAN; 0.8.1 reduced the interface to one "Health check" button on the card, which checks at a click and shows the result and the duration in place. By default checks are only manual; the target and optional periodic checks can be set through the API without applying the exit again. A failed check only updates the display and neither restarts the core nor switches the exit. The target follows the routing rules of the core, and the result does not replace connectivity checks of the LAN / NAT downstream or of other targets; for details see the [README](README.md#link-health-checks-080).
 
-VPN 首页以“出口”为主，顶部提供“添加出口”，其次是“来源与节点”和“核心管理”。安装核心只在首次需要时提示，版本、路径、校验值放到核心管理的高级设置。
+## Page and main flow
+
+The VPN home page is mainly about "exits", with "Add exit" at the top, followed by "Sources and nodes" and "Cores". Installing a core is suggested only when it is needed for the first time; version, path and checksum are in the advanced settings of the core management.
 
 ```text
-添加出口
-  ├─ 代理：导入订阅 / 粘贴分享链接 / 手工添加节点 / 导入核心配置
-  │         → 预览可用节点 → 选择节点 → 选择实际上游 → 保存并应用
-  └─ WireGuard：导入 wg.conf / 填写表单
-            → 预览地址、对端和 AllowedIPs → 保存并应用
+Add exit
+  ├─ Proxy: import a subscription / paste sharing links / add nodes by hand / import a core configuration
+  │         → preview the usable nodes → choose a node → choose the real uplink → save and apply
+  └─ WireGuard: import wg.conf / fill in the form
+            → preview addresses, peers and AllowedIPs → save and apply
 
-出口卡片 → 在 LAN / 出向 NAT 中分配 → 整个 LAN 或指定下游使用该出口
+Exit card → assign in LAN / egress NAT → a whole LAN or given downstream devices use this exit
 ```
 
-出口卡片显示名称、类型、当前节点或 WG 对端、实际上游、本机就绪状态及配置是否有未应用修改。操作是“选择节点”“编辑”“应用”“停用”。多 peer WG 显示 peer 列表和各自握手时间，避免将其中一个 peer 当作可任意切换的代理节点。
+An exit card shows the name, the type, the current node or WG peer, the real uplink, whether the local side is ready and whether the configuration has changes that are not applied. The operations are "Choose node", "Edit", "Apply" and "Disable". A WG with several peers shows the list of peers with the handshake time of each, so that one of the peers is not mistaken for a proxy node that can be switched at will.
 
-不要把进程运行或 TUN 就绪显示成“节点健康”。WG 握手时间、核心运行状态、主动探测结果分别标注；空闲 WG 的旧握手时间本身不代表断线。
+Do not present a running process or a ready TUN as "the node is healthy". The WG handshake time, the state of the core and the result of active probes are labelled separately; an old handshake time of an idle WG does not by itself mean that the connection is down.
 
-## 三类数据
+## Three kinds of data
 
-| 对象 | 用途 | 公开资源只保存 |
+| Object | Purpose | What the public resource stores |
 | --- | --- | --- |
-| 来源 | 一份订阅、手工节点集合或导入文件 | 名称、类型、更新时间、修订号、更新结果、Secret 引用 |
-| 节点 | 从来源解析出的可选代理 | 稳定 ID、名称、协议、兼容核心、来源 ID、凭据引用 |
-| 出口 | 被 LAN / NAT 引用的稳定 WAN | 名称、driver、slot、选中节点 ID、上游、草稿/已应用修订号 |
+| Source | A subscription, a set of nodes added by hand or an imported file | Name, type, update time, revision, result of the update, Secret reference |
+| Node | A proxy parsed from a source that can be chosen | Stable ID, name, protocol, compatible cores, source ID, credential reference |
+| Exit | A stable WAN that LAN / NAT refer to | Name, driver, slot, ID of the chosen node, uplink, draft/applied revision |
 
-订阅 URL（含路径、查询 token）、请求头、完整导入文本、节点密码、WG 私钥/PSK 都进入 Secret，不进入普通 resources、状态、错误或浏览器本地存储。名称与服务器摘要也可能敏感，仅在已授权管理页展示；列表不返回完整配置。
+Subscription URLs (with paths and query tokens), request headers, complete imported texts, node passwords, WG private keys/PSKs all go into Secrets and not into ordinary resources, states, errors or the browser's local storage. Names and server summaries may be sensitive too and are shown only on the authorized management page; lists do not return complete configurations.
 
-节点 ID 由来源和规范化连接配置生成的带密钥摘要标识，排除显示名，不能用节点名称或数组位置作为身份。同名不同节点可区分，改名保留关联；凭据或协议参数改变视为新版本，供用户确认。
+A node ID is a keyed digest of the source and the normalized connection settings without the display name; the name of a node or its position in an array cannot serve as its identity. Different nodes with the same name can be told apart, and a renamed node keeps its association; changed credentials or protocol parameters count as a new version for the user to confirm.
 
-一个来源可以被多个出口引用，导入订阅不会为每个节点启动一个核心。第一版沿用每个已应用出口一个受管理核心，最多受现有 8 个 slot 和资源限制约束。不同上游或 DNS 设置不应强行复用一个核心；后续共享核心需要先定义路由隔离、故障范围与资源计费。
+One source can be used by several exits, and importing a subscription does not start a core per node. The first version keeps one managed core per applied exit, limited by the present 8 slots and the resource limits. Different uplinks or DNS settings should not be forced to share a core; sharing cores later first needs a definition of route isolation, of the scope of faults and of resource accounting.
 
-## 导入与选择
+## Importing and choosing
 
-### 代理
+### Proxies
 
-优先支持现有两核心的 JSON 配置及逐项明确支持的节点分享格式，随后支持 Mihomo YAML 订阅。应在导入界面展示支持矩阵，不能宣称通用订阅转换：Mihomo 和 sing-box 的节点、DNS、规则、证书和传输字段并不一一对应。
+Support first the JSON configurations of the two present cores and node sharing formats that are supported explicitly one by one, and Mihomo YAML subscriptions after that. The import page should show a support matrix and must not claim to convert any subscription: the fields for nodes, DNS, rules, certificates and transports of Mihomo and sing-box do not correspond one to one.
 
-- 导入先预览节点数量、重复项、不兼容字段和所属核心，再保存草稿。
-- 节点表支持名称/协议筛选，按来源分组，明确标记不兼容节点；先选节点，再根据兼容性自动推荐已安装核心。
-- 第一版“固定节点出口”只提取已支持的节点配置，生成明确的最终出口，不静默沿用订阅中的 DIRECT、fallback 或负载均衡组。
-- 完整核心配置作为独立高级模式，保留其规则语义；页面不能将规则组中的一个节点冒充为所有流量的实际出口。
-- 引用证书、规则集、外部 provider 或相对路径时必须检查依赖，不支持的依赖明确列出，不能只导入主 JSON 就显示成功。
-- 不上传订阅到第三方转换服务，不执行订阅中的命令或任意脚本。
+- An import first previews the number of nodes, duplicates, incompatible fields and the core they belong to, and then saves a draft.
+- The table of nodes can be filtered by name/protocol, is grouped by source and marks incompatible nodes clearly; first a node is chosen, and then an installed core is suggested by compatibility.
+- The first version, "an exit with a fixed node", takes only supported node configurations and generates a definite final exit; it does not silently carry over DIRECT, fallback or load-balancing groups of the subscription.
+- A complete core configuration is a separate advanced mode that keeps the meaning of its rules; the page must not present one node of a rule group as the real exit of all traffic.
+- References to certificates, rule sets, external providers or relative paths have to be checked as dependencies, and unsupported ones listed clearly; importing only the main JSON must not be shown as a success.
+- Subscriptions are not uploaded to third-party conversion services, and commands or any scripts in a subscription are not executed.
 
-更新订阅先完整下载、解析、校验，再原子发布新草稿修订。失败保留旧目录和已应用配置。选中节点消失时保留运行快照并提示“来源已移除该节点”；不自动切换其他节点或 DIRECT。更新和自动定时更新默认不重启出口。
+Updating a subscription first downloads, parses and checks it completely and then publishes a new draft revision atomically. On a failure the old directory and the applied configuration stay. When the chosen node disappears, the running snapshot is kept with the notice "The source no longer has this node"; there is no automatic switch to another node or to DIRECT. Updates, also periodic ones, do not restart exits by default.
 
-第一版切换节点通过现有 apply 和进程管理完成，按钮明确提示该出口现有代理连接会中断。后续再按核心验证 selector API：通过受限宿主代理绑定受管理进程、出口和允许的操作，不把 controller 端口暴露给网络或浏览器，也不接受任意 API URL。现有 `net.http.request` 没有 Unix socket 参数，不能假设直接支持该方案。
+The first version switches nodes with the existing apply and process management, and the button says clearly that the existing proxy connections of this exit will be interrupted. Later the selector API is verified per core: a restricted proxy of the host binds the managed process, the exit and the allowed operations; the controller port is not exposed to the network or the browser, and arbitrary API URLs are not accepted. The present `net.http.request` has no parameter for a Unix socket, so it cannot be assumed to support this directly.
 
 ### WireGuard
 
-表单提供隧道地址、私钥状态、对端公钥、endpoint、AllowedIPs、PSK 和 keepalive，MTU/监听端口放入高级设置。支持多个 peer，按 AllowedIPs 选路的语义保持不变。
+The form has the tunnel address, the state of the private key, the peer's public key, endpoint, AllowedIPs, PSK and keepalive, with the MTU/listening port in the advanced settings. Several peers are supported, and the meaning of choosing the route by AllowedIPs does not change.
 
-`wg.conf` 导入只接收声明式字段：Interface Address/PrivateKey/ListenPort/MTU 与 Peer PublicKey/PresharedKey/Endpoint/AllowedIPs/PersistentKeepalive。`PostUp/PreUp/PostDown/PreDown`、`SaveConfig`、`Table` 等必须列为不支持项并阻止直接应用，不执行或默默忽略。DNS 不属于当前 VPN profile，需提示交给 LAN DNS 配置处理。
+Importing a `wg.conf` takes only declarative fields: Address/PrivateKey/ListenPort/MTU of the Interface and PublicKey/PresharedKey/Endpoint/AllowedIPs/PersistentKeepalive of the Peers. `PostUp/PreUp/PostDown/PreDown`, `SaveConfig`, `Table` and so on have to be listed as unsupported and prevent a direct apply; they are neither executed nor silently ignored. DNS is not part of the present VPN profile, and a notice should refer to the DNS settings of the LAN.
 
-当前 endpoint 只接受数值 IP；域名 endpoint 不能在 UI 中直接放行。支持域名需另补解析、TTL 更新、选路防递归与恢复测试。当前 WG 驱动也没有代理核心的 `upstream_interface` 绑定：若要统一展示“指定上游”，必须先补宿主选路实现；第一版应如实显示“按宿主路由”，不能只保存一个无效字段。
+endpoint accepts only numeric IPs at present, and the UI cannot simply let names through. Supporting names needs resolution, updates by TTL, protection against routing recursion and recovery tests. The present WG driver also has no `upstream_interface` binding like the proxy cores: to show "a given uplink" uniformly, routing in the host has to be added first; the first version should say honestly "by the host's routes" and not merely store a field without effect.
 
-私钥和 PSK 导入后直接加密保存，重新编辑仅显示“已设置”，支持替换；不回填。WG 内网互联沿用现有能力边界：IPv4 出向 NAT 会改变下游源地址，远端主动连接下游需要额外转发，不能将该表单描述为完整双向 mesh。
+Private keys and PSKs are stored encrypted directly after the import, and editing again only shows "set", with the possibility to replace them; they are not shown again. Connecting networks over WG keeps the limits of the present abilities: IPv4 egress NAT changes the source addresses of downstream devices, and connections started by the remote side to downstream devices need additional forwarding, so the form must not be described as a complete two-way mesh.
 
-## 自动填写与出口分配
+## Automatic values and assigning exits
 
-普通模式只要求出口名称、来源/节点及实际上游。当前页面分配 profile key 和空闲 slot，后端校验活动 slot 冲突，并在首次应用时分配代理 WAN 的 `/32` 地址；地址检查已有草稿、active lease、本机接口网段和非默认路由，选定后固定在应用租约。WG 地址使用填写或导入值，不能随意生成。后续可将 key/slot 的草稿预留一并移到后端以改善多页面并发编辑。
+The ordinary mode asks only for the name of the exit, the source/node and the real uplink. At present the page assigns the profile key and a free slot, the backend checks for conflicts of active slots and assigns the `/32` address of a proxy WAN on the first apply; the address is checked against existing drafts, active leases, the machine's interface networks and non-default routes, and then fixed in the lease of the apply. WG addresses are the entered or imported values and cannot be made up. Later, reserving the key/slot of a draft can move to the backend as well, for better concurrent editing on several pages.
 
-上游选择器仅列出适用的物理、VLAN、PPPoE 等接口，并展示名称、地址和 WAN 名称；过滤本出口和其他 VPN 边界，后端继续校验，防止递归。未知或暂时掉线的已保存上游保留为不可用项，不能自动换成另一条出口。
+The uplink selector lists only suitable interfaces such as physical ones, VLANs and PPPoE, with name, address and WAN name; this exit and other VPN boundaries are filtered out, and the backend still checks to prevent recursion. A saved uplink that is unknown or temporarily down stays as an unavailable entry and must not be replaced by another exit automatically.
 
-应用成功后提供“去分配出口”，跳转 LAN / 出向 NAT 的现有编辑页并预选稳定 WAN ID。已有 WAN 选择逻辑负责填充接口、源地址和 prepared_l2；普通用户无需复制这三个字段。没有授权的跨插件资源写入能力时只提供跳转和摘要，不额外扩大插件写权限。提交时后端再次校验 WAN 可用性。
+After a successful apply, "Assign this exit" leads to the existing edit pages of LAN / egress NAT with the stable WAN ID preselected. The existing logic for choosing a WAN fills in the interface, the source address and prepared_l2; ordinary users need not copy these three fields. Without a permission to write resources of other plugins there is only the link and a summary, and the plugin's write permissions are not widened. On submission the backend checks again that the WAN is usable.
 
-第一版不在 VPN 页另造设备规则引擎，复用现有 LAN 默认出口和下游 NAT 子集覆盖。编辑旧 JSON 配置时能识别的转表单，不可无损转换的继续高级模式，不自动重写正在运行的配置。
+The first version does not build a second rule engine for devices on the VPN page but reuses the default exit of LANs and NATs for subsets of downstream devices. When an old JSON configuration is edited, what can be recognized is turned into the form, what cannot be converted without loss stays in the advanced mode, and a running configuration is not rewritten automatically.
 
-## 宿主与插件实现边界
+## The boundary between host and plugin
 
-现有 `resources`、`secret`、actions、持久 lease、进程管理和 `wan.adapter` 足以承载目录、表单和固定节点应用；不需要为订阅或节点增加逐包数据路径。
+The existing `resources`, `secret`, actions, persistent leases, process management and `wan.adapter` are enough for the directory, the forms and applying a fixed node; subscriptions and nodes need no additional data path per packet.
 
-仍需实际实现的部分：
+What still has to be implemented:
 
-| 部分 | 建议实现 |
+| Part | Suggested implementation |
 | --- | --- |
-| 订阅获取 | 插件新增受控 `net.http` 权限及 endpoint policy，指定实际上游、TLS 校验、响应/解压大小、超时和重定向范围；在 worker 中下载，避免占用健康修复的控制回调 |
-| 格式解析 | 现有 JSON 和有界 URI/Base64 解析可复用；YAML 当前没有现成 SDK 解析入口，应随包携带有界安全解析器或另做通用有界解析 API，不使用 shell 转换 |
-| 目录与修订 | 新增来源、节点摘要资源及 Secret；导入、更新、选择和应用 action 分开，采用修订校验与幂等恢复 |
-| 配置生成 | 复用已有分享节点到两核心的配置生成器，扩展协议矩阵；保留强制 TUN、禁止自动路由/redirect 和关闭额外控制端口的约束 |
-| 出口向导 | 插件 UI 内完成；上游和 WAN 目录沿用宿主允许的只读信息，缺少字段时补通用 UI 数据能力 |
-| DNS | 简单模式优先实际 IP 解析；DNS/fake-IP 必须与核心和 LAN 一起验证，不能假设宿主代发 DNS 会继承下游 WAN |
-| 动态选节点 | 后续通用受限本地进程 API 能力及核心适配；未验证之前仍使用显式 apply |
+| Fetching subscriptions | A controlled `net.http` permission with an endpoint policy for the plugin, with the real uplink, TLS verification, response/decompression size, timeout and range of redirects; downloads in a worker, so that they do not occupy the control callbacks of health repair |
+| Parsing formats | The existing JSON and bounded URI/Base64 parsing can be reused; YAML has no parser in the SDK at present, so either a bounded safe parser is shipped with the package or a general bounded parsing API is made; no shell conversion |
+| Directory and revisions | New resources for sources and node summaries plus Secrets; separate actions for importing, updating, choosing and applying, with revision checks and idempotent recovery |
+| Generating configurations | Reuse the existing generator from shared nodes to the configurations of both cores and extend the protocol matrix; keep the constraints of a forced TUN, no automatic routes/redirects and no additional control ports |
+| The exit wizard | Inside the plugin's UI; the directory of uplinks and WANs uses read-only information the host allows, and missing fields are added as a general ability for UI data |
+| DNS | The simple mode prefers resolving real IPs; DNS/fake-IP has to be verified together with the core and the LAN, and it cannot be assumed that DNS sent by the host inherits the downstream WAN |
+| Switching nodes dynamically | A later general ability for restricted local process APIs, with adaptation per core; until that is verified, an explicit apply is used |
 
-订阅下载使用已可用的物理上游，避免“订阅要靠尚未配置完成的代理才能下载”的循环。若后续提供经代理更新，应单独验证、展示依赖和失败回退策略。取订阅和远程安装可执行插件是两种能力；订阅功能不应要求开启远程插件安装，也不改变现有 exec 策略。
+Subscriptions are downloaded through a physical uplink that already works, to avoid the circle "the subscription can only be downloaded through the proxy that is not configured yet". If updates through a proxy are offered later, they should be verified separately and show the dependency and the fallback on a failure. Fetching subscriptions and installing executable plugins remotely are two different abilities; subscriptions should not require remote plugin installation and do not change the present exec policy.
 
-## 分期与验收
+## Phases and acceptance
 
-1. 先做出口表单、WG 导入、单节点/现有核心 JSON 导入及来源摘要。验证空闲 slot 并发分配、密钥不回填、旧配置兼容和 LAN/NAT 分配。
-2. 再做明确格式的订阅、筛选选择和修订更新。验证恶意 YAML/URI、响应超限、重定向/内网访问策略、同名节点、节点消失、更新失败、并发编辑和重启恢复。
-3. 最后做逐核心运行时切换、主动节点探测和可选自动选择。验证旧连接处理、UDP、DNS/fake-IP、控制 API 访问范围，以及断链后不回退直连。
+1. First the exit forms, the WG import, importing a single node/an existing core JSON, and the source summary. Verify concurrent assignment of free slots, that keys are not shown again, compatibility with old configurations, and assigning to LAN/NAT.
+2. Then subscriptions in definite formats, filtering and choosing, and updates with revisions. Verify malicious YAML/URIs, oversized responses, the policies for redirects/internal networks, nodes with the same name, disappearing nodes, failed updates, concurrent editing and recovery after a restart.
+3. Last, switching at run time per core, active node probes and optional automatic choice. Verify the handling of old connections, UDP, DNS/fake-IP, the scope of access to the control API, and that there is no fallback to a direct connection after a link breaks.
 
-每一期都要保留普通 TC WAN 首次使用、VPN 创建/重启/删除和多出口并存的真实流量回归；UI 的“应用成功”仅在已发布 WAN 后返回，超时/部分失败保留草稿并给出可重试状态。
+Every phase has to keep the regressions with real traffic for the first use of an ordinary TC WAN, for creating/restarting/deleting VPNs and for several exits side by side; the UI says "applied" only after a WAN has been published, and on a timeout or a partial failure it keeps the draft and gives a state that can be retried.

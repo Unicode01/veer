@@ -1138,7 +1138,7 @@ download_release() {
 build_release_kernel_module() {
     [[ "${FORWARD_BUILD_KERNEL_MODULE}" == "1" ]] || return 0
     "${FORWARD_DEPLOY_DIR}/veer-linux-${GOARCH}" kfuncs build --install-dir "${FORWARD_DEPLOY_DIR}" ||
-        fail "构建内核扩展失败；需要当前内核的 headers、make 和编译器，详见 docs/KERNEL.md"
+        fail "构建内核扩展失败；需要当前内核的 headers、make 和编译器，详见 docs/KERNEL.zh-CN.md"
     ok "内核扩展已构建: ${FORWARD_DEPLOY_DIR}/kernel/$(uname -r)/veer_kfuncs.ko"
 }
 

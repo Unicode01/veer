@@ -1,95 +1,97 @@
-# 原生插件系统设计（插件系统 v2）
+# Native Plugin System Design (Plugin System v2)
 
-状态：已实现（第 0–4 阶段，2026-11-22）。随仓库维护的插件全部改为 Rust 原生插件；goja 运行时、隔离插件宿主进程（`--plugin-host`）、模块加载器和 JS SDK 已删除，生产二进制不再链接 goja。宿主 API 绑定改用 `internal/hostvalue` 的值模型，原生插件与宿主测试用的 JS 插件经同一个 `callPluginHostMethod` 分发；JS 插件只在测试里由 goja 驱动（`plugin_control_script_test.go`）。开发者文档见 [PLUGIN.md](PLUGIN.md)。与本文的差异：
+English | [简体中文](PLUGIN_NATIVE_DESIGN.zh-CN.md)
 
-- 宿主测试仍用小型 JS 插件覆盖宿主 API（数百个用例），JS 引擎只编进测试二进制。
-- SDK 契约文件（`sdk/plugin/api-contract.json`）保留为语言无关的方法目录，契约版本升到 19。
-- `veer-plugin-test` 由 Rust SDK 的 `testing` feature（`FakeHost`、`Harness`）实现，不单独成包。
-- 只是系统调用的宿主方法（宿主命名空间内的链路读取、`net.l2.*`、`net.udp.*`、宿主命名空间内的 `net.icmp.ping`、`crypto.md5/randomBytes`）由 worker 在插件进程内执行（contract 的 `worker_methods`，与宿主实现逐项对照测试）；定时器、事件、网络变更、eBPF map、托管进程、`net.socket`、`net.http/dns` 仍由宿主执行，理由见 [PLUGIN.md](PLUGIN.md) 的“宿主 API 的调用方式”。
+Status: implemented (phases 0–4, 2026-11-22). All plugins maintained in the repository are now native Rust plugins; the goja runtime, the isolated plugin host process (`--plugin-host`), the module loader and the JS SDK have been deleted, and the production binary no longer links goja. The binding of the host API now uses the value model of `internal/hostvalue`, and native plugins and the JS plugins of the host tests go through the same `callPluginHostMethod`; JS plugins are driven by goja only in tests (`plugin_control_script_test.go`). For the developer documentation see [PLUGIN.md](PLUGIN.md). Differences from this document:
 
-以下为原设计。
+- The host tests still cover the host API with small JS plugins (hundreds of cases), and the JS engine is compiled only into the test binary.
+- The SDK contract file (`sdk/plugin/api-contract.json`) stays as a method catalog independent of the language, and the contract version went up to 19.
+- `veer-plugin-test` is implemented by the `testing` feature of the Rust SDK (`FakeHost`, `Harness`) and is not a package of its own.
+- Host methods that are only system calls (reading links in the host's namespace, `net.l2.*`, `net.udp.*`, `net.icmp.ping` in the host's namespace, `crypto.md5/randomBytes`) are executed by the worker in the plugin's process (`worker_methods` of the contract, tested item by item against the host's implementation); timers, events, network changes, eBPF maps, managed processes, `net.socket` and `net.http/dns` are still executed by the host, for the reasons given under "How host APIs are called" in [PLUGIN.md](PLUGIN.md).
 
-## 1. 背景
+The original design follows.
 
-现在的插件是 JavaScript，跑在 goja 解释器里。每个插件的主 VM 和每个命名 worker 各占一个隔离的插件宿主进程（`veer --plugin-host`），宿主 API 都经 JSON RPC 回到主进程执行。2026-11-21 在 PVE 上实测（wan_core、vpn_core 两个插件）：
+## 1. Background
 
-| 项目 | 数据 |
+Plugins are JavaScript at present and run in the goja interpreter. The main VM of every plugin and every named worker each take an isolated plugin host process (`veer --plugin-host`), and all host APIs go back to the main process over JSON RPC. Measured on PVE on 2026-11-21 (with the two plugins wan_core and vpn_core):
+
+| Item | Data |
 |---|---|
-| 进程 | 主进程、keeper，加 4 个插件宿主进程（两个插件各一个主 VM、一个事件 worker） |
-| 内存（PSS） | 约 129 MB；每个插件宿主进程独占 8–10 MB，另分摊 20 MB 共享的程序文件 |
-| 宿主 API | 176 个方法、35 组，64 个能力标志，SDK 契约版本 17 |
-| 插件代码 | 8 个插件约 1.3 万行 JS 控制代码、5300 行测试；WebUI 约 8200 行 |
-| 宿主代码 | 插件相关 Go 约 6.8 万行，其中 goja、隔离宿主和控制层约 2.7 万行 |
+| Processes | The main process, the keeper, and 4 plugin host processes (a main VM and an event worker for each of the two plugins) |
+| Memory (PSS) | About 129 MB; every plugin host process has 8–10 MB of its own plus its part of 20 MB of shared program files |
+| Host API | 176 methods in 35 groups, 64 capability flags, SDK contract version 17 |
+| Plugin code | 8 plugins with about 13,000 lines of JS control code and 5300 lines of tests; about 8200 lines of WebUI |
+| Host code | About 68,000 lines of Go for plugins, of which goja, the isolated host and the control layer are about 27,000 |
 
-成本集中在三处：解释执行（wan_core 一次完整应用约 10 ms，大部分是 JS 和 RPC）、每个 VM 一个进程、一整套 JS 沙箱契约（注册阶段、SDK 契约、测试宿主与真实宿主对齐、worker VM、热升级 snapshot/restore）。事件只能在 worker VM 里处理，再用定时器转回主 VM，是这套模型带来的复杂度之一。
+The cost is in three places: interpretation (one full apply of wan_core takes about 10 ms, most of it JS and RPC), one process per VM, and a whole set of contracts for a JS sandbox (the registration phase, the SDK contract, keeping the test host in line with the real host, worker VMs, snapshot/restore for hot upgrades). Events can only be handled in a worker VM and have to be moved back to the main VM with a timer, which is one of the complications this model brings.
 
-## 2. 目标与非目标
+## 2. Goals and non-goals
 
-目标：
+Goals:
 
-1. 插件是 Linux 原生共享库（`.so`），通过一个 C ABI 与宿主交互。C、C++、Rust、Zig 直接实现；Go 经 cgo 实现（限制见 9.3 节）；Python 等经一个转接 `.so` 接入。
-2. 进程模型：veer 宿主加插件 worker。稳定插件共用一个 worker，不确定是否可靠的插件放进独立 worker。托管外部程序的 keeper 保留。
-3. 完全事件驱动：插件声明订阅的事件表，宿主在源头过滤后投递；插件内不轮询，定时器只用于真正的超时和退避。
-4. 降低复杂度：插件的资源、动作、服务、页面、eBPF 对象、hook 和订阅全部在 manifest 里静态声明，去掉"注册阶段"；ABI 只有一个导出符号和一张宿主函数表。
-5. WebUI 保留：插件页面、资源与动作的 HTTP API、页面里的宿主方法不变。
-6. 插件逐步用 Rust/C++ 重写；ABI 不依赖宿主语言，宿主以后也可以换成 C++。
+1. A plugin is a native Linux shared library (`.so`) that talks to the host through one C ABI. C, C++, Rust and Zig implement it directly; Go through cgo (for the limits see section 9.3); Python and others are connected through an adapter `.so`.
+2. Process model: the veer host plus plugin workers. Stable plugins share one worker, and plugins whose reliability is uncertain go into a worker of their own. The keeper for managed external programs stays.
+3. Entirely event driven: a plugin declares the table of events it subscribes to, and the host filters at the source before it delivers; plugins do not poll, and timers are used only for real timeouts and backoffs.
+4. Less complexity: resources, actions, services, pages, eBPF objects, hooks and subscriptions of a plugin are all declared statically in the manifest, and the "registration phase" goes away; the ABI has one exported symbol and one table of host functions.
+5. The WebUI stays: plugin pages, the HTTP API for resources and actions, and the host methods in the pages do not change.
+6. Plugins are rewritten step by step in Rust/C++; the ABI does not depend on the language of the host, which could become C++ later as well.
 
-非目标：
+Non-goals:
 
-- 不在进程内隔离原生代码。原生插件拥有所在 worker 进程的全部能力，隔离以 worker 为单位。
-- 不支持热卸载 `.so`（`dlclose` 不可靠）。重新加载插件就是重启它所在的 worker。
-- 插件只支持 Linux。
+- Native code is not isolated inside a process. A native plugin has all abilities of its worker process, and the unit of isolation is the worker.
+- Hot unloading of a `.so` is not supported (`dlclose` is not reliable). Reloading a plugin means restarting its worker.
+- Plugins support only Linux.
 
-## 3. 进程模型
+## 3. Process model
 
 ```text
-veer 宿主 ──┬── unix socket ── veer-plugin-worker "shared"   wan_core lan_core pppoe_client firewall vtolocal ...
-           ├── unix socket ── veer-plugin-worker "vpn_core" （独立 worker）
-           └── keeper ── sing-box / mihomo / 插件托管的其它程序
+veer host ──┬── unix socket ── veer-plugin-worker "shared"   wan_core lan_core pppoe_client firewall vtolocal ...
+           ├── unix socket ── veer-plugin-worker "vpn_core" (a worker of its own)
+           └── keeper ── sing-box / mihomo / other programs managed by plugins
 ```
 
-| 进程 | 职责 |
+| Process | Responsibility |
 |---|---|
-| veer 宿主 | 配置、数据库（资源、KV、密钥、blob、网络租约和事务日志）、eBPF 对象的加载与挂载、hook 和 pipeline、事件源（netlink、进程、资源、数据面）、WebUI 和 API、权限检查、worker 监管 |
-| 插件 worker | 一个小的原生运行时（建议 Rust 实现）：`dlopen` 插件、为每个插件实例提供宿主函数表、按实例串行投递消息、把宿主调用转发给 veer 宿主 |
-| keeper | 托管进程在宿主热重启、worker 重启时都不断开。已实现为 worker 程序的另一种运行方式（argv[0] 为 `veer-process-keeper`，`sdk/native/worker/src/keeper.rs`），协议与原来的 Go keeper 相同 |
+| veer host | Configuration, the database (resources, KV, secrets, blobs, network leases and transaction journals), loading and attaching eBPF objects, hooks and pipelines, event sources (netlink, processes, resources, dataplane), WebUI and API, permission checks, supervision of workers |
+| Plugin worker | A small native runtime (Rust recommended): `dlopen`s plugins, gives every plugin instance the table of host functions, delivers messages one after another per instance, and forwards host calls to the veer host |
+| keeper | Managed processes are not interrupted by a hot restart of the host or a restart of a worker. Implemented as another way of running the worker program (argv[0] is `veer-process-keeper`, `sdk/native/worker/src/keeper.rs`), with the same protocol as the original Go keeper |
 
-### 3.1 worker 分组
+### 3.1 Grouping into workers
 
-manifest 声明 `worker`：`shared`（默认组）、`dedicated`（独立进程）或一个组名（几个插件共用一个具名 worker）。宿主配置可以覆盖。默认策略：
+The manifest declares `worker`: `shared` (the default group), `dedicated` (a process of its own) or the name of a group (several plugins share a named worker). The host's configuration can override it. The default policy:
 
-- `stability: stable` 且签名有效的插件：`shared`。
-- `lab` 或来源未知的插件：`dedicated`。
-- Go 插件：强制 `dedicated`（9.3 节）。
-- 自动降级：某个插件让共享 worker 崩溃或卡住（6.3 节），宿主重启 worker 时把它移到独立 worker，并在插件状态里标明原因，管理员确认后再放回。
+- Plugins with `stability: stable` and a valid signature: `shared`.
+- `lab` plugins and plugins of unknown origin: `dedicated`.
+- Go plugins: always `dedicated` (section 9.3).
+- Automatic moves: when a plugin crashes or blocks the shared worker (section 6.3), the host moves it to a worker of its own when it restarts the worker and gives the reason in the plugin's state; it goes back after an administrator has confirmed.
 
-### 3.2 worker 的权限
+### 3.2 Permissions of a worker
 
-所有特权操作都经宿主执行（网络配置、eBPF、托管进程、密钥），worker 本身不需要 root 或任何 capability。独立 worker 还可以：单独的 cgroup（内存、CPU、pids 限额）、seccomp 白名单、不需要网络时放进空的网络命名空间。共享 worker 有一个共用的 cgroup。
+All privileged operations are executed by the host (network configuration, eBPF, managed processes, secrets), and a worker itself needs neither root nor any capability. A dedicated worker can also have a cgroup of its own (limits on memory, CPU and pids), a seccomp allowlist, and an empty network namespace when it needs no network. The shared worker has one shared cgroup.
 
-### 3.3 预期内存
+### 3.3 Expected memory
 
-宿主约 47 MB（现在主进程的独占内存），共享 worker 估计 5–15 MB（Rust 运行时加几个插件），每个独立 worker 估计 3–8 MB，keeper 改成单独的小程序后估计 1–3 MB。PVE 现在的组合预计从约 129 MB 降到 60–75 MB。这些是估计值，第一阶段完成后实测。
+The host about 47 MB (the private memory of the main process now), the shared worker an estimated 5–15 MB (the Rust runtime plus several plugins), every dedicated worker an estimated 3–8 MB, and the keeper, once it is a small program of its own, an estimated 1–3 MB. The present combination on PVE is expected to go from about 129 MB down to 60–75 MB. These are estimates, to be measured after the first phase.
 
-## 4. 插件包
+## 4. Plugin packages
 
 ```text
 plugins/wan_core/
-  plugin.json             manifest（v2）
+  plugin.json             manifest (v2)
   lib/x86_64-linux-gnu/libwan_core.so
   lib/x86_64-linux-musl/libwan_core.so
   lib/aarch64-linux-gnu/libwan_core.so
   lib/aarch64-linux-musl/libwan_core.so
-  wan_core.o              可选：eBPF 对象，宿主照旧加载
-  ui/                     可选：页面静态文件，宿主照旧提供
+  wan_core.o              optional: eBPF object, still loaded by the host
+  ui/                     optional: static files of the page, still served by the host
 ```
 
-- `.so` 按目标三元组分目录；worker 只加载和自己相同三元组的库。Veer 同时发布 glibc 和 musl 构建，插件也要两种都提供（或只声明支持其中一种）。
-- manifest 记录每个库的 sha256；宿主校验后再让 worker 加载，库文件放在宿主所有、worker 只读的目录里。包签名沿用现有机制。
+- The `.so` files are in directories by target triple; a worker loads only libraries of its own triple. Veer publishes both glibc and musl builds, and plugins have to offer both as well (or declare that they support only one).
+- The manifest records the sha256 of every library; the host checks it before it lets the worker load it, and the library files are in a directory owned by the host that the worker can only read. Package signatures use the existing mechanism.
 
 ### 4.1 manifest v2
 
-在现有 manifest 上增加静态声明，替代 `plugin.resource`、`plugin.action`、`plugin.service`、`ui.register`、`pipeline.*`、`hooks.attach`、`ebpf.loadObject`、`events.subscribe` 等注册调用：
+The existing manifest gets static declarations that replace registration calls such as `plugin.resource`, `plugin.action`, `plugin.service`, `ui.register`, `pipeline.*`, `hooks.attach`, `ebpf.loadObject` and `events.subscribe`:
 
 ```json
 {
@@ -114,18 +116,18 @@ plugins/wan_core/
 }
 ```
 
-eBPF 对象、TC/XDP hook、`tc_fallback`、`tc_egress`、`state_maps` 的字段和现在相同，只是从 JS 注册调用移到 manifest。
+The fields of eBPF objects, TC/XDP hooks, `tc_fallback`, `tc_egress` and `state_maps` are the same as now; they only move from JS registration calls into the manifest.
 
-## 5. ABI 契约
+## 5. The ABI contract
 
-### 5.1 原则
+### 5.1 Principles
 
-- 纯 C ABI。C++ 异常、Rust panic 不得越过边界，SDK 在边界上捕获并转成错误码。
-- 只有一个导出符号 `veer_plugin_entry`。插件描述表和宿主函数表的第一个字段都是 `struct_size`：新增函数追加在末尾，次版本号加一，旧插件和新宿主互相可用；主版本号变化表示不兼容。
-- 跨边界的数据：结构化内容用 UTF-8 JSON（资源记录、配置、动作请求本来就是 JSON，C 用 cJSON、Rust 用 serde、Python 用 json 即可）；二进制内容（eBPF map 键值、ring buffer 记录）放在单独的附件里，不做 hex/base64 转换。控制面调用频率低，JSON 编解码成本可以忽略；以后如果实测有瓶颈，再引入 CBOR 作为可选编码。
-- 内存：输入由调用方持有，只在调用期间有效；输出写进调用方给的 `veer_buf`，由宿主函数 `buf_reserve` 分配，各自的分配器不交叉释放。
+- A plain C ABI. C++ exceptions and Rust panics must not cross the boundary; the SDK catches them there and turns them into error codes.
+- Only one exported symbol, `veer_plugin_entry`. The first field of both the plugin descriptor and the host function table is `struct_size`: new functions are added at the end and raise the minor version, and old plugins and new hosts can be used together; a change of the major version means incompatible.
+- Data across the boundary: structured contents are UTF-8 JSON (resource records, configuration and action requests are JSON anyway, so cJSON for C, serde for Rust and json for Python are enough); binary contents (eBPF map keys and values, ring buffer records) go into a separate attachment, without hex/base64 conversion. Control plane calls are infrequent, so the cost of JSON can be ignored; if measurements show a bottleneck later, CBOR can be introduced as an optional encoding.
+- Memory: input is owned by the caller and valid only during the call; output is written into the `veer_buf` the caller gives and allocated by the host function `buf_reserve`, so no allocator frees the memory of another.
 
-### 5.2 头文件草案
+### 5.2 Draft of the header
 
 ```c
 /* sdk/native/include/veer_plugin.h */
@@ -139,16 +141,16 @@ typedef struct veer_slice { const uint8_t *data; size_t len; } veer_slice;
 typedef struct veer_buf { uint8_t *data; size_t len; size_t cap; } veer_buf;
 
 typedef enum veer_msg_kind {
-  VEER_MSG_RECONCILE = 1,      /* 按持久状态把一切恢复到期望状态 */
-  VEER_MSG_DEACTIVATE = 2,     /* 插件被禁用、卸载：清理自己的资源 */
-  VEER_MSG_EVENT = 3,          /* 订阅的事件；name 是 topic */
-  VEER_MSG_TIMER = 4,          /* 插件设定的定时器；name 是定时器名 */
-  VEER_MSG_ACTION = 5,         /* 动作请求；reply 是动作结果 */
-  VEER_MSG_QUERY = 6,          /* 只读查询（status、inspect） */
-  VEER_MSG_RESOURCE_APPLY = 7, /* runtime_update 资源的记录变化 */
-  VEER_MSG_WAKE = 8,           /* 插件自己用 post 投递的消息 */
-  VEER_MSG_SNAPSHOT = 9,       /* 可选：升级前导出内存状态 */
-  VEER_MSG_RESTORE = 10        /* 可选：升级后导入内存状态 */
+  VEER_MSG_RECONCILE = 1,      /* bring everything back to the desired state, from the persistent state */
+  VEER_MSG_DEACTIVATE = 2,     /* the plugin is disabled or uninstalled: clean up its own resources */
+  VEER_MSG_EVENT = 3,          /* a subscribed event; name is the topic */
+  VEER_MSG_TIMER = 4,          /* a timer set by the plugin; name is the name of the timer */
+  VEER_MSG_ACTION = 5,         /* an action request; reply is the result of the action */
+  VEER_MSG_QUERY = 6,          /* a read-only query (status, inspect) */
+  VEER_MSG_RESOURCE_APPLY = 7, /* a record of a runtime_update resource changed */
+  VEER_MSG_WAKE = 8,           /* a message the plugin itself delivered with post */
+  VEER_MSG_SNAPSHOT = 9,       /* optional: export the state in memory before an upgrade */
+  VEER_MSG_RESTORE = 10        /* optional: import the state in memory after an upgrade */
 } veer_msg_kind;
 
 typedef struct veer_msg {
@@ -157,22 +159,22 @@ typedef struct veer_msg {
   uint64_t sequence;
   veer_slice name;
   veer_slice payload;          /* JSON */
-  veer_slice attachment;       /* 原始字节，可为空 */
+  veer_slice attachment;       /* raw bytes, can be empty */
 } veer_msg;
 
 typedef struct veer_host_v1 {
   uint32_t struct_size;
   uint16_t abi_major, abi_minor;
   void *ctx;
-  /* 宿主 API：method 如 "net.route.replace"、"resources.set"、"timer.set"，request 是 JSON。 */
+  /* Host API: method is e.g. "net.route.replace", "resources.set", "timer.set"; request is JSON. */
   int32_t (*call)(void *ctx, veer_slice method, veer_slice request, veer_slice attachment,
                   veer_buf *reply, veer_buf *reply_attachment);
   void (*log)(void *ctx, int32_t level, veer_slice message);
-  /* 线程安全：给本实例投递一条 VEER_MSG_WAKE，插件自己的线程用它回到串行队列。 */
+  /* Thread safe: delivers a VEER_MSG_WAKE to this instance; the plugin's own threads use it to return to the serial queue. */
   int32_t (*post)(void *ctx, veer_slice payload);
   int32_t (*buf_reserve)(void *ctx, veer_buf *buf, size_t len);
   uint64_t (*monotonic_ns)(void *ctx);
-  /* eBPF map 快路径；map 是 manifest 声明的 map 在 create 配置里给出的句柄。 */
+  /* Fast path for eBPF maps; map is the handle that the create configuration gives for a map declared in the manifest. */
   int32_t (*map_lookup)(void *ctx, uint32_t map, veer_slice key, veer_buf *value);
   int32_t (*map_update)(void *ctx, uint32_t map, veer_slice key, veer_slice value, uint64_t flags);
   int32_t (*map_delete)(void *ctx, uint32_t map, veer_slice key);
@@ -181,195 +183,195 @@ typedef struct veer_host_v1 {
 typedef struct veer_plugin_v1 {
   uint32_t struct_size;
   uint16_t abi_major, abi_minor;
-  const char *id;              /* 必须等于 manifest 的 id */
-  void *(*create)(const veer_host_v1 *host, veer_slice config);   /* config 是 JSON */
+  const char *id;              /* must equal the id of the manifest */
+  void *(*create)(const veer_host_v1 *host, veer_slice config);   /* config is JSON */
   void (*destroy)(void *instance);
-  /* 返回 0 表示成功；负数是错误码，详情以 {"error":..., "code":...} 写进 reply。 */
+  /* Returns 0 on success; a negative number is an error code, with the details in reply as {"error":..., "code":...}. */
   int32_t (*handle)(void *instance, const veer_msg *msg, veer_buf *reply);
 } veer_plugin_v1;
 
 const veer_plugin_v1 *veer_plugin_entry(uint16_t host_abi_major);
 ```
 
-### 5.3 线程与超时
+### 5.3 Threads and timeouts
 
-- worker 给每个插件实例一个投递线程，同一实例的 `handle` 从不并发。共享 worker 里一个插件卡住不影响其它插件。
-- `handle` 里调用的宿主函数都是同步的。插件可以自己开线程做阻塞工作，完成后用 `post` 回到自己的串行队列。
-- 每次 `handle` 有超时（默认与现在的执行超时相同）。超时后宿主把插件标为卡住；线程无法强杀，所以重启它所在的 worker，并按 3.1 节降级。
+- The worker gives every plugin instance a delivery thread, and `handle` of one instance never runs concurrently. A plugin that blocks in the shared worker does not affect the others.
+- Host functions called in `handle` are all synchronous. A plugin can start threads of its own for blocking work and return to its serial queue with `post` when done.
+- Every `handle` has a timeout (by default the same as the present execution timeout). After a timeout the host marks the plugin as stuck; a thread cannot be killed, so its worker is restarted and the plugin is moved as described in section 3.1.
 
-### 5.4 宿主 API 目录
+### 5.4 The catalog of host APIs
 
-`call` 的方法名和语义尽量沿用现有的 176 个方法（`net.*`、`resources.*`、`kv.*`、`secret.*`、`blob.*`、`timer.*`、`process.*`、`plugins.services.call`、`plugins.resources.*`、`events.publish`、`metrics.*`、`operations.*`、`log.*`），宿主侧的实现和校验直接复用。去掉只为 JS 服务的：`worker.*`（改由 worker 分组和插件自己的线程替代）、`crypto.*`（原生代码自带）、注册类方法（移进 manifest）。`net.http`、`net.dns` 保留为可选：经宿主发出的请求受 `net_access` 约束，插件也可以自己发起网络请求，但那不受宿主约束（第 8 节）。
+The method names and meanings of `call` follow the existing 176 methods as far as possible (`net.*`, `resources.*`, `kv.*`, `secret.*`, `blob.*`, `timer.*`, `process.*`, `plugins.services.call`, `plugins.resources.*`, `events.publish`, `metrics.*`, `operations.*`, `log.*`), and the implementation and checks on the host side are reused directly. What served only JS is removed: `worker.*` (replaced by the grouping into workers and the plugin's own threads), `crypto.*` (native code has its own) and registration methods (moved into the manifest). `net.http` and `net.dns` stay as an option: requests sent through the host are bound by `net_access`; a plugin can also make network requests itself, but those are not bound by the host (section 8).
 
-第 0 阶段从 `sdk/plugin/api-contract.json` 生成一份方法目录：每个方法的请求和返回 JSON schema、所需权限、错误码。各语言 SDK 的类型化接口从这份目录生成。
+Phase 0 generates a method catalog from `sdk/plugin/api-contract.json`: the JSON schemas of request and result, the permission needed and the error codes of every method. The typed interfaces of the SDKs for each language are generated from this catalog.
 
-现有插件的实际用量（按调用处计）决定了哪些方法要优先、要走快路径：
+The real use by the existing plugins (counted by call sites) decides which methods come first and need a fast path:
 
-| 插件 | 主要用到的宿主 API |
+| Plugin | Host APIs mainly used |
 |---|---|
-| pppoe_client | `resources` 62、`timer` 44、`net.l2` 17、`crypto` 14、`net.link` 13、`ebpf` 10 |
-| vpn_core | `resources` 34、`kv` 24、`process` 23、`secret` 13、`timer` 13、`operations` 9 |
-| wan_core | `resources` 21、`net.link` 10、`timer` 8、`net.route/rule/neigh/addr` 各 2 |
-| firewall | `ebpf` 22（集合与规则 map）、`kv` 10、`timer` 8、`resources` 8 |
-| router_wizard | `operations` 11、`resources` 4、`plugins.services` 2 |
-| lan_core、vtolocal | `net.link`、`resources`、`net.addr/route/prefix`、`plugins.services` |
+| pppoe_client | `resources` 62, `timer` 44, `net.l2` 17, `crypto` 14, `net.link` 13, `ebpf` 10 |
+| vpn_core | `resources` 34, `kv` 24, `process` 23, `secret` 13, `timer` 13, `operations` 9 |
+| wan_core | `resources` 21, `net.link` 10, `timer` 8, `net.route/rule/neigh/addr` 2 each |
+| firewall | `ebpf` 22 (set and rule maps), `kv` 10, `timer` 8, `resources` 8 |
+| router_wizard | `operations` 11, `resources` 4, `plugins.services` 2 |
+| lan_core, vtolocal | `net.link`, `resources`, `net.addr/route/prefix`, `plugins.services` |
 
-### 5.5 由 worker 本地处理的调用
+### 5.5 Calls handled locally by the worker
 
-有些调用不需要往返宿主，worker 运行时自己处理：
+Some calls need no round trip to the host, and the worker runtime handles them itself:
 
-- `timer.*`：worker 用 timerfd 实现，到期后向插件投递 `VEER_MSG_TIMER`。定时器只在内存里，插件在 `RECONCILE` 时重新设定（现在的插件已经这样做）。
-  - 现状：`timer.*` 仍由宿主计时和投递（handler 的 timer journal、升级交接都依赖它）；另加了 worker 计时的 `timer.local.*`，到期调用 `onLocalTimer`，worker 用 poll 的超时计时，不另开 timerfd（见 PLUGIN.md“worker 定时器”）。
-- `log.*`、`metrics.*`：worker 先缓冲，批量发给宿主。
-- `crypto.*`：不再提供，插件使用语言自带或链接的库。
+- `timer.*`: implemented by the worker with timerfd; when due, a `VEER_MSG_TIMER` is delivered to the plugin. Timers are only in memory, and a plugin sets them again in `RECONCILE` (as the plugins already do).
+  - Present state: `timer.*` is still timed and delivered by the host (the handler's timer journal and the handover in an upgrade depend on it); in addition there is `timer.local.*`, timed by the worker, which calls `onLocalTimer` when due; the worker uses the timeout of its poll and opens no timerfd (see "Worker timers" in PLUGIN.md).
+- `log.*`, `metrics.*`: buffered by the worker first and sent to the host in batches.
+- `crypto.*`: no longer offered; plugins use what their language has or link a library.
 
-### 5.6 文件描述符直接交给插件
+### 5.6 Handing file descriptors to plugins
 
-`net.l2`（原始二层 socket）、`net.tuntap`、`net.udp`、`net.socket` 现在都是宿主持有 FD，插件每读写一次走一次 RPC。新设计里：
+For `net.l2` (raw layer 2 sockets), `net.tuntap`, `net.udp` and `net.socket` the host holds the FD at present, and every read or write of a plugin is one RPC. In the new design:
 
-- 宿主按 `net_access` 检查权限后创建 FD（需要 `CAP_NET_RAW` 等特权的操作留在宿主），通过 unix socket 的 `SCM_RIGHTS` 交给 worker，插件直接 `recv`/`send`，用自己的线程 `epoll` 后 `post` 回串行队列。
-- 宿主保留一份 dup 和所有权记录，插件停用或 worker 退出时由宿主关闭和清理；宿主热重启时 FD 仍按现在的方式交接。
-- 现在的 `net.socket.watch` 及其事件不再需要。pppoe_client 的发现报文和 LCP 收发从此不经过宿主。
-- eBPF map 同理：第一版用 5.2 节的 `map_*` 快路径（仍经宿主）；以后可以把 map FD 也交给 worker，插件直接 `bpf()` 读写。
-  - 现状：`ebpf.mapOpen` 把 map FD 随调用结果（CALL_REPLY 的 SCM_RIGHTS）交给 worker，worker 只用它做 `onLocalTimer` 里的查询；写入仍经宿主。
+- The host creates the FD after checking the permission by `net_access` (operations that need privileges such as `CAP_NET_RAW` stay in the host) and passes it to the worker with `SCM_RIGHTS` over the unix socket; the plugin does `recv`/`send` directly, and its own thread uses `epoll` and then `post` to return to the serial queue.
+- The host keeps a dup and the record of ownership; when the plugin is disabled or the worker exits, the host closes and cleans up; in a hot restart of the host FDs are still handed over as now.
+- The present `net.socket.watch` and its events are no longer needed. The discovery frames and LCP traffic of pppoe_client then no longer pass through the host.
+- The same for eBPF maps: the first version uses the `map_*` fast path of section 5.2 (still through the host); later the FD of a map can be given to the worker too, and the plugin reads and writes directly with `bpf()`.
+  - Present state: `ebpf.mapOpen` passes the FD of a map to the worker with the result of the call (SCM_RIGHTS on CALL_REPLY), and the worker uses it only for lookups inside `onLocalTimer`; writes still go through the host.
 
-### 5.7 插件之间的调用
+### 5.7 Calls between plugins
 
-`plugins.services.call`、`plugins.resources.*` 仍经宿主路由：宿主检查调用方的 `service_access`/`resource_access`，再把请求投递给目标插件（目标在哪个 worker 都一样）。同一 worker 内的调用以后可以在通过宿主授权后走本地捷径。
+`plugins.services.call` and `plugins.resources.*` are still routed by the host: it checks `service_access`/`resource_access` of the caller and then delivers the request to the target plugin (in whichever worker that is). Calls within one worker can later take a local shortcut once the host has authorized them.
 
-## 6. 生命周期
+## 6. Life cycle
 
-### 6.1 加载
+### 6.1 Loading
 
-1. 宿主读取 manifest，校验签名和 sha256、能力要求、权限声明。
-2. 宿主照旧加载 eBPF 对象、挂载 hook、准备资源。
-3. 宿主确定插件所在的 worker（不存在则启动），发送加载请求：库路径、sha256、实例配置（map 句柄、资源列表、插件私有目录）。
-4. worker 校验 sha256 后 `dlopen`，调用 `veer_plugin_entry` 检查 ABI 版本，再 `create`。
-5. 宿主发送 `RECONCILE`，然后开始投递订阅的事件（先投一个 `net.resync` 之类的全量同步事件，见 7.3 节）。
+1. The host reads the manifest and checks the signature and sha256, the required capabilities and the declared permissions.
+2. The host loads eBPF objects, attaches hooks and prepares resources as before.
+3. The host decides which worker the plugin belongs to (and starts it when it does not exist) and sends the load request: the path of the library, its sha256 and the instance configuration (map handles, the list of resources, the plugin's private directory).
+4. The worker checks the sha256, calls `dlopen`, calls `veer_plugin_entry` to check the ABI version, and then `create`.
+5. The host sends `RECONCILE` and then begins to deliver the subscribed events (first an event for a full synchronization such as `net.resync`, see section 7.3).
 
-### 6.2 升级
+### 6.2 Upgrades
 
-- 默认：替换 `.so`，重启所在 worker，插件按持久状态 `RECONCILE`。插件的持久状态都在宿主（资源、KV、eBPF map），重启代价很低。
-- 可选：实现了 `SNAPSHOT`/`RESTORE` 的插件，宿主在重启前取出内存状态，重启后送回。
-- 共享 worker 里升级一个插件，会让同组插件一起重启；需要频繁升级的插件可以放进独立 worker。
-- 宿主热重启：第一版让 worker 跟着重启（状态都在宿主和 eBPF map 里，keeper 保住托管进程）。以后如果插件重新 `RECONCILE` 的代价成了问题，再考虑像 keeper 一样把 worker 交接给新宿主。
+- By default: replace the `.so`, restart its worker, and the plugin does a `RECONCILE` from its persistent state. All persistent state of a plugin is in the host (resources, KV, eBPF maps), so a restart is cheap.
+- Optional: for plugins that implement `SNAPSHOT`/`RESTORE` the host takes the state in memory before the restart and gives it back afterwards.
+- Upgrading one plugin in the shared worker restarts all plugins of the group; plugins that are upgraded often can go into a worker of their own.
+- Hot restart of the host: in the first version workers restart with it (all state is in the host and the eBPF maps, and the keeper protects the managed processes). If the cost of a new `RECONCILE` becomes a problem later, handing workers over to the new host as the keeper does can be considered.
 
-### 6.3 崩溃
+### 6.3 Crashes
 
-- worker 退出时，宿主带退避重启它，重新加载组内插件。
-- worker 在进入每次 `handle` 前把实例 ID 写进与宿主共享的一页内存；崩溃后宿主据此知道是哪个插件，按 3.1 节降级。
-- 同一插件在独立 worker 里反复崩溃，按现在的熔断规则停用并在页面上提示。
+- When a worker exits, the host restarts it with a backoff and loads the plugins of the group again.
+- Before every `handle` the worker writes the ID of the instance into a page of memory shared with the host; after a crash the host knows from it which plugin it was and moves it as described in section 3.1.
+- When the same plugin crashes again and again in a worker of its own, it is disabled by the present circuit breaker rules, with a notice on the page.
 
-## 7. 事件表
+## 7. The event table
 
 ### 7.1 topic
 
-| topic | 内容 | 过滤字段 |
+| topic | Contents | Filter fields |
 |---|---|---|
-| `net.link` | 链路增删改（含 MTU、MAC、GSO 变化） | 接口名通配、类型 |
-| `net.addr` | 地址增删 | 接口、地址族 |
-| `net.neigh` | 邻居增删改 | 接口、地址族、NUD 状态 |
-| `net.route` | 路由增删 | 接口、表、地址族 |
-| `net.rule` | 策略规则增删 | 接口、表、优先级范围 |
-| `net.offload` | 设备 offload 变化 | 接口 |
-| `net.resync` | 事件可能丢失，需要全量核对 | — |
-| `process.state` | 本插件托管进程的状态变化 | 进程 ID |
-| `dataplane.rebuilt` | 新增：数据面重建、插件的 eBPF map 被重新创建 | 对象 |
-| `resource.changed` | 资源记录变化 | 插件、资源 |
-| `plugin.lifecycle` | 插件启停 | 插件 |
-| `ebpf.ring` | eBPF ring buffer 记录（批量，附件是原始字节） | 对象、map |
-| `net.socket` | 宿主持有的 socket 的数据、连接、关闭 | 句柄 |
-| `plugin.<id>.*` | 插件自定义事件 | 前缀 |
+| `net.link` | Links added, removed or changed (including MTU, MAC and GSO) | Interface name with wildcards, type |
+| `net.addr` | Addresses added or removed | Interface, address family |
+| `net.neigh` | Neighbours added, removed or changed | Interface, address family, NUD state |
+| `net.route` | Routes added or removed | Interface, table, address family |
+| `net.rule` | Policy rules added or removed | Interface, table, range of priorities |
+| `net.offload` | Changes of a device's offloads | Interface |
+| `net.resync` | Events may have been lost, a full comparison is needed | — |
+| `process.state` | State changes of processes managed by this plugin | Process ID |
+| `dataplane.rebuilt` | New: the dataplane was rebuilt and the plugin's eBPF maps were created again | Object |
+| `resource.changed` | Resource records changed | Plugin, resource |
+| `plugin.lifecycle` | Plugins started or stopped | Plugin |
+| `ebpf.ring` | Records of an eBPF ring buffer (in batches, with the raw bytes as attachment) | Object, map |
+| `net.socket` | Data, connections and closing of sockets held by the host | Handle |
+| `plugin.<id>.*` | Custom events of plugins | Prefix |
 
-`net.resync` 从现在挂在 `net.link` 上的 `operation: "resync"` 变成独立的 topic。新增的 `dataplane.rebuilt` 让 vpn_core 不再需要 5 秒一次的 map 检查，做到完全事件驱动。
+`net.resync` becomes a topic of its own instead of the present `operation: "resync"` on `net.link`. With the new `dataplane.rebuilt`, vpn_core no longer needs its check of the maps every 5 seconds and is entirely event driven.
 
-### 7.2 过滤在宿主
+### 7.2 Filtering in the host
 
-订阅在 manifest 里带过滤条件，宿主在事件源处匹配后才投递。现在的 vpn_core 订阅 `net.link` 会收到所有接口的事件、在 worker 里再过滤；新设计里它只收到自己隧道、边界和链式前置出口的事件。接口授权（`net_access` 的 `link.read`）与过滤条件取交集。
+Subscriptions have filters in the manifest, and the host matches them at the source of the event before it delivers. At present vpn_core, which subscribes to `net.link`, receives the events of all interfaces and filters in its worker; in the new design it receives only those of its own tunnels, boundaries and chained front exits. The interface grant (`link.read` of `net_access`) is intersected with the filter.
 
-### 7.3 投递语义
+### 7.3 Delivery semantics
 
-- 每个订阅一个有序队列。状态类 topic 可以声明合并（同一接口只保留最新一条），突发事件不会堆积。
-- 队列溢出、netlink 重新订阅、规则或 offload 监听丢包、订阅刚开始时，宿主投递 `net.resync`，与现在的实现相同。
-- 自定义 topic 可选持久投递（现在的 durable 语义）。
+- Every subscription has one ordered queue. Topics about states can declare merging (only the latest event per interface is kept), so bursts do not pile up.
+- When a queue overflows, netlink is subscribed again, the rule or offload listener loses messages, or a subscription has just started, the host delivers `net.resync`, as the present implementation does.
+- Custom topics can choose durable delivery (with the present durable semantics).
 
-## 8. 权限与信任
+## 8. Permissions and trust
 
-- 原生插件是受信任的代码。宿主 API 仍按 manifest 检查权限和 `net_access`，但插件绕开宿主自己做系统调用时，宿主无法阻止；真正的约束来自 worker 的进程权限（3.2 节）。
-- 签名、来源和稳定性决定默认放在哪个 worker。来源不明的插件只能进独立 worker，并默认不给网络。
-- 文档明确写出：放进共享 worker 的插件，等同于可以影响同组其它插件。
+- Native plugins are trusted code. The host API still checks permissions and `net_access` by the manifest, but the host cannot stop a plugin that goes around it with system calls of its own; the real restriction is the process permissions of the worker (section 3.2).
+- Signature, origin and stability decide the default worker. Plugins of unknown origin can only go into a worker of their own, by default without a network.
+- The documentation says clearly: a plugin placed in the shared worker can affect the other plugins of the group.
 
-## 9. SDK 与语言
+## 9. SDKs and languages
 
-### 9.1 C 和 C++
+### 9.1 C and C++
 
-- `sdk/native/include/veer_plugin.h` 是唯一的权威定义。
-- C++ 提供一个只含头文件的封装：RAII 管理缓冲区，边界上捕获异常，类型化的宿主调用。
+- `sdk/native/include/veer_plugin.h` is the only authoritative definition.
+- C++ gets a header-only wrapper: buffers managed with RAII, exceptions caught at the boundary, typed host calls.
 
 ### 9.2 Rust
 
-- `veer-plugin-sys`：由头文件生成的绑定。
-- `veer-plugin`：安全封装。提供 `veer_plugin!` 宏导出入口，边界上 `catch_unwind`，宿主 API 由方法目录生成带 serde 类型的接口。
-- 计划先用 Rust 重写插件，worker 运行时也建议用 Rust。
+- `veer-plugin-sys`: bindings generated from the header.
+- `veer-plugin`: the safe wrapper. It has the `veer_plugin!` macro to export the entry, `catch_unwind` at the boundary, and host APIs generated from the method catalog with serde types.
+- The plan is to rewrite the plugins in Rust first, and Rust is recommended for the worker runtime too.
 
 ### 9.3 Go
 
-- 用 cgo 实现 C ABI，编成 `c-shared` 库。
-- 限制：每个 Go 的 `c-shared` 库自带一份 Go 运行时，一个进程里放不下两个，所以 Go 插件强制放进独立 worker。
-- 不使用 Go 标准库的 `plugin` 包（要求与宿主完全相同的工具链和依赖版本，而且不能卸载）。
+- Implements the C ABI with cgo and is compiled as a `c-shared` library.
+- Limit: every Go `c-shared` library has a Go runtime of its own, and one process cannot hold two, so Go plugins always go into a worker of their own.
+- The `plugin` package of the Go standard library is not used (it requires exactly the same toolchain and dependency versions as the host and cannot unload).
 
-### 9.4 Python 和其它解释型语言
+### 9.4 Python and other interpreted languages
 
-- 提供一个转接库 `libveer_python.so`：它本身是普通插件，内嵌 CPython，把消息转成 Python 调用。Python 插件是 manifest 加 `.py` 文件，manifest 的 `library` 指向转接库。
-- 一个 worker 只能有一个 CPython 解释器，而且受 GIL 限制，所以 Python 插件建议放进独立 worker。
-- 其它语言（Lua、JS）可以用同样的方式接入。
+- There is an adapter library `libveer_python.so`: it is an ordinary plugin that embeds CPython and turns messages into Python calls. A Python plugin is a manifest plus `.py` files, and `library` of the manifest points to the adapter.
+- A worker can have only one CPython interpreter, which is also bound by the GIL, so Python plugins should go into a worker of their own.
+- Other languages (Lua, JS) can be connected in the same way.
 
-### 9.5 测试
+### 9.5 Tests
 
-- `veer-plugin-test`：在测试进程里加载 `.so`，提供可编程的假宿主（相当于现在的 `test-host.cjs`）和内核状态模型，替代现有的 node 测试。
-- ABI 一致性测试：用 C、Rust、Go 各写一个最小插件，验证加载、消息投递、超时、崩溃降级、升级。
-- 现有的 Go 集成测试（WAN、VPN、防火墙、PPPoE）改为加载新插件后照常运行。
+- `veer-plugin-test`: loads the `.so` in the test process and has a programmable fake host (like the present `test-host.cjs`) and a model of the kernel state, in place of the existing node tests.
+- ABI conformance tests: a minimal plugin each in C, Rust and Go verifies loading, delivery of messages, timeouts, moves after a crash and upgrades.
+- The existing Go integration tests (WAN, VPN, firewall, PPPoE) load the new plugins and run as before.
 
-## 10. 宿主改动（Go）
+## 10. Changes in the host (Go)
 
-| 去掉 | 保留并复用 | 新增 |
+| Removed | Kept and reused | New |
 |---|---|---|
-| goja 运行时与注册阶段 | 插件目录、安装包、签名 | worker 监管（启动、退避、降级） |
-| 隔离插件宿主进程（`--plugin-host`） | 资源、KV、密钥、blob 存储 | IPC 服务：分帧、JSON 加附件，以后加 map FD 传递 |
-| JS SDK、`test-host.cjs`、SDK 契约文件 | 网络租约、事务日志、无变化快路径 | 方法分发：方法名映射到现有实现并检查权限 |
-| worker VM、JS 热升级 snapshot | eBPF 对象、hook、pipeline、XDP/TC 兜底 | manifest v2 解析与校验 |
-| | 事件源、过滤、resync | 事件路由：源头过滤、合并、按订阅投递 |
-| | 进程注册表与 keeper、WebUI | 小的 keeper 程序 |
+| The goja runtime and the registration phase | Plugin catalog, packages, signatures | Supervision of workers (start, backoff, moves) |
+| The isolated plugin host process (`--plugin-host`) | Storage of resources, KV, secrets and blobs | IPC service: framing, JSON plus attachments, later the passing of map FDs |
+| The JS SDK, `test-host.cjs`, the SDK contract file | Network leases, transaction journals, the fast path without changes | Method dispatch: method names are mapped to the existing implementation with permission checks |
+| Worker VMs, the JS hot upgrade snapshot | eBPF objects, hooks, the pipeline, the XDP/TC fallback | Parsing and validation of manifest v2 |
+| | Event sources, filtering, resync | Event routing: filtering at the source, merging, delivery per subscription |
+| | The register of processes and the keeper, the WebUI | A small keeper program |
 
-现在 `pluginControlHost` 里的参数校验和权限检查与 `goja.Value` 绑在一起，需要拆成以 JSON 请求为输入的函数，供 IPC 分发和测试共用。预计删除约 2.7 万行，新增 5–8 千行。
+The checks of arguments and permissions in `pluginControlHost` are tied to `goja.Value` at present; they have to be taken apart into functions that take a JSON request, shared by the IPC dispatch and the tests. Expected: about 27,000 lines deleted and 5,000–8,000 added.
 
-## 11. 迁移计划
+## 11. Migration plan
 
-| 阶段 | 内容 | 完成标志 |
+| Phase | Contents | Done when |
 |---|---|---|
-| 0 规范 | `veer_plugin.h` v1、方法目录（含 schema 和权限）、事件表、manifest v2 schema | 头文件和文档评审通过；一致性测试骨架 |
-| 1 运行时 | Rust worker 运行时；宿主侧 worker 监管、IPC、方法分发、事件路由；C、Rust、Go 的示例插件；Python 转接原型 | 一致性测试通过；实测内存和调用延迟 |
-| 2 首个插件 | 用 Rust 重写 wan_core，测试改写到 `veer-plugin-test`；WAN 和 VPN 的 Go 集成测试通过 | PVE 上新旧对比运行 |
-| 3 其余插件 | vpn_core（核心管理、配置生成、健康检查）、lan_core、vtolocal、router_wizard、防火墙控制面（原 `compile.js`）、pppoe_client（最大，约 4600 行控制代码）、packet_observer | 每个插件的集成测试通过 |
-| 4 清理 | 删除 goja 系统、JS SDK、隔离宿主进程；重写 PLUGIN.md | CI 只剩新系统 |
-| 5 可选 | 宿主换 C++ | 另立项目评估 |
+| 0 Specification | `veer_plugin.h` v1, the method catalog (with schemas and permissions), the event table, the schema of manifest v2 | Header and documents have passed review; a skeleton of the conformance tests |
+| 1 Runtime | The Rust worker runtime; supervision of workers, IPC, method dispatch and event routing on the host side; example plugins in C, Rust and Go; a prototype of the Python adapter | The conformance tests pass; memory and call latency are measured |
+| 2 First plugin | wan_core rewritten in Rust, with its tests moved to `veer-plugin-test`; the Go integration tests of WAN and VPN pass | Old and new compared on PVE |
+| 3 Other plugins | vpn_core (management of cores, generating configurations, health checks), lan_core, vtolocal, router_wizard, the control plane of the firewall (formerly `compile.js`), pppoe_client (the largest, about 4600 lines of control code), packet_observer | The integration tests of every plugin pass |
+| 4 Clean-up | The goja system, the JS SDK and the isolated host process are deleted; PLUGIN.md is rewritten | CI has only the new system |
+| 5 Optional | The host in C++ | Evaluated as a project of its own |
 
-第 2、3 阶段可以与旧系统并行：宿主同时支持两种插件，逐个切换。第 5 阶段建议推迟到 v2 稳定之后：Go 宿主里有大量经过测试的数据面管理、netlink、API 和数据库代码，重写是一个独立的大项目；ABI 设计成与宿主语言无关，留着这个可能。
+Phases 2 and 3 can run in parallel with the old system: the host supports both kinds of plugins, and they are switched one by one. Phase 5 should wait until v2 is stable: the Go host has a lot of well-tested code for managing the dataplane, netlink, the API and the database, and rewriting it is a large project of its own; the ABI is designed to be independent of the host's language, which keeps this possible.
 
-## 12. 风险与待定问题
+## 12. Risks and open questions
 
-风险：
+Risks:
 
-- Go `c-shared` 一个进程只能有一个，Go 插件只能独占 worker。
-- 目标三元组（x86_64/aarch64 × glibc/musl）使每个插件要构建四份，CI 和打包要跟上。
-- 共享 worker 里的内存破坏会影响同组所有插件；Rust 能显著降低这类风险，C/C++ 插件建议先放独立 worker 试运行。
-- 原生插件没有进程内沙箱，`net_access` 只约束经宿主的调用，需要在文档和页面上说清楚。
-- 迁移工作量：约 1.3 万行控制代码和 5300 行测试要重写。
+- A process can hold only one Go `c-shared`, so a Go plugin always needs a worker to itself.
+- The target triples (x86_64/aarch64 × glibc/musl) mean four builds of every plugin, and CI and packaging have to keep up.
+- Memory corruption in the shared worker affects all plugins of the group; Rust reduces this risk considerably, and C/C++ plugins should first run in a worker of their own on trial.
+- Native plugins have no sandbox inside the process, and `net_access` binds only calls through the host; documentation and pages have to say this clearly.
+- Migration work: about 13,000 lines of control code and 5300 lines of tests have to be rewritten.
 
-待定：
+Open:
 
-1. 结构化数据用 JSON 还是 CBOR（倾向第一版 JSON）。
-2. 网络操作是否允许 worker 直接做 netlink（租约和事务日志在宿主数据库里，第一版倾向全部经宿主）。
-3. worker 是否在宿主热重启时交接而不是重启。
-4. manifest 用 JSON 还是 TOML（倾向 JSON，WebUI 和工具链已有）。
-5. Python 转接的优先级。
+1. JSON or CBOR for structured data (leaning towards JSON in the first version).
+2. Whether workers may do netlink directly for network operations (leases and transaction journals are in the host's database, so the first version leans towards everything through the host).
+3. Whether workers are handed over in a hot restart of the host instead of being restarted.
+4. JSON or TOML for the manifest (leaning towards JSON, which the WebUI and the tools already have).
+5. The priority of the Python adapter.

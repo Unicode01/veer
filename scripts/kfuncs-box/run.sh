@@ -1,8 +1,9 @@
 #!/bin/sh
 # Starts the acceptance run of veer_kfuncs with DKMS and the daemon's build
-# after a kernel upgrade (kfuncs.sh, docs/KERNEL.md "内核升级后自动重编")
-# detached, inside the private-namespace wrapper, on a test machine. Run it
-# as root from the directory it is staged in; about 4 minutes.
+# after a kernel upgrade (kfuncs.sh, docs/KERNEL.md "Rebuilding automatically
+# after a kernel upgrade") detached, inside the private-namespace wrapper, on
+# a test machine. Run it as root from the directory it is staged in; about
+# 4 minutes.
 #
 # It registers the module with the machine's real dkms, builds it for the
 # installed kernels and removes the registration at the end. It needs dkms

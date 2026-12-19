@@ -1,111 +1,113 @@
-# 只看新连接的 Hook 与连接缓存（`flow_cache: "new_flows"`）
+# Hooks That Only See New Connections, and the Flow Cache (`flow_cache: "new_flows"`)
 
-宿主能力的设计与验收记录。插件作者要用的规则在 [PLUGIN.md](PLUGIN.md) 的"只看新连接的 Hook（`flow_cache`）"一节。
+English | [简体中文](FLOW-CACHE-HOOKS.zh-CN.md)
 
-## 1. 问题
+The design and acceptance record of a host capability. The rules plugin authors need are in "Hooks that only see new connections (`flow_cache`)" in [PLUGIN.md](PLUGIN.md).
 
-TC 数据面有按连接的快路径（连接缓存，顶层配置 `kernel_tc_flow_cache`，默认开启）：core 在连接表项里记下已建立连接的一个方向怎样发出，入口程序（`try_front_flow_fast_v4/v6`、`try_reply_flow_fast_v4/v6`）查到记录就直接发出，不再走完整路径。为了让插件 Hook 看到每个包，挂了插件 Hook 的接口不用缓存：core 不为从这类接口进来的包写记录，入口程序也直接进插件链、不查记录。LAN 口上只要挂一个 Hook，这个 LAN 的每个上行包都走完整路径。
+## 1. The problem
 
-只给新连接做决定的 Hook（例如按新连接选出口，`veer_policy_select_egress`）不需要后续的包。按原来的规则，它挂在 LAN 口上就让整个 LAN 失去连接缓存。
+The TC dataplane has a fast path per connection (the flow cache, top-level setting `kernel_tc_flow_cache`, on by default). The core records in the connection entry how one direction of an established connection is sent, and when the entry program (`try_front_flow_fast_v4/v6`, `try_reply_flow_fast_v4/v6`) finds a record it sends the packet straight away without the full path. For plugin hooks to see every packet, interfaces with plugin hooks did not use the cache: the core wrote no records for packets that came in through such an interface, and the entry program went into the plugin chain without looking for a record. A single hook on a LAN port put every upload packet of that LAN on the full path.
 
-## 2. 声明
+A hook that only decides about new connections (choosing an exit per new connection with `veer_policy_select_egress`, for example) does not need the packets after that. By the old rule, attaching it to a LAN port took the flow cache away from the whole LAN.
 
-Hook 在 `pipeline_attach` 条目（或 `hooks` 条目）里声明 `"flow_cache": "new_flows"`，它就不再让缓存关闭。这类 Hook 看到的是缓存没有接手的包：
+## 2. The declaration
 
-- 每条连接最初的包，直到 core 为它写下记录；
-- 每个 TCP SYN、FIN、RST；
-- 每条已建立连接大约每秒一个包（一条记录只在一个连接时间窗口内有效，过期后有一个包走完整路径并重新记录）；
-- 缓存从不接手的包：ICMP、分片、带 VLAN 标签的帧、带扩展头的 IPv6，以及 core 不转发的连接。
+A hook that declares `"flow_cache": "new_flows"` in its `pipeline_attach` entry (or `hooks` entry) no longer turns the cache off. Such a hook sees the packets the cache did not take:
 
-其余的包它看不到，因此：
+- the first packets of every connection, until the core has written a record for it;
+- every TCP SYN, FIN and RST;
+- about one packet per second of every established connection (a record is valid only within one connection time window; after it expires one packet takes the full path and writes it again);
+- packets the cache never takes: ICMP, fragments, frames with a VLAN tag, IPv6 with extension headers, and connections the core does not forward.
 
-- 不能计数：`policy` 里不能有 `accounting`，插件自己的统计也不能当作总量；
-- 出口选择对新连接照常生效；已建立连接上的 `VEER_POLICY_F_REBIND` 在这个连接的下一个包到达 Hook 时生效，约 1 秒之内；`dataplane.flows.evict` 仍立即生效；
-- 对已建立连接的处置（丢包、重定向）同样要等到下一个到达 Hook 的包。
+It does not see the others, and therefore:
 
-## 3. eBPF 一侧
+- it cannot count: `policy` must not have `accounting`, and the plugin's own statistics cannot stand for totals;
+- choosing an exit works for new connections as usual; `VEER_POLICY_F_REBIND` on an established connection takes effect when the next packet of that connection reaches the hook, within about 1 second; `dataplane.flows.evict` still takes effect at once;
+- actions on established connections (dropping, redirecting) likewise wait for the next packet that reaches the hook.
 
-`struct tc_plugin_config_v4` 末尾加一个字段 `pre_forward_new_flows_mask`（124 -> 128 字节），和 `pre_forward_policy_mask` 一样按位置编号：第 i 位是 `pre_forward` stage 第 i 个 Hook。两处用到它：
+## 3. The eBPF side
 
-- 写记录：`tc_flow_cache_plugin_hooked()` 判断全局和按接口的掩码时，从 `pre_forward` 掩码里去掉这些位置；其他 stage 的掩码不变。所以一个接口只有在进来的包要经过的每个 Hook 都是 `new_flows` Hook 时才写记录：全局 Hook 也算，forward 和 reply 两条链都算。
-- 读记录：`dispatch_forward_pipeline_v4/v6` 在进插件链之前先查一次记录，条件是这次分派要跑的 `pre_forward` Hook 全部是 `new_flows` Hook，并且没有 core 之后的 Hook（`post_lookup`、`post_apply` 需要每个包）。查到当前有效的记录就直接发出，Hook 不运行；没查到再进链。"没有 Hook"和"只有 `new_flows` Hook"两种情况共用同一处查表代码，入口程序里快路径只内联一份。
+`struct tc_plugin_config_v4` gets a field `pre_forward_new_flows_mask` at the end (124 -> 128 bytes), numbered by position like `pre_forward_policy_mask`: bit i is the i-th hook of the `pre_forward` stage. It is used in two places:
 
-回程方向不用改：`new_flows` 只能声明在 `pre_forward`，回程入口的掩码里没有它；回程记录由回程包进来的接口决定写不写。
+- Writing records: when `tc_flow_cache_plugin_hooked()` looks at the global and per-interface masks, it removes these positions from the `pre_forward` mask; the masks of the other stages do not change. So an interface writes records only when every hook an incoming packet passes is a `new_flows` hook: global hooks count too, and so do both the forward and the reply chain.
+- Reading records: `dispatch_forward_pipeline_v4/v6` looks for a record before entering the plugin chain, on the condition that all `pre_forward` hooks of this dispatch are `new_flows` hooks and that there are no hooks after the core (`post_lookup` and `post_apply` need every packet). When a currently valid record is found, the packet is sent directly and the hooks do not run; otherwise it enters the chain. "No hooks" and "only `new_flows` hooks" share the same lookup code, and the fast path is inlined only once in the entry program.
 
-入口顺序（第 7 节测量后加的）：只要 TC 上挂着任何插件 Hook，每个网卡的入口程序都是 pipeline 程序，它原来先做一次分派准备（读两次链配置、清空 per-CPU 分派区、按接口作用域时再查一次接口掩码，`capture_tc_plugin_dispatch_v4/v6`），再查记录。这一步每个包大约 40 到 70 ns，被缓存发出的包也要付。现在 4 个 pipeline 入口（forward / reply，IPv4 / IPv6）先只看链配置本身：
+The reply direction needs no change: `new_flows` can only be declared for `pre_forward`, which is not in the mask of the reply entry; whether a reply record is written depends on the interface through which reply packets come in.
 
-- forward：挂在 ingress、core 开着、没有 `post_lookup` 和 `post_apply` Hook，并且 `pre_forward` 的每个位置都声明了 `new_flows`（`TC_PLUGIN_FORWARD_RECORDS_FIRST`）；
-- reply：挂在 ingress、core 开着、reply 方向一个 Hook 都没有（`TC_PLUGIN_REPLY_RECORDS_FIRST`）。
+The order at the entry (added after the measurements of section 7): as soon as any plugin hook is attached to TC, the entry program of every interface is the pipeline program. It used to prepare the dispatch first (two reads of the chain configuration, clearing the per-CPU dispatch area, and one more lookup of the interface mask for scopes by interface, `capture_tc_plugin_dispatch_v4/v6`) and look for a record after that. This step takes about 40 to 70 ns per packet, and packets sent from the cache paid for it too. Now the 4 pipeline entries (forward / reply, IPv4 / IPv6) first look only at the chain configuration itself:
 
-满足时，不管哪个网卡，分派准备算出来的结果都允许查记录（它算出的掩码是这些按数量算的掩码的子集），所以先查记录；查到就发出，查不到再做分派准备、走原来的路径。不满足时与原来完全相同。只有一个缓存有效性的前提：记录当前有效，就说明写记录时这个网卡可写，而链配置变化时宿主两次作废所有记录（相隔 25 ms），所以先查记录不会让一个刚挂上"需要每个包"的 Hook 漏看包。
+- forward: attached to ingress, the core on, no `post_lookup` or `post_apply` hooks, and `new_flows` declared for every position of `pre_forward` (`TC_PLUGIN_FORWARD_RECORDS_FIRST`);
+- reply: attached to ingress, the core on, and not a single hook in the reply direction (`TC_PLUGIN_REPLY_RECORDS_FIRST`).
 
-校验器预算：forward / reply pipeline 入口程序各多验证最多约 2.9 万 / 2.6 万条指令（5.15，clang 14），全对象最坏值 546,810 不变（clang 14，`forward_ingress_v4_plugin_post_lookup_continue`）。
+When this holds, the result of preparing the dispatch would allow looking for a record on every interface (the masks it computes are subsets of these masks computed by number), so the record is looked up first; when it is found the packet is sent, and otherwise the dispatch is prepared and the original path is taken. When it does not hold, nothing changes. There is only one premise for the validity of the cache: a currently valid record means that the interface could be written when the record was made, and when the chain configuration changes the host invalidates all records twice (25 ms apart), so looking up the record first does not let a newly attached hook that needs every packet miss any.
 
-插件链配置 map 不跨热重启继承，结构变大不影响热重启。
+Verifier budget: the forward / reply pipeline entry programs verify at most about 29,000 / 26,000 more instructions each (5.15, clang 14), and the worst value of the whole object stays at 546,810 (clang 14, `forward_ingress_v4_plugin_post_lookup_continue`).
 
-## 4. 用户态一侧
+The configuration map of the plugin chain is not inherited across hot restarts, so the larger structure does not affect them.
 
-- 镜像结构 `KernelTCPluginConfigV4` 加同名字段；链配置按 `pre_forward` stage 的 Hook 顺序算掩码，与 `pre_forward_egress_mask` 的算法相同。
-- Hook 计划带 `flow_cache`，并进入链的指纹：只改这个声明也算链变化，宿主重写链配置、作废所有缓存记录（两次，相隔 25 ms 的宽限期），从需要每个包改成 `new_flows` 或反过来都立即生效。
-- manifest：可选字符串 `flow_cache`，去空格、转小写，空值不出现在任何序列化结果里，已有的 manifest、fixture 和 API 输出不变。插件状态和运行时视图的挂载项带同名字段。SDK 契约版本 25。
+## 4. The userspace side
 
-## 5. 校验
+- The mirror structure `KernelTCPluginConfigV4` gets the field of the same name; the chain configuration computes the mask by the order of hooks in the `pre_forward` stage, with the algorithm of `pre_forward_egress_mask`.
+- The hook plan has `flow_cache`, and it is part of the fingerprint of the chain: changing only this declaration is a change of the chain too, so the host rewrites the chain configuration and invalidates all cache records (twice, with a grace period of 25 ms between), and a change from needing every packet to `new_flows`, or the other way round, takes effect at once.
+- Manifest: an optional string `flow_cache`, trimmed and lower-cased; an empty value appears in no serialized result, so existing manifests, fixtures and API output do not change. The plugin state and the attachments of the runtime view have the field of the same name. SDK contract version 25.
 
-- 取值只能是空或 `new_flows`；
-- 只用于 `engine: "tc"`；
-- 不能和 `policy` 里的 `accounting` 同时声明（看不到每个包，无法记账）；
-- 不能和 `packet_metadata` 同时声明（被缓存发出的包没有经过这个 Hook，后面的 Hook 读不到它写的 metadata）；
-- 解析出的 stage 必须是 `pre_forward`，挂在入口（forward 方向、Veer Core 之前、`attach` 不是 `egress`）。放错 stage 时插件进入错误状态，与 `policy` 放错 stage 相同。
+## 5. Validation
 
-前四条在 manifest 规范化时检查，最后一条在编排 TC 插件链时检查（`validate_kernel_plugin_pipeline_hook_flow_cache`），因为 stage 要按 priority 解析。
+- The value can only be empty or `new_flows`;
+- only for `engine: "tc"`;
+- not together with `accounting` in `policy` (a hook that does not see every packet cannot keep accounts);
+- not together with `packet_metadata` (packets sent from the cache did not pass this hook, so later hooks could not read the metadata it writes);
+- the resolved stage must be `pre_forward`, attached to the ingress (forward direction, before Veer Core, `attach` not `egress`). A wrong stage puts the plugin into the error state, as a wrong stage for `policy` does.
 
-## 6. vpn_core 的 `steer` Hook
+The first four are checked when the manifest is normalized and the last when the TC plugin chain is arranged (`validate_kernel_plugin_pipeline_hook_flow_cache`), because the stage is resolved by priority.
 
-vpn_core 的 `steer` Hook 按现在的写法不符合条件：它声明了 `policy: ["egress", "accounting"]`，按规则记账，需要看到每个包；它的 `steer-reply` Hook 也在 reply 方向记账。要让 vpn_core 分流的 LAN 口保留缓存，得先把记账从这两个 Hook 里拿出去（例如改用规则流量统计）。vpn_core 没有改。
+## 6. The `steer` hook of vpn_core
 
-## 7. 验收
+The `steer` hook of vpn_core does not qualify as it is written now: it declares `policy: ["egress", "accounting"]` and keeps accounts per rule, so it needs to see every packet; its `steer-reply` hook also keeps accounts in the reply direction. For the LAN ports steered by vpn_core to keep the cache, the accounting would first have to move out of these two hooks (using rule traffic statistics instead, for example). vpn_core has not been changed.
 
-测试机：Debian 12，内核 6.12.117，4 核。脚本 `scripts/flow-cache-box`（`run.sh cache`），9 轮，每轮四种变体各起一个 daemon 轮流测（每轮的起点后移一位）：
+## 7. Acceptance
 
-- none：没有 Hook；
-- elsewhere：同一个 Hook 挂在一个没有流量的网卡（idle0）上，量的是"TC 上挂着插件 Hook"本身的代价；
-- newflows：Hook 挂在 LAN 口 lan0、lan1 上，声明 `flow_cache: "new_flows"`；
-- plain：同一个 Hook 挂在 LAN 口上，不声明。
+Test machine: Debian 12, kernel 6.12.117, 4 cores. Script `scripts/flow-cache-box` (`run.sh cache`), 9 rounds, with a daemon of its own for each of four variants, measured in turn (starting one further in each round):
 
-Hook 是 packet_observer 示例插件（每个包在 per-CPU map 里计一次数后放行）。负载是客户端经 4 条 TCP 连接先上传、再下载，两端关掉 TSO/GSO/GRO，路由器每次程序运行处理一个包：先跑满（sat，看吞吐），再定速 4 × 50 Mbit/s（paced，看每次程序运行的平均时间，取内核程序统计里各 TC 程序的合计）。
+- none: no hook;
+- elsewhere: the same hook attached to an interface without traffic (idle0), which measures the cost of having a plugin hook on TC at all;
+- newflows: the hook attached to the LAN ports lan0 and lan1, with `flow_cache: "new_flows"` declared;
+- plain: the same hook attached to the LAN ports, without the declaration.
 
-### 7.1 结果（提交的代码，含第 3 节的入口顺序）
+The hook is the packet_observer example plugin (it counts every packet in a per-CPU map and lets it pass). The load is a client that first uploads and then downloads over 4 TCP connections, with TSO/GSO/GRO off at both ends so that the router handles one packet per program run: first at full speed (sat, for the throughput), then at a fixed rate of 4 × 50 Mbit/s (paced, for the average time per program run, summed over the TC programs from the kernel's program statistics).
 
-| 变体 | 满载上行 kbit/s | 满载下行 kbit/s | 每次运行 上行 | 每次运行 下行 | 缓存发出的包 满载 上/下 |
+### 7.1 Results (the committed code, with the entry order of section 3)
+
+| Variant | Full speed, upload kbit/s | Full speed, download kbit/s | Per run, upload | Per run, download | Packets sent from the cache at full speed, up/down |
 |---|---|---|---|---|---|
 | none | 4,123,424 | 4,206,533 | 352.99 ns | 344.96 ns | 100.0% / 100.0% |
-| elsewhere | 4,041,955（−1.98%） | 4,001,060（−4.88%） | 420.11 ns（+19.0%） | 382.94 ns（+11.0%） | 100.0% / 100.0% |
-| newflows | 4,030,497（**−2.25%**） | 4,172,970（**−0.80%**） | 377.53 ns（+7.0%） | 369.05 ns（+7.0%） | 100.0% / 100.0% |
-| plain | 3,674,097（−10.90%） | 4,129,230（−1.84%） | 694.55 ns（+96.8%） | 432.60 ns（+25.4%） | 2.4% / 95.6% |
+| elsewhere | 4,041,955 (−1.98%) | 4,001,060 (−4.88%) | 420.11 ns (+19.0%) | 382.94 ns (+11.0%) | 100.0% / 100.0% |
+| newflows | 4,030,497 (**−2.25%**) | 4,172,970 (**−0.80%**) | 377.53 ns (+7.0%) | 369.05 ns (+7.0%) | 100.0% / 100.0% |
+| plain | 3,674,097 (−10.90%) | 4,129,230 (−1.84%) | 694.55 ns (+96.8%) | 432.60 ns (+25.4%) | 2.4% / 95.6% |
 
-括号里是对比 none 的变化，取 9 轮的中位数。下载方向数据包从 wan0 进来，wan0 上没有 Hook；LAN 口上只有回程的 ACK，所以 plain 在下行只损失一点。
+The change against none is in parentheses, and the values are medians over 9 rounds. Download data packets come in through wan0, which has no hook; only the ACKs of the reply direction pass the LAN ports, so plain loses only a little for downloads.
 
-验收标准：
+Criteria:
 
-- 带 `new_flows` Hook 的网卡吞吐与无 Hook 相差 ≤ 3%：上行 −2.25%，下行 −0.80%，**通过**。
-- `diag_flow_cache_hit` 照常增长：newflows 与 none 相同，满载时 100%、定速时 99.9% 的包由记录发出。
-- Hook 仍然运行：newflows 的 Hook 每 8 秒至少看到 74 到 81 个包（新连接的包和每条连接约每秒一个的刷新包）；plain 的 Hook 看到 LAN 口进来的全部包。
-- 11 项检查全部通过，daemon 日志里没有 panic，测完宿主上只剩 lo 和 ens18。
+- The throughput of an interface with a `new_flows` hook differs by ≤ 3% from one without hooks: −2.25% up, −0.80% down, **met**.
+- `diag_flow_cache_hit` grows as usual: newflows is the same as none, with 100% of the packets sent from a record at full speed and 99.9% at the fixed rate.
+- The hook still runs: the hook of newflows sees at least 74 to 81 packets in 8 seconds (packets of new connections, and the refreshing packet of about one per second for each connection); the hook of plain sees every packet that comes in through the LAN ports.
+- All 11 checks pass, there is no panic in the daemon's log, and afterwards only lo and ens18 are left on the host.
 
-newflows 比 none 每包多约 24 ns：入口程序先读两次链配置、算一次条件。elsewhere 仍然多 40 到 67 ns，因为 idle0 上的 Hook 没有声明 `new_flows`，链配置不满足"先查记录"的条件，每个网卡的每个包都先做分派准备，与调整前相同。
+newflows takes about 24 ns more per packet than none: the entry program first reads the chain configuration twice and evaluates the condition once. elsewhere still takes 40 to 67 ns more, because the hook on idle0 does not declare `new_flows`, so the chain configuration does not meet the condition for looking at records first, and every packet on every interface prepares the dispatch first, as before the change.
 
-### 7.2 入口顺序调整之前（第一版）
+### 7.2 Before the change of the entry order (the first version)
 
-- 第 1 次（5 轮，没有 elsewhere 变体）：newflows 满载上行 +0.54%，下行 −6.63%（未达标）。下行的样本在每个变体里都分成两簇（约 3.80–3.96 和 4.12–4.21 Gbit/s），newflows 恰好 5 个里有 4 个落在慢的一簇。
-- 第 2 次（9 轮，加了 elsewhere 变体）：newflows 满载上行 **−3.96%（未达标）**，下行 −2.24%。每次运行 newflows 比 none 多 79 ns（上行定速 344.98 → 424.18 ns）、59 ns（下行 345.46 → 404.05 ns），和 elsewhere（414.56、401.43 ns）几乎一样；newflows 对比 elsewhere 吞吐 +1.39%，每次运行 +1.0%。也就是说，差距不是 `new_flows` 本身造成的，是每个包先做的那次分派准备。第 3 节的入口顺序就是为此加的。
+- First run (5 rounds, without the elsewhere variant): newflows had +0.54% upload and −6.63% download at full speed (criterion not met). The download samples of every variant fell into two clusters (about 3.80–3.96 and 4.12–4.21 Gbit/s), and 4 of the 5 of newflows happened to be in the slow one.
+- Second run (9 rounds, with the elsewhere variant): newflows had **−3.96% upload (criterion not met)** and −2.24% download at full speed. Per run, newflows took 79 ns more than none for upload (344.98 → 424.18 ns at the fixed rate) and 59 ns more for download (345.46 → 404.05 ns), almost the same as elsewhere (414.56 and 401.43 ns); newflows against elsewhere had +1.39% throughput and +1.0% per run. So the difference did not come from `new_flows` itself but from preparing the dispatch first for every packet. The entry order of section 3 was added for this reason.
 
-### 7.3 其他检查
+### 7.3 Other checks
 
-- 校验器矩阵（clang 14/18/21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × 流量统计开/关 × 终端表开/关）：48 项全部通过，每项 34 个程序。全对象最坏值 546,810 不变（clang 14，`forward_ingress_v4_plugin_post_lookup_continue`，上限 1,000,000）。入口顺序调整让 IPv4 forward / reply pipeline 入口程序最多多验证 28,716 / 25,570 条（5.15，clang 14），IPv6 入口 9,097 / 13,332 条，其余 24 个程序不变。
-- root 测试（测试机 6.12，用入口顺序调整后的对象）：4 个新测试和 9 个相关组全部通过（flow_cache 13 项、kernel_policy_linux 3、kernel_plugin_pipeline_linux 19、plugin_dataplane 8、hot_restart 22、root_egress_nat 14、root_device_table 3、kernel_ipv6_maps 3、kernel_map_growth 3）。
-  - new_flows 网卡：一秒内 42 个去程包、41 个回程包，76 个由记录发出，Hook 看到 2 个；
-  - Hook 从 `new_flows` 改成需要每个包后：一秒内 39 个去程包，Hook 看到 41 个，缓存立即让开；
-  - 出口选择（`dataplane.policy.v1` 的 egress，vpn_core 分流的写法，但不记账）：50 轮 echo 有 101 个包由记录发出；已建立连接上的 `VEER_POLICY_F_REBIND` 在 1.32 s 后生效，其中 0.3 s 是测试自己的 echo 超时，即约 1 秒，与第 2 节一致。
-- veer_app 单元测试（测试机，Linux）1992 项通过；Windows `riir_test --workspace` 2284 项通过、0 失败。
-- smoke 组的 `root_load_bundled_plugin_objects_smoke` 失败：测试机上没有放内置插件的 XDP 对象（只放了 include、lan_core、packet_observer），与本改动无关。
-- 没有跑的：完整的插件 gate；带真实核心的 vpn_core 端到端测试（vpn_core 的 `steer` Hook 声明了 `accounting`，不能用 `new_flows`，行为不变，见第 6 节）。
+- Verifier matrix (clang 14/18/21 × kernels 6.12.117, 5.10.0-32, 5.15.0-25, 5.15.0-203 × traffic statistics on/off × device table on/off): all 48 pass, with 34 programs each. The worst value of the whole object stays at 546,810 (clang 14, `forward_ingress_v4_plugin_post_lookup_continue`, the limit is 1,000,000). With the changed entry order the IPv4 forward / reply pipeline entry programs verify at most 28,716 / 25,570 more instructions (5.15, clang 14) and the IPv6 entries 9,097 / 13,332 more; the other 24 programs do not change.
+- Root tests (test machine, 6.12, with the object after the change of the entry order): 4 new tests and 9 related groups all pass (flow_cache 13, kernel_policy_linux 3, kernel_plugin_pipeline_linux 19, plugin_dataplane 8, hot_restart 22, root_egress_nat 14, root_device_table 3, kernel_ipv6_maps 3, kernel_map_growth 3).
+  - An interface with new_flows: in one second 42 forward and 41 reply packets, 76 of them sent from a record, and the hook saw 2;
+  - after the hook was changed from `new_flows` to needing every packet: 39 forward packets in one second, the hook saw 41, and the cache gave way at once;
+  - choosing an exit (egress of `dataplane.policy.v1`, written like vpn_core's steering but without accounting): 101 packets of 50 rounds of echo were sent from a record; `VEER_POLICY_F_REBIND` on an established connection took effect after 1.32 s, 0.3 s of which are the echo timeout of the test itself, so about 1 second, as in section 2.
+- 1992 unit tests of veer_app pass (test machine, Linux); on Windows `riir_test --workspace` has 2284 passing and 0 failing.
+- `root_load_bundled_plugin_objects_smoke` of the smoke group fails: the XDP objects of the bundled plugins are not on the test machine (only include, lan_core and packet_observer were put there), which has nothing to do with this change.
+- Not run: the full plugin gates; the end-to-end tests of vpn_core with real cores (its `steer` hook declares `accounting` and cannot use `new_flows`, so its behaviour does not change, see section 6).

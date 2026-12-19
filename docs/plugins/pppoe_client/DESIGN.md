@@ -1,109 +1,111 @@
-# pppoe_client：会话空闲时的唤醒
+# pppoe_client: Wake-ups While a Session Is Idle
 
-PPPoE 会话在线、没有流量时，Veer 主进程和插件 worker 合计每秒被唤醒多少次。本文是路线图第 7 项的设计与验收记录。
+English | [简体中文](DESIGN.zh-CN.md)
 
-## 目标
+How many times per second the main Veer process and the plugin workers are woken together while a PPPoE session is up without traffic. This is the design and acceptance record of item 7 of the roadmap.
 
-- 会话稳定后的 60 秒窗口里，daemon 与 worker 进程合计不超过 1.0 次/秒。
-- 对端失联的检测时间不变：仍是 `keepalive_interval_ms × keepalive_failure_threshold`，再加一次确认（`keepalive_confirm_timeout_ms`）。
-- 特权门禁的 5 种 PPPoE 黑盒变体通过（plain、flowcache、ipv6、timerfence、autoredial），稳态变体（`VEER_PPPOE_BLACKBOX_STEADY_SECONDS`）的写盘和 CPU 上限不变。
+## Goals
 
-## 基线
+- In a 60-second window after the session has settled, the daemon and worker processes together have at most 1.0 wake-ups/s.
+- The time to detect a lost peer does not change: still `keepalive_interval_ms × keepalive_failure_threshold` plus one confirmation (`keepalive_confirm_timeout_ms`).
+- The 5 PPPoE black-box variants of the privileged gate pass (plain, flowcache, ipv6, timerfence, autoredial), and the limits on disk writes and CPU of the steady variant (`VEER_PPPOE_BLACKBOX_STEADY_SECONDS`) do not change.
 
-测试机（6.12，4 vCPU），dev d53deaa 的 release daemon，PPPoE 黑盒建好会话后保持空闲，keepalive 10 秒（默认），60 秒采样两轮：4.07、4.02 次/秒。按线程：
+## Baseline
 
-| 线程 | 次/秒 | 来源 |
+Test machine (6.12, 4 vCPUs), release daemon of dev d53deaa, idle after the PPPoE black box has set up a session, keepalive 10 seconds (the default), two samples of 60 seconds: 4.07 and 4.02 wake-ups/s. By thread:
+
+| Thread | Per second | Source |
 |---|---|---|
-| `plugin-vm-pppoe`（daemon） | 1.70 | 每次保活约 8 次跨进程调用，每次调用醒一次 |
-| `veer-plugin-N`（worker 投递线程） | 1.62 | 同一批调用的另一端 |
-| `veer-monitor`（daemon） | 0.50 | 巡检固定每 2 秒一轮 |
-| `plugin-timers`（daemon） | 0.20 | 每次保活重设定时器都唤醒定时器线程 |
+| `plugin-vm-pppoe` (daemon) | 1.70 | About 8 calls across processes per keepalive, each of which wakes it once |
+| `veer-plugin-N` (delivery thread of the worker) | 1.62 | The other end of the same calls |
+| `veer-monitor` (daemon) | 0.50 | A fixed round of checks every 2 seconds |
+| `plugin-timers` (daemon) | 0.20 | Every keepalive sets its timer again, which wakes the timer thread |
 
-这个计数只看窗口两端都在的线程；每次宿主定时器到期新起的 `plugin-timer` 线程不在其中，新的测量另用 perf 统计 `sched_switch` 补上。
+This count only covers threads that exist at both ends of the window; the `plugin-timer` thread started whenever a host timer is due is not in it, and the new measurement adds it by counting `sched_switch` with perf.
 
-每次保活（`service_lcp_echo_timer`）的跨进程调用：读会话记录两次（确认定时器仍属当前会话），读 profile 和密码，读 L2 身份记录，读两张 map 各两次（发 echo 前后各取一次对端活动计数），清除重拨定时器，重设保活定时器；LCP echo 本身和 `net.link.get` 已经由 worker 在进程内收发。
+The calls across processes of every keepalive (`service_lcp_echo_timer`): the session record is read twice (to confirm that the timer still belongs to the current session), the profile and the password are read, the L2 identity record is read, two maps are read twice each (the peer activity counters before and after the echo), the redial timer is cleared and the keepalive timer set again; the LCP echo itself and `net.link.get` are already done by the worker in its process.
 
-## 设计
+## Design
 
-### 1. worker 定时器（`timer.local.*`）
+### 1. Worker timers (`timer.local.*`)
 
-worker 在插件实例的投递线程上计时，到期后直接在 worker 里调用插件的 `onLocalTimer`，不经过宿主。这是 [PLUGIN_NATIVE_DESIGN.md](../../PLUGIN_NATIVE_DESIGN.md) 5.5 节原本的设计；计时用 `poll` 的超时，不另开 timerfd。
+The worker keeps time on the delivery thread of the plugin instance and, when a timer is due, calls the plugin's `onLocalTimer` directly in the worker, without going through the host. This is the original design of section 5.5 of [PLUGIN_NATIVE_DESIGN.md](../../PLUGIN_NATIVE_DESIGN.md); time is kept with the timeout of `poll`, without a timerfd.
 
-- 方法：`timer.local.setInterval(name, delayMs, payload)`、`timer.local.setTimeout(name, delayMs, payload)`、`timer.local.clear(name)`、`timer.local.list()`，都由 worker 执行（列入 contract 的 `worker_methods`），调用后立即生效。
-- 投递：handler `onLocalTimer`，消息类型 `TIMER`，上下文 `ctx.timer = {name, kind, delay_ms, payload, fired_at, local: true}`。投递线程空闲时用 `poll` 等实例 socket，超时取最近一个定时器的到期时间；宿主消息和本地定时器串行执行，不会并发调用插件。一次唤醒最多执行 8 个到期定时器，然后先看宿主消息。
-- `onLocalTimer` 里只能调用 worker 自己执行的方法（`net.link.*`、`net.l2.*`、`net.udp.*`、`crypto.*`、`timer.local.*`、已打开句柄的 map 读取）以及 `log`、`post`；调用其他宿主方法会立即失败。需要宿主的工作用 `host.post` 投递一条 wake 消息，在 `onWake` 里完成。
-- 截止时间 5 秒：L2/UDP 等待受它约束。handler 出错时 worker 把错误写进插件日志，定时器照常继续；返回 `Unhandled` 时清除该定时器并记一条警告。
-- 定时器只在实例内存里：不进入 handler 的 timer 事务，不出现在 `timer.list` 和宿主的定时器视图里，实例卸载、升级或 worker 退出后消失。插件在 `onReconcile` 等宿主 handler 里重新设定。每个实例最多 32 个，间隔 10 ms 到 24 小时。
-- 宿主运行时特性 `control.worker_timers.v1` 表示可用；没有这个特性的宿主上插件继续用宿主定时器。
+- Methods: `timer.local.setInterval(name, delayMs, payload)`, `timer.local.setTimeout(name, delayMs, payload)`, `timer.local.clear(name)` and `timer.local.list()`, all executed by the worker (listed in `worker_methods` of the contract) and effective at once.
+- Delivery: the handler is `onLocalTimer`, the message type `TIMER`, the context `ctx.timer = {name, kind, delay_ms, payload, fired_at, local: true}`. When the delivery thread is idle, it waits for the instance socket with `poll`, with the due time of the next timer as the timeout; host messages and local timers run one after another, and the plugin is never called concurrently. One wake-up runs at most 8 due timers and then looks at host messages first.
+- Inside `onLocalTimer` only methods that the worker itself executes (`net.link.*`, `net.l2.*`, `net.udp.*`, `crypto.*`, `timer.local.*`, reading maps with an open handle) and `log` and `post` can be called; calls of other host methods fail at once. Work that needs the host is delivered as a wake message with `host.post` and done in `onWake`.
+- The deadline is 5 seconds and bounds L2/UDP waits. When the handler fails, the worker writes the error into the plugin log and the timer goes on; when it returns `Unhandled`, the timer is cleared with a warning.
+- Timers are only in the memory of the instance: they are not part of the handler's timer transaction, do not appear in `timer.list` or in the host's view of timers, and are gone after the instance is unloaded or upgraded or the worker exits. The plugin sets them again in host handlers such as `onReconcile`. At most 32 per instance, with intervals of 10 ms to 24 hours.
+- The host's runtime feature `control.worker_timers.v1` says that they are available; on hosts without it the plugin goes on using host timers.
 
-### 2. map 句柄（`ebpf.mapOpen`）
+### 2. Map handles (`ebpf.mapOpen`)
 
-`ebpf.mapOpen(objectId, mapName)` 是宿主方法，权限和检查与 `ebpf.mapGet` 相同（`ebpf.map_read`、本插件声明并已加载的 object、非保留 map）。宿主复制这张 map 的 FD，随这次调用的结果（实例 socket 上的 `CALL_REPLY` 帧）用 `SCM_RIGHTS` 交给 worker，不加新的帧类型；调用失败时不带 FD。返回 map 的类型、键值大小、条目数和是否 per-CPU。worker 按返回值把 FD 记在实例里，同一张 map 再次打开时替换旧 FD；实例卸载时全部关闭，每个实例最多 16 个。只有原生 worker 的调用能带 FD，其他来源的调用会被拒绝。
+`ebpf.mapOpen(objectId, mapName)` is a host method with the same permission and checks as `ebpf.mapGet` (`ebpf.map_read`, an object declared by this plugin and loaded, a map that is not reserved). The host duplicates the FD of the map and gives it to the worker with the result of the call (the `CALL_REPLY` frame on the instance socket) through `SCM_RIGHTS`, without a new type of frame; a failed call carries no FD. It returns the type of the map, the key and value sizes, the number of entries and whether it is per-CPU. The worker records the FD in the instance by the return value, and opening the same map again replaces the old FD; all are closed when the instance is unloaded, with at most 16 per instance. Only calls of a native worker can carry an FD; calls from elsewhere are refused.
 
-`onLocalTimer` 里，已打开句柄的 `ebpf.mapGet` 和 `ebpf.mapGetPerCPU` 由 worker 用 `bpf(BPF_MAP_LOOKUP_ELEM)` 直接读取，参数、返回格式和错误文本与宿主一致；宿主 handler 里的这两个方法仍经宿主，读到的总是宿主当前持有的 map。句柄停在打开时的那张 map 上：object 被替换（升级、迁移、内核模块出现或消失）后插件应重新打开。这些情况在实践中都会换实例；pppoe_client 还在每次 `onReconcile` 之后第一次设定保活时重新打开。句柄过时的后果只是读到不再变化的计数，保活退回每个间隔发 echo。
+Inside `onLocalTimer`, `ebpf.mapGet` and `ebpf.mapGetPerCPU` on an open handle are read by the worker directly with `bpf(BPF_MAP_LOOKUP_ELEM)`, with the same arguments, result format and error texts as the host; in host handlers the two methods still go through the host and always read the map the host holds at that time. A handle stays on the map as it was when opened: after the object is replaced (an upgrade, a migration, the kernel module appearing or disappearing) the plugin should open it again. In practice all these cases also replace the instance; pppoe_client also opens them again when it first sets the keepalive after every `onReconcile`. The only consequence of an outdated handle is reading counters that no longer change, so that the keepalive goes back to sending an echo in every interval.
 
-worker 因此持有只读用途的 map FD；原生插件没有进程内沙箱（PLUGIN.md“进程与故障边界”），FD 交给 worker 不改变信任边界。
+The worker therefore holds map FDs for reading; native plugins have no sandbox inside the process (see "Processes and fault boundaries" in PLUGIN.md), so giving an FD to the worker does not change the trust boundary.
 
-### 3. pppoe_client 的保活稳态在 worker 内完成
+### 3. The steady keepalive of pppoe_client stays in the worker
 
-宿主路径（会话建立、重拨、`onReconcile`、宿主定时器 `lcp_echo` 到期）照旧做完整的一次保活：确认会话、读 profile、准备 L2 身份、发 echo、按结果计数和写记录。结束时（宿主有 `control.worker_timers.v1` 时；否则仍用宿主定时器）它打开两张计数 map 的句柄（每个实例一次，`onReconcile` 后重新打开），把这次的定时器 payload（有效 profile、会话标识、失败计数、对端活动计数、记录备注）设成 worker 定时器 `lcp_echo`，并清除同名的宿主定时器（旧版本升级上来时留下的）。
+The host path (session set up, redial, `onReconcile`, the host timer `lcp_echo` due) does a complete keepalive as before: confirm the session, read the profile, prepare the L2 identity, send the echo, count the result and write records. At its end (when the host has `control.worker_timers.v1`; otherwise it goes on with the host timer) it opens the handles of the two counter maps (once per instance, and again after `onReconcile`), sets this round's timer payload (the effective profile, the session identity, the failure count, the peer activity counters, the note of the record) as the worker timer `lcp_echo`, and clears the host timer of the same name (left over from an upgrade of an older version).
 
-worker 定时器每个间隔到期一次，`onLocalTimer` 只做：
+The worker timer is due once per interval, and `onLocalTimer` only does this:
 
-1. 用 `net.link.get` 核对出口网卡仍在、MAC 未变、自定义 MAC 时混杂模式仍开着；
-2. `keepalive_adaptive` 时从两个句柄读对端活动计数（`pppoe_traffic_stats` 的收包数与 `pppoe_session_events` 的控制帧数），和上次不同就算对端在线，不发 echo；
-3. 否则用存下的 profile 发一次 LCP echo 并等回复（`net.l2.exchange`，worker 内执行）。
+1. check with `net.link.get` that the exit interface is still there, its MAC has not changed and, with a custom MAC, promiscuous mode is still on;
+2. with `keepalive_adaptive`, read the peer activity counters from the two handles (the received packets of `pppoe_traffic_stats` and the control frames of `pppoe_session_events`); when they differ from the last time, the peer counts as alive and no echo is sent;
+3. otherwise send one LCP echo with the stored profile and wait for the reply (`net.l2.exchange`, executed in the worker).
 
-结果正常、此前没有连续失败、健康记录也不到刷新时间（60 秒）时到此为止，只用新的对端活动计数重设 worker 定时器的 payload。其余情况（echo 超时或出错、网卡核对不通过、刚从失败中恢复、需要写记录）都用 `host.post` 把这次的结果交给宿主路径：`onWake` 用这个结果代替自己发 echo，其余与宿主定时器的保活完全相同——失败计数、宽限、确认 echo、自动重拨、写记录、重设定时器。
+When the result is good, there were no failures in a row before and the health record is not yet due for a refresh (60 seconds), that is all, and only the payload of the worker timer is set again with the new activity counters. In all other cases (the echo timed out or failed, the interface check did not pass, it has just recovered from a failure, a record has to be written) the result is given to the host path with `host.post`: `onWake` uses this result instead of sending an echo itself, and everything else is exactly the same as with the keepalive of the host timer: failure count, grace, confirmation echo, automatic redial, writing records, setting the timer again.
 
-所以失联检测的节奏不变：每个间隔一次 echo，失败从第一次起就走宿主路径累计；第 N 次失败时确认并重拨，与原来相同。宿主定时器在 echo 结束时设下一次；交给宿主的 tick 若在实例上排了队（会话建立后 `post_session_control_ms` 内，控制帧按每片最多 500 ms 处理，`onWake` 可能排在一片后面），下一次 tick 就会晚这么久。所以 worker 在交出的内容里带上交出的时间（`posted_ms`），宿主重设 worker 定时器时扣掉排队的时间（20 ms 以下不算，最多扣到半个间隔），worker 下一次稳态 tick 再设回完整间隔。会话被替换（重拨、断开、停用）的所有路径本来就清除 `lcp_echo` 定时器，现在同时清除 worker 定时器。交给宿主的结果若属于已经不是当前的会话，宿主不写任何东西，并清掉仍挂着这份 payload 的 worker 定时器。5 分钟一次的隧道兜底检查顺便核对：当前会话在线却没有 worker 定时器（也没有宿主定时器）时，设一个 250 ms 的宿主定时器，从宿主路径重新开始。
+The rhythm of detecting a lost peer therefore does not change: one echo per interval, with failures counted on the host path from the first one on; the N-th failure is confirmed and followed by a redial, as before. A host timer sets the next one at the end of the echo; when a tick given to the host has to queue in the instance (within `post_session_control_ms` after the session is set up, control frames are processed in slices of up to 500 ms, and `onWake` may wait behind a slice), the next tick would be late by that time. So the worker includes the time of handing over (`posted_ms`), and the host subtracts the queueing time when it sets the worker timer again (below 20 ms it does not count, and at most half an interval is subtracted); the next steady tick in the worker goes back to the full interval. All paths on which a session is replaced (redial, disconnect, disable) already cleared the `lcp_echo` timer and now clear the worker timer too. When a result given to the host belongs to a session that is no longer the current one, the host writes nothing and clears a worker timer that still carries this payload. The tunnel check every 5 minutes also verifies: when the current session is up but has no worker timer (and no host timer), it sets a host timer of 250 ms to start again from the host path.
 
-### 4. 巡检按到期时间睡眠
+### 4. The monitor sleeps until something is due
 
-`veer-monitor` 不再固定每 2 秒一轮，而是算出下一项到期的检查，睡到那时或被唤醒：
+`veer-monitor` no longer runs a fixed round every 2 seconds but computes the next check that is due and sleeps until then or until it is woken:
 
-- 有到期时间的项目按各自的间隔：内核维护 10 秒、挂载检查 15 秒、退化重建检查 30 秒、内核回退重试 30 秒、内核统计只在有人查看的 15 秒窗口内每 5 秒、managed 网络漂移检查（netlink 订阅正常且无变化时 5 分钟，否则 10 秒）、插件目录的兜底扫描 5 分钟、插件包观察期（有观察中的包 5 秒，空闲 5 分钟）、插件 reconcile 重试和网络清单复查按各自排定的时间。
-- 仍然每 2 秒一轮的情况：有用户态转发 worker 或共享代理、有排空中的 worker、表压力已经生效或有压力级别、插件目录没有可用的 inotify 监视或扫描正在进行。
-- 唤醒（`MonitorWake`）：插件目录 inotify 有变化、managed 网络输入变化（接口地址、插件资源写入和动作、插件 reconcile 结束）、数据面 reconcile 结束（用户态 worker、内核回退都在这里变化）、网络清单复查被排上、有人开始查看内核统计、netlink 监视失去订阅、关闭。被唤醒后巡检提前，但两轮之间仍至少隔 2 秒。
-- 上限：最多睡 20 秒，即表压力采样器的空闲间隔（压力采样在每轮巡检里刷新）。
+- Items with a due time use their own intervals: kernel maintenance 10 seconds, the attachment check 15 seconds, the rebuild check after a degradation 30 seconds, the retry of kernel fallbacks 30 seconds, kernel statistics every 5 seconds only within the 15-second window in which somebody is looking, the drift check of managed networks (5 minutes when the netlink subscription works and nothing has changed, otherwise 10 seconds), the safety scan of the plugin directory 5 minutes, the observation of plugin packages (5 seconds with a package under observation, 5 minutes when idle), and the retries of plugin reconciles and the re-check of the network inventory at the times arranged for them.
+- A round every 2 seconds remains in these cases: there are userspace forwarding workers or a shared proxy, there is a worker being drained, table pressure is in effect or has a level, or the plugin directory has no working inotify watch or a scan is in progress.
+- Wake-ups (`MonitorWake`): inotify reports a change in the plugin directory, the inputs of managed networks change (interface addresses, writes and actions on plugin resources, the end of a plugin reconcile), a dataplane reconcile ends (userspace workers and kernel fallbacks change there), a re-check of the network inventory is arranged, somebody begins to look at kernel statistics, the netlink monitor loses its subscription, or at shutdown. A wake-up brings the next round forward, but two rounds are still at least 2 seconds apart.
+- Upper limit: it sleeps at most 20 seconds, the idle interval of the table pressure sampler (the pressure sample is refreshed in every round).
 
-## 测量方法
+## Method of measurement
 
-`scripts` 之外的临时脚本放在会话 scratchpad（`p7/`）：netns_wrap 包装里运行 `plugins/pppoe_client/test-blackbox-linux.sh`，会话建好后保持 110 秒，第 30 秒起采样 60 秒；`wakeups_tree.py` 按线程计上下文切换，perf `sched_switch` 计所有 Veer 线程（含窗口内新起又退出的线程）。失联检测时间取 autoredial 变体的 `drop_server_session` 一项（从掐断 AC 到新会话可用的毫秒数），基线和新版本交替各跑三次。
+Temporary scripts outside `scripts` were in the session's scratchpad (`p7/`): `plugins/pppoe_client/test-blackbox-linux.sh` runs inside the netns_wrap wrapper, keeps the session for 110 seconds after it is set up and is sampled for 60 seconds from the 30th second on; `wakeups_tree.py` counts context switches by thread, and perf `sched_switch` counts all Veer threads (including those started and ended within the window). The detection time of a lost peer is the item `drop_server_session` of the autoredial variant (milliseconds from cutting off the AC until a new session is usable), with the baseline and the new version run alternately, three times each.
 
-## 验收结果
+## Acceptance results
 
-测试机（6.12，4 vCPU，2026-12-14）。base 是 dev d53deaa 的 release daemon 与 pppoe_client 1.12.3，new 是本次的 daemon 与 pppoe_client 1.13.0；两棵树交替运行。
+Test machine (6.12, 4 vCPUs, 2026-12-14). base is the release daemon of dev d53deaa with pppoe_client 1.12.3, new is the daemon of this change with pppoe_client 1.13.0; the two trees ran alternately.
 
-**空闲唤醒**（会话建好后空闲，keepalive 10 秒、adaptive，第 30 秒起 60 秒窗口）：
+**Idle wake-ups** (idle after the session is set up, keepalive 10 seconds, adaptive, a 60-second window from the 30th second on):
 
 | | base | new |
 |---|---|---|
-| daemon + worker，窗口两端都在的线程（次/秒） | 4.02、3.92、4.07 | 0.60、0.58、0.58、0.60 |
-| 含窗口内新起又退出的线程（perf `sched_switch`，次/秒） | 4.17 | 0.58、0.60 |
+| daemon + worker, threads present at both ends of the window (per second) | 4.02, 3.92, 4.07 | 0.60, 0.58, 0.58, 0.60 |
+| Including threads started and ended within the window (perf `sched_switch`, per second) | 4.17 | 0.58, 0.60 |
 | CPU | 0.067–0.083% | 0.017–0.050% |
 
-new 按线程：`veer-monitor` 0.25–0.27，worker 投递线程 0.18（每 10 秒一次保活 tick，加上每 60 秒交给宿主写一次记录），`plugin-vm-pppoe` 0.10–0.12（写记录那一次），其余 0.03。base 里每次宿主定时器到期新起的 `plugin-timer` 线程（0.10 次/秒）不再出现。
+new by thread: `veer-monitor` 0.25–0.27, the worker's delivery thread 0.18 (one keepalive tick every 10 seconds, plus handing a record to the host every 60 seconds), `plugin-vm-pppoe` 0.10–0.12 (writing that record), the rest 0.03. The `plugin-timer` thread that base starts whenever a host timer is due (0.10 per second) no longer appears.
 
-**失联检测**（autoredial 变体：keepalive 3 秒、3 次失败、确认 1 秒；从掐断到新会话可用，毫秒，base/new 交替各 3 轮）：
+**Detecting a lost peer** (the autoredial variant: keepalive 3 seconds, 3 failures, confirmation 1 second; from cutting off until a new session is usable, in milliseconds, base/new alternately, 3 rounds each):
 
-| 情形 | base | new |
+| Case | base | new |
 |---|---|---|
-| AC 发 Terminate-Request（session_end 环） | 1686–1948 | 1665–1686 |
-| AC 静默消失（`drop_server_session`） | 11997–12019 | 11789–12070 |
-| 换一台 AC（`replace_access_concentrator`） | 11859–11921 | 11818–11923 |
+| The AC sends a Terminate-Request (the session_end ring) | 1686–1948 | 1665–1686 |
+| The AC disappears silently (`drop_server_session`) | 11997–12019 | 11789–12070 |
+| Another AC (`replace_access_concentrator`) | 11859–11921 | 11818–11923 |
 
-第一版实现在静默的两种情形慢 0.3–0.8 秒。抓 WAN 包看到：两边每次失败 echo 之间都是 4.006 秒（间隔 3 秒 + echo 等待 1 秒），只有 new 第一次失败后是 4.51 秒。计时日志显示多出的 0.5 秒在 worker 交出（`host.post`）到 `onWake` 开始之间：黑盒的 `post_session_control_ms` 是 5000，会话建立后 5 秒内控制帧按 500 ms 一片处理，而测试恰在新会话刚确认可用时掐断。加了排队补偿（设计第 3 节）后与 base 一致。两边都偶有 14.6–17.7 秒的长尾（这几次运行里 base 3 次、new 2 次），是测试原有的现象，与本改动无关。
+The first version of the implementation was 0.3–0.8 seconds slower in the two silent cases. A capture on the WAN showed: between failed echoes both sides have 4.006 seconds (interval 3 seconds + waiting for the echo 1 second), and only after the first failure new had 4.51 seconds. A log with timings showed that the extra 0.5 seconds lay between the worker handing over (`host.post`) and the start of `onWake`: `post_session_control_ms` of the black box is 5000, control frames are processed in slices of 500 ms within 5 seconds after the session is set up, and the test cuts off exactly when the new session has just been confirmed usable. With the compensation for queueing (section 3 of the design) it is the same as base. Both sides occasionally have a long tail of 14.6–17.7 seconds (3 times for base and 2 times for new in these runs), which the test had before and which has nothing to do with this change.
 
-**门禁**：5 种 PPPoE 黑盒变体（plain、flowcache、ipv6、timerfence、autoredial）在 new 上跑了两遍，全部通过；稳态变体（keepalive 2 秒，60 秒）base CPU 1.02%、new 0.92%，记录写入都是 1 次，没有网络事务和密码写入。
+**Gate**: the 5 PPPoE black-box variants (plain, flowcache, ipv6, timerfence, autoredial) ran twice on new, and all passed; in the steady variant (keepalive 2 seconds, 60 seconds) the CPU was 1.02% for base and 0.92% for new, both with 1 record write, without network transactions or password writes.
 
-**测试**：Windows 上 veer-app 单元测试全部通过（两个 Go 对照夹具随 contract 升到 v27 更新了摘要），pppoe_client 78 个；测试机上 veer-app 单元测试 2044、worker crate 44、真实 worker 与 echo 插件的原生插件测试 61（新增 worker 定时器端到端一项：`onLocalTimer` 在 worker 里运行、宿主方法被拒、`host.post` 送到 `onWake`），全部 root 测试 244/244。
+**Tests**: on Windows all unit tests of veer-app pass (the digests of two Go comparison fixtures were updated with the contract going to v27), and 78 of pppoe_client; on the test machine 2044 unit tests of veer-app, 44 of the worker crate, 61 native plugin tests with a real worker and the echo plugin (with a new end-to-end test of worker timers: `onLocalTimer` runs in the worker, host methods are refused, `host.post` reaches `onWake`), and all root tests, 244/244.
 
-**限制**：
+**Limits**:
 
-- worker 定时器不进入 handler 的 timer journal 和 `timer.list`，升级时不交接；pppoe_client 在 `onReconcile` 之后、隧道兜底检查（5 分钟）里重新设定。
-- map 句柄指向打开时的 map；pppoe_client 在每次 `onReconcile` 之后重新打开。过时的后果只是保活退回每个间隔发 echo。
-- worker 里的 `onLocalTimer` 与宿主消息串行，一个本地 handler 最多让宿主消息晚 5 秒。
-- `ebpf.mapOpen` 只能在宿主投递的 handler 里调用（运行期）。
-- 健康会话每 60 秒仍有一次交给宿主写记录。
-- 巡检最长睡 20 秒，靠唤醒提前；有用户态转发 worker、表压力或插件目录监视不可用时仍每 2 秒一轮。
+- Worker timers are not in the handler's timer journal or in `timer.list` and are not handed over in an upgrade; pppoe_client sets them again after `onReconcile` and in the tunnel check (5 minutes).
+- A map handle refers to the map as it was when opened; pppoe_client opens it again after every `onReconcile`. The only consequence of an outdated one is that the keepalive goes back to sending an echo in every interval.
+- `onLocalTimer` in the worker and host messages run one after another, so a local handler can delay host messages by at most 5 seconds.
+- `ebpf.mapOpen` can be called only in handlers delivered by the host (at run time).
+- A healthy session still hands one record to the host every 60 seconds.
+- The monitor sleeps at most 20 seconds and is brought forward by wake-ups; with userspace forwarding workers, table pressure or no working watch on the plugin directory it still runs a round every 2 seconds.

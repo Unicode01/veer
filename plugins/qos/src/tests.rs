@@ -1,5 +1,5 @@
 //! Handler tests against the fake host. `net.qdisc.*` is modelled on the
-//! host's rules (docs/PLUGIN.md "接口队列"): every interface has a root
+//! host's rules (docs/PLUGIN.md "Interface queues"): every interface has a root
 //! qdisc, the kernel's default until the plugin replaces it; a root
 //! someone else set is refused; delete only touches the plugin's own.
 

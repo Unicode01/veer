@@ -1,18 +1,20 @@
-# Veer 使用指南
+# Veer User Guide
 
-Veer 是一个面向虚拟机宿主机和二级路由场景的可编程 Linux 网络转发服务。它用 Rust 编写，内置 Web UI、管理 API、SQLite 持久化和 Linux 内核 dataplane，可把端口转发、共享建站、端口范围、Egress NAT、托管网络、IPv6 分发和运行时诊断统一收敛到一个服务里管理；可选的沙箱插件在此之上提供 PPPoE 拨号、VPN 出口与 LAN/WAN 编排。
+English | [简体中文](README.zh-CN.md)
 
-开发者 API 见 [API.md](API.md)，安全边界见[安全建议](#安全建议)。下列源码构建、脚本与测试命令均在仓库根目录执行。
+Veer is a programmable Linux network forwarder for virtual machine hosts and secondary routers. It is written in Rust and has a built-in Web UI, management API, SQLite persistence and a Linux kernel dataplane, so port forwards, shared sites, port ranges, egress NAT, managed networks, IPv6 assignment and runtime diagnostics are all managed by one service. Optional sandboxed plugins add PPPoE dial-up, VPN exits and LAN/WAN orchestration on top.
 
-## 一键部署
+The API for developers is described in [API.md](API.md), the security boundaries in [Security recommendations](#security-recommendations). All source build, script and test commands below are run from the repository root.
 
-Linux 服务器推荐直接使用一键引导脚本。请先进入 root shell（例如执行 `sudo -i`），并确认宿主机正在运行 systemd 或 OpenRC；容器或 chroot 中没有可用服务管理器时不能完成整套部署：
+## One-command deployment
+
+On a Linux server the bootstrap script is the recommended way. Open a root shell first (for example with `sudo -i`) and make sure the host is running systemd or OpenRC; in a container or chroot without a working service manager the deployment cannot be completed:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)
 ```
 
-如果 GitHub Raw 不通：
+If GitHub Raw cannot be reached:
 
 ```bash
 tmpdir="$(mktemp -d)" && \
@@ -20,7 +22,7 @@ curl -fsSL https://codeload.github.com/Unicode01/veer/tar.gz/refs/heads/main | t
 bash "$tmpdir/bootstrap.sh"
 ```
 
-Alpine 的默认 shell 是 ash，首次安装请先准备 Bash、curl 和证书，再使用不依赖进程替换的入口：
+Alpine's default shell is ash. For a first installation, get Bash, curl and certificates ready, then use an entry that does not depend on process substitution:
 
 ```sh
 apk add --no-cache bash curl ca-certificates
@@ -30,7 +32,7 @@ bash "$bootstrap_file"
 rm -f -- "$bootstrap_file"
 ```
 
-常用部署参数：
+Common deployment parameters:
 
 ```bash
 VEER_VERSION=v1.2.3 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)
@@ -44,22 +46,22 @@ VEER_INSTALL_PLUGINS=1 bash <(curl -fsSL https://raw.githubusercontent.com/Unico
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh) -- --no-inherit-stats
 ```
 
-`WEB_BIND=0.0.0.0` 会让管理面接受远程连接。新安装的管理面默认使用 HTTPS（`web_tls: true`，自签证书）；升级已有安装时保持原样，`config.json` 里没有 `web_tls` 的会写成 `false`，继续用明文 HTTP，需要时用 `WEB_TLS=true` 重新部署或改配置后重启开启，`WEB_TLS=false` 则关闭。明文 HTTP 的管理面仅应在受信管理网或 VPN 内使用。详见下文“管理面 HTTPS”。新安装的 `config.json` 只保存两个令牌的 SHA-256（`web_token_sha256`、`plugin_admin_token_sha256`），令牌本身只在首次安装结束时于终端显示一次，请当场保存；没有终端（如自动化部署）时不显示，可用 `veer token reset --web` 重新生成。升级已有安装时令牌保持原来的写法，见下文“令牌只保存 SHA-256”。`WEB_AUTH_REALMS` 选择网页登录方式：新安装默认 `system,token`（宿主机管理员账户或访问令牌），升级已有安装时保持原样，没有设置过的写成 `token`，详见下文“网页登录”。对新建非回环配置、首次从回环地址改为远程监听，或在远程监听下显式更换令牌，`deploy.sh` 要求 `web_token`（以及非空的 `plugin_admin_token`）至少包含 24 个字符，一键部署生成的 32 字符随机令牌已满足要求。Veer 运行时为兼容既有及手工管理的配置，只会对远程监听下的短令牌输出安全警告而不会拒绝启动；应安排轮换，但不要在未同步更新 WHMCS/API 客户端时直接更换。
+`WEB_BIND=0.0.0.0` makes the management interface accept remote connections. New installations use HTTPS for it by default (`web_tls: true`, self-signed certificate). Upgrading keeps an existing installation as it is: if `config.json` has no `web_tls`, it is written as `false` and plain HTTP stays in use; redeploy with `WEB_TLS=true`, or change the configuration and restart, to turn HTTPS on, and use `WEB_TLS=false` to turn it off. Use a plain HTTP management interface only inside a trusted management network or a VPN. See "HTTPS for the management interface" below. In a new installation `config.json` keeps only the SHA-256 of the two tokens (`web_token_sha256`, `plugin_admin_token_sha256`); the tokens themselves are shown once in the terminal at the end of the first installation, so save them then. Without a terminal (automated deployment, for example) they are not shown; `veer token reset --web` makes a new one. Upgrading leaves the tokens written the way they were; see "Keeping only the SHA-256 of tokens" below. `WEB_AUTH_REALMS` selects the ways to sign in on the web page: new installations default to `system,token` (an administrator account of the host, or the access token), an upgrade keeps what is set and writes `token` where nothing was; see "Web sign-in" below. For a new configuration that does not listen on loopback, for a first change from loopback to a remote address, and for an explicit token change while listening remotely, `deploy.sh` requires `web_token` (and a `plugin_admin_token` that is not empty) to have at least 24 characters; the random 32 character tokens made by the one-command deployment satisfy this. To stay compatible with existing and hand-managed configurations, Veer itself only logs a security warning about a short token on a remote listener and does not refuse to start. Plan to rotate such tokens, but do not replace one without updating WHMCS and other API clients at the same time.
 
-`bootstrap.sh` 默认下载最新 [GitHub Release](https://github.com/Unicode01/veer/releases) 中对应架构的 `veer-linux-<arch>.tar.gz`，按同一 release 的 `sha256sums.txt` 校验后，用包内的 `deploy.sh` 安装或热更新；目标机只需运行依赖，不安装 Go、clang 或 Git。安装方式由以下变量控制：
+By default `bootstrap.sh` downloads `veer-linux-<arch>.tar.gz` for the host's architecture from the latest [GitHub Release](https://github.com/Unicode01/veer/releases), checks it against `sha256sums.txt` of the same release, and installs or hot-updates with the `deploy.sh` in the package. The target host needs only the runtime dependencies; Go, clang and Git are not installed. These variables control the way of installation:
 
-- `VEER_VERSION`：要安装的 release tag，默认 `latest`。
-- `VEER_RELEASE_BASE_URL`：GitHub 访问受限时指定镜像目录。该目录需同时提供 `sha256sums.txt` 和 `veer-linux-<arch>.tar.gz`，会先于 GitHub 尝试。
-- 回退规则：`VEER_VERSION=latest` 时，若还没有 release 或下载失败，回退为从源码构建 `VEER_REF`（默认 `main`）。指定了版本却下载失败、或校验不通过时，直接报错，不会回退。
-- `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 rustup、crates.io 与 zig 镜像。
-- `VEER_INSTALL_MODE`：固定为 `release` 或 `source`，可关闭上述自动选择。
-- `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，`0` 不安装；没有终端时 `ask` 按 `0` 处理。不安装时构建出的 veer 不能运行插件，本机已安装并启用插件或设置了 `VEER_INSTALL_PLUGINS=1` 时会在构建前停止。
+- `VEER_VERSION`: the release tag to install, `latest` by default.
+- `VEER_RELEASE_BASE_URL`: a mirror directory for hosts with restricted access to GitHub. It must offer both `sha256sums.txt` and `veer-linux-<arch>.tar.gz`, and is tried before GitHub.
+- Fallback: with `VEER_VERSION=latest`, when there is no release yet or the download fails, `VEER_REF` (`main` by default) is built from source instead. If a version was given and its download fails, or a checksum does not match, the script stops with an error and does not fall back.
+- `VEER_REF`: when set explicitly, that ref is built from source directly, as older versions did: install the build dependencies, fetch the source, run `release.sh`. On networks in mainland China, working rustup, crates.io and zig mirrors are preferred automatically.
+- `VEER_INSTALL_MODE`: fixed to `release` or `source`, this turns the automatic choice above off.
+- `VEER_INSTALL_RUST`: a source build needs Rust 1.88+, the rustup target of the architecture, cargo-zigbuild and zig to compile the plugin worker and the plugins. When something is missing the default is `ask`: the script lists the missing parts, the download size and the disk space in the terminal and asks; after a yes they are installed temporarily in the work directory (through the rsproxy.cn mirror on networks in mainland China) and removed with it at the end of the deployment, and a Rust already on the system is not touched. `1` installs without asking, `0` does not install; without a terminal `ask` counts as `0`. A veer built without them cannot run plugins, so the script stops before building if plugins are installed and enabled on the host or `VEER_INSTALL_PLUGINS=1` is set.
 
-默认只安装 Veer 核心；设置 `VEER_INSTALL_PLUGINS=1` 才会安装 bundled stable 插件。支持 `apt`、`dnf/yum`、`apk` 以及 systemd/OpenRC。release 二进制带[可选内核扩展](KERNEL.md)支持，不带 `.ko`；需要时以 `VEER_BUILD_KERNEL_MODULE=1 VEER_INSTALL_KERNEL_MODULE=1` 部署，bootstrap 会用下载的二进制为当前内核构建模块。
+Only the Veer core is installed by default; `VEER_INSTALL_PLUGINS=1` also installs the bundled stable plugins. `apt`, `dnf/yum`, `apk` and systemd/OpenRC are supported. Release binaries support the [optional kernel extension](KERNEL.md) but do not include a `.ko`; deploy with `VEER_BUILD_KERNEL_MODULE=1 VEER_INSTALL_KERNEL_MODULE=1` if you want it, and bootstrap uses the downloaded binary to build the module for the running kernel.
 
-从更名前的 `main` 版本升级时，`deploy.sh` 会把默认目录 `/opt/forward` 迁移到 `/opt/veer`，将服务切换为 `veer.service`，并保留 `/opt/forward`、`forward` 二进制名和 `forward.service` 兼容入口。现有 `forward.db`、内核状态目录和配置文件不会改名；旧 `FORWARD_*` 部署变量仍可使用，同时设置时 `VEER_*` 优先。
+When upgrading from a `main` version from before the rename, `deploy.sh` moves the default directory `/opt/forward` to `/opt/veer`, switches the service to `veer.service`, and keeps `/opt/forward`, the binary name `forward` and `forward.service` as compatible entries. The existing `forward.db`, kernel state directory and configuration file are not renamed; the old `FORWARD_*` deployment variables still work, and `VEER_*` wins when both are set.
 
-需要手动部署时，可以直接使用 release 包（其中已含 `deploy.sh`、配置模板和插件包）：
+For a manual deployment, use a release package (it already contains `deploy.sh`, the configuration template and the plugin package):
 
 ```bash
 curl -fLO https://github.com/Unicode01/veer/releases/latest/download/veer-linux-amd64.tar.gz
@@ -68,7 +70,7 @@ sha256sum -c --ignore-missing sha256sums.txt
 tar -xzf veer-linux-amd64.tar.gz && cd veer-linux-amd64 && ./deploy.sh
 ```
 
-也可以自行构建后上传：
+Or build it yourself and upload it:
 
 ```bash
 ./release.sh amd64
@@ -76,96 +78,96 @@ scp veer-linux-amd64 deploy.sh config.example.json root@server:/tmp/
 ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 ```
 
-需要插件时额外上传 `veer-plugins.tar.gz`，并以 `VEER_INSTALL_PLUGINS=1 ./deploy.sh` 部署。安装插件文件与启用插件相互独立。插件与宿主随同一个 release 发布：每次升级，已安装、且插件包里有的插件都会更新为插件包中的版本（已安装版本比插件包新的保留）；没装过的插件不会新装，插件包里没有的插件（lab 与第三方插件）保持原样。
+If you need plugins, upload `veer-plugins.tar.gz` as well and deploy with `VEER_INSTALL_PLUGINS=1 ./deploy.sh`. Installing the plugin files and enabling a plugin are separate steps. Plugins are released together with the host: each upgrade updates every installed plugin that is in the plugin package to the version in the package (an installed version newer than the package's is kept). Plugins that were never installed are not added, and plugins that are not in the package (lab and third-party plugins) stay as they are.
 
-升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（没有 Rust 的源码构建），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
+Before an upgrade `deploy.sh` checks the installed plugins with the new binary (`veer plugin preflight`, read-only). New versions run native plugin libraries only: an old JavaScript plugin that is not in the package, a plugin without a library for this platform, or a new binary without the plugin worker (a source build without Rust) stops the deployment before any file is replaced, with the reasons listed. If you can do without those plugins, set `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` to go on.
 
-空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、插件宿主、SQLite、用户态转发或站点，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.md)。
+For devices short of space or memory you can compile a trimmed veer yourself: without the panel, the plugin host, SQLite, userspace forwarding or sites, and with the plugins you need linked straight into the main program. See [Editions](EDITIONS.md).
 
-部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint`、`veer config check` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
+The deployment links `/opt/veer/veer` to `/usr/local/bin/veer` by default, so you can then run `veer help`, `veer version`, `veer kfuncs status`, `veer tls fingerprint`, `veer config check` and `veer plugin ...` directly. An existing regular file of that name is not overwritten, only warned about. `VEER_LINK_CLI=0` creates no link and removes the one made earlier for this installation; `VEER_CLI_LINK_DIR` selects another directory by absolute path. On RHEL-like systems sudo's `secure_path` does not contain `/usr/local/bin` by default; run the command in a root shell or write the full path. When there is no `forward.db` in the current directory, `plugin backup/restore` uses the database of the installation directory the executable is in and the `plugins_dir` of its configuration. An unknown subcommand ends with an error and never starts a second daemon by accident.
 
-部署后默认访问：
+After the deployment the default address is:
 
 ```text
 http://127.0.0.1:8080
 ```
 
-本机探针：
+Local probes:
 
 ```text
 http://127.0.0.1:8080/healthz
 http://127.0.0.1:8080/readyz
 ```
 
-## 适用场景
+## Use cases
 
-Veer 适合把 Linux 宿主机作为 VM/容器的默认转发器或二级路由，统一管理入口、出口和下联网络。
+Veer suits a Linux host that is the default forwarder or the secondary router of its VMs and containers, and manages its ingress, its egress and the networks behind it in one place.
 
-典型场景：
+Typical cases:
 
-- Proxmox VE、KVM、Linux bridge、veth/tap 等宿主机网络
-- 公网端口、端口段转发到 VM 或容器
-- 多台 VM 共享宿主机 TCP `80/443`，并可选共享 UDP `443` 的 QUIC/HTTP/3，按域名回源
-- 下联 bridge 的 IPv4 DHCP、静态保留、IPv6 分发和 Egress NAT
-- `userspace / TC / XDP` 多 dataplane 转发与自动回退
-- 二级路由：经可选插件进行 PPPoE 拨号、WireGuard / Mihomo / sing-box 出口及 LAN/WAN 编排
+- Host networks with Proxmox VE, KVM, Linux bridge, veth/tap and the like
+- Public ports and port ranges forwarded to VMs or containers
+- Several VMs sharing the host's TCP `80/443`, and optionally QUIC/HTTP/3 on UDP `443`, routed to their backends by domain
+- IPv4 DHCP, fixed reservations, IPv6 assignment and egress NAT for a bridge behind the host
+- Forwarding on the `userspace / TC / XDP` dataplanes with automatic fallback
+- A secondary router: PPPoE dial-up, WireGuard / Mihomo / sing-box exits and LAN/WAN orchestration through optional plugins
 
-## 功能概览
+## Features
 
-核心功能：
+Core features:
 
-- 单端口转发：TCP、UDP、TCP+UDP
-- 共享站点：HTTP/HTTPS 共享入口，可选 QUIC/HTTP/3，按域名转发到不同后端
-- 端口范围：连续端口区间映射到指定后端
-- Egress NAT：按父接口、子接口、出接口、源地址管理出向 NAT；单个子接口可按协议覆盖父接口默认出口，其余接口继续继承默认出口
-- 托管网络：创建或托管 existing bridge，维护 IPv4 DHCP、保留地址、自动 Egress NAT
-- IPv6 分发：向目标接口下发 `/128` 或 `/64`
-- 诊断页：Kernel Runtime、Worker 状态、规则/站点/范围/Egress NAT（含插件的出口目标）统计
+- Single port forwards: TCP, UDP, TCP+UDP
+- Shared sites: one HTTP/HTTPS entry, optionally QUIC/HTTP/3, forwarded to different backends by domain
+- Port ranges: a contiguous range of ports mapped to one backend
+- Egress NAT: outbound NAT managed by parent interface, child interface, outgoing interface and source address; a single child interface can override its parent's default exit per protocol, the others keep inheriting it
+- Managed networks: create a bridge or manage an existing bridge, with IPv4 DHCP, reservations and automatic egress NAT
+- IPv6 assignment: hand out a `/128` or `/64` to an interface
+- Diagnostics page: kernel runtime, worker state, and statistics of rules, sites, ranges and egress NAT (including the exits of plugins)
 
-配套能力：
+Around them:
 
-- Web UI 和 Bearer Token API
-- SQLite 配置与状态持久化
-- Worker 热重载和 draining
-- TC/XDP 内核态热更新、状态观测和异常恢复
-- 插件系统：原生控制面（C ABI 共享库，Rust SDK）在插件 worker 进程中运行，数据面支持 TC pipeline、XDP Dispatcher 与原生 Netfilter Hook；插件包签名、TUF 仓库、原子安装与回滚
-- WHMCS addon 插件
+- Web UI and Bearer token API
+- Configuration and state kept in SQLite
+- Hot reload and draining of workers
+- Hot updates, state observation and recovery for the TC/XDP kernel dataplanes
+- A plugin system: native control planes (shared libraries with a C ABI, Rust SDK) run in plugin worker processes, the dataplane supports a TC pipeline, an XDP dispatcher and native Netfilter hooks; signed plugin packages, TUF repositories, atomic installation and rollback
+- A WHMCS addon
 
-共享站点的 QUIC 开关默认关闭。启用后，Veer 会监听同一入口 IP 的 UDP `443`，从 QUIC v1/v2 Initial 中解析 TLS SNI，再把原始数据报转发到 `backend_https_port`；Veer 不终止 TLS，也不替后端校验证书。`deploy.sh` 不会为这个可选功能自动开放 UDP `443`；启用前需确认防火墙允许该端口、后端在同一端口提供 QUIC/HTTP/3，且没有普通 UDP 规则或端口范围占用该监听地址。使用 UFW 时可执行：
+QUIC for shared sites is off by default. When it is on, Veer listens on UDP `443` of the same entry IP, reads the TLS SNI from QUIC v1/v2 Initial packets and forwards the original datagrams to `backend_https_port`; Veer does not terminate TLS and does not verify certificates for the backend. `deploy.sh` does not open UDP `443` for this optional feature. Before turning it on, make sure that the firewall allows the port, that the backend offers QUIC/HTTP/3 on the same port, and that no ordinary UDP rule or port range occupies the listen address. With UFW you can run:
 
 ```bash
 ufw allow 443/udp
 ```
 
-ECH 隐藏实际 SNI、QUIC 连接迁移，以及同一客户端端点复用多条连接时的未知 CID 轮换目前不在支持范围内。
+An actual SNI hidden by ECH, QUIC connection migration, and rotation of unknown CIDs when one client endpoint carries several connections are not supported at present.
 
-明文 HTTP 的每个 keep-alive 请求都会重新检查 Host 并清除客户端提供的来源转发头，支持流式响应和 Upgrade。HTTPS 支持跨 TLS record 的 ClientHello，但路由缓冲总量限制为 64 KiB，单个 record 限制为 16 KiB。
+With plain HTTP, every keep-alive request has its Host checked again and the forwarding headers sent by the client removed; streamed responses and Upgrade are supported. With HTTPS a ClientHello may span several TLS records, but the routing buffer is limited to 64 KiB in total and a single record to 16 KiB.
 
-## 推荐部署
+## Recommended deployment
 
-生产建议：
+For production:
 
-- 运行在 Linux 上
-- 默认把管理面绑定到 `127.0.0.1`
-- 内核 dataplane 优先使用 `TC`
-- 默认 `kernel_engine_order` 为 `["tc"]`
-- `XDP` 只在目标拓扑验证通过后显式加入启用
+- Run on Linux
+- Keep the management interface bound to `127.0.0.1`, the default
+- Prefer `TC` as the kernel dataplane
+- The default `kernel_engine_order` is `["tc"]`
+- Add `XDP` explicitly, and only after it has been verified on the target topology
 
-典型 VM 宿主机拓扑：
+A typical topology of a VM host:
 
 ```text
-公网
+Internet
   |
   | 203.0.113.10
   |
-宿主机
-  ├─ eth0              上联/公网接口
-  └─ vmbr0             下联/VM bridge，198.51.100.1/24
+Host
+  ├─ eth0              uplink / public interface
+  └─ vmbr0             downlink / VM bridge, 198.51.100.1/24
        ├─ VM-A         198.51.100.10
        └─ VM-B         198.51.100.20
 ```
 
-典型规则：
+A typical rule:
 
 ```text
 in_interface  = eth0
@@ -177,7 +179,7 @@ out_port      = 22
 protocol      = tcp
 ```
 
-典型 Egress NAT：
+A typical egress NAT:
 
 ```text
 parent_interface = vmbr0
@@ -188,341 +190,341 @@ protocol         = tcp+udp+icmp
 nat_type         = symmetric
 ```
 
-## 本地开发启动
+## Local development
 
-本地运行：
+Run it locally:
 
 ```bash
 cp config.example.json config.json
 ```
 
-PowerShell：
+PowerShell:
 
 ```powershell
 Copy-Item config.example.json config.json
 ```
 
-修改 `config.json`：
+Edit `config.json`:
 
-- `web_token` 必须填写真实随机值
-- 不能继续使用 `change-me-to-a-secure-token`
-- 不想在配置里留明文时，改用 `web_token_sha256`（见下文“令牌只保存 SHA-256”）
+- `web_token` must be a real random value
+- `change-me-to-a-secure-token` cannot be kept
+- To keep no plain text in the configuration, use `web_token_sha256` instead (see "Keeping only the SHA-256 of tokens" below)
 
-启动（先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
+Start it (run `sh scripts/build-all-ebpf.sh` first to build the eBPF objects to embed and the plugin worker for this host):
 
 ```bash
 cargo run --release -p veer
 ```
 
-访问：
+Open:
 
 ```text
 http://127.0.0.1:8080
 ```
 
-API 认证：
+API authentication:
 
 ```text
 Authorization: Bearer <web_token>
 ```
 
-网页登录用 `web_token`（访问令牌），或在 `web_auth_realms` 加入 `system` 后用本机管理员账户（见下文“网页登录”）。
+Sign in on the web page with `web_token` (the access token), or with an administrator account of the host after adding `system` to `web_auth_realms` (see "Web sign-in" below).
 
-## 配置
+## Configuration
 
-完整示例见 [config.example.json](../config.example.json)。使用指南不再复制整份 JSON，避免示例配置和实际默认值漂移。
+The complete example is in [config.example.json](../config.example.json). This guide no longer repeats the whole JSON, so that the example and the actual defaults cannot drift apart.
 
-改完配置可以先检查再重启：`veer config check`（或 `--config FILE`）按 daemon 的方式读取配置，不改动文件，也不影响正在运行的服务。daemon 无法用它启动时报错退出；能启动但有不起作用的内容时逐条列出：拼错的配置项（会提示最接近的名字）、不存在的引擎名、超出范围而被替换的数值。daemon 启动时也会把这些写进日志（`config: …`）。以前版本留下、现在已无作用的配置项（如 `plugins_isolation`）只在检查命令里列出，可以删除；重新部署时脚本会自动去掉它。
+You can check a changed configuration before restarting: `veer config check` (or `--config FILE`) reads it the way the daemon does, without changing the file or the running service. If the daemon could not start with it, the command ends with an error. If it could start but something in it has no effect, each such item is listed: a misspelled setting (with the closest known name), an engine name that does not exist, a number out of range that is replaced. The daemon also writes these to its log at start (`config: …`). Settings left by earlier versions that no longer do anything (such as `plugins_isolation`) are listed only by the check command; they can be deleted, and the script drops them on the next deployment.
 
-关键字段：
+Main settings:
 
-- `web_bind`：Web UI / API 监听地址，默认 `127.0.0.1`
-- `web_ui_enabled`：是否启用静态 Web UI；关闭后仍保留 `/api/*`、`/metrics`、`/debug/pprof/`、`/healthz`、`/readyz`
-- `web_port`：监听端口
-- `web_token`：API 的 Bearer Token，也是网页登录的访问令牌
-- `web_token_sha256`：代替 `web_token`，只保存令牌的 SHA-256（64 位十六进制）；与 `web_token` 二选一，见下文“令牌只保存 SHA-256”
-- `web_auth_realms`：网页登录方式，`system`（宿主机账户）和 / 或 `token`（访问令牌）；没有这一项时只有 `token`。`deploy.sh` 新安装写为 `["system", "token"]`，见下文“网页登录”
-- `web_session_idle_minutes` / `web_session_max_hours`：网页会话的空闲超时（默认 30 分钟，1–1440）和最长有效期（默认 12 小时，1–720）
-- `web_admin_groups`：除 uid 0 外允许用系统账户登录的组，默认 `["sudo", "wheel"]`；`[]` 表示只允许 uid 0
-- `web_root_login`：是否允许 uid 0 账户直接登录，默认 `true`
-- `web_trusted_proxies`：可信反向代理的地址或网段（如 `["127.0.0.1", "10.0.0.0/24"]`）。只有来自这些地址的请求，才采信 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`
-- `default_engine`：`auto`、`userspace`、`kernel`
-- `kernel_engine_order`：Linux 内核引擎尝试顺序；省略时默认 `["tc"]`
-- `max_workers`：用户态转发进程数，`0`（默认）按 CPU 核数，最少 3 个；规则和端口范围各占其中一部分，只有实际需要用户态转发的规则才会启动进程
-- `drain_timeout_hours`：配置变化后，旧的用户态转发进程为已有连接继续保留的最长时间，默认 24 小时；连接都结束后提前退出
-- `managed_network_auto_repair`：托管网络链路变化后的自动修复
-- `plugins_enabled`：是否扫描并运行外部插件；默认关闭，必须手动设为 `true` 才会启动外部插件控制面；内置 `veer_core` 始终可见
-- `plugins_dataplane_enabled`：是否允许外部插件进入数据面；默认关闭。开启后可使用按 priority 围绕 `Veer Core` 排序的 forward/reply TC 链、XDP Dispatcher 和原生 Netfilter Hook
-- `plugins_min_sandbox_level`：插件托管进程（`process.start`）的资源限制要求，允许 `none`、`minimal`、`partial`、`full`；默认 `full`，无法建立 cgroup 限制时拒绝启动进程
-- `plugins_remote_install_enabled`：是否开放远程插件安装、更新、回滚、卸载、仓库/信任管理和代码重载；默认关闭，WebUI 同步隐藏入口。关闭时可向本地受信任插件授予 `exec` 权限；开启后禁止 exec。只能在本机修改配置并重启生效，插件页面和资源/动作访问不受该开关影响
-- `plugins_require_signed_packages`：是否要求插件包带可独立验证的 Ed25519 签名；默认开启。首次出现的发布者可直接在安装审核中确认，无需预先维护信任列表；开发环境可显式关闭后审批未签名包
-- `plugin_admin_token`：插件安装、信任、启停和热加载使用的独立高权限令牌；留空时相关写 API 禁用，非空时必须不同于 `web_token`
-- `plugin_admin_token_sha256`：代替 `plugin_admin_token`，只保存它的 SHA-256；与 `plugin_admin_token` 二选一
-- `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`：插件安装数、暂存数和插件持久状态总量上限；`plugins_repository_refresh_minutes` 控制同时启用插件和远程安装后 TUF 元数据的后台刷新周期
-- `plugins_enabled=true` 时，`lab` / `preview` / `stable` 插件可执行控制脚本；进入外部数据面（TC/XDP/Netfilter）仍需同时开启 `plugins_dataplane_enabled`；`deprecated` 插件始终禁用
-- `plugins_dir`：运行时插件目录，默认 `plugins`
-- `kernel_rules_map_limit`：内核规则 map 容量，`0` 表示自适应
-- `kernel_flows_map_limit`：内核 flow map 容量，`0` 表示自适应
-- `kernel_tcp_established_idle_timeout_seconds`：内核已建立 TCP flow 的空闲超时；`0` 表示按 IPv4/IPv6 flow map 的最高利用率自动选择，正数表示固定秒数。auto 在利用率达到 50% / 70% / 85% 时依次采用 6 小时 / 1 小时 / 10 分钟，低负载采用 24 小时；回落阈值分别为 45% / 65% / 80%，避免临界点抖动
-- `kernel_nat_ports_map_limit`：内核 NAT 端口 map 容量，`0` 表示自适应：取 flow map 容量的一半。每个 NAT 映射都属于一条在 flow map 里占两项（去程、回程）的连接，一半容量就装得下 flow map 能容纳的全部连接，flow map 总是先满
-- `kernel_nat_port_min` / `kernel_nat_port_max`：内核 Full NAT / Egress NAT 的端口池，默认 20000–65535。NAT 地址就是宿主自己的地址，宿主连接用的临时端口（`net.ipv4.ip_local_port_range`，Linux 默认 32768–60999）若也被 NAT 占用，回包会被当作 NAT 回程转给内网主机（Full Cone 的回程不看对端），宿主那条连接只能超时。所以内核 NAT 启动时从端口池里去掉宿主的临时端口范围，取剩下较大的一段，默认配置下实际使用 20000–32767；运行时视图 TC/XDP 引擎的 `nat_port_min` / `nat_port_max` 显示实际范围。端口池整个落在临时端口范围内时按配置使用并记录警告。临时端口范围只在启动时读取，修改后重启 Veer 生效；需要更多 NAT 端口时可以调小宿主的临时端口范围，或把端口池配置到它之外
-  - 端口按对端共享：对称型 Egress NAT 和非透明（Full NAT）端口转发像 Linux nf_nat 一样按五元组占用 NAT 端口，同一个端口同时服务去往不同对端的映射（Egress NAT 的对端是目的地址和端口，端口转发的对端是后端）。端口池大小因此是每个 NAT 地址、每种协议下“到同一个对端”优先使用的端口数，默认配置下是 12768 个，不是所有映射合计的上限
-  - 到同一个对端的端口池用完后，这两种 NAT 的 IPv4 TCP 和 UDP 连接像 Linux nf_nat 一样改用端口池以外的端口：先沿用客户端自己的源端口，条件是它不低于 1024、宿主上也没有会收到这个对端发往该端口的报文的 socket（连接、监听或绑定了该端口的 UDP socket）；不行（比如源端口本身就在端口池里、已被占用）就在端口池上方或下方不低于 1024 的端口里（取端口多的一侧，默认是 32768–65535），从这条连接的哈希选定的位置起顺序找 16 个（XDP 引擎 8 个），用第一个空闲且宿主 socket 没占用的；都不行才丢弃这条连接。所以到同一对端的并发连接不再止于端口池大小，单条端口转发规则（只有一个后端）也是如此。代价是这些端口多半落在宿主的临时端口范围里：映射存在期间，宿主自己恰好用同一个端口连同一个对端的连接，或者绑定在出口网卡上（`SO_BINDTODEVICE`，查找时看不到）的 socket，回包会被这条映射收走。这只在端口池用完时才会发生；Full Cone 不这样做
-  - Full Cone 映射对所有对端开放，仍然独占端口：有共享映射的端口不会分给 Full Cone。端口上最后一条共享映射结束后，维护任务先把端口标为回收中，下一轮仍无映射才删除记录，之后端口才能分给 Full Cone
-  - `kernel_nat_ports_map_limit` 同时决定端口记录表和共享映射表的容量，共享映射每条连接占一项；运行时视图的 `nat_map_entries` 统计映射数（独占端口加共享映射），见 API 文档
-  - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
-- `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取
-- `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
-- `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
-- `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.md)。启动时读取，改动后重启（热重启即可）生效
-- `web_tls`：管理面使用 HTTPS，`deploy.sh` 新安装写为 `true`；配置里没有这一项时按 `false` 处理，所以升级前的配置继续用明文 HTTP。`web_tls_cert_file` / `web_tls_key_file`：自备证书和私钥（PEM，相对路径相对安装目录），两项须同时设置；不设时使用自签证书。见下文“管理面 HTTPS”
-- `experimental_features`：实验特性开关，默认都应保持关闭，按需验证后再开
+- `web_bind`: the address the Web UI and API listen on, `127.0.0.1` by default
+- `web_ui_enabled`: whether the static Web UI is served; when off, `/api/*`, `/metrics`, `/debug/pprof/`, `/healthz` and `/readyz` remain
+- `web_port`: the port to listen on
+- `web_token`: the Bearer token of the API, and the access token for signing in on the web page
+- `web_token_sha256`: instead of `web_token`, keeps only the token's SHA-256 (64 hexadecimal digits); use either this or `web_token`, see "Keeping only the SHA-256 of tokens" below
+- `web_auth_realms`: the ways to sign in on the web page, `system` (accounts of the host) and/or `token` (the access token); without this setting only `token`. `deploy.sh` writes `["system", "token"]` in new installations, see "Web sign-in" below
+- `web_session_idle_minutes` / `web_session_max_hours`: the idle timeout of a web session (30 minutes by default, 1–1440) and its longest life (12 hours by default, 1–720)
+- `web_admin_groups`: the groups whose members may sign in with a system account besides uid 0, `["sudo", "wheel"]` by default; `[]` allows uid 0 only
+- `web_root_login`: whether uid 0 accounts may sign in directly, `true` by default
+- `web_trusted_proxies`: addresses or networks of trusted reverse proxies (such as `["127.0.0.1", "10.0.0.0/24"]`). `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are believed only in requests from these addresses
+- `default_engine`: `auto`, `userspace`, `kernel`
+- `kernel_engine_order`: the order in which the Linux kernel engines are tried; `["tc"]` when left out
+- `max_workers`: the number of userspace forwarding processes; `0` (the default) uses the number of CPU cores, at least 3. Rules and port ranges each get a share, and a process is started only for rules that really need userspace forwarding
+- `drain_timeout_hours`: how long at most an old userspace forwarding process is kept for its existing connections after a configuration change, 24 hours by default; it exits earlier once they have all ended
+- `managed_network_auto_repair`: automatic repair of managed networks after a link change
+- `plugins_enabled`: whether external plugins are scanned and run; off by default, and the control planes of external plugins start only after it is set to `true` by hand. The built-in `veer_core` is always visible
+- `plugins_dataplane_enabled`: whether external plugins may enter the dataplane; off by default. When on, forward/reply TC chains ordered by priority around `Veer Core`, the XDP dispatcher and native Netfilter hooks are available
+- `plugins_min_sandbox_level`: the resource limits required for the processes plugins run (`process.start`): `none`, `minimal`, `partial` or `full`; `full` by default, which refuses to start a process when no cgroup limits can be set up
+- `plugins_remote_install_enabled`: whether plugins can be installed, updated, rolled back and removed remotely, repositories and trust managed, and code reloaded; off by default, with the entries hidden in the WebUI. While it is off, a locally trusted plugin may be granted the `exec` permission; when it is on, exec is forbidden. It can be changed only in the configuration on the host, followed by a restart; plugin pages and access to resources and actions are not affected
+- `plugins_require_signed_packages`: whether plugin packages need an Ed25519 signature that can be verified on its own; on by default. A publisher seen for the first time can be confirmed in the installation review, so no trust list has to be kept beforehand; in a development environment it can be turned off, after which unsigned packages can be approved
+- `plugin_admin_token`: a separate, highly privileged token for installing, trusting, enabling, disabling and hot-loading plugins; while it is empty the write APIs for this are disabled, and otherwise it must differ from `web_token`
+- `plugin_admin_token_sha256`: instead of `plugin_admin_token`, keeps only its SHA-256; use either this or `plugin_admin_token`
+- `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`: the limits on installed plugins, staged plugins and the total persistent state of plugins; `plugins_repository_refresh_minutes` sets how often the TUF metadata is refreshed in the background when both plugins and remote installation are enabled
+- With `plugins_enabled=true`, `lab` / `preview` / `stable` plugins can run their control scripts; entering the external dataplane (TC/XDP/Netfilter) also needs `plugins_dataplane_enabled`; `deprecated` plugins are always disabled
+- `plugins_dir`: the runtime plugin directory, `plugins` by default
+- `kernel_rules_map_limit`: the capacity of the kernel rule map, `0` means adaptive
+- `kernel_flows_map_limit`: the capacity of the kernel flow map, `0` means adaptive
+- `kernel_tcp_established_idle_timeout_seconds`: the idle timeout of established TCP flows in the kernel; `0` chooses it from the highest utilization of the IPv4/IPv6 flow maps, a positive number is a fixed number of seconds. Automatic means 6 hours / 1 hour / 10 minutes at 50% / 70% / 85% utilization and 24 hours at low load; it goes back at 45% / 65% / 80%, so that it does not flap at a threshold
+- `kernel_nat_ports_map_limit`: the capacity of the kernel NAT port map, `0` means adaptive: half of the flow map's capacity. Every NAT mapping belongs to a connection with two entries in the flow map (forward and reply), so half the capacity holds every connection the flow map can take, and the flow map always fills up first
+- `kernel_nat_port_min` / `kernel_nat_port_max`: the port pool of kernel full NAT and egress NAT, 20000–65535 by default. The NAT address is the host's own address. If NAT also used the ephemeral ports of the host's own connections (`net.ipv4.ip_local_port_range`, 32768–60999 by default on Linux), replies would be taken for NAT replies and handed to an internal host (the reply side of full cone does not look at the peer), and the host's connection could only time out. So at start kernel NAT removes the host's ephemeral range from the pool and uses the larger part that is left, 20000–32767 with the defaults; `nat_port_min` / `nat_port_max` of the TC/XDP engines in the runtime view show the actual range. A pool that lies entirely inside the ephemeral range is used as configured, with a warning in the log. The ephemeral range is read only at start, so restart Veer after changing it. If you need more NAT ports, shrink the host's ephemeral range or configure a pool outside it
+  - Ports are shared by peer: symmetric egress NAT and port forwards that are not transparent (full NAT) occupy NAT ports by five-tuple, like Linux nf_nat, so one port serves mappings to different peers at the same time (for egress NAT the peer is the destination address and port, for a port forward it is the backend). The size of the pool is therefore the number of ports used first for "one and the same peer" per NAT address and protocol, 12768 with the defaults, and not a limit on all mappings together
+  - When the pool is used up for one peer, IPv4 TCP and UDP connections of these two kinds of NAT use ports outside the pool, like Linux nf_nat. First the client's own source port is kept, provided that it is not below 1024 and that the host has no socket that would receive packets from this peer to that port (a connection, a listener or a UDP socket bound to the port). If that is not possible (for example because the source port is itself in the pool and taken), 16 ports (8 in the XDP engine) not below 1024 above or below the pool (the side with more ports, 32768–65535 by default) are tried in order, from a position chosen by the connection's hash, and the first one that is free and not used by a host socket is taken. Only when all of this fails is the connection dropped. So concurrent connections to one peer no longer stop at the size of the pool, and the same is true for a single port forward rule (which has only one backend). The price is that most of these ports lie in the host's ephemeral range: while such a mapping exists, replies to a connection of the host itself that happens to use the same port to the same peer, or to a socket bound to the exit interface (`SO_BINDTODEVICE`, invisible to the lookup), are taken by the mapping. This happens only once the pool is used up; full cone does not do it
+  - A full cone mapping is open to every peer and still owns its port alone: a port with shared mappings is never given to full cone. When the last shared mapping on a port has ended, the maintenance task first marks the port as being reclaimed and deletes the record only if the next round still finds no mapping; after that the port can go to full cone
+  - `kernel_nat_ports_map_limit` sets the capacity of both the port record table and the shared mapping table; a shared mapping takes one entry per connection. `nat_map_entries` in the runtime view counts the mappings (ports owned alone plus shared mappings), see the API document
+  - When downgrading to an old version that does not know shared ports (a hot restart back to it), the old version's orphan cleanup deletes the records of shared ports and may then give a port that still has shared mappings to full cone. Until those shared connections have ended, replies to a full cone mapping that talks to the same peer may be handed to a shared connection. Established connections themselves are not affected
+- `kernel_ipv6_maps`: whether the kernel's IPv6 rule, flow and NAT maps (`rules_v6`, `flows_v6`, `nat_ports_v6`, `nat_peers_v6`) are created at full capacity from the start, `false` by default (on demand). When off, the TC and XDP engines each create these maps as one-entry placeholders while there are no IPv6 rules, which saves memory, and the periodic maintenance walks only the IPv4 maps. When the first IPv6 rule arrives the engine is rebuilt once with IPv6 maps of the normal capacity, without restarting the daemon, and established IPv4 connections are kept (see [KERNEL.md](KERNEL.md#ipv6-maps-on-demand) for the process). With `true` the IPv6 maps always have the full capacity (the old behaviour). Read at start
+- `kernel_tc_flow_cache`: the TC flow cache, on by default; `false` can make sense when almost all traffic is short connections, see the trade-offs in the Dataplane section below
+- `xdp_generic`: allows XDP programs (the XDP forwarding engine and XDP plugins) to attach in generic mode when the network driver has no native XDP, on by default; `false` allows native mode only. The entry of the same name in an old configuration's `experimental_features` no longer has any effect, and the deployment script deletes it
+- `device_table`: the device table, off by default. When on, the TC dataplane counts, limits and blocks traffic per LAN device (MAC address); the API is in [API.md](API.md#11-device-table), the design in [DEVICES.md](DEVICES.md). Read at start, so a change needs a restart (a hot restart is enough)
+- `web_tls`: HTTPS for the management interface; `deploy.sh` writes `true` in new installations. Without the setting it counts as `false`, so configurations from before an upgrade go on with plain HTTP. `web_tls_cert_file` / `web_tls_key_file`: your own certificate and private key (PEM, relative paths start at the installation directory); set both or neither, and without them a self-signed certificate is used. See "HTTPS for the management interface" below
+- `experimental_features`: switches for experimental features; keep them all off by default and turn one on only after verifying it
 
-## 管理面 HTTPS
+## HTTPS for the management interface
 
-`web_tls` 为 `true` 时，管理面端口同时接受 HTTPS 和明文 HTTP，按连接的第一个字节区分：
+With `web_tls` set to `true`, the management port accepts both HTTPS and plain HTTP and tells them apart by the first byte of the connection:
 
-- HTTPS 对所有客户端开放，支持 HTTP/2，最低 TLS 1.2。
-- 明文 HTTP 只服务本机发起的连接（回环地址，或来源就是本机自己的地址），所以 `deploy.sh` 的 `/readyz` 探针、本机 WHMCS、本机反向代理都不用改。
-- 本机上的中转会让远程客户端看起来像本机，所以以下本机请求也按远程处理（不带令牌的 `/healthz`、`/readyz` 除外）：
-  - 带转发头（`Forwarded`、`X-Forwarded-*`、`X-Real-IP`）的请求，除非转发方声明客户端用的是 HTTPS（`X-Forwarded-Proto: https` 或 `Forwarded` 里的 `proto=https`）。在本机终止 TLS 的反向代理照常可用；Veer 站点的 HTTP 路由转来的明文请求不予服务。
-  - Veer 自己有启用的 TCP 规则或端口段转发到管理面端口（目标是本机地址）时的所有本机明文请求：转发只搬运字节，管理面分不出哪个连接来自远程。这时本机客户端也要改用 `https://`，日志会写明是哪条规则。
-- 远程的明文请求：GET/HEAD 用 308 跳到 https，其他请求返回 400，不在网络上明文接收令牌。跳转目标只用证书覆盖的 Host；Host 不在证书里时跳到客户端实际连接的地址，那是回环地址时不跳转，直接返回 400。
+- HTTPS is open to every client, with HTTP/2 and TLS 1.2 as the minimum.
+- Plain HTTP serves only connections made by the host itself (loopback addresses, or a source that is one of the host's own addresses), so the `/readyz` probe of `deploy.sh`, a WHMCS on the host and a reverse proxy on the host need no change.
+- A relay on the host makes remote clients look local, so these local requests are treated as remote too (except `/healthz` and `/readyz` without a token):
+  - Requests with forwarding headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`), unless the forwarder declares that the client used HTTPS (`X-Forwarded-Proto: https`, or `proto=https` in `Forwarded`). A reverse proxy on the host that terminates TLS works as usual; plain requests that come through the HTTP route of a Veer site are not served.
+  - Every plain request from the host while Veer itself has an enabled TCP rule or port range that forwards to the management port (with a local address as its target): forwarding only moves bytes, so the management interface cannot tell which connection comes from outside. Local clients must then use `https://` as well; the log names the rule.
+- Remote plain requests: GET/HEAD are redirected to https with 308, everything else gets 400, so that no token is accepted in plain text over the network. The redirect uses a Host only if the certificate covers it; otherwise it goes to the address the client actually connected to, and if that is a loopback address there is no redirect but a 400.
 
-没有配置 `web_tls_cert_file` 时，Veer 第一次启动在安装目录的 `tls/` 下生成自签证书（ECDSA P-384，SHA-384 签名，有效期 10 年，私钥 0600），包含 localhost、回环地址、主机名、`web_bind` 和当时各网卡的地址。证书生成后保持不变，重启和升级后指纹不变，客户端可以固定它；只在过期、文件损坏或执行 `veer tls regenerate` 时重新生成，指纹随之改变。浏览器首次访问会提示证书不受信任，请与 `veer tls fingerprint` 输出的 SHA-256 指纹（部署结束时也会打印）核对后继续。WHMCS 等远程 API 客户端改用 `https://` 地址；使用自签证书时需开启其跳过证书校验选项，或把证书导入客户端的信任库。
+Without `web_tls_cert_file`, Veer makes a self-signed certificate in `tls/` of the installation directory at its first start (ECDSA P-384, SHA-384 signature, valid for 10 years, private key 0600). It covers localhost, the loopback addresses, the host name, `web_bind` and the addresses of the interfaces at that time. The certificate then stays the same, and so does its fingerprint across restarts and upgrades, so clients can pin it. It is made again, with a new fingerprint, only when it has expired, the file is damaged or `veer tls regenerate` is run. Browsers warn about the untrusted certificate on the first visit; compare it with the SHA-256 fingerprint from `veer tls fingerprint` (also printed at the end of the deployment) before going on. Remote API clients such as WHMCS use the `https://` address; with a self-signed certificate, turn on their option to skip certificate verification or import the certificate into their trust store.
 
-2026 年 12 月之前生成的自签证书是 ECDSA P-256。升级不会替换它（替换会改变指纹），启动日志会提示；要换成 P-384，执行 `veer tls regenerate` 后重启服务，再在浏览器和客户端里接受或固定新指纹。背景：2026 年 12 月 NSA 建议的曲线只保留 P-384 和 P-521，Chrome 从 2027-03-15 起不再信任使用 P-256 的 CA 密钥，并建议服务器也把自己的密钥换掉。新证书可以在旧版本（包括 v0.4.2）上照常使用。
+Self-signed certificates made before December 2026 are ECDSA P-256. An upgrade does not replace them (that would change the fingerprint), but the start-up log mentions it. To change to P-384, run `veer tls regenerate`, restart the service, and accept or pin the new fingerprint in browsers and clients. Background: in December 2026 the NSA reduced its recommended curves to P-384 and P-521, and from 2027-03-15 Chrome no longer trusts CA keys on P-256 and recommends that servers replace their own keys too. The new certificates work with older versions as well (including v0.4.2).
 
-管理面的 TLS 密钥交换只提供 X25519MLKEM768（X25519 与 ML-KEM-768 的混合方案，可抵御“先录下流量、日后再解密”）和 P-384。主流浏览器、Go 1.24 及以上、OpenSSL 3.5 及以上会用混合方案；其他客户端只要支持 P-384 即可连接（TLS 1.3 下多一次往返）。只支持 X25519 或 P-256 的客户端无法连接。
+The TLS key exchange of the management interface offers only X25519MLKEM768 (a hybrid of X25519 and ML-KEM-768 that resists "record now, decrypt later") and P-384. Major browsers, Go 1.24 and later and OpenSSL 3.5 and later use the hybrid; any other client can connect if it supports P-384 (with one more round trip under TLS 1.3). Clients that support only X25519 or P-256 cannot connect.
 
-自备证书（例如 ACME 签发）时设置 `web_tls_cert_file` 和 `web_tls_key_file`；文件更新后约 30 秒内自动换用新证书，不用重启。证书链里有 ECDSA P-256 密钥时，启动和换证书时日志会提示：签发它的 CA 用 P-256 密钥时，Chrome 从 2027-03-15 起会拦截，请换用 P-384 或 RSA 密钥的 CA（例如 Let's Encrypt 的 ECDSA 中间证书是 P-384）。`veer tls regenerate` 只用于自签证书，执行后需重启服务。
+For your own certificate (issued through ACME, for example) set `web_tls_cert_file` and `web_tls_key_file`. After the files change, the new certificate is used within about 30 seconds without a restart. When the chain contains an ECDSA P-256 key, the log says so at start and when the certificate changes: if the issuing CA uses a P-256 key, Chrome will block it from 2027-03-15, so use a CA with a P-384 or RSA key (Let's Encrypt's ECDSA intermediates, for example, are P-384). `veer tls regenerate` is only for self-signed certificates and needs a restart of the service afterwards.
 
-## 网页登录
+## Web sign-in
 
-WebUI 有两种登录方式，由 `web_auth_realms` 决定：
+The WebUI has two ways to sign in, chosen by `web_auth_realms`:
 
-- **系统账户**（`system`）：用宿主机的账户和密码登录，类似 PVE 的 `root@pam`，登录后身份显示为 `root@system`、`alice@system`。
-- **访问令牌**（`token`）：输入访问令牌（`web_token`，或 `web_token_sha256` 对应的那个令牌），身份显示为 `token`。
+- **System account** (`system`): the account and password of the host, similar to `root@pam` in PVE; after signing in the identity is shown as `root@system` or `alice@system`.
+- **Access token** (`token`): enter the access token (`web_token`, or the token that belongs to `web_token_sha256`); the identity is shown as `token`.
 
-`deploy.sh` 新安装写入 `["system", "token"]`；升级已有安装时，没有这一项的配置写成 `["token"]`，行为和以前一样。用 `WEB_AUTH_REALMS=system,token` 重新部署，或改配置后重启，即可开启系统账户登录。脚本和集成用 `Authorization: Bearer <web_token>` 调 API，不受登录方式影响。
+`deploy.sh` writes `["system", "token"]` in new installations; when upgrading an installation without this setting it writes `["token"]`, which behaves as before. To turn system accounts on, redeploy with `WEB_AUTH_REALMS=system,token`, or change the configuration and restart. Scripts and integrations call the API with `Authorization: Bearer <web_token>` and are not affected by the sign-in methods.
 
-**系统账户**
+**System accounts**
 
-- **谁能登录：** uid 0 的账户，以及 `web_admin_groups`（默认 `sudo`、`wheel`）的成员。组成员按 `/etc/group` 的成员列表和账户的主组判断，不解析 sudoers。`web_root_login: false` 时禁止 uid 0 账户直接登录，管理员用自己的账户登录。
-- **连接要求：** 只在 HTTPS（`web_tls`）或本机回环连接上接受系统账户密码。前面有反向代理时，把代理地址写进 `web_trusted_proxies`，代理用 `X-Forwarded-Proto: https` 声明客户端用的是 HTTPS，`X-Forwarded-For` 给出客户端地址；不在列表里的来源发来的这些头一律忽略。代理到 Veer 这一段由部署者保护：放在同一台主机或受信网络里；开着 `web_tls` 时远程代理必须用 HTTPS 连 Veer。本机上的代理不在列表里时，带转发头的回环请求不算本机访问；Veer 自己有规则把管理面端口转发出去时，本机明文连接也不算。条件不满足时登录页把“系统账户”置灰并说明原因。
-- **同机反向代理：** 和 Veer 在同一台主机上的反向代理必须二选一：
-  - 写进 `web_trusted_proxies`，并发送 `X-Forwarded-For` 和 `X-Forwarded-Proto`；
-  - 只对客户端提供 HTTPS，自己终止 TLS。
+- **Who can sign in:** accounts with uid 0 and members of `web_admin_groups` (`sudo` and `wheel` by default). Membership is decided by the member lists in `/etc/group` and by the account's primary group; sudoers is not parsed. `web_root_login: false` forbids uid 0 accounts to sign in directly, so administrators use their own accounts.
+- **Connection:** a system account's password is accepted only over HTTPS (`web_tls`) or on a loopback connection of the host. With a reverse proxy in front, put its address into `web_trusted_proxies`; the proxy declares with `X-Forwarded-Proto: https` that the client used HTTPS, and gives the client's address in `X-Forwarded-For`. These headers are ignored from any source that is not on the list. Protecting the part between the proxy and Veer is up to whoever deploys it: keep both on one host or in a trusted network, and with `web_tls` on a remote proxy must connect to Veer over HTTPS. When a proxy on the host is not on the list, loopback requests with forwarding headers do not count as local; neither do local plain connections while one of Veer's own rules forwards the management port to the outside. When the conditions are not met, the sign-in page greys out "System account" and says why.
+- **Reverse proxy on the same host:** a reverse proxy on the same host as Veer must do one of the following:
+  - be listed in `web_trusted_proxies` and send `X-Forwarded-For` and `X-Forwarded-Proto`;
+  - offer only HTTPS to clients and terminate TLS itself.
 
-  对外用明文 HTTP、又不发转发头的本机代理（例如 nginx 默认不加 `X-Forwarded-For`），会让远程客户端在 Veer 看来是本机回环连接，系统账户密码就会经明文网络传输。Veer 无法分辨这种情况，只能由部署者避免。
-- **校验方式：** 发布版是静态二进制，不链接 libpam。守护进程以 root 运行，直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group`，用纯 Rust 实现校验 yescrypt（`$y$`，Debian 12 / PVE 8 / Ubuntu 22.04 起的默认）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`，OpenWrt 常见）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）。因此：
-  - 只有 `/etc/shadow` 里的本地账户能登录；LDAP、SSSD、NIS 等账户不能登录。
-  - PAM 里配置的策略不生效，包括 pam_faillock、pam_access、二次验证模块和密码复杂度要求。
-  - 锁定的账户（`passwd -l`，哈希以 `!` 或 `*` 开头）、没有密码的账户（OpenWrt 默认的 root 就是这样）、按 shadow 字段已过期的账户（`chage -E`）和已过期或必须先修改的密码（`passwd -e`）都会被拒绝。网页不提供改密码；需要时在主机上用 `passwd` 修改。
-- **RHEL 系：** `/etc/shadow` 权限为 `0000`，root 也需要 `CAP_DAC_READ_SEARCH` 才能读取。`deploy.sh` 检测到这种情况会给服务加上这项能力；它在服务冷重启后生效。读不到账户文件时，日志和登录页会说明。
-- **登录失败：** 无论是密码错、账户不存在、不是管理员还是账户被锁，浏览器看到的都是同一句“用户名或密码错误”，原因只写进 Veer 日志（`journalctl -u veer`）。
+  A local proxy that offers plain HTTP to the outside and sends no forwarding headers (nginx, for example, does not add `X-Forwarded-For` by default) makes remote clients look like loopback connections to Veer, and system account passwords then cross the network in plain text. Veer cannot detect this; only the deployment can avoid it.
+- **How passwords are checked:** the release is a static binary and does not link libpam. The daemon runs as root, reads `/etc/passwd`, `/etc/shadow` and `/etc/group` directly, and checks yescrypt (`$y$`, the default from Debian 12 / PVE 8 / Ubuntu 22.04 on), sha512-crypt (`$6$`), sha256-crypt (`$5$`), md5-crypt (`$1$`, common on OpenWrt) and bcrypt (`$2a$`, `$2b$`, `$2y$`) with a pure Rust implementation. Therefore:
+  - Only local accounts in `/etc/shadow` can sign in; LDAP, SSSD and NIS accounts cannot.
+  - Policies configured in PAM do not apply, including pam_faillock, pam_access, second-factor modules and password complexity rules.
+  - Locked accounts (`passwd -l`, a hash that starts with `!` or `*`), accounts without a password (OpenWrt's root is one by default), accounts expired according to shadow (`chage -E`) and passwords that have expired or must be changed first (`passwd -e`) are all refused. The web page cannot change passwords; use `passwd` on the host.
+- **RHEL family:** `/etc/shadow` has mode `0000`, and even root needs `CAP_DAC_READ_SEARCH` to read it. `deploy.sh` detects this and adds the capability to the service; it takes effect after a cold restart of the service. When the account files cannot be read, the log and the sign-in page say so.
+- **Failed sign-ins:** whether the password is wrong, the account does not exist, is not an administrator or is locked, the browser always shows the same "wrong username or password"; the reason is written only to the Veer log (`journalctl -u veer`).
 
-**会话**
+**Sessions**
 
-登录成功后服务端下发会话 Cookie（HttpOnly、SameSite=Strict，HTTPS 下带 Secure），浏览器不再保存令牌；以前保存在浏览器里的 `web_token` 会在打开面板时自动换成会话并删除。
+After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, and Secure over HTTPS), and the browser no longer stores the token. A `web_token` stored in the browser by earlier versions is exchanged for a session and deleted when the panel is opened.
 
-- **有效期：** 空闲 `web_session_idle_minutes`（默认 30）分钟没有操作，或登录满 `web_session_max_hours`（默认 12）小时，会话结束。面板的自动刷新不算操作。
-- **重启：** 会话用安装目录下 `auth/session.key` 签名，重启和热重启后仍然有效。删除这个文件再重启，所有会话立即失效。
-- **失效条件：** 登出会撤销会话；系统账户改了密码、被锁定、过期或移出管理组，访问令牌会话在 `web_token` 轮换后，都会立即失效。
-- **写操作：** 带 Cookie 的写请求要带登录时下发的 CSRF 令牌，并校验 `Origin`，详见 [API.md](API.md#网页登录与会话)。
+- **Life time:** a session ends after `web_session_idle_minutes` (30 by default) minutes without activity, or `web_session_max_hours` (12 by default) hours after signing in. The panel's automatic refresh does not count as activity.
+- **Restarts:** sessions are signed with `auth/session.key` in the installation directory and stay valid across restarts and hot restarts. Deleting this file and restarting ends all sessions at once.
+- **Invalidation:** signing out revokes the session. It also ends at once when a system account's password changes or the account is locked, expires or leaves the administrator groups, and, for access token sessions, when `web_token` is rotated.
+- **Writes:** write requests with the cookie must carry the CSRF token given at sign-in, and their `Origin` is checked; see [API.md](API.md#web-sign-in-and-sessions).
 
-**令牌只保存 SHA-256**
+**Keeping only the SHA-256 of tokens**
 
-`config.json` 可以不存令牌本身，只存它的 SHA-256（64 位十六进制）：`web_token_sha256` 代替 `web_token`，`plugin_admin_token_sha256` 代替 `plugin_admin_token`，每个令牌二选一。客户端、WHMCS 和网页登录照样使用令牌本身，服务端对收到的令牌算 SHA-256 后比较；配置里的哈希值不能当令牌用。部署脚本生成的令牌是 32 位随机字母数字，SHA-256 足以防止从哈希反推；自己指定的令牌要足够长且随机，否则配置泄露后可以被离线穷举。
+`config.json` can do without the tokens themselves and keep only their SHA-256 (64 hexadecimal digits): `web_token_sha256` instead of `web_token`, and `plugin_admin_token_sha256` instead of `plugin_admin_token`, one of the two for each token. Clients, WHMCS and the web sign-in still use the token itself; the server computes the SHA-256 of what it receives and compares. The hash in the configuration cannot be used as a token. The tokens made by the deployment script are 32 random letters and digits, for which SHA-256 is enough to prevent recovery from the hash. A token you choose yourself must be long and random enough, or it can be found by offline guessing once the configuration leaks.
 
-- **新安装：** `deploy.sh` 只写 SHA-256，令牌在部署结束时于终端显示一次。
-- **已有安装：** 升级保持原来的写法，不会自动转换。需要时在主机上执行 `veer token hash`：把配置里的明文令牌换成 SHA-256，令牌本身不变，客户端不用改；执行前确认令牌已在别处保存，之后本机不再保留它。
-- **忘记令牌或需要轮换：** `veer token reset --web`（或 `--plugin-admin`，可同时给）生成新的随机令牌，只保存它的 SHA-256，并只打印这一次；用旧令牌的客户端要换成新的。
-- 两个命令默认修改 `veer` 所在目录的 `config.json`（`--install-dir`、`--config` 可改），只改令牌那一项，其余内容和顺序不变，都在 `systemctl restart veer` 后生效。改写法或换令牌后，用令牌登录的网页会话需要重新登录。
-- 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露令牌。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
-- v0.4.2 及以前的版本不认识这两项，会因 `web_token` 为空拒绝启动。降级前先把 `web_token_sha256`、`plugin_admin_token_sha256` 改回 `web_token`、`plugin_admin_token`，填入令牌本身。
+- **New installations:** `deploy.sh` writes only the SHA-256; the tokens are shown once in the terminal at the end of the deployment.
+- **Existing installations:** an upgrade keeps the way the tokens are written and does not convert them. To convert, run `veer token hash` on the host: it replaces the plain tokens in the configuration with their SHA-256. The tokens stay the same, so clients need no change; make sure they are saved somewhere else first, because the host no longer keeps them afterwards.
+- **A token is lost or should be rotated:** `veer token reset --web` (or `--plugin-admin`, or both) makes a new random token, keeps only its SHA-256 and prints it this one time; clients with the old token must change to the new one.
+- Both commands change the `config.json` in the directory of `veer` by default (`--install-dir` and `--config` select another). They change only the token settings, keep everything else and its order, and take effect after `systemctl restart veer`. After either change, web sessions signed in with the token have to sign in again.
+- This only keeps tokens from leaking when `config.json` alone gets out (a pasted configuration, a screenshot, a configuration backup). In the same directory, `auth/session.key` signs the sessions and `*.veer-secrets.key` encrypts plugin secrets; they must be directly usable and cannot be replaced by hashes, so a backup of the whole installation directory is still sensitive data.
+- v0.4.2 and earlier do not know these two settings and refuse to start because `web_token` is empty. Before downgrading, change `web_token_sha256` and `plugin_admin_token_sha256` back to `web_token` and `plugin_admin_token` with the tokens themselves.
 
-**只读模式：** `veer readonly on` 让面板和经网络的 API 只能读、不能改（写操作返回 `423`，面板左下角显示“只读”），需要修改时 `veer readonly off`，或 `veer readonly off --for 30m` 临时放开、到时自动恢复。主机上的 `veer` 命令不受影响。详见 [API.md](API.md#只读模式)。
+**Read-only mode:** `veer readonly on` lets the panel and the API over the network read but not change anything (writes get `423`, and the panel shows "Read-only" in its lower left corner). To make changes, use `veer readonly off`, or `veer readonly off --for 30m` to open it for a while and have it restored automatically. The `veer` commands on the host are not affected. See [API.md](API.md#read-only-mode).
 
-**本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.md#本机-api-socket-与命令行)。
+**Command line on the host:** the daemon offers `api.sock` in the installation directory, for root only. `veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`, `veer plugin list|enable|disable|action|logs|records`, `veer show ...`, `veer flows evict` and the general `veer api [METHOD] PATH` all work through it and can do most of what the panel can. See [API.md](API.md#local-api-socket-and-command-line).
 
-**限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.md#日志)。
+**Rate limits and logs:** failed web sign-ins and wrong Bearer tokens share one limit per client (10 per minute; per address for IPv4, per /64 prefix for IPv6), counted before the check, so concurrent requests cannot get around it. Successes, failures and sign-outs are logged in a format fail2ban can match (`auth: login failed client=<address> ...`); the log contains no passwords, and spaces, quotes and similar characters in user names are replaced. An example filter is in [API.md](API.md#logs).
 
 ## Dataplane
 
-Veer 有三条主要 dataplane：
+Veer has three main dataplanes:
 
-- `userspace`：兼容面最广，作为最终回退路径；[裁剪过的构建](EDITIONS.md)可以不带它，只由内核转发
-- `tc`：当前推荐的 Linux 内核主线路径
-- `xdp`：路径更短，但对网卡、bridge/veth/tap、attach mode 更敏感
+- `userspace`: works almost everywhere and is the last fallback; [trimmed builds](EDITIONS.md) can leave it out and forward in the kernel only
+- `tc`: the recommended main path in the Linux kernel at present
+- `xdp`: a shorter path, but more sensitive to the network card, to bridge/veth/tap and to the attach mode
 
-引擎选择：
+Choosing the engine:
 
-- `default_engine = userspace`：全部走用户态
-- `default_engine = kernel`：优先内核态，失败后按规则回退
-- `default_engine = auto`：自动选择可用路径
-- Linux 下会按 `kernel_engine_order` 尝试内核引擎
+- `default_engine = userspace`: everything runs in userspace
+- `default_engine = kernel`: the kernel first, with fallback per rule when that fails
+- `default_engine = auto`: choose an available path automatically
+- On Linux the kernel engines are tried in the order of `kernel_engine_order`
 
-内核暂时转发不了的规则和端口范围（例如接口被删掉、后端的地址还没学到）先由用户态进程接手。原因消失后自动回到内核：网卡或地址变化后几秒内，其他原因（例如路由）最迟约 30 秒。换到内核时，用户态进程手里的已有连接会断开，重新连接后就走内核。
+Rules and port ranges the kernel cannot forward for the moment (because an interface was deleted, say, or the address of the backend has not been learned yet) are taken over by a userspace process first. They go back to the kernel automatically once the reason is gone: within a few seconds after an interface or address change, and within about 30 seconds for other reasons (routes, for example). The existing connections held by the userspace process are cut when this happens and use the kernel once they reconnect.
 
-用户态转发有进程级资源保护：Linux 的监听数和同时处理的 TCP 连接数分别限制为 `min(1024, RLIMIT_NOFILE / 8)`，以保留后端连接和控制通道的文件句柄空间。范围的 TCP+UDP 每端口占两个监听名额；超过预算的内核回退会报告错误，不会继续创建大量 socket。内核 flow 容量不受这一用户态限制影响。
+Userspace forwarding has per-process resource protection: on Linux the number of listeners and the number of TCP connections handled at once are each limited to `min(1024, RLIMIT_NOFILE / 8)`, which leaves file descriptors for backend connections and the control channel. TCP+UDP in a range takes two listeners per port. A kernel fallback that exceeds the budget reports an error and does not go on creating sockets. The kernel's flow capacity is not affected by this userspace limit.
 
-进入内核态通常需要：
+Forwarding in the kernel usually needs:
 
-- Linux 上具备 eBPF/TC/XDP 能力
-- 规则的入口接口和出口接口可解析
-- 后端地址和出接口可达
-- Full NAT / Egress NAT 可得到可用源地址，或显式配置 `out_source_ip`
-- 规则类型在当前内核路径支持范围内
+- eBPF/TC/XDP support in the Linux kernel
+- An ingress and an egress interface of the rule that can be resolved
+- A reachable backend address and egress interface
+- A usable source address for full NAT / egress NAT, or an explicit `out_source_ip`
+- A rule type that the kernel path supports
 
-TC 与 XDP 选择建议：
+Choosing between TC and XDP:
 
-- `TC` 更适合 bridge、tap、veth、PVE 等宿主机场景
-- `XDP` 可用但应按目标拓扑单独验证
-- `xdp_generic` 默认开启：XDP 转发引擎在 veth 和 bridge 成员口上优先用 generic 模式，其他接口先试原生模式；用了 XDP 转发引擎、网卡又没有原生 XDP 时，会以 generic 模式挂载，而不是退回 TC。只想在原生 XDP 网卡上用 XDP 时设为 `false`
-- `bridge_xdp`、`kernel_tc_*` 系列开关都属于实验路径
-- 开启 `device_table` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（终端表只在 TC 引擎上），运行时视图的回退原因里写明
+- `TC` fits hosts with bridge, tap, veth and PVE better
+- `XDP` works, but should be verified separately on the target topology
+- `xdp_generic` is on by default: the XDP forwarding engine prefers generic mode on veth and on bridge member ports and tries native mode first on other interfaces. When the XDP engine is used and the network card has no native XDP, it attaches in generic mode instead of falling back to TC. Set it to `false` to use XDP only on cards with native XDP
+- `bridge_xdp` and the `kernel_tc_*` switches are experimental paths
+- With `device_table` on, egress NAT is not given to the XDP engine but falls back to TC (the device table exists only in the TC engine); the fallback reason in the runtime view says so
 
-终端表（`device_table: true`）：TC 数据面按 LAN 终端的 MAC 地址给经路由器上网的 IPv4 Egress NAT 连接记上终端编号，每个终端上行、下行各计字节、包数和丢包数，可以分别限速（超出的包丢弃）或整体断流。LAN 接口是 Egress NAT 条目的 `parent_interface`，daemon 跟着这些接口的邻居表登记终端；计数只在接口查询时读取，策略变更和 daemon 退出时写入数据库，空闲时没有周期任务和磁盘写入。IPv6、端口转发、终端与路由器本机之间的流量和 XDP 引擎上的流量不在范围内。范围、开销和限制见 [DEVICES.md](DEVICES.md)。
+The device table (`device_table: true`): the TC dataplane marks the IPv4 egress NAT connections that go out through the router with a device number, by the MAC address of the LAN device. For each device it counts bytes, packets and drops for upload and download separately, and it can limit the rate of each (packets above it are dropped) or block the device altogether. The LAN interfaces are the `parent_interface` of the egress NAT entries, and the daemon follows the neighbour tables of these interfaces to register devices. Counters are read only when an API asks, and written to the database when a policy changes or the daemon exits; when idle there is no periodic task and no disk write. IPv6, port forwards, traffic between a device and the router itself, and traffic on the XDP engine are outside its scope. Scope, cost and limits are in [DEVICES.md](DEVICES.md).
 
-后端在 Egress NAT 之后、经用户态透明代理访问时（透明共享建站，以及走用户态的透明规则和范围），宿主会以客户端的地址去连后端，后端的回包因此发往客户端的地址。TC 路径在新建 NAT 映射之前检查本机是否已有这条连接的 socket：只有本地地址正好是该目的地址、对端正好是该来源的 socket 才算。命中时把包交给宿主协议栈，再由透明代理的策略路由送到 socket，不做转换。监听通配地址的服务（例如 `0.0.0.0:53`）不受影响，虚拟机自己的出站流量照常转换。虚拟机新建 TCP 连接的首包是 SYN，不做这次查找，只有非 SYN 的 TCP 首包和新的 UDP 流才查。XDP 路径没有这项检查。
+When a backend behind egress NAT is reached through the transparent userspace proxy (transparent shared sites, and transparent rules and ranges in userspace), the host connects to the backend with the client's address, so the backend's replies go to the client's address. Before it creates a NAT mapping, the TC path checks whether the host already has a socket for this connection: only a socket whose local address is exactly that destination and whose peer is exactly that source counts. On a match the packet is handed to the host's network stack and delivered to the socket by the policy routing of the transparent proxy, without translation. Services that listen on a wildcard address (such as `0.0.0.0:53`) are not affected, and a VM's own outbound traffic is translated as usual. The first packet of a new TCP connection from a VM is a SYN and skips this lookup; only a first TCP packet that is not a SYN and a new UDP flow are looked up. The XDP path does not have this check.
 
-用户态的规则、端口范围和共享站点从宿主的地址访问时：
+When userspace rules, port ranges and shared sites are reached through the host's addresses:
 
-- 监听：`in_ip` 是具体地址的规则和端口范围、`listen_ip` 是具体地址的共享站点，监听只绑定这个地址，不再绑定入口网卡，所以从任何网卡来的连接都能用，包括 Egress NAT 后的虚拟机（回环访问）、路由进来的网段和 VPN 客户端。地址为 `0.0.0.0`（站点未填 `listen_ip`）时仍只在入口网卡上监听。另一个网卡上有规则、端口范围或站点用了重叠的端口和地址（例如在别的网卡上监听 `0.0.0.0` 的同一端口）时，这条仍绑定入口网卡，因为内核只能靠网卡区分这两个监听；判断不分引擎，覆盖所有启用的条目，规则改走内核或用户态时结果不变。入口网卡是备用上行时也仍绑定：它有自己的默认路由，但从这个地址出去的默认路由走另一张网卡（例如多 WAN 按 metric 排序的第二条线路），不绑定的话回包会从主线路发出、到不了客户端；这时虚拟机不能经这个地址回环访问。配了按源地址的策略路由、回包本来就走这张网卡时则不受影响。
-- 透明转发连后端：访问者和后端在出口网卡的同一网段时（例如同一网桥上的虚拟机经公网地址访问另一台），改用宿主的地址连后端，后端看到的是宿主地址，与内核的回环访问一致；否则后端会直接回复访问者，连接建立不起来。其他访问者照常以自身地址透明连接。透明连接只在到后端的路由不经过 `out_interface` 时才绑定出口网卡；绑定出口网卡的 socket 在网桥端口上查不到，后端在 Egress NAT 之后时回包会被当成虚拟机的新连接。
+- Listening: a rule or port range whose `in_ip` is a specific address, and a shared site whose `listen_ip` is one, bind only to that address and no longer to the ingress interface, so connections arriving on any interface work, including VMs behind egress NAT (loopback access), routed networks and VPN clients. With `0.0.0.0` (or a site without `listen_ip`) they still listen on the ingress interface only. If a rule, range or site on another interface uses an overlapping port and address (for example `0.0.0.0` with the same port on another card), this one still binds to its ingress interface, because the interface is the only way for the kernel to tell the two listeners apart. This is decided across all enabled entries whatever their engine, so the result does not change when a rule moves between kernel and userspace. It also stays bound when the ingress interface is a secondary uplink: one that has its own default route while the default route from this address leaves through another card (the second line of a multi-WAN ordered by metric, for example). Unbound, replies would leave through the main line and never reach the client; VMs then cannot use this address for loopback access. With source-based policy routing that sends replies out of this card anyway, nothing changes.
+- Transparent connections to the backend: when the visitor and the backend are in the same network on the egress interface (a VM that reaches another VM on the same bridge through the public address, for example), the host's address is used to connect to the backend. The backend sees the host, as with loopback access in the kernel; otherwise it would answer the visitor directly and the connection could not be established. Other visitors still connect transparently with their own address. A transparent connection is bound to the egress interface only when the route to the backend does not go through `out_interface`: a socket bound to the egress interface is not found on a bridge port, and with a backend behind egress NAT the replies would be taken for new connections of the VM.
 
-后端是宿主自己的地址（`127.0.0.0/8` 或宿主任一网卡上的地址）的规则和端口范围不走内核转发，自动由用户态连接本机服务；内核路径会把包从网卡发出去，到不了本机服务。这类转发不能用透明模式：本机服务会按普通路由把回包发往访问者的地址，回不到转发本身，API 拒绝这样的规则、端口范围和站点。宿主自己访问内核转发的端口、以及从没有挂内核转发的网卡进来的访问（路由网段、VPN 客户端），内核转发看不到，不支持。
+Rules and port ranges whose backend is an address of the host itself (`127.0.0.0/8` or an address on any of its interfaces) are not forwarded in the kernel but connected to the local service from userspace; the kernel path would send the packet out of the card and never reach a local service. Such forwards cannot be transparent: the local service would reply to the visitor's address by ordinary routing and never come back to the forward, so the API refuses such rules, ranges and sites. Access by the host itself to ports forwarded in the kernel, and access through an interface without a kernel forward (routed networks, VPN clients), is not visible to the kernel forward and not supported.
 
-Egress NAT 只转换发往外部的包。发往本机地址，以及发往本机其他网卡直连网段（例如另一个托管网络里的虚拟机）的包，交给内核按路由表转发，对方看到的是虚拟机自己的地址；TC 和 XDP 路径相同，单独选了 VPN 等出口的子接口也一样。出口网卡（任一 Egress NAT 的 `out_interface`，以及它所在的网桥或父接口）上的直连网段照常转换；同一网段同时出现在出口和其他网卡上时按出口处理，网段嵌套时以最长前缀为准。只认网卡地址对应的直连网段，经静态路由才能到达的内网仍然转换。同一网桥内的虚拟机互访由网桥二层转发，本来就不经过 NAT。出口暂时不可用、Egress NAT 保留匹配条件丢包时，发往本机和这些网段的包照常放行。网段清单和本机地址清单一起在规则同步时更新，最多 1024 个网段，写入失败时清空并记录日志，此时发往这些网段的包恢复为照常转换。这项检查只在连接的首包、FIN/RST 和每秒一次的完整处理时做，一条短连接约 3–4 次；测试机上每次多一次前缀表查询约 22 ns，约占短连接 BPF 时间的 0.5%，长连接每包开销不变。
+Egress NAT translates only packets that leave for the outside. Packets to the host's own addresses, and to networks directly connected to other interfaces of the host (VMs in another managed network, for example), are left to the kernel's routing table, and the other side sees the VM's own address. TC and XDP do the same, and so do child interfaces with their own exit, such as a VPN. Directly connected networks on an exit interface (the `out_interface` of any egress NAT, and the bridge or parent it belongs to) are translated as usual. A network that is on both an exit and another interface counts as an exit, and with nested networks the longest prefix wins. Only networks that belong to an interface address count; an internal network reached through a static route is still translated. VMs on the same bridge reach each other through layer 2 forwarding and never pass NAT anyway. While an exit is unavailable and egress NAT keeps its match to drop packets, packets to the host and to these networks still pass. The lists of networks and of local addresses are updated together when rules are synchronized, 1024 networks at most; if writing fails they are emptied and the failure is logged, and packets to these networks are then translated again. The check runs only for the first packet, FIN/RST and the full processing once a second, about 3–4 times in a short connection. On the test machine each one costs one more prefix lookup of about 22 ns, about 0.5% of the BPF time of a short connection; the cost per packet of a long connection does not change.
 
-TC 路径中，Egress NAT（对称和 Full Cone 两种类型）已建立连接的去程，以及 Egress NAT / Full NAT 的回程，在本方向 1 秒内完整处理过一次后，后续普通包（不含 SYN、FIN、RST）只做地址转换，并按本方向上次路由查找得到的下一跳直接发出，不再逐包查询反向会话和路由表。每条活动连接每秒至少完整处理一次，并重新确认下一跳和目标是否已成为本机地址，因此路由、邻居或本机地址变化最多约 1 秒后生效。
+On the TC path, the forward direction of established egress NAT connections (symmetric and full cone) and the reply direction of egress NAT / full NAT take a short cut: once a direction has been processed in full within the last second, ordinary packets (without SYN, FIN, RST) are only translated and sent straight to the next hop from that direction's last route lookup, without looking up the reverse session and the routing table per packet. Every active connection is processed in full at least once a second, when the next hop and whether the target has become a local address are checked again, so changes of routes, neighbours or local addresses take effect after at most about 1 second.
 
-Egress NAT 的出口是不做 ARP 的以太网设备时（VPN 插件的 `veervpn*`/`veerwg*` 边界、`veerwan`、关掉 ARP 的 veth），TC 路径不再逐包查路由：这类设备发出的帧，源和目的 MAC 都是设备自己的地址，路由表里通常也没有经它通往目的地的路由。没有设置 `redirect_mode` 的规则对这类出口自动按 `prepared_l2` 发送，即用出口自己的 MAC 改写后直接重定向，与内核邻居解析的结果相同。两种 NAT 类型都适用，连接缓存也因此能记录这类出口的去程。以前这类出口的每个去程包都要做两次必然失败的 FIB 查找，再回退到 `bpf_redirect_neigh`，由内核逐包重新查路由；Full Cone 规则连显式的 `prepared_l2` 也不生效。上行长度检查也查不到经出口的路由，这一结果和下一跳一样记在 L2 缓存里，每条连接每秒完整处理时重新确认；这类出口的包照旧不按长度拦截。测试机上（MTU 1500、关闭 GRO，dummy 出口经 tc mirred 模拟隧道）长连接上传：去程每包 BPF 时间约 1320 ns → 约 300 ns，与普通 veth 出口相当；路由器每包总开销约 2710 ns → 约 1120 ns（其中约 150 ns 是模拟隧道本身），单流吞吐约 2.2 → 3.5 Gbit/s；约 8 个包的短连接 BPF 时间约 25.6 → 17.5 µs。关闭连接缓存时每包约 1360 ns → 约 490 ns（同一轮测量中普通 veth 出口约 440 ns）。普通出口的开销不变。
+When the exit of an egress NAT is an Ethernet device without ARP (the `veervpn*`/`veerwg*` borders of the VPN plugin, `veerwan`, a veth with ARP turned off), the TC path no longer looks up the route per packet: frames from such a device carry the device's own address as both source and destination MAC, and the routing table usually has no route to the destination through it. Rules without `redirect_mode` automatically send through such an exit as `prepared_l2`, that is, they rewrite the frame with the exit's own MAC and redirect it, with the same result as the kernel's neighbour resolution. This applies to both NAT types, and it lets the flow cache record the forward direction through such exits. Before, every forward packet made two FIB lookups that were bound to fail and then fell back to `bpf_redirect_neigh`, where the kernel looked the route up again per packet; with full cone even an explicit `prepared_l2` had no effect. The upload length check finds no route through the exit either; this result is kept in the L2 cache like the next hop and confirmed again in each connection's full processing once a second, and packets through such exits are still not stopped for their length. On the test machine (MTU 1500, GRO off, a dummy exit that simulates a tunnel with tc mirred), an upload on long connections went from about 1320 ns to about 300 ns of BPF time per forward packet, the same as an ordinary veth exit; the router's total cost per packet from about 2710 ns to about 1120 ns (about 150 ns of it the simulated tunnel itself), single-flow throughput from about 2.2 to 3.5 Gbit/s; and a short connection of about 8 packets from about 25.6 to 17.5 µs of BPF time. With the flow cache off it went from about 1360 ns to about 490 ns per packet (an ordinary veth exit took about 440 ns in the same round). Ordinary exits cost the same as before.
 
-Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识符代替端口做转换，30 秒没有流量即回收。不论 `protocol` 是否含 `icmp`，TC 路径都会双向转换关于已有 Egress NAT 连接的 ICMP 差错（目标不可达，含需要分片；超时；参数问题）：上游发往 NAT 地址的差错改回内网主机，包括外层目的地址、差错里引用的原始包的源地址和端口，以及各层校验和，使路径 MTU 发现、traceroute 和 UDP 端口不可达对内网主机生效；内网主机发出的差错改成 NAT 地址后从规则的出口发出。只处理不带 VLAN 标签的以太网帧；经 L3 出口（如 WireGuard）的差错和 Full NAT 端口转发的差错仍交给内核。
+When the `protocol` of an egress NAT includes `icmp`, ICMP echo requests and replies are translated with the identifier in place of the port and reclaimed after 30 seconds without traffic. Whether or not `protocol` includes `icmp`, the TC path translates ICMP errors about existing egress NAT connections in both directions (destination unreachable, including fragmentation needed; time exceeded; parameter problem). Errors sent to the NAT address from upstream are changed back to the internal host: the outer destination, the source address and port of the original packet quoted in the error, and the checksums of every layer, so path MTU discovery, traceroute and UDP port unreachable work for internal hosts. Errors sent by internal hosts get the NAT address and leave through the rule's exit. Only Ethernet frames without a VLAN tag are handled; errors through an L3 exit (such as WireGuard) and errors about full NAT port forwards are still left to the kernel.
 
-出口 MTU 小于 LAN（PPPoE、隧道）时，TC 路径的 Egress NAT 去程在转换之前检查包能否不分片地发出，GSO 包按分段长度算。带 DF 的包原样交还内核协议栈，由协议栈像普通路由器一样回复 ICMP“需要分片”，客户端的路径 MTU 发现因此生效，TCP 不会卡死；不带 DF 的包直接丢弃，因为 TC 无法在 NAT 之后分片，交给协议栈又会不经 NAT 发出。IPv4 数据报分片后只有首片带端口：Egress NAT 双向和 Full NAT 经 FIB 转发的包，首片照常转换并记下去向，同一数据报的后续分片（地址、协议和 IP ID 相同）5 秒内按同样的地址转换发出；首片被丢弃时，后续分片一并丢弃，不会以内网地址出现在外网。后续分片先于首片到达时仍交给协议栈。运行时视图 TC 引擎的 `diag_pmtu_to_stack`、`diag_oversize_drop`、`diag_fragment_forwarded` 分别统计这三种情况。
+When the MTU of the exit is smaller than the LAN's (PPPoE, tunnels), the forward direction of egress NAT on the TC path checks before translating whether the packet can be sent without fragmentation; a GSO packet counts by its segment length. A packet with DF is handed back to the kernel's stack unchanged, which answers with ICMP "fragmentation needed" like any router, so the client's path MTU discovery works and TCP does not stall. A packet without DF is dropped, because TC cannot fragment after NAT and the stack would send it without NAT. Only the first fragment of an IPv4 datagram carries ports: for packets of egress NAT in both directions and of full NAT forwarded through the FIB, the first fragment is translated as usual and its way is remembered, and the following fragments of the datagram (same addresses, protocol and IP ID) are translated and sent the same way for 5 seconds. When the first fragment is dropped, the following ones are dropped too and never appear outside with an internal address. Fragments that arrive before the first one are still left to the stack. `diag_pmtu_to_stack`, `diag_oversize_drop` and `diag_fragment_forwarded` of the TC engine in the runtime view count these three cases.
 
-在 Linux 5.11 及以上内核中，TC 程序用粗粒度单调时钟记录连接时间，精度为一个时钟节拍（通常 1–10 毫秒），省去了虚拟机中每包读取时钟源的开销；更老的内核仍使用精确时钟。
+On Linux 5.11 and later the TC programs use the coarse monotonic clock for connection times, with a resolution of one clock tick (usually 1–10 ms). This saves reading the clock source for every packet in a virtual machine; older kernels still use the precise clock.
 
-在 Linux 6.6 及以上内核中，TC 核心程序（包括插件 pipeline）通过 tcx 挂载，不再经过 clsact 下的 cls_bpf 过滤器链，每个包少一次分类器遍历。tcx 程序先于网卡上所有 cls_bpf 过滤器执行；插件直接挂载的 TC 过滤器仍是 cls_bpf，执行顺序和以前一样排在核心程序之后；XDP 插件 Hook 在没有原生 XDP 的接口上运行的 `tc_fallback` 程序例外，它跟随核心的挂载方式排在核心之前（见 [PLUGIN.md](PLUGIN.md)“TC 兜底”）。tcx 不支持 `TC_ACT_STOLEN`，插件接管数据包后应返回 `veer_tc_consumed()`，见 [PLUGIN.md](PLUGIN.md)。`experimental_features` 中的 `kernel_tc_legacy_attach` 可强制使用 cls_bpf。运行时视图中 TC 引擎的 `attachment_api` 字段显示当前挂载方式（`tcx` 或 `cls_bpf`）。热重启时新进程接管已挂载的 tcx 程序并原子替换；在两种挂载方式之间切换时，先挂上新程序，再移除旧的挂载。
+On Linux 6.6 and later the TC core programs (including the plugin pipeline) attach through tcx and no longer pass the cls_bpf filter chain under clsact, which saves one classifier walk per packet. tcx programs run before all cls_bpf filters of the interface. TC filters attached by plugins directly are still cls_bpf and run after the core programs as before; the exception is a `tc_fallback` program, which an XDP plugin hook runs on an interface without native XDP: it follows the core's way of attaching and runs before the core (see "TC fallback" in [PLUGIN.md](PLUGIN.md)). tcx does not support `TC_ACT_STOLEN`; a plugin that takes over a packet should return `veer_tc_consumed()`, see [PLUGIN.md](PLUGIN.md). `kernel_tc_legacy_attach` in `experimental_features` forces cls_bpf. The `attachment_api` field of the TC engine in the runtime view shows the way in use (`tcx` or `cls_bpf`). In a hot restart the new process takes over the attached tcx programs and replaces them atomically; when the way of attaching changes, the new programs are attached first and the old ones removed afterwards.
 
-顶层配置 `kernel_tc_flow_cache` 控制 TC 连接缓存，默认开启，设为 `false` 关闭：核心程序把已建立连接的一个方向怎样发出（下一跳的网卡和 MAC、可直接发出的最大长度）记在这个方向的连接表项里；之后这个方向的普通包在 TC 分派程序入口查到连接表项，就直接改写并转发，跳过规则查找、FIB 和其余处理。缓存的连接有三类：Egress NAT（对称和 Full Cone，去程和回程）；Full NAT 端口转发（IPv4 和 IPv6，去程和回程，去程的记录同时记下要转去的后端地址和端口）；透明端口转发（IPv4，去程和回程）。透明转发的一条连接只有一个按回程建的表项，记录属于回程；去程不写记录，分派程序每个包现查规则，再按规则找到这个表项，表项在 1 秒窗口内就直接改写并转发，跳过其余处理，下一跳用规则自带的，或 1 秒内由 FIB 确认过的。缓存不单独挂程序，也不另建一张表，还没有记录的包只多查一次连接表（透明转发的去程是一次规则和一次连接表）。核心程序在同一个 1 秒窗口内也复用这条连接完整处理时由 FIB 解析的下一跳，不再逐包查 FIB；关闭缓存时这一点不变。记录和该连接的 1 秒快路径窗口一起过期，所以每条连接每秒仍至少由核心程序完整处理一次，路由、邻居和本机地址变化的生效时间不变。旧配置写在 `experimental_features` 里的同名开关仍然有效（顶层配置优先），`deploy.sh` 升级配置时会把它移到顶层；两处都没有写的配置按默认开启。
+The top-level setting `kernel_tc_flow_cache` controls the TC flow cache, on by default, off with `false`. The core program records in the entry of one direction of an established connection how that direction is sent out (the interface and MAC of the next hop, and the largest length that can be sent directly). When the TC dispatcher then finds the entry at its start, ordinary packets of that direction are rewritten and forwarded at once, without the rule lookup, the FIB and the rest of the processing. Three kinds of connections are cached: egress NAT (symmetric and full cone, both directions); full NAT port forwards (IPv4 and IPv6, both directions; the record of the forward direction also holds the backend address and port to translate to); and transparent port forwards (IPv4, both directions). A transparent connection has only one entry, made for the reply direction, and the record belongs to the reply. The forward direction writes no record: the dispatcher looks up the rule for each packet, finds the entry through it, and while the entry is inside its 1-second window rewrites and forwards the packet without further processing, with the next hop given by the rule or confirmed by the FIB within the last second. The cache attaches no program of its own and creates no extra table; a packet without a record costs only one more lookup in the connection table (for the forward direction of a transparent forward, one rule and one connection lookup). Inside the same 1-second window the core program also reuses the next hop that the FIB resolved in the connection's full processing and does not ask the FIB per packet; this stays the same with the cache off. A record expires together with the connection's 1-second fast path window, so every connection is still processed in full by the core program at least once a second, and changes of routes, neighbours and local addresses take effect as fast as before. The switch of the same name in an old configuration's `experimental_features` still works (the top-level setting wins), and `deploy.sh` moves it to the top level when it upgrades the configuration. Without either, the default is on.
 
-- **取舍**：分派程序先为每个可缓存的包查一次连接表，还没有记录的包随后照常走完整路径。测试机上（MTU 1500、关闭 GRO），长连接每个包在路由器上的 BPF 时间从约 400 ns 降到约 260 ns；一条约 8 个包的短连接多花约 2–4% 的 BPF 时间，路由器每包的总开销和每个忙碌核心的建连速率相差都在 3% 以内，处于测量误差范围。关闭时除了连接表项多占的内存（见下）没有可测到的开销。回程程序查到的表项属于另一个方向，或没有这条连接时，包不会是回程包，直接放行，不再走完整的回程检查；LAN 口同时有端口转发时，从 LAN 出去的每个包因此少约 140 ns（回程程序约 370 → 220–270 ns）；这个口的最后一条端口转发删掉、它的连接也清掉之后，回程程序随之卸载。端口转发：已建立的 TCP 流，两种规则两个方向的包几乎都由分派程序直接发出。测试机上与去程每个包走核心程序相比，规则直接指向网桥成员端口时，Full NAT 去程每个包的 BPF 时间约 780 → 380 ns（4 条流满速约 3.3 → 3.8 Gbit/s），透明转发去程约 490 → 430 ns；下一跳要靠 FIB 的透明转发去程，每个包约 500 → 330 ns。透明转发走不了这条路的包（首包、关闭连接、每秒一次的完整处理）每个多花约 60–190 ns，所以很短的连接收益有限：按一条 UDP 连接两个方向的 BPF 时间算，一问一答时透明规则约多 7%、Full NAT 没有差别，4 个来回以上两种都少约 3–7%。下载、代理、视频等长连接大流量收益明显；只跑大量短连接时收益很小，可以关闭省下这部分开销。
-- **只缓存**：不带 VLAN 标签的 IPv4 TCP/UDP 包，以及不带扩展头的 IPv6 TCP/UDP 包；SYN、FIN、RST 总是交给核心程序，FIN/RST 同时作废这条连接两个方向的记录。记录只用于和写入时从同一个网卡进来、目的 MAC 也相同、长度不超过下一跳已验证长度的包，Full Cone 的去程还要求目的地址相同；其他包交给核心程序检查，下一跳接受更长的包后记录的长度上限随之放宽。运行时视图 TC 引擎的 `diag_flow_cache_hit` 统计直接从记录发出的包数。
-- **网桥后面的下一跳**：下一跳在网桥后面时（例如回程发往 `br-lan` 下的客户端），FIB 给出的出口是网桥，包发到网桥后还要走一遍网桥的发送路径才排到成员端口上。记录里写的是网桥转发表为这个 MAC 学到的成员端口，之后的包直接从端口发出。守护进程跟随内核的转发表事件维护一张（网桥，MAC）→ 端口的表（最多 16384 项，按需分配），每次 reconcile 之后、网桥或端口变化时以及每 30 秒整体核对一次；表里没有的下一跳照旧经网桥发出，客户端换到另一个端口时所有记录立即作废。端口转发发往网桥后面的后端时：规则生效时网桥已经学到后端的，规则本身就指向成员端口，去程的记录和透明转发的去程直接用规则给出的端口和 MAC，不查 FIB；生效时网桥还没学到的（例如开机时后端还没发过包），规则指向网桥，直到规则再次生效，这时 Full NAT 的去程由记录直接发往端口，透明转发的去程每个包按同一张表直接发往端口（IPv4）。测试机上这四种情况各约 1.2–1.4 万个去程包，经网桥发送路径的不超过 3 个。守护进程还订阅内核的 TC 事件：已知网桥上的 root qdisc 被添加、替换或删除时立即核对一次（不等 30 秒），Veer 自己在 clsact 上挂程序和过滤器不触发核对。只对同时满足这些条件的网桥生效：没有开启 VLAN 过滤和 STP，网桥设备上只有默认 qdisc，出口方向没有过滤器或程序（给网桥做了整形，或有插件在网桥出口挂了钩子时保持原路径）；成员端口须为 up、处于 STP 的 forwarding 状态、本身不是网桥、MTU 不小于网桥。不满足时日志写明是哪个网桥和原因。装了 veer_kfuncs 1.3.0 时，开启 VLAN 过滤或 STP 的网桥、网桥上的 802.1Q 设备也直达端口：由内核解析成员口和 VLAN 标签，只发往处于 forwarding 状态的端口，端口被阻塞或站点换口后 1 秒内改道，见 [KERNEL.md](KERNEL.md)“网桥路径”。直接从端口发出的包不经过网桥出口方向的 ebtables / nft bridge 规则，也不计入网桥设备自己的发送计数、在网桥设备上抓包也看不到（成员端口的计数和抓包照常），这与固定后端的端口转发一直以来的行为相同。LAN Core 的“LAN 流量”卡片因此按成员口求和（1.5.5 起）。
-- **流量统计**：开启 `kernel_traffic_stats` 时缓存照常使用，从记录发出的包和核心程序处理的包一样，把 TCP/UDP 负载字节计入规则的入、出流量；新建和关闭连接的计数本来就由核心程序完成。测试机上开着流量统计时，长连接每个包在路由器上的总开销约从 790 ns 降到 630 ns，计数和线上实际的负载字节完全一致。
-- **不使用缓存**：入口挂了插件钩子的网卡（进来的包不写记录，插件钩子看到每个包），声明了 `flow_cache: "new_flows"` 的钩子除外：这类钩子只看缓存没有接手的包（新连接、SYN/FIN/RST、每条连接约每秒一个包），只有它们时网卡照常使用缓存，见 [PLUGIN.md](PLUGIN.md)“只看新连接的 Hook”。开启了 `kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast` 时核心程序不写记录：两者让核心程序不经 FIB 解析下一跳，记不下下一跳。运行时视图顶层的 `kernel_tc_flow_cache` 是配置值，TC 引擎的 `flow_cache` 表示缓存是否生效，`flow_cache_disabled_by` 给出让它不生效的选项。
-- **失效**：透明转发的去程每个包都现查规则和连接表项，规则变化和连接清理立即对它生效。其余方向在规则或插件钩子变化、用户态清理连接时，所有记录立即作废（递增代数即可，不遍历连接表），变化过程中正在处理的包写下的记录在 25 ms 后再作废一次。规则不变时的本机地址变化和核心程序的快路径一样，在 1 秒窗口内生效。热重启后新程序从新的代数开始，迁移过来的连接表项带的旧记录不再使用。
-- **内存**：每个 IPv4 连接表项多 40 字节（64 → 104 字节），每个 IPv6 连接表项多 56 字节（112 → 168 字节）；按默认容量（每个地址族两组各 131072 项）IPv4 约多 10 MB、IPv6 约多 14 MB，不开启缓存也一样。另有两个各 16384 项的下一跳缓存（IPv4、IPv6）。从更早的版本热重启升级时，旧的连接表项按新布局复制过去，连接不断，见 [KERNEL.md](KERNEL.md#热更新预检)。
+- **Trade-offs**: the dispatcher first looks up the connection table for every packet that could be cached, and a packet without a record then takes the full path as usual. On the test machine (MTU 1500, GRO off) the BPF time per packet on the router dropped from about 400 ns to about 260 ns for long connections, while a short connection of about 8 packets took about 2–4% more; the router's total cost per packet and the connection rate per busy core differed by less than 3%, within the measuring error. When it is off there is no measurable cost except the extra memory of the connection entries (see below). When the reply program finds an entry that belongs to the other direction, or no entry at all, the packet cannot be a reply and passes without the full reply check; when a LAN port also has port forwards, every packet leaving it therefore costs about 140 ns less (the reply program about 370 → 220–270 ns), and once the last port forward of that port is deleted and its connections are gone, the reply program is detached. Port forwards: for established TCP flows almost all packets of both kinds of rules and both directions are sent by the dispatcher directly. Compared on the test machine with every forward packet going through the core program, when the rule points straight at a bridge member port, the BPF time per forward packet of full NAT went from about 780 to 380 ns (4 flows at full speed from about 3.3 to 3.8 Gbit/s), and of transparent forwards from about 490 to 430 ns; transparent forwards whose next hop needs the FIB went from about 500 to 330 ns per packet. Packets of transparent forwards that cannot take this way (the first packet, closing the connection, the full processing once a second) cost about 60–190 ns more each, so very short connections gain little: by the BPF time of both directions of one UDP connection, one question and one answer cost about 7% more with a transparent rule and the same with full NAT, and from 4 round trips on both cost about 3–7% less. Downloads, proxies, video and other long, heavy connections gain clearly; if almost all traffic is short connections the gain is small and the cache can be turned off to save its cost.
+- **What is cached**: IPv4 TCP/UDP packets without a VLAN tag and IPv6 TCP/UDP packets without extension headers. SYN, FIN and RST always go to the core program, and FIN/RST also invalidate the records of both directions of the connection. A record is used only for packets that arrive on the same interface with the same destination MAC as when it was written and that are no longer than the length verified for the next hop; the forward direction of full cone also needs the same destination address. Other packets go to the core program for checking, and once the next hop has accepted a longer packet the record's length limit is raised. `diag_flow_cache_hit` of the TC engine in the runtime view counts the packets sent straight from a record.
+- **Next hops behind a bridge**: when the next hop is behind a bridge (replies to a client under `br-lan`, for example), the exit given by the FIB is the bridge, and a packet sent there has to walk the bridge's transmit path before it is queued on a member port. The record holds the member port that the bridge's forwarding table has learned for this MAC, and later packets leave straight through the port. The daemon follows the kernel's forwarding table events to keep a table of (bridge, MAC) → port (16384 entries at most, allocated on demand), and compares it as a whole after every reconcile, when bridges or ports change, and every 30 seconds. A next hop that is not in the table still goes through the bridge, and when a client moves to another port all records are invalidated at once. When a port forward goes to a backend behind a bridge: if the bridge already knew the backend when the rule took effect, the rule itself points to the member port, and the records of the forward direction and transparent forward packets use the rule's port and MAC directly without the FIB. If it did not (because the backend had not sent a packet yet after booting, for example), the rule points to the bridge until it takes effect again; meanwhile the forward direction of full NAT is sent to the port from the record, and every transparent forward packet is sent to the port by the same table (IPv4). On the test machine, of about 12,000–14,000 forward packets in each of these four cases, no more than 3 took the bridge's transmit path. The daemon also subscribes to the kernel's TC events: when the root qdisc of a known bridge is added, replaced or deleted it compares at once (without waiting 30 seconds); programs and filters Veer attaches to clsact itself do not trigger this. It applies only to bridges that meet all of these conditions: VLAN filtering and STP are off, the bridge device has only its default qdisc, and there is no filter or program in its egress direction (a bridge that is shaped, or where a plugin hooked the egress, keeps the original path). The member port must be up, in the STP forwarding state, not itself a bridge, and have an MTU no smaller than the bridge's. When a condition is not met the log names the bridge and the reason. With veer_kfuncs 1.3.0 installed, bridges with VLAN filtering or STP and 802.1Q devices on a bridge also go straight to the port: the kernel resolves the member port and the VLAN tag, sends only to ports in the forwarding state, and changes over within 1 second when a port is blocked or a station moves, see "Bridge paths" in [KERNEL.md](KERNEL.md). Packets sent straight from the port do not pass the ebtables / nft bridge rules of the bridge's egress, are not counted in the bridge device's own transmit counters and are not seen by a capture on the bridge device (counters and captures on the member port work as usual). Port forwards with a fixed backend have always behaved this way. The "LAN traffic" card of LAN Core therefore adds up the member ports (since 1.5.5).
+- **Traffic statistics**: with `kernel_traffic_stats` on the cache works as usual; a packet sent from a record adds its TCP/UDP payload bytes to the rule's traffic like one processed by the core program, and new and closed connections are counted by the core program anyway. On the test machine, with traffic statistics on, the router's total cost per packet of a long connection dropped from about 790 ns to 630 ns, and the counts matched the payload bytes on the wire exactly.
+- **Where the cache is not used**: on interfaces with a plugin hook on their ingress (packets that arrive write no records, so that the hook sees every packet). Hooks that declare `flow_cache: "new_flows"` are the exception: such a hook only sees packets the cache did not take (new connections, SYN/FIN/RST, about one packet a second of each connection), and an interface with only such hooks uses the cache as usual, see "Hooks that only see new connections" in [PLUGIN.md](PLUGIN.md). With `kernel_tc_reply_l2_cache` or `kernel_tc_redirect_neigh_fast` on, the core program writes no records: both let it resolve the next hop without the FIB, so there is no next hop to record. `kernel_tc_flow_cache` at the top of the runtime view is the configured value, `flow_cache` of the TC engine says whether the cache is in effect, and `flow_cache_disabled_by` names the option that keeps it from working.
+- **Invalidation**: the forward direction of transparent forwards looks up the rule and the entry for every packet, so rule changes and connection cleanup apply to it at once. For the other directions, all records are invalidated at once when rules or plugin hooks change or userspace cleans up connections (by raising a generation number, without walking the connection table), and records written by packets still in flight during the change are invalidated again 25 ms later. A change of local addresses without a rule change takes effect within the 1-second window, as on the core program's fast path. After a hot restart the new programs start with a new generation, and old records in the migrated entries are not used.
+- **Memory**: each IPv4 connection entry takes 40 bytes more (64 → 104 bytes) and each IPv6 entry 56 bytes more (112 → 168 bytes); at the default capacity (two sets of 131072 entries per address family) that is about 10 MB more for IPv4 and about 14 MB for IPv6, also with the cache off. There are also two next hop caches of 16384 entries each (IPv4, IPv6). When hot-restarting from an earlier version, old connection entries are copied into the new layout and connections are kept, see [KERNEL.md](KERNEL.md#hot-update-preflight).
 
-## 托管网络
+## Managed networks
 
-托管网络有两种模式：
+A managed network has one of two modes:
 
-- `create`：由 Veer 动态创建 bridge
-- `existing`：托管宿主机已有 bridge
+- `create`: Veer creates the bridge dynamically
+- `existing`: manages a bridge the host already has
 
-当前能力：
+What it can do:
 
 - IPv4 DHCP
-- IPv4 静态保留
-- IPv6 `/128` 或 `/64` 分发
-- 自动 Egress NAT；不同托管网络的虚拟机经网关互访时由内核路由，不做 NAT（见 [Dataplane](#dataplane)）
-- 回环访问（hairpin / NAT loopback）：虚拟机可以通过宿主的公网地址和端口访问宿主转发出去的服务，包括转回同一网桥上另一台虚拟机的端口转发和端口范围
-  - 范围：适用于 TC 内核引擎上、经 Egress NAT 出网的虚拟机，以及 IPv4 端口转发和端口范围。只要有 Egress NAT 规则就自动生效，不需要另外配置
-  - 源地址：这类连接一律把源地址转换成端口转发出接口上的地址，对托管网络来说就是网关地址；透明转发也一样。否则后端会在同一网段内直接回复访问者，绕过宿主，连接建立不起来。外部访问照常保留真实来源地址
-  - 虚拟机所在网桥自己的转发（入口网卡就是这个网桥，例如监听网关地址）不算回环访问，照常处理，透明转发保留虚拟机的地址
-  - 计入原规则：回环连接计入原规则的统计，随原规则删除一并清理
-  - 不支持的情况：XDP 引擎、IPv6。走用户态的规则、端口范围和共享站点由宿主协议栈监听，回环访问不经过这里，见 [Dataplane](#dataplane) 中的用户态说明
-- 网桥学习保活：内核数据面在网桥端口上直接接管虚拟机的 IPv4 流量，网桥看不到这些帧，学不到虚拟机所在的端口，表项过了老化时间（默认 300 秒）就会失效，之后经网桥发给它的流量（Egress NAT 和回环访问的回包、转发到它的流量）会泛洪到网桥的所有端口。Veer 定期（老化时间的四分之一，最长 60 秒）让内核确认这些网桥上处于 stale 状态的邻居，内核向虚拟机发一个单播 ARP 或邻居请求，虚拟机的应答经过网桥，网桥据此重新学到端口
-- 链路变更自动修复
-- PVE `qemu-server` / `lxc` 配置识别
-- PVE guest 链路识别与修复，覆盖 `fwpr*`、`tap*`、`veth*`
+- Fixed IPv4 reservations
+- IPv6 `/128` or `/64` assignment
+- Automatic egress NAT; VMs of different managed networks that reach each other through the gateway are routed by the kernel without NAT (see [Dataplane](#dataplane))
+- Loopback access (hairpin / NAT loopback): a VM can reach services forwarded by the host through the host's public address and port, including port forwards and port ranges that lead back to another VM on the same bridge
+  - Scope: VMs that go out through egress NAT on the TC kernel engine, with IPv4 port forwards and port ranges. It works automatically as soon as there is an egress NAT rule and needs no further configuration
+  - Source address: the source of such a connection is always translated to the address on the port forward's egress interface, which for a managed network is the gateway address, also with transparent forwards. Otherwise the backend would answer the visitor directly inside the same network, bypassing the host, and the connection could not be established. Access from outside keeps its real source address
+  - Forwards of the bridge the VM is on (the ingress interface is this bridge, for example listening on the gateway address) are not loopback access; they are handled as usual, and transparent forwards keep the VM's address
+  - Counted with the original rule: loopback connections are part of the original rule's statistics and are cleaned up with it
+  - Not supported: the XDP engine and IPv6. Rules, port ranges and shared sites in userspace listen in the host's network stack and loopback access to them does not pass here, see the notes on userspace in [Dataplane](#dataplane)
+- Keeping the bridge's learning alive: the kernel dataplane takes over the VMs' IPv4 traffic right at the bridge port, so the bridge does not see these frames and cannot learn which port a VM is on. After the ageing time (300 seconds by default) its entry expires, and traffic to it through the bridge (replies of egress NAT and loopback access, traffic forwarded to it) would be flooded to all ports. At intervals (a quarter of the ageing time, 60 seconds at most) Veer has the kernel confirm the stale neighbours on these bridges: the kernel sends the VM a unicast ARP or neighbour request, the answer passes the bridge, and the bridge learns the port again
+- Automatic repair after link changes
+- Recognition of PVE `qemu-server` / `lxc` configurations
+- Recognition and repair of PVE guest links, covering `fwpr*`, `tap*` and `veth*`
 
-PVE 建议：
+On PVE:
 
-- 更推荐托管已有 bridge
-- 动态创建的 bridge 不一定会被 PVE UI 当作可配置网络
-- `create` 模式可以持久化到 `/etc/network/interfaces`，写入前会创建备份
-- bridge 持久化面向 ifupdown/PVE 环境，不是通用网络管理器
+- Managing an existing bridge is recommended
+- A dynamically created bridge may not be treated as a configurable network by the PVE UI
+- `create` mode can persist the bridge to `/etc/network/interfaces`, with a backup made before writing
+- Persisting bridges is meant for ifupdown/PVE environments; it is not a general network manager
 
-## IPv6 分发
+## IPv6 assignment
 
-IPv6 分发用于给指定接口下发 `/128` 或 `/64`：
+IPv6 assignment hands out a `/128` or `/64` to an interface:
 
-- `/128` 更适合精确分配给单个 VM 或接口
-- `/64` 更适合让下游继续分发，但需要明确下游是否可信
-- DHCPv6/RA 负责地址下发，不等于强制防伪造
-- 如需强约束地址使用，应在链路层、bridge、hypervisor、nftables/TC 或上游路由策略上配合
+- `/128` is better for giving a single VM or interface exactly one address
+- `/64` is better when the downstream assigns addresses further, but you must know whether the downstream can be trusted
+- DHCPv6/RA hands out addresses; it does not enforce anti-spoofing
+- To enforce which addresses are used, combine it with the link layer, the bridge, the hypervisor, nftables/TC or upstream routing policy
 
-## 运行时诊断
+## Runtime diagnostics
 
-Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
+The diagnostics page of the Web UI and `GET /api/kernel/runtime` show:
 
-- 当前默认引擎与配置顺序
+- The current default engine and the configured order
 - TC/XDP active entries
-- attach 状态和 attach mode
-- map 占用、容量、自适应配置
-- degraded / pressure / retry / self-heal 状态
-- daemon 的 eBPF map 与程序占用的内核内存（`GET /api/kernel/memory`，按需读取）；内核已开启 `kernel.bpf_stats_enabled` 时还有 eBPF 程序的 CPU 占比、每秒次数和平均耗时，Veer 不替用户开启它
-- Worker 状态和 runtime error
-- 规则、站点、范围、Egress NAT 统计
+- The attach state and attach mode
+- Map usage, capacity and adaptive configuration
+- The degraded / pressure / retry / self-heal states
+- The kernel memory used by the daemon's eBPF maps and programs (`GET /api/kernel/memory`, read on demand). If the kernel already has `kernel.bpf_stats_enabled` on, also the CPU share, runs per second and average time of the eBPF programs; Veer does not turn it on for you
+- Worker state and runtime errors
+- Statistics of rules, sites, ranges and egress NAT
 
-主进程 CPU 异常时用 `perf` 采样：`perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`，再 `perf report`。内存看 `/proc/<pid>/status` 的 `VmRSS`、`RssAnon` 和 `/proc/<pid>/smaps_rollup`。`/debug/pprof/` 只是为兼容保留的路径，认证通过后返回 `501`（见 [API](API.md) 中的 `GET /debug/pprof/`）。
+When the main process uses an unusual amount of CPU, sample it with `perf`: `perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`, then `perf report`. For memory, see `VmRSS` and `RssAnon` in `/proc/<pid>/status` and `/proc/<pid>/smaps_rollup`. `/debug/pprof/` is only a path kept for compatibility and returns `501` after authentication (see `GET /debug/pprof/` in [API](API.md)).
 
-热更新与异常退出：
+Hot updates and abnormal exits:
 
-- `deploy.sh` 热更新时会尝试交接活动的 userspace rule/range/shared-proxy worker；无法交接的 worker 会由新进程重建
-- shared-proxy 二进制更新会关闭旧 QUIC/UDP 监听和中继会话，QUIC 客户端可能需要重连；TCP 已建立连接可以排空，不能据此推断 QUIC 同样无损交接
-- TC/XDP 路径会尽量继承内核 flow / NAT / stats 状态；使用 `--no-inherit-stats` 时 stats 会重新累计
-- 保留的 map 布局变化时热更新会回退为冷启动；部署前可用 `veer hot-restart check` 预检，见 [KERNEL.md](KERNEL.md#热更新预检)
-- 交接期间旧进程的 tail-call 链会被 pin 住，Full NAT、Egress NAT 和插件阶段在新进程接管前继续生效；XDP 插件 Dispatcher 在 Linux 5.7+ 上由新进程原子替换
-- 新版本启动、重启或 `/readyz` 检查失败时，已有安装会自动回滚二进制、配置、服务定义和本次部署替换的 bundled plugins
-- 自动回滚不恢复 SQLite 数据库，也不恢复任意外部插件产生的状态；部署前服务原本未运行时只回滚文件，不会自动启动旧版本
-- 上述机制以尽量不断流为目标，不是绝对零中断承诺
-- 如果进程被 `kill -9`、OOM kill 或异常崩溃，内核附加点可能短时间继续存在
-- 下次启动会尝试识别并清理 orphan 附加点
+- During a hot update `deploy.sh` tries to hand over the active userspace rule/range/shared-proxy workers; workers that cannot be handed over are started again by the new process
+- Updating the shared-proxy binary closes the old QUIC/UDP listeners and relay sessions, and QUIC clients may have to reconnect; established TCP connections can drain, but do not conclude from this that QUIC is handed over without loss too
+- The TC/XDP paths inherit the kernel's flow / NAT / stats state as far as possible; with `--no-inherit-stats` the statistics start again
+- When the layout of a kept map changes, the hot update falls back to a cold start; `veer hot-restart check` tells you before deploying, see [KERNEL.md](KERNEL.md#hot-update-preflight)
+- During the handover the old process's tail-call chains stay pinned, so full NAT, egress NAT and plugin stages keep working until the new process takes over; on Linux 5.7+ the new process replaces the XDP plugin dispatcher atomically
+- If the new version fails to start, to restart or to pass the `/readyz` check, an existing installation automatically rolls back the binary, the configuration, the service definition and the bundled plugins replaced by this deployment
+- The automatic rollback does not restore the SQLite database or any state made by external plugins. If the service was not running before the deployment, only the files are rolled back and the old version is not started
+- All this aims at keeping connections wherever possible; it is not a promise of zero interruption
+- When the process is ended by `kill -9`, an OOM kill or a crash, the kernel attachments may remain for a short time
+- The next start tries to recognize and clean up orphaned attachments
 
-## 插件层
+## Plugin layer
 
-`release.sh` 会把 `wan_core`、`lan_core`、`vtolocal`、`pppoe_client` 和 `firewall` 五个 stable 插件（每个带 x86_64/aarch64 的 glibc 与 musl 原生库）打成可选包 `veer-plugins.tar.gz`，放进每个架构的 release 归档；部署默认不安装插件，设置 `VEER_INSTALL_PLUGINS=1` 才会安装。安装后仍需手动设置 `plugins_enabled=true` 才会运行插件控制面，进入数据面还需设置 `plugins_dataplane_enabled=true`。`packet_observer`、`router_wizard`、[dns_core](plugins/dns_core/DESIGN.md)、[qos](plugins/qos/DESIGN.md)、[multiwan](plugins/multiwan/DESIGN.md)、[ddns](plugins/ddns/DESIGN.md)、[upnp](plugins/upnp/DESIGN.md) 与 [vpn_core](plugins/vpn_core/README.md) 仍是源码内的 lab 插件，不进入默认发布包。VPN 插件支持内核 WireGuard、Mihomo、sing-box 和外部 TUN，通过 WAN Core 边界和双向 TC 适配器接入核心：支持 ingress 交接的 helper 使用单接口边界，其余环境使用 veth 兼容路径，内部 peer 对普通界面隐藏。现有 LAN/出向 NAT 可选择隧道出口，无需关闭快速 NAT。插件架构、开发接口和边界说明见 [PLUGIN.md](PLUGIN.md)。
+`release.sh` packs the five stable plugins `wan_core`, `lan_core`, `vtolocal`, `pppoe_client` and `firewall` (each with native libraries for glibc and musl on x86_64/aarch64) into the optional package `veer-plugins.tar.gz`, which is included in the release archive of every architecture. The deployment installs no plugins by default; `VEER_INSTALL_PLUGINS=1` installs them. After that, `plugins_enabled=true` must still be set by hand before plugin control planes run, and `plugins_dataplane_enabled=true` before they enter the dataplane. `packet_observer`, `router_wizard`, [dns_core](plugins/dns_core/DESIGN.md), [qos](plugins/qos/DESIGN.md), [multiwan](plugins/multiwan/DESIGN.md), [ddns](plugins/ddns/DESIGN.md), [upnp](plugins/upnp/DESIGN.md) and [vpn_core](plugins/vpn_core/README.md) are still lab plugins in the source tree and not part of the default release package. The VPN plugin supports kernel WireGuard, Mihomo, sing-box and external TUNs, and connects to the core through the WAN Core border and a two-way TC adapter: with a helper that can hand over at ingress it uses a single-interface border, elsewhere a veth-compatible path whose internal peer is hidden from ordinary views. Existing LANs and outbound NAT can choose a tunnel as their exit without turning fast NAT off. The plugin architecture, the development interfaces and their boundaries are described in [PLUGIN.md](PLUGIN.md).
 
-## 平台与依赖
+## Platforms and dependencies
 
-PPPoE/WireGuard 可选择编译 [内核扩展](KERNEL.md)，为 TC 提供 GSO 分段和 skb 头部处理能力。默认构建与部署不加载该模块；增强构建需要匹配目标内核的 `.ko`，能力探测失败时使用基础路径。构建、生命周期和实测数据见该指南。
+PPPoE/WireGuard can optionally use a compiled [kernel extension](KERNEL.md) that gives TC GSO segmentation and skb header handling. The default build and deployment do not load this module; the enhanced build needs a `.ko` that matches the target kernel, and the basic path is used when the capability probe fails. Building, life cycle and measurements are in that guide.
 
-推荐运行环境：
+Recommended environments:
 
 - Debian 11+
 - Ubuntu 22.04+
 - RHEL-compatible 9+
 - Fedora 38+
 - Alpine 3.19+
-- Proxmox VE 7+，更推荐 PVE 8+
+- Proxmox VE 7+, preferably PVE 8+
 
-最终以宿主机实际内核版本和 eBPF 能力为准，不只看发行版版本号。旧内核可能只能运行用户态路径，或无法稳定使用内核 dataplane。默认 full 插件沙箱还要求 cgroup v2 提供 `cpu`、`memory`、`pids` controller；不满足时核心仍可运行，但外部插件会被拒绝启动。
+What counts in the end is the host's actual kernel version and eBPF support, not only the version number of the distribution. An old kernel may be able to run only the userspace path, or not use the kernel dataplane reliably. The default full plugin sandbox also needs cgroup v2 with the `cpu`, `memory` and `pids` controllers; without them the core still runs, but external plugins are refused.
 
-引导脚本同时安装 nftables 和 iptables：透明用户态转发目前仍需要 iptables 的 socket match 与 mangle MARK 支持，不能只安装 nftables。systemd 与 OpenRC 部署均设置 65535 的文件句柄上限。systemd 保留 `ProtectSystem=strict`，插件 namespace 的创建和删除由父进程进入宿主挂载空间执行，以保留跨服务重启的命名 namespace；打开该句柄需要父进程具有 `CAP_SYS_PTRACE`，插件子进程不继承此权限。
+The bootstrap script installs both nftables and iptables: transparent userspace forwarding still needs the socket match and mangle MARK support of iptables, so nftables alone is not enough. Both systemd and OpenRC deployments set the limit of file descriptors to 65535. systemd keeps `ProtectSystem=strict`; plugin namespaces are created and deleted by the parent process inside the host's mount namespace, so that named namespaces survive service restarts. Opening that handle needs `CAP_SYS_PTRACE` in the parent process, and plugin child processes do not inherit it.
 
-OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服务；每次启动将 Veer 与 supervisor 分配到不同子组，供插件启用 cpu/memory/pids 资源隔离。热更新保留的 worker 不会被移动或清理；停止服务时只移除空 cgroup。已有的 cgroup 挂载与 controller 配置不会被重新挂载或替换。
+The OpenRC deployment starts and enables the system's `cgroups` service when cgroups are not mounted yet. Each start puts Veer and the supervisor into different subgroups, so that plugins can have cpu/memory/pids isolation. Workers kept across a hot update are not moved or cleaned up, and stopping the service removes only empty cgroups. Existing cgroup mounts and controller settings are not remounted or replaced.
 
-两种服务管理器每次启动都会准备 `/run/netns`、bpffs 与状态目录，确保重启系统后仍可启动。systemd 用前置服务准备宿主目录与挂载，Veer 主进程继续使用上述文件系统保护。
+With both service managers every start prepares `/run/netns`, bpffs and the state directory, so the service also starts after a reboot. systemd uses a preceding service to prepare host directories and mounts, while the main Veer process keeps the file system protection described above.
 
-托管网络的运行时桥使用 netlink，跨上述发行版可用；“持久化桥”目前只写 `/etc/network/interfaces`。RHEL/Fedora 默认使用 NetworkManager 时，应由 `nmcli` 或发行版网络配置管理宿主桥。
+The runtime bridges of managed networks use netlink and work across the distributions above; "persist the bridge" at present writes only `/etc/network/interfaces`. Where RHEL/Fedora use NetworkManager by default, manage the host's bridge with `nmcli` or the distribution's network configuration.
 
-构建要求：
+Build requirements:
 
-- Rust（stable）与 cargo；veer、插件 worker 和 bundled 原生插件都由 Rust 编译，不再需要 Go
-- 交叉构建与发布：rustup 目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（veer）与 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（插件 worker 与插件），以及 `cargo-zigbuild` 和 zig（`pip install ziglang==0.15.2 cargo-zigbuild`）
+- Rust (stable) and cargo; veer, the plugin worker and the bundled native plugins are all compiled from Rust, and Go is no longer needed
+- For cross builds and releases: the rustup targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (veer) and `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (plugin worker and plugins), plus `cargo-zigbuild` and zig (`pip install ziglang==0.15.2 cargo-zigbuild`)
 - `clang`
-- Debian/Ubuntu 通常需要 `linux-libc-dev`
-- RHEL-compatible/Fedora 通常需要 `kernel-headers`
-- `release.sh` 的发布前检查在 Linux 构建机上按本机目标编译，需要 C 编译器 `cc`
+- Debian/Ubuntu usually need `linux-libc-dev`
+- RHEL-compatible systems and Fedora usually need `kernel-headers`
+- The checks `release.sh` runs before a release are compiled for the build machine itself (Linux) and need the C compiler `cc`
 
-运行内核 dataplane、透明转发或低位端口可能需要：
+Running the kernel dataplane, transparent forwarding or low ports may need:
 
 - `CAP_NET_BIND_SERVICE`
 - `CAP_NET_RAW`
@@ -530,40 +532,40 @@ OpenRC 部署会在 cgroup 尚未挂载时启动并启用系统的 `cgroups` 服
 - `CAP_BPF`
 - `CAP_PERFMON`
 
-## 构建与测试
+## Build and test
 
-本地构建（本机目标，`target/release/veer`；先用 `sh scripts/build-all-ebpf.sh` 生成要嵌入的 eBPF 对象与本机插件 worker）：
+A local build (for this host, `target/release/veer`; run `sh scripts/build-all-ebpf.sh` first to build the eBPF objects to embed and the plugin worker for this host):
 
 ```bash
 cargo build --release -p veer
 ```
 
-`cargo build` 的输出目录可用 `CARGO_TARGET_DIR` 改到别处，`release.sh` 与 `scripts/build-native-plugins.sh` 同样使用它。
+`CARGO_TARGET_DIR` moves the output directory of `cargo build` elsewhere; `release.sh` and `scripts/build-native-plugins.sh` use it too.
 
-交叉构建 Linux 二进制：
+Cross-building Linux binaries:
 
 ```bash
 ./release.sh
 ```
 
-只构建指定架构：
+Only the given architecture:
 
 ```bash
 ./release.sh amd64
 ./release.sh arm64
 ```
 
-`release.sh` 用 `cargo zigbuild --release --target <arch>-unknown-linux-musl -p veer` 为每个架构编译一个静态链接的 musl 二进制，其中嵌入 core eBPF 对象和该架构的 glibc 与 musl 两份插件 worker（运行时按宿主 libc 选用）；`VEER_KFUNCS_SUPPORT=1` 时加 `--features veer_kfuncs`。每个二进制编译时生成随机的 `VEER_BUILD_NONCE`（16 字节 hex，即 `veer version --json` 的 `build_id`；自行 `cargo build` 不设置时为空），版本号由 `crates/veer/build.rs` 从 git 读取。没有 cargo-zigbuild 时只能编译本机架构（`VEER_BUILD_PLUGIN_BUNDLE=0`），二进制按本机工具链链接本机 libc。编译前 `release.sh` 在 Linux 构建机上校验 eBPF map ABI 与 stable 插件目录（`crates/veer/tests/release_checks.rs`）。同时生成可选的 `veer-plugins.tar.gz` 和独立开发者产物 `veer-plugin-sdk.tar.gz`：
+For every architecture `release.sh` compiles one statically linked musl binary with `cargo zigbuild --release --target <arch>-unknown-linux-musl -p veer`. It embeds the core eBPF objects and the plugin workers of that architecture for glibc and musl (chosen at run time by the host's libc); with `VEER_KFUNCS_SUPPORT=1` it adds `--features veer_kfuncs`. Every binary gets a random `VEER_BUILD_NONCE` at compile time (16 bytes in hex, the `build_id` of `veer version --json`; empty in your own `cargo build` unless set), and `crates/veer/build.rs` reads the version from git. Without cargo-zigbuild only this host's architecture can be compiled (`VEER_BUILD_PLUGIN_BUNDLE=0`), and the binary links this host's libc with the local toolchain. Before compiling, `release.sh` checks the eBPF map ABI and the stable plugin catalog on a Linux build machine (`crates/veer/tests/release_checks.rs`). It also makes the optional `veer-plugins.tar.gz` and the separate developer package `veer-plugin-sdk.tar.gz`:
 
 - `internal/app/ebpf/forward-tc-bpf.o`
 - `internal/app/ebpf/forward-xdp-bpf.o`
 - `internal/app/ebpf/plugin-xdp-dispatcher-bpf.o`
 
-TC 和 XDP 各只有一个对象，开关不再各编一份。`kernel_traffic_stats` 这类设置是对象 `.rodata` 里的 `const volatile` 全局变量（如 `forward_load_traffic_stats`）：veer 加载前写入，并把每处读取直接换成这个值；加载器随后把 `.rodata` 冻结为只读，验证器就把它当常量，只走设置选中的分支，并在 JIT 之前删掉其余代码。测试机上（clang 14/18/21，内核 5.10、5.15、6.12），删完以后的代码比按设置单独编译的对象只多约 0.3%（clang 编译时不知道哪些代码会被删，寄存器分配略有不同）。四轮出口 NAT A/B 测下来，统计开、关时的每包 BPF 开销都和单独编译的对象分不出差别：同一轮内成对比较的差值在 −6 到 +7 ns（约 ±2%）之间，正负不固定，同一个二进制在不同轮次之间也相差约 9 ns。veer 二进制因此小了约 8.5 MB。
+TC and XDP have one object each; switches no longer need a build of their own. Settings such as `kernel_traffic_stats` are `const volatile` globals in the object's `.rodata` (such as `forward_load_traffic_stats`): veer writes them before loading and replaces every read with the value, the loader then freezes `.rodata` read-only, and the verifier treats it as a constant, follows only the branch the setting selects and removes the rest before the JIT. On the test machine (clang 14/18/21, kernels 5.10, 5.15 and 6.12) the remaining code is only about 0.3% larger than an object compiled for the setting (clang does not know at compile time which code will go away, so register allocation differs a little). In four rounds of egress NAT A/B measurements the BPF cost per packet could not be told apart from separately compiled objects, with statistics on or off: paired differences within a round lay between −6 and +7 ns (about ±2%) with no fixed sign, and the same binary also differed by about 9 ns between rounds. This made the veer binary about 8.5 MB smaller.
 
-TC 与 XDP 源码完全相同的辅助函数放在 `internal/app/ebpf/include/forward_common.h`，两个 dataplane 都在各自的 map 与前置声明之后包含它；修改其中任一函数会同时影响两个对象。只在一侧需要或两侧实现不同的函数仍留在各自的 `.c` 文件中。
+Helper functions that are exactly the same in the TC and XDP sources are in `internal/app/ebpf/include/forward_common.h`, which both dataplanes include after their own maps and forward declarations; changing one of them affects both objects. Functions needed on one side only, or implemented differently, stay in their own `.c` file.
 
-只重建 eBPF object 时可使用：
+To rebuild only the eBPF objects:
 
 ```bash
 sh scripts/build-ebpf.sh
@@ -573,162 +575,162 @@ sh scripts/verify-plugin-manifests.sh
 sh scripts/package-plugins.sh
 ```
 
-发布构建优先使用 `release.sh`。上面的脚本仅用于开发时单独重建 eBPF、校验插件或生成插件运行时包。
+For release builds prefer `release.sh`. The scripts above are only for development: rebuilding eBPF alone, checking plugins or making runtime packages of plugins.
 
-### 发布版本
+### Publishing a release
 
-推送 `v*` tag 后，[Release 工作流](../.github/workflows/release.yml)以 `VEER_KFUNCS_SUPPORT=1 bash release.sh amd64 arm64` 构建，再由 `scripts/package-release.sh` 打包，产物如下：
+After a `v*` tag is pushed, the [Release workflow](../.github/workflows/release.yml) builds with `VEER_KFUNCS_SUPPORT=1 bash release.sh amd64 arm64` and packs with `scripts/package-release.sh`. The results are:
 
-- `veer-linux-amd64.tar.gz`、`veer-linux-arm64.tar.gz`：内含二进制、`deploy.sh`、`config.example.json`、插件包、`LICENSE` 和 `VERSION`
+- `veer-linux-amd64.tar.gz`, `veer-linux-arm64.tar.gz`: the binary, `deploy.sh`, `config.example.json`, the plugin package, `LICENSE` and `VERSION`
 - `veer-plugin-sdk.tar.gz`
 - `sha256sums.txt`
 
-产物先作为草稿上传，全部完成后才公开，`releases/latest` 不会指向资产不全的 release；带 `-` 的 tag（如 `v1.3.0-rc.1`）发布为预发布，不会成为 `latest`。每次推送 `main`/`dev` 时，同一工作流也会构建并打包、作为 workflow artifact 保留，但不发布。
+The files are first uploaded to a draft and published only when all are there, so `releases/latest` never points to an incomplete release. A tag with `-` (such as `v1.3.0-rc.1`) is published as a pre-release and does not become `latest`. On every push to `main`/`dev` the same workflow also builds and packs, and keeps the result as a workflow artifact without publishing it.
 
 ```bash
-git tag v1.2.3 <已通过 CI 的 main 提交>
+git tag v1.2.3 <a commit of main that passed CI>
 git push origin v1.2.3
 ```
 
-tag 只能使用 `v0.x.y` 或 `v1.x.y`：`crates/veer/build.rs` 按 Go 模块的版本规则读取 tag（模块路径没有 `/vN` 后缀），v2 及以上的 tag 不会写入二进制。工作流会检查 `veer version` 是否等于 tag，不一致时不发布。bootstrap 默认安装最新 release，因此打 tag 即对所有新部署生效；未打 tag 的 `main` 只影响显式设置 `VEER_REF` 的部署和尚无 release 时的回退构建。
+A tag must be `v0.x.y` or `v1.x.y`: `crates/veer/build.rs` reads tags by the version rules of Go modules (the module path has no `/vN` suffix), so tags of v2 and above are not written into the binary. The workflow checks that `veer version` equals the tag and does not publish otherwise. bootstrap installs the latest release by default, so tagging takes effect for every new deployment; `main` without a tag affects only deployments that set `VEER_REF` explicitly and the fallback build while there is no release.
 
-常规测试：
+The usual tests:
 
 ```bash
-sh scripts/build-all-ebpf.sh  # fresh clone 或清理过 .o 后先执行一次
+sh scripts/build-all-ebpf.sh  # run once after a fresh clone or after removing the .o files
 cargo test --workspace
 node --test internal/app/web_test/*.test.js
 ```
 
-插件发布使用 `sh scripts/verify-plugin-release.sh portable`；root Linux 的完整验收与性能门槛见 [PLUGIN.md](PLUGIN.md#验收边界)。
+For plugin releases use `sh scripts/verify-plugin-release.sh portable`; the full acceptance on Linux as root and the performance gates are in [PLUGIN.md](PLUGIN.md#acceptance-boundaries).
 
-接口状态变化下的内核连接表审计不在默认门禁内，需要 root Linux 与 python3，约 10 分钟：
+The audit of the kernel connection tables under interface changes is not part of the default gates. It needs Linux as root and python3 and takes about 10 minutes:
 
 ```bash
 sh scripts/build-all-ebpf.sh
 cargo build --release -p veer
-# 这项审计是 Go 基线（d136a63）的黑盒测试：由 Go 构建驱动，再对 Rust 的 veer 运行
+# This audit is a black-box test of the Go baseline (d136a63): a driver built with Go runs against the Rust veer
 sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-driver.test
 cd internal/app && sudo env "FORWARD_PERF_BINARY=$PWD/../../target/release/veer" VEER_RUN_FLOW_CHURN_AUDIT=1 \
   /tmp/veer-driver.test -test.run '^TestKernelFlowTablesAcrossInterfaceChurn$' -test.count=1 -test.v -test.timeout=20m
 ```
 
-它启动真实进程并保持 TCP/UDP 流量，对上联、网桥和子接口做 down/up、脱离与重新加入网桥、删除重建和地址变更，每一步之后读取内核 flow 与 NAT 端口表，要求没有条目指向已不存在的接口、已撤下的规则或旧的规则版本，并核对流量恢复；接口只是短暂失去载波或地址、或全 NAT 端口转发在网桥与成员口路径间变化时，还要求原有 TCP 连接不中断。`VEER_FLOW_CHURN_SCENARIO=<名称>` 只运行单个场景。
+It starts real processes with steady TCP/UDP traffic, then takes the uplink, the bridge and child interfaces down and up, removes them from the bridge and adds them back, deletes and recreates them and changes addresses. After each step it reads the kernel's flow and NAT port tables and requires that no entry points to an interface that is gone, a rule that was withdrawn or an old rule version, and that traffic has recovered. When an interface loses only its carrier or address for a moment, or a full NAT port forward moves between the bridge and the member port path, it also requires that existing TCP connections survive. `VEER_FLOW_CHURN_SCENARIO=<name>` runs a single scenario.
 
-兼容性门槛包括：Debian 11、Ubuntu 22.04、Rocky Linux 9、Alpine 3.19 和当前 Fedora 容器中按 bootstrap 源码构建方式进行的真实依赖安装、Rust 工具链安装与 release 构建，以及在该镜像中启动构建出的静态二进制；Ubuntu amd64/arm64 原生 Linux 测试和 core dataplane；实际部署 unit 下命名 namespace 的创建、跨服务退出保留、重启复用和删除。容器只验证发行版用户环境与编译器。
+The compatibility gates include: in containers of Debian 11, Ubuntu 22.04, Rocky Linux 9, Alpine 3.19 and the current Fedora, installing the real dependencies and the Rust toolchain and building a release the way bootstrap builds from source, and starting the resulting static binary in that image; native Linux tests and the core dataplane on Ubuntu amd64/arm64; and, under the units that are actually deployed, creating named namespaces, keeping them when the service exits, reusing them after a restart and deleting them. Containers only verify the user space and the compilers of a distribution.
 
-CI 另外启动官方 Alpine 3.19.8 和 Rocky Linux 9.8 云镜像的 QEMU VM，使用各自默认内核验证实际安装、热更新、崩溃恢复、开机启动、插件沙箱与 TC/XDP 的 IPv4/IPv6 转发和 egress NAT；Alpine 验证 OpenRC 及保留 worker 时的 cgroup 隔离，Rocky 全程保持 SELinux enforcing。镜像固定版本并校验摘要，关键测试被跳过会使验收失败，串口与测试日志保留为 CI artifact。这些结果只覆盖所列镜像与默认策略，自定义内核或 SELinux 策略仍需单独验收。
+CI also starts QEMU VMs from the official Alpine 3.19.8 and Rocky Linux 9.8 cloud images and, on their own default kernels, verifies the actual installation, hot updates, crash recovery, starting at boot, the plugin sandbox, and IPv4/IPv6 forwarding and egress NAT on TC/XDP. Alpine verifies OpenRC and the cgroup isolation with kept workers; Rocky keeps SELinux enforcing throughout. The image versions are fixed and their digests checked, a skipped key test fails the acceptance, and serial and test logs are kept as CI artifacts. These results cover only the listed images and their default policies; a custom kernel or SELinux policy needs its own acceptance.
 
-在装有 QEMU、genisoimage 和 OpenSSH 的 Linux 主机上可复现 VM 验收（可用时使用 KVM，否则使用 TCG）：
+The VM acceptance can be reproduced on a Linux host with QEMU, genisoimage and OpenSSH (with KVM when available, TCG otherwise):
 
 ```bash
 VEER_NATIVE_TRIPLES="x86_64-linux-gnu x86_64-linux-musl" sh scripts/build-all-ebpf.sh
 cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer
 cp target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
-# 静态 musl 的 veer-app 测试二进制：cargo 输出的 Executable 路径
+# The static musl test binary of veer-app: the Executable path printed by cargo
 cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
-cp <上一步输出的 unittests 可执行文件> /tmp/veer-vm.test
-# 启动 daemon 的测试仍由 Go 原测试作黑盒驱动（docs/riir/phase4.md §10），从 Go 基线 d136a63 的源码构建，需要 Go 与 git
+cp <the unittests executable from the previous step> /tmp/veer-vm.test
+# Tests that start the daemon are still driven as black boxes by the original Go tests (docs/riir/phase4.md §10), built from the source of the Go baseline d136a63; this needs Go and git
 sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
 python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
 python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
 ```
 
-旧内核的 eBPF verifier 比新内核更容易拒绝程序：Ubuntu 22.04 初版内核（5.15.0-25）上，TC 对象里的一次 BPF-to-BPF 调用曾使 `forward_ingress_v4_egress_nat` 超过 100 万条指令的处理上限，整个 TC 数据面因此退回用户态，而新内核照常加载。CI 因此还用 QEMU 依次启动 Debian 11（5.10.0-32）、Ubuntu 22.04 初版（5.15.0-25）、Ubuntu 22.04 更新（5.15.0-203）和 Debian 12（6.1.0-50）的发行版内核，在其中用运行时的加载方式载入嵌入的 TC、TC-stats、XDP、XDP-stats 对象和 XDP 插件 dispatcher，任一程序被拒绝或测试被跳过即失败。内核包固定版本并校验 SHA256，从会长期保留该文件的归档下载（Launchpad、archive.debian.org、snapshot.debian.org）。这项检查只证明能加载，不跑转发流量。本地需要 QEMU、busybox 和 dpkg-deb：
+The eBPF verifier of an old kernel rejects programs more easily than that of a new one. On the first kernel of Ubuntu 22.04 (5.15.0-25), one BPF-to-BPF call in the TC object once pushed `forward_ingress_v4_egress_nat` over the limit of 1 million processed instructions, so the whole TC dataplane fell back to userspace while newer kernels loaded it as usual. CI therefore also boots the distribution kernels of Debian 11 (5.10.0-32), the first Ubuntu 22.04 (5.15.0-25), the updated Ubuntu 22.04 (5.15.0-203) and Debian 12 (6.1.0-50) in QEMU one after another, and loads the embedded TC, TC-stats, XDP and XDP-stats objects and the XDP plugin dispatcher the way the runtime does; a rejected program or a skipped test is a failure. The kernel packages have fixed versions and checked SHA256 sums and come from archives that keep them for a long time (Launchpad, archive.debian.org, snapshot.debian.org). This check only proves that the programs load; it runs no forwarding traffic. Locally it needs QEMU, busybox and dpkg-deb:
 
 ```bash
 sh scripts/build-ebpf.sh
 sh scripts/build-plugin-ebpf.sh
 cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
-cp <上一步输出的 unittests 可执行文件> /tmp/veer-kernel-load.test
+cp <the unittests executable from the previous step> /tmp/veer-kernel-load.test
 python3 scripts/verify-kernel-load-matrix.py --test-binary /tmp/veer-kernel-load.test
 ```
 
-新建 egress NAT 连接由单独的 tail-call 程序 `forward_ingress_v4_egress_nat_new` 打开。为新连接找空闲 NAT 端口最多试 3×64 次，verifier 会对探测之后的代码按每种探测结果各走一遍，所以探测放在哪个程序，哪个程序就离上限最近。拆出后，5.15.0-25 上 `forward_ingress_v4_egress_nat` 约 8 万条，新程序约 18 万条，拆分前前者约 44 万条。dispatcher 查不到 flow 时直接 tail call 新程序，新连接首包经过的 tail call 次数不变，插件 Hook 的预算也不受影响。
+New egress NAT connections are opened by a separate tail-call program, `forward_ingress_v4_egress_nat_new`. Finding a free NAT port for a new connection takes up to 3×64 attempts, and the verifier walks the code after the probes once for every kind of probe result, so the program that contains the probes is the one closest to the limit. After the split, on 5.15.0-25, `forward_ingress_v4_egress_nat` takes about 80,000 instructions and the new program about 180,000; before it, the former took about 440,000. When the dispatcher finds no flow it tail-calls the new program directly, so the first packet of a new connection passes the same number of tail calls as before and the budget for plugin hooks is not affected.
 
-最低兼容版本不代表发行版仍受上游安全维护，生产环境应选择仍在维护的版本。[Debian 11 的官方 LTS 已于 2026-08-31 结束](https://www.debian.org/releases/bullseye/)；其 CI 容器仅使用 archive.debian.org 上 LTS 结束后冻结的归档源验证旧版用户环境，安装脚本不会替用户修改 apt 源。RHEL-compatible 系统会保留已安装的 `curl-minimal` / `coreutils-single`，避免与完整版软件包冲突。
+The lowest compatible version does not mean that a distribution still gets security maintenance upstream; choose a maintained version for production. [The official LTS of Debian 11 ended on 2026-08-31](https://www.debian.org/releases/bullseye/); its CI container uses only the archive frozen on archive.debian.org after the end of LTS to verify the old user space, and the installation script does not change your apt sources. RHEL-compatible systems keep an installed `curl-minimal` / `coreutils-single` to avoid conflicts with the full packages.
 
-## WHMCS 插件
+## WHMCS addon
 
-WHMCS addon 插件源码位于：
+The source of the WHMCS addon is in:
 
 ```text
 whmcs/forward/
 ```
 
-部署到 WHMCS：
+Deploy it to WHMCS:
 
 ```text
 modules/addons/forward/
 ```
 
-最少配置：
+The minimum configuration:
 
-- `默认 Veer API 地址`
-- `默认 Veer Bearer Token`，对应 `config.json` 的 `web_token`
-- `默认入口 IP`，或按宿主机配置 `server_ip_server_map`
+- `默认 Veer API 地址` (the default Veer API address)
+- `默认 Veer Bearer Token` (the default Veer Bearer token), which is `web_token` in `config.json`
+- `默认入口 IP` (the default entry IP), or `server_ip_server_map` per host
 
-多宿主机场景建议配置：
+Recommended with several hosts:
 
 - `server_ip_server_map`
 - `api_server_map`
 - `allowed_product_ids`
-- 按产品配置端口规则和共享站点上限
+- Limits for port rules and shared sites per product
 
-客户同步、暂停、恢复和终止操作只同步已有客户/服务归属记录，不再按后端 IP 自动认领远端资源。管理员全量同步导入的未绑定资源保持无归属，后续需显式分配；历史重复绑定不会自动选择一个客户。暂停、恢复使用 `/api/rules/enabled` 和 `/api/sites/enabled` 的明确状态接口，请先升级 Veer 服务端再升级 addon；旧服务端不支持该接口时会报错，不回退到可能因重试而反转状态的 `toggle`。
+Synchronizing, suspending, unsuspending and terminating a client only synchronizes records that already belong to the client or service; remote resources are no longer claimed automatically by their backend IP. Unbound resources imported by an administrator's full synchronization stay without an owner until they are assigned explicitly, and old duplicate bindings are not resolved to one client automatically. Suspending and unsuspending use the explicit state APIs `/api/rules/enabled` and `/api/sites/enabled`, so upgrade the Veer server before the addon; with an old server that lacks them the addon reports an error and does not fall back to `toggle`, which a retry could reverse.
 
-## 安全建议
+## Security recommendations
 
-- 不要提交真实 `config.json`
-- 不要泄露 `web_token`
-- 系统账户登录只放管理员（uid 0 和 `web_admin_groups`），并且只在 HTTPS 或本机连接上接受密码；需要更严格时用 `web_root_login: false` 禁止 root 直接登录
-- 管理面默认绑定 `127.0.0.1`，不要无保护暴露到公网
-- 如需远程管理，建议放在 VPN、堡垒机、反向代理鉴权或受限管理网后面
-- 部署脚本仅在首次交互安装时显示新生成的管理令牌；升级或非交互执行会隐藏令牌，避免写入自动化日志
-- WHMCS 插件里的 Veer Bearer Token 与 `web_token` 是同一个认证语义
+- Do not commit your real `config.json`
+- Do not leak `web_token`
+- Only administrators (uid 0 and `web_admin_groups`) can sign in with a system account, and the password is accepted only over HTTPS or a local connection; to be stricter, forbid root to sign in directly with `web_root_login: false`
+- The management interface is bound to `127.0.0.1` by default; do not expose it to the Internet without protection
+- For remote management, put it behind a VPN, a bastion host, a reverse proxy with authentication or a restricted management network
+- The deployment script shows newly made management tokens only in a first, interactive installation; upgrades and non-interactive runs hide them, so that they do not end up in automation logs
+- The Veer Bearer token in the WHMCS addon means the same authentication as `web_token`
 
-本文记录 Veer 的信任模型、默认门禁和仍需由部署者承担的边界。
+This section describes Veer's trust model, its default gates and the boundaries that remain the job of whoever deploys it.
 
-### 信任模型
+### Trust model
 
-Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/XDP、nftables 与网络命名空间。获得 `web_token` 的主体，以及能用系统账户登录的主机管理员，都等同于网络管理员；获得 `web_token` 和 `plugin_admin_token` 的主体还可以安装、信任、启停和更新插件。宿主机 root 始终在信任边界内，Veer 不试图防御 root。
+Veer is a control plane for the host's network, and its core process has to change interfaces, routes, TC/XDP, nftables and network namespaces. Whoever has `web_token`, and every host administrator who can sign in with a system account, is equivalent to a network administrator; whoever has both `web_token` and `plugin_admin_token` can also install, trust, enable, disable and update plugins. The host's root is always inside the trust boundary, and Veer does not try to defend against root.
 
-管理 API 不内置 TLS。默认回环监听是安全基线；远程管理必须置于受信管理网、VPN、堡垒机或启用 TLS 和访问控制的反向代理之后。`/healthz` 与 `/readyz` 故意匿名开放，只返回最小存活状态；其余 `/api/*`、`/metrics` 与 `/debug/pprof/` 均需要 Bearer Token 或网页会话（`/api/auth/*` 登录接口除外）。
+Listening on loopback, the default, is the security baseline. Remote management must be inside a trusted management network or a VPN, behind a bastion host, or behind a reverse proxy with TLS and access control; an interface that can be reached from outside should have `web_tls` on. `/healthz` and `/readyz` are open without authentication on purpose and return only a minimal liveness state; all other `/api/*`, `/metrics` and `/debug/pprof/` need a Bearer token or a web session (except the sign-in endpoints under `/api/auth/*`).
 
-### 已有门禁
+### Gates in place
 
-| 边界 | 门禁 | 使用影响 |
+| Boundary | Gate | What it means in use |
 | --- | --- | --- |
-| 管理面 | 默认 `127.0.0.1`、常量时间令牌比较、失败尝试限速（网页登录与 Bearer 共用，可信代理按真实客户端计数）；系统账户只放管理员、只在 HTTPS 或本机连接上接受密码；`deploy.sh` 对新建远程配置、首次从回环地址改为远程监听或在远程监听下显式轮换令牌时要求至少 24 个字符；既有远程配置的短令牌为兼容升级仅告警、不会阻断；网页会话 Cookie 为 HttpOnly + SameSite=Strict（HTTPS 下 Secure），写请求要求 CSRF 令牌并校验 Origin；无 CORS、请求体和 HTTP 超时上限 | 正常请求无感；连续输错密码或令牌会短暂返回 `429`；既有短令牌应安排轮换 |
-| 浏览器 | CSP、禁止嵌套、无引用来源、能力策略；插件 UI 在无同源权限的 sandbox iframe 中运行，拿不到会话 | 浏览器只持有 HttpOnly 会话 Cookie，空闲 30 分钟或 12 小时后需重新登录；旧版保存在 `localStorage` 的令牌打开面板时自动换成会话并删除；插件高权令牌仅保存在当前标签页 `sessionStorage`，登出时清除 |
-| 本地文件 | 配置、SQLite/WAL/SHM、插件密钥与 IPC 默认 `0600/0700`；拒绝敏感路径符号链接 | 权限不安全时启动阶段自动收紧或拒绝 |
-| 插件供应链 | 插件默认关闭；包签名、发布者审核、TUF 仓库元数据、摘要复核、原子安装/回滚与配额 | 首次发布者或权限扩张需要一次明确审核 |
-| 插件运行时 | 默认独立进程、full sandbox、seccomp/cgroup/资源上限、显式权限与网络 CIDR、Host broker | 宿主机不满足 full sandbox 时拒绝外部插件，不静默降级 |
-| 共享站点 | QUIC 默认关闭；UDP 443 与普通规则统一做冲突校验；只解密协议公开的 Initial 以读取 SNI，握手分片、数据报和会话均有数量/字节/空闲上限 | QUIC 仍是 TLS 透传，Veer 不持有站点私钥、不验证后端证书，也不隐藏 SNI |
-| WHMCS | 登录会话、CSRF、资源归属、产品/IP/端口/协议/配额校验、输出转义；同一客户创建操作由数据库行锁串行化 | 正常操作无感，并发超额创建会按既定配额拒绝 |
+| Management interface | `127.0.0.1` by default, constant-time token comparison, rate limit on failed attempts (shared by web sign-in and Bearer, counted by the real client behind a trusted proxy); system accounts are limited to administrators and their password is accepted only over HTTPS or a local connection; `deploy.sh` requires at least 24 characters for a new remote configuration, a first change from loopback to a remote address, or an explicit token rotation on a remote listener, while a short token in an existing remote configuration only causes a warning, so that upgrades keep working; the web session cookie is HttpOnly + SameSite=Strict (Secure over HTTPS), and writes need a CSRF token and have their Origin checked; no CORS, limits on request bodies and HTTP timeouts | Normal requests notice nothing; repeated wrong passwords or tokens get `429` for a short time; plan to rotate existing short tokens |
+| Browser | CSP, no embedding, no referrer, a permissions policy; plugin UIs run in a sandboxed iframe without same-origin rights and cannot reach the session | The browser holds only an HttpOnly session cookie and must sign in again after 30 idle minutes or 12 hours; a token kept in `localStorage` by an old version is exchanged for a session and deleted when the panel opens; the privileged plugin token is kept only in the tab's `sessionStorage` and cleared at sign-out |
+| Local files | The configuration, SQLite/WAL/SHM, plugin keys and IPC are `0600/0700` by default; symbolic links at sensitive paths are refused | Unsafe permissions are tightened at start, or the start is refused |
+| Plugin supply chain | Plugins are off by default; package signatures, publisher review, TUF repository metadata, digests checked again, atomic installation/rollback and quotas | The first use of a publisher and any extension of permissions need one explicit review |
+| Plugin runtime | A separate process by default, full sandbox, seccomp/cgroup/resource limits, explicit permissions and network CIDRs, a host broker | If the host cannot offer the full sandbox, external plugins are refused instead of silently degraded |
+| Shared sites | QUIC is off by default; UDP 443 is checked for conflicts together with ordinary rules; only the Initial, which the protocol makes public, is decrypted to read the SNI, and handshake fragments, datagrams and sessions have limits on number, bytes and idle time | QUIC is still TLS passthrough: Veer does not hold the site's private key, does not verify the backend's certificate and does not hide the SNI |
+| WHMCS | Sign-in session, CSRF, ownership of resources, checks of product/IP/port/protocol/quota, escaped output; creations by one client are serialized with a database row lock | Normal operations notice nothing; concurrent creations above the limit are refused by the quota |
 
-共享 HTTP 按每个请求选择路由并重建来源转发头，不能通过第二个 keep-alive 请求沿用首次检查绕过校验。WHMCS 客户及服务生命周期同步只使用已有归属，后端 IP 匹配不是资源所有权证明；管理员导入的未绑定资源不会自动授予客户。自动暂停、恢复使用幂等的明确状态接口。
+Shared HTTP chooses the route per request and rebuilds the forwarding headers, so a second keep-alive request cannot slip through on the first one's check. Synchronizing WHMCS clients and the life cycle of services uses existing ownership only; a matching backend IP does not prove ownership of a resource, and unbound resources imported by an administrator are not given to a client automatically. Automatic suspending and unsuspending use idempotent APIs with explicit states.
 
-### 部署要求
+### Deployment requirements
 
-- 使用部署脚本生成的随机令牌，分别保存 `web_token` 与 `plugin_admin_token`，不要复用。新安装的配置只保存它们的 SHA-256；已有安装可用 `veer token hash` 转换（见“令牌只保存 SHA-256”）。
-- 不要把 `config.json`、`forward.db*`、`*.veer-secrets.key` 或部署输出上传到工单、日志平台和制品仓库。
-- 非回环管理监听不得直接暴露在公网明文链路上。反向代理应自行限制来源并校验证书。
-- 只安装来源可信的插件。签名证明发布来源与完整性，不等同于代码安全审计；外部 dataplane 插件会执行受信 eBPF 对象。
-- 远程插件安装默认关闭（`plugins_remote_install_enabled=false`）。本地受信任插件可显式声明 `exec`，命令通过父进程以服务权限运行，不受 JS 沙箱、`net_access` 和单插件 cgroup 限制；须保护本地代码和可执行文件并校验远程动作参数。开启远程安装会禁止 exec，并拒绝声明该权限的网络插件包。
-- 共享站点启用 QUIC 前，应确认 UDP `443` 已放行且后端同一 HTTPS 端口确实提供 QUIC。ECH 隐藏实际 SNI、连接迁移、复用客户端端点时的未知 CID 轮换和后端 TLS 身份校验不由当前共享代理处理。
-- WHMCS 的共享站点功能目前校验客户后端 IP 归属，但不证明客户拥有所填写的域名。多租户环境应在开放该功能前增加业务侧域名验证，或仅向可信客户开放。
+- Use the random tokens made by the deployment script, store `web_token` and `plugin_admin_token` separately and do not reuse them. The configuration of a new installation keeps only their SHA-256; convert an existing one with `veer token hash` (see "Keeping only the SHA-256 of tokens").
+- Do not upload `config.json`, `forward.db*`, `*.veer-secrets.key` or the output of the deployment to tickets, log platforms or artifact repositories.
+- A management listener outside loopback must not be exposed directly on a plain Internet link. A reverse proxy should limit the sources itself and verify certificates.
+- Install plugins only from sources you trust. A signature proves the publisher and integrity and is not a security audit of the code; external dataplane plugins run trusted eBPF objects.
+- Remote plugin installation is off by default (`plugins_remote_install_enabled=false`). A locally trusted plugin can declare `exec` explicitly; its commands run through the parent process with the service's privileges and are not limited by the plugin sandbox, `net_access` or the plugin's cgroup, so protect local code and executables and check the parameters of remote actions. Turning remote installation on forbids exec and refuses plugin packages from the network that declare this permission.
+- Before turning QUIC on for a shared site, make sure that UDP `443` is allowed and that the backend really offers QUIC on the same HTTPS port. An actual SNI hidden by ECH, connection migration, rotation of unknown CIDs when a client endpoint is reused, and verification of the backend's TLS identity are not handled by the shared proxy at present.
+- The shared sites of WHMCS check at present that the backend IP belongs to the client, but do not prove that the client owns the domain entered. In a multi-tenant environment, add a domain verification on the business side before offering this feature, or offer it only to trusted clients.
 
-### 保留风险与后续门禁
+### Remaining risks and further gates
 
-1. 系统账户登录直接读 `/etc/shadow`，不经过 PAM：PAM 里的锁定、二次验证和访问控制策略对网页登录不生效，LDAP/SSSD 账户不能登录；网页登录目前没有二次验证，暴力破解依靠限速和 fail2ban。访问令牌仍是一个长期共享凭据，暂不支持多个具名 API 令牌。
-2. 核心服务仍是高权限网络守护进程。systemd 已限制可写路径和 capability 集，但 `CAP_SYS_ADMIN` 等能力由插件命名空间与网络编排路径需要；应继续拆分可由低权限 broker 承担的操作。
-3. WHMCS 域名所有权和跨进程配额分别属于业务授权与并发边界。本次已修复配额竞态；域名验证需要结合实际域名资产来源设计，不能用 DNS 解析结果冒充所有权证明。
-4. 稳定性和性能测试需要 root Linux、真实内核能力和可重复的硬件基线，发布前应在专用测试机按发布风险运行 `sh scripts/verify-plugin-release.sh stability` 与 `performance`。`privileged`（插件特权集成与 PPPoE 黑盒）已在 GitHub CI 中以 root 运行，专用测试机上仍可手动复跑。
+1. Signing in with a system account reads `/etc/shadow` directly and does not go through PAM: lockout, second factors and access control policies in PAM do not apply to the web sign-in, and LDAP/SSSD accounts cannot sign in. The web sign-in has no second factor at present and relies on the rate limit and fail2ban against guessing. The access token is still one long-lived shared credential; several named API tokens are not supported yet.
+2. The core service is still a network daemon with high privileges. systemd limits the writable paths and the capability set, but `CAP_SYS_ADMIN` and others are needed for plugin namespaces and network orchestration; operations that a broker with low privileges could take over should go on being split off.
+3. Domain ownership and quotas across processes in WHMCS are boundaries of business authorization and of concurrency. The quota race has been fixed; domain verification has to be designed around the actual source of domain assets, and a DNS result must not be passed off as proof of ownership.
+4. Stability and performance tests need Linux as root, real kernel capabilities and a repeatable hardware baseline. Before a release, run `sh scripts/verify-plugin-release.sh stability` and `performance` on a dedicated test machine according to the risk of the release. `privileged` (privileged plugin integration and the PPPoE black box) already runs as root in GitHub CI and can still be repeated by hand on a dedicated test machine.
 
-### 发布门禁
+### Release gates
 
-GitHub CI 执行 Rust 测试、clippy、cargo audit、Go 黑盒驱动（Go 基线的测试）的 vet 与构建、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
+GitHub CI runs the Rust tests, clippy, cargo audit, vet and build of the Go black-box drivers (the tests of the Go baseline), Node unit tests, Playwright E2E, npm audit, PHP syntax, shellcheck, the plugin SDK contract and deterministic packaging, and as root the privileged plugin integration tests and the PPPoE black box (any skipped test is a failure). Every change to a security gate must come with a regression test and must not pass by degrading silently.
 
 ## License
 

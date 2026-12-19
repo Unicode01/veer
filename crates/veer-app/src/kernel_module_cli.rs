@@ -5,7 +5,7 @@
 //! flags are Go's `flag.FlagSet` (ContinueOnError, output to stderr),
 //! veer-gocompat's `flag::FlagSet`. Not in Go: `veer kfuncs dkms`, `build
 //! --dkms-output` and the DKMS and automatic build lines of `status`
-//! (docs/KERNEL.md "内核升级后自动重编").
+//! (docs/KERNEL.md "Rebuilding automatically after a kernel upgrade").
 
 use std::io::Write;
 

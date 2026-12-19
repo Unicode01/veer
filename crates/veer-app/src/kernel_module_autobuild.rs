@@ -1,10 +1,11 @@
 //! The daemon's build of the optional module after a kernel upgrade
-//! (docs/KERNEL.md "内核升级后自动重编"). On a host that ran `veer kfuncs dkms
-//! install`, a daemon that is ready on a kernel without a module, and with
-//! none loaded, builds one in the background at nice 19 and installs it
-//! beside the binary. Then it writes the hot restart marker and exits; the
-//! service manager starts it again, and the new process loads the module
-//! with the kernel state kept and removes the marker once it is ready.
+//! (docs/KERNEL.md "Rebuilding automatically after a kernel upgrade").
+//! On a host that ran `veer kfuncs dkms install`, a daemon that is ready on
+//! a kernel without a module, and with none loaded, builds one in the
+//! background at nice 19 and installs it beside the binary. Then it writes
+//! the hot restart marker and exits; the service manager starts it again,
+//! and the new process loads the module with the kernel state kept and
+//! removes the marker once it is ready.
 //!
 //! Networking never waits for the build: the daemon runs the base dataplane
 //! until the module is there.

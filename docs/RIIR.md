@@ -1,234 +1,236 @@
-# Veer 主程序 Rust 重写（RIIR）方案
+# Plan for Rewriting the Veer Main Program in Rust (RIIR)
 
-状态：草案，2026-11-25。分支 `riir`。
+English | [简体中文](RIIR.zh-CN.md)
 
-## 1. 目标与范围
+Status: draft, 2026-11-25. Branch `riir`.
 
-**基线**：Go 版 `d136a63c80431695fff77fffbe647f11cfa232a1`（本地 tag `riir-go-baseline`，即 2026-11-25 的 dev，也是 PVE 正在运行的版本）。所有对照、兼容性和 A/B 都以它为准。
+## 1. Goals and scope
 
-**重写的部分**：`main.go` 和 `internal/`，共约 14.5 万行非测试 Go 代码（`internal/app` 占 12.8 万行），另有 13.4 万行测试。
+**Baseline**: the Go version `d136a63c80431695fff77fffbe647f11cfa232a1` (local tag `riir-go-baseline`, which is dev of 2026-11-25 and the version PVE is running). All comparisons, compatibility and A/B tests are against it.
 
-**不重写的部分**：
-- eBPF C 程序（`internal/app/ebpf/*.c`）；
-- WebUI（`internal/app/web`）；
-- 插件、插件 SDK、插件 worker 和 keeper（这些已经是 Rust）；
-- `deploy.sh` 和 `bootstrap.sh`：只在构建方式变化的地方调整。
+**What is rewritten**: `main.go` and `internal/`, about 145,000 lines of Go without tests (128,000 of them in `internal/app`), plus 134,000 lines of tests.
 
-**完成标准**：Rust 版可以原地替换 Go 版。
-- 配置文件、数据库、安装目录里的文件、HTTP API、命令行和 bpffs 上的 pin 都保持不变，现有安装不需要迁移。
-- 从 Go 版热重启到 Rust 版、再从 Rust 版热重启回 Go 版，NAT 连接和规则计数都保留。这也是切换和回滚的方式。
-- 通过现有的黑盒集成测试和 CI，包括多架构构建和内核矩阵。
-- A/B 对照没有功能回退；性能和内存不比 Go 版差。
+**What is not rewritten**:
+- the eBPF C programs (`internal/app/ebpf/*.c`);
+- the WebUI (`internal/app/web`);
+- plugins, the plugin SDK, the plugin worker and the keeper (these are Rust already);
+- `deploy.sh` and `bootstrap.sh`: adjusted only where the way of building changes.
 
-**为什么做**：主要是 ABI，内存是次要收益。
-- Go 版手工维护了约 58 个与 C 结构对应的 eBPF map 结构，靠手写字节序编解码和大小检查保持一致。
-- 不用 cgo 就无法承载 C ABI 的插件库，插件只能跑在独立 worker 里，靠 socket 协议加"worker 本地 syscall"绕开。
-- netlink、ioctl、kfuncs 交接 ABI、SCM_RIGHTS 这些底层接口在 Go 里写起来都很绕。
+**Done means**: the Rust version can replace the Go version in place.
+- The configuration file, the database, the files in the installation directory, the HTTP API, the command line and the pins on bpffs all stay the same, and existing installations need no migration.
+- A hot restart from the Go version to the Rust version, and from the Rust version back to the Go version, keeps NAT connections and rule counters. This is also how to switch and to roll back.
+- The existing black-box integration tests and CI pass, including the builds for several architectures and the kernel matrix.
+- The A/B comparison shows no loss of function; performance and memory are no worse than with the Go version.
 
-Rust 版可以用 `#[repr(C)]` 和由头文件生成的类型对齐 eBPF 结构，宿主与 worker、SDK、插件共用类型 crate。预计主进程实际内存占用能少 20 到 30 MB；转发性能不变，因为转发全在 eBPF 里。
+**Why**: mainly the ABI; memory is a secondary gain.
+- The Go version maintains by hand about 58 eBPF map structures that correspond to C structures, kept in line by hand-written byte-order encoding and size checks.
+- Without cgo it cannot carry plugin libraries with a C ABI, so plugins can only run in separate workers, worked around with a socket protocol plus "system calls local to the worker".
+- Low-level interfaces such as netlink, ioctl, the handover ABI of kfuncs and SCM_RIGHTS are all awkward to write in Go.
 
-## 2. 必须保持不变的约定
+The Rust version can match the eBPF structures with `#[repr(C)]` and types generated from the headers, and host, worker, SDK and plugins can share type crates. The real memory of the main process is expected to drop by 20 to 30 MB; forwarding performance does not change, because forwarding is entirely in eBPF.
 
-下面每一类都单独盘点成清单，位于 `docs/riir/`。清单是重写时逐条对照的依据。
+## 2. Contracts that must not change
 
-只有这些对外约定必须和 Go 版兼容。清单以外的部分不要求逐行照搬 Go（用户 2026-11-25 确认）：内部结构、算法、并发方式都可以重构和优化，只要功能一致；其余错误和日志的措辞可以改，意思不变即可；Go 版的 bug 可以顺手修。每处有意的行为差异都记进移植报告，A/B 对照时按预期差异处理。细则见 `docs/riir/CONVENTIONS.md` §1。
+Each kind below is taken stock of in a list of its own under `docs/riir/`. The rewrite is checked against these lists item by item.
 
-| 类别 | 清单 | 内容 |
+Only these external contracts have to be compatible with the Go version. What is outside the lists need not follow Go line by line (confirmed by the user on 2026-11-25): internal structure, algorithms and concurrency can all be refactored and optimized as long as the function is the same; the wording of other errors and logs can change as long as the meaning stays; bugs of the Go version can be fixed along the way. Every intended difference in behaviour is recorded in the porting report and treated as expected in the A/B comparison. For the details see `docs/riir/CONVENTIONS.md` §1.
+
+| Kind | List | Contents |
 |---|---|---|
-| 配置与命令行 | `config-cli.md` | config.json 的每个键、默认值与校验；`veer` 的子命令、输出格式与退出码（deploy.sh 会解析）；内部进程模式；环境变量；信号；安装目录里的文件；启动与退出顺序 |
-| HTTP API | `api.md` | 每个路由的请求和响应；认证（Bearer、会话、CSRF、插件管理令牌）；TLS；静态资源；WebUI 依赖的字段 |
-| 存储 | `storage.md` | forward.db 的表、索引和迁移顺序；密钥文件格式；插件状态目录；回滚到 Go 版时的前向兼容 |
-| 内核数据面 | `dataplane.md` | eBPF 对象、程序、tail call 布局；每个 map 的类型、键值布局与大小计算；加载时设置；挂载方式；bpffs pin 路径；reconcile 与维护循环；热重启交接 |
-| 插件宿主 | `plugins.md` | manifest；宿主与 worker 的协议；宿主 API 方法；资源、事件、定时器；插件数据面；托管进程与 keeper；包、仓库与签名校验 |
-| 网络服务 | `netservices.md` | 用户态转发的 worker 协议；托管网络、DHCP、RA、IPv6 分配；出向 NAT 在 eBPF 以外的部分；netlink 订阅 |
+| Configuration and command line | `config-cli.md` | Every key of config.json with its default and checks; the subcommands of `veer` with their output format and exit codes (parsed by deploy.sh); internal process modes; environment variables; signals; files in the installation directory; the order of start and exit |
+| HTTP API | `api.md` | Request and response of every route; authentication (bearer, sessions, CSRF, the plugin administrator token); TLS; static files; the fields the WebUI depends on |
+| Storage | `storage.md` | Tables, indexes and the order of migrations of forward.db; formats of key files; the plugin state directory; forward compatibility when rolling back to the Go version |
+| Kernel dataplane | `dataplane.md` | eBPF objects, programs and the layout of tail calls; type, key and value layout and size computation of every map; load-time settings; ways of attaching; pin paths on bpffs; the reconcile and maintenance loops; the handover in a hot restart |
+| Plugin host | `plugins.md` | The manifest; the protocol between host and worker; host API methods; resources, events, timers; the plugin dataplane; managed processes and the keeper; packages, repositories and signature checks |
+| Network services | `netservices.md` | The worker protocol of userspace forwarding; managed networks, DHCP, RA, IPv6 assignment; the parts of egress NAT outside eBPF; netlink subscriptions |
 
-## 3. 架构
+## 3. Architecture
 
-### 3.1 crate 划分
+### 3.1 Division into crates
 
-全部放进现有的 Cargo workspace，位于 `crates/` 下。
+Everything goes into the existing Cargo workspace, under `crates/`.
 
-**按 Go 的包结构一一对应，不按子系统重新划分。** `internal/app` 是一个 12.7 万行、内部互相引用的大包，状态都挂在 ProcessManager 上。按子系统拆成多个 crate，就得先设计大量 Go 里不存在的跨 crate 接口，移植时也没法逐文件对照。所以：
-- `internal/app` 对应一个 crate `veer-app`，每个 Go 文件（或一组紧密相关的文件）对应一个 Rust 模块，模块开头注明移植自哪些 Go 文件；
-- `internal/` 下的其他小包对应各自的 crate，或合并成同一个 crate 的模块。
+**The structure follows the Go packages one to one and is not divided anew by subsystem.** `internal/app` is one big package of 127,000 lines that refer to each other, with all state on ProcessManager. Splitting it into crates by subsystem would first need the design of many interfaces across crates that do not exist in Go, and the port could not be compared file by file. So:
+- `internal/app` becomes one crate, `veer-app`; every Go file (or group of closely related files) becomes one Rust module, whose beginning says which Go files it was ported from;
+- the other small packages under `internal/` become crates of their own or modules of a combined crate.
 
-| crate | 对应的 Go 代码 |
+| crate | The corresponding Go code |
 |---|---|
-| `veer`（可执行文件） | `main.go` |
-| `veer-app` | `internal/app`（含 `kernel/source.go` 嵌入的模块源码） |
-| `veer-model` | kernelcap、managednet、netinfo 这几个小包里带 JSON tag 的类型，由 `scripts/riir/typegen` 从 Go 源码生成。`internal/app` 自己的类型生成到 `veer-app` 的 `model` 模块里，这样移植代码可以像 Go 一样直接给它们写方法 |
-| `veer-gocompat` | Go 标准库行为的复刻：JSON 编解码、时间格式、`log` 包的输出格式、`fmt` 的数值格式、FNV/fmix 等哈希；还有 `internal/hostvalue` |
-| `veer-store` | `internal/store`，以及 `internal/app` 里的 `db_*.go` |
-| `veer-sys` | `internal/netinfo`、`nlretry`、`netutil`、`ipcmd`、`ipcsec`、`socketio`、`procrun`、`tproxysetup`、`kernelcap`、`hotrestart`，各成一个模块 |
+| `veer` (the executable) | `main.go` |
+| `veer-app` | `internal/app` (with the module sources embedded by `kernel/source.go`) |
+| `veer-model` | The types with JSON tags of the small packages kernelcap, managednet and netinfo, generated from the Go sources by `scripts/riir/typegen`. The types of `internal/app` itself are generated into the `model` module of `veer-app`, so that ported code can write methods for them directly, as in Go |
+| `veer-gocompat` | Reproduces behaviour of the Go standard library: JSON encoding and decoding, time formats, the output format of the `log` package, number formats of `fmt`, hashes such as FNV/fmix; also `internal/hostvalue` |
+| `veer-store` | `internal/store`, and `db_*.go` of `internal/app` |
+| `veer-sys` | `internal/netinfo`, `nlretry`, `netutil`, `ipcmd`, `ipcsec`, `socketio`, `procrun`, `tproxysetup`, `kernelcap` and `hotrestart`, each as a module |
 | `veer-unixcrypt` | `internal/unixcrypt` |
 | `veer-netservice` | `internal/netservice` |
 | `veer-managednet` | `internal/managednet` |
-| `veer-ebpf` | cilium/ebpf 在 Veer 里的用法：对象加载、map 与程序的系统调用、pin、挂载、map 替换、设置值折叠（第 1 阶段已验证） |
-| `third_party/aya-obj` | vendor 进来的 aya-obj 0.2.1，加上小范围修补 |
+| `veer-ebpf` | Veer's use of cilium/ebpf: loading objects, system calls for maps and programs, pins, attaching, replacing maps, folding settings (already verified in phase 1) |
+| `third_party/aya-obj` | aya-obj 0.2.1, vendored, with a small patch |
 
-插件 worker 和 keeper 保持原样，仍按现在的方式嵌入主程序。宿主与 worker 之间的协议类型先在 Rust 宿主里实现；等两边都稳定后，再抽成共用 crate。
+The plugin worker and the keeper stay as they are and are embedded into the main program in the present way. The types of the protocol between host and worker are first implemented in the Rust host; once both sides are stable they are moved into a shared crate.
 
-### 3.2 运行时与主要依赖
+### 3.2 Runtime and main dependencies
 
-- **异步运行时**：tokio，负责 HTTP、定时器、netlink 订阅和子进程。阻塞的系统调用（遍历 map、加载 eBPF）放在专用线程上跑。
-- **HTTP 与 TLS**：hyper/axum 和 rustls。自签名证书用 rcgen 生成。
-- **SQLite**：rusqlite（bundled）。文件格式和 Go 版使用的 modernc.org/sqlite 相同，迁移逻辑逐条照搬。
-- **eBPF**：aya-obj 负责 ELF/BTF 解析和重定位；加载、pin、挂载的系统调用自己写。理由见 3.3。
-- **netlink**：netlink-packet-route 和 netlink-sys；genl 和特殊消息自己编码。Go 版遇到过的坑见备忘里的 netlink 笔记。
-- **序列化**：serde/serde_json。字段名、`omitempty` 和 `omitzero` 的行为都要和 Go 版对齐，WebUI 依赖这些。
-- **签名校验（TUF/sigstore）**：等 `plugins.md` 盘点出 Go 版的具体做法再定。Rust 生态里这部分最不成熟，必要时照 Go 的实现自己写。
+- **Async runtime**: tokio, for HTTP, timers, netlink subscriptions and child processes. Blocking system calls (walking maps, loading eBPF) run on dedicated threads.
+- **HTTP and TLS**: hyper/axum and rustls. Self-signed certificates are generated with rcgen.
+- **SQLite**: rusqlite (bundled). The file format is the same as that of modernc.org/sqlite, which the Go version uses, and the migrations are copied one by one.
+- **eBPF**: aya-obj parses ELF/BTF and does the relocations; the system calls for loading, pinning and attaching are our own. For the reasons see 3.3.
+- **netlink**: netlink-packet-route and netlink-sys; genl and special messages are encoded by ourselves. For the pitfalls the Go version met, see the netlink notes in the memo.
+- **Serialization**: serde/serde_json. Field names and the behaviour of `omitempty` and `omitzero` have to match the Go version, because the WebUI depends on them.
+- **Signature checks (TUF/sigstore)**: decided after `plugins.md` has taken stock of what the Go version does. This is the least mature part of the Rust ecosystem; if necessary we write it ourselves after the Go implementation.
 
-### 3.3 eBPF 加载器
+### 3.3 The eBPF loader
 
-Go 版依赖 cilium/ebpf 的三个能力：
-1. **MapReplacements**：用热重启 pin 下来的 map，替换对象里同名的 map；
-2. **设置 `.rodata` 常量并冻结**：常量是 `forward_load_traffic_stats`；
-3. **加载前改写指令**：`foldKernelLoadSettings` 把读取设置值的指令折叠成立即数。
+The Go version depends on three abilities of cilium/ebpf:
+1. **MapReplacements**: replacing maps of the same name in the object by maps pinned in a hot restart;
+2. **setting a `.rodata` constant and freezing it**: the constant is `forward_load_traffic_stats`;
+3. **rewriting instructions before loading**: `foldKernelLoadSettings` folds the instructions that read the setting into immediates.
 
-aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-rs 支持替换 map，但它的重定位记录会覆盖折叠后的指令，而且要交叉编译 libbpf、libelf 和 zlib 这些 C 依赖。
+The high-level loader of aya is a fixed pipeline that supports neither of the first two. libbpf-rs supports replacing maps, but its relocation records would overwrite the folded instructions, and the C dependencies libbpf, libelf and zlib would have to be cross-compiled.
 
-所以选用 aya-obj 做解析和重定位：`relocate_maps` 可以传入我们自己给的 map fd，重定位之后的函数指令也可以直接改写。加载、pin、挂载的系统调用自己写。这样替换和折叠都能和 Go 版逐条对齐，而且是纯 Rust，可以沿用 worker 现有的 cargo-zigbuild 四目标构建。
+So aya-obj does the parsing and the relocations: `relocate_maps` accepts map fds of our own, and the instructions of functions can be rewritten directly after the relocation. The system calls for loading, pinning and attaching are our own. Replacing and folding can then match the Go version item by item, and everything is plain Rust, so the worker's present cargo-zigbuild for four targets can be used.
 
-数据面清单还列出了加载器必须原样做到的其他几点：
-- 对象用 `-mcpu=v1` 编译；map 用旧式的 20 字节 `SEC("maps")` 定义；一个 `SEC("xdp")` 里有多个程序。
-- 除了设置值折叠，TC 程序里所有 `ktime_get_ns` 调用都要换成 `ktime_get_coarse_ns`。
-- 要处理 veer_kfuncs 模块的 kfunc 重定位：BTF id 来自模块 BTF，通过 fd_array 传入。
-- map 替换要能把任意 fd 交给任意名字的 map。热重启时，前任正在用的 flows、nat_ports、nat_peers 会以 `*_old_*` 的名字接管为旧 bank，并带有迁移标志和容量覆盖。
-- 挂载交接要做到不断流：
-  - cls_bpf 过滤器在同一 ifindex、parent、优先级（转发 20/21，回包 10/11）、handle（转发 10/11，回包 20/21）和协议上原地替换；
-  - tcx link 是 pin 住的，按优先级锚点原地更新；
-  - prog array 要 pin 住，保证 tail call 不断；
-  - XDP dispatcher 用 `XDP_FLAGS_REPLACE` 替换。
-- 5.10 和 5.15 的验证器预算没有余量，所以生成的指令必须和 Go 版一致。
+The dataplane list also names other points the loader has to reproduce exactly:
+- Objects are compiled with `-mcpu=v1`; maps use the old 20-byte `SEC("maps")` definition; one `SEC("xdp")` contains several programs.
+- Besides folding the settings, all calls of `ktime_get_ns` in the TC programs are replaced by `ktime_get_coarse_ns`.
+- The kfunc relocations of the veer_kfuncs module have to be handled: the BTF ids come from the module's BTF and are passed in through fd_array.
+- Replacing maps must be able to give any fd to a map of any name. In a hot restart, the flows, nat_ports and nat_peers the predecessor is using are taken over as the old bank under names of the form `*_old_*`, with a migration flag and an override of the capacity.
+- The handover of attachments must not interrupt traffic:
+  - cls_bpf filters are replaced in place on the same ifindex, parent, priority (forward 20/21, reply 10/11), handle (forward 10/11, reply 20/21) and protocol;
+  - tcx links are pinned and updated in place by their priority anchors;
+  - prog arrays are pinned so that tail calls do not break;
+  - the XDP dispatcher is replaced with `XDP_FLAGS_REPLACE`.
+- The verifier budget on 5.10 and 5.15 has no room left, so the generated instructions must be the same as in the Go version.
 
-这个设计先由第 1 阶段的加载验证来证明（结果见 `docs/riir/spike-ebpf.md`），通过之后才往下做。
+This design is first proven by the load verification of phase 1 (for the result see `docs/riir/spike-ebpf.md`), and the work goes on only after that has passed.
 
-**第 1 阶段结论（2026-11-25，通过）**：
-- 6.12、5.15.0-25、5.10.0-32 上，TC（设置开和关）、XDP（设置开和关）、插件 XDP dispatcher 共 86 个程序与 Go 版逐个一致：原始指令数、验证器处理的指令数、翻译后的指令数和内核程序 tag 都相同。我在 6.12 上独立重跑了一遍，结论一致。
-- cls_bpf、tcx 和 XDP 挂载都正常；接管真实 Go daemon pin 下来的 map 后，条目完整，连接没断。
+**Conclusion of phase 1 (2026-11-25, passed)**:
+- On 6.12, 5.15.0-25 and 5.10.0-32, the 86 programs of TC (setting on and off), XDP (setting on and off) and the plugin XDP dispatcher match the Go version one by one: the number of original instructions, the number processed by the verifier, the number after translation and the kernel's program tag are all the same. I ran it once more independently on 6.12 with the same conclusion.
+- cls_bpf, tcx and XDP attachments all work; after taking over maps pinned by a real Go daemon, the entries are complete and the connections were not cut.
 
-生产版在验证版基础上要改的地方：
-- **vendor aya-obj 并直接修补**：放在 `third_party/aya-obj`。修补内容包括接受 `xdp/veer_plugin_*` 和 `tc` 段名（验证版是在解析前改段名绕过去的）、识别 extern kfunc、把 `todo!()` 改成返回错误。修补尽量小，方便以后跟进上游。
-- **kfunc 带模块的路径**：veer_kfuncs 模块加载时的 kfunc 路径还没测过（测试机上没有这个模块），列为第 3、4 阶段必须通过的验收项。
-- **验证版没做的部分**：对象规格校验、自适应容量、布局复制、热重启的前任一侧、XDP 接管、插件对象，以及加载失败后带日志重试。这些归入第 3 阶段的 A、B 方向。
+What the production version has to change compared with the verification version:
+- **Vendor aya-obj and patch it directly**: in `third_party/aya-obj`. The patch accepts the section names `xdp/veer_plugin_*` and `tc` (the verification version worked around this by renaming sections before parsing), recognizes extern kfuncs and turns `todo!()` into returned errors. Keep the patch as small as possible so that upstream can be followed later.
+- **The path of kfuncs with a module**: the kfunc path with the veer_kfuncs module loaded has not been tested yet (the test machine does not have this module); it is an acceptance item that has to pass in phases 3 and 4.
+- **What the verification version left out**: checking the specs of objects, adaptive capacity, copying layouts, the predecessor's side of a hot restart, taking over XDP, plugin objects, and the retry with a log after a failed load. These belong to directions A and B of phase 3.
 
-### 3.4 Go 兼容层
+### 3.4 The Go compatibility layer
 
-清单里反复出现同一类风险：数据或指纹本身就是 Go 标准库的输出。这些不交给各个子系统各自处理，统一放在 `veer-types` 的 `gocompat` 模块里，用 Go 生成的样本逐字节对比测试。
+The lists show one kind of risk again and again: the data or the fingerprint is itself the output of the Go standard library. These are not left to the subsystems but put together in the `gocompat` module of `veer-types`, tested byte by byte against samples generated with Go.
 
-| 项目 | Go 的行为 | 用在哪里 |
+| Item | Behaviour of Go | Where it is used |
 |---|---|---|
-| JSON 编码 | 结构体按字段声明顺序输出；map 的键排序；`<`、`>`、`&` 和 U+2028/2029 转义成 `<` 这类形式；浮点数用最短表示，指数小于 -6 或不小于 21 时用 `1e+21` 这样的科学计数法；nil 切片输出 `null`，空切片输出 `[]`；`json.Encoder` 在末尾加换行 | API 响应；托管进程认领指纹（对 `json.Marshal` 的结果取 sha256）；schema 摘要；插件记录的规范 JSON |
-| JSON 解码 | `DisallowUnknownFields` 严格拒绝未知字段；字段名大小写不敏感匹配；数字转换规则 | API 请求；manifest；插件协议 |
-| 宿主调用的参数 | `internal/hostvalue` 按 JavaScript 规则转换类型；部分方法的含义随参数个数变化 | 插件宿主 API |
-| 错误文本 | 英文消息原样返回：WebUI 按原文翻译，插件会收到原文，部分处理器靠匹配消息决定返回 404 还是 400 | API、宿主 API |
-| 确定性编号 | DHCPv4 用 FNV-1a-32，IPv6 种子用 FNV-1a-64，worker 槽位用 fmix64，还有负数的合成 ID | 托管网络、用户态 worker |
-| 会话票据 | HMAC 输入每段后接 `\0`；base64url 不带填充；票据 JSON 带 `v:1` | Web 认证：Go 版和 Rust 版签发的会话要能互认 |
-| 规则 ID 与规则版本号 | ID 由 `meta.json` 里的 `candidate_rules` 保持稳定（基于 FNV 分配）；版本号是一段小端打包数据的 sha256 的前 8 字节，带标志掩码和网桥父接口替换 | 每条 flow 都存着这两个值；算出来不一样，接管来的 NAT flow 就失效 |
-| 密钥信封 | AES-256-GCM，固定 AAD；嵌套字段路径用 `json.Marshal` 拼出来（会转义 `<>&`）；密钥轮换经 keyring 文件分两步 | 插件密钥：路径拼法不同就解不开 |
+| JSON encoding | Structs are output in the order their fields are declared; map keys are sorted; `<`, `>`, `&` and U+2028/2029 are escaped in forms such as `\u003c`; floats use the shortest representation, with scientific notation such as `1e+21` for exponents below -6 or not below 21; a nil slice gives `null`, an empty slice `[]`; `json.Encoder` adds a line feed at the end | API responses; the claim fingerprint of managed processes (the sha256 of the result of `json.Marshal`); schema digests; the canonical JSON of plugin records |
+| JSON decoding | `DisallowUnknownFields` strictly refuses unknown fields; field names match regardless of case; rules for converting numbers | API requests; the manifest; the plugin protocol |
+| Arguments of host calls | `internal/hostvalue` converts types by JavaScript rules; some methods change their meaning with the number of arguments | The plugin host API |
+| Error texts | English messages are returned as they are: the WebUI translates by the original text, plugins receive the original text, and some handlers decide between 404 and 400 by matching the message | The API, the host API |
+| Deterministic numbers | DHCPv4 uses FNV-1a-32, the IPv6 seed FNV-1a-64, worker slots fmix64, and there are negative synthetic IDs | Managed networks, userspace workers |
+| Session tickets | Every part of the HMAC input is followed by `\0`; base64url without padding; the ticket JSON has `v:1` | Web authentication: sessions issued by the Go and the Rust version have to be accepted by both |
+| Rule IDs and rule revisions | IDs are kept stable by `candidate_rules` in `meta.json` (assigned by FNV); the revision is the first 8 bytes of the sha256 of little-endian packed data, with a mask of flags and the replacement of the parent interface of a bridge | Every flow stores both values; if the result differs, the NAT flows taken over become invalid |
+| The envelope of secrets | AES-256-GCM with a fixed AAD; paths of nested fields are built with `json.Marshal` (which escapes `<>&`); key rotation goes through the keyring file in two steps | Plugin secrets: with a path built differently they cannot be decrypted |
 
-### 3.5 构建与发布
+### 3.5 Building and publishing
 
-- 和 worker 一样用 cargo-zigbuild 构建四个目标：x86_64 和 aarch64，各有 gnu（glibc 2.17）和 musl。
-- eBPF 对象、WebUI 和 worker 用 `include_bytes!` 嵌入，嵌入方式和 Go 版一致。
-- Release 包的文件名、目录结构和 `VERSION` 都不变，`deploy.sh` 不需要知道主程序换了语言。
-- `veer version` 的输出格式保持不变：`go:` 这一行改成 `rust:`，脚本只读第一行。
+- Four targets are built with cargo-zigbuild, as for the worker: x86_64 and aarch64, each with gnu (glibc 2.17) and musl.
+- eBPF objects, the WebUI and the worker are embedded with `include_bytes!`, in the same way as in the Go version.
+- File names, directory structure and `VERSION` of the release packages do not change; `deploy.sh` need not know that the main program has changed its language.
+- The output format of `veer version` stays: the `go:` line becomes `rust:`, and scripts read only the first line.
 
-## 4. 阶段与退出条件
+## 4. Phases and exit conditions
 
-每个阶段只有在退出条件满足后才进入下一阶段。任何一步出现无法在本阶段内解决的问题，就先停下（block），把问题、证据和可选方案报告给你，等你决定。
+The next phase starts only after the exit conditions of the present one are met. When any step meets a problem that cannot be solved within its phase, the work stops (block), and the problem, the evidence and the options are reported to you for a decision.
 
-| 阶段 | 内容 | 退出条件 |
+| Phase | Contents | Exit conditions |
 |---|---|---|
-| 0. 基线与方案 | 记录基线；盘点约定清单；写本文档 | 6 份清单齐全；本文档定稿 |
-| 1. eBPF 加载验证 | Rust 加载器加载 TC、TC-stats、XDP 对象，做折叠、tail call、挂载，并接管 Go 版 pin 的 map | 6.12、5.15.0-25、5.10 上所有程序都通过验证器，处理的指令数与 Go 版一致或有合理解释；tcx 和 cls_bpf 挂载后流量正常；能接管 Go 版留下的 map，条目完整 |
-| 2. 基础层 | 建好全部 crate 和移植规范（`docs/riir/CONVENTIONS.md`）；并行完成底层 crate：`veer-gocompat` 与类型生成器、`veer-model`、`veer-store`、`veer-sys`、`veer-unixcrypt`、`veer-netservice`、`veer-managednet`，以及生产版 `veer-ebpf`；集成测试改成都能指定外部二进制 | 底层 crate 的单元测试（从 Go 测试移植）全部通过；Go 生成的样本数据逐字节一致；Rust 能读写 Go 生成的数据库，Go 也能读写 Rust 写过的数据库 |
-| 3. 移植 `internal/app` | 按依赖层分批，每批由多个 agent 并行移植一组 Go 文件，我负责协调和合并 | 每组都有从 Go 移植来的单元测试并通过；最后一批完成后，Rust 版能用现有安装的配置和数据库启动 |
-| 4. 集成与内核矩阵 | 全量单元测试与集成测试；kernel-load-matrix；四目标构建；测试机和测试 VM 上的特权测试（盘点与分组见 `docs/riir/phase4.md`） | 现有 CI 的全部检查都改为针对 Rust 版并通过 |
-| 5. A/B 对照 | 同配置同流量下对比 Go 基线和 Rust 版：功能、性能、内存、热重启；Go→Rust→Go 升级和回滚演练；churn soak | 没有功能回退；第 5 节列出的指标不比 Go 版差 |
-| 6. 切换 | `riir` 完整合入 dev，dev 只保留 Rust：Go 源码、Go 工具和依赖 Go 的脚本从 dev 删除，脚本、release 和 CI 都改为不需要 Go。dev 上测试完成后，先把 main 上的 Go 代码存档到单独的分支（名称届时定），再把 main 也改成 Rust：Rust 成为主线，Go 只在存档分支里。然后发版、部署到 PVE | 第 4、5 阶段都完成后进行；合入 dev、建存档分支、合入 main、发版、部署各自需要你确认。合入 dev 前先定：门禁里作为黑盒驱动的 Go 测试，在 CI 里从 Go 存档分支或 `riir-go-baseline` 构建，还是改写成 Rust；OVH 服务器跟随 dev 部署，合入 dev 会改变它运行的版本，合入 main 和发版会改变 PVE 拿到的版本 |
+| 0. Baseline and plan | Record the baseline; take stock of the contracts; write this document | All 6 lists complete; this document final |
+| 1. eBPF load verification | The Rust loader loads the TC, TC-stats and XDP objects, does folding, tail calls and attaching, and takes over maps pinned by the Go version | All programs pass the verifier on 6.12, 5.15.0-25 and 5.10, with the same number of processed instructions as the Go version or a reasonable explanation; traffic works after attaching through tcx and cls_bpf; maps left by the Go version can be taken over with complete entries |
+| 2. Base layer | Create all crates and the porting conventions (`docs/riir/CONVENTIONS.md`); complete the lower crates in parallel: `veer-gocompat` with the type generator, `veer-model`, `veer-store`, `veer-sys`, `veer-unixcrypt`, `veer-netservice`, `veer-managednet` and the production version of `veer-ebpf`; change the integration tests so that all can be given an external binary | All unit tests of the lower crates (ported from the Go tests) pass; samples generated by Go match byte by byte; Rust can read and write databases made by Go, and Go databases written by Rust |
+| 3. Port `internal/app` | In batches by dependency layer; in each batch several agents port a group of Go files in parallel, and I coordinate and merge | Every group has unit tests ported from Go, and they pass; after the last batch the Rust version can start with the configuration and database of an existing installation |
+| 4. Integration and kernel matrix | All unit and integration tests; kernel-load-matrix; builds for four targets; privileged tests on the test machine and a test VM (for the inventory and grouping see `docs/riir/phase4.md`) | All checks of the present CI run against the Rust version and pass |
+| 5. A/B comparison | The Go baseline and the Rust version under the same configuration and traffic: function, performance, memory, hot restart; rehearsals of the upgrade and rollback Go→Rust→Go; churn soak | No loss of function; the metrics listed in section 5 are no worse than with the Go version |
+| 6. Switch | `riir` is merged into dev completely, and dev keeps only Rust: Go sources, Go tools and scripts that depend on Go are deleted from dev, and scripts, release and CI no longer need Go. After the tests on dev, the Go code of main is first archived in a branch of its own (named then), and main becomes Rust as well: Rust is the main line, and Go is only in the archive branch. Then release and deploy to PVE | After phases 4 and 5 are both complete; merging into dev, creating the archive branch, merging into main, releasing and deploying each need your confirmation. To be decided before merging into dev: whether the Go tests that the gate uses as a black-box driver are built in CI from the Go archive branch or `riir-go-baseline`, or rewritten in Rust; the OVH server deploys from dev, so merging into dev changes the version it runs, while merging into main and releasing change the version PVE gets |
 
-### 并行方式
+### Working in parallel
 
-- **组的大小**：每个 agent 一次只负责 3 千到 6 千行 Go。太大的话单个 agent 的上下文装不下，容易做一半就失控。
-- **工作目录**：agent 都在同一个 checkout 里，只改自己负责的 crate 或模块，各自用独立的 `CARGO_TARGET_DIR` 并行构建。agent 不提交，我审查后按组提交到本地 `riir`。
-- **测试机**：只有一台，所有特权测试都用 flock 排队。
+- **Size of a group**: an agent is responsible for only 3,000 to 6,000 lines of Go at a time. More than that does not fit into the context of one agent and easily gets out of control halfway.
+- **Working directory**: all agents work in one checkout, change only the crates or modules they are responsible for, and build in parallel with their own `CARGO_TARGET_DIR`. Agents do not commit; I review and commit to the local `riir` by group.
+- **Test machine**: there is only one, and all privileged tests queue with flock.
 
-**第 3 阶段的分批**，按 `internal/app` 内部的依赖层：
+**The batches of phase 3**, by the dependency layers inside `internal/app`:
 
-| 批次 | 内容 | 大致规模（Go 行数） |
+| Batch | Contents | Approximate size (lines of Go) |
 |---|---|---|
-| 3a 基础 | 配置、模型辅助、数据库访问、日志与启动阶段、通用工具 | 约 1 万 |
-| 3b 内核与网络底层 | 内核运行时的加载、reconcile、维护、统计、NAT、热重启、kfuncs 模块；网络服务；用户态 worker | 约 3.5 万 |
-| 3c 插件宿主 | manifest 与目录、worker 协议、宿主 API、资源与状态、事件与定时器、插件数据面、托管进程、包、仓库与签名校验 | 约 6.3 万 |
-| 3d 组装与对外接口 | ProcessManager、HTTP API 与认证、命令行、启动与退出顺序 | 约 2 万 |
+| 3a Base | Configuration, model helpers, database access, logs and start phases, common tools | About 10,000 |
+| 3b Kernel and network | Loading, reconcile, maintenance, statistics, NAT, hot restart and the kfuncs module of the kernel runtime; network services; userspace workers | About 35,000 |
+| 3c Plugin host | Manifest and catalog, worker protocol, host API, resources and state, events and timers, plugin dataplane, managed processes, packages, repositories and signature checks | About 63,000 |
+| 3d Assembly and external interfaces | ProcessManager, HTTP API and authentication, command line, the order of start and exit | About 20,000 |
 
-每批开始前，我把这批的 Go 文件列成表，分给 agent；批内的组互相调用时，先约定好接口签名再并行写。
+Before every batch I make a table of its Go files and give them to the agents; when groups of a batch call each other, the signatures are agreed on first and then written in parallel.
 
-## 5. 验证与 A/B 方法
+## 5. Verification and the A/B method
 
-**功能**
-- Go 版的黑盒集成测试会启动真实 daemon，通过 API 和网络命名空间来驱动它。同一套测试分别对 Go 基线和 Rust 版各跑一遍。
-  - 大部分测试已经能指定外部二进制：`buildDataplanePerfBinary` 读取 `FORWARD_PERF_BINARY`，出向 NAT、IPv6 分配、规则变更、NAT peer、热重启检查等 32 处都经过它。
-  - 插件集成测试有的用 `os.Executable()` 或自己构建二进制，第 2 阶段逐个改成同样能指定外部二进制。
-- 审计结论（2026-11-25）：`internal/app` 的 321 个测试文件里，只有 17 个文件（65 个测试）通过 `buildDataplanePerfBinary` 启动外部 daemon，可以直接拿来跑 Rust 版。其余测试（包括 105 个插件集成测试）在测试进程里直接调用 `ProcessManager` 和 `store`，只能测 Go 实现，无法指向 Rust 二进制。这部分的覆盖靠两条路补：各组移植 `_test.go` 成 Rust 测试；再为插件宿主补一组只走 API 和插件协议的黑盒测试（PPPoE 黑盒、防火墙共存、原生 echo 延迟已经是黑盒）。
-- 用同一份配置和数据库启动两个版本，把所有只读 API 的输出规范化后逐字段比较。
-- WebUI 的 Playwright 测试也对 Rust 版跑一遍。
+**Function**
+- The black-box integration tests of the Go version start a real daemon and drive it through the API and network namespaces. The same tests run once against the Go baseline and once against the Rust version.
+  - Most tests can already be given an external binary: `buildDataplanePerfBinary` reads `FORWARD_PERF_BINARY`, and 32 places go through it, among them egress NAT, IPv6 assignment, rule changes, NAT peers and the hot restart checks.
+  - Some plugin integration tests use `os.Executable()` or build a binary themselves; phase 2 changes them one by one so that they can be given an external binary as well.
+- Conclusion of the audit (2026-11-25): of the 321 test files of `internal/app`, only 17 files (65 tests) start an external daemon through `buildDataplanePerfBinary` and can be used directly for the Rust version. The other tests (including 105 plugin integration tests) call `ProcessManager` and `store` directly in the test process, so they can test only the Go implementation and cannot be pointed at a Rust binary. This coverage is made up in two ways: every group ports `_test.go` to Rust tests; and the plugin host gets a set of black-box tests that use only the API and the plugin protocol (the PPPoE black box, the coexistence of firewalls and the latency of the native echo are black-box tests already).
+- Both versions start with the same configuration and database, and the output of all read-only APIs is normalized and compared field by field.
+- The Playwright tests of the WebUI run against the Rust version too.
 
-**升级与回滚**
-- Go 基线热重启到 Rust 版：NAT 连接、规则计数、插件 worker、keeper 和 sing-box 都要保留，用 `veer-state.py` 前后对照。
-- Rust 版热重启回 Go 基线，要求同上。
-- 用上一个 release 的 `deploy.sh` 做升级演练。
+**Upgrade and rollback**
+- Hot restart from the Go baseline to the Rust version: NAT connections, rule counters, plugin workers, the keeper and sing-box must all be kept, compared before and after with `veer-state.py`.
+- Hot restart from the Rust version back to the Go baseline, with the same requirements.
+- An upgrade rehearsal with the `deploy.sh` of the previous release.
 
-**性能与资源**（测试机或测试 VM 上，同一负载）
+**Performance and resources** (on the test machine or a test VM, under the same load)
 
-| 指标 | 方法 |
+| Metric | Method |
 |---|---|
-| 空闲 CPU | 600 秒采样，主进程加 worker |
-| 内存 | PSS、RSS、匿名内存，空闲和负载下各测一次 |
-| 启动 | 冷启动到 readyz 的时间；热重启期间转发中断的时间 |
-| 控制面延迟 | reconcile 用时；API 延迟（例如 `/api/kernel/runtime`、`/api/plugins`）；链路抖动时的 CPU |
-| 转发 | 吞吐和每包 BPF 时间（按性能对比笔记里的拓扑）。转发路径没变，这一项用来确认没有退化 |
-| 稳定性 | churn soak：规则增删、热重启、API 轮询 |
+| Idle CPU | Sampled for 600 seconds, main process plus workers |
+| Memory | PSS, RSS and anonymous memory, measured once idle and once under load |
+| Start | The time from a cold start to readyz; how long forwarding is interrupted in a hot restart |
+| Control plane latency | Duration of a reconcile; API latency (for example `/api/kernel/runtime` and `/api/plugins`); CPU while links flap |
+| Forwarding | Throughput and BPF time per packet (with the topology of the performance comparison notes). The forwarding path has not changed; this confirms that nothing got worse |
+| Stability | Churn soak: adding and removing rules, hot restarts, polling the API |
 
-## 5.1 有意的偏差
+## 5.1 Intended deviations
 
-下面几处 Rust 版不照搬 Go 版，A/B 对比时把它们排除在外：
+In the following places the Rust version does not follow the Go version, and the A/B comparison leaves them out:
 
-| 位置 | Go 版 | Rust 版 | 理由 |
+| Place | Go version | Rust version | Reason |
 |---|---|---|---|
-| `/debug/pprof/*` | Go 运行时的各种 profile | 保留路径和认证；通过认证的请求一律返回 501，正文说明改用 perf 采样（`perf record -g -p <pid>`）。3d-2a 定下，原先打算用 pprof-rs 输出 CPU profile，没有做；第 5 阶段如果需要内置 CPU profile 再加 | Rust 没有 Go 运行时；这是调试接口，没有脚本依赖。唯一读它的是 TestDaemonChurnSoak 的 goroutine 计数，4b 的驱动补丁在 501 时跳过这一项 |
-| 插件的 `net.http.request` | Go transport 自动带 `Accept-Encoding: gzip`，收到后透明解压 | 不请求 gzip；请求头名与 Go 一样按规范大小写写出（5e 发现 hyper 原先写小写，已改） | 插件拿到的正文相同；只有服务端愿意压缩的大响应在线上多一些字节 |
-| `veer version` | 第二部分有 `go:` 行；`--json` 里有 `go_version` | 文本改成 `rust:` 行，第一行格式不变；JSON 保留 `go_version` 字段，值为 `rust1.x.y` 这样的 Rust 工具链版本 | deploy.sh 只读第一行；JSON 字段不缺，读取它的程序不会出错 |
-| `veer plugin contract` 的用法说明 | 提到一个并不存在的 `--types-output` | 照现状，不新增这个参数 | 这是 Go 版的已知小问题，等两边一起修 |
-| `veer tls fingerprint -h`、`veer tls regenerate -h` | 空指针 panic，退出码 2（d136a63 的 bug） | 打印用法，退出码 0 | 修掉的 Go bug，5e 发现 |
+| `/debug/pprof/*` | The profiles of the Go runtime | The path and the authentication stay; an authenticated request always gets 501 with a text that says to sample with perf (`perf record -g -p <pid>`). Decided in 3d-2a; the original plan to output a CPU profile with pprof-rs was not carried out; add it if phase 5 needs a built-in CPU profile | Rust has no Go runtime; this is a debugging interface no script depends on. The only reader is the goroutine count of TestDaemonChurnSoak, and the driver patch of 4b skips it on a 501 |
+| `net.http.request` of plugins | The Go transport adds `Accept-Encoding: gzip` by itself and decompresses transparently | Does not ask for gzip; the names of request headers are written in canonical case as in Go (5e found that hyper wrote them in lower case, since fixed) | The body the plugin gets is the same; only large responses that the server would compress take some more bytes on the wire |
+| `veer version` | The second part has a `go:` line; `--json` has `go_version` | The text has a `rust:` line instead, with the format of the first line unchanged; the JSON keeps the field `go_version` with a Rust toolchain version such as `rust1.x.y` | deploy.sh reads only the first line; no JSON field is missing, so programs that read it do not fail |
+| The usage text of `veer plugin contract` | Mentions a `--types-output` that does not exist | Kept as it is, without adding the parameter | A known small problem of the Go version, to be fixed on both sides together |
+| `veer tls fingerprint -h`, `veer tls regenerate -h` | A panic by a nil pointer, exit code 2 (a bug of d136a63) | Prints the usage, exit code 0 | A fixed Go bug, found in 5e |
 
-静态文件服务原先也列在这里（打算不列目录、只响应 GET 和 HEAD），但实际移植照搬了 `http.FileServer` 的行为：目录列表和对其他方法的响应与 Go 版相同，5e 逐字节比对过，所以不算偏差。
+The static file service was listed here at first too (with the plan not to list directories and to answer only GET and HEAD), but the port copied the behaviour of `http.FileServer`: directory listings and the answers to other methods are the same as in the Go version, compared byte by byte in 5e, so it is not a deviation.
 
-## 6. 风险与停止条件
+## 6. Risks and stop conditions
 
-| 风险 | 怎么发现 | 应对 |
+| Risk | How it is found | Response |
 |---|---|---|
-| 自研加载器与 cilium/ebpf 行为不同，导致验证器失败或 map 不兼容 | 第 1 阶段，在三个内核版本上对比 | 修加载器；修不了就停下 |
-| 热重启从 Go 版接管失败 | 第 1 阶段做 map 接管；第 5 阶段做完整演练 | 必须过，过不了就停下 |
-| JSON 输出细节不一致（字段缺省、零值、顺序），导致 WebUI 或脚本出错 | 第 2 阶段开始做 API 输出对比 | 用共享类型统一处理 |
-| SQLite 驱动差异；回滚时 Go 版直接打开 Rust 版写过的数据库（deploy.sh 不备份 forward.db） | 第 2 阶段：用 Go 版生成的数据库读写，再交还给 Go 版读 | 切换之前，Rust 版的表结构与 Go 基线完全一致，不新增表、列或索引；时间戳文本格式照搬（SQL 写入的是毫秒加 `Z`，Go 写入的是 RFC3339Nano）；对方留下的未完成工作（包事务、资源迁移、恢复、密钥轮换）由下一个启动的程序完成，两边逻辑一致 |
-| 签名校验库不成熟 | 第 3 阶段 D 方向 | 自己实现，并用 Go 版的测试数据比对 |
-| 测试资源不够：测试机只有 1 GB 内存 | 第 3、4 阶段 | 需要时向你申请 PVE 测试 VM；把 CI 当作并行测试资源（推送 `riir` 分支前先问你） |
-| 工作量超预期 | 每阶段结束时回顾 | 更新本文档的估计，并告诉你 |
+| Our loader behaves differently from cilium/ebpf, so the verifier fails or maps are incompatible | Phase 1, by comparison on three kernel versions | Fix the loader; stop when it cannot be fixed |
+| Taking over from the Go version in a hot restart fails | Phase 1 takes over maps; phase 5 does the complete rehearsal | Must pass; stop when it does not |
+| Details of the JSON output differ (missing fields, zero values, order) and the WebUI or scripts fail | Comparison of API output from phase 2 on | Handled uniformly with shared types |
+| Differences between SQLite drivers; in a rollback the Go version opens a database written by the Rust version directly (deploy.sh does not back up forward.db) | Phase 2: read and write a database made by the Go version, then give it back to the Go version | Until the switch, the table structure of the Rust version is exactly that of the Go baseline, without new tables, columns or indexes; the text formats of timestamps are copied (SQL writes milliseconds plus `Z`, Go writes RFC3339Nano); unfinished work of the other side (package transactions, resource migrations, recovery, key rotation) is completed by the next program that starts, with the same logic on both sides |
+| Immature libraries for signature checks | Direction D of phase 3 | Implement it ourselves and compare with the test data of the Go version |
+| Not enough test resources: the test machine has only 1 GB of memory | Phases 3 and 4 | Ask you for a PVE test VM when needed; use CI as a parallel test resource (asking you before pushing the `riir` branch) |
+| More work than expected | Review at the end of every phase | Update the estimates of this document and tell you |
 
-## 7. 开发约束
+## 7. Development constraints
 
-- Rust 版只在 `riir` 分支上开发。对齐之前不合入 dev：OVH 那台服务器跟着 dev 部署。Go 版只修 bug。
-- 提交用 Unicode01 身份，不加 AI 署名。推送分支、开 PR、部署前都先问你。
-- 测试机的规则照旧：在 /dev/shm 里准备文件，用 flock 串行化，结束后清理。PVE 是生产环境，不在上面测试。
+- The Rust version is developed only on the `riir` branch. It is not merged into dev before it has caught up, because the OVH server deploys from dev. The Go version only gets bug fixes.
+- Commits use the identity Unicode01 and carry no AI signature. Pushing branches, opening PRs and deploying are all asked about first.
+- The rules for the test machine stay: prepare files in /dev/shm, serialize with flock, clean up at the end. PVE is production and is not used for tests.
 
-## 8. 进度
+## 8. Progress
 
-- 2026-11-25：记录基线 d136a63，建立 `riir` 分支。
-- 2026-11-25：第 0 阶段完成，6 份约定清单齐全。
-- 2026-11-25：第 1 阶段（eBPF 加载验证）通过，见 `docs/riir/spike-ebpf.md`。
-- 2026-11-26：第 2 阶段完成，底层 crate 齐全，接口汇总见 `docs/riir/lower-crates-api.md`。
-- 2026-11-30：第 3 阶段完成，`internal/app` 全部移植（各组见 `docs/riir/batches.md`）。退出检查：Go 版先建好一份安装（规则、站点、端口段、出向 NAT、托管网络和预留、IPv6 分配、带记录的原生插件），然后 Go 版、Rust 版、Go 版依次在这份安装上启动；45 个只读接口逐字段一致，经用户态规则转发正常，启动和退出日志一致，SIGTERM 后正常退出。
-- 2026-11-30：第 4 阶段 4a–4g 完成（`docs/riir/phase4.md`）：发布构建、CI 门禁与 QEMU/内核矩阵都改为针对 Rust 版，Go 的黑盒测试作为驱动对 Rust 版运行，测试机与 PVE 测试 VM 上全部通过，没有发现 Rust 版的缺陷。第 5 阶段方案见 `docs/riir/phase5.md`。
-- 2026-12-01：第 4 阶段完成。`riir` 改写历史去掉测试机和 PVE 地址后首次推送（用户同意），GitHub 上两个工作流在 471c3db 全部通过（plugin-release 17 个任务含 arm64，release 打包 amd64/arm64）；CI 暴露的都是测试依赖录制主机的问题，没有 Rust 版缺陷。
+- 2026-11-25: baseline d136a63 recorded, `riir` branch created.
+- 2026-11-25: phase 0 complete, all 6 lists of contracts written.
+- 2026-11-25: phase 1 (eBPF load verification) passed, see `docs/riir/spike-ebpf.md`.
+- 2026-11-26: phase 2 complete, all lower crates written; for a summary of their interfaces see `docs/riir/lower-crates-api.md`.
+- 2026-11-30: phase 3 complete, all of `internal/app` ported (for the groups see `docs/riir/batches.md`). Exit check: the Go version first made an installation (rules, sites, port ranges, egress NAT, managed networks and reservations, IPv6 assignments, native plugins with records), and then the Go version, the Rust version and the Go version started on it one after another; 45 read-only endpoints matched field by field, forwarding through userspace rules worked, the start and exit logs matched, and all exited normally after SIGTERM.
+- 2026-11-30: phases 4a–4g complete (`docs/riir/phase4.md`): release builds, the CI gate and the QEMU/kernel matrix are all aimed at the Rust version, the Go black-box tests run as a driver against the Rust version, everything passed on the test machine and the PVE test VM, and no defect of the Rust version was found. For the plan of phase 5 see `docs/riir/phase5.md`.
+- 2026-12-01: phase 4 complete. The history of `riir` was rewritten to remove the addresses of the test machine and PVE and then pushed for the first time (with the user's consent); both workflows on GitHub passed completely on 471c3db (17 jobs of plugin-release including arm64, release packaging for amd64/arm64); what CI brought up were all tests that depended on the host they were recorded on, and no defect of the Rust version.

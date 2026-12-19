@@ -1,5 +1,7 @@
 # Multi-WAN Plugin Design (`plugins/multiwan`)
 
+English | [简体中文](DESIGN.zh-CN.md)
+
 ## 1. Overview & Goals
 
 `plugins/multiwan` implements Roadmap items **3b–3c** (Multi-WAN load balancing, health probing with automatic failover/recovery, and IPv4 + IPv6 policy routing) as a built-in native Rust + TC eBPF plugin aligned with Veer SDK **contract v34**.

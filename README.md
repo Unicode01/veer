@@ -1,28 +1,30 @@
 # Veer
 
-面向虚拟机宿主机和二级路由的可编程 Linux 网络转发服务。内置 WebUI、管理 API 和 SQLite，统一管理端口转发、共享建站、端口段、Egress NAT、托管网络与 IPv6 分发；支持 userspace、TC 和 XDP 数据面。可选的沙箱插件提供 PPPoE 拨号、WireGuard / Mihomo / sing-box 出口和 LAN/WAN 编排，并可通过 TC、XDP 与 Netfilter Hook 扩展数据面。
+English | [简体中文](README.zh-CN.md)
 
-## 安装
+A programmable Linux network forwarder for virtual machine hosts and secondary routers. With a built-in WebUI, management API and SQLite, it manages port forwards, shared sites, port ranges, egress NAT, managed networks and IPv6 assignment in one place, on userspace, TC and XDP dataplanes. Optional sandboxed plugins add PPPoE dial-up, WireGuard / Mihomo / sing-box exits and LAN/WAN orchestration, and can extend the dataplane through TC, XDP and Netfilter hooks.
 
-在使用 systemd 或 OpenRC 的 Linux 主机中，进入 root shell 后执行：
+## Installation
+
+On a Linux host running systemd or OpenRC, open a root shell and run:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)
 ```
 
-默认管理地址为 `http://127.0.0.1:8080`。面板可以用宿主机的 root（或 sudo、wheel 组）账户登录，也可以用访问令牌：新安装在部署结束时于终端显示一次，`config.json` 只保存它的 SHA-256，忘了用 `veer token reset --web` 重新生成，见[网页登录](docs/README.md#网页登录)。脚本会下载最新 release 的预编译包，校验 SHA-256 后安装或更新 Veer；尚无 release 或指定 `VEER_REF` 时从源码构建。插件默认不安装。Alpine、GitHub 访问受限和手动部署方式见[使用指南](docs/README.md#一键部署)。
+The panel is at `http://127.0.0.1:8080` by default. Sign in with the host's root account (or a member of the sudo or wheel group), or with the access token: a new installation shows the token once in the terminal at the end of the deployment and `config.json` keeps only its SHA-256. If you lose it, `veer token reset --web` makes a new one; see [Web sign-in](docs/README.md#web-sign-in). The script downloads the prebuilt package of the latest release, checks its SHA-256 and installs or updates Veer; without a release, or when `VEER_REF` is set, it builds from source. Plugins are not installed by default. For Alpine, restricted access to GitHub and manual deployment, see the [user guide](docs/README.md#one-command-deployment).
 
-## 文档
+## Documentation
 
-| 文档 | 内容 |
+| Document | Contents |
 | --- | --- |
-| [使用指南](docs/README.md) | 部署、配置、功能、系统兼容性与测试 |
-| [API](docs/API.md) | 管理接口与集成 |
-| [插件开发](docs/PLUGIN.md) | 控制面、数据面、WebUI bridge 与 SDK |
-| [可选内核扩展](docs/KERNEL.md) | helper 能力、构建、部署与生命周期 |
-| [VPN 插件](docs/plugins/vpn_core/README.md) | WireGuard、Mihomo、sing-box、Xray 出口与服务端，按设备分流 |
-| [安全建议](docs/README.md#安全建议) | 信任模型、部署要求与已知限制 |
+| [User guide](docs/README.md) | Deployment, configuration, features, system compatibility and tests |
+| [API](docs/API.md) | Management API and integration |
+| [Plugin development](docs/PLUGIN.md) | Control plane, dataplane, WebUI bridge and SDK |
+| [Optional kernel extension](docs/KERNEL.md) | Helper capabilities, building, deployment and life cycle |
+| [VPN plugin](docs/plugins/vpn_core/README.md) | WireGuard, Mihomo, sing-box and Xray exits and servers, steering per device |
+| [Security recommendations](docs/README.md#security-recommendations) | Trust model, deployment requirements and known limits |
 
-配置示例见 [config.example.json](config.example.json)。
+An example configuration is in [config.example.json](config.example.json).
 
 [MIT License](LICENSE)
