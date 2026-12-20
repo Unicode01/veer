@@ -387,8 +387,10 @@ fn large_bodies_are_timed_by_their_waits() {
     // One that stops taking it is cut off.
     let got = download("/file", &|reads| std::thread::sleep(Duration::from_millis(if reads == 1 { 2500 } else { 0 })));
     assert!(got.len() < SIZE, "a stalled client was waited for");
-    // A file shorter than promised ends short; nothing is made up.
-    assert_eq!(download("/short", &|_| ()).len(), SIZE);
+    // A file shorter than promised ends short; nothing is made up. The
+    // connection is cut at once, so what it still had buffered is lost too.
+    let got = download("/short", &|_| ());
+    assert!(!got.is_empty() && data.starts_with(&got), "{} bytes that are not the file's", got.len());
 
     let (status, body, alpn) = rt.block_on(h2_get(addr, "/file")).unwrap();
     assert!((status, alpn.as_str()) == (200, "h2") && body == data);
