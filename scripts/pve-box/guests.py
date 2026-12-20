@@ -268,6 +268,9 @@ def network():
     for path in ("qemu-server", "lxc"):
         os.makedirs(W + "/etc/pve/" + path)
     sh("mount", "--bind", W + "/etc", "/etc")
+    # As on Debian: with a reverse path filter a guest's firewall bridge does
+    # not answer ARP requests for the gateway.
+    sh("sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0")
     sh("ip", "netns", "add", "up")
     sh("ip", "-n", "up", "link", "set", "lo", "up")
     sh("ip", "link", "add", "wan0", "type", "veth", "peer", "name", "eth0", "netns", "up")

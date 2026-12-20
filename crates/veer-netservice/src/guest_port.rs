@@ -14,7 +14,8 @@
 //!
 //! IPv4 stays on, and Linux answers ARP requests for any address of the host
 //! on any interface: the firewall bridge, which has no address, answers for
-//! the gateway on vmbr0 with a MAC of its own, and before vmbr0 does. The
+//! the gateway on vmbr0 with a MAC of its own, and before vmbr0 does (not
+//! with a reverse path filter, `rp_filter`, which Debian leaves off). The
 //! guest then sends its traffic to the firewall bridge, where nothing of
 //! Veer's sees it: no NAT, no forward rule's replies. So the firewall
 //! bridges of guests whose gateway Veer is are told to answer only for

@@ -279,6 +279,9 @@ fn root_pve_firewall_bridges_do_not_answer_for_the_gateway() {
         return;
     }
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    // As on Debian. With a reverse path filter Linux does not answer on a
+    // bridge without an address.
+    run(&["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0"]);
     make_vmbr0();
     run(&["ip", "addr", "add", "10.0.0.1/24", "dev", "vmbr0"]);
     let mac = |name: &str| netlink::link_by_name(name).unwrap().attrs.hardware_addr.unwrap().to_vec();
