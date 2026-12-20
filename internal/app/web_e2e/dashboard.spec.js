@@ -1089,11 +1089,15 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
       case 'inspect': return answer({phase:'applied', driver:'mihomo', interface:'veertun1', local_interface:'veervpn1', process:{state:'running', pid:4141, starts:1, started_at:Date.now() - 60000}});
       case 'steering_get': return answer({plan:{interfaces:[], bypass:[], rules:[]}, exits:[], targets:[], interfaces:[], missing:[], active:false, steer_interfaces:[]});
       case 'steering_stats': return answer({rules:[], targets:[], at:Date.now()});
-      case 'set_core_config': case 'core_install': case 'core_import': case 'set_key': case 'apply': return answer({});
+      case 'core_install':
+        if (payload.proxy) (coreStates[payload.driver] ||= {versions:[]}).download_proxy = {proxy:payload.proxy, proxy_username:payload.proxy_username, has_proxy_password:!!payload.proxy_password};
+        return answer({});
+      case 'set_core_config': case 'core_import': case 'set_key': case 'apply': return answer({});
       case 'ruleset_source_save': {
         const prev = sources[payload.name] || {state:'never', last_checked_at:0, last_updated_at:0, restarted:[]};
         const url = payload.url || prev.url;
-        sources[payload.name] = {...prev, name:payload.name, url, url_display:url.split('?')[0] + (url.includes('?') ? '?…' : ''), via_exit:payload.via_exit, interval_hours:payload.interval_hours};
+        sources[payload.name] = {...prev, name:payload.name, url, url_display:url.split('?')[0] + (url.includes('?') ? '?…' : ''), via_exit:payload.via_exit, interval_hours:payload.interval_hours,
+          proxy:payload.proxy || '', proxy_username:payload.proxy_username || '', proxy_password:'__redacted__', has_proxy_password:!!payload.proxy && (!!payload.proxy_password || !!prev.has_proxy_password)};
         return answer({});
       }
       case 'ruleset_update': {
@@ -1207,6 +1211,32 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await expect.poll(() => actions.at(-1)).toEqual({id:'ruleset_source_save', payload:{name:'cn-ip.mrs', url:'', via_exit:'hk', interval_hours:0}});
   await expect(item('cn-ip.mrs')).toContainText('仅手动更新');
   await pacePluginFrameRequests(page);
+  // A proxy on the way: its login shows with the address, and the saved password stays out of the page.
+  const proxyOf = (box) => ({url:box.getByLabel('经代理下载（可空）', {exact:true}), user:box.getByLabel('代理用户名（可空）', {exact:true}), password:box.getByLabel('代理密码（可空，加密保存）', {exact:true})});
+  const sourceProxy = proxyOf(source);
+  await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
+  await expect(sourceProxy.url).toHaveValue('');
+  await expect(sourceProxy.user).toBeHidden();
+  await expect(sourceProxy.password).toBeHidden();
+  await sourceProxy.url.fill('socks5://192.168.1.2:1080');
+  await sourceProxy.user.fill('someone');
+  await sourceProxy.password.fill('pa ss');
+  await expectActionsFollowFields(source);
+  await expectNoPageOverflow(page);
+  await source.screenshot({path:testInfo.outputPath('vpn-rule-set-proxy.png')});
+  await source.getByRole('button', {name:'仅保存', exact:true}).click();
+  await expect.poll(() => actions.at(-1)).toEqual({id:'ruleset_source_save', payload:{name:'cn-ip.mrs', url:'', via_exit:'hk', interval_hours:0, proxy:'socks5://192.168.1.2:1080', proxy_username:'someone', proxy_password:'pa ss'}});
+  await expect(item('cn-ip.mrs')).toContainText('经出口 hk · 经代理 socks5://192.168.1.2:1080 · 仅手动更新');
+  await item('cn-ip.mrs').getByRole('button', {name:'远端设置', exact:true}).click();
+  await expect(sourceProxy.user).toHaveValue('someone');
+  await expect(sourceProxy.password).toHaveValue('');
+  await expect(sourceProxy.password).toHaveAttribute('placeholder', '已保存，留空不修改');
+  await sourceProxy.url.fill('');
+  await expect(sourceProxy.user).toBeHidden();
+  await source.getByRole('button', {name:'仅保存', exact:true}).click();
+  await expect.poll(() => actions.at(-1)).toEqual({id:'ruleset_source_save', payload:{name:'cn-ip.mrs', url:'', via_exit:'hk', interval_hours:0, proxy:''}});
+  await expect(item('cn-ip.mrs')).not.toContainText('经代理');
+  await pacePluginFrameRequests(page);
   // Deleting asks first; a rule set in use stays, with the reason.
   await item('cn.mrs').getByRole('button', {name:'删除', exact:true}).click();
   await expect(page.locator('#confirmMessage')).toContainText('cn.mrs');
@@ -1251,6 +1281,21 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await via.selectOption('hk');
   await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
   await expect.poll(() => actions.filter(a => a.id === 'core_install').at(-1)?.payload).toEqual({driver:'mihomo', version:'', sha256:'', via_exit:'hk'});
+  // Or through a proxy, which the plugin keeps for the next one.
+  const coreProxy = proxyOf(installBlock);
+  await expect(coreProxy.password).toBeHidden();
+  await via.selectOption('');
+  await coreProxy.url.fill('http://192.168.1.2:3128');
+  await coreProxy.user.fill('someone');
+  await coreProxy.password.fill('pa ss');
+  await expectActionsFollowFields(installBlock);
+  await expectNoPageOverflow(page);
+  await installBlock.screenshot({path:testInfo.outputPath('vpn-core-proxy.png')});
+  await frame.getByRole('button', {name:'安装 / 更新', exact:true}).click();
+  await expect.poll(() => actions.filter(a => a.id === 'core_install').at(-1)?.payload).toEqual({driver:'mihomo', version:'', sha256:'', proxy:'http://192.168.1.2:3128', proxy_username:'someone', proxy_password:'pa ss'});
+  await expect(coreProxy.password).toHaveValue('');
+  await expect(coreProxy.password).toHaveAttribute('placeholder', '已保存，留空不修改');
+  await expect(coreProxy.user).toHaveValue('someone');
   await installBlock.getByRole('tab', {name:'上传本地核心', exact:true}).click();
   await expect(frame.getByRole('button', {name:'安装 / 更新', exact:true})).toBeHidden();
   await expectActionsFollowFields(installBlock);
@@ -1318,6 +1363,7 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
   // The refreshes: new nodes that restart hk, nothing new, then a DNS failure through the exit.
   const outcomes = [{nodes_changed:true, restarted:['hk'], updated:['hk'], unchanged:[]}, {nodes_changed:false, restarted:[], updated:[], unchanged:['hk']}, null];
   const dnsError = 'dial: lookup sub.example.test: 1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout';
+  const saves = [];
   // The list fails on the first load and again when its tab is opened a second time.
   let listFailures = 2;
   await page.route('**/api/plugins', route => route.fulfill({json:{...pluginCatalog, plugins:[...pluginCatalog.plugins, plugin]}}));
@@ -1343,6 +1389,10 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
         // The host wraps the plugin's error; the page still explains its code.
         if (listFailures-- > 0) return route.fulfill({status:500, json:{error:'control handler onAction failed: [sub_not_found] subscription store is busy'}});
         return answer({items:[sub]});
+      case 'sub_save':
+        saves.push(request.postDataJSON().payload);
+        Object.assign(sub, {proxy:saves.at(-1).proxy || '', proxy_username:saves.at(-1).proxy_username || '', has_proxy_password:!!saves.at(-1).proxy_password});
+        return route.fulfill({json:{}});
       case 'sub_refresh': {
         const outcome = outcomes.shift();
         if (!outcome) {
@@ -1395,6 +1445,23 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
   await expect(card.locator('.vpn-error')).toContainText('拉取订阅失败');
   await expect(banner).toBeHidden();
   await expectNoPageOverflow(page);
+  // A proxy for the download: the card names it, the password stays out of the page.
+  await card.getByRole('button', {name:'编辑', exact:true}).click();
+  const editor = frame.locator('.vpn-sub-card:visible').filter({has:frame.getByLabel('订阅标识', {exact:true})});
+  const proxy = editor.getByLabel('经代理下载（可空）', {exact:true}), password = editor.getByLabel('代理密码（可空，加密保存）', {exact:true});
+  await expect(password).toBeHidden();
+  await proxy.fill('http://192.168.1.2:3128');
+  await editor.getByLabel('代理用户名（可空）', {exact:true}).fill('someone');
+  await password.fill('pa ss');
+  await expectNoPageOverflow(page);
+  await editor.screenshot({path:testInfo.outputPath('vpn-subscription-proxy.png')});
+  await editor.getByRole('button', {name:'保存订阅', exact:true}).click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]).toMatchObject({key:'corp', proxy:'http://192.168.1.2:3128', proxy_username:'someone', proxy_password:'pa ss'});
+  await expect(card).toContainText('经代理 http://192.168.1.2:3128');
+  await card.getByRole('button', {name:'编辑', exact:true}).click();
+  await expect(password).toHaveAttribute('placeholder', '已保存，留空不修改');
+  await editor.getByRole('button', {name:'取消', exact:true}).click();
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
 });
 

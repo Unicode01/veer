@@ -1847,6 +1847,29 @@
     statsBody.replaceChildren(...parts);F.requestResize();
   }
 
+  // The HTTP or SOCKS5 proxy of a download (control.http_proxy.v1). The login
+  // shows once there is a proxy; a saved password never reaches the page.
+  function proxyInputs(wide) {
+    const text=(label,limit,type)=>bind(h('input',{className:F.classes.input+' '+F.classes.mono,attrs:{type:type || 'text',maxlength:limit,autocomplete:type?'new-password':'off',spellcheck:'false'}}),'aria-label',L(label));
+    const url=text('proxy.url',300), username=text('proxy.username',255), password=text('proxy.password',255,'password');
+    const fields=[field(L('proxy.url'),url,L('proxy.url.help'),wide),field(L('proxy.username'),username),field(L('proxy.password'),password)];
+    let saved=false, kept=false;
+    bind(password,'placeholder',()=>kept?T('proxy.password.keep'):'');
+    url.placeholder='http://192.168.1.2:3128';
+    const show=()=>{fields[1].hidden=fields[2].hidden=!url.value.trim();F.requestResize();};
+    url.addEventListener('input',show);
+    return {fields,
+      set(from) {
+        saved=!!(from && from.proxy);kept=saved && !!from.has_proxy_password;url.value=saved?from.proxy:'';username.value=saved?from.proxy_username || '':'';password.value='';
+        password.placeholder=kept?T('proxy.password.keep'):'';show();
+      },
+      payload() {
+        if (!url.value.trim()) return saved?{proxy:''}:{};
+        return Object.assign({proxy:url.value.trim(),proxy_username:username.value.trim()},password.value?{proxy_password:password.value}:{});
+      }};
+  }
+  const proxyNote=from=>from.proxy?' · '+T('proxy.through',{proxy:from.proxy}):'';
+
   // Cores page: the three cores on the left with their state and default
   // version; on the right one card per task (install online or upload, then
   // the installed versions), each with its buttons right under its fields.
@@ -1856,6 +1879,8 @@
   installDigest.classList.add(F.classes.mono);
   // A download may leave through an applied outlet (process_binaries.interface.v1).
   const viaExit=bind(h('select',{className:F.classes.input}),'aria-label',L('core.via'));
+  // What the last download went through; the plugin keeps it.
+  const coreProxy=proxyInputs(true);let coreProxySaved='';coreProxy.set(null);
   // A local core streams into the cores area and installs from there (files.v1).
   const coreFileIn=bind(h('input',{className:F.classes.input,attrs:{type:'file'}}),'aria-label',L('core.import.file'));
   const importVersion=bind(input(L('core.import.version'),''),'placeholder',L('core.import.version.placeholder'));
@@ -1909,6 +1934,8 @@
   const rollbackButton=writeButton(L('core.rollback'),async()=>{await F.action('core_rollback',{driver:coreDriver});await refreshCore();},true);
   function setCoreStatus(status) {
     coreStatus=status;coreStatuses[coreDriver]=status;renderCoreOption(coreDriver);fillViaExits();
+    const savedProxy=JSON.stringify(status.download_proxy || null);
+    if (savedProxy!==coreProxySaved) {coreProxySaved=savedProxy;coreProxy.set(status.download_proxy);}
     if (status.version) setRaw(coreVersion,status.version);else setMessage(coreVersion,'core.notInstalled');
     coreVersion.toggleAttribute('data-empty',!status.version);
     const state=coreState(status);coreBadge.dataset.tone=state[1];setMessage(coreBadge,state[0]);
@@ -1955,8 +1982,8 @@
   const onlinePane=h('div',{className:'vpn-core-pane',attrs:{role:'tabpanel'}},[
     node('p','vpn-subtle',L('core.online.intro')),
     h('div',{className:'vpn-fields'},[field(L('core.installVersion'),installVersion),field(L('core.via'),viaExit,L('core.via.help'))]),
-    h('div',{className:'vpn-fields'},[field(L('core.digest'),installDigest,L('core.digest.help'),true)]),
-    actions([writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',Object.assign({driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()},viaExit.value?{via_exit:viaExit.value}:{}));await refreshCore();})])
+    h('div',{className:'vpn-fields'},[...coreProxy.fields,field(L('core.digest'),installDigest,L('core.digest.help'),true)]),
+    actions([writeButton(L('core.install'),async()=>{++coreSequence;clearTimeout(corePoll);await F.action('core_install',Object.assign({driver:coreDriver,version:installVersion.value.trim(),sha256:installDigest.value.trim()},viaExit.value?{via_exit:viaExit.value}:{},coreProxy.payload()));await refreshCore();})])
   ]);
   const uploadPane=h('div',{className:'vpn-core-pane',attrs:{role:'tabpanel',hidden:true}},[
     node('p','vpn-subtle',L('core.import.intro')),
@@ -2010,6 +2037,7 @@
   const subIncIn=h('input',{className:F.classes.input,attrs:{type:'text'}});
   const subExcIn=h('input',{className:F.classes.input,attrs:{type:'text'}});
   const subTypesIn=h('input',{className:F.classes.input+' veer-mono',attrs:{type:'text'}});
+  const subProxy=proxyInputs();
   function splitCSV(v) { return String(v || '').split(/[,;\n]+/).map(s=>s.trim()).filter(Boolean); }
   function openSubEditor(item) {
     subEditing=item?item.key:'';subApplyBox.hidden=true;
@@ -2020,6 +2048,7 @@
     subIntIn.value=item && item.interval_hours!=null?String(item.interval_hours):'24';
     subIfaceIn.value=item?(item.interface || ''):'';
     subViaIn.value=item?(item.via_exit || ''):'';
+    subProxy.set(item);
     const f=(item && item.filter) || {};
     subIncIn.value=(f.include || []).join(', ');subExcIn.value=(f.exclude || []).join(', ');subTypesIn.value=(f.types || []).join(', ');
     refill(subEditorBox,
@@ -2027,7 +2056,7 @@
       h('div',{className:'vpn-fields'},[
         field(T('sub.field.key'),subKeyIn),field(T('sub.field.name'),subNameIn),field(T('sub.field.url'),subUrlIn),
         field(T('sub.field.ua'),subUaIn),field(T('sub.field.interval'),subIntIn),field(T('sub.field.interface'),subIfaceIn),
-        field(T('sub.field.viaExit'),subViaIn),field(T('sub.field.include'),subIncIn),field(T('sub.field.exclude'),subExcIn),
+        field(T('sub.field.viaExit'),subViaIn),...subProxy.fields,field(T('sub.field.include'),subIncIn),field(T('sub.field.exclude'),subExcIn),
         field(T('sub.field.types'),subTypesIn)
       ]),
       actions([
@@ -2036,6 +2065,7 @@
             interval_hours:Number(subIntIn.value || 0),interface:subIfaceIn.value.trim(),via_exit:subViaIn.value.trim(),
             filter:{include:splitCSV(subIncIn.value),exclude:splitCSV(subExcIn.value),types:splitCSV(subTypesIn.value)}};
           if (subUrlIn.value.trim()) payload.url=subUrlIn.value.trim();
+          Object.assign(payload,subProxy.payload());
           await F.action('sub_save',payload);subUrlIn.value='';subEditorBox.hidden=true;subEditing=null;
           say('sub.saved');await loadSubs();
         }),
@@ -2073,7 +2103,7 @@
     subsList.forEach(item=>{
       const parts=[
         h('div',{className:'vpn-heading'},[
-          h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'}))]),
+          h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'})+proxyNote(item))]),
           actions([
             writeButton(T('sub.refresh'),async()=>{
               // The refresh runs in the action; what it did comes back through the list.
@@ -2216,7 +2246,7 @@
     const state=sourceStates[s.state] || sourceStates.never, fresh=s.last_updated_at && s.last_updated_at===s.last_checked_at;
     return h('div',{className:'vpn-ruleset-source'},[
       h('div',{className:'vpn-ruleset-source-line'},[pill(T(state[0]),state[1]),h('span',{className:F.classes.mono+' vpn-ruleset-url',text:s.url_display || ''})]),
-      node('p','vpn-caption',(s.via_exit?T('core.via.exit',{key:s.via_exit}):T('core.via.direct'))+' · '+(s.interval_hours>0?T('ruleset.source.every',{hours:s.interval_hours}):T('ruleset.source.manual'))),
+      node('p','vpn-caption',(s.via_exit?T('core.via.exit',{key:s.via_exit}):T('core.via.direct'))+proxyNote(s)+' · '+(s.interval_hours>0?T('ruleset.source.every',{hours:s.interval_hours}):T('ruleset.source.manual'))),
       h('p',{className:'vpn-caption'},[node('span','',T('ruleset.source.checked')+' '),when(s.last_checked_at),node('span','',' · '+T('ruleset.source.updated')+' '),when(s.last_updated_at)]),
       fresh && list(s.reloaded).length?node('p','vpn-caption',T('ruleset.source.reloaded',{keys:list(s.reloaded).join(', ')})):null,
       fresh && list(s.restarted).length?node('p','vpn-caption',T('ruleset.source.restarted',{keys:list(s.restarted).join(', ')})):null,
@@ -2229,6 +2259,7 @@
   const sourceUrlIn=bind(h('input',{className:F.classes.input+' '+F.classes.mono,attrs:{type:'url',maxlength:2048,autocomplete:'off',spellcheck:'false'}}),'aria-label',L('ruleset.source.url'));
   const sourceViaIn=bind(h('select',{className:F.classes.input}),'aria-label',L('ruleset.source.via'));
   const sourceHoursIn=input(L('ruleset.source.interval'),24,'number');sourceHoursIn.min='0';sourceHoursIn.max='168';
+  const sourceProxy=proxyInputs(true);
   function closeSourceEditor() { sourceBox.hidden=true;sourceEditing=null;sourceUrlIn.value='';F.requestResize(); }
   function openSourceEditor(name) {
     closeRuleEditor();ruleRefBox.hidden=true;
@@ -2239,12 +2270,13 @@
     const exits=appliedExits();if(s && s.via_exit && !exits.includes(s.via_exit))exits.push(s.via_exit);
     sourceViaIn.replaceChildren(h('option',{attrs:{value:''},text:T('core.via.direct')}),...exits.map(key=>h('option',{attrs:{value:key},text:T('core.via.exit',{key})})));
     sourceViaIn.value=(s && s.via_exit) || '';sourceHoursIn.value=String(s?s.interval_hours:24);
+    sourceProxy.set(s);
     refill(sourceBox,
       node('h3','vpn-section-title veer-section-title',name?T('ruleset.source.editTitle',{name}):T('ruleset.source.newTitle')),
       node('p','vpn-subtle',T('ruleset.source.intro')),
       h('div',{className:'vpn-fields vpn-fields-3'},[
         field(T('ruleset.name'),sourceNameIn,T('ruleset.source.name.help')),field(T('ruleset.source.via'),sourceViaIn,T('ruleset.source.via.help')),
-        field(T('ruleset.source.interval'),sourceHoursIn,T('ruleset.source.interval.help')),field(T('ruleset.source.url'),sourceUrlIn,T('ruleset.source.url.help'),true)]),
+        field(T('ruleset.source.interval'),sourceHoursIn,T('ruleset.source.interval.help')),field(T('ruleset.source.url'),sourceUrlIn,T('ruleset.source.url.help'),true),...sourceProxy.fields]),
       actions([writeButton(T('ruleset.source.saveUpdate'),async()=>saveSource(true)),writeButton(T('ruleset.source.save'),async()=>saveSource(false),true),
         button(T('action.cancel'),async()=>closeSourceEditor(),true),
         s?danger(writeButton(T('ruleset.source.remove'),async()=>{await F.action('ruleset_source_delete',{name});closeSourceEditor();say('ruleset.source.removed',{name});await loadRuleSets();},true)):null]));
@@ -2257,7 +2289,7 @@
     if (sourceHoursIn.value.trim()==='' || !Number.isInteger(hours) || hours<0 || hours>168) throw new Error(T('ruleset.source.interval.invalid'));
     // A download replaces an uploaded file of the same name.
     if (!sourceEditing && !ruleSources[name] && !await replaceOK(name)) return;
-    await F.action('ruleset_source_save',{name,url:sourceUrlIn.value.trim(),via_exit:sourceViaIn.value,interval_hours:hours});
+    await F.action('ruleset_source_save',Object.assign({name,url:sourceUrlIn.value.trim(),via_exit:sourceViaIn.value,interval_hours:hours},sourceProxy.payload()));
     closeSourceEditor();
     if (update) await updateSource(name);else {say('ruleset.source.saved',{name});await loadRuleSets();}
   }

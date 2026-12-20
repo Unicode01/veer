@@ -1,6 +1,6 @@
 //! Remote rule sets (DESIGN-V2.md §4.6): a file of the `rulesets` area may
 //! name the URL it comes from. A timer downloads it through the host routes
-//! or an applied exit, checks it the way an upload is checked, writes it
+//! or an applied exit, and a proxy where one is set, checks it the way an upload is checked, writes it
 //! atomically (files.put) and gives it to the cores whose active
 //! configuration reads it while they run, so no connection drops: the host
 //! replaces the copy in the core's work directory, sing-box (1.10 on)
@@ -9,8 +9,8 @@
 //! without a control API, a sing-box that does not watch its files.
 //!
 //! The `ruleset_sources` resource has one record per file, keyed by the
-//! lowercase file name. The URL is a secret field: the host keeps it
-//! encrypted and redacts it in HTTP and page reads; `url_display` is what
+//! lowercase file name. The URL and the proxy's password are secret fields:
+//! the host keeps them encrypted and redacts them in HTTP and page reads; `url_display` is what
 //! the page shows (no query string).
 
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use veer_plugin::js::{self, get as g};
 use veer_plugin::{bail, json, Result, Value};
 
 use crate::files::{self, RuleFile, RULESETS};
+use crate::webproxy::Proxy;
 use crate::{drivers, eq, fail, flag, now, redact_keys, text, token, Ctx};
 
 pub(crate) const TIMER: &str = "vpn_rulesets";
@@ -184,8 +185,9 @@ impl Ctx<'_> {
         Ok((name, kind))
     }
 
-    /// `ruleset_source_save {name, url?, via_exit?, interval_hours?}`: an
-    /// empty URL keeps the stored one. A new source is due at once.
+    /// `ruleset_source_save {name, url?, via_exit?, proxy?, proxy_username?,
+    /// proxy_password?, interval_hours?}`: an empty URL keeps the stored
+    /// one, and so does a password left out. A new source is due at once.
     pub(crate) fn ruleset_source_save(&mut self, payload: &Value, read_only: bool) -> Result<Value> {
         if read_only {
             return Err(fail("read_only", "Read-only mode is on; turn it off with `veer readonly off`"));
@@ -215,6 +217,8 @@ impl Ctx<'_> {
         let via_exit = if js::text(g(payload, "via_exit")).is_empty() { String::new() } else { token(g(payload, "via_exit"))? };
         let interval = hours(g(payload, "interval_hours"))?;
         let prev = existing.unwrap_or_else(|| json!({}));
+        let proxy = Proxy::from(payload, &js::text(g(&prev, "proxy_password")))?;
+        self.check_proxy(&proxy)?;
         let checked = g(&prev, "last_checked_at").as_u64().unwrap_or(0);
         // Interval 0 is manual only. Otherwise a never-fetched source is due
         // now and the interval counts from the last check.
@@ -231,6 +235,10 @@ impl Ctx<'_> {
             "url": url,
             "url_display": display_url(&url),
             "via_exit": via_exit,
+            "proxy": proxy.url,
+            "proxy_username": proxy.username,
+            "proxy_password": proxy.password,
+            "has_proxy_password": !proxy.password.is_empty(),
             "interval_hours": interval,
             "state": if state.is_empty() { "never" } else { state.as_str() },
             "last_checked_at": checked,
@@ -281,7 +289,7 @@ impl Ctx<'_> {
         let mut data = g(&record, "data").clone();
         let name = js::text(g(&data, "name"));
         let url = js::text(g(&data, "url"));
-        let fetched = self.fetch_rule_set(&name, &url, &js::text(g(&data, "via_exit")));
+        let fetched = Proxy::from(&data, "").and_then(|proxy| self.fetch_rule_set(&name, &url, &js::text(g(&data, "via_exit")), proxy));
         let ts = now() as u64;
         data["last_checked_at"] = json!(ts);
         let interval = g(&data, "interval_hours").as_u64().unwrap_or(DEFAULT_HOURS as u64);
@@ -359,7 +367,7 @@ impl Ctx<'_> {
 
     /// The download, checked, written to the rulesets area unless the
     /// stored file already holds it; the file info and whether it changed.
-    fn fetch_rule_set(&self, name: &str, url: &str, via_exit: &str) -> Result<(Value, bool)> {
+    fn fetch_rule_set(&self, name: &str, url: &str, via_exit: &str, mut proxy: Proxy) -> Result<(Value, bool)> {
         if !self.files {
             return Err(fail("files_unsupported", "This Veer version cannot keep rule-set files; upgrade Veer"));
         }
@@ -367,10 +375,13 @@ impl Ctx<'_> {
             return Err(fail("ruleset_unsupported", "Unsupported rule-set file name"));
         };
         let url = validate_url(url)?;
-        let (interface, source_ip) = if via_exit.is_empty() {
-            (self.direct_uplink()?.ok_or_else(|| fail("ruleset_fetch_failed", "No uplink interface to download through"))?, None)
-        } else {
+        self.check_proxy(&proxy)?;
+        let (interface, source_ip) = if !via_exit.is_empty() {
             self.exit_route(via_exit, "ruleset_fetch_failed")?
+        } else if let Some(name) = self.proxy_interface(&mut proxy, "", "ruleset_fetch_failed")? {
+            (name, None)
+        } else {
+            (self.direct_uplink()?.ok_or_else(|| fail("ruleset_fetch_failed", "No uplink interface to download through"))?, None)
         };
         let max = if self.large_http { MAX_BYTES_LARGE } else { MAX_BYTES_LEGACY };
         let textual = text_kind(kind);
@@ -389,6 +400,7 @@ impl Ctx<'_> {
             req["source_ip"] = json!(src);
         }
         self.exit_dns(&mut req, via_exit)?;
+        proxy.put(&mut req);
         let resp = self.host.call("net.http.request", json!([req])).map_err(|err| {
             // The URL may hold a token: never echo it.
             let safe = redact_keys(&err.to_string()).replace(url.as_str(), "[url]");

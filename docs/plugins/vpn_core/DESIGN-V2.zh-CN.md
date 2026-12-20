@@ -452,6 +452,17 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 | dns_core 写 60 个新地址的一次回答 | 中位 0.5 ms（含解析往返）；表写满后 p99 6 ms，最长 10 ms |
 | 表的内存 | 用多少占多少，写满 32,768 项约 2.8 MB |
 
+### 4.13 经代理下载（`0.22.0`，SDK contract 41 和 42）
+
+订阅、远端规则集和核心除了原有的接口或出口，还可以经 HTTP 或 SOCKS5 代理下载：`sub_save`、`ruleset_source_save` 和 `core_install` 增加 `proxy`（`http://主机:端口` 或 `socks5://主机:端口`）、`proxy_username` 和 `proxy_password`。
+
+- **到代理的线路**：有 `via_exit` 时经出口到代理；有 `interface`（订阅）时走该接口；否则走本机路由通往代理的接口，可以是 LAN 的接口。这时按名字写的代理改用查到的地址。目标的名字由代理解析。
+- **密码**不会出现在页面能读到的记录或结果里：订阅的密码和 URL 一起放在 Secret `sub_url_<key>`，规则集的是 `ruleset_sources` 的 `secret_fields` 之一，核心的放在 Secret `core_download_proxy`。记录里只有 `has_proxy_password`。不带这个字段时保留已存的密码，留空则删除；去掉代理或用户名时也一并删除。
+- **核心**三种共用一个代理。`core_install` 把它留给下次下载，`core_status` 以 `download_proxy` 返回，不含密码。调用时不带 `proxy` 就直连，已存的不变；`proxy: ""` 则忘掉它。
+- **本机上的代理**会被拒绝（`proxy_local`）。`net_access` 在 `lo` 上只允许核心的控制端口，这一点不变：本机的代理通常就是本插件的核心，用 `via_exit` 可以直接走它，不必绕路。
+- 旧宿主会忽略 `net.http.request` 的这些字段并直接连接，所以插件先查 `control.http_proxy.v1` 和 `control.process_binaries.proxy.v1`，没有时以 `proxy_unsupported` 拒绝代理。
+- 还没试过：别人运行的代理，以及经真实出口到代理的下载。
+
 ## 5. 风险
 
 - `vpn_steer` 已升级为 `flow_cache: "new_flows"`，开启分流的 LAN 口保留 TC 连接缓存（不再全包回退慢路径）；已建立连接修改规则后依赖 `dataplane.flows.evict` 立即迁移。

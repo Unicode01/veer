@@ -37,11 +37,12 @@ mod proxy;
 pub mod share;
 pub mod steer;
 pub mod subs;
+mod webproxy;
 pub mod wgserver;
 mod zstd;
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, export_plugin, json, Error, Host, Map, Message, Outcome, Plugin, Result, Value};
@@ -90,6 +91,8 @@ struct HostFeatures {
     ipv6_route: bool,
     files: bool,
     dns_resolvers: bool,
+    /// The host downloads through HTTP and SOCKS5 proxies.
+    http_proxy: bool,
     exec_work_dir: bool,
     map_share: bool,
 }
@@ -131,6 +134,8 @@ pub struct VpnCore {
     steer_batch: bool,
     /// Where the router's own connections start (`default_sources`).
     default_sources: fn() -> Vec<IpAddr>,
+    /// The source address towards a proxy (`webproxy::source_for`).
+    source_for: fn(SocketAddr) -> Option<IpAddr>,
 }
 
 /// The source addresses the kernel gives a connection to a public IPv4 and
@@ -159,6 +164,7 @@ impl Plugin for VpnCore {
             direct_ready: None,
             steer_batch: false,
             default_sources,
+            source_for: webproxy::source_for,
         })
     }
 
@@ -180,6 +186,7 @@ impl Plugin for VpnCore {
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
+                http_proxy: has(webproxy::FEATURE),
                 exec_work_dir: has(EXEC_WORK_DIR_FEATURE),
                 map_share: has(proxy::FEATURE),
             };
@@ -196,6 +203,7 @@ impl Plugin for VpnCore {
             ipv6_route: f.ipv6_route,
             files: f.files,
             dns_resolvers: f.dns_resolvers,
+            http_proxy: f.http_proxy,
             exec_work_dir: f.exec_work_dir,
             map_share: f.map_share,
             st: self,
@@ -253,6 +261,8 @@ pub struct Ctx<'a> {
     ipv6_route: bool,
     files: bool,
     dns_resolvers: bool,
+    /// The host downloads through HTTP and SOCKS5 proxies.
+    http_proxy: bool,
     exec_work_dir: bool,
     map_share: bool,
     st: &'a mut VpnCore,
@@ -782,7 +792,15 @@ impl<'a> Ctx<'a> {
             "core_status" | "core_install" | "core_import" | "core_select" | "core_rollback" | "core_remove" => {
                 let driver = drivers::driver(g(&payload, "driver"))?;
                 match id.as_str() {
-                    "core_status" => self.host.call("process.binaryStatus", json!([driver])),
+                    "core_status" => {
+                        let mut status = self.host.call("process.binaryStatus", json!([driver]))?;
+                        // What the next download would use, for the page.
+                        let proxy = self.core_proxy()?;
+                        if proxy.is_set() && status.is_object() {
+                            status["download_proxy"] = json!({"proxy": proxy.url, "proxy_username": proxy.username, "has_proxy_password": !proxy.password.is_empty()});
+                        }
+                        Ok(status)
+                    }
                     "core_install" => {
                         let host = self.host.call("plugin.host", json!([]))?;
                         let mut request = drivers::install(&payload, &host)?;
@@ -799,6 +817,16 @@ impl<'a> Ctx<'a> {
                             }
                             self.exit_dns(&mut request, &via)?;
                         }
+                        let mut proxy = self.core_install_proxy(&payload, &js::array(g(&host, "available_features")))?;
+                        // The host wants to know where a proxy is reached.
+                        if proxy.is_set() && via.is_empty() {
+                            let interface = match self.proxy_interface(&mut proxy, "", "proxy_unreachable")? {
+                                Some(name) => name,
+                                None => self.direct_uplink()?.ok_or_else(|| fail("proxy_unreachable", "No uplink interface to reach the proxy through"))?,
+                            };
+                            request["interface"] = json!(interface);
+                        }
+                        proxy.put(&mut request);
                         self.host.call("process.binaryInstall", json!([request]))
                     }
                     "core_import" => self.core_import(&driver, &payload),

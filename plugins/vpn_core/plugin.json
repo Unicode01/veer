@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -626,7 +626,7 @@
         },
         {
           "id": "ruleset_sources",
-          "description": "Remote sources of rule-set files: URL (encrypted), download route, update interval and the last result.",
+          "description": "Remote sources of rule-set files: URL and proxy password (encrypted), download route and proxy, update interval and the last result.",
           "methods": [
             "list",
             "get"
@@ -642,7 +642,8 @@
           "max_records": 64,
           "max_record_bytes": 8192,
           "secret_fields": [
-            "url"
+            "url",
+            "proxy_password"
           ]
         }
       ],
@@ -789,9 +790,9 @@
         },
         {
           "id": "core_install",
-          "description": "Download and verify an official core release in the background, directly or through an applied exit.",
+          "description": "Download and verify an official core release in the background, directly, through an applied exit or through an HTTP or SOCKS5 proxy, which is kept for the next download.",
           "runtime_update": "runtime_apply",
-          "max_payload_bytes": 2048
+          "max_payload_bytes": 4096
         },
         {
           "id": "core_import",
@@ -831,13 +832,13 @@
         },
         {
           "id": "sub_save",
-          "description": "Create or update a subscription, keeping its URL in encrypted secret storage.",
+          "description": "Create or update a subscription, keeping its URL and proxy password in encrypted secret storage.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 8192
         },
         {
           "id": "sub_refresh",
-          "description": "Fetch and parse a subscription over its configured uplink or VPN exit.",
+          "description": "Fetch and parse a subscription over its configured uplink, VPN exit and proxy.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 2048
         },
@@ -855,9 +856,9 @@
         },
         {
           "id": "ruleset_source_save",
-          "description": "Set the URL, download route and update interval a rule-set file downloads from.",
+          "description": "Set the URL, download route, proxy and update interval a rule-set file downloads from.",
           "runtime_update": "runtime_apply",
-          "max_payload_bytes": 4096
+          "max_payload_bytes": 8192
         },
         {
           "id": "ruleset_source_delete",

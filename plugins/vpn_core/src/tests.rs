@@ -3817,6 +3817,132 @@ fn vpn_imports_uploaded_cores_and_drops_the_upload() {
     assert!(deleted.lock().unwrap().iter().all(|d| d["area"] == "cores"));
 }
 
+const PROXY_FEATURES: [&str; 4] = ["control.http_proxy.v1", "control.process_binaries.proxy.v1", "control.process_binaries.interface.v1", "control.files.v1"];
+
+#[test]
+fn vpn_downloads_go_through_proxies() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(PROXY_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Err("proxy 192.168.1.2:1080: connect: connection refused".into())
+    });
+    // The proxy on the LAN is reached over the LAN, whatever the uplink is.
+    h.h.plugin.source_for = |target| match target.ip().to_string().as_str() {
+        "192.168.1.2" => Some("192.168.1.1".parse().unwrap()),
+        "192.168.1.1" => Some("192.168.1.1".parse().unwrap()),
+        _ => None,
+    };
+    h.h.plugin.default_sources = || vec!["198.51.100.2".parse().unwrap()];
+    h.fake().adapter("net.link.list", |_| {
+        Ok(json!([
+            {"name": "eth0", "ifindex": 2, "kind": "", "up": true, "addresses": ["198.51.100.2/24"]},
+            {"name": "br-lan", "ifindex": 3, "kind": "bridge", "up": true, "addresses": ["192.168.1.1/24"]}
+        ]))
+    });
+    h.apply();
+    let last = || requests.lock().unwrap().last().cloned().unwrap();
+    let login = |request: &Value| (js::text(&request["proxy"]), js::text(&request["proxy_username"]), js::text(&request["proxy_password"]));
+    let full = |url: &str| (url.to_string(), "someone".to_string(), "hid den".to_string());
+
+    // A subscription: the password is in the secret, not in the record.
+    let url = "https://sub.example.com/list?token=s3cret";
+    let proxy = "socks5://192.168.1.2:1080";
+    h.act("sub_save", json!({"key": "s", "url": url, "proxy": proxy, "proxy_username": "someone", "proxy_password": "hid den"}));
+    let record = h.fake().data("subscriptions", "s");
+    assert_eq!((record["proxy"].as_str(), record["proxy_username"].as_str(), record["has_proxy_password"].as_bool()), (Some(proxy), Some("someone"), Some(true)));
+    assert!(!record.to_string().contains("hid den"));
+    let err = h.act_err("sub_refresh", json!({"key": "s"}));
+    assert!(err.contains("sub_fetch_failed") && err.contains("192.168.1.2:1080") && !err.contains("hid den"), "{err}");
+    assert_eq!((last()["interface"].as_str(), last()["url"].as_str(), login(&last())), (Some("br-lan"), Some(url), full(proxy)));
+    // An interface of its own, then an exit.
+    h.act("sub_save", json!({"key": "s", "proxy": proxy, "proxy_username": "someone", "interface": "eth0"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!((last()["interface"].as_str(), last()["url"].as_str(), login(&last())), (Some("eth0"), Some(url), full(proxy)), "what is left out is kept");
+    // This host itself is out of reach, under any of its addresses.
+    for local in ["http://127.0.0.1:7890", "socks5://localhost:7890", "http://[::1]:7890"] {
+        assert!(h.act_err("sub_save", json!({"key": "s", "proxy": local})).contains("proxy_local"), "{local}");
+    }
+    let before = requests.lock().unwrap().len();
+    h.act("sub_save", json!({"key": "s", "proxy": "http://192.168.1.1:7890", "interface": "eth0"}));
+    assert!(h.act_err("sub_refresh", json!({"key": "s"})).contains("proxy_local"));
+    assert_eq!(requests.lock().unwrap().len(), before);
+    h.act("sub_save", json!({"key": "s", "proxy": "http://203.0.113.9:3128", "via_exit": "default"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!(last()["interface"], h.lease()["plan"]["local"]);
+    // The password went with the user name.
+    h.act("sub_save", json!({"key": "s", "proxy": proxy, "proxy_username": "someone"}));
+    assert_eq!(h.fake().data("subscriptions", "s")["has_proxy_password"], false);
+    h.act("sub_save", json!({"key": "s", "proxy": "http://203.0.113.9:3128"}));
+    assert!(h.act_err("sub_refresh", json!({"key": "s"})).contains("No route to the proxy"));
+    h.act("sub_save", json!({"key": "s"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!((last()["interface"].as_str(), last()["proxy"].is_null()), (Some("eth0"), true));
+    assert!(h.act_err("sub_save", json!({"key": "s", "proxy": "https://192.168.1.2:443"})).contains("proxy_invalid"));
+
+    // A rule set: the host keeps the password field encrypted.
+    h.act("ruleset_source_save", json!({"name": "cn.yaml", "url": "https://rules.example/cn.yaml", "proxy": proxy, "proxy_username": "someone", "proxy_password": "hid den"}));
+    h.act("ruleset_source_save", json!({"name": "cn.yaml", "proxy": proxy, "proxy_username": "someone"}));
+    h.act_err("ruleset_update", json!({"name": "cn.yaml"}));
+    assert_eq!((last()["interface"].as_str(), login(&last())), (Some("br-lan"), full(proxy)));
+    assert_eq!(h.fake().data("ruleset_sources", "cn.yaml")["has_proxy_password"], true);
+    h.act("ruleset_source_save", json!({"name": "cn.yaml"}));
+    h.act_err("ruleset_update", json!({"name": "cn.yaml"}));
+    assert_eq!((last()["interface"].as_str(), last()["proxy"].is_null()), (Some("eth0"), true));
+    assert_eq!(h.fake().data("ruleset_sources", "cn.yaml")["proxy_password"], "");
+}
+
+#[test]
+fn vpn_downloads_cores_through_a_proxy_it_remembers() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(PROXY_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"install": {"state": "resolving"}}))
+    });
+    h.fake().adapter("process.binaryStatus", |_| Ok(json!({"version": "1.19.33"})));
+    h.h.plugin.source_for = |_| Some("192.168.1.1".parse().unwrap());
+    h.fake().adapter("net.link.list", |_| Ok(json!([{"name": "br-lan", "ifindex": 3, "kind": "bridge", "up": true, "addresses": ["192.168.1.1/24"]}])));
+    h.apply();
+    let last = || requests.lock().unwrap().last().cloned().unwrap();
+    let proxy = "http://192.168.1.2:7890";
+    h.act("core_install", json!({"driver": "mihomo", "proxy": proxy, "proxy_username": "someone", "proxy_password": "hidden"}));
+    assert_eq!((last()["proxy"].as_str(), last()["proxy_username"].as_str(), last()["proxy_password"].as_str()), (Some(proxy), Some("someone"), Some("hidden")));
+    assert_eq!(last()["interface"], "br-lan", "the proxy is on the LAN");
+    let status = h.act("core_status", json!({"driver": "xray"}));
+    assert_eq!(status["download_proxy"], json!({"proxy": proxy, "proxy_username": "someone", "has_proxy_password": true}));
+    assert!(!status.to_string().contains("hidden"));
+    // The password is kept, also on the way through an exit.
+    h.act("core_install", json!({"driver": "sing_box", "proxy": proxy, "proxy_username": "someone", "via_exit": "default"}));
+    assert_eq!((last()["proxy_password"].as_str(), last()["interface"].clone()), (Some("hidden"), h.lease()["plan"]["local"].clone()));
+    // A caller that knows nothing of proxies downloads directly and leaves
+    // the saved one alone; an empty one forgets it.
+    h.act("core_install", json!({"driver": "mihomo"}));
+    assert!(last()["proxy"].is_null());
+    assert_eq!(h.act("core_status", json!({"driver": "mihomo"}))["download_proxy"]["proxy"], proxy);
+    h.act("core_install", json!({"driver": "mihomo", "proxy": ""}));
+    assert!(last()["proxy"].is_null());
+    assert!(h.act("core_status", json!({"driver": "mihomo"}))["download_proxy"].is_null());
+    let count = requests.lock().unwrap().len();
+    assert!(h.act_err("core_install", json!({"driver": "mihomo", "proxy": "192.168.1.2:7890"})).contains("proxy_invalid"));
+    assert_eq!(requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn vpn_refuses_proxies_on_hosts_that_would_ignore_them() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(vec!["control.files.v1"]), ..Opts::default() });
+    for (action, payload) in [
+        ("sub_save", json!({"key": "s", "url": "https://sub.example.com/x", "proxy": "http://192.168.1.2:1"})),
+        ("ruleset_source_save", json!({"name": "cn.yaml", "url": "https://rules.example/cn.yaml", "proxy": "http://192.168.1.2:1"})),
+        ("core_install", json!({"driver": "mihomo", "proxy": "http://192.168.1.2:1"})),
+    ] {
+        assert!(h.act_err(action, payload).contains("proxy_unsupported"), "{action}");
+    }
+    assert!(h.fake().records("subscriptions").is_empty());
+}
+
 #[test]
 fn vpn_downloads_cores_through_an_applied_exit() {
     for supported in [false, true] {

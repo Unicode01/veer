@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{json, Map, Result, Value};
 
+use crate::webproxy::Proxy;
 use crate::{coreconf, drivers, fail, flag, iface, now, redact_keys, share, token, Ctx};
 
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
@@ -99,6 +100,12 @@ pub fn parse_userinfo(headers: &Value) -> Option<Value> {
         "total": total.unwrap_or(0),
         "expire": expire.unwrap_or(0),
     }))
+}
+
+/// What is kept encrypted of a subscription: `{url, user_agent,
+/// proxy_password}`, once the URL alone.
+fn sub_secret(raw: &str) -> Value {
+    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object).unwrap_or_else(|| json!({"url": raw}))
 }
 
 fn validate_url(raw: &str) -> Result<String> {
@@ -719,18 +726,19 @@ impl Ctx<'_> {
         let filter = normalize_filter(g(payload, "filter"))?;
 
         let raw_url = js::text(g(payload, "url"));
-        let existing_secret = self.secret_get(&url_secret(&key))?;
+        let mut secret = match self.secret_get(&url_secret(&key))? {
+            Some(raw) => sub_secret(&raw),
+            None if raw_url.is_empty() => return Err(fail("sub_url_invalid", "Subscription URL is required")),
+            None => json!({}),
+        };
         if !raw_url.is_empty() {
-            let validated = validate_url(&raw_url)?;
-            self.secret_set(&url_secret(&key), &json!({"url": validated, "user_agent": user_agent}).to_string())?;
-        } else if existing_secret.is_none() {
-            return Err(fail("sub_url_invalid", "Subscription URL is required"));
-        } else if let Some(prev_s) = existing_secret {
-            if let Ok(mut parsed) = serde_json::from_str::<Value>(&prev_s) {
-                parsed["user_agent"] = json!(user_agent);
-                self.secret_set(&url_secret(&key), &parsed.to_string())?;
-            }
+            secret["url"] = json!(validate_url(&raw_url)?);
         }
+        let proxy = Proxy::from(payload, &js::text(g(&secret, "proxy_password")))?;
+        self.check_proxy(&proxy)?;
+        secret["user_agent"] = json!(user_agent);
+        secret["proxy_password"] = json!(proxy.password);
+        self.secret_set(&url_secret(&key), &secret.to_string())?;
 
         let prev_data = existing.as_ref().map(|r| g(r, "data").clone()).unwrap_or_else(|| json!({}));
         let last_updated = g(&prev_data, "last_updated_at").as_u64().unwrap_or(0);
@@ -747,6 +755,9 @@ impl Ctx<'_> {
             "interval_hours": interval_hours,
             "interface": interface,
             "via_exit": via_exit,
+            "proxy": proxy.url,
+            "proxy_username": proxy.username,
+            "has_proxy_password": !proxy.password.is_empty(),
             "filter": filter,
             "state": if js::text(g(&prev_data, "state")).is_empty() { "never".to_string() } else { js::text(g(&prev_data, "state")) },
             "format": js::text(g(&prev_data, "format")),
@@ -814,12 +825,18 @@ impl Ctx<'_> {
         }
     }
 
-    fn resolve_sub_interface(&self, data: &Value) -> Result<(String, Option<String>)> {
+    /// Where the connection of a download leaves, to its server or to
+    /// `proxy`: through the exit, over the named interface, or the host's
+    /// way there.
+    fn resolve_sub_interface(&self, data: &Value, proxy: &mut Proxy) -> Result<(String, Option<String>)> {
         let via_exit = js::text(g(data, "via_exit"));
         if !via_exit.is_empty() {
             return self.exit_route(&via_exit, "sub_fetch_failed");
         }
         let configured = js::text(g(data, "interface"));
+        if let Some(name) = self.proxy_interface(proxy, &configured, "sub_fetch_failed")? {
+            return Ok((name, None));
+        }
         if !configured.is_empty() {
             return Ok((configured, None));
         }
@@ -841,7 +858,7 @@ impl Ctx<'_> {
         let Some(secret_raw) = self.secret_get(&url_secret(&key))? else {
             return Err(fail("sub_url_invalid", "Subscription URL secret is missing"));
         };
-        let secret_obj: Value = serde_json::from_str(&secret_raw).unwrap_or_else(|_| json!({"url": secret_raw}));
+        let secret_obj = sub_secret(&secret_raw);
         let url = validate_url(&js::text(g(&secret_obj, "url")))?;
         let user_agent = {
             let ua = js::text(g(&data, "user_agent"));
@@ -849,7 +866,9 @@ impl Ctx<'_> {
         };
 
         let fetch_res = (|| -> Result<(String, Value, Vec<ParsedEntry>, usize, usize)> {
-            let (egress, source_ip) = self.resolve_sub_interface(&data)?;
+            let mut proxy = Proxy::from(&data, &js::text(g(&secret_obj, "proxy_password")))?;
+            self.check_proxy(&proxy)?;
+            let (egress, source_ip) = self.resolve_sub_interface(&data, &mut proxy)?;
             let max_bytes = if self.large_http { MAX_FETCH_BYTES_LARGE } else { MAX_FETCH_BYTES_LEGACY };
             let mut req = json!({
                 "interface": egress,
@@ -866,6 +885,7 @@ impl Ctx<'_> {
                 req["source_ip"] = json!(src);
             }
             self.exit_dns(&mut req, &js::text(g(&data, "via_exit")))?;
+            proxy.put(&mut req);
             let resp = self.host.call("net.http.request", json!([req])).map_err(|err| {
                 // Never echo subscription URL (may embed token).
                 let safe = redact_keys(&err.to_string()).replace(&url, "[redacted]");

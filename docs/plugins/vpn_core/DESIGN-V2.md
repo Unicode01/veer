@@ -452,6 +452,17 @@ The direct table only looks at addresses. When a website abroad uses an address 
 | dns_core answering with 60 new addresses to write | Median 0.5 ms (including the round trip of the query); with a full table p99 6 ms, at most 10 ms |
 | Memory of the tables | As much as is used, about 2.8 MB with all 32,768 entries |
 
+### 4.13 Downloads through a proxy (`0.22.0`, SDK contracts 41 and 42)
+
+Subscriptions, remote rule sets and cores can be downloaded through an HTTP or SOCKS5 proxy, next to the interface or exit they already could use: `proxy` (`http://host:port` or `socks5://host:port`), `proxy_username` and `proxy_password` in `sub_save`, `ruleset_source_save` and `core_install`.
+
+- **The way to the proxy**: with `via_exit`, the proxy is reached through the exit; with `interface` (subscriptions), over that one; otherwise over the interface that the host's route to the proxy uses, which can be that of a LAN. A proxy given by name is then used by the address found for it. The proxy resolves the name of the target.
+- **The password** is never in a record or an answer that the page can read: for a subscription it is in the Secret `sub_url_<key>` together with the URL, for a rule set it is one of the `secret_fields` of `ruleset_sources`, for cores it is in the Secret `core_download_proxy`. Records say only `has_proxy_password`. Leaving the field out keeps the saved password, an empty one removes it, and so does removing the proxy or the user name.
+- **Cores** have one proxy for all three. `core_install` keeps it for the next download, `core_status` returns it as `download_proxy` without the password. A call without `proxy` downloads directly and leaves the saved one alone; `proxy: ""` forgets it.
+- **A proxy on this host** is refused (`proxy_local`). On `lo`, `net_access` allows the control ports of the cores and nothing else, and it stays like that: a proxy of this host is usually a core of this plugin, which `via_exit` uses without a detour.
+- Older hosts would ignore the fields of `net.http.request` and connect directly, so the plugin looks for `control.http_proxy.v1` and `control.process_binaries.proxy.v1` first and refuses the proxy with `proxy_unsupported` when they are missing.
+- Not tried yet: a proxy that other people run, and a download over a real exit to a proxy.
+
 ## 5. Risks
 
 - `vpn_steer` now uses `flow_cache: "new_flows"`, and LAN ports with steering keep the TC flow cache (not all packets fall back to the slow path any more); after rules change, established connections rely on `dataplane.flows.evict` to move at once.
