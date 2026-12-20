@@ -896,26 +896,17 @@
   const detailTitle=setMessage(h('h2'),'details.title');
   detailPanel.append(h('div',{className:'vpn-heading'},[detailTitle,button(L('details.close'),async()=>closePanel(),true)]),detailBody,detailOutput);
   function pill(text,tone) { return h('span',{className:F.classes.status,attrs:{'data-tone':tone},text}); }
-  const healthPhases={unknown:['health.unknown','off'],checking:['health.checking','off'],healthy:['health.healthy','live'],unhealthy:['health.unhealthy','error'],stale:['health.stale','warn'],unavailable:['health.unavailable','']};
+  const healthPhases={unknown:['health.unknown','off'],checking:['health.checking','off'],healthy:['health.healthy','live'],unhealthy:['health.unhealthy','error'],stale:['health.stale','warn'],unavailable:['health.unavailable','off']};
   // Results carry a reason code; the runtime's own text is the fallback for unknown reasons.
   function healthMessage(result) {
     const key='health.reason.'+result.reason;
     return result.reason && Object.prototype.hasOwnProperty.call(I.messages['zh-CN'],key)?T(key,{code:result.status_code}):result.message;
   }
-  function healthSummary(key) {
-    const value=healthStates[key] || {}, phase=healthPhases[value.state] || healthPhases.unknown, result=value.result;
-    const row=h('div',{className:'vpn-health-result',attrs:{role:'status','aria-live':'polite'}},[
-      pill(T(phase[0]),phase[1]),
-      result && ['healthy','unhealthy'].includes(value.state)?node('span','vpn-health-time',result.latency_ms+' ms · '+new Date(result.checked_at).toLocaleTimeString(I.locale())):null
-    ]);
-    if(result && value.state==='unhealthy')row.appendChild(node('span','vpn-health-message',healthMessage(result)+(result.consecutive_failures>1?' · '+T('health.failures',{count:result.consecutive_failures}):'')));
-    return row;
-  }
   async function refreshHealth() {
     clearTimeout(healthPoll);
     const response=await F.action('health_status',{});
     healthStates={};((response.result || {}).items || []).forEach(value=>{healthStates[value.key]=value;});
-    records.forEach(r=>fillHealth(r.key));
+    records.forEach(r=>fillState(r.key));
     const values=Object.values(healthStates), checking=values.some(v=>v.state==='checking');
     if(checking || values.some(v=>v.settings.enabled))healthPoll=setTimeout(()=>refreshHealth().catch(failed),checking?1000:5000);
     F.requestResize();
@@ -980,11 +971,25 @@
     if (M.role(profile)==='exit') parts.push(pathText(view));
     return parts.join(' · ');
   }
-  function fillHealth(key) {
-    const slot=slots.get(key), value=healthStates[key], record=records.find(r=>r.key===key);
-    if (!slot) return;
-    const shown=!!value && !['unknown','unavailable'].includes(value.state) && !!record && M.role(record.data)==='exit';
-    slot.health.hidden=!shown;slot.health.replaceChildren(...(shown?[healthSummary(key)]:[]));
+  // An exit's egress target and its last health check: two cells of the facts above them, each a
+  // state and what it measured. A running exit always has both, so neither moves the other.
+  function fillState(key) {
+    const slot=slots.get(key);
+    if (!slot || !slot.target) return;
+    const t=targetFor(key), health=healthStates[key], live=['applied','configured','starting'].includes((statuses[key] || {}).phase);
+    const shown=live || !!t || !!health && !['unknown','unavailable'].includes(health.state);
+    slot.target.hidden=slot.health.hidden=!shown;
+    if (!shown) return;
+    const show=(cell,phase,detail,error)=>refill(cell.lastChild,phase?pill(T(phase[0]),phase[1]):node('span','','—'),
+      detail?node('span','vpn-state-detail',detail):null,error?node('span','vpn-state-error',error):null);
+    if (t) show(slot.target,targetPhases[t.status] || ['target.unknown','off'],t.active_flows!=null?T('target.flows',{count:t.active_flows}):'',t.error);
+    else show(slot.target);
+    if (!health) {show(slot.health);return;}
+    const result=health.result;
+    let detail='', error='';
+    if (result && ['healthy','unhealthy'].includes(health.state)) detail=result.latency_ms+' ms · '+new Date(result.checked_at).toLocaleTimeString(I.locale());
+    if (result && health.state==='unhealthy') error=healthMessage(result)+(result.consecutive_failures>1?' · '+T('health.failures',{count:result.consecutive_failures}):'');
+    show(slot.health,healthPhases[health.state] || healthPhases.unknown,detail,error);
   }
   function fillRuntime(key) {
     const slot=slots.get(key), record=records.find(r=>r.key===key);
@@ -1000,15 +1005,7 @@
     const exit=((steering || {}).exits || []).find(e=>e.key===key);
     return targets.find(t=>t.record_key===key || (exit && t.egress_id===exit.egress_id && !t.record_key));
   }
-  function fillTargets() {
-    slots.forEach((slot,key)=>{
-      if (!slot.target) return;
-      const t=targetFor(key), phase=t && (targetPhases[t.status] || ['target.unknown','off']);
-      slot.target.hidden=!t;
-      refill(slot.target,...(t?[node('span','vpn-caption',T('target.label')),pill(T(phase[0]),phase[1]),
-        t.active_flows!=null?node('span','vpn-caption',T('target.flows',{count:t.active_flows})):null,t.error?node('span','vpn-health-message',t.error):null]:[]));
-    });
-  }
+  function fillTargets() { slots.forEach((slot,key)=>fillState(key)); }
   // Egress targets of the applied exits; a page without the steering actions shows none.
   async function refreshTargets() {
     const live=records.some(r=>M.role(r.data)==='exit' && statuses[r.key] && ['applied','configured'].includes(statuses[r.key].phase));
@@ -1596,9 +1593,11 @@
         }
         else rows.push([T('list.tunInterface'),mono(profile.tun_interface)],[T('details.path'),h('span',{})]);
       }
-      const metadata=h('dl',{className:'vpn-metadata'},rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1]])])));
-      const slot={facts:h('p',{className:'vpn-facts'}),health:h('div',{className:'vpn-health-line'}),target:exit?h('div',{className:'vpn-target-line',attrs:{hidden:true}}):null,
+      const stateCell=(className,label)=>h('div',{className,attrs:{hidden:true}},[node('dt','',label),h('dd',{className:'vpn-state'})]);
+      const slot={facts:h('p',{className:'vpn-facts'}),target:exit?stateCell('vpn-state-target',T('target.label')):null,
+        health:exit?stateCell('vpn-state-health',T('list.healthCheck')):null,
         handshake:wg?rows[3][1]:null,path:exit && !wg && !proxy?rows[3][1]:null,node:proxy?rows[3][1]:null};
+      const metadata=h('dl',{className:'vpn-metadata'},[...rows.map(pair=>h('div',{},[node('dt','',pair[0]),h('dd',{},[pair[1]])])),slot.target,slot.health]);
       const stale=pending(record,status), applied=['applied','configured','starting'].includes(status.phase);
       const controlled=status.phase==='applied' && M.controllers.includes(profile.driver) && profile.controller!==false && status.controller!==false;
       const remove=writeButton(T('list.delete'),async()=>{
@@ -1627,9 +1626,8 @@
         h('div',{className:'vpn-card-top'},[h('div',{className:'vpn-card-heading'},[node('div','vpn-icon',driver.short),h('div',{},[node('h3','',record.key),
           node('p','vpn-caption',exit?driver.name:driver.name+' · '+T(server?'role.server':'role.service'))])]),pill(T(phase[0]),phase[1])]),
         stale?node('p','vpn-pending',T('list.pendingChanges')):null,
-        metadata,slot.facts,slot.target,
+        metadata,slot.facts,
         status.error || status.error_code?errorView(statusError(status),'vpn-card-error'):null,
-        slot.health,
         h('div',{className:'vpn-card-footer'},[
           panelButton(T('list.edit'),'editor',record.key,()=>openEditor(record)),
           stale || !applied?writeButton(T('list.apply'),()=>applyOutlet(record.key),true):null,
@@ -1639,7 +1637,7 @@
           controlled?panelButton(T('list.controlApi'),'api',record.key,()=>openApi(record.key)):null,
           more
         ]),moreRow
-      ]);list.appendChild(card);slots.set(record.key,slot);fillRuntime(record.key);fillHealth(record.key);
+      ]);list.appendChild(card);slots.set(record.key,slot);fillRuntime(record.key);
     });
     fillTargets();placePanel();
   }

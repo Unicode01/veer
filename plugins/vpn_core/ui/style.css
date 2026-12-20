@@ -22,6 +22,10 @@
 .vpn-metadata { display:grid; grid-template-columns:1fr 1fr; gap:14px 16px; }
 .vpn-metadata dt { color:var(--veer-muted); font-size: var(--veer-fs-xs); margin-bottom:4px; }
 .vpn-metadata dd { font-size: var(--veer-fs-md); margin:0; overflow-wrap:anywhere; }
+/* The last row of an exit's facts: a state, what it measured, and why it failed. */
+.vpn-metadata .vpn-state { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-height:22px; }
+.vpn-state-detail { color:var(--veer-muted); font-size: var(--veer-fs-sm); font-variant-numeric:tabular-nums; }
+.vpn-state-error { flex-basis:100%; color:var(--veer-danger); font-size: var(--veer-fs-sm); line-height:1.6; }
 .vpn-card-footer { border-top:1px solid var(--veer-border); padding-top:14px; display:flex; gap:8px; flex-wrap:wrap; }
 .vpn-more-actions { display:flex; gap:8px; flex-wrap:wrap; }
 .vpn-facts { color:var(--veer-muted); font-size: var(--veer-fs-sm); line-height:1.6; overflow-wrap:anywhere; }
@@ -119,9 +123,6 @@
 .vpn-error .vpn-error-facts, .vpn-error .vpn-error-hint { color:var(--veer-text); margin-top:2px; }
 .vpn-error .vpn-error-detail { color:var(--veer-muted); font-family: var(--veer-mono); font-size: var(--veer-fs-xs); margin-top:4px; }
 .vpn-detail-body > * + * { margin-top:16px; }
-.vpn-health-result { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-.vpn-health-time { font: var(--veer-fs-sm) var(--veer-mono); color:var(--veer-muted); }
-.vpn-health-message { flex-basis:100%; font-size: var(--veer-fs-sm); color:var(--veer-danger); overflow-wrap:anywhere; }
 .vpn-check { align-content:end; }
 .vpn-check-row { display:flex; align-items:center; gap:8px; cursor:pointer; }
 .vpn-check-row input { margin:0; }
@@ -137,7 +138,6 @@
 .vpn-generate input { flex:1; min-width:0; }
 .vpn-public { font-family: var(--veer-mono); overflow-wrap:anywhere; }
 .vpn-page .vpn-pem { min-height:90px; font: var(--veer-fs-xs) var(--veer-mono); }
-.vpn-target-line { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
 /* Lists whose rows line up: the list holds the columns and every row is a
    subgrid of it, so a longer value or one more button in one row moves the
    column for all rows instead of shifting that row alone. */

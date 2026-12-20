@@ -159,7 +159,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   // The card reads runtime facts, not just the saved draft.
   await expect(frame.locator('.vpn-outlet')).toContainText('发送 1.0 MiB · 接收 3.0 GiB');
   await expect(frame.locator('.vpn-outlet')).toContainText(/\d+秒钟前/);
-  await expect(frame.locator('.vpn-target-line')).toContainText('出口目标运行中3 个活动连接');
+  await expect(frame.locator('.vpn-state-target')).toContainText('出口目标运行中3 个活动连接');
   await frame.getByRole('button',{name:'详情',exact:true}).click();
   await expect(frame.locator('.vpn-details')).toContainText('192.0.2.7:51820');
   await expect(frame.locator('.vpn-details pre')).toBeHidden();
@@ -562,10 +562,10 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   const card = (name) => frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading', {name, exact:true})});
   await expect(frame.locator('.vpn-outlet')).toHaveCount(3);
   // An applied exit shows the dataplane's egress target; a service and a server show their own facts.
-  await expect(card('hk').locator('.vpn-target-line')).toHaveText('出口目标运行中3 个活动连接');
+  await expect(card('hk').locator('.vpn-state-target')).toHaveText('出口目标运行中3 个活动连接');
   await expect(card('svc')).toContainText('sing-box · 仅服务');
   await expect(card('svc')).toContainText('按本机路由');
-  await expect(card('svc').locator('.vpn-target-line')).toHaveCount(0);
+  await expect(card('svc').locator('.vpn-state-target')).toHaveCount(0);
   await expect(card('srv')).toContainText('vwgsrv');
   await expect(card('srv')).toContainText('51820');
   await expect(card('svc').getByRole('button', {name:'控制 API', exact:true})).toHaveCount(0);
@@ -1545,7 +1545,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   // The new panels speak English too: server role, listeners, steering and the egress target.
   await page.evaluate(() => window.VeerApp.setLocale('en-US'));
   await frame.getByRole('tab', {name:/^Outlets/}).click();
-  await expect(frame.locator('.vpn-target-line')).toHaveText('Egress targetPending0 active flows');
+  await expect(frame.locator('.vpn-state-target')).toHaveText('Egress targetPending0 active flows');
   // An applied exit changes its role only after a teardown: the other roles are off and the editor says why.
   await expect(frame.getByRole('button', {name:'WireGuard server', exact:true})).toBeDisabled();
   await expect(frame.locator('.vpn-type-lock')).toContainText('tear it down');

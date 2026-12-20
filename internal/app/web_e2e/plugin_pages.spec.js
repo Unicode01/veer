@@ -174,6 +174,86 @@ async function expectTip(page, frame, tip, text) {
   await expect(box).toBeHidden();
 }
 
+// The last row of an exit's facts: its egress target and its last health check,
+// in the two columns of the facts above them, each a state and its details.
+test('VPN outlet cards line up the egress target and the health check with the facts above', async ({ page }, testInfo) => {
+  const zh = localeOf(testInfo) === 'zh-CN', phone = page.viewportSize().width < 600;
+  const proxy = (key, slot) => ({ key, revision: 1, enabled: true, data: { driver: 'mihomo', slot, mtu: 1420, upstream_interface: 'eth0', config_secret: 'core_mihomo_' + key, controller: true } });
+  const records = { up: proxy('up', 1), failing: proxy('failing', 2), fresh: proxy('fresh', 3), draft: proxy('draft', 4),
+    wg: { key: 'wg', revision: 1, enabled: true, data: { driver: 'wireguard', slot: 5, mtu: 1420, addresses: ['10.77.0.1/32'], peers: [{ public_key: key32(2), endpoint: '198.51.100.7:51820', allowed_ips: ['0.0.0.0/0'], keepalive: 25 }] } },
+    srv: { key: 'srv', revision: 1, enabled: true, data: { driver: 'wireguard', role: 'server', listen_port: 51820, mtu: 1420, addresses: ['10.66.0.1/24'], endpoint_host: 'vpn.example.com', peers: [] } } };
+  const applied = (slot) => ({ phase: 'applied', local_interface: 'veervpn' + slot, profile_revision: 1, wan_addresses: ['198.18.0.' + slot + '/32'], node: { name: 'hk-' + slot, type: 'vless' } });
+  const statuses = { up: applied(1), failing: applied(2), fresh: applied(3), wg: { ...applied(5), local_interface: 'veerwg5' }, srv: { phase: 'applied', role: 'server', driver: 'wireguard', interface: 'vwgsrv', listen_port: 51820, profile_revision: 1 } };
+  const checked = Date.UTC(2026, 11, 20, 13, 52, 12);
+  let health = [
+    { key: 'up', settings: { enabled: false }, state: 'healthy', result: { state: 'healthy', latency_ms: 2353, checked_at: checked } },
+    { key: 'failing', settings: { enabled: false }, state: 'unhealthy', result: { state: 'unhealthy', reason: 'network', latency_ms: 5000, checked_at: checked, consecutive_failures: 3 } },
+    { key: 'fresh', settings: { enabled: false }, state: 'unknown', result: null },
+    { key: 'draft', settings: { enabled: false }, state: 'unavailable', result: null },
+    { key: 'wg', settings: { enabled: false }, state: 'stale', result: { state: 'healthy', latency_ms: 40, checked_at: checked } }
+  ];
+  const targets = [{ egress_id: 64001, record_key: 'up', status: 'running', active_flows: 184 }, { egress_id: 64002, record_key: 'failing', status: 'down', active_flows: 0, error: 'interface veervpn2 is down' },
+    { egress_id: 64005, record_key: 'wg', status: 'pending', active_flows: 12 }];
+  const { frame } = await openPlugin(page, testInfo, 'vpn_core', ({ kind, name, key, payload }) => {
+    if (kind === 'resources' && name === 'profiles' && !key) return { records: Object.values(records) };
+    if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    if (kind !== 'actions') return undefined;
+    switch (name) {
+      case 'health_status': return { result: { items: health } };
+      case 'steering_get': return { result: { plan: { interfaces: [], bypass: [], rules: [], bypass_sets: [] }, exits: [], targets, interfaces: [], missing: [], active: false } };
+      case 'inspect': return { result: payload.key === 'srv' ? { role: 'server', phase: 'applied', peers: [] }
+        : { phase: 'applied', driver: records[payload.key].data.driver, traffic: { rx_bytes: 3221225472, tx_bytes: 1048576 }, peers: [], process: { state: 'running', pid: 4141, starts: 1, started_at: Date.now() - 60000 } } };
+    }
+    return undefined;
+  }, localeOf(testInfo));
+  const card = (name) => frame.locator('.vpn-outlet').filter({ has: frame.getByRole('heading', { name, exact: true }) });
+  const target = (name) => card(name).locator('.vpn-state-target'), check = (name) => card(name).locator('.vpn-state-health');
+  const time = new Date(checked);
+  const clock = await page.evaluate(([at, locale]) => new Date(at).toLocaleTimeString(locale), [time.getTime(), localeOf(testInfo)]);
+
+  // What each cell says.
+  await expect(target('up')).toHaveText(zh ? '出口目标运行中184 个活动连接' : 'Egress targetRunning184 active flows');
+  await expect(check('up')).toHaveText((zh ? '健康检测链路可用' : 'Health checkLink up') + '2353 ms · ' + clock);
+  await expect(target('failing')).toContainText('interface veervpn2 is down');
+  await expect(check('failing')).toContainText(zh ? '连续失败 3 次' : '3 consecutive failures');
+  // A running exit keeps both cells while there is nothing to show yet.
+  await expect(target('fresh')).toHaveText(zh ? '出口目标—' : 'Egress target—');
+  await expect(check('fresh')).toHaveText(zh ? '健康检测未检测' : 'Health checkNot checked');
+  await expect(check('wg')).toHaveText(zh ? '健康检测需重新检测' : 'Health checkCheck again');
+  // An exit that was never applied has neither, and a server has no such facts.
+  await expect(target('draft')).toBeHidden();
+  await expect(check('draft')).toBeHidden();
+  await expect(card('srv').locator('.vpn-state')).toHaveCount(0);
+
+  // Where they are: label over label and value over value, as in the rows above.
+  const cells = (name) => card(name).locator('.vpn-metadata > div').evaluateAll((list) => list.map((cell) => {
+    const [label, value] = [cell.querySelector('dt'), cell.querySelector('dd')].map((el) => el.getBoundingClientRect());
+    const first = (cell.querySelector('dd > *') || cell.querySelector('dd')).getBoundingClientRect();
+    return { left: Math.round(label.left), valueLeft: Math.round(first.left), top: Math.round(label.top), middle: Math.round(first.top + first.height / 2), bottom: Math.round(value.bottom) };
+  }));
+  for (const name of ['up', 'failing', 'fresh', 'wg']) {
+    const all = await cells(name);
+    expect(all.length, name).toBe(6);
+    const [a, b] = all.slice(-2);
+    const left = all.filter((_, i) => i % 2 === 0), right = all.filter((_, i) => i % 2 === 1);
+    expect(new Set(left.flatMap((c) => [c.left, c.valueLeft])).size, name + ': the left column has one edge').toBe(1);
+    expect(new Set(right.flatMap((c) => [c.left, c.valueLeft])).size, name + ': the right column has one edge').toBe(1);
+    if (phone) {
+      expect(b.left, name).toBe(a.left);
+      expect(b.top, name).toBeGreaterThan(a.bottom);
+    } else {
+      expect(b.top, name + ': labels share a line').toBe(a.top);
+      expect(Math.abs(b.middle - a.middle), name + ': states share a line').toBeLessThanOrEqual(1);
+    }
+  }
+  await expectCleanLayout(page, frame, 'outlet states');
+  await page.screenshot({ path: testInfo.outputPath('vpn-states-light.png'), fullPage: true });
+  await page.evaluate(() => window.VeerApp.setTheme('dark'));
+  await expect(frame.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expectCleanLayout(page, frame, 'outlet states, dark');
+  await page.screenshot({ path: testInfo.outputPath('vpn-states-dark.png'), fullPage: true });
+});
+
 test('VPN page holds many outlets with long names, keys, IPv6 prefixes and errors', async ({ page }, testInfo) => {
   test.setTimeout(120000);
   const records = {
