@@ -364,13 +364,13 @@ test('VPN editor switches between outlets, drivers and roles without leftovers o
   page.on('dialog', () => {});
   const countConfirm = () => page.locator('#confirmMessage').isVisible().then((shown) => { if (shown) confirms++; return shown; });
 
-  await card('hk').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('hk').getByRole('button', { name: 'Edit', exact: true }));
   await expect(title).toHaveText('Edit outlet · hk');
   await expect(nodes.locator('option')).toHaveCount(2);
   await expect(nodes).toHaveValue('1');
   await expect(editor.locator('.vpn-inbound')).toHaveCount(1);
   // Another outlet replaces the form: no node, listener or field of the previous one is left.
-  await card('jp').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('jp').getByRole('button', { name: 'Edit', exact: true }));
   expect(await countConfirm()).toBe(false);
   await expect(title).toHaveText('Edit outlet · jp');
   await expect(editor.locator('.vpn-inbound')).toHaveCount(0);
@@ -382,27 +382,27 @@ test('VPN editor switches between outlets, drivers and roles without leftovers o
   await expect(editor.locator('.vpn-type-lock')).toBeVisible();
   // An unsaved change asks before another outlet is opened; Stay keeps it.
   await frame.getByLabel('Outbound interface', { exact: true }).fill('eth9');
-  await card('srv').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('srv').getByRole('button', { name: 'Edit', exact: true }));
   await expect(page.locator('#confirmMessage')).toBeVisible();
   await page.locator('#confirmCancelBtn').click();
   await expect(title).toHaveText('Edit outlet · jp');
   await expect(frame.getByLabel('Outbound interface', { exact: true })).toHaveValue('eth9');
-  await card('srv').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('srv').getByRole('button', { name: 'Edit', exact: true }));
   await page.locator('#confirmSubmitBtn').click();
   await expect(title).toHaveText('Edit outlet · srv');
   await expect(frame.getByLabel('Listen port (UDP)', { exact: true })).toHaveValue('51999');
   await expect(frame.getByLabel('Address for clients', { exact: true })).toHaveValue('vpn.example.com');
   await expect(editor.locator('.vpn-type-lock')).toBeHidden();
-  await card('wg_exit').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('wg_exit').getByRole('button', { name: 'Edit', exact: true }));
   await expect(title).toHaveText('Edit outlet · wg_exit');
   await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveValue('10.77.0.1/32, ' + fullV6);
   await expect(frame.getByLabel('Peer endpoint').first()).toHaveValue('[2001:db8::2]:51820');
-  await card('svc').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('svc').getByRole('button', { name: 'Edit', exact: true }));
   await expect(title).toHaveText('Edit outlet · svc');
   await expect(editor.getByRole('button', { name: 'Service only', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(editor.locator('.vpn-inbound')).toHaveCount(1);
   await expect(frame.getByLabel('Local WireGuard address', { exact: true })).toHaveCount(0);
-  await card('corp').getByRole('button', { name: 'Edit', exact: true }).click();
+  await clickFar(card('corp').getByRole('button', { name: 'Edit', exact: true }));
   await expect(frame.getByLabel('TUN interface', { exact: true })).toHaveValue('tun7');
 
   // A new outlet starts from the defaults; trying types and roles asks nothing until something is typed.
