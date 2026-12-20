@@ -147,6 +147,7 @@ fn nics_of(v: &Value) -> Vec<PVEGuestNIC> {
                     config_key: s(n, "ConfigKey"),
                     bridge: s(n, "Bridge"),
                     mac_address: s(n, "MACAddress"),
+                    ..Default::default()
                 })
                 .collect()
         })
@@ -154,7 +155,7 @@ fn nics_of(v: &Value) -> Vec<PVEGuestNIC> {
 }
 
 fn bindings_of(v: &Value) -> Vec<PVEBridgeBinding> {
-    v.as_array().map(|a| a.iter().map(|x| PVEBridgeBinding { vmid: s(x, "VMID"), slot: s(x, "Slot"), bridge: s(x, "Bridge") }).collect()).unwrap_or_default()
+    v.as_array().map(|a| a.iter().map(|x| PVEBridgeBinding { vmid: s(x, "VMID"), slot: s(x, "Slot"), bridge: s(x, "Bridge"), ..Default::default() }).collect()).unwrap_or_default()
 }
 
 fn candidates_of(v: &Value) -> Vec<ReservationCandidate> {
@@ -359,8 +360,11 @@ fn interfaces_directive_paths_match_go() {
 fn pve_parsing_matches_go() {
     let fx = fixture("pve.json");
     for case in fx["nics"].as_array().unwrap() {
-        assert_eq!(parse_pve_guest_nics(&s(case, "VMID"), &s(case, "Content")), nics_of(&case["NICs"]), "{case}");
-        assert_eq!(parse_pve_bridge_bindings(&s(case, "VMID"), &s(case, "Content")), bindings_of(&case["Bindings"]), "{case}");
+        // Go had neither the tag nor the firewall flag.
+        let nics = parse_pve_guest_nics(&s(case, "VMID"), &s(case, "Content")).into_iter().map(|nic| PVEGuestNIC { tag: 0, firewall: false, ..nic });
+        assert_eq!(nics.collect::<Vec<_>>(), nics_of(&case["NICs"]), "{case}");
+        let bindings = parse_pve_bridge_bindings(&s(case, "VMID"), &s(case, "Content")).into_iter();
+        assert_eq!(bindings.map(|item| PVEBridgeBinding { tag: 0, firewall: false, ..item }).collect::<Vec<_>>(), bindings_of(&case["Bindings"]), "{case}");
     }
     for case in fx["ports"].as_array().unwrap() {
         let got = parse_proxmox_guest_port(&s(case, "Name")).unwrap_or_default();

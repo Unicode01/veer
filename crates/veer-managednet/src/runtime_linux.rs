@@ -2,9 +2,9 @@
 //! runtime (forwarding sysctls, the bridge, the gateway address, the DHCPv4
 //! servers).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
@@ -80,6 +80,10 @@ impl NetOps for LinuxNetOps {
             Err(err) if managed_network_ipv4_address_delete_error_is_absent(&err) => Ok(()),
             other => other,
         }
+    }
+
+    fn set_managed_network_gateways(&self, gateways: &BTreeMap<String, Ipv4Addr>) -> Result<()> {
+        veer_netservice::set_guest_gateways(gateways)
     }
 
     fn ensure_managed_network_dhcpv4(&self, config: &DHCPv4Config) -> Result<()> {

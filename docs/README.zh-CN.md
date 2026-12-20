@@ -478,7 +478,7 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 - 网桥学习保活：内核数据面在网桥端口上直接接管虚拟机的 IPv4 流量，网桥看不到这些帧，学不到虚拟机所在的端口，表项过了老化时间（默认 300 秒）就会失效，之后经网桥发给它的流量（Egress NAT 和回环访问的回包、转发到它的流量）会泛洪到网桥的所有端口。Veer 定期（老化时间的四分之一，最长 60 秒）让内核确认这些网桥上处于 stale 状态的邻居，内核向虚拟机发一个单播 ARP 或邻居请求，虚拟机的应答经过网桥，网桥据此重新学到端口
 - 链路变更自动修复
 - PVE `qemu-server` / `lxc` 配置识别
-- PVE guest 链路识别与修复，覆盖 `fwpr*`、`tap*`、`veth*`
+- PVE guest 链路识别与修复，覆盖 `fwpr*`、`tap*`、`veth*`；`firewall=1` 的 guest（与网桥之间隔着 `fwbr*`/`fwln*`/`fwpr*`）同样由网桥提供 DHCPv4、IPv6 路由和 RA，并且不让它的 `fwbr*` 应答网关的 ARP（`arp_ignore=1`），否则 guest 的 IPv4 会绕过 Veer 的 NAT
 
 PVE 建议：
 

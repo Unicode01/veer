@@ -14,6 +14,7 @@
 mod dhcpv4;
 mod dhcpv4_helpers;
 mod dhcpv6;
+mod guest_port;
 mod iface_events;
 mod ipv6_runtime;
 mod packet;
@@ -46,6 +47,7 @@ pub use dhcpv6::{
     DHCPV6_CLIENT_PORT, DHCPV6_MESSAGE_ADVERTISE, DHCPV6_MESSAGE_REPLY, DHCPV6_MESSAGE_REQUEST, DHCPV6_MESSAGE_SOLICIT,
     DHCPV6_OPTION_CLIENT_ID, DHCPV6_OPTION_IAADDR, DHCPV6_OPTION_IANA, DHCPV6_OPTION_SERVER_ID, DHCPV6_SERVER_PORT,
 };
+pub use guest_port::{is_pve_firewall_bridge, pve_firewall_uplink};
 pub use iface_events::{note_interface_change, set_interface_events_available};
 pub use ipv6_runtime::{
     IPv6AddressSpec, IPv6AssignmentNetOps, IPv6AssignmentPlan, IPv6AssignmentPlanIssue, IPv6AssignmentRuntime,
@@ -63,6 +65,8 @@ pub use types::{
 
 #[cfg(target_os = "linux")]
 pub use dhcpv4::DHCPv4Manager;
+#[cfg(target_os = "linux")]
+pub use guest_port::{bridge_behind_port, note_guest_port, set_guest_gateways};
 #[cfg(target_os = "linux")]
 pub use ipv6_manager::IPv6Manager;
 #[cfg(target_os = "linux")]

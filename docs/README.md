@@ -478,7 +478,7 @@ What it can do:
 - Keeping the bridge's learning alive: the kernel dataplane takes over the VMs' IPv4 traffic right at the bridge port, so the bridge does not see these frames and cannot learn which port a VM is on. After the ageing time (300 seconds by default) its entry expires, and traffic to it through the bridge (replies of egress NAT and loopback access, traffic forwarded to it) would be flooded to all ports. At intervals (a quarter of the ageing time, 60 seconds at most) Veer has the kernel confirm the stale neighbours on these bridges: the kernel sends the VM a unicast ARP or neighbour request, the answer passes the bridge, and the bridge learns the port again
 - Automatic repair after link changes
 - Recognition of PVE `qemu-server` / `lxc` configurations
-- Recognition and repair of PVE guest links, covering `fwpr*`, `tap*` and `veth*`
+- Recognition and repair of PVE guest links, covering `fwpr*`, `tap*` and `veth*`; guests with `firewall=1` (which have `fwbr*`/`fwln*`/`fwpr*` between them and the bridge) get DHCPv4, IPv6 routes and router advertisements from the bridge as well, and their `fwbr*` is kept from answering ARP for the gateway (`arp_ignore=1`), which would lead their IPv4 past Veer's NAT
 
 On PVE:
 

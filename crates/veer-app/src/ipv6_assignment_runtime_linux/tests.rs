@@ -11,6 +11,8 @@ use veer_netservice::{IPv6AssignmentPlan, IPv6AssignmentRuntime as NetserviceRun
 use super::*;
 use crate::kernel_runtime_hotrestart_linux::tests::{HotRestartTestEnv, ENV_LOCK};
 
+mod pve;
+
 // TestLinuxIPv6AssignmentNetOpsPreserveIPv6AssignmentStateOnClose.
 #[test]
 fn preserve_ipv6_assignment_state_on_close_follows_the_marker() {

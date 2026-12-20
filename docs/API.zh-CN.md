@@ -1655,7 +1655,7 @@ perf report
 }
 ```
 
-其中 `guest_links` 可能包含 PVE guest 侧链路名，例如 `fwpr100p0->vmbr0`、`tap100i0->vmbr0`、`veth101i0->vmbr0`。
+其中 `guest_links` 可能包含 PVE guest 侧链路名，例如 `fwpr100p0->vmbr0`、`tap100i0->vmbr0`、`veth101i0->vmbr0`。`firewall=1` 的 guest 只会把 `fwpr*` 接回网桥：它的 `tap*` 或 `veth*` 属于 PVE 为它建的 `fwbr*`（PVE 的 nftables 防火墙不建 `fwbr*`，此时 guest 自己的链路就是网桥端口）。已经在 `fwbr*` 里的链路，以及在 PVE 为非 VLAN aware 网桥的 VLAN 建的 `<bridge>v<tag>` 里的链路，都不会被移动。
 
 ### 6.9 获取托管网络运行时重载状态
 

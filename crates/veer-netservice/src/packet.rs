@@ -191,19 +191,18 @@ mod linux {
         })
     }
 
-    /// Go `resolveIPv6ControlIdentity`: a bridge port sends with its
-    /// master's MAC and link-local address; anything else with its own.
+    /// Go `resolveIPv6ControlIdentity`: a bridge port sends with the MAC and
+    /// link-local address of its bridge (for a guest behind Proxmox VE's
+    /// firewall the one at the end of that chain, not in Go); anything else
+    /// with its own.
     pub(crate) fn resolve_ipv6_control_identity(target_interface: &str) -> anyhow::Result<IPv6ControlIdentity> {
         let (iface, link) = net_interface_by_name(target_interface)?;
         if iface.index <= 0 {
             return Err(anyhow!("interface {} is unavailable", quote(target_interface)));
         }
-        let master_index = link.attrs().master_index;
-        if master_index > 0 {
-            if let Ok(master) = netlink::link_by_index(master_index) {
-                if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&net_interface_of(&master)) {
-                    return Ok(identity);
-                }
+        if let Ok(Some(bridge)) = crate::guest_port::bridge_behind_port(&link) {
+            if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&net_interface_of(&bridge)) {
+                return Ok(identity);
             }
         }
         if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&iface) {

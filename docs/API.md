@@ -1655,7 +1655,7 @@ When only part was repaired, it may also return:
 }
 ```
 
-`guest_links` may contain the names of links on the PVE guest side, such as `fwpr100p0->vmbr0`, `tap100i0->vmbr0` and `veth101i0->vmbr0`.
+`guest_links` may contain the names of links on the PVE guest side, such as `fwpr100p0->vmbr0`, `tap100i0->vmbr0` and `veth101i0->vmbr0`. Of a guest with `firewall=1` only `fwpr*` is put back on the bridge: its `tap*` or `veth*` belongs to the `fwbr*` that PVE makes for it (PVE's nftables firewall makes none; there the guest's own link is the bridge's port). Links in a `fwbr*`, or in the `<bridge>v<tag>` PVE makes for a VLAN on a bridge that is not VLAN aware, are never moved.
 
 ### 6.9 Get the reload state of managed networks
 

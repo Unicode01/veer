@@ -528,6 +528,9 @@ pub struct ManagedRuntimeState {
     pub managed_runtime_reload_interfaces: BTreeSet<String>,
     pub managed_runtime_reload_suppress_until: BTreeMap<String, GoTime>,
     pub managed_runtime_reload_retry_delay: GoDuration,
+    /// The pending reload is only the retry of one that left issues: any
+    /// other request takes its place instead of waiting for it.
+    pub managed_runtime_reload_retry_waiting: bool,
     pub managed_runtime_link_instances: BTreeMap<String, ManagedRuntimeLinkInstance>,
     pub managed_runtime_reload_last_requested_at: GoTime,
     pub managed_runtime_reload_last_request_source: String,

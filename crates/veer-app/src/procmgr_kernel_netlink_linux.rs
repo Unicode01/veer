@@ -453,6 +453,15 @@ impl ProcessManager {
             }
         }
         let master_index = update.link.attrs.master_index as i64;
+        if !deleted && master_index > 0 {
+            // Not left to the reload: the guest asks for its gateway as soon
+            // as it is connected.
+            for bridge in related_names.iter().filter(|related| **related != name) {
+                if let Err(err) = veer_netservice::note_guest_port(&name, bridge) {
+                    log::printf!("managed network: firewall bridge behind {name}: {err:#}");
+                }
+            }
+        }
         if self.note_managed_runtime_link_lifecycle(&name, update.ifinfomsg.index as i64, master_index, deleted) {
             // The interface appeared, went away or moved to another master:
             // the suppression after a reload only hides echoes of its own

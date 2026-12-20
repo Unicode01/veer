@@ -733,6 +733,10 @@ run_privileged_plugins() {
 		plugin_control_net_linux::tests::root_plugin_control_net_addr_replace_idempotent
 		plugin_dataplane_linux::tests::root_plugin_dataplane_runtime_attaches_tc_observe_plugin
 		ipv6_assignment_runtime_linux::tests::root_plugin_ipv6_assignment_plan_linux_integration
+		ipv6_assignment_runtime_linux::tests::pve::root_pve_firewall_guests_get_routes_and_router_advertisements
+		ipv6_assignment_runtime_linux::tests::pve::root_pve_port_bridge_is_found_behind_the_firewall
+		ipv6_assignment_runtime_linux::tests::pve::root_pve_firewall_bridges_do_not_answer_for_the_gateway
+		ipv6_assignment_runtime_linux::tests::pve::root_pve_repair_leaves_a_starting_guest_to_proxmox
 		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_chains_pre_forward_plugin
 		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_preserves_declared_map_across_object_upgrade
 		kernel_plugin_pipeline_linux::tests::root::root_kernel_plugin_pipeline_runtime_migrates_state_map_and_rolls_back_to_preserved_source
