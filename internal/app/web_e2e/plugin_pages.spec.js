@@ -2153,6 +2153,102 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
 });
 
+// The two columns of the default upstream end at the same height, and each
+// editor ends in one row: its checkbox on the left, its buttons on the right.
+// VEER_E2E_SHOTS=1 keeps pictures of the forms in both themes.
+test('DNS page forms line up', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const wide = testInfo.project.name.startsWith('desktop');
+  const records = {
+    settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'] } }],
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5', '119.29.29.29'], strategy: 'race', timeout_ms: 1500 } },
+      { key: 'office', enabled: true, data: { servers: ['10.8.0.1'], strategy: 'order', timeout_ms: 1500, interface: 'wg0', through_exit: true } }],
+    rules: [{ key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example.com'], url: 'https://example.com/hosts.txt', interval_hours: 24 } }],
+    hosts: [{ key: 'nas', enabled: true, data: { name: 'nas.lan', addresses: ['192.168.1.10'], enabled: true } }]
+  };
+  const { frame } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], upstreams: [], groups: [], problems: [] }, stats: { groups: [], rules: [], cache: {} }, lists: {} } };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
+    return undefined;
+  });
+  const card = (button) => frame.locator('section').filter({ has: frame.getByRole('button', { name: button, exact: true }) });
+  const at = (locator) => locator.evaluate((el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height, middle: (r.top + r.bottom) / 2 }; });
+  const shot = async (name, target) => {
+    if (!process.env.VEER_E2E_SHOTS) return;
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => window.VeerApp.setTheme(value), theme);
+      await page.waitForTimeout(250);
+      await target.screenshot({ path: testInfo.outputPath(name + '-' + theme + '.png') });
+    }
+    await page.evaluate(() => window.VeerApp.setTheme('light'));
+  };
+
+  const upstreams = card(text('保存上游', 'Save Upstreams'));
+  const servers = upstreams.getByRole('textbox', { name: text('服务器（每行一个）', 'Servers (one per line)'), exact: true });
+  const column = upstreams.locator('.dns-form-grid > .veer-stack');
+  async function expectColumns() {
+    const [area, right] = [await at(servers), await at(column)];
+    if (wide) {
+      expect(Math.abs(area.bottom - right.bottom), 'the columns end together').toBeLessThanOrEqual(1);
+      expect(area.right).toBeLessThan(right.left);
+    } else {
+      expect(area.bottom, 'the columns stack').toBeLessThan(right.top);
+      expect(area.height).toBeGreaterThanOrEqual(120);
+      expect(area.height).toBeLessThan(260);
+    }
+  }
+  await expect(servers).toHaveValue('223.5.5.5\n119.29.29.29');
+  await expectColumns();
+  await shot('upstreams', upstreams);
+  await servers.fill('tls://dot.example.net\nhttps://doh.example.net/dns-query');
+  await expect(upstreams.getByRole('textbox', { name: text('引导服务器（可空）', 'Bootstrap Servers (optional)'), exact: true })).toBeVisible();
+  await expectColumns();
+  await shot('upstreams-encrypted', upstreams);
+
+  async function expectFooter(section, name, checkbox) {
+    const editor = section.locator('.dns-editor');
+    await expect(editor).toBeVisible();
+    const foot = editor.locator('.dns-editor-foot');
+    const check = foot.getByRole('checkbox', { name: checkbox, exact: true });
+    const cancel = foot.getByRole('button', { name: text('取消', 'Cancel'), exact: true });
+    const save = foot.getByRole('button', { name: text('保存', 'Save'), exact: true });
+    const [row, box, first, last] = [await at(foot), await at(check), await at(cancel), await at(save)];
+    expect(Math.abs(first.middle - last.middle), name + ': the buttons share a row').toBeLessThanOrEqual(1);
+    expect(box.left - row.left, name + ': the checkbox starts the row').toBeLessThanOrEqual(2);
+    expect(row.right - last.right, name + ': the buttons end it').toBeLessThanOrEqual(1);
+    if (wide) expect(Math.abs(box.middle - last.middle), name + ': one row').toBeLessThanOrEqual(1);
+    else expect(box.bottom, name + ': the buttons go below').toBeLessThanOrEqual(first.top);
+    // No form row above ends half empty: its last field reaches the right edge.
+    if (wide) {
+      const gaps = await editor.locator('.dns-form-grid').evaluate((grid) => {
+        const edge = grid.getBoundingClientRect().right;
+        const rows = new Map();
+        Array.from(grid.children).filter((el) => el.offsetParent).forEach((el) => {
+          const r = el.getBoundingClientRect(), key = Math.round(r.bottom);
+          rows.set(key, Math.max(rows.get(key) || 0, r.right));
+        });
+        return Array.from(rows.values(), (right) => Math.round(edge - right));
+      });
+      expect(gaps.every((gap) => gap <= 1), name + ': row ends ' + gaps).toBe(true);
+    }
+    await expectCleanLayout(page, frame, name);
+    await shot(name, section);
+  }
+  const edit = (section) => clickFar(section.locator('tbody tr').first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
+  const exit = text('这些域名走 VPN 出口', 'These names use the VPN exit'), enabled = text('启用', 'Enabled');
+  const groups = card(text('添加上游组', 'Add Group')), rules = card(text('添加规则集', 'Add Rule Set')), hosts = card(text('添加名称', 'Add Name'));
+  await edit(groups);
+  await expectFooter(groups, 'group', exit);
+  await edit(rules);
+  await expectFooter(rules, 'rule', enabled);
+  await rules.getByRole('combobox', { name: text('动作', 'Action'), exact: true }).selectOption('forward');
+  await expectFooter(rules, 'rule-forward', enabled);
+  await edit(hosts);
+  await expectFooter(hosts, 'host', enabled);
+});
+
 test('DNS status polls update rule hits in place and keep the rule buttons', async ({ page }, testInfo) => {
   test.setTimeout(60000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;

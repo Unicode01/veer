@@ -10,6 +10,9 @@
     .dns-form-grid > .dns-wide { grid-column: span 2; }
     .dns-form-grid > .dns-full { grid-column: 1 / -1; }
     .dns-form-grid > .dns-top { align-self: start; }
+    /* A list of lines beside a column of fields is as tall as the column. */
+    .dns-form-grid > .dns-fill { display: flex; flex-direction: column; align-self: stretch; }
+    .dns-form-grid > .dns-fill > textarea { flex: 1 1 auto; min-height: 120px; }
     .dns-check { display: flex; align-items: center; gap: 2px; min-height: 32px; }
     .dns-check label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .dns-field-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
@@ -21,7 +24,10 @@
     .dns-lookup-stats .veer-stat { align-content: start; }
     .dns-lookup-stats .veer-stat-value, .dns-lookup-exit .veer-status { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
-    .dns-editor-actions { justify-content: flex-end; }
+    .dns-editor > div:empty { display: none; }
+    /* An editor ends in one row: its switch on the left, its buttons on the right. */
+    .dns-editor-foot { justify-content: space-between; align-items: center; gap: 12px 16px; padding-top: 16px; border-top: 1px solid var(--veer-border); }
+    .dns-editor-foot > .dns-row-actions { margin-left: auto; }
     .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
     .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 12px; align-items: end; }
     .dns-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
@@ -53,6 +59,8 @@
       .dns-file-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .dns-file-row > label { grid-column: 1 / -1; }
       .dns-more .veer-button { width: 100%; }
+      .dns-editor-foot > * { flex: 1 1 100%; }
+      .dns-editor-foot > .dns-row-actions > .veer-button { flex: 1 1 0; }
     }
   </style>
 </head>
@@ -825,6 +833,9 @@
           helpKey ? tip(helpKey) : null
         ]);
       }
+      function editorFoot(check, buttons) {
+        return F.h('div', { className: F.classes.toolbar + ' dns-editor-foot' }, [check, F.h('div', { className: 'dns-row-actions' }, buttons)]);
+      }
       // A card's title with its explanation behind a "?", and an "Unsaved"
       // pill for a form that has one.
       function cardHead(titleKey, descKey, extra, form) {
@@ -1191,6 +1202,7 @@
         syncListFields();
         ruleCategoryInput.focus();
       }, true);
+      const actionField = field('field.action', ruleActionSelect);
       const groupField = field('field.upstreamGroup', ruleGroupSelect);
       const noGroupsNote = F.h('div', { className: 'dns-full', attrs: { hidden: true } });
       const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
@@ -1201,11 +1213,9 @@
           field('field.strategy', groupStrategySelect, '', ['hint.race', 'hint.order']),
           field('field.timeout', numberInputs.group_timeout_ms, '', 'hint.timeout'),
           field('field.servers', groupServersInput, 'dns-full', 'help.servers')
-        ].concat(groupEncrypted.nodes, [
-          checkField('field.throughExit', groupExitInput, 'dns-full', 'help.throughExit')
-        ])),
+        ].concat(groupEncrypted.nodes)),
         groupErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [groupCancelButton, groupSaveButton])
+        editorFoot(checkField('field.throughExit', groupExitInput, '', 'help.throughExit'), [groupCancelButton, groupSaveButton])
       ]);
       const urlField = field('field.url', ruleUrlInput, 'dns-wide', 'help.url');
       const fileBox = F.h('div', { className: 'dns-file-row dns-wide' }, [
@@ -1223,10 +1233,9 @@
       const ruleEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         ruleEditorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.name', ruleNameInput),
-          field('field.action', ruleActionSelect),
+          field('field.name', ruleNameInput, 'dns-wide'),
+          actionField,
           groupField,
-          checkField('field.hostEnabled', ruleEnabledInput),
           noGroupsNote,
           field('field.domains', ruleDomainsInput, 'dns-full', 'rules.domainsHint'),
           field('field.listSource', ruleSourceSelect),
@@ -1236,7 +1245,7 @@
           categoryMore
         ].concat(downloadFields, proxyFields)),
         ruleErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [ruleCancelButton, ruleSaveButton])
+        editorFoot(checkField('field.hostEnabled', ruleEnabledInput), [ruleCancelButton, ruleSaveButton])
       ]);
       ruleActionSelect.addEventListener('change', function () { syncRuleForm(); });
       ruleSourceSelect.addEventListener('change', function () {
@@ -1252,12 +1261,11 @@
       const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         editorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.name', hostNameInput, '', 'hosts.wildcard'),
-          field('field.addresses', hostAddressesInput, 'dns-wide'),
-          checkField('field.hostEnabled', hostEnabledInput)
+          field('field.name', hostNameInput, 'dns-wide', 'hosts.wildcard'),
+          field('field.addresses', hostAddressesInput, 'dns-wide')
         ]),
         editorErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [hostCancelButton, hostSaveButton])
+        editorFoot(checkField('field.hostEnabled', hostEnabledInput), [hostCancelButton, hostSaveButton])
       ]);
 
       // ---- buttons ------------------------------------------------------
@@ -1913,6 +1921,7 @@
         ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
         if (keys.includes(current)) ruleGroupSelect.value = current;
         groupField.hidden = ruleActionSelect.value !== 'forward';
+        actionField.classList.toggle('dns-wide', groupField.hidden);
         const noGroups = ruleActionSelect.value === 'forward' && keys.length === 0;
         noGroupsNote.replaceChildren.apply(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
         noGroupsNote.hidden = !noGroups;
@@ -2698,7 +2707,7 @@
           F.card([
             cardHead('upstreams.title', 'upstreams.desc', null, 'upstreams'),
             F.h('div', { className: 'dns-form-grid' }, [
-              field('field.servers', serversInput, 'dns-wide dns-top', 'help.servers'),
+              field('field.servers', serversInput, 'dns-wide dns-fill', 'help.servers'),
               F.h('div', { className: F.classes.stack + ' dns-wide dns-top' }, [
                 field('field.strategy', strategySelect, '', ['hint.race', 'hint.order']),
                 field('field.timeout', numberInputs.timeout_ms, '', 'hint.timeout'),
