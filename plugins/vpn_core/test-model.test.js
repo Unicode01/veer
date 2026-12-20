@@ -133,6 +133,6 @@ test('the card names the live node of strategy groups and keeps the applied one 
   assert.equal(M.nodeLabel({name:'n'},t),'n');
   // The page reads it from inspect, in place, and again right after a switch.
   const app=fs.readFileSync(path.join(__dirname,'ui','app.js'),'utf8');
-  assert.match(app,/if \(slot\.node && view && view\.node\) \{const text=nodeText\(view\.node\);if\(slot\.node\.textContent!==text\)slot\.node\.textContent=text;\}/);
+  assert.match(app,/if \(slot\.node && view && view\.node\) setText\(slot\.node,nodeText\(view\.node\)\);/);
   assert.match(app,/say\('api\.switched',\{group,node:name\}\);await reloadApiGroups\(key\);\n\s+\/\/[^\n]*\n\s+refreshRuntime\(\)\.catch\(\(\)=>\{\}\);/);
 });

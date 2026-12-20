@@ -372,15 +372,24 @@
         return response && response.result && typeof response.result === 'object' ? response.result : null;
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       // F.table turns every cell into text; these rows hold pills and buttons.
       // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
       // or 'wrap' for free text that wraps in its cell.
-      function nodeTable(headers, rows, roles) {
+      // keys[i] names a row, so a redraw finds it again.
+      function nodeTable(headers, rows, roles, keys) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
           F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, rows.map(function (row) {
-            return F.h('tr', null, row.map(function (value, index) {
+          F.h('tbody', null, rows.map(function (row, number) {
+            const line = F.h('tr', null, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
@@ -388,6 +397,8 @@
               if (roles[index] === 'wrap') cell.className = F.classes.cellWrap || 'veer-cell-wrap';
               return cell;
             }));
+            if (keys) line.patchKey = keys[number];
+            return line;
           }))
         ])]);
       }
@@ -435,11 +446,7 @@
       const refreshBtn = F.button('', loadStatus, true);
       const clearAllBtn = F.button('', clearAllMappings, true);
 
-      const kpiState = F.stat('', '—');
-      const kpiWan = F.stat('', '—');
-      const kpiMappings = F.stat('', '0');
-      const kpiReqs = F.stat('', '0 / 0');
-      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' }, [kpiState, kpiWan, kpiMappings, kpiReqs]);
+      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' });
 
       const warningsWrap = F.h('div', { className: 'upnp-notes' });
       const mappingsBody = F.h('div');
@@ -581,17 +588,14 @@
         const mappings = statusResponse.mappings || [];
         const state = st.state || 'disabled';
 
-        kpiState.firstChild.textContent = T('kpi.state');
-        kpiState.lastChild.textContent = T('state.' + state);
-        kpiWan.firstChild.textContent = T('kpi.wanIp');
-        kpiWan.lastChild.textContent = st.wan_ip || '—';
-        kpiMappings.firstChild.textContent = T('kpi.mappings');
-        kpiMappings.lastChild.textContent = String(mappings.length) + ' / ' + String(st.max_mappings || 64);
-        kpiReqs.firstChild.textContent = T('kpi.requests');
-        kpiReqs.lastChild.textContent = String(stats.soap_requests || 0) + ' / ' + String(stats.mappings_rejected || 0);
+        redraw(kpiStrip, [
+          F.stat(T('kpi.state'), T('state.' + state)),
+          F.stat(T('kpi.wanIp'), st.wan_ip),
+          F.stat(T('kpi.mappings'), String(mappings.length) + ' / ' + String(st.max_mappings || 64)),
+          F.stat(T('kpi.requests'), String(stats.soap_requests || 0) + ' / ' + String(stats.mappings_rejected || 0))
+        ]);
 
         // Warnings
-        warningsWrap.textContent = '';
         const warnings = Array.isArray(st.warnings) ? st.warnings.slice() : [];
         if (st.ssdp_error) warnings.push('SSDP: ' + st.ssdp_error);
         if (st.host_read_only || readOnly()) {
@@ -599,14 +603,11 @@
         } else if (st.soap_read_only) {
           warnings.unshift(T('notice.soapReadOnly'));
         }
-        warnings.forEach(function (w) {
-          warningsWrap.appendChild(note(w, 'warn'));
-        });
+        redraw(warningsWrap, warnings.map(function (w) { return note(w, 'warn'); }));
 
         // Mappings table
-        mappingsBody.textContent = '';
         if (!mappings.length) {
-          mappingsBody.appendChild(F.h('p', { className: 'veer-empty', text: T('mappings.empty') }));
+          redraw(mappingsBody, [F.h('p', { className: 'veer-empty', text: T('mappings.empty') })]);
         } else {
           const rows = mappings.map(function (m) {
             const revokeBtn = F.button(T('action.revoke'), function () { revokeMapping(m); }, true);
@@ -625,18 +626,18 @@
               F.h('div', { className: 'upnp-row-actions' }, [revokeBtn])
             ];
           });
-          mappingsBody.appendChild(nodeTable(
+          redraw(mappingsBody, [nodeTable(
             [T('col.proto'), T('col.extPort'), T('col.target'), T('col.desc'), T('col.lease'), T('col.lan'), T('col.actions')],
             rows,
-            [null, null, null, 'wrap', null, null, 'actions']
-          ));
+            [null, null, null, 'wrap', null, null, 'actions'],
+            mappings.map(function (m) { return m.key; })
+          )]);
         }
 
         // Listeners table
-        listenersBody.textContent = '';
         const listeners = Array.isArray(st.listeners) ? st.listeners : [];
         if (!listeners.length && !st.ssdp_listening) {
-          listenersBody.appendChild(F.h('p', { className: 'veer-empty', text: T('listeners.empty') }));
+          redraw(listenersBody, [F.h('p', { className: 'veer-empty', text: T('listeners.empty') })]);
         } else {
           const rows = [];
           if (st.ssdp_listening || st.ssdp_error) {
@@ -655,7 +656,7 @@
               l.error || ''
             ]);
           });
-          listenersBody.appendChild(nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status', 'wrap']));
+          redraw(listenersBody, [nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status', 'wrap'])]);
         }
 
         syncButtons();

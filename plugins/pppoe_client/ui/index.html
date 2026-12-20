@@ -883,19 +883,24 @@
         return F.data.upsert(resource, key, data, options);
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderState(record, keepaliveRecord, redialRecord) {
         lastStateRecord = record || null;
         lastKeepaliveRecord = keepaliveRecord || null;
         lastRedialRecord = redialRecord || null;
-        // The 5 s redraw keeps a keyboard user on the details toggle.
-        const summaryFocused = !!(document.activeElement && document.activeElement.tagName === 'SUMMARY' && stateBody.contains(document.activeElement));
-        stateBody.replaceChildren();
         if (!record) {
           setRuntimeStatus('offline');
-          stateBody.appendChild(F.h('p', {
+          redraw(stateBody, [F.h('p', {
             className: F.classes.description,
             text: T('emptyResult')
-          }));
+          })]);
           F.requestResize();
           syncActionButtons();
           return;
@@ -930,7 +935,7 @@
           stats.push(F.stat(T('stat.lastRedial'), redial.phase || '—', redial.updated_at || ''));
           stats.push(F.stat(T('stat.redialTrigger'), redial.trigger || '—', redial.error || ''));
         }
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, stats));
+        const parts = [F.h('div', { className: F.classes.grid }, stats)];
         // The detail under each stat (phases, IPv6 lease, times) is a hover
         // title on the stat; touch screens get it here too.
         const diagnostics = stats.filter(function (node) { return node.title; }).map(function (node) {
@@ -944,7 +949,7 @@
             if (text && !errorParts.includes(text)) errorParts.push(text);
           });
         if (errorParts.length) {
-          stateBody.appendChild(notice(T('runtime.errorNotice') + ': ' + errorParts.join(' / '), 'danger', 'pppoe-error-banner'));
+          parts.push(notice(T('runtime.errorNotice') + ': ' + errorParts.join(' / '), 'danger', 'pppoe-error-banner'));
         }
         if (diagnostics.length) {
           const details = F.h('details', { className: 'pppoe-details' }, [
@@ -954,17 +959,17 @@
               return list;
             }, []))
           ]);
-          // Redrawn every 5 s: an opened list stays open.
+          // An opened list stays open when it is drawn anew.
           details.open = detailsOpen;
-          details.addEventListener('toggle', function () {
-            detailsOpen = details.open;
+          details.ontoggle = function (event) {
+            if (!event.currentTarget.isConnected) return;
+            detailsOpen = event.currentTarget.open;
             F.requestResize();
-          });
-          stateBody.appendChild(details);
-          if (summaryFocused) details.firstChild.focus({ preventScroll: true });
+          };
+          parts.push(details);
         }
         if (Array.isArray(data.frames) && data.frames.length) {
-          stateBody.appendChild(F.card([
+          parts.push(F.card([
             F.h('h2', { className: F.classes.title, text: T('frames.title') }),
             table([T('frames.index'), T('frames.protocol'), T('frames.event'), T('frames.code')], data.frames.map((frame, index) => [
               index + 1,
@@ -975,7 +980,7 @@
           ]));
         }
         if (Array.isArray(data.tags) && data.tags.length) {
-          stateBody.appendChild(F.card([
+          parts.push(F.card([
             F.h('h2', { className: F.classes.title, text: T('tags.title') }),
             table([T('tags.type'), T('tags.bytes'), T('tags.text')], data.tags.map((tag) => [
               tag.type,
@@ -984,6 +989,11 @@
             ]), ['', '', 'wrap'])
           ]));
         }
+        // Where the part is rebuilt a keyboard user stays on the details toggle.
+        const onSummary = !!(document.activeElement && document.activeElement.tagName === 'SUMMARY' && stateBody.contains(document.activeElement));
+        redraw(stateBody, parts);
+        const summary = onSummary && stateBody.querySelector('summary');
+        if (summary && summary !== document.activeElement) summary.focus({ preventScroll: true });
         F.requestResize();
         syncActionButtons();
       }
@@ -1113,7 +1123,7 @@
         state = ['online', 'degraded', 'redialing', 'offline', 'error'].includes(state) ? state : 'unknown';
         runtimeConnectionState = state;
         runtimeStatus.dataset.state = state;
-        runtimeStatus.textContent = T('runtime.' + state);
+        if (runtimeStatus.textContent !== T('runtime.' + state)) runtimeStatus.textContent = T('runtime.' + state);
         runtimeStatus.title = detail || '';
         syncActionButtons();
       }

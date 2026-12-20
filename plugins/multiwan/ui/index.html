@@ -1270,8 +1270,15 @@
         }, [T(labelKey)]);
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderKpis() {
-        kpiStrip.textContent = '';
         const stateText = statusData.active ? T('state.active') : (statusData.enabled ? T('state.standby') : T('state.disabled'));
         const items = [
           [T('kpi.state'), stateText],
@@ -1280,15 +1287,11 @@
           [T('kpi.rules'), String(statusData.active_rules || 0) + ' / ' + String(statusData.total_rules || 0)],
           [T('kpi.flowCache'), T('state.preserved')]
         ];
-        items.forEach(function (pair) {
-          kpiStrip.appendChild(F.stat(pair[0], pair[1]));
-        });
+        redraw(kpiStrip, items.map(function (pair) { return F.stat(pair[0], pair[1]); }));
       }
 
       function renderRingBar() {
-        ringBarWrap.textContent = '';
         const wans = (statusData.wans || []).filter(function (w) { return Number(w.ring_slots || 0) > 0; });
-        if (!wans.length) return;
         const bar = h('div', { className: 'mwan-bar-wrap' });
         const legend = h('div', { className: 'mwan-legend' });
         wans.forEach(function (w, idx) {
@@ -1300,18 +1303,15 @@
             w.name + ' (' + pct + '% · ' + w.ring_slots + '/256)'
           ]));
         });
-        ringBarWrap.appendChild(bar);
-        ringBarWrap.appendChild(legend);
+        redraw(ringBarWrap, wans.length ? [bar, legend] : []);
       }
 
       function renderWans() {
-        warningsWrap.textContent = '';
-        (statusData.warnings || []).forEach(function (w) {
-          warningsWrap.appendChild(note(w, 'warn'));
-        });
+        const warnings = (statusData.warnings || []).map(function (w) { return note(w, 'warn'); });
         if ((statusData.missing_interfaces || []).length) {
-          warningsWrap.appendChild(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
+          warnings.push(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
         }
+        redraw(warningsWrap, warnings);
 
         renderRingBar();
         const rows = statusData.wans || [];
@@ -1401,14 +1401,14 @@
         const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
         const rtt = health.ewma_rtt_ms != null ? rttText(health.ewma_rtt_ms) : (health.last_rtt_ms != null ? rttText(health.last_rtt_ms) : '-');
         const ov = health.override_mode || 'auto';
-        live.share.textContent = String(w.share_percent || 0) + '%';
-        live.health.replaceChildren(
+        redraw(live.share, [document.createTextNode(String(w.share_percent || 0) + '%')]);
+        redraw(live.health, [
           pill(badge + (ov !== 'auto' ? ' [' + ov + ']' : ''), tone),
           h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
-        );
-        live.traffic.textContent = target.bytes != null || target.forward_bytes != null
+        ]);
+        redraw(live.traffic, [document.createTextNode(target.bytes != null || target.forward_bytes != null
           ? formatBytes(target.bytes || target.forward_bytes || 0)
-          : '-';
+          : '-')]);
       }
 
       function renderRules() {
@@ -1453,13 +1453,12 @@
       }
 
       function renderEvents() {
-        eventsBody.textContent = '';
         const evs = statusData.events || [];
         if (!evs.length) {
-          eventsBody.appendChild(h('p', { className: 'veer-empty' }, [T('events.empty')]));
+          redraw(eventsBody, [h('p', { className: 'veer-empty' }, [T('events.empty')])]);
           return;
         }
-        eventsBody.appendChild(table(
+        redraw(eventsBody, [table(
           [T('col.time'), T('col.kind'), T('col.wan'), T('col.detail')],
           evs.slice(0, 20).map(function (ev) {
             return [
@@ -1470,7 +1469,7 @@
             ];
           }),
           [null, null, 'wrap', 'wrap']
-        ));
+        )]);
       }
 
       function syncButtons() {

@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "qos",
   "name": "QoS",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "kind": "control",
   "stability": "lab",
   "description": "SQM: a cake shaper on each WAN line's upload and on each LAN bridge's download, so that a full line does not add latency.",
@@ -268,7 +268,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "fcdf837f15a7477dd18db963dadab424d0ff26c2dc4d9c8a4e720a20a156d677",
+        "sha256": "a7a850f06f920fb7ab1b0d63689f8f35f353962886793bb7452c6cf407980ced",
         "page": "qos",
         "page_title": "QoS",
         "resources": [

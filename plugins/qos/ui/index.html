@@ -784,6 +784,13 @@
         const record = statusRecord();
         return record && Array.isArray(record.interfaces) ? record.interfaces : [];
       }
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
       function renderKpis() {
         const record = statusRecord();
         const on = !!(record && record.enabled);
@@ -791,7 +798,7 @@
         const active = function (role) { return list.filter(function (entry) { return entry.role === role && entry.state === 'active'; }).length; };
         let total = null;
         Object.keys(rates).forEach(function (key) { total = (total || 0) + rates[key].bps; });
-        kpiStrip.replaceChildren(
+        redraw(kpiStrip, [
           F.h('div', { className: F.classes.stat }, [
             F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }),
             F.h('span', { className: F.classes.statValue }, [record ? pill(T(on ? 'state.on' : 'state.off'), on ? 'live' : 'off') : '—'])
@@ -799,23 +806,22 @@
           F.stat(T('kpi.upload'), record ? String(active('upload')) : '—'),
           F.stat(T('kpi.download'), record ? String(active('download')) : '—'),
           F.stat(T('kpi.throughput'), total == null ? '—' : mbit(total))
-        );
+        ]);
       }
       function renderWarnings() {
-        warningsBody.replaceChildren();
-        if (viewError) warningsBody.appendChild(note(viewError, true));
-        const record = statusRecord();
-        if (!record) return;
+        const notes = viewError ? [note(viewError, true)] : [];
+        const record = statusRecord() || {};
         (Array.isArray(record.warnings) ? record.warnings : []).forEach(function (warning) {
           const code = warning && warning.code;
           const key = 'warn.' + code;
           const known = Object.prototype.hasOwnProperty.call(messages['en-US'], key);
-          warningsBody.appendChild(note(known ? T(key, { message: String(warning.message || '') }) : String(warning && warning.message || warning)));
+          notes.push(note(known ? T(key, { message: String(warning.message || '') }) : String(warning && warning.message || warning)));
         });
         ['unsupported', 'conflict'].forEach(function (state) {
           const names = entries().filter(function (entry) { return entry.state === state; }).map(function (entry) { return entry.interface; });
-          if (names.length) warningsBody.appendChild(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
+          if (names.length) notes.push(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
         });
+        redraw(warningsBody, notes);
       }
       // Who gets an equal part on an interface, from the options in force.
       function fairText(name) {
@@ -825,14 +831,13 @@
         return T(['dual-srchost', 'dual-dsthost'].includes(item.options.flow_mode) ? 'fair.device' : 'fair.flow');
       }
       function renderShaped() {
-        shapedBody.replaceChildren();
         const list = entries();
         if (!list.length) {
-          shapedBody.appendChild(empty(T('empty.notShaping')));
+          redraw(shapedBody, [empty(T('empty.notShaping'))]);
           return;
         }
         const tones = { active: 'live', waiting: 'warn', conflict: 'error', unsupported: 'error', error: 'error' };
-        shapedBody.appendChild(nodeTable(
+        redraw(shapedBody, [nodeTable(
           [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.fair'), T('col.link'), T('col.state'), T('col.message')],
           list.map(function (entry) {
             const source = entry.role === 'upload' ? (Array.isArray(entry.lines) && entry.lines.length ? entry.lines.join(', ') : entry.line) : entry.lan;
@@ -848,20 +853,19 @@
             ];
           }),
           [null, null, null, null, null, null, 'status', null]
-        ));
+        )]);
       }
       function renderLive() {
-        liveBody.replaceChildren();
         const items = view && Array.isArray(view.interfaces) ? view.interfaces : [];
         if (!items.length) {
-          liveBody.appendChild(empty(T('empty.live')));
+          redraw(liveBody, [empty(T('empty.live'))]);
           return;
         }
         const roles = {};
         entries().forEach(function (entry) {
           if (entry.state === 'active' || !roles[entry.interface]) roles[entry.interface] = entry.role;
         });
-        liveBody.appendChild(nodeTable(
+        redraw(liveBody, [nodeTable(
           [T('col.interface'), T('col.role'), T('col.throughput'), T('col.drops'), T('col.ecn'), T('col.backlog'), T('col.delay')],
           items.map(function (item) {
             const stats = item.stats || {};
@@ -879,7 +883,7 @@
               })) : '—'
             ];
           })
-        ));
+        )]);
       }
       function renderStatus() {
         renderKpis();

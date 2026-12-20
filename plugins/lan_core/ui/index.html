@@ -1491,27 +1491,34 @@
         return view;
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderTraffic() {
-        trafficBody.replaceChildren();
         if (!trafficView || trafficView.available !== true || !trafficView.total || !trafficView.total.statistics) {
-          trafficBody.appendChild(F.h('p', {
+          redraw(trafficBody, [F.h('p', {
             className: F.classes.description,
             text: T('traffic.unavailable'),
             title: trafficView && trafficView.reason || ''
-          }));
+          })]);
           return;
         }
         const totalStats = trafficView.total;
-        trafficBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        const parts = [F.h('div', { className: F.classes.grid }, [
           F.stat(T('stat.rxRate'), totalStats.rx_rate == null ? '—' : formatRate(totalStats.rx_rate)),
           F.stat(T('stat.txRate'), totalStats.tx_rate == null ? '—' : formatRate(totalStats.tx_rate)),
           F.stat(T('stat.rxTotal'), formatBytes(totalStats.rx_bytes), T('traffic.packets', { count: formatCount(totalStats.rx_packets) })),
           F.stat(T('stat.txTotal'), formatBytes(totalStats.tx_bytes), T('traffic.packets', { count: formatCount(totalStats.tx_packets) }))
-        ]));
+        ])];
         const portsWithStats = (trafficView.ports || []).filter(function (link) { return link && link.statistics; });
         if (portsWithStats.length) {
-          trafficBody.appendChild(F.h('h3', { className: 'lan-section-title', text: T('traffic.portStats') }));
-          trafficBody.appendChild(F.h('div', { className: 'lan-traffic-table' }, [F.table(
+          parts.push(F.h('h3', { className: 'lan-section-title', text: T('traffic.portStats') }));
+          parts.push(F.h('div', { className: 'lan-traffic-table' }, [F.table(
             [T('traffic.interface'), T('stat.rxRate'), T('stat.txRate'), T('stat.rxTotal'), T('stat.txTotal')],
             portsWithStats.map(function (link) {
               return [
@@ -1524,6 +1531,7 @@
             })
           )]));
         }
+        redraw(trafficBody, parts);
       }
 
       function formatBytes(value) {

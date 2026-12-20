@@ -545,15 +545,24 @@
         return response && response.result && typeof response.result === 'object' ? response.result : null;
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       // F.table turns every cell into text; these rows hold pills and buttons.
       // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
       // or 'wrap' for long names, addresses and errors that wrap instead of widening the table.
-      function nodeTable(headers, rows, roles) {
+      // keys[i] names a row, so a redraw finds it again.
+      function nodeTable(headers, rows, roles, keys) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
           F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, rows.map(function (row) {
-            return F.h('tr', null, row.map(function (value, index) {
+          F.h('tbody', null, rows.map(function (row, number) {
+            const line = F.h('tr', null, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
@@ -561,6 +570,8 @@
               if (roles[index] === 'wrap') cell.className = 'ddns-cell-wrap';
               return cell;
             }));
+            if (keys) line.patchKey = keys[number];
+            return line;
           }))
         ])]);
       }
@@ -606,11 +617,7 @@
       const refreshButton = F.button('', function () { loadAll(); }, true);
 
       // KPI strip
-      const kpiTotal = F.stat('', '0');
-      const kpiSynced = F.stat('', '0');
-      const kpiWaiting = F.stat('', '0');
-      const kpiErrors = F.stat('', '0');
-      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' }, [kpiTotal, kpiSynced, kpiWaiting, kpiErrors]);
+      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' });
 
       // Profiles container & editor
       const profilesBody = F.h('div');
@@ -1114,20 +1121,17 @@
 
       function renderKpis() {
         const s = (statusData && statusData.summary) || {};
-        kpiTotal.querySelector('.veer-stat-label, span') && (kpiTotal.firstChild.textContent = T('kpi.total'));
-        kpiTotal.lastChild.textContent = String(s.total || profileRecords.length || 0);
-        kpiSynced.firstChild.textContent = T('kpi.synced');
-        kpiSynced.lastChild.textContent = String(s.synced || 0);
-        kpiWaiting.firstChild.textContent = T('kpi.waiting');
-        kpiWaiting.lastChild.textContent = String(s.waiting || 0);
-        kpiErrors.firstChild.textContent = T('kpi.errors');
-        kpiErrors.lastChild.textContent = String(s.error || 0);
+        redraw(kpiStrip, [
+          F.stat(T('kpi.total'), String(s.total || profileRecords.length || 0)),
+          F.stat(T('kpi.synced'), String(s.synced || 0)),
+          F.stat(T('kpi.waiting'), String(s.waiting || 0)),
+          F.stat(T('kpi.errors'), String(s.error || 0))
+        ]);
       }
 
       function renderProfiles() {
-        profilesBody.textContent = '';
         if (!profileRecords.length) {
-          profilesBody.appendChild(F.h('p', { className: 'veer-empty', text: T('profiles.empty') }));
+          redraw(profilesBody, [F.h('p', { className: 'veer-empty', text: T('profiles.empty') })]);
           return;
         }
         const statusByKey = new Map(((statusData && statusData.profiles) || []).map(function (item) { return [item.key, item]; }));
@@ -1182,11 +1186,12 @@
 
           return [nameCell, sourceCell, ipsCell, credBadge, stateCell, detailCell, actionsCell];
         });
-        profilesBody.appendChild(nodeTable(
+        redraw(profilesBody, [nodeTable(
           [T('col.name'), T('col.provider'), T('col.ips'), T('col.creds'), T('col.state'), T('col.message'), T('col.actions')],
           rows,
-          ['wrap', 'wrap', 'wrap', null, 'status', 'wrap', 'actions']
-        ));
+          ['wrap', 'wrap', 'wrap', null, 'status', 'wrap', 'actions'],
+          profileRecords.map(function (rec) { return rec.key; })
+        )]);
       }
 
       function renderTestResult() {
@@ -1225,10 +1230,9 @@
       }
 
       function renderHistory() {
-        historyBody.textContent = '';
         const list = (statusData && statusData.history) || [];
         if (!list.length) {
-          historyBody.appendChild(F.h('p', { className: 'veer-empty', text: T('history.empty') }));
+          redraw(historyBody, [F.h('p', { className: 'veer-empty', text: T('history.empty') })]);
           return;
         }
         const rows = list.map(function (item) {
@@ -1245,11 +1249,12 @@
             item.message || ''
           ];
         });
-        historyBody.appendChild(nodeTable(
+        redraw(historyBody, [nodeTable(
           [T('col.time'), T('col.name'), T('col.trigger'), T('col.family'), T('col.ip'), T('col.result'), T('col.message')],
           rows,
-          [null, 'wrap', null, null, 'wrap', 'status', 'wrap']
-        ));
+          [null, 'wrap', null, null, 'wrap', 'status', 'wrap'],
+          list.map(function (item) { return [item.at, item.profile, item.family].join(' '); })
+        )]);
       }
 
       function syncButtons() {

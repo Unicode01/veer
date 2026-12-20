@@ -2129,13 +2129,18 @@
         const found = rules.find(function (rule) { return rule.key === key; });
         return found ? count(found.hits) : '—';
       }
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
       // A status poll keeps the rule rows (their Update/Edit/Delete buttons,
       // focus and a click in progress) and rewrites only entries, list state
       // and hits; changed records, read-only mode or language rebuild them.
       function setLive(holder, value) {
-        if (value instanceof Node) { holder.replaceChildren(value); return; }
-        const text = value == null || value === '' ? '—' : String(value);
-        if (holder.textContent !== text || holder.children.length) holder.textContent = text;
+        redraw(holder, [value instanceof Node ? value : document.createTextNode(value == null || value === '' ? '—' : String(value))]);
       }
       function ruleEntries(record) {
         const data = ruleData(record);
@@ -2240,21 +2245,20 @@
           answered += Number(server.answered || 0);
           total += Number(server.answered || 0) * Number(server.average_ms || 0);
         });
-        kpiStrip.replaceChildren(
+        redraw(kpiStrip, [
           F.h('div', { className: F.classes.stat }, [F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }), stateValue]),
           stat('kpi.queries', stats ? count(stats.queries) : '—'),
           stat('kpi.hitRate', hitRate),
           stat('kpi.cache', cache),
           stat('kpi.blocked', stats ? count(stats.blocked) : '—'),
           stat('kpi.latency', answered > 0 ? ms(total / answered) : '—')
-        );
+        ]);
       }
       function renderListeners() {
-        listenBody.replaceChildren();
         const record = statusRecord();
-        if (viewError) listenBody.appendChild(note(viewError, true));
+        const parts = viewError ? [note(viewError, true)] : [];
         if (!record || record.state === 'disabled') {
-          listenBody.appendChild(empty(T('empty.notRunning')));
+          redraw(listenBody, parts.concat(empty(T('empty.notRunning'))));
           return;
         }
         const listeners = Array.isArray(record.listeners) ? record.listeners : [];
@@ -2262,7 +2266,7 @@
           // The state is a short pill (on a phone it shares a line with the
           // interface); a bind error gets a column of its own.
           const failed = listeners.some(function (listener) { return !listener.listening; });
-          listenBody.appendChild(nodeTable(
+          parts.push(nodeTable(
             [T('col.interface'), T('col.address'), T('col.port'), T('col.state')].concat(failed ? [T('col.error')] : []),
             listeners.map(function (listener) {
               const row = [
@@ -2277,22 +2281,22 @@
             ['mono', 'mono wrap', null, 'status', 'wrap']
           ));
         } else {
-          listenBody.appendChild(empty(T('empty.listeners')));
+          parts.push(empty(T('empty.listeners')));
         }
         const problems = Array.isArray(record.problems) ? record.problems : [];
         if (problems.length) {
-          listenBody.appendChild(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
-          problems.forEach(function (problem) { listenBody.appendChild(note(String(problem))); });
+          parts.push(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
+          problems.forEach(function (problem) { parts.push(note(String(problem))); });
         }
+        redraw(listenBody, parts);
       }
       function renderUpstreamStats() {
-        statsBody.replaceChildren();
         const stats = statsRecord();
         if (!stats) {
-          statsBody.appendChild(empty(T('empty.notRunning')));
+          redraw(statsBody, [empty(T('empty.notRunning'))]);
           return;
         }
-        statsBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        const parts = [F.h('div', { className: F.classes.grid }, [
           stat('total.forwarded', count(stats.forwarded)),
           stat('total.coalesced', count(stats.coalesced)),
           stat('total.failed', count(stats.failed)),
@@ -2302,29 +2306,27 @@
           stats.refreshes ? [stat('total.refreshes', count(stats.refreshes))] : [],
           stats.connections ? [stat('total.connections', count(stats.connections))] : [],
           stats.exits ? [stat('total.exitAddresses', count(stats.exits.held))] : []
-        )));
+        ))];
         const exits = exitsRecord();
         const exitError = exits.state === 'failed' ? exits.error : (stats.exits ? stats.exits.error : '');
-        if (exits.state === 'waiting') statsBody.appendChild(empty(T('exits.waiting')));
-        if (exits.state === 'unsupported') statsBody.appendChild(note(T('exits.unsupported')));
-        if (exitError) statsBody.appendChild(note(T('exits.failed', { error: exitError }), true));
+        if (exits.state === 'waiting') parts.push(empty(T('exits.waiting')));
+        if (exits.state === 'unsupported') parts.push(note(T('exits.unsupported')));
+        if (exitError) parts.push(note(T('exits.failed', { error: exitError }), true));
         // Every group's servers, the default group first; a server that
         // reports without groups has the default group only.
         const groups = Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }];
         groups.forEach(function (group) {
           if (groups.length > 1) {
             const title = T('stats.group', { name: String(group.key || '') }) + (group.interface ? ' · ' + group.interface : '');
-            statsBody.appendChild(F.h('h3', { className: 'dns-section-title', text: title }));
+            parts.push(F.h('h3', { className: 'dns-section-title', text: title }));
           }
-          renderServerTable(Array.isArray(group.upstreams) ? group.upstreams : []);
+          parts.push(serverTable(Array.isArray(group.upstreams) ? group.upstreams : []));
         });
+        redraw(statsBody, parts);
       }
-      function renderServerTable(servers) {
-        if (!servers.length) {
-          statsBody.appendChild(empty(T('empty.upstreams')));
-          return;
-        }
-        statsBody.appendChild(nodeTable(
+      function serverTable(servers) {
+        if (!servers.length) return empty(T('empty.upstreams'));
+        return nodeTable(
           [T('col.server'), T('col.sent'), T('col.answered'), T('col.failed'), T('col.timeouts'), T('col.average'), T('col.last')],
           servers.map(function (server) {
             const answered = Number(server.answered || 0);
@@ -2345,7 +2347,7 @@
             ];
           }),
           ['wrap']
-        ));
+        );
       }
       function renderStatus() {
         renderKpis();
