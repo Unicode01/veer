@@ -1574,8 +1574,9 @@ test('DNS page fetches lists over a chosen way, takes uploaded files and shows w
   await expect(row('Ads').locator('.dns-updating')).toHaveText(text('更新中…', 'Updating…'));
   await expect(row('China')).toContainText(text('等待更新', 'Waiting to update'));
   expect(refreshed).toEqual([{ key: 'ads' }]);
-  state.updating = { ads: { state: 'running', bytes: 3250586, total: 8388608 } };
-  await expect(row('Ads').locator('.dns-updating')).toHaveText(text('更新中… 3.1 MiB / 8.0 MiB', 'Updating… 3.1 MiB / 8.0 MiB'));
+  // Of the longest list there can be: the badge is at its widest.
+  state.updating = { ads: { state: 'running', bytes: 32505856, total: 67108864 } };
+  await expect(row('Ads').locator('.dns-updating')).toHaveText(text('更新中… 31.0 MiB / 64.0 MiB', 'Updating… 31.0 MiB / 64.0 MiB'));
   await expect(row('Ads')).toContainText('1,200');
   await expectCleanLayout(page, frame, 'dns list being read');
   state.updating = {};

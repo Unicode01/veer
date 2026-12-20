@@ -280,7 +280,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "2e3ea1a31f2f0fdcc602f066f7148908516802dc393bbbc676fbc419dd630a47",
+        "sha256": "61c523c155a9a14bba2485a2113b86a59e7583766b64bfb638e75fb7e9b791fe",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

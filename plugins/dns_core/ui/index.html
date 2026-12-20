@@ -39,6 +39,10 @@
     @media (max-width: 960px) {
       .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
+    /* The host's tables are cards here: a cell is narrower than the progress of a long list. */
+    @media (max-width: 679px) {
+      .dns-list-state > .veer-status { white-space: normal; }
+    }
     @media (max-width: 620px) {
       .dns-form-grid, .dns-lookup-row { grid-template-columns: minmax(0, 1fr); }
       .dns-form-grid > .dns-wide { grid-column: auto; }
