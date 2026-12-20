@@ -3958,10 +3958,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         button.setAttribute('aria-selected', 'false');
         button.setAttribute('aria-controls', 'tab-' + page.tabID);
         button.setAttribute('tabindex', '-1');
+        button.textContent = page.title;
         if (tabAnchor && tabAnchor.parentNode === tabs) tabs.insertBefore(button, tabAnchor);
         else tabs.appendChild(button);
       }
-      button.textContent = page.title;
+      // The sidebar draws the label from this (patchbay.js, renderNav). Writing
+      // the button's text here would drop a click whose press came before it.
+      button.dataset.pageTitle = page.title;
       button.title = page.pluginID;
       bindPluginTabButton(button);
 

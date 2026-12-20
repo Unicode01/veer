@@ -468,23 +468,34 @@
     return null;
   }
 
+  // Every refresh comes through here, also between the press and the release
+  // of a click: the browser drops a click whose element was moved or rebuilt
+  // in between, so only what differs is written.
+  function setNavContent(button, title, count) {
+    const label = button.querySelector('.nav-label');
+    if (!label) button.replaceChildren(node('span', { className: 'nav-label', text: title }));
+    else if (label.textContent !== title) label.textContent = title;
+    const badge = button.querySelector('.nav-count');
+    const value = count === null ? '' : Number(count).toLocaleString();
+    if (!badge && value) button.appendChild(node('span', { className: 'nav-count', text: value }));
+    else if (badge && !value) badge.remove();
+    else if (badge && badge.textContent !== value) badge.textContent = value;
+  }
+
   function renderNav() {
     const tab = app.state.activeTab || 'rules';
     document.querySelectorAll('.tabs .tab').forEach((button) => {
       const id = button.dataset.tab;
       const resource = configForTab(id);
       button.setAttribute('aria-current', id === tab ? 'page' : 'false');
-      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices', 'settings'].includes(id) ? text('tab.' + id) : button.textContent;
-      }
+      // A plugin page's tab has its title from plugins.js.
+      if (!id.startsWith('plugin-')) button.dataset.pageTitle = text(resource ? resource.title : 'tab.' + id);
       if (resource) button.dataset.resourceColor = resource.color;
       if (id.startsWith('plugin-')) {
         const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
         button.dataset.pluginStatus = plugin ? plugin.status : '';
       }
-      const count = navCount(id, resource);
-      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
-      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
+      setNavContent(button, button.dataset.pageTitle, navCount(id, resource));
     });
   }
   app.renderNavCounts = function renderNavCounts() { if (shell.heading) renderNav(); };
@@ -986,7 +997,6 @@
   wrap('refreshLocalizedUI', () => {
     renderSettings();
     if (typeof app.renderManagedNetworkRuntimeStatusButton === 'function' && app.state.managedNetworkRuntimeReloadStatus) app.renderManagedNetworkRuntimeStatusButton();
-    document.querySelectorAll('.tabs .tab').forEach((button) => { delete button.dataset.pageTitle; });
     renderShell();
     if (selectedNetworkID) renderNetworkDetail();
   });
@@ -1023,9 +1033,10 @@
   };
   wrap('renderPluginsTable', () => {
     const group = document.querySelector('.nav-group-runtime');
+    // A new page's tab goes above this group; the others are there already.
     document.querySelectorAll('.plugin-page-tab').forEach((button) => {
-      button.dataset.pageTitle = button.textContent;
-      if (group && group.parentNode === button.parentNode) group.parentNode.insertBefore(button, group);
+      const misplaced = group && group.parentNode === button.parentNode && (group.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (misplaced) group.parentNode.insertBefore(button, group);
     });
     if (pendingHash && app.$('tab-' + pendingHash)) app.activateTab(pendingHash, { persist: false, remember: !pendingStart });
     else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab(pendingStart ? 'rules' : 'plugins', { persist: false }); }

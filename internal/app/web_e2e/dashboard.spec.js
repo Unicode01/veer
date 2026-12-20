@@ -3908,6 +3908,74 @@ test('background polling on a plugin tab keeps the theme menu, the page\'s lists
   await expect(panel).toBeVisible();
 });
 
+// A click is a press and a release on the same element. A refresh that ends
+// between the two must not move or rebuild the tab under the pointer, or the
+// browser has nothing left to click.
+test('a sidebar click survives a refresh that ends while the button is down', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await holdPolling(page);
+  const phone = page.viewportSize().width < 860;
+  const tabButton = (tab) => page.locator('.tabs .tab[data-tab="' + tab + '"]');
+  const order = () => page.evaluate(() => Array.from(document.querySelectorAll('.tabs > *')).map((el) => el.dataset.tab || el.className.split(' ').pop()));
+  const press = async (tab, part, meanwhile) => {
+    if (phone && await page.locator('#mainSidebar').getAttribute('inert') !== null) await page.locator('#sidebarToggle').click();
+    const target = tabButton(tab).locator(part);
+    await target.hover();
+    await page.mouse.down();
+    await meanwhile();
+    await page.mouse.up();
+    await expect(page.locator('#tab-' + tab), tab + ' opens').toBeVisible();
+    await expect(tabButton(tab)).toHaveAttribute('aria-selected', 'true');
+  };
+  let catalog = pluginCatalog;
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: catalog }));
+
+  // Plugin and host tabs, pressed on the label or the count, several ticks in a row.
+  for (let tick = 0; tick < 2; tick++) {
+    await press('plugin-firewall', '.nav-label', () => redrawLikeAPoll(page));
+    await press('plugins', '.nav-count', () => redrawLikeAPoll(page));
+    await press('rules', '.nav-label', () => redrawLikeAPoll(page));
+  }
+
+  // A refresh with nothing new writes nothing into the sidebar.
+  await page.evaluate(() => {
+    window.__tabWrites = [];
+    new MutationObserver((records) => records.forEach((record) => window.__tabWrites.push(record.type + ' ' + String(record.target.className || record.target.nodeName).trim())))
+      .observe(document.querySelector('.tabs'), { childList: true, characterData: true, subtree: true });
+  });
+  const writes = () => page.evaluate(() => window.__tabWrites.splice(0));
+  const before = await order();
+  expect(before.indexOf('plugin-firewall')).toBe(before.indexOf('nav-group-runtime') - 1);
+  await redrawLikeAPoll(page);
+  expect(await writes()).toEqual([]);
+
+  // One more plugin with a page: its tab appears in its place and the count
+  // follows, while the tab being pressed stays where it is.
+  const page2 = JSON.parse(JSON.stringify(pluginCatalog.plugins.find((item) => item.ui && item.ui.page === 'firewall')));
+  Object.assign(page2, { id: 'second_page', name: 'Second' });
+  Object.assign(page2.ui, { page: 'second', page_title: 'Second' });
+  catalog = { ...pluginCatalog, plugins: [...pluginCatalog.plugins, page2] };
+  const count = tabButton('plugins').locator('.nav-count'), plugins = Number(await count.textContent());
+  await press('plugin-firewall', '.nav-label', () => redrawLikeAPoll(page));
+  await expect(count).toHaveText(String(plugins + 1));
+  await expect(tabButton('plugin-second')).toHaveText('Second');
+  expect(await order()).toEqual([...before.slice(0, before.indexOf('nav-group-runtime')), 'plugin-second', ...before.slice(before.indexOf('nav-group-runtime'))]);
+  expect([...new Set(await writes())].sort()).toEqual(['childList nav-count', 'childList tab plugin-page-tab', 'childList tabs']);
+
+  // The count changes under the pointer; a new title only changes the label.
+  catalog = pluginCatalog;
+  await press('plugins', '.nav-count', () => redrawLikeAPoll(page));
+  await expect(count).toHaveText(String(plugins));
+  await expect(tabButton('plugin-second')).toHaveCount(0);
+  await writes();
+  catalog = JSON.parse(JSON.stringify(pluginCatalog));
+  catalog.plugins.find((item) => item.ui && item.ui.page === 'firewall').ui.page_title = 'Packet filter';
+  await press('plugin-firewall', '.nav-label', () => redrawLikeAPoll(page));
+  await expect(tabButton('plugin-firewall')).toHaveText('Packet filter');
+  expect(await writes()).toEqual(['childList nav-label']);
+  expect(await order()).toEqual(before);
+});
+
 test('plugin page renders Netfilter placement and resizes in both directions', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugin-firewall');
