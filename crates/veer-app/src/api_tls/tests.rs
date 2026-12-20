@@ -44,10 +44,10 @@ fn panel_self_signed_certificate_persists() {
     let cfg = tls_on();
     let first = setup_panel_tls(Some(&cfg), &base(&dir)).unwrap();
     let second = setup_panel_tls(Some(&cfg), &base(&dir)).unwrap();
-    assert!(first.self_signed && !first.fingerprint.is_empty() && first.fingerprint == second.fingerprint);
+    assert!(first.self_signed() && !first.fingerprint().is_empty() && first.fingerprint() == second.fingerprint());
     let (cert_path, key_path) = panel_tls_paths(&base(&dir));
     let (fingerprint, leaf) = panel_certificate_file_fingerprint(&cert_path).unwrap();
-    assert_eq!(fingerprint, first.fingerprint);
+    assert_eq!(fingerprint, first.fingerprint());
     let ips: Vec<String> = leaf.ip_addresses.iter().map(veer_sys::goip::ip_string).collect();
     assert!(leaf.dns_names.iter().any(|n| n == "localhost") && ips.contains(&"127.0.0.1".to_string()) && ips.contains(&"::1".to_string()), "{leaf:?}");
     assert!(leaf.not_after >= GoTime::now().add(GoDuration::HOUR * 24 * 365 * 9).unix_sec());
@@ -90,7 +90,7 @@ fn panel_configured_certificate_reloads() {
         ..tls_on()
     };
     let panel = setup_panel_tls(Some(&cfg), &base(&dir)).unwrap();
-    assert!(!panel.self_signed && panel.fingerprint == panel_certificate_fingerprint(&first.chain[0]));
+    assert!(!panel.self_signed() && panel.fingerprint() == panel_certificate_fingerprint(&first.chain[0]));
 
     let now = Arc::new(Mutex::new(GoTime::now()));
     let clock = Arc::clone(&now);
@@ -215,7 +215,7 @@ fn old_p256_self_signed_certificate_is_kept_until_regenerated() {
     write_panel_tls_file(&cert_path, &cert_pem, 0o644).unwrap();
     let old = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
     let (fingerprint, leaf) = panel_certificate_file_fingerprint(&cert_path).unwrap();
-    assert!(leaf.has_p256_key() && old.fingerprint == fingerprint, "an existing P-256 certificate must be kept");
+    assert!(leaf.has_p256_key() && old.fingerprint() == fingerprint, "an existing P-256 certificate must be kept");
     // It is served with the new key exchange.
     assert_eq!(panel_handshake(&old, crate::gohttp::testclient::insecure_client_config(&[b"h2"])).unwrap().0, rustls::NamedGroup::secp384r1);
     // As a configured certificate it is noted; a P-384 one is not.
@@ -229,7 +229,7 @@ fn old_p256_self_signed_certificate_is_kept_until_regenerated() {
     assert_eq!(p256_chain_note(&renewed), None);
     assert_eq!(renewed.leaf.public_key_name(), "ECDSA P-384");
     let new = setup_panel_tls(Some(&tls_on()), &base(&dir)).unwrap();
-    assert!(new.fingerprint != old.fingerprint && new.fingerprint == panel_certificate_fingerprint(&renewed.chain[0]));
+    assert!(new.fingerprint() != old.fingerprint() && new.fingerprint() == panel_certificate_fingerprint(&renewed.chain[0]));
 }
 
 /// Go's crypto/tls (1.24 or later) against the panel: the Go program of
@@ -304,7 +304,7 @@ fn riir_panel_tls_kx_interop() {
     assert_eq!(seen.trim(), "X25519MLKEM768", "the group the Go server saw");
     assert_eq!(tls.conn.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
     let served = tls.conn.peer_certificates().unwrap()[0].to_vec();
-    assert_eq!(panel_certificate_fingerprint(&served), panel.fingerprint, "Go did not serve the panel's P-384 certificate");
+    assert_eq!(panel_certificate_fingerprint(&served), panel.fingerprint(), "Go did not serve the panel's P-384 certificate");
     writeln!(tls, "rust client ok").unwrap();
     tls.flush().unwrap();
     assert_eq!(lines.next().unwrap().unwrap(), "server got rust client ok");

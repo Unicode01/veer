@@ -136,7 +136,7 @@ fn serve_api_listener_splits_protocols() {
     let tls = raw_tls_exchange(addr, &get_req("/api/x", addr, ""), false, &[b"http/1.1"]).unwrap();
     assert_eq!(tls.response.body_string(), "https GET");
     assert_eq!(tls.alpn.as_deref(), Some(&b"http/1.1"[..]));
-    assert_eq!(crate::api_tls::panel_certificate_fingerprint(&tls.peer_certificate), panel.fingerprint);
+    assert_eq!(crate::api_tls::panel_certificate_fingerprint(&tls.peer_certificate), panel.fingerprint());
 
     let resp = raw_exchange(addr, &get_req("/api/x", addr, ""), false).unwrap();
     assert_eq!(resp.body_string(), "http GET", "plain HTTP from this host: {resp:?}");
@@ -299,6 +299,100 @@ fn server_timeouts_follow_go() {
     late.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     (&late).write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     assert!(crate::gohttp::testclient::read_response(&mut BufReader::new(late), false).is_err(), "a late reply was sent");
+    server.close();
+}
+
+/// A handler that moves a large body: the timeouts bound each wait for the
+/// client, not the whole request, and a client that stops is let go.
+#[test]
+fn large_bodies_are_timed_by_their_waits() {
+    use std::io::{BufReader, Read, Write};
+    const SIZE: usize = 24 << 20;
+    let rt = runtime();
+    let _enter = rt.enter();
+    let dir = TempDir::new();
+    let panel = Arc::new(setup_panel_tls(Some(&Config { web_tls_setting: Some(Box::new(true)), ..Default::default() }), &dir.0.to_string_lossy()).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let data: Vec<u8> = (0..SIZE).map(|i| (i / 7) as u8).collect();
+    let file = dir.0.join("large");
+    std::fs::write(&file, &data).unwrap();
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| match r.url.path.as_str() {
+        "/upload" => {
+            r.body.allow_slow();
+            match r.body.read_all() {
+                Ok(body) => w.write_str(&format!("read {}", body.len())),
+                Err(err) => {
+                    w.write_header(400);
+                    w.write_str(&err.to_string());
+                }
+            }
+        }
+        path => {
+            w.header().set("Content-Type", "application/octet-stream");
+            let promised = if path == "/short" { SIZE + 10 } else { SIZE };
+            w.send_file(std::fs::File::open(&file).unwrap(), promised as u64);
+        }
+    });
+    let timeout = Some(Duration::from_millis(700));
+    let params = ServerParams { read_timeout: timeout, write_timeout: timeout, ..Default::default() };
+    let server = serve_api_listener(listener, handler, Some(panel), None, params).unwrap();
+    // Plain HTTP is served to this machine itself.
+    let connect = |head: &str| {
+        let conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (&conn).write_all(format!("{head} HTTP/1.1\r\nHost: {addr}\r\n").as_bytes()).unwrap();
+        conn
+    };
+
+    // An upload twice as long as both timeouts, on a connection that goes on.
+    let conn = connect("POST /upload");
+    (&conn).write_all(b"Content-Length: 5\r\n\r\n").unwrap();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(300));
+        (&conn).write_all(b"x").unwrap();
+    }
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    assert_eq!(crate::gohttp::testclient::read_response(&mut reader, false).unwrap().body_string(), "read 5");
+    (&conn).write_all(b"HEAD /file HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let head = crate::gohttp::testclient::read_response(&mut reader, true).unwrap();
+    assert_eq!((head.status, head.header("Content-Length")), (200, SIZE.to_string()));
+    // One that stops.
+    let conn = connect("POST /upload");
+    (&conn).write_all(b"Content-Length: 5\r\n\r\nab").unwrap();
+    let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
+    assert_eq!((resp.status, resp.body_string().as_str()), (400, "i/o timeout"));
+
+    // A client slower than the write timeout gets the whole file.
+    let download = |path: &str, pause: &dyn Fn(usize)| {
+        let conn = connect(&format!("GET {path}"));
+        (&conn).write_all(b"Connection: close\r\n\r\n").unwrap();
+        let (mut got, mut buffer, mut reads) = (Vec::new(), vec![0u8; 4 << 20], 0);
+        while let Ok(n) = (&conn).read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buffer[..n]);
+            if got.len() >= (reads + 1) * (4 << 20) {
+                reads += 1;
+                pause(reads);
+            }
+        }
+        let body = got.windows(4).position(|window| window == b"\r\n\r\n").expect("head") + 4;
+        got.split_off(body)
+    };
+    let begin = Instant::now();
+    let got = download("/file", &|_| std::thread::sleep(Duration::from_millis(300)));
+    assert!(got == data && begin.elapsed() > Duration::from_millis(1400), "{} bytes after {:?}", got.len(), begin.elapsed());
+    // One that stops taking it is cut off.
+    let got = download("/file", &|reads| std::thread::sleep(Duration::from_millis(if reads == 1 { 2500 } else { 0 })));
+    assert!(got.len() < SIZE, "a stalled client was waited for");
+    // A file shorter than promised ends short; nothing is made up.
+    assert_eq!(download("/short", &|_| ()).len(), SIZE);
+
+    let (status, body, alpn) = rt.block_on(h2_get(addr, "/file")).unwrap();
+    assert!((status, alpn.as_str()) == (200, "h2") && body == data);
+    assert!(rt.block_on(h2_get(addr, "/short")).is_err());
     server.close();
 }
 

@@ -3,7 +3,8 @@
   if (!app) return;
 
   app.storageKeys = Object.assign({
-    activeTab: 'veer_active_tab'
+    activeTab: 'veer_active_tab',
+    startPage: 'veer_start_page'
   }, app.storageKeys || {});
   app.legacyStorageKeys = Object.assign({
     activeTab: 'forward_active_tab'
@@ -108,7 +109,21 @@
     storedActiveTab = localStorage.getItem(app.legacyStorageKeys.activeTab);
     if (storedActiveTab !== null) localStorage.setItem(app.storageKeys.activeTab, storedActiveTab);
   }
-  app.state.activeTab = app.state.activeTab || storedActiveTab || 'rules';
+  // The page a panel opened without one in its address shows: the last
+  // visited one, or the one chosen in Settings.
+  app.getStartPage = function getStartPage() {
+    const page = localStorage.getItem(app.storageKeys.startPage) || '';
+    return /^[a-z0-9_-]+$/.test(page) ? page : '';
+  };
+  app.setStartPage = function setStartPage(page) {
+    if (page) localStorage.setItem(app.storageKeys.startPage, page);
+    else localStorage.removeItem(app.storageKeys.startPage);
+  };
+  app.rememberTab = function rememberTab(tabId) {
+    localStorage.setItem(app.storageKeys.activeTab, tabId);
+    localStorage.setItem(app.legacyStorageKeys.activeTab, tabId);
+  };
+  app.state.activeTab = app.state.activeTab || app.getStartPage() || storedActiveTab || 'rules';
   if (app.state.activeTab === 'workers' || app.state.activeTab === 'rule-stats') {
     app.state.activeTab = 'diagnostics';
   }
@@ -758,7 +773,7 @@
     } else if (target === 'diagnostics') {
       appendDashboardLoader(tasks, 'loadWorkers');
       appendDashboardLoader(tasks, 'loadAllStats');
-    }
+    } else if (target === 'settings') appendDashboardLoader(tasks, 'loadSettings');
 
     return Promise.all(tasks);
   };
@@ -797,6 +812,7 @@
     if (opts.includePlugins) appendDashboardLoader(tasks, 'loadPlugins');
     if (opts.includeWorkers) appendDashboardLoader(tasks, 'loadWorkers');
     if (opts.includeStats) appendDashboardLoader(tasks, 'loadAllStats');
+    if (app.state.activeTab === 'settings') appendDashboardLoader(tasks, 'loadSettings');
     return Promise.all(tasks);
   };
 
@@ -1260,10 +1276,7 @@
 
     app.state.activeTab = tabId;
     app.updateOverviewVisibility(tabId);
-    if (opts.persist !== false) {
-      localStorage.setItem(app.storageKeys.activeTab, tabId);
-      localStorage.setItem(app.legacyStorageKeys.activeTab, tabId);
-    }
+    if (opts.persist !== false || opts.remember) app.rememberTab(tabId);
     if (opts.focus) nextTab.focus();
     app.closeDropdowns();
     if (!opts.skipLoad) app.handleTabLoad(tabId);

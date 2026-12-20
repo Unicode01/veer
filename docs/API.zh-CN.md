@@ -237,7 +237,7 @@ veer readonly                 # 查看状态
 ```
 
 - 默认关闭，关闭时面板和 API 与以前完全一样。状态保存在安装目录的 `read-only.json`（root 所有，0600），daemon 每秒至多读一次，改动 1 秒内生效，不用重启，重启和升级后保持。文件存在但无法使用（格式错误、不是 root 所有、其他用户可写）时按开启处理并写日志。
-- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）。未登录的请求照旧返回 `401`，不透露是否只读。
+- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）和 `POST /api/settings/backup/export`。未登录的请求照旧返回 `401`，不透露是否只读。
 - 已登录请求的 `/api/*` 响应都带 `X-Veer-Read-Only: 1` 或 `0`，`GET /api/auth/session` 带 `read_only`。面板据此在左下角显示“只读”标记，写操作的报错来自服务端。
 - 插件动作（`POST /api/plugins/<id>/actions/<action>`）：`runtime_query` 照常执行；manifest 里声明 `"read_only": "plugin"` 的 `runtime_apply` 动作照常转给插件，由插件根据 `ctx.request.read_only` 自己决定；其余动作返回 `423`。插件资源的增删改是宿主写操作，返回 `423`。插件页面通过 `VeerPluginHost.readOnly` 得知状态，见 [PLUGIN.md](PLUGIN.zh-CN.md#只读模式)。
 - 不受影响：本机 API socket 上的 `veer` 命令，daemon 和插件自己的运行（重连、续租、定时任务等）。
@@ -280,6 +280,25 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /readyz`
 - `GET /metrics`（需要 Bearer Token）
 - `GET /debug/pprof/`（需要 Bearer Token）
+
+### 设置
+
+- `GET /api/settings/system`
+- `GET /api/settings/certificate`
+- `GET /api/settings/certificate/download`
+- `POST /api/settings/certificate/check`
+- `POST /api/settings/certificate/upload`
+- `POST /api/settings/certificate/self-signed`
+- `GET /api/settings/backup`
+- `POST /api/settings/backup/export`（带 `include_secrets` 时需要插件管理员）
+- `GET /api/settings/backup/download/{id}`
+- `POST /api/settings/backup/upload?name=`（插件管理员）
+- `DELETE /api/settings/backup/upload`
+- `POST /api/settings/backup/restore`（插件管理员）
+- `DELETE /api/settings/backup/restore`（插件管理员）
+- `POST /api/settings/backup/saved/{name}/download`（插件管理员）
+- `POST /api/settings/backup/saved/{name}/open`（插件管理员）
+- `DELETE /api/settings/backup/saved/{name}`（插件管理员）
 
 ### 基础发现
 
@@ -2180,6 +2199,67 @@ perf report
 `GET /api/devices/settings` 返回 `{"auto_cleanup_days": 30}`；`PUT /api/devices/settings` 的请求体同样，字段必填，0 到 3650 的整数，返回保存后的值。
 
 daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多天的终端的记录，条件同 11.5。默认 30 天，0 为关闭。只读模式不影响自动清理。见 [DEVICES.md](DEVICES.zh-CN.md) 第 9 节。
+
+## 12. 设置
+
+WebUI“设置”页使用的接口。拒绝时返回 `error` 文本，原因明确时还有 `code`。“插件管理员”表示请求还需要 `X-Veer-Plugin-Admin`，缺少时返回 `403`。
+
+### 12.1 版本与主机
+
+`GET /api/settings/system` 返回版本、`release`（是否为打过标签的正式版）、提交、平台、版本类型（完整版为空）、主机名和内核、[内核扩展](KERNEL.zh-CN.md)的状态（`kernel_helper`）、上次升级保留的程序（`rollback`：`present`、`bytes`、`saved_at`）、`install_dir`、`service_manager`（`systemd`、`openrc` 或空）以及 `administrator`（`configured`、`authorized`）。
+
+### 12.2 面板证书
+
+`GET /api/settings/certificate`
+
+```json
+{
+  "enabled": true,
+  "origin": "generated",
+  "path": "/opt/veer/tls/panel.crt",
+  "certificate": {
+    "sha256": "AB:CD:...",
+    "common_name": "router",
+    "self_signed": true,
+    "dns_names": ["localhost", "router"],
+    "ip_addresses": ["127.0.0.1", "192.0.2.10"],
+    "not_before": "2026-12-06T08:00:00Z",
+    "not_after": "2036-12-03T08:00:00Z",
+    "key_type": "ECDSA P-384",
+    "chain_length": 1,
+    "warnings": []
+  }
+}
+```
+
+- `web_tls` 关闭时只有 `"enabled": false`，更改操作返回 `409`，`code` 为 `tls_off`。
+- `origin`：`generated`（Veer 生成）、`uploaded`（经本接口上传）或 `files`（配置里指定的文件）。
+- `warnings`：`expired`、`not_yet_valid`、`expires_soon`（30 天内）、`p256_key`、`p256_issuer`、`chain_order`。
+- `GET .../download` 以 PEM 格式的 `.crt` 文件返回证书，不含私钥。
+- `POST .../check` 和 `POST .../upload` 接受 `{"certificate": "<PEM 证书链>", "private_key": "<PEM>"}`，各不超过 256 KiB。`check` 不做任何更改，另外返回 `covers_host`（证书是否包含本次请求的 `host`）和 `current`（是否就是正在使用的证书）。无法使用时返回 `422` 和 `code`：`certificate_pem`、`key_pem`、`key_encrypted`、`key_unsupported`、`key_mismatch`、`switched`、`expired`、`not_yet_valid`、`not_for_servers`、`no_names`、`too_large` 或 `invalid`。
+- `POST .../self-signed` 改回自签证书；带 `{"renew": true}` 时重新生成，指纹随之改变。
+- 更改从下一个连接起生效，不用重启。
+
+### 12.3 备份
+
+`POST /api/settings/backup/export`，内容为 `{"include_secrets": false}`，生成一份备份（见[备份与恢复](README.zh-CN.md#备份与恢复)），返回 `id`、`name`、`bytes`、`sha256`、`includes_secrets` 和下载地址 `url`。文件在 10 分钟后或生成下一份时删除。只读模式下也可以导出。
+
+```bash
+curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
+  -H "Authorization: Bearer your-token-here" \
+  -H "Content-Type: application/json" \
+  -d '{"include_secrets": false}'
+```
+
+### 12.4 恢复
+
+1. `POST /api/settings/backup/upload?name=<文件名>`，请求体为文件本身（`application/gzip`）。服务端解包并核对每个摘要，返回的 `candidate` 包含：来源和生成时间、现在与备份里的数量 `counts`、与已安装插件的对比 `plugins`、`panel_access`（能否一并恢复面板自身的设置）和 `warnings`（`newer_version`、`other_host`、`lost_secrets`、`config`）。此时还没有任何改动。它保留 30 分钟，对同一路径 `DELETE` 可提前丢弃。
+2. `POST /api/settings/backup/restore`，内容为 `{"id": "<candidate 的 id>", "panel_access": false}`：保存当前状态，让恢复在下次启动时生效，并重启服务。返回 `id`、`safety_backup` 和 `restarting`；没有服务管理器会重新拉起 Veer 时 `restarting` 为 `false`，需要自行重启。
+3. 轮询 `GET /readyz`，再轮询 `GET /api/settings/backup`，直到 `last_restore.id` 等于该 id。`last_restore.outcome` 为 `applied`、`failed`（没有任何改动）或 `rolled_back`（Veer 没能启动，已换回原来的状态）。
+
+`GET /api/settings/backup` 还有 `pending`（有恢复在等待，`DELETE /api/settings/backup/restore` 可取消）、`saved`（此前各次恢复前保存的状态）和 `upload_max_bytes`。`POST /api/settings/backup/saved/{name}/open` 把某个保存的状态作为 candidate，`.../download` 像导出一样返回 `url`，`DELETE` 删除它。
+
+错误代码：`busy`、`restarting`、`pending`、`no_candidate`、`other_candidate`（其间有人上传了另一份）、`invalid_backup`、`too_large`、`upload_failed`。
 
 ## 对接建议
 

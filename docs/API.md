@@ -237,7 +237,7 @@ veer readonly                 # show the state
 ```
 
 - Off by default, and the panel and the API then work exactly as before. The state is stored in `read-only.json` in the install directory (owned by root, 0600). The daemon reads it at most once per second, so a change takes effect within 1 second without a restart and survives restarts and upgrades. A file that exists but cannot be used (wrong format, not owned by root, writable for other users) counts as on and is logged.
-- While it is on, `GET`/`HEAD`/`OPTIONS` of signed-in requests work as usual; other methods return `423`: `{"error":"Veer is in read-only mode: ...","code":"read_only"}`. Exceptions: `POST /api/auth/login`, `POST /api/auth/logout` and `POST /api/rules/validate` (checks only, writes nothing). Requests that are not signed in still get `401`, which does not reveal whether the mode is on.
+- While it is on, `GET`/`HEAD`/`OPTIONS` of signed-in requests work as usual; other methods return `423`: `{"error":"Veer is in read-only mode: ...","code":"read_only"}`. Exceptions: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/rules/validate` (checks only, writes nothing) and `POST /api/settings/backup/export`. Requests that are not signed in still get `401`, which does not reveal whether the mode is on.
 - `/api/*` responses to signed-in requests carry `X-Veer-Read-Only: 1` or `0`, and `GET /api/auth/session` has `read_only`. The panel uses this to show a read-only mark at the bottom left; the errors of write operations come from the server.
 - Plugin actions (`POST /api/plugins/<id>/actions/<action>`): `runtime_query` runs as usual; a `runtime_apply` action with `"read_only": "plugin"` in the manifest is passed to the plugin, which decides by `ctx.request.read_only`; other actions return `423`. Creating, changing and deleting plugin resources are writes of the host and return `423`. Plugin pages learn the state through `VeerPluginHost.readOnly`, see [PLUGIN.md](PLUGIN.md#read-only-mode).
 - Not affected: `veer` commands on the local API socket, and the daemon's and the plugins' own work (reconnecting, renewing leases, scheduled tasks and so on).
@@ -280,6 +280,25 @@ veer api POST /api/rules/toggle?id=3             # any route
 - `GET /readyz`
 - `GET /metrics` (needs a Bearer token)
 - `GET /debug/pprof/` (needs a Bearer token)
+
+### Settings
+
+- `GET /api/settings/system`
+- `GET /api/settings/certificate`
+- `GET /api/settings/certificate/download`
+- `POST /api/settings/certificate/check`
+- `POST /api/settings/certificate/upload`
+- `POST /api/settings/certificate/self-signed`
+- `GET /api/settings/backup`
+- `POST /api/settings/backup/export` (with `include_secrets`: plugin administrator)
+- `GET /api/settings/backup/download/{id}`
+- `POST /api/settings/backup/upload?name=` (plugin administrator)
+- `DELETE /api/settings/backup/upload`
+- `POST /api/settings/backup/restore` (plugin administrator)
+- `DELETE /api/settings/backup/restore` (plugin administrator)
+- `POST /api/settings/backup/saved/{name}/download` (plugin administrator)
+- `POST /api/settings/backup/saved/{name}/open` (plugin administrator)
+- `DELETE /api/settings/backup/saved/{name}` (plugin administrator)
 
 ### Discovery
 
@@ -2180,6 +2199,67 @@ The body can be left out, or be `{"offline_days": 7}` (0 to 3650). Deletes all d
 `GET /api/devices/settings` returns `{"auto_cleanup_days": 30}`; the body of `PUT /api/devices/settings` is the same, with the field required, an integer from 0 to 3650, and the response is the stored value.
 
 Every hour (the first time 10 minutes after it starts) the daemon deletes the records of devices that have been offline for more than that many days, under the conditions of 11.5. The default is 30 days, and 0 turns it off. Read-only mode does not affect the automatic cleanup. See section 9 of [DEVICES.md](DEVICES.md).
+
+## 12. Settings
+
+What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. "Plugin administrator" means the request also needs `X-Veer-Plugin-Admin`; without it the answer is `403`.
+
+### 12.1 Version and host
+
+`GET /api/settings/system` returns the version, `release` (whether it is a tagged release), the commit, the platform, the edition (empty for the full one), the host name and kernel, the state of the [kernel extension](KERNEL.md) (`kernel_helper`), the binary kept by the last upgrade (`rollback`: `present`, `bytes`, `saved_at`), `install_dir`, `service_manager` (`systemd`, `openrc` or empty) and `administrator` (`configured`, `authorized`).
+
+### 12.2 Certificate of the panel
+
+`GET /api/settings/certificate`
+
+```json
+{
+  "enabled": true,
+  "origin": "generated",
+  "path": "/opt/veer/tls/panel.crt",
+  "certificate": {
+    "sha256": "AB:CD:...",
+    "common_name": "router",
+    "self_signed": true,
+    "dns_names": ["localhost", "router"],
+    "ip_addresses": ["127.0.0.1", "192.0.2.10"],
+    "not_before": "2026-12-06T08:00:00Z",
+    "not_after": "2036-12-03T08:00:00Z",
+    "key_type": "ECDSA P-384",
+    "chain_length": 1,
+    "warnings": []
+  }
+}
+```
+
+- With `web_tls` off there is only `"enabled": false`, and changes return `409` with `code: tls_off`.
+- `origin`: `generated` (made by Veer), `uploaded` (through this API) or `files` (the files named in the configuration).
+- `warnings`: `expired`, `not_yet_valid`, `expires_soon` (30 days), `p256_key`, `p256_issuer`, `chain_order`.
+- `GET .../download` returns the certificate without its key as a `.crt` file in PEM.
+- `POST .../check` and `POST .../upload` take `{"certificate": "<PEM chain>", "private_key": "<PEM>"}`, at most 256 KiB each. `check` changes nothing and also returns `covers_host` (whether the certificate covers the `host` of this request) and `current` (whether it is the one in use). A pair that cannot be used returns `422` with a `code`: `certificate_pem`, `key_pem`, `key_encrypted`, `key_unsupported`, `key_mismatch`, `switched`, `expired`, `not_yet_valid`, `not_for_servers`, `no_names`, `too_large` or `invalid`.
+- `POST .../self-signed` goes back to the self-signed certificate; with `{"renew": true}` it is made again, with a new fingerprint.
+- Changes are used from the next connection on, without a restart.
+
+### 12.3 Back up
+
+`POST /api/settings/backup/export` with `{"include_secrets": false}` makes a backup (see [Backup and restore](README.md#backup-and-restore)) and returns `id`, `name`, `bytes`, `sha256`, `includes_secrets` and the `url` to download it from. The file is deleted after 10 minutes, and when another one is made. Exporting works in read-only mode too.
+
+```bash
+curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
+  -H "Authorization: Bearer your-token-here" \
+  -H "Content-Type: application/json" \
+  -d '{"include_secrets": false}'
+```
+
+### 12.4 Restore
+
+1. `POST /api/settings/backup/upload?name=<file name>` with the file as the body (`application/gzip`). It is unpacked, every digest is checked, and the answer has a `candidate`: where and when it was made, `counts` now and in the backup, the `plugins` compared with those installed, `panel_access` (whether the panel's own settings can come along) and `warnings` (`newer_version`, `other_host`, `lost_secrets`, `config`). Nothing is changed yet. It is kept for 30 minutes; `DELETE` on the same path drops it.
+2. `POST /api/settings/backup/restore` with `{"id": "<candidate id>", "panel_access": false}` saves the present state, makes the restore wait for the next start and restarts the service. It returns `id`, `safety_backup` and `restarting`; `restarting` is `false` when no service manager would start Veer again, and then you have to restart it.
+3. Poll `GET /readyz`, then `GET /api/settings/backup` until `last_restore.id` is that id. `last_restore.outcome` is `applied`, `failed` (nothing was changed) or `rolled_back` (Veer did not come up, and the previous state is back).
+
+`GET /api/settings/backup` also has `pending` (a restore waits; `DELETE /api/settings/backup/restore` cancels it), `saved` (the states saved before earlier restores) and `upload_max_bytes`. `POST /api/settings/backup/saved/{name}/open` makes a saved state the candidate, `.../download` returns a `url` like an export, and `DELETE` deletes it.
+
+Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someone uploaded another one meanwhile), `invalid_backup`, `too_large`, `upload_failed`.
 
 ## Advice for integrations
 

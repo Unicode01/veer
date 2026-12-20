@@ -99,12 +99,10 @@ pub fn serve_api_listener(
         None => ServerConfig { params, plain_handler: handler, tls: None },
         Some(panel) => {
             let guard = new_api_plain_http_guard(Arc::clone(&handler), Some(Arc::clone(panel)), panel_relay);
-            let before_handshake = panel.source.as_ref().map(|source| {
-                let source = Arc::clone(source);
-                Arc::new(move || {
-                    let _ = source.get();
-                }) as Arc<dyn Fn() + Send + Sync>
-            });
+            let before_handshake = {
+                let panel = Arc::clone(panel);
+                Some(Arc::new(move || panel.refresh()) as Arc<dyn Fn() + Send + Sync>)
+            };
             ServerConfig {
                 params,
                 plain_handler: guard,

@@ -291,7 +291,13 @@ pub enum ApiRequestClass {
 }
 
 /// POST routes that change nothing.
-const READ_ONLY_POSTS: &[&str] = &[crate::web_auth_api::WEB_AUTH_LOGIN_PATH, crate::web_auth_api::WEB_AUTH_LOGOUT_PATH, "/api/rules/validate"];
+const READ_ONLY_POSTS: &[&str] = &[
+    crate::web_auth_api::WEB_AUTH_LOGIN_PATH,
+    crate::web_auth_api::WEB_AUTH_LOGOUT_PATH,
+    "/api/rules/validate",
+    // Makes a file for the one who asks, and changes nothing else.
+    "/api/settings/backup/export",
+];
 
 /// GET routes that change something. Every GET route has been checked;
 /// list one here if a GET ever writes (api_read_only tests list every

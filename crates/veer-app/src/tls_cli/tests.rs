@@ -33,7 +33,7 @@ fn tls_cli_fingerprint_and_regenerate() {
     assert!(result.is_ok() && got == created, "fingerprint = {got:?} {result:?}, want {created:?}");
     let cfg = Config { web_tls_setting: Some(Box::new(true)), ..Default::default() };
     let panel = crate::api_tls::setup_panel_tls(Some(&cfg), &dir.0.to_string_lossy());
-    assert!(panel.as_ref().is_ok_and(|p| p.fingerprint == created), "panel serves {panel:?}, want the regenerated {created:?}");
+    assert!(panel.as_ref().is_ok_and(|p| p.fingerprint() == created), "panel serves {panel:?}, want the regenerated {created:?}");
     let (out, _, result) = run(&dir, &["tls", "fingerprint", "--json"]);
     let mut report = TlsFingerprintReport::default();
     let decoded = json::unmarshal(out.as_bytes(), &mut report);

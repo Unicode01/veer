@@ -25,7 +25,7 @@ fn journal_validation_rejects_foreign_targets() {
 #[test]
 fn manifest_validation_follows_go() {
     let file = |path: &str| crate::model::PluginStateBackupFile { path: path.into(), sha256: "0".repeat(64), bytes: 1 };
-    let manifest = |files: Vec<crate::model::PluginStateBackupFile>| PluginStateBackupManifest { format_version: 1, created_at: "2026-01-01T00:00:00Z".into(), runtime_version: "1.0.0".into(), files: files.into() };
+    let manifest = |files: Vec<crate::model::PluginStateBackupFile>| PluginStateBackupManifest { format_version: 1, created_at: "2026-01-01T00:00:00Z".into(), runtime_version: "1.0.0".into(), files: files.into(), host: None };
     assert_eq!(validate_plugin_state_backup_manifest(&manifest(vec![file("database/forward.db"), file("plugins/a/b")])).unwrap().len(), 2);
     let cases = [
         (vec![file("plugins/a")], "backup manifest does not contain database/forward.db"),

@@ -84,7 +84,7 @@ Before an upgrade `deploy.sh` checks the installed plugins with the new binary (
 
 For devices short of space or memory you can compile a trimmed veer yourself: without the panel, the plugin host, SQLite, userspace forwarding or sites, and with the plugins you need linked straight into the main program. See [Editions](EDITIONS.md).
 
-The deployment links `/opt/veer/veer` to `/usr/local/bin/veer` by default, so you can then run `veer help`, `veer version`, `veer kfuncs status`, `veer tls fingerprint`, `veer config check` and `veer plugin ...` directly. An existing regular file of that name is not overwritten, only warned about. `VEER_LINK_CLI=0` creates no link and removes the one made earlier for this installation; `VEER_CLI_LINK_DIR` selects another directory by absolute path. On RHEL-like systems sudo's `secure_path` does not contain `/usr/local/bin` by default; run the command in a root shell or write the full path. When there is no `forward.db` in the current directory, `plugin backup/restore` uses the database of the installation directory the executable is in and the `plugins_dir` of its configuration. An unknown subcommand ends with an error and never starts a second daemon by accident.
+The deployment links `/opt/veer/veer` to `/usr/local/bin/veer` by default, so you can then run `veer help`, `veer version`, `veer kfuncs status`, `veer tls fingerprint`, `veer config check`, `veer backup create` and `veer plugin ...` directly. An existing regular file of that name is not overwritten, only warned about. `VEER_LINK_CLI=0` creates no link and removes the one made earlier for this installation; `VEER_CLI_LINK_DIR` selects another directory by absolute path. On RHEL-like systems sudo's `secure_path` does not contain `/usr/local/bin` by default; run the command in a root shell or write the full path. When there is no `forward.db` in the current directory, `plugin backup/restore` uses the database of the installation directory the executable is in and the `plugins_dir` of its configuration. An unknown subcommand ends with an error and never starts a second daemon by accident.
 
 After the deployment the default address is:
 
@@ -123,6 +123,7 @@ Core features:
 - Managed networks: create a bridge or manage an existing bridge, with IPv4 DHCP, reservations and automatic egress NAT
 - IPv6 assignment: hand out a `/128` or `/64` to an interface
 - Diagnostics page: kernel runtime, worker state, and statistics of rules, sites, ranges and egress NAT (including the exits of plugins)
+- Settings page: full backups and restores, the certificate of the panel, the version with its maintenance commands, and the page the panel opens on
 
 Around them:
 
@@ -299,6 +300,8 @@ The TLS key exchange of the management interface offers only X25519MLKEM768 (a h
 
 For your own certificate (issued through ACME, for example) set `web_tls_cert_file` and `web_tls_key_file`. After the files change, the new certificate is used within about 30 seconds without a restart. When the chain contains an ECDSA P-256 key, the log says so at start and when the certificate changes: if the issuing CA uses a P-256 key, Chrome will block it from 2027-03-15, so use a CA with a P-384 or RSA key (Let's Encrypt's ECDSA intermediates, for example, are P-384). `veer tls regenerate` is only for self-signed certificates and needs a restart of the service afterwards.
 
+The Settings page of the WebUI shows the certificate in use (fingerprint, names, issuer, expiry), downloads it without its key, makes the self-signed certificate again and takes a certificate and key of your own as PEM. An uploaded pair is checked first: the key must belong to the certificate, which must be valid now and meant for servers. It is stored in `tls/` and entered as `web_tls_cert_file` and `web_tls_key_file`. Changes made there are used by new connections at once, without a restart.
+
 ## Web sign-in
 
 The WebUI has two ways to sign in, chosen by `web_auth_realms`:
@@ -349,6 +352,24 @@ After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, an
 **Command line on the host:** the daemon offers `api.sock` in the installation directory, for root only. `veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`, `veer plugin list|enable|disable|action|logs|records`, `veer show ...`, `veer flows evict` and the general `veer api [METHOD] PATH` all work through it and can do most of what the panel can. See [API.md](API.md#local-api-socket-and-command-line).
 
 **Rate limits and logs:** failed web sign-ins and wrong Bearer tokens share one limit per client (10 per minute; per address for IPv4, per /64 prefix for IPv6), counted before the check, so concurrent requests cannot get around it. Successes, failures and sign-outs are logged in a format fail2ban can match (`auth: login failed client=<address> ...`); the log contains no passwords, and spaces, quotes and similar characters in user names are replaced. An example filter is in [API.md](API.md#logs).
+
+## Backup and restore
+
+The Settings page of the WebUI and the `veer backup` command save the whole configuration of a host in one file and put it back, on this host or on another. Both make the same file.
+
+```bash
+veer backup create                        # veer-backup-<host>-<time>.tar.gz in the current directory
+veer backup create --include-secrets      # with tokens, plugin passwords and the panel's certificates
+veer backup restore backup.tar.gz         # checks the file; applied when the service starts next
+veer backup status                        # whether a restore waits, and how the last one ended
+veer backup cancel                        # drops a waiting restore
+```
+
+- **What is in it:** `config.json`, a consistent copy of the database (taken while the daemon runs) and the files and state of the plugins. Plugin packages, the binary and the list of trusted publishers are not in it: restoring never installs code. Reinstall missing plugins afterwards; their data is there already.
+- **Keys are opt-in:** by default the tokens are cut out of `config.json`, the panel's certificates and the key of the plugin secrets stay out, and passwords saved by plugins are unreadable on another host. With `--include-secrets` (the checkbox in the panel, which then asks for the plugin administrator token) a restore on a new host needs nothing typed in again. Keep such a file like a password.
+- **Nothing is replaced while Veer runs.** The panel first shows what a backup would change (rules, networks, plugins and versions, warnings such as another host or a newer version) and asks for confirmation. Then it saves the present state in `backups/` of the installation directory (the last three are kept, with keys, and can be downloaded or restored from the same page), checks and unpacks the backup, and restarts the service; the new state is put in place before the database is opened. If Veer does not come up with it twice in a row, the previous state is put back by itself. A restore is a cold restart, so established connections are interrupted.
+- **What stays as it is on this host:** the address, port, sign-in, tokens and certificate of the panel, unless you choose to restore them too (`--panel-access`), the plugin directory and the installation policy of plugins, the logs and the audit log.
+- A backup is read only by builds with the same kind of store: SQLite, or the file store of the [embedded edition](EDITIONS.md).
 
 ## Dataplane
 
@@ -498,7 +519,7 @@ Hot updates and abnormal exits:
 - When the layout of a kept map changes, the hot update falls back to a cold start; `veer hot-restart check` tells you before deploying, see [KERNEL.md](KERNEL.md#hot-update-preflight)
 - During the handover the old process's tail-call chains stay pinned, so full NAT, egress NAT and plugin stages keep working until the new process takes over; on Linux 5.7+ the new process replaces the XDP plugin dispatcher atomically
 - If the new version fails to start, to restart or to pass the `/readyz` check, an existing installation automatically rolls back the binary, the configuration, the service definition and the bundled plugins replaced by this deployment
-- The automatic rollback does not restore the SQLite database or any state made by external plugins. If the service was not running before the deployment, only the files are rolled back and the old version is not started
+- The automatic rollback does not restore the SQLite database or any state made by external plugins; make a [backup](#backup-and-restore) before an upgrade if you may want those back. If the service was not running before the deployment, only the files are rolled back and the old version is not started
 - All this aims at keeping connections wherever possible; it is not a promise of zero interruption
 - When the process is ended by `kill -9`, an OOM kill or a crash, the kernel attachments may remain for a short time
 - The next start tries to recognize and clean up orphaned attachments

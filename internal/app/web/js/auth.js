@@ -119,6 +119,7 @@
     if (typeof app.renderReadOnly === 'function') app.renderReadOnly();
     // The devices page turns its actions off (docs/DEVICES.md 8.3).
     if (app.state.activeTab === 'devices' && typeof app.renderDevicesTable === 'function') app.renderDevicesTable();
+    if (typeof app.renderSettings === 'function') app.renderSettings();
     if (typeof app.syncPluginTheme === 'function') app.syncPluginTheme();
   };
 

@@ -36,6 +36,7 @@ pub mod plugin_secrets;
 pub mod ranges;
 pub mod reservations;
 pub mod rules;
+pub mod settings;
 #[cfg(feature = "sites")]
 pub mod sites;
 pub mod stats;
@@ -62,6 +63,7 @@ use crate::gohttp::mux::ServeMux;
 use crate::gohttp::server::ServerParams;
 use crate::gohttp::{self, BoxHandler, Handler, Request, ResponseWriter};
 use crate::gosync::Mutex;
+use crate::host_settings::{ApiHost, HostSettings};
 use crate::management_token::management_token_matches;
 use crate::model::Config;
 use crate::procmgr::ProcessManager;
@@ -239,13 +241,11 @@ fn prune_expired_locked(entries: &mut HashMap<String, ApiAuthFailureEntry>, now:
 /// Go `startAPI`: the session key, the web login, the listener and the
 /// servers. Call it on the daemon's tokio runtime from a blocking context
 /// (it reads and may create files, and reads the host's addresses).
-pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>) -> Result<ApiServer> {
-    start_api_in(cfg, db, pm, ".")
-}
-
-/// [`start_api`] with its state (tls/, auth/) under `base_dir` instead of
-/// the working directory (Go's tests chdir instead).
-pub fn start_api_in(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, base_dir: &str) -> Result<ApiServer> {
+///
+/// Its state (tls/, auth/) is under `host.base_dir`, the daemon's working
+/// directory.
+pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, host: ApiHost) -> Result<ApiServer> {
+    let base_dir = &host.base_dir.clone();
     let addr = api_listen_addr(Some(&cfg));
     let mut panel = None;
     if cfg.web_tls_enabled() {
@@ -266,14 +266,16 @@ pub fn start_api_in(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMana
     let read_only = pm.as_ref().and_then(|pm| pm.read_only_mode()).unwrap_or_else(|| crate::api_read_only::ReadOnlyMode::in_dir(base_dir));
     // Logs the mode at startup when it is on.
     let _ = read_only.status();
-    let handlers = build_api_handlers(Arc::clone(&cfg), db, pm, auth, Some(read_only));
+    let settings = Arc::new(HostSettings::new(Arc::clone(&cfg), db.clone(), host, panel.clone())?);
+    settings.remove_leftovers();
+    let handlers = build_api_handlers(Arc::clone(&cfg), db, pm, auth, Some(read_only), Some(settings));
     let listener = listen_tcp(&addr)?;
     let server = serve_api_listener(listener, handlers.tcp, panel.clone(), panel_relay, api_server_params())?;
     let server = server.with_local(start_local_api_logged(base_dir, handlers.local));
     match &panel {
         Some(panel) => veer_gocompat::log::printf!(
             "web server listening on {addr} over HTTPS (certificate sha256 {}); plain HTTP only from this host",
-            panel.fingerprint
+            panel.fingerprint()
         ),
         None => veer_gocompat::log::printf!("web server listening on {addr}"),
     }
@@ -341,6 +343,8 @@ pub struct ApiDeps {
     pub cfg: Arc<Config>,
     pub db: Option<Db>,
     pub pm: Option<Arc<ProcessManager>>,
+    /// The installation, for the Settings page; None without a daemon.
+    pub settings: Option<Arc<HostSettings>>,
 }
 
 fn method_not_allowed(w: &mut ResponseWriter) {
@@ -351,7 +355,7 @@ fn method_not_allowed(w: &mut ResponseWriter) {
 /// securityHeadersMiddleware -> webAuth.middleware ->
 /// pluginInstallationPolicyMiddleware -> ServeMux.
 pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>) -> BoxHandler {
-    build_api_handlers(cfg, db, pm, auth, None).tcp
+    build_api_handlers(cfg, db, pm, auth, None, None).tcp
 }
 
 /// The two ways into one route table (not in Go).
@@ -367,8 +371,15 @@ pub struct ApiHandlers {
 }
 
 /// The route table and its two chains.
-pub fn build_api_handlers(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: Arc<WebAuth>, read_only: Option<Arc<crate::api_read_only::ReadOnlyMode>>) -> ApiHandlers {
-    let mux = build_api_mux(Arc::clone(&cfg), db, pm, &auth);
+pub fn build_api_handlers(
+    cfg: Arc<Config>,
+    db: Option<Db>,
+    pm: Option<Arc<ProcessManager>>,
+    auth: Arc<WebAuth>,
+    read_only: Option<Arc<crate::api_read_only::ReadOnlyMode>>,
+    settings: Option<Arc<HostSettings>>,
+) -> ApiHandlers {
+    let mux = build_api_mux(ApiDeps { cfg: Arc::clone(&cfg), db, pm, settings }, &auth);
     let routes: BoxHandler = Arc::new(mux);
     // Without a plugin host the routes themselves refuse.
     let policy = if edition::PLUGIN_HOST { plugin_installation_policy_middleware(&cfg, Arc::clone(&routes)) } else { Arc::clone(&routes) };
@@ -410,12 +421,12 @@ fn refuse_routes(mux: &mut ServeMux, cfg: &Arc<Config>, patterns: &[&str], missi
 }
 
 /// The routes of [`build_api_handlers`].
-pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, auth: &Arc<WebAuth>) -> ServeMux {
+pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
     use managed_networks as mn;
     use plugin_packages as pkg;
     use plugin_repositories as repo;
     use reservations as res;
-    let d = ApiDeps { cfg: Arc::clone(&cfg), db, pm };
+    let cfg = Arc::clone(&d.cfg);
     let mut mux = ServeMux::new();
     auth.register(&mut mux);
 
@@ -445,6 +456,7 @@ pub fn build_api_mux(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessMan
         let deps = d.clone();
         mux.handle(pattern, plugin_admin_middleware(&d.cfg, Arc::new(move |w: &mut ResponseWriter, r: &mut Request| f(w, r, &deps))));
     };
+    auth_route(&mut mux, settings::SETTINGS_PREFIX, &d, settings::handle_settings);
     auth_route(&mut mux, "/metrics", &d, |w, r, d| plugin_metrics::handle_plugin_prometheus_metrics(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     register_pprof_handlers(&mut mux, &cfg);
 

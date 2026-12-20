@@ -4921,6 +4921,38 @@ veer_gocompat::go_json_struct! {
         pub created_at: String => "created_at",
         pub runtime_version: String => "runtime_version",
         pub files: GoSlice<PluginStateBackupFile> => "files",
+        /// Set in a full backup (host_backup.rs, format 2).
+        pub host: Option<Box<HostBackupInfo>> => "host" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// What a full backup says about the Veer it came from.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostBackupInfo ["app.hostBackupInfo"] {
+        pub veer_version: String => "veer_version",
+        pub revision: String => "revision" [omitempty],
+        pub hostname: String => "hostname" [omitempty],
+        pub platform: String => "platform" [omitempty],
+        pub edition: String => "edition" [omitempty],
+        /// The database engine: `sqlite` or `file`.
+        pub store: String => "store",
+        /// The archive holds the management tokens, the plugin secrets' key
+        /// and the panel's certificates.
+        pub includes_secrets: bool => "includes_secrets",
+        pub plugins: GoSlice<HostBackupPlugin> => "plugins" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A plugin installed when a full backup was made. The backup holds its
+    /// data, not its package.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostBackupPlugin ["app.hostBackupPlugin"] {
+        pub id: String => "id",
+        pub name: String => "name",
+        pub version: String => "version",
+        pub enabled: bool => "enabled",
     }
 }
 
@@ -5004,6 +5036,29 @@ veer_gocompat::go_json_struct! {
         pub phase: String => "phase",
         pub last_error: String => "last_error" [omitempty],
         pub items: GoSlice<PluginStateRestoreItem> => "items",
+        /// Set in the restore of a full backup (host_restore.rs, format 2).
+        pub host: Option<Box<HostRestoreJournal>> => "host" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The restore of a full backup: what it has beyond the plugin state.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostRestoreJournal ["app.hostRestoreJournal"] {
+        pub config_path: String => "config_path",
+        /// The panel's certificate directory, when it is restored too.
+        pub tls_dir: String => "tls_dir" [omitempty],
+        /// Starts of the daemon with the restored state that did not get as
+        /// far as serving.
+        pub attempts: i64 => "attempts" [omitempty] as "int",
+        /// The tables that describe this host were taken over from its own
+        /// database.
+        pub carried: bool => "carried" [omitempty],
+        /// For the record of the outcome.
+        pub backup_created_at: String => "backup_created_at" [omitempty],
+        pub backup_hostname: String => "backup_hostname" [omitempty],
+        pub backup_version: String => "backup_version" [omitempty],
+        pub safety_backup: String => "safety_backup" [omitempty],
     }
 }
 

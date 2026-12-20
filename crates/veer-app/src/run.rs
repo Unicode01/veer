@@ -267,6 +267,11 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
+    let (handled, result) = crate::backup_cli::run_backup_cli(rest, stamp, &mut stdout, &mut stderr);
+    if handled {
+        exit_on_veer_cli_error(&rest[0], result);
+        return;
+    }
     let (handled, result) = crate::api_cli::run_api_cli(rest, &mut stdout, &mut stderr);
     if handled {
         exit_on_veer_cli_error(&rest[0], result);
@@ -332,7 +337,7 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         run(worker_index, &sock_path);
         return;
     }
-    run_daemon(&flags.get_string("config"));
+    run_daemon(&flags.get_string("config"), stamp);
 }
 
 /// The program of a user-space process (its index and the control socket), or
@@ -374,7 +379,7 @@ pub(crate) fn adapt_to_edition(cfg: &mut Config, db: &veer_store::Db) {
 /// SIGINT/SIGTERM, then Go's shutdown order (readiness off, the API with
 /// its 15 s timeout, `stopAll`, the deferred kernel module release and
 /// database close).
-pub fn run_daemon(config_path: &str) {
+pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => log::fatalf!("start runtime: {}", veer_gocompat::os::io_text(&err)),
@@ -383,6 +388,15 @@ pub fn run_daemon(config_path: &str) {
 
     let startup_started_at = GoTime::now();
     let mut phase_started_at = startup_started_at.clone();
+
+    // Before anything it may replace is read.
+    let mut restored = match crate::host_restore::recover_pending_host_restore(VEER_CLI_DATABASE_FILE, config_path) {
+        Ok(session) => session,
+        Err(err) => log::fatalf!("recover restore: {err:#}"),
+    };
+    if let Some(session) = &restored {
+        log::printf!("restore {}: starting with the restored state", session.id());
+    }
 
     let mut cfg = match crate::config::load_config(config_path) {
         Ok(cfg) => cfg,
@@ -421,6 +435,11 @@ pub fn run_daemon(config_path: &str) {
         Ok(db) => db,
         Err(err) => log::fatalf!("init db: {err:#}"),
     };
+    if let Some(session) = &mut restored {
+        if let Err(err) = session.carry_host_tables(&db) {
+            log::fatalf!("restore {}: {err:#}", session.id());
+        }
+    }
     log_startup_phase("init db", &phase_started_at, &startup_started_at);
     adapt_to_edition(&mut cfg, &db);
 
@@ -460,12 +479,16 @@ pub fn run_daemon(config_path: &str) {
     pm.start_accepting();
 
     phase_started_at = GoTime::now();
-    let api_server = match crate::api::start_api(Arc::clone(&cfg), Some(db.clone()), Some(Arc::clone(&pm))) {
+    let host = crate::host_settings::ApiHost { base_dir: ".".into(), config_path: config_path.into(), stamp: stamp.clone() };
+    let api_server = match crate::api::start_api(Arc::clone(&cfg), Some(db.clone()), Some(Arc::clone(&pm)), host) {
         Ok(server) => server,
         Err(err) => log::fatalf!("start api: {err:#}"),
     };
     log_startup_phase("start api", &phase_started_at, &startup_started_at);
     pm.set_ready(true);
+    if let Some(session) = restored.take() {
+        session.confirm();
+    }
     // After a kernel upgrade: build the optional module in the background
     // and hot-restart to load it (docs/KERNEL.md).
     crate::kernel_module_autobuild::start_after_ready();
@@ -490,6 +513,11 @@ pub fn run_daemon(config_path: &str) {
     if crate::kernel_module_autobuild::restart_requested() {
         let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
         log::printf!("exiting with status {code}: the service manager starts Veer again, which loads the module");
+        std::process::exit(code);
+    }
+    if crate::daemon_restart::restart_requested() {
+        let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
+        log::printf!("exiting with status {code}: the service manager starts Veer again, which applies the restore");
         std::process::exit(code);
     }
 }

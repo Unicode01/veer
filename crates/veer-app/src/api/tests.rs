@@ -336,7 +336,8 @@ fn start_api_reports_bind_failure() {
     let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = ln.local_addr().unwrap().port() as i64;
     let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "test-token".into(), ..Default::default() });
-    match start_api_in(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), &dir.0.to_string_lossy()) {
+    let host = ApiHost { base_dir: dir.0.to_string_lossy().into_owned(), config_path: "config.json".into(), ..Default::default() };
+    match start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host) {
         Ok(server) => {
             server.close();
             panic!("startAPI() error = nil, want bind failure for port {port}");

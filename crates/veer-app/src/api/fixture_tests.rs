@@ -1061,13 +1061,13 @@ fn riir_api_tls_interop() {
     match step.as_str() {
         "generate" => {
             let panel = crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap();
-            lines.push(format!("generated {}", panel.fingerprint));
+            lines.push(format!("generated {}", panel.fingerprint()));
         }
         "serve" => {
             let (cert_path, _) = crate::api_tls::panel_tls_paths(&dir);
             let (fingerprint, leaf) = crate::api_tls::panel_certificate_file_fingerprint(&cert_path).unwrap();
             let panel = Arc::new(crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap());
-            lines.push(format!("file {fingerprint} served {} same {}", panel.fingerprint, fingerprint == panel.fingerprint));
+            lines.push(format!("file {fingerprint} served {} same {}", panel.fingerprint(), fingerprint == panel.fingerprint()));
             let ips: Vec<String> = leaf.ip_addresses.iter().map(veer_sys::goip::ip_string).collect();
             lines.push(format!(
                 "leaf cn {} dns [{}] has-loopback {} ten-years {}",

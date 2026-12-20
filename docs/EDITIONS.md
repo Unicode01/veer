@@ -93,7 +93,7 @@ Linked plugins take the same way as installed ones: the same manifests, permissi
 
 `store-fs` keeps all data in memory and writes it to one file, still named `forward.db`. Every commit appends a record with a checksum and syncs it to disk; when the power fails halfway through a write, the next start drops the incomplete record. The file is compacted automatically when it grows. It implements the part of SQL that veer uses, and the same set of tests runs on both stores and compares the results.
 
-- Its file and SQLite's **cannot be exchanged**. Opening the `forward.db` of one store with the other ends with an error and does not change the file. When changing editions, configure again, or export the configuration first and import it.
+- Its file and SQLite's **cannot be exchanged**. Opening the `forward.db` of one store with the other ends with an error and does not change the file. When changing editions, configure again, or export the configuration first and import it. A backup from `veer backup create` holds this file as it is, so it too can be restored only by a build with the same store.
 - All data stays in memory, so fewer plugin logs and audit records are kept: 500 log lines per plugin and 4000 in total (5000 and 50000 with SQLite), and 1000 audit records (10000 with SQLite).
 - As with SQLite, the daemon and the `veer` commands can have it open at the same time, and writes are made one after another.
 

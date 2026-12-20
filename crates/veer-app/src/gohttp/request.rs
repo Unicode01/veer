@@ -23,9 +23,30 @@ pub struct TlsState {
 
 /// State a request shares with its response: Go's `response.requestTooLarge`
 /// path from the body reader back to the writer.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ConnShared {
     pub(crate) body_limit_hit: AtomicBool,
+    /// The handler moves a large body ([`ConnShared::allow_slow`]).
+    pub(crate) slow: AtomicBool,
+    /// Tells the connection's timers (server.rs).
+    pub(crate) on_slow: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ConnShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnShared").field("body_limit_hit", &self.body_limit_hit).field("slow", &self.slow).finish()
+    }
+}
+
+impl ConnShared {
+    /// The read and write timeouts bound each wait for the client from here
+    /// on, not the whole request.
+    pub(crate) fn allow_slow(&self) {
+        self.slow.store(true, Ordering::SeqCst);
+        if let Some(hook) = self.on_slow.get() {
+            hook();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +110,9 @@ pub(crate) struct StreamSource {
     pub(crate) handle: tokio::runtime::Handle,
     /// Go's ReadTimeout deadline for the whole request.
     pub(crate) deadline: Option<tokio::time::Instant>,
+    /// After [`Body::allow_slow`]: how long one read may wait instead.
+    pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) slow: bool,
 }
 
 pub(crate) enum BodySource {
@@ -136,6 +160,16 @@ impl Body {
     /// thread (server.rs `handle`).
     pub(crate) fn streams_from_connection(&self) -> bool {
         matches!(&self.src, BodySource::Stream(s) if s.incoming.as_ref().is_some_and(|i| !hyper::body::Body::is_end_stream(i)))
+    }
+
+    /// For a large upload (not in Go): the read timeout bounds each wait
+    /// for data instead of the whole body, and the answer may come as late
+    /// as the handler needs.
+    pub fn allow_slow(&mut self) {
+        if let BodySource::Stream(source) = &mut self.src {
+            source.slow = true;
+        }
+        self.shared.allow_slow();
     }
 
     /// Go `http.MaxBytesReader(w, r.Body, n)`: reads past `n` bytes fail
@@ -229,7 +263,7 @@ impl StreamSource {
                 self.incoming = None;
                 return Ok(0);
             }
-            let deadline = self.deadline;
+            let deadline = if self.slow { self.idle_timeout.map(|d| tokio::time::Instant::now() + d) } else { self.deadline };
             let frame = self.handle.block_on(async {
                 let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *incoming).poll_frame(cx));
                 match deadline {

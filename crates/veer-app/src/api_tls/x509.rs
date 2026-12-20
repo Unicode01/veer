@@ -36,6 +36,7 @@ const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_ANY_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 
 // ---- DER writing ----
 
@@ -329,6 +330,16 @@ pub struct Leaf {
     pub public_key_algorithm: Vec<u8>,
     /// The namedCurve OID of an EC public key; empty for other keys.
     pub public_key_curve: Vec<u8>,
+    /// The subject's organization, and the issuer's names.
+    pub organization: String,
+    pub issuer_common_name: String,
+    pub issuer_organization: String,
+    /// The two names as they are encoded: equal when the certificate is
+    /// self-signed.
+    pub subject_der: Vec<u8>,
+    pub issuer_der: Vec<u8>,
+    /// May be used by servers: no extended key usage, or one that says so.
+    pub for_servers: bool,
 }
 
 /// Go `x509.ParseCertificate`, reading what [`Leaf`] holds. The structure
@@ -354,29 +365,17 @@ pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
     if inner_sig.body != outer_sig.body {
         return Err(anyhow!("x509: inner and outer signature algorithm identifiers don't match"));
     }
-    step(t.expect(0x30), "issuer")?;
+    let issuer = step(t.expect(0x30), "issuer")?;
     let validity = step(t.expect(0x30), "validity")?;
     let mut v = Der::new(validity.body);
     let nb = step(v.next(), "validity")?;
     let na = step(v.next(), "validity")?;
-    let mut leaf = Leaf { not_before: parse_der_time(&nb)?, not_after: parse_der_time(&na)?, ..Default::default() };
+    let mut leaf = Leaf { not_before: parse_der_time(&nb)?, not_after: parse_der_time(&na)?, for_servers: true, ..Default::default() };
     let subject = step(t.expect(0x30), "subject")?;
-    let mut rdns = Der::new(subject.body);
-    // Go parseName.
-    let invalid = |what: &str| anyhow!("x509: invalid RDNSequence{what}");
-    while !rdns.is_empty() {
-        let rdn = rdns.expect(0x31).map_err(|_| invalid(""))?;
-        let mut atvs = Der::new(rdn.body);
-        while !atvs.is_empty() {
-            let atv = atvs.expect(0x30).map_err(|_| invalid(": invalid attribute"))?;
-            let mut a = Der::new(atv.body);
-            let id = a.expect(0x06).map_err(|_| invalid(": invalid attribute type"))?;
-            let value = a.next().map_err(|_| invalid(": invalid attribute value"))?;
-            if id.body == OID_CN {
-                leaf.common_name = String::from_utf8_lossy(value.body).into_owned();
-            }
-        }
-    }
+    (leaf.common_name, leaf.organization) = parse_name(subject.body)?;
+    // What an issuer is called is only shown, so its text is not judged.
+    (leaf.issuer_common_name, leaf.issuer_organization) = parse_name(issuer.body).unwrap_or_default();
+    (leaf.subject_der, leaf.issuer_der) = (subject.raw.to_vec(), issuer.raw.to_vec());
     let spki = step(t.expect(0x30), "spki")?;
     let mut s = Der::new(spki.body);
     let alg = step(s.expect(0x30), "public key algorithm identifier")?;
@@ -402,6 +401,15 @@ pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
             let mut value = f.next()?;
             if value.tag == 0x01 {
                 value = f.next()?;
+            }
+            if id.body == OID_EXT_KEY_USAGE {
+                let usages = Der::new(value.body).expect(0x30)?;
+                let mut usages = Der::new(usages.body);
+                leaf.for_servers = false;
+                while !usages.is_empty() {
+                    let usage = usages.expect(0x06)?;
+                    leaf.for_servers |= usage.body == OID_SERVER_AUTH || usage.body == OID_ANY_EXT_KEY_USAGE;
+                }
             }
             if id.body != OID_SAN {
                 continue;
@@ -432,6 +440,30 @@ pub fn parse_certificate(der: &[u8]) -> Result<Leaf> {
     }
     let _ = cert.raw;
     Ok(leaf)
+}
+
+/// Go `parseName`: the common name and the organization of a name.
+fn parse_name(rdns: &[u8]) -> Result<(String, String)> {
+    let (mut common_name, mut organization) = (String::new(), String::new());
+    let mut rdns = Der::new(rdns);
+    let invalid = |what: &str| anyhow!("x509: invalid RDNSequence{what}");
+    while !rdns.is_empty() {
+        let rdn = rdns.expect(0x31).map_err(|_| invalid(""))?;
+        let mut atvs = Der::new(rdn.body);
+        while !atvs.is_empty() {
+            let atv = atvs.expect(0x30).map_err(|_| invalid(": invalid attribute"))?;
+            let mut a = Der::new(atv.body);
+            let id = a.expect(0x06).map_err(|_| invalid(": invalid attribute type"))?;
+            let value = a.next().map_err(|_| invalid(": invalid attribute value"))?;
+            let text = || String::from_utf8_lossy(value.body).into_owned();
+            match id.body {
+                OID_CN => common_name = text(),
+                OID_O => organization = text(),
+                _ => {}
+            }
+        }
+    }
+    Ok((common_name, organization))
 }
 
 /// Go `toLowerCaseASCII`.
@@ -501,6 +533,11 @@ fn match_hostnames(pattern: &str, host: &str) -> bool {
 }
 
 impl Leaf {
+    /// Whether the certificate names itself as its issuer.
+    pub fn is_self_signed(&self) -> bool {
+        self.subject_der == self.issuer_der
+    }
+
     /// The key type for log lines: `ECDSA P-384`, `RSA`, `Ed25519`.
     pub fn public_key_name(&self) -> String {
         match self.public_key_algorithm.as_slice() {

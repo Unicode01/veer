@@ -15,6 +15,10 @@
 //! - MaxHeaderBytes (+4096 like Go) on the request head: 431;
 //! - the TLS handshake bounded by the shortest of the three timeouts.
 //!
+//! Not in Go: a handler that moves a large body (`Body::allow_slow`,
+//! `ResponseWriter::send_file`) is not held to these as a whole; they
+//! bound each wait for the client instead.
+//!
 //! Handlers run on tokio's blocking pool; a panicking handler closes its
 //! connection without a response (an HTTP/2 stream reset), as Go's server
 //! recovers it (`http: panic serving <addr>: <value>`).
@@ -25,7 +29,6 @@
 //! connection; `close` drops them all.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -389,6 +392,11 @@ enum Phase {
     AwaitingHead { since: Instant, first_byte: Option<Instant>, first_request: bool },
     /// A request is being served; its header was read at `header_done`.
     InRequest { header_done: Instant },
+    /// The handler moves a large body: each of its reads has a deadline.
+    Slow,
+    /// The answer after that, or a file, is on its way; the client last
+    /// took a part of it at `since`.
+    Sending { since: Instant },
 }
 
 struct ConnTimers {
@@ -433,6 +441,7 @@ impl ConnTimers {
                 }
             }
             Phase::InRequest { header_done } => header_done,
+            Phase::Slow | Phase::Sending { .. } => Instant::now(),
         }
     }
 
@@ -449,6 +458,8 @@ impl ConnTimers {
                 }
             }
             Phase::InRequest { header_done } => params.write_timeout.map(|d| header_done + d),
+            Phase::Slow => None,
+            Phase::Sending { since } => params.write_timeout.map(|d| since + d),
         }
     }
 
@@ -504,8 +515,53 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
 /// written (or dropped).
 pub(crate) struct RespBody {
     data: Option<Bytes>,
+    file: Option<FileSender>,
     exact: Option<u64>,
     _done: Option<DoneGuard>,
+}
+
+/// How much of a file one frame carries.
+const FILE_FRAME_BYTES: u64 = 256 << 10;
+
+/// A body read from a file on the blocking pool, a frame at a time.
+struct FileSender {
+    file: Arc<std::fs::File>,
+    left: u64,
+    reading: Option<tokio::task::JoinHandle<io::Result<Bytes>>>,
+    timers: Option<Arc<ConnTimers>>,
+}
+
+impl FileSender {
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        if let Some(timers) = self.timers.as_ref().filter(|_| self.reading.is_none()) {
+            timers.set(Phase::Sending { since: Instant::now() });
+        }
+        let (file, want) = (&self.file, self.left.min(FILE_FRAME_BYTES));
+        let reading = self.reading.get_or_insert_with(|| {
+            let file = Arc::clone(file);
+            tokio::task::spawn_blocking(move || {
+                let mut data = Vec::with_capacity(want as usize);
+                io::Read::read_to_end(&mut io::Read::take(&*file, want), &mut data)?;
+                Ok(Bytes::from(data))
+            })
+        });
+        let read = std::task::ready!(std::future::Future::poll(Pin::new(reading), cx));
+        self.reading = None;
+        Poll::Ready(Some(match read {
+            Ok(Ok(data)) if !data.is_empty() => {
+                self.left -= data.len() as u64;
+                Ok(Frame::data(data))
+            }
+            // The file got shorter: the connection ends short of the
+            // promised length.
+            Ok(Ok(_)) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(io::Error::other(err)),
+        }))
+    }
 }
 
 enum DoneGuard {
@@ -526,14 +582,17 @@ impl Drop for DoneGuard {
 
 impl hyper::body::Body for RespBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
 
-    fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if let Some(file) = &mut self.file {
+            return file.poll_frame(cx);
+        }
         Poll::Ready(self.data.take().map(|d| Ok(Frame::data(d))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.data.is_none()
+        self.data.is_none() && self.file.as_ref().is_none_or(|file| file.left == 0)
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -585,7 +644,7 @@ struct ConnInfo {
 /// Go's `badRequestError` answers and other replies the server writes
 /// before any handler runs.
 fn server_reply(status: u16, body: &str) -> hyper::Response<RespBody> {
-    let mut res = hyper::Response::new(RespBody { data: Some(Bytes::from(body.to_string())), exact: Some(body.len() as u64), _done: None });
+    let mut res = hyper::Response::new(RespBody { data: Some(Bytes::from(body.to_string())), file: None, exact: Some(body.len() as u64), _done: None });
     *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
     let h = res.headers_mut();
     h.insert(HeaderName::from_static("content-type"), HeaderValue::from_static("text/plain; charset=utf-8"));
@@ -691,6 +750,8 @@ fn build_request(
             buf: Bytes::new(),
             handle: tokio::runtime::Handle::current(),
             deadline: body_deadline,
+            idle_timeout: info.params.read_timeout,
+            slow: false,
         })
     };
     Ok(Request {
@@ -749,6 +810,15 @@ async fn handle(
         }
     };
     let _cancel = CancelOnDrop(r.ctx.clone());
+    let timers = match &done {
+        DoneGuard::H1(timers) => Some(Arc::clone(timers)),
+        DoneGuard::H2(_) => None,
+    };
+    let shared = Arc::clone(&r.body.shared);
+    if let Some(timers) = timers.clone() {
+        let _ = shared.on_slow.set(Box::new(move || timers.set(Phase::Slow)));
+    }
+    let slow = || shared.slow.load(Ordering::SeqCst);
     // Go serverHandler: "OPTIONS *" goes to globalOptionsHandler.
     let handler: BoxHandler =
         if r.request_uri == "*" && r.method == "OPTIONS" { Arc::new(global_options_handler) } else { Arc::clone(&info.handler) };
@@ -790,7 +860,7 @@ async fn handle(
         // (Go's handler runs on past it too, its writes then fail).
         match tokio::task::block_in_place(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))) {
             Ok(f) => {
-                if write_deadline.is_some_and(|d| Instant::now() >= d) {
+                if !slow() && write_deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
                 }
                 f
@@ -800,10 +870,11 @@ async fn handle(
     } else {
         // A body still on the HTTP/1 connection, or a current-thread
         // runtime (tests), which cannot block in place.
-        let job = tokio::task::spawn_blocking(run);
+        let mut job = tokio::task::spawn_blocking(run);
         let joined = match write_deadline {
-            Some(d) => match tokio::time::timeout_at(d, job).await {
+            Some(d) => match tokio::time::timeout_at(d, &mut job).await {
                 Ok(j) => j,
+                Err(_) if slow() => job.await,
                 Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
             },
             None => job.await,
@@ -822,8 +893,12 @@ async fn handle(
         Framing::NoBody => Some(0),
         Framing::Chunked | Framing::Close => None,
     };
+    if let Some(timers) = timers.as_ref().filter(|_| slow() || f.file.is_some()) {
+        timers.set(Phase::Sending { since: Instant::now() });
+    }
     let data = if f.body.is_empty() { None } else { Some(Bytes::from(f.body)) };
-    let mut res = hyper::Response::new(RespBody { data, exact, _done: Some(done) });
+    let file = f.file.map(|file| FileSender { file: file.file, left: file.len, reading: None, timers });
+    let mut res = hyper::Response::new(RespBody { data, file, exact, _done: Some(done) });
     *res.status_mut() = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = res.headers_mut();
     for (key, values) in f.header.iter() {

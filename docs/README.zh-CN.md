@@ -84,7 +84,7 @@ ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 
 空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、插件宿主、SQLite、用户态转发或站点，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.zh-CN.md)。
 
-部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint`、`veer config check` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
+部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint`、`veer config check`、`veer backup create` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
 
 部署后默认访问：
 
@@ -123,6 +123,7 @@ Veer 适合把 Linux 宿主机作为 VM/容器的默认转发器或二级路由�
 - 托管网络：创建或托管 existing bridge，维护 IPv4 DHCP、保留地址、自动 Egress NAT
 - IPv6 分发：向目标接口下发 `/128` 或 `/64`
 - 诊断页：Kernel Runtime、Worker 状态、规则/站点/范围/Egress NAT（含插件的出口目标）统计
+- 设置页：完整备份与恢复、面板证书、版本与维护命令，以及打开面板时显示的页面
 
 配套能力：
 
@@ -299,6 +300,8 @@ Authorization: Bearer <web_token>
 
 自备证书（例如 ACME 签发）时设置 `web_tls_cert_file` 和 `web_tls_key_file`；文件更新后约 30 秒内自动换用新证书，不用重启。证书链里有 ECDSA P-256 密钥时，启动和换证书时日志会提示：签发它的 CA 用 P-256 密钥时，Chrome 从 2027-03-15 起会拦截，请换用 P-384 或 RSA 密钥的 CA（例如 Let's Encrypt 的 ECDSA 中间证书是 P-384）。`veer tls regenerate` 只用于自签证书，执行后需重启服务。
 
+WebUI 的“设置”页显示正在使用的证书（指纹、名称、签发者、到期时间），可以下载证书（不含私钥）、重新生成自签证书，也可以上传自己的 PEM 证书和私钥。上传时先检查：私钥必须与证书匹配，证书必须在有效期内且可用于服务器。通过后存到 `tls/`，并写入 `web_tls_cert_file` 和 `web_tls_key_file`。在这里做的更改对新连接立即生效，不用重启。
+
 ## 网页登录
 
 WebUI 有两种登录方式，由 `web_auth_realms` 决定：
@@ -349,6 +352,24 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 **本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.zh-CN.md#本机-api-socket-与命令行)。
 
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.zh-CN.md#日志)。
+
+## 备份与恢复
+
+WebUI 的“设置”页和 `veer backup` 命令可以把一台主机的全部配置存成一个文件，再恢复到本机或另一台主机。两者生成的文件相同。
+
+```bash
+veer backup create                        # 在当前目录生成 veer-backup-<主机名>-<时间>.tar.gz
+veer backup create --include-secrets      # 同时包含令牌、插件密码和面板证书
+veer backup restore backup.tar.gz         # 检查文件，服务下次启动时生效
+veer backup status                        # 是否有恢复在等待，上一次恢复的结果
+veer backup cancel                        # 取消等待中的恢复
+```
+
+- **包含什么：** `config.json`、数据库的一致副本（daemon 运行中即可生成），以及插件的文件和状态。插件程序包、主程序和受信任的发布者列表不在里面：恢复不会安装任何程序。缺少的插件事后重新安装即可，数据已经在了。
+- **密钥需要主动勾选：** 默认会从 `config.json` 里去掉令牌，不带面板证书和插件密码的加密密钥，插件保存的密码在别的主机上无法读出。使用 `--include-secrets`（面板上的勾选框，此时需要插件管理员令牌）时，在新主机上恢复后不用重新输入任何内容。这样的文件要像密码一样保管。
+- **Veer 运行时不会替换任何东西。** 面板先显示这份备份会改变什么（规则、网络、插件及版本，以及来自其他主机或更新版本等提醒），并要求确认；然后把当前状态存到安装目录的 `backups/`（保留最近三份，含密钥，可在同一页面下载或恢复），检查并解包备份，再重启服务，在打开数据库之前换上新状态。如果 Veer 连续两次用它启动不了，会自动换回原来的状态。恢复属于冷重启，已建立的连接会中断。
+- **本机保持不变的内容：** 面板的地址、端口、登录方式、令牌和证书（可以选择一并恢复，命令行为 `--panel-access`），插件目录和插件安装策略，日志和审计日志。
+- 备份只能由使用同一种存储的版本读取：SQLite，或[嵌入版](EDITIONS.zh-CN.md)的文件存储。
 
 ## Dataplane
 
@@ -498,7 +519,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - 保留的 map 布局变化时热更新会回退为冷启动；部署前可用 `veer hot-restart check` 预检，见 [KERNEL.md](KERNEL.zh-CN.md#热更新预检)
 - 交接期间旧进程的 tail-call 链会被 pin 住，Full NAT、Egress NAT 和插件阶段在新进程接管前继续生效；XDP 插件 Dispatcher 在 Linux 5.7+ 上由新进程原子替换
 - 新版本启动、重启或 `/readyz` 检查失败时，已有安装会自动回滚二进制、配置、服务定义和本次部署替换的 bundled plugins
-- 自动回滚不恢复 SQLite 数据库，也不恢复任意外部插件产生的状态；部署前服务原本未运行时只回滚文件，不会自动启动旧版本
+- 自动回滚不恢复 SQLite 数据库，也不恢复任意外部插件产生的状态，需要保留这些内容时，升级前先做一份[备份](#备份与恢复)；部署前服务原本未运行时只回滚文件，不会自动启动旧版本
 - 上述机制以尽量不断流为目标，不是绝对零中断承诺
 - 如果进程被 `kill -9`、OOM kill 或异常崩溃，内核附加点可能短时间继续存在
 - 下次启动会尝试识别并清理 orphan 附加点

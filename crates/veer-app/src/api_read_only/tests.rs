@@ -6,7 +6,7 @@ use std::sync::Arc;
 use veer_gocompat::json;
 
 use super::*;
-use crate::api::{build_api_handlers, build_api_mux, ApiHandlers};
+use crate::api::{build_api_handlers, build_api_mux, ApiDeps, ApiHandlers};
 use crate::db::test_support::{open_test_db, TempDir, TestDb};
 use crate::gohttp::server::UnixPeer;
 use crate::gohttp::{BoxHandler, Request, ResponseWriter};
@@ -75,7 +75,7 @@ impl Fixture {
         };
         let mode = ReadOnlyMode::in_dir(&dir.0.to_string_lossy());
         let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
-        let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(Arc::clone(&pm)), auth, Some(Arc::clone(&mode)));
+        let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(Arc::clone(&pm)), auth, Some(Arc::clone(&mode)), None);
         Fixture { _dir: dir, mode, handlers, pm: plugins.then_some(pm), _db: db }
     }
 
@@ -363,7 +363,7 @@ fn an_action_read_only_field_is_checked_by_the_manifest() {
 fn every_route_has_been_reviewed_for_read_only_mode() {
     let cfg = Arc::new(Config::default());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), None, None, WebAuthOptions::default()));
-    let patterns = build_api_mux(cfg, None, None, &auth).patterns();
+    let patterns = build_api_mux(ApiDeps { cfg, db: None, pm: None, settings: None }, &auth).patterns();
     let want: &[&str] = REVIEWED_ROUTES;
     if patterns != want {
         panic!("the API routes changed; review the new ones for read-only mode and update REVIEWED_ROUTES:\n{patterns:#?}");
@@ -376,6 +376,7 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/auth/logout",
     "/healthz",
     "/readyz",
+    "/api/settings/",
     "/metrics",
     "/debug/pprof/",
     "/debug/pprof/cmdline",

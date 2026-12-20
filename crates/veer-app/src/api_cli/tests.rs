@@ -50,7 +50,7 @@ fn fixture() -> Fixture {
     let pm = Arc::new(ProcessManager::bare());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
     let mode = ReadOnlyMode::in_dir(&dir.0.to_string_lossy());
-    let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(pm), auth, Some(mode));
+    let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(pm), auth, Some(mode), None);
     Fixture { _dir: dir, transport: InProcess { handler: handlers.local }, _db: db }
 }
 
@@ -345,7 +345,8 @@ fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
     // Port 0 means the default 8080: take a free one.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64;
     let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "e2e-token-0123456789abcdef".into(), ..Default::default() });
-    let server = crate::api::start_api_in(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), &base).unwrap();
+    let host = crate::host_settings::ApiHost { base_dir: base.clone(), config_path: "config.json".into(), ..Default::default() };
+    let server = crate::api::start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host).unwrap();
     assert!(server.serves_local());
     let addr = server.local_addr();
     let tcp = |method: &str, path: &str, body: &str| -> ApiResponse {

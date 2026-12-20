@@ -22,7 +22,10 @@
   let sidebarOpen = false;
   let commandIndex = 0;
   let commands = [];
+  // A plugin page waits for the plugin list: from the address, or (from
+  // the start page) with the rules to fall back to.
   let pendingHash = '';
+  let pendingStart = false;
   let selectedNetworkID = 0;
   let networkSubview = 'overview';
   const shell = {};
@@ -242,7 +245,7 @@
   function groupKey(tab) {
     if (['rules', 'sites', 'ranges'].includes(tab)) return 'patchbay.nav.entry';
     if (['managed-networks', 'egress-nats', 'ipv6-assignments', 'devices'].includes(tab)) return 'patchbay.nav.network';
-    return tab === 'diagnostics' ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
+    return ['diagnostics', 'settings'].includes(tab) ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
   }
 
   function icon(path, size) {
@@ -256,6 +259,7 @@
     svg.appendChild(line);
     return svg;
   }
+  app.icon = icon;
 
   const ICON_EDIT = 'M4 20h4L19 9l-4-4L4 16v4Z M13.5 6.5l4 4';
   const ICON_REFRESH = 'M20 12a8 8 0 1 1-2.34-5.66 M20 4v4.5h-4.5';
@@ -471,7 +475,7 @@
       const resource = configForTab(id);
       button.setAttribute('aria-current', id === tab ? 'page' : 'false');
       if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
+        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices', 'settings'].includes(id) ? text('tab.' + id) : button.textContent;
       }
       if (resource) button.dataset.resourceColor = resource.color;
       if (id.startsWith('plugin-')) {
@@ -500,7 +504,7 @@
     app.documentTitlePage = app.$('pageTitle').textContent;
     if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
     app.$('pageEyebrow').textContent = network ? title : text(groupKey(tab));
-    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices'].includes(tab) ? tab : 'plugins'));
+    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices', 'settings'].includes(tab) ? tab : 'plugins'));
     app.$('pageDescription').classList.toggle('mono', !!network);
     shell.kpis.hidden = !!network;
     shell.heading.className = 'page-heading' + (cfg ? ' resource-' + cfg.color : '');
@@ -1005,6 +1009,8 @@
     originalActivate(target, options);
     if (app.state.activeTab !== target || !app.$('tab-' + target)) return;
     setSidebar(false);
+    // A page someone opened meanwhile wins over the one that was waited for.
+    if (!options || options.persist !== false) pendingHash = '';
     if (!pendingHash || pendingHash === target) { pendingHash = ''; writeHash(target, options && options.persist === false); }
     renderShell();
   };
@@ -1021,14 +1027,15 @@
       button.dataset.pageTitle = button.textContent;
       if (group && group.parentNode === button.parentNode) group.parentNode.insertBefore(button, group);
     });
-    if (pendingHash && app.$('tab-' + pendingHash)) app.activateTab(pendingHash, { persist: false });
-    else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab('plugins', { persist: false }); }
+    if (pendingHash && app.$('tab-' + pendingHash)) app.activateTab(pendingHash, { persist: false, remember: !pendingStart });
+    else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab(pendingStart ? 'rules' : 'plugins', { persist: false }); }
     renderShell();
+    if (app.state.activeTab === 'settings') app.renderSettings();
   });
   wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); closeThemeMenu(false); setSidebar(false); });
   window.addEventListener('hashchange', () => {
     const tab = tabFromHash();
-    if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false });
+    if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false, remember: true });
     else { pendingHash = ''; app.activateTab('rules', { persist: false }); }
   });
   window.addEventListener('resize', () => {
@@ -1064,8 +1071,11 @@
     }
   });
   const requested = tabFromHash();
-  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices'].includes(requested))) app.state.activeTab = requested;
-  else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
+  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices', 'settings'].includes(requested))) {
+    app.state.activeTab = requested;
+    app.rememberTab(requested);
+  } else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
+  else if (app.state.activeTab.startsWith('plugin-')) { pendingHash = app.state.activeTab; pendingStart = true; app.state.activeTab = 'plugins'; }
   else if (!app.$('tab-' + app.state.activeTab)) app.state.activeTab = 'rules';
   app.patchbay = { configs, tone, routeParts, openDrawer, requestCloseDrawer, activeDrawer: () => activeDrawer };
 })();

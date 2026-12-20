@@ -35,6 +35,14 @@ pub struct ResponseWriter {
     /// Whether "Connection: close" went into the header snapshot because
     /// the body limit was hit before `WriteHeader`.
     limit_hit_before_header: bool,
+    file: Option<FileBody>,
+}
+
+/// A body read from a file while it is sent ([`ResponseWriter::send_file`]).
+#[derive(Debug, Clone)]
+pub struct FileBody {
+    pub file: Arc<std::fs::File>,
+    pub len: u64,
 }
 
 /// How [`Finished`] is delimited on the wire.
@@ -60,6 +68,8 @@ pub struct Finished {
     /// Go sends one); not Date or Transfer-Encoding.
     pub header: Header,
     pub body: Vec<u8>,
+    /// The body is this file instead.
+    pub file: Option<FileBody>,
     pub framing: Framing,
     /// Go `closeAfterReply` from the handler's side.
     pub close: bool,
@@ -86,6 +96,7 @@ impl ResponseWriter {
             written: 0,
             shared,
             limit_hit_before_header: false,
+            file: None,
         }
     }
 
@@ -142,6 +153,22 @@ impl ResponseWriter {
         }
         self.body.extend_from_slice(data);
         Ok(data.len())
+    }
+
+    /// Answers 200 with the next `len` bytes of `file` (not in Go), which
+    /// are read while they are sent and never held in memory as a whole.
+    /// The write timeout then bounds each wait for the client instead of
+    /// the whole answer. The handler sets the Content-Type.
+    pub fn send_file(&mut self, file: std::fs::File, len: u64) {
+        self.header.set("Content-Length", &len.to_string());
+        self.write_header(200);
+        self.written = len as i64;
+        self.file = Some(FileBody { file: Arc::new(file), len });
+    }
+
+    /// The file [`ResponseWriter::send_file`] was given.
+    pub fn file_body(&self) -> Option<&FileBody> {
+        self.file.as_ref()
     }
 
     /// Puts `body`, the written one encoded as `encoding`, in its place.
@@ -202,7 +229,7 @@ impl ResponseWriter {
         let te = header.get("Transfer-Encoding").to_string();
         let has_te = !te.is_empty();
         let mut close = false;
-        let p_len = self.body.len();
+        let p_len = self.file.as_ref().map_or(self.body.len(), |file| file.len as usize);
         let fits = p_len <= BUFFER_BEFORE_CHUNKING_SIZE;
         // A body that did not fit the buffer was flushed before the
         // handler returned, so its header went out without a length.
@@ -219,7 +246,7 @@ impl ResponseWriter {
         }
         if body_allowed {
             let has_ce = !header.get("Content-Encoding").is_empty();
-            if !has_ce && !header.has("Content-Type") && !has_te && p_len > 0 {
+            if !has_ce && !header.has("Content-Type") && !has_te && !self.body.is_empty() {
                 header.set("Content-Type", detect_content_type(&self.body));
             }
         } else {
@@ -269,7 +296,7 @@ impl ResponseWriter {
         } else if chunking {
             Framing::Chunked
         } else if has_cl {
-            if self.content_length as usize == self.body.len() {
+            if self.content_length as usize == p_len {
                 Framing::Length(self.content_length as u64)
             } else {
                 Framing::Close
@@ -277,9 +304,11 @@ impl ResponseWriter {
         } else {
             Framing::Close
         };
-        let body = if is_head || !body_allowed { Vec::new() } else { std::mem::take(&mut self.body) };
+        let send_body = !is_head && body_allowed;
+        let body = if send_body { std::mem::take(&mut self.body) } else { Vec::new() };
+        let file = self.file.take().filter(|_| send_body);
         let _ = self.limit_hit_before_header;
-        Finished { status, header, body, framing, close }
+        Finished { status, header, body, file, framing, close }
     }
 }
 

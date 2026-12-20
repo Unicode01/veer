@@ -62,3 +62,7 @@ pub use sql::{
     GoRow, GoText, RuleStore, SqliteError, ToSql, Tx, SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE,
 };
 pub use types::*;
+
+/// What a database file of this build is written by: SQLite, or the file
+/// store. Neither reads the other's.
+pub const ENGINE_NAME: &str = if cfg!(feature = "store-sqlite") { "sqlite" } else { "file" };
