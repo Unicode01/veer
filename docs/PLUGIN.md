@@ -859,6 +859,7 @@ TC hooks on the same packet can exchange small structures of a fixed maximum siz
 - The object declares the binding map managed by the host and the four shared dual-stack maps with `VEER_DECLARE_PACKET_METADATA()`. For writing, fill in `payload` after `veer_packet_metadata_write_begin_for_skb()` and then call `veer_packet_metadata_commit()`; for reading, use `veer_packet_metadata_read_for_skb()` and check `payload_len`.
 - Every address family uses its own per-CPU generation. Data not written for the current packet does not leak from the previous one, and a rearrangement of namespaces after a hot update does not reuse the contents of old packets.
 - The core does one more lookup of the generation map only when the current interface really has a metadata hook. Plugin chains without metadata, and paths with plugins off, do not carry this cost.
+- A hook after the core (`post_lookup`, `post_apply`) finds the metadata a `pre_forward` hook wrote on every packet of a connection, not only on the first one: an interface with such a hook does not use the flow cache, so both hooks run for every packet. No table by connection is needed to carry a label across the core.
 
 The namespaces of packet metadata guard against mistakes between trusted plugins and are not a security sandbox against malicious eBPF; an object allowed into the dataplane can still change and drop packets or access the shared maps it declares. The order across plugins should also be declared explicitly with `before/after`. The corresponding feature is `dataplane.packet_metadata.v1`.
 
@@ -940,6 +941,43 @@ Plugins declare exit targets through the resource `egress_target_plans`, which h
 - State: `GET /api/egress-targets` and `dataplane.egressTargets.list()` (needs the permission `dataplane.flow_evict` or `dataplane.accounting_read`) return for every target the plugin it comes from, `egress_id`, rule ID, exit, SNAT address, status (`running`, `down` with the reason, or `pending` when not applied yet) and traffic statistics. Records whose `egress_id` duplicates another target or whose contents are invalid do not appear in the list and are only logged. For connections and speed see the egress NAT statistics on the diagnostics page (the items with `egress_id` in `GET /api/egress-nats/stats` and `GET /api/stats/current-conns`): steered traffic counts for the target and not for the egress NAT it matched.
 
 One plugin can both declare exits and attach a classification hook, or one plugin can maintain the exits and another choose them by `egress_id`.
+
+#### Tunnels without a device of their own
+
+A plugin that encapsulates in eBPF needs neither a TUN nor a veth. Every tunnel is an exit target on the physical WAN, and the core tells the hooks which target a packet belongs to:
+
+```json
+{"egress_id": 2, "out_interface": "wan0", "out_source_ip": "10.91.2.2", "remark": "tunnel A"}
+```
+
+- `out_source_ip` is the tunnel's inner address. The plugin adds it to the WAN as a further address (`10.91.2.2/32`). Several targets can name the same WAN, one per tunnel, also from different plugins.
+- A `post_apply` hook (`phase: "after_apply"`) on the LAN interfaces encapsulates. The packet is translated already, and `veer_rule_egress_id(ctx->rule_id)` returns the `egress_id` the packet leaves by, or 0 for any other rule. It is set on every packet of the flow. The hook pushes the outer header for its own targets and passes every other packet on, so tunnel plugins on one WAN need not agree on priorities.
+- A `pre_reply` hook on the WAN takes the outer header off before the core looks for the flow. The later reply stages have the same `rule_id`.
+
+```c
+SEC("tc/veer/post_apply")
+int tc_encap(struct __sk_buff *skb)
+{
+	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
+	struct tunnel *tunnel = 0;
+
+	if (ctx && ctx->have_rule && ctx->final_action == TC_ACT_REDIRECT)
+		tunnel = tunnel_of(veer_rule_egress_id(ctx->rule_id));   /* the plugin's own map */
+	if (tunnel && push_outer_header(skb, tunnel) < 0)
+		return TC_ACT_SHOT;
+	veer_continue_post_apply(skb);
+	return TC_ACT_UNSPEC;
+}
+```
+
+What such a tunnel has to do itself, or cannot do:
+
+- The core checks packets against the MTU of the WAN and does not know the outer header. The plugin has to leave room for it, for example by lowering the MSS of TCP connections.
+- The next hop is the one the WAN's route gives for the inner destination, normally the gateway. The tunnel endpoint has to be reachable through it.
+- It carries forwarded IPv4 only. IPv6 route mode, traffic of the router itself and `tcpdump` of the inner packets need a device.
+- A hook after the core sees every packet and therefore keeps the flow cache off for the interfaces it is bound to. Bind it to the LAN interfaces that use the tunnel, not globally.
+
+A tunnel with a device (a TUN, or a kernel tunnel, which needs only one device in external mode for any number of tunnels) has none of these limits: it is an exit target with that device as `out_interface`. The root test `root_policy_egress_targets_tunnel_without_a_device` in `crates/veer-app/src/kernel_policy_linux/root_tests.rs` has a complete IP-in-IP example. For why targets keep naming an interface see [PLUGIN-EXTENSIBILITY-EVAL.md](PLUGIN-EXTENSIBILITY-EVAL.md).
 
 #### IPv6 route mode
 

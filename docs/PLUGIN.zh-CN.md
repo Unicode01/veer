@@ -859,6 +859,7 @@ PPPoE 路径出站使用 `local0 -> pipeline peer TC ingress -> PPPoE stage -> p
 - object 调用 `VEER_DECLARE_PACKET_METADATA()` 声明宿主管理的 binding map 和四张共享双栈 map。写入使用 `veer_packet_metadata_write_begin_for_skb()` 后填写 `payload`，最后调用 `veer_packet_metadata_commit()`；读取使用 `veer_packet_metadata_read_for_skb()` 并检查 `payload_len`。
 - 每个地址族使用独立 per-CPU generation。未在当前包写入的数据不会从上一个包泄漏；热更新后的 namespace 重排也不会复用旧包内容。
 - 只有当前接口实际命中 metadata Hook 时，core 才增加一次 generation map lookup。未声明 metadata 的插件链和插件关闭路径不承担该开销。
+- 核心之后的 Hook（`post_lookup`、`post_apply`）在连接的每个包上都能读到 `pre_forward` Hook 写的 metadata，不只是首包：挂了这种 Hook 的接口不使用连接缓存，两个 Hook 都会处理每个包。把标签从核心之前带到核心之后，不需要按连接建表。
 
 packet metadata 的 namespace 防止可信插件之间误用 ABI，不是恶意 eBPF 的安全沙箱；允许进入数据面的 object 本身仍可改包、丢包或直接访问其声明的共享 map。跨插件顺序应同时用 `before/after` 明确声明。对应 feature 为 `dataplane.packet_metadata.v1`。
 
@@ -940,6 +941,43 @@ int tc_steer(struct __sk_buff *skb)
 - 状态：`GET /api/egress-targets` 和 `dataplane.egressTargets.list()`（需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限）返回每个目标的来源插件、`egress_id`、规则 ID、出口、SNAT 地址、状态（`running`、`down` 及原因、尚未应用的 `pending`）和流量统计。与其他目标 `egress_id` 重复或内容无效的记录不出现在列表里，只记录到日志。连接数和速度另见诊断页的出向 NAT 统计（`GET /api/egress-nats/stats` 和 `GET /api/stats/current-conns` 中带 `egress_id` 的项）：被分流的流量计入目标，不计入它命中的 Egress NAT。
 
 一个插件可以既声明出口、又挂分类 Hook；也可以由一个插件维护出口、另一个插件按 `egress_id` 选择。
+
+#### 不建设备的隧道
+
+在 eBPF 里封装的插件不需要 TUN，也不需要 veth。每条隧道是物理 WAN 上的一个出口目标，核心会告诉 Hook 当前包属于哪个目标：
+
+```json
+{"egress_id": 2, "out_interface": "wan0", "out_source_ip": "10.91.2.2", "remark": "tunnel A"}
+```
+
+- `out_source_ip` 是隧道的内层地址，由插件作为附加地址加到 WAN 上（`10.91.2.2/32`）。多个目标可以写同一个 WAN，每条隧道一个，来自不同插件也可以。
+- LAN 接口上的 `post_apply` Hook（`phase: "after_apply"`）负责封装。此时包已完成地址转换，`veer_rule_egress_id(ctx->rule_id)` 返回这个包所走目标的 `egress_id`，其他规则返回 0，flow 的每个包都有。Hook 只给自己的目标加外层头，其余的包原样放行，所以同一个 WAN 上的多个隧道插件不用商量优先级。
+- WAN 上的 `pre_reply` Hook 在核心查找 flow 之前去掉外层头。回包方向后面的阶段拿到的是同一个 `rule_id`。
+
+```c
+SEC("tc/veer/post_apply")
+int tc_encap(struct __sk_buff *skb)
+{
+	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
+	struct tunnel *tunnel = 0;
+
+	if (ctx && ctx->have_rule && ctx->final_action == TC_ACT_REDIRECT)
+		tunnel = tunnel_of(veer_rule_egress_id(ctx->rule_id));   /* 插件自己的 map */
+	if (tunnel && push_outer_header(skb, tunnel) < 0)
+		return TC_ACT_SHOT;
+	veer_continue_post_apply(skb);
+	return TC_ACT_UNSPEC;
+}
+```
+
+这种隧道需要自己处理或做不到的事：
+
+- 核心按 WAN 的 MTU 检查包长，不知道外层头的存在。插件要自己留出空间，例如调低 TCP 连接的 MSS。
+- 下一跳取自 WAN 上到内层目的地址的路由，通常就是网关，隧道对端必须能经它到达。
+- 只承载转发的 IPv4。IPv6 路由模式、路由器本机流量、对内层包的 `tcpdump` 都需要设备。
+- 核心之后的 Hook 要看每个包，所以会关掉所绑定接口的连接缓存。请只绑定用到隧道的 LAN 接口，不要全局挂载。
+
+带设备的隧道（TUN，或内核隧道；后者用 external 模式时一个设备就能承载任意多条隧道）没有这些限制：把该设备写成出口目标的 `out_interface` 即可。完整的 IP-in-IP 示例见 `crates/veer-app/src/kernel_policy_linux/root_tests.rs` 里的 root 测试 `root_policy_egress_targets_tunnel_without_a_device`。出口目标为什么必须写接口，见 [PLUGIN-EXTENSIBILITY-EVAL.md](PLUGIN-EXTENSIBILITY-EVAL.zh-CN.md)。
 
 #### IPv6 路由模式
 

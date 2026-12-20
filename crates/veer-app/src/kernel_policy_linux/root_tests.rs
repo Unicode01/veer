@@ -7,7 +7,9 @@
 //! the purge of a removed target's flows, flow eviction by egress, client
 //! MAC and address, and the accounting groups of both directions. Another
 //! reads the statistics of a target through the process manager, as the
-//! API does. One more runs the process manager's netlink monitor over a target whose exit no
+//! API does. One runs two tunnels over one uplink without a device of their
+//! own, a plugin encapsulating after the core by egress target. One more runs
+//! the process manager's netlink monitor over a target whose exit no
 //! rule uses: the target follows that exit's address changes, loss and
 //! re-creation by itself.
 //!
@@ -671,6 +673,365 @@ fn root_policy_egress_targets_with_a_new_flows_hook_keep_the_flow_cache() {
     let moved = moved.unwrap_or_else(|| panic!("the connection kept working for 3 s after a rebind to another exit"));
     eprintln!("the rebind took effect after {moved:?}");
     drop(rebind);
+}
+
+/// The outer header's addresses: the uplink's own (WAN2_HOST_ADDR) to one
+/// endpoint per tunnel. The inner source addresses are the targets'.
+const TUNNEL_PEERS: [(u32, &str, &str); 2] = [(2, WAN2_PEER_ADDR, "10.91.2.2"), (3, "198.20.0.12", "10.91.3.2")];
+
+/// The classifier of another plugin: every packet gets a label, its
+/// destination port.
+const LABELS_SOURCE: &str = r#"#include "../include/veer_plugin_helpers.h"
+
+struct label {
+	__u32 port;
+	__u32 reserved;
+};
+
+VEER_DECLARE_PROG_CHAIN_V4();
+VEER_DECLARE_PACKET_METADATA();
+
+SEC("tc/veer/pre_forward")
+int tc_label(struct __sk_buff *skb)
+{
+	struct veer_packet_metadata_value_v1 *metadata;
+	struct veer_packet pkt = {};
+	struct veer_l2_info l2 = {};
+	struct veer_l4_ports ports = {};
+	struct veer_ipv4hdr *ip;
+	struct label *label;
+
+	if (veer_packet_from_skb(skb, &pkt) && veer_parse_l2(&pkt, &l2) && l2.protocol == VEER_ETH_P_IP) {
+		ip = veer_ipv4_from_l2(&pkt, &l2);
+		if (ip && veer_ipv4_l4_ports(&pkt, ip, &ports)) {
+			metadata = veer_packet_metadata_write_begin_for_skb(skb, 0);
+			if (metadata) {
+				label = (struct label *)metadata->payload;
+				label->port = ports.dest;
+				label->reserved = 0;
+				veer_packet_metadata_commit(metadata, sizeof(*label));
+			}
+		}
+	}
+	veer_continue_pre_forward(skb);
+	return TC_ACT_UNSPEC;
+}
+
+char __license[] SEC("license") = "GPL";
+"#;
+
+/// IP in IP without a tunnel device: the packets of an egress target get the
+/// outer header of its tunnel after the core has translated them, and the
+/// uplink takes the header off before the core looks for the flow.
+const TUNNEL_SOURCE: &str = r#"#include "../include/veer_plugin_helpers.h"
+
+#define BPF_MAP_TYPE_ARRAY 2
+#define BPF_F_ADJ_ROOM_FIXED_GSO (1ULL << 0)
+#define BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 (1ULL << 1)
+#define PROTO_IPIP 4
+#define FIRST_TUNNEL 2
+#define TUNNELS 2
+
+struct label {
+	__u32 port;
+	__u32 reserved;
+};
+
+struct tunnel {
+	__u32 local;
+	__u32 peer;
+	__u32 port;
+	__u32 nat_addr;
+	__u32 sent;
+	__u32 labelled;
+	__u32 received;
+	__u32 replies;
+};
+
+struct bpf_map_def SEC("maps") tunnels = {
+	.type = BPF_MAP_TYPE_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct tunnel),
+	.max_entries = FIRST_TUNNEL + TUNNELS,
+};
+
+VEER_DECLARE_PROG_CHAIN_V4();
+VEER_DECLARE_PLUGIN_CONTEXTS();
+VEER_DECLARE_PACKET_METADATA();
+
+static __always_inline struct tunnel *tunnel_of(__u32 egress_id)
+{
+	struct tunnel *tunnel;
+
+	if (egress_id < FIRST_TUNNEL || egress_id >= FIRST_TUNNEL + TUNNELS)
+		return 0;
+	tunnel = veer_bpf_map_lookup_elem(&tunnels, &egress_id);
+	return tunnel && tunnel->peer ? tunnel : 0;
+}
+
+static __always_inline int push_outer(struct __sk_buff *skb, const struct tunnel *tunnel)
+{
+	struct veer_ipv4hdr outer __attribute__((aligned(4))) = {};
+	struct veer_packet pkt = {};
+	struct veer_l2_info l2 = {};
+	struct veer_ipv4hdr *ip;
+	__u16 *words = (__u16 *)&outer;
+	__u32 sum = 0;
+	int i;
+
+	if (!veer_packet_from_skb(skb, &pkt) || !veer_parse_l2(&pkt, &l2) || l2.vlan_depth)
+		return -1;
+	ip = veer_ipv4_from_l2(&pkt, &l2);
+	if (!ip)
+		return -1;
+	outer.ver_ihl = 0x45;
+	outer.tot_len = veer_htons(veer_ntohs(ip->tot_len) + sizeof(outer));
+	outer.ttl = 64;
+	outer.protocol = PROTO_IPIP;
+	outer.saddr = tunnel->local;
+	outer.daddr = tunnel->peer;
+#pragma unroll
+	for (i = 0; i < 10; i++)
+		sum += words[i];
+	sum = (sum & 0xffff) + (sum >> 16);
+	sum = (sum & 0xffff) + (sum >> 16);
+	outer.check = (__u16)~sum;
+	if (veer_skb_adjust_room(skb, sizeof(outer), BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4) < 0)
+		return -1;
+	return veer_skb_store_bytes(skb, sizeof(struct veer_ethhdr), &outer, sizeof(outer), 0);
+}
+
+SEC("tc/veer/post_apply")
+int tc_encap(struct __sk_buff *skb)
+{
+	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
+	struct veer_packet_metadata_value_v1 *metadata;
+	struct tunnel *tunnel = 0;
+	struct label *label;
+
+	if (ctx && ctx->have_rule && ctx->final_action == TC_ACT_REDIRECT)
+		tunnel = tunnel_of(veer_rule_egress_id(ctx->rule_id));
+	if (tunnel) {
+		tunnel->nat_addr = ctx->nat_addr;
+		metadata = veer_packet_metadata_read_for_skb(skb, 0);
+		label = metadata ? (struct label *)metadata->payload : 0;
+		if (label && metadata->payload_len == sizeof(*label) && label->port == tunnel->port)
+			__sync_fetch_and_add(&tunnel->labelled, 1);
+		if (push_outer(skb, tunnel) < 0)
+			return TC_ACT_SHOT;
+		__sync_fetch_and_add(&tunnel->sent, 1);
+	}
+	veer_continue_post_apply(skb);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("tc/veer/pre_reply")
+int tc_decap(struct __sk_buff *skb)
+{
+	struct veer_packet pkt = {};
+	struct veer_l2_info l2 = {};
+	struct veer_ipv4hdr *ip;
+	struct tunnel *tunnel;
+	__u32 saddr, daddr;
+	int i;
+
+	if (!veer_packet_from_skb(skb, &pkt) || !veer_parse_l2(&pkt, &l2) || l2.protocol != VEER_ETH_P_IP || l2.vlan_depth)
+		goto done;
+	ip = veer_ipv4_from_l2(&pkt, &l2);
+	if (!ip || ip->ver_ihl != 0x45 || ip->protocol != PROTO_IPIP)
+		goto done;
+	saddr = ip->saddr;
+	daddr = ip->daddr;
+#pragma unroll
+	for (i = 0; i < TUNNELS; i++) {
+		tunnel = tunnel_of(FIRST_TUNNEL + i);
+		if (!tunnel || tunnel->peer != saddr || tunnel->local != daddr)
+			continue;
+		if (veer_skb_adjust_room(skb, -(__s32)sizeof(struct veer_ipv4hdr), BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_FIXED_GSO) < 0)
+			return TC_ACT_SHOT;
+		__sync_fetch_and_add(&tunnel->received, 1);
+		break;
+	}
+done:
+	veer_continue_pre_reply(skb);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("tc/veer/post_reply_apply")
+int tc_replied(struct __sk_buff *skb)
+{
+	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
+	struct tunnel *tunnel = 0;
+
+	if (ctx && ctx->have_flow)
+		tunnel = tunnel_of(veer_rule_egress_id(ctx->rule_id));
+	if (tunnel)
+		__sync_fetch_and_add(&tunnel->replies, 1);
+	veer_continue_reply_apply(skb);
+	return TC_ACT_UNSPEC;
+}
+
+char __license[] SEC("license") = "GPL";
+"#;
+
+/// The labelling plugin and the tunnel plugin: the first on the guest's
+/// port, the second behind the core there and around the uplink's replies.
+fn write_tunnel_plugins(plugins_root: &Path, forward_if: &str, uplink: &str) -> bool {
+    let metadata = |access: &str| format!("packet_metadata: [{{slot: 0, namespace: 'labels/port', schema_version: 1, max_bytes: 8, access: '{access}'}}]");
+    let plugins = [
+        (
+            "labels",
+            LABELS_SOURCE,
+            format!(
+                r#"plugin.capabilities(['packet-metadata', 'tc']);
+ebpf.loadObject({{id: 'labels', path: 'labels.o', programs: [{{id: 'tc_label', section: 'tc/veer/pre_forward', type: 'tc'}}]}});
+hooks.attach({{
+  id: 'label', engine: 'tc', attach: 'ingress', stage: 'pre_forward', priority: 30,
+  program: 'labels:tc_label', mode: 'rewrite', interfaces: [{forward_if:?}],
+  {}
+}});
+"#,
+                metadata("read_write")
+            ),
+        ),
+        (
+            "tunnel",
+            TUNNEL_SOURCE,
+            format!(
+                r#"plugin.capabilities(['packet-metadata', 'tc']);
+ebpf.loadObject({{
+  id: 'tunnel', path: 'tunnel.o',
+  programs: [
+    {{id: 'tc_encap', section: 'tc/veer/post_apply', type: 'tc'}},
+    {{id: 'tc_decap', section: 'tc/veer/pre_reply', type: 'tc'}},
+    {{id: 'tc_replied', section: 'tc/veer/post_reply_apply', type: 'tc'}}
+  ]
+}});
+hooks.attach({{
+  id: 'encap', engine: 'tc', attach: 'ingress', stage: 'post_apply', priority: 20,
+  program: 'tunnel:tc_encap', mode: 'rewrite', interfaces: [{forward_if:?}],
+  {}
+}});
+hooks.attach({{
+  id: 'decap', engine: 'tc', attach: 'ingress', stage: 'pre_reply', priority: 20,
+  program: 'tunnel:tc_decap', mode: 'rewrite', interfaces: [{uplink:?}]
+}});
+hooks.attach({{
+  id: 'replied', engine: 'tc', attach: 'ingress', stage: 'post_reply_apply', priority: 20,
+  program: 'tunnel:tc_replied', mode: 'observe', interfaces: [{uplink:?}]
+}});
+"#,
+                metadata("read")
+            ),
+        ),
+    ];
+    plugins.into_iter().all(|(id, source, control)| {
+        let dir = plugins_root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({"api_version": "v1", "id": id, "name": id, "version": "0.1.0", "kind": "pipeline", "stability": "lab",
+            "control": {"main": "control.js", "permissions": ["ebpf.load", "hook.attach", "plugin.register"]}});
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("control.js"), control).unwrap();
+        std::fs::write(dir.join(format!("{id}.bpf.c")), source).unwrap();
+        compile_bpf_object_from_source(&dir.join(format!("{id}.bpf.c")), &dir.join(format!("{id}.o")))
+    })
+}
+
+/// `struct tunnel` of TUNNEL_SOURCE.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tunnel {
+    nat_addr: u32,
+    sent: u32,
+    labelled: u32,
+    received: u32,
+    replies: u32,
+}
+
+fn with_tunnels<T>(rt: &Tc, use_map: impl FnOnce(&veer_ebpf::Map) -> T) -> T {
+    let loaded = rt.loaded();
+    let object = loaded.iter().find(|item| item.plugin_id == "tunnel").expect("tunnel object not loaded");
+    use_map(object.coll.as_ref().expect("tunnel collection").maps.get("tunnels").expect("tunnels map"))
+}
+
+fn tunnel_state(rt: &Tc, egress_id: u32) -> Tunnel {
+    let raw: [u32; 8] = with_tunnels(rt, |map| map.lookup(&egress_id)).unwrap_or_else(|err| panic!("tunnel {egress_id}: {err:#}"));
+    Tunnel { nat_addr: raw[3], sent: raw[4], labelled: raw[5], received: raw[6], replies: raw[7] }
+}
+
+// Two tunnels on one uplink without a TUN or any other device of their own:
+// each is an egress target whose source address is the tunnel's inner
+// address on the uplink, and the rule ID of the packet's context tells the
+// plugin after the core which tunnel a packet belongs to. With the flow
+// cache on, the hook after the core still gets every packet, and with it the
+// label another plugin's hook gave the packet before the core.
+#[test]
+#[ignore = "root: needs clang, ipip, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_egress_targets_tunnel_without_a_device() {
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+    // The far end of both tunnels is the kernel's own ipip.
+    let far = |args: &[&str]| must_run_dataplane_perf_cmd(&[&["ip", "netns", "exec", t.backend_ns.as_str(), "ip"], args].concat());
+    far(&["addr", "add", &format!("{}/24", TUNNEL_PEERS[1].1), "dev", &wan2.ns_if]);
+    for (id, peer, inner) in TUNNEL_PEERS {
+        let name = format!("tun{id}");
+        let added = std::process::Command::new("ip")
+            .args(["netns", "exec", &t.backend_ns, "ip", "link", "add", &name, "type", "ipip", "local", peer, "remote", WAN2_HOST_ADDR])
+            .status();
+        if !added.is_ok_and(|status| status.success()) {
+            eprintln!("skipped: the kernel has no ipip");
+            return;
+        }
+        far(&["link", "set", &name, "up"]);
+        far(&["route", "add", &format!("{inner}/32"), "dev", &name]);
+        must_run_dataplane_perf_cmd(&["ip", "addr", "add", &format!("{inner}/32"), "dev", &wan2.host_if]);
+    }
+
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, true) || !write_tunnel_plugins(&plugins_root.0, &t.child_host_if, &wan2.host_if) {
+        return;
+    }
+    let cfg = crate::model::Config { kernel_tc_flow_cache_setting: Some(Box::new(true)), ..pipeline_cfg(&plugins_root.0) };
+    let rt = Tc::new(&cfg);
+    let targets = TUNNEL_PEERS.map(|(id, _, inner)| EgressTarget { out_source_ip: inner.into(), ..target(id, &wan2.host_if) });
+    reconcile(&rt, &egress_nat_rule(t), targets.to_vec(), "initial");
+    for id in ["steer", "labels", "tunnel"] {
+        let state = rt.state_for(id);
+        assert!(state.as_ref().is_some_and(|state| state.error.is_empty() && state.attached), "{id} = {state:?}");
+    }
+
+    let ports = [STEER_PORT_BASE + 1, STEER_PORT_BASE + 2];
+    let raw = |addr: &str| u32::from_ne_bytes(addr.parse::<std::net::Ipv4Addr>().unwrap().octets());
+    for ((id, peer, inner), port) in TUNNEL_PEERS.into_iter().zip(ports) {
+        let status = status_of(&rt, id).expect("target status");
+        assert_eq!((status.status.as_str(), status.nat_addr.as_str()), (EGRESS_TARGET_STATUS_RUNNING, inner), "target {id} = {status:?}");
+        with_tunnels(&rt, |map| map.put(&id, &[raw(WAN2_HOST_ADDR), raw(peer), u32::from(port), 0, 0, 0, 0, 0])).unwrap();
+        steer(&rt, port, id, 0, 0, 0);
+    }
+    let listeners = ports.map(|port| backend_listen(t, port));
+    let mut conns: Vec<Conn> = ports.iter().zip(&listeners).map(|(&port, listener)| Conn::open(t, listener, port)).collect();
+    for (conn, (id, _, inner)) in conns.iter().zip(TUNNEL_PEERS) {
+        assert_eq!(conn.seen.ip().to_string(), inner, "the source address of tunnel {id}");
+    }
+    // Each tunnel carries its own connection only, every packet of it.
+    for (n, (id, _, inner)) in TUNNEL_PEERS.into_iter().enumerate() {
+        let before = TUNNEL_PEERS.map(|(id, ..)| tunnel_state(&rt, id));
+        for round in 0..50 {
+            conns[n].echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("echo round {round} through tunnel {id}: {err}"));
+        }
+        let after = TUNNEL_PEERS.map(|(id, ..)| tunnel_state(&rt, id));
+        eprintln!("tunnel {id}: {:?} -> {:?}", before[n], after[n]);
+        assert_eq!(after[n].nat_addr, u32::from(inner.parse::<std::net::Ipv4Addr>().unwrap()), "tunnel {id}: {:?}", after[n]);
+        assert!(after[n].sent - before[n].sent >= 50 && after[n].received - before[n].received >= 50, "tunnel {id} missed packets: {:?} -> {:?}", before[n], after[n]);
+        assert_eq!(after[n].labelled, after[n].sent, "tunnel {id}: packets without the other plugin's label");
+        assert_eq!(after[n].replies, after[n].received, "tunnel {id}: replies the core gave another target");
+        assert_eq!(after[1 - n].sent, before[1 - n].sent, "packets of tunnel {id} went through the other one");
+        assert!(target_flows(&rt, id) >= 1, "no flow of target {id}");
+    }
 }
 
 /// The test's TC runtime as the process manager holds it.

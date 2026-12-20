@@ -1055,4 +1055,20 @@ static __always_inline int veer_ipv6_l4_ports(const struct veer_packet *pkt, con
 	return 0;
 }
 
+/*
+ * The egress target of a packet, from the rule_id of its tc_plugin_ctx: the
+ * egress_id of the plugin's egress_target_plans record, 0 for any other rule.
+ * Hooks after the core see it on every packet of the flow, so a plugin that
+ * encapsulates in post_apply touches the packets of its own targets only,
+ * also where several targets share one interface; see docs/PLUGIN.md.
+ */
+#define VEER_EGRESS_RULE_ID_BASE 0xFFFF0000U
+
+static __always_inline __u32 veer_rule_egress_id(__u32 rule_id)
+{
+	if ((rule_id & VEER_EGRESS_RULE_ID_BASE) != VEER_EGRESS_RULE_ID_BASE)
+		return 0;
+	return rule_id & VEER_POLICY_EGRESS_MAX;
+}
+
 #endif
