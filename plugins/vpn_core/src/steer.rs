@@ -53,6 +53,9 @@ pub(crate) const TX_LIMIT: usize = 256;
 /// More changed clients than this are evicted per steered interface: one
 /// flow-table walk each instead of one per client.
 const EVICT_EACH_MAX: usize = 32;
+/// The place of the MAC and source rules, next to "if:<name>" of each
+/// interface rule.
+const SCOPE: &str = "scope";
 const REMARK_MAX: usize = 64;
 
 fn invalid(message: &str) -> veer_plugin::Error {
@@ -277,6 +280,9 @@ pub(crate) fn target_record(key: &str, lease: &Value, ipv6_route: bool) -> Value
     rec
 }
 
+/// The interfaces flows enter by, name -> ifindex.
+pub(crate) type Place = BTreeMap<String, u64>;
+
 /// A LAN interface as steering binds it.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Lan {
@@ -296,6 +302,11 @@ impl Lan {
             self.ports.iter().map(|p| p.0.clone()).collect()
         }
     }
+
+    /// The interface and its ports: a flow records the port it entered by.
+    fn place(&self, name: &str) -> Place {
+        std::iter::once((name.to_string(), self.ifindex)).chain(self.ports.iter().cloned()).collect()
+    }
 }
 
 /// The maps, hook interfaces and per-client signatures a plan compiles to.
@@ -305,12 +316,15 @@ pub(crate) struct Compiled {
     pub steer: Vec<String>,
     /// Evict selector ("mac:…", "ip:…", "if:…") -> signature of the choice.
     pub selectors: BTreeMap<String, String>,
+    /// Where the clients of the selectors enter: each "if:…" and SCOPE.
+    pub places: BTreeMap<String, Place>,
+    /// The signatures as versions up to 0.22.2 made them, with the names of
+    /// the interfaces in them.
+    pub legacy: BTreeMap<String, String>,
     /// Interfaces of rules that exist but are not present now.
     pub missing: Vec<String>,
     /// Exits of enabled rules that are not applied: their devices are dropped.
     pub missing_exits: Vec<String>,
-    /// A LAN interface -> the interfaces its flows entered by.
-    pub expand: BTreeMap<String, Vec<String>>,
 }
 
 fn lpm_key(p: &crate::Prefix) -> String {
@@ -327,7 +341,6 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
             for (_, index) in &l.ports {
                 out.entries.insert(("steer_ports".to_string(), u32hex(*index)), format!("{}0000", l.mac));
             }
-            out.expand.insert(name.to_string(), l.bound(name));
         }
         found
     };
@@ -343,12 +356,12 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
         for name in &interfaces {
             if let Some(l) = resolve(&mut out, name) {
                 scope_bound.extend(l.bound(name));
+                out.places.entry(SCOPE.to_string()).or_default().extend(l.place(name));
             } else if !out.missing.contains(name) {
                 out.missing.push(name.clone());
             }
         }
     }
-    // A rule's clients move when the interfaces it is taken at change.
     let scope = scope_bound.iter().cloned().collect::<Vec<_>>().join(",");
     let bypass_sig = direct::of(plan).signature();
     for r in &rules {
@@ -383,6 +396,7 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
                 for (_, index) in &l.ports {
                     out.entries.insert(("steer_ifaces".to_string(), u32hex(*index)), choice.clone());
                 }
+                out.places.insert(format!("if:{value}"), l.place(value));
                 ("steer_ifaces", u32hex(l.ifindex), format!("if:{value}"), l.bound(value).join(","))
             }
             "mac" => ("steer_macs", format!("{}0000", value.replace(':', "")), format!("mac:{value}"), scope.clone()),
@@ -395,8 +409,11 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
             }
         };
         out.entries.insert((map.to_string(), key), choice.clone());
-        let sig = if flags & F_DIRECT != 0 { format!("{choice}|{rule_scope}") } else { format!("{choice}|{rule_scope}|{bypass_sig}") };
-        out.selectors.insert(selector, fnv(&sig));
+        // The choice alone: the interfaces it is taken at are the rule's
+        // place, so a port that comes or goes moves only its own flows.
+        let bypass = if flags & F_DIRECT != 0 { String::new() } else { format!("|{bypass_sig}") };
+        out.legacy.insert(selector.clone(), fnv(&format!("{choice}|{rule_scope}{bypass}")));
+        out.selectors.insert(selector, fnv(&format!("{choice}{bypass}")));
     }
     if rules.iter().any(|r| text(r, "match") != "interface") {
         steer.extend(scope_bound);
@@ -405,16 +422,43 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
     out
 }
 
-/// What a sync left in KV: the generation in steer_config and the
-/// signatures it evicted against.
-fn saved_state(ctx: &Ctx) -> Result<(u64, BTreeMap<String, String>)> {
-    let state = ctx.host.kv_get(STATE_KEY)?.map(|r| r.get("data").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null);
-    let generation = js::number(g(&state, "generation"));
-    let selectors = match g(&state, "selectors") {
-        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), js::string(v))).collect(),
-        _ => BTreeMap::new(),
-    };
-    Ok((if generation.is_finite() && generation > 0.0 { generation as u64 } else { 0 }, selectors))
+/// What a sync left in KV: the generation in steer_config, and the
+/// signatures and places it evicted against.
+#[derive(Default)]
+struct Saved {
+    generation: u64,
+    selectors: BTreeMap<String, String>,
+    /// None in a state of a version up to 0.22.2.
+    places: Option<BTreeMap<String, Place>>,
+}
+
+impl Saved {
+    fn load(ctx: &Ctx) -> Result<Saved> {
+        let state = ctx.host.kv_get(STATE_KEY)?.map(|r| g(&r, "data").clone()).unwrap_or(Value::Null);
+        let generation = js::number(g(&state, "generation"));
+        let fields = |value: &Value| value.as_object().cloned().unwrap_or_default();
+        let place = |value: &Value| fields(value).iter().filter_map(|(name, index)| Some((name.clone(), index.as_u64()?))).collect();
+        Ok(Saved {
+            generation: if generation.is_finite() && generation > 0.0 { generation as u64 } else { 0 },
+            selectors: fields(g(&state, "selectors")).iter().map(|(k, v)| (k.clone(), js::string(v))).collect(),
+            places: g(&state, "places").as_object().map(|places| places.iter().map(|(k, v)| (k.clone(), place(v))).collect()),
+        })
+    }
+
+    /// Reads a state without places as one that has them: a signature that
+    /// still describes the plan is the current one, so that an upgrade moves
+    /// no flows.
+    fn upgraded(mut self, c: &Compiled) -> Saved {
+        if self.places.is_none() {
+            for (selector, sig) in &mut self.selectors {
+                if c.legacy.get(selector) == Some(sig) {
+                    *sig = c.selectors[selector].clone();
+                }
+            }
+            self.places = Some(c.places.clone());
+        }
+        self
+    }
 }
 
 pub(crate) fn not_loaded(err: &veer_plugin::Error) -> bool {
@@ -427,8 +471,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// A LAN interface and, for a bridge, its ports. The link list is read
-    /// only for a bridge, at most once per call of `links`.
-    fn lan_link(&self, name: &str, links: &std::cell::OnceCell<Vec<Value>>) -> Option<Lan> {
+    /// only for a bridge, at most once per `links`, which keeps its error.
+    fn lan_link(&self, name: &str, links: &std::cell::OnceCell<Result<Vec<Value>>>) -> Option<Lan> {
         let info = self.host.call("net.link.get", json!([name])).ok()?;
         let index = js::number(g(&info, "ifindex"));
         if !(index.is_finite() && index > 0.0) {
@@ -439,7 +483,9 @@ impl<'a> Ctx<'a> {
         if text(&info, "kind") != "bridge" || mac.len() != 12 || !mac.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(lan);
         }
-        let list = links.get_or_init(|| js::array(&self.host.call("net.link.list", json!([])).unwrap_or(Value::Null)));
+        let Ok(list) = links.get_or_init(|| Ok(js::array(&self.host.call("net.link.list", json!([]))?))) else {
+            return Some(lan);
+        };
         let mut ports: Vec<(String, u64)> = list
             .iter()
             .filter(|l| text(l, "master_name") == name && !text(l, "name").is_empty())
@@ -455,9 +501,14 @@ impl<'a> Ctx<'a> {
         Some(lan)
     }
 
-    pub(crate) fn compile_plan(&self, plan: &Value, exits: &BTreeMap<String, Exit>) -> Compiled {
+    pub(crate) fn compile_plan(&self, plan: &Value, exits: &BTreeMap<String, Exit>) -> Result<Compiled> {
         let links = std::cell::OnceCell::new();
-        compile(plan, exits, &|name| self.lan_link(name, &links))
+        let compiled = compile(plan, exits, &|name| self.lan_link(name, &links));
+        // Without the list every bridge looks as if it had lost its ports.
+        match links.into_inner() {
+            Some(Err(err)) => Err(err),
+            _ => Ok(compiled),
+        }
     }
 
     /// Declares one egress target per applied exit and removes the rest, in
@@ -590,8 +641,9 @@ impl<'a> Ctx<'a> {
         let leases = self.all_leases()?;
         self.sync_targets(&leases)?;
         let plan = self.steer_plan()?;
-        let compiled = self.compile_plan(&plan, &exits(&leases, self.ipv6_route));
-        let (generation, old) = saved_state(self)?;
+        let compiled = self.compile_plan(&plan, &exits(&leases, self.ipv6_route))?;
+        let saved = Saved::load(self)?;
+        let generation = saved.generation;
         let active = !compiled.steer.is_empty();
         // Maps before hooks, so a hook never runs on maps of an older plan;
         // an object that is not loaded yet gets its maps after the hooks.
@@ -621,9 +673,10 @@ impl<'a> Ctx<'a> {
         self.st.steer_active = active;
         self.proxy_share(active, &destinations);
         let egress: Vec<u64> = exits(&leases, self.ipv6_route).values().map(|e| e.egress_id).collect();
-        self.steer_evict(&old, &compiled, &egress)?;
-        if next != generation || old != compiled.selectors {
-            self.host.kv_set(STATE_KEY, &json!({"generation": next, "selectors": compiled.selectors}))?;
+        let current = next == generation && saved.selectors == compiled.selectors && saved.places.as_ref() == Some(&compiled.places);
+        self.steer_evict(&saved.upgraded(&compiled), &compiled, &egress);
+        if !current {
+            self.host.kv_set(STATE_KEY, &json!({"generation": next, "selectors": compiled.selectors, "places": compiled.places}))?;
         }
         direct.map(|_| ())
     }
@@ -635,7 +688,7 @@ impl<'a> Ctx<'a> {
         if known && (!self.st.steer_active || self.st.steer_generation == 0) {
             return Ok(());
         }
-        if !known && saved_state(self)?.0 == 0 {
+        if !known && Saved::load(self)?.generation == 0 {
             return Ok(());
         }
         let intact = known && self.sentinel().ok() == Some(self.st.steer_generation);
@@ -649,66 +702,68 @@ impl<'a> Ctx<'a> {
     }
 
     /// Moves the flows of every client whose choice changed: they are
-    /// sticky to the exit they started on. A large change evicts per
-    /// steered interface and per VPN egress target instead.
-    fn steer_evict(&self, old: &BTreeMap<String, String>, c: &Compiled, egress: &[u64]) -> Result<()> {
-        let mut changed: Vec<&String> = Vec::new();
-        for (selector, sig) in &c.selectors {
-            if old.get(selector) != Some(sig) {
-                changed.push(selector);
-            }
-        }
-        for selector in old.keys() {
-            if !c.selectors.contains_key(selector) {
-                changed.push(selector);
-            }
-        }
-        if changed.is_empty() {
-            return Ok(());
-        }
-        let mut filters: Vec<Value> = Vec::new();
-        // Flows record the interface they entered by: a bridge's ports.
-        let entered = |name: &str| -> Vec<String> {
-            let mut names = vec![name.to_string()];
-            match c.expand.get(name) {
-                Some(bound) => names.extend(bound.iter().cloned()),
-                None => {
-                    if let Some(l) = self.lan_link(name, &std::cell::OnceCell::new()) {
-                        names.extend(l.bound(name));
-                    }
-                }
-            }
-            names.sort();
-            names.dedup();
-            names
+    /// sticky to the exit they started on. Where only the interfaces a rule
+    /// is taken at changed, such as the ports of a bridge, it moves what
+    /// entered by those that came or went and leaves the others alone. A
+    /// large change evicts per interface and per VPN egress target instead.
+    fn steer_evict(&self, old: &Saved, c: &Compiled, egress: &[u64]) {
+        let nowhere = BTreeMap::new();
+        let before = old.places.as_ref().unwrap_or(&nowhere);
+        let entered = |places: &BTreeMap<String, Place>, group: &str| -> BTreeSet<u64> { places.get(group).into_iter().flat_map(|place| place.values().copied()).collect() };
+        // An interface that is gone has only its index left.
+        let names: BTreeMap<u64, &String> = c.places.values().flatten().map(|(name, index)| (*index, name)).collect();
+        let at = |index: &u64| match names.get(index) {
+            Some(name) => ("in_interface", json!(name)),
+            None => ("in_ifindex", json!(index)),
         };
-        if changed.len() > EVICT_EACH_MAX {
-            let mut names: BTreeSet<String> = c.steer.iter().cloned().collect();
-            for selector in &changed {
-                if let Some(name) = selector.strip_prefix("if:") {
-                    names.extend(entered(name));
-                }
+        let (changed, kept): (BTreeSet<&String>, BTreeSet<&String>) =
+            old.selectors.keys().chain(c.selectors.keys()).partition(|selector| old.selectors.get(*selector) != c.selectors.get(*selector));
+        let many = changed.len() > EVICT_EACH_MAX;
+        // Interfaces all of whose flows move, and clients by themselves.
+        let mut interfaces: BTreeSet<u64> = BTreeSet::new();
+        let mut filters: Vec<Value> = Vec::new();
+        let client = |selector: &str| match selector.split_once(':') {
+            Some(("mac", mac)) => Some(json!({"client_mac": mac})),
+            Some(("ip", prefix)) => Some(json!({"client_ip": prefix})),
+            _ => None,
+        };
+        for selector in &changed {
+            match client(selector) {
+                Some(filter) if !many => filters.push(filter),
+                Some(_) => {}
+                None => interfaces.extend(entered(before, selector).union(&entered(&c.places, selector))),
             }
-            filters.extend(names.into_iter().map(|name| json!({"in_interface": name})));
+        }
+        if many {
+            interfaces.extend(before.values().chain(c.places.values()).flat_map(|place| place.values()));
             // Flows of clients no rule steers any more, wherever they entered.
             filters.extend(egress.iter().map(|id| json!({"egress_id": id})));
+        }
+        for selector in kept.iter().filter(|selector| client(selector).is_none()) {
+            interfaces.extend(entered(before, selector).symmetric_difference(&entered(&c.places, selector)));
+        }
+        let clients: Vec<Value> = kept.iter().filter_map(|selector| client(selector)).collect();
+        let moved: Vec<u64> = entered(before, SCOPE).symmetric_difference(&entered(&c.places, SCOPE)).filter(|index| !interfaces.contains(index)).copied().collect();
+        if clients.len() * moved.len() > EVICT_EACH_MAX {
+            interfaces.extend(moved);
         } else {
-            for selector in changed {
-                let (kind, value) = selector.split_once(':').unwrap_or(("", ""));
-                match kind {
-                    "mac" => filters.push(json!({"client_mac": value})),
-                    "ip" => filters.push(json!({"client_ip": value})),
-                    _ => filters.extend(entered(value).into_iter().map(|name| json!({"in_interface": name}))),
-                }
+            for index in &moved {
+                let (field, value) = at(index);
+                filters.extend(clients.iter().cloned().map(|mut filter| {
+                    filter[field] = value.clone();
+                    filter
+                }));
             }
         }
+        filters.extend(interfaces.iter().map(|index| {
+            let (field, value) = at(index);
+            json!({field: value})
+        }));
         for filter in filters {
             if let Err(err) = self.host.call("dataplane.flows.evict", json!([filter])) {
-                // An interface that is gone has no flows to move.
                 self.host.warn(&format!("Steering flow eviction failed: {err}"));
             }
         }
-        Ok(())
     }
 
     // ------------------------------------------------------------ actions
@@ -717,7 +772,7 @@ impl<'a> Ctx<'a> {
         let plan = self.steer_plan()?;
         let leases = self.all_leases()?;
         let exits = exits(&leases, self.ipv6_route);
-        let compiled = self.compile_plan(&plan, &exits);
+        let compiled = self.compile_plan(&plan, &exits)?;
         let targets = self.own_targets();
         let candidates: Vec<Value> = js::array(&self.host.call("net.link.list", json!([]))?)
             .into_iter()

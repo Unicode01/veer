@@ -10,10 +10,13 @@
 #   names   names.py: names resolved by DNS Core that use the exit although
 #           their addresses are in a direct rule set, through restarts of
 #           the plugins and the daemon (4.12); about 2 minutes
+#   ports   ports.py: open connections of a steered bridge while a port of
+#           it comes and goes (2.1.4); about 1 minute
 #
 # Staged next to this file:
 #
-#   direct.py names.py this directory's files
+#   direct.py names.py ports.py
+#                      this directory's files
 #   netns_wrap.sh      crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer               the daemon (static musl build, with its eBPF objects:
 #                      VEER_EBPF_OBJECT_DIR at build time)
@@ -23,7 +26,7 @@
 #
 # The machine needs python3, wg, bpftool and the wireguard module.
 #
-# usage: run.sh [direct|names]
+# usage: run.sh [direct|names|ports]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -31,9 +34,9 @@ D=$(cd "$(dirname "$0")" && pwd)
 cd "$D" || exit 1
 RUN=${1:-direct}
 case $RUN in
-direct | names) ;;
+direct | names | ports) ;;
 *)
-	echo "usage: run.sh [direct|names]"
+	echo "usage: run.sh [direct|names|ports]"
 	exit 2
 	;;
 esac

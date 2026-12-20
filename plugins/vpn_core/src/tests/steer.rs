@@ -45,6 +45,23 @@ impl Env {
         self.act_err("steering_apply", json!({"plan": plan}))
     }
 
+    /// A port of the bridge br-lan.
+    fn port(&self, name: &str, ifindex: u64) {
+        self.st().inventory.push(json!({"name": name, "ifindex": ifindex, "kind": "veth", "master_name": "br-lan"}));
+    }
+
+    fn state(&self) -> Value {
+        self.fake().kv("steer_state").expect("steering state")["data"].clone()
+    }
+
+    fn put_state(&self, state: &Value) {
+        self.fake().call_builtin("kv.set", &[json!("steer_state"), state.clone()]).unwrap();
+    }
+
+    fn unplug(&self, name: &str) {
+        self.st().inventory.retain(|l| l["name"] != name);
+    }
+
     fn generation(&self) -> String {
         self.steer_map("steer_config").get("00000000").cloned().unwrap_or_default()
     }
@@ -469,19 +486,134 @@ fn a_bridge_with_ports_is_steered_at_its_ports() {
     );
     assert_eq!(h.act("steering_get", json!({}))["steer_interfaces"], json!(["lan0", "lan1"]));
 
-    // A port leaving the bridge is no longer steered; the clients move.
+    // A port leaving the bridge is no longer steered.
     h.st().inventory.retain(|l| l["name"] != "lan1");
     h.timer("tunnel_event");
     assert_eq!(h.binding("steer")["data"], json!({"hook_id": "steer", "interfaces": ["lan0"]}));
     assert_eq!(h.steer_map("steer_ports").keys().cloned().collect::<Vec<_>>(), ["3c000000"]);
-    let evicted: Vec<String> = h.evictions().iter().map(|e| e.to_string()).collect();
-    assert!(evicted.contains(&r#"{"client_mac":"aa:bb:cc:dd:ee:01"}"#.to_string()), "{evicted:?}");
 
     // A bridge without ports is steered itself.
     h.st().inventory.retain(|l| l["name"] != "lan0");
     h.timer("tunnel_event");
     assert_eq!(h.binding("steer")["data"], json!({"hook_id": "steer", "interfaces": ["br-lan"]}));
     assert!(h.steer_map("steer_ports").is_empty());
+}
+
+/// An exit and a bridge br-lan (50) with the ports lan0 (60) and lan2 (62).
+fn bridge_exit() -> Env {
+    let h = wg_exit();
+    h.link_mut("br-lan", |l| l["address"] = json!("02:00:00:00:00:32"));
+    h.port("lan0", 60);
+    h.port("lan2", 62);
+    h
+}
+
+#[test]
+fn a_port_joining_or_leaving_a_bridge_moves_no_flows_of_its_siblings() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([{"match": "interface", "value": "br-lan", "exit": "default"}])));
+    h.evictions();
+    h.port("veth_dp0", 29);
+    h.timer("tunnel_event");
+    assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0", "lan2", "veth_dp0"]), "the new port is steered");
+    assert!(h.steer_map("steer_ifaces").contains_key("1d000000"));
+    // What entered there before the hook did took the default WAN.
+    assert_eq!(h.evictions(), [json!({"in_interface": "veth_dp0"})]);
+    // Nothing is left to move when the links are looked at again.
+    h.timer("tunnel_event");
+    h.reconcile();
+    assert!(h.evictions().is_empty());
+    // A deleted interface has no name to look up any more.
+    h.unplug("veth_dp0");
+    h.timer("tunnel_event");
+    assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0", "lan2"]));
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 29})]);
+    // The same name on another interface, as a guest's tap after a reboot.
+    h.port("veth_dp0", 30);
+    h.timer("tunnel_event");
+    h.evictions();
+    h.unplug("veth_dp0");
+    h.port("veth_dp0", 31);
+    h.timer("tunnel_event");
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 30}), json!({"in_interface": "veth_dp0"})]);
+    // Another choice still moves the whole bridge.
+    h.steer_apply(plan(json!([{"match": "interface", "value": "br-lan", "exit": "default", "ipv6": "allow"}])));
+    assert_eq!(
+        h.evictions(),
+        [json!({"in_interface": "veth_dp0"}), json!({"in_interface": "br-lan"}), json!({"in_interface": "lan0"}), json!({"in_interface": "lan2"})]
+    );
+}
+
+#[test]
+fn steered_clients_keep_their_flows_on_the_ports_that_stay() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([
+        {"match": "mac", "value": MAC, "exit": "default"},
+        {"match": "source", "value": "192.168.1.20", "exit": "default"}
+    ])));
+    h.evictions();
+    h.port("veth_dp0", 29);
+    h.timer("tunnel_event");
+    assert_eq!(
+        h.evictions(),
+        [json!({"client_ip": "192.168.1.20/32", "in_interface": "veth_dp0"}), json!({"client_mac": MAC, "in_interface": "veth_dp0"})]
+    );
+    h.unplug("veth_dp0");
+    h.timer("tunnel_event");
+    assert_eq!(h.evictions(), [json!({"client_ip": "192.168.1.20/32", "in_ifindex": 29}), json!({"client_mac": MAC, "in_ifindex": 29})]);
+
+    // With many clients the port is walked once, and still only the port.
+    let rules: Vec<Value> = (1..=40).map(|i| json!({"match": "source", "value": format!("192.168.1.{i}"), "exit": "default"})).collect();
+    h.steer_apply(plan(json!(rules)));
+    h.evictions();
+    h.port("veth_dp0", 30);
+    h.timer("tunnel_event");
+    assert_eq!(h.evictions(), [json!({"in_interface": "veth_dp0"})]);
+}
+
+#[test]
+fn links_that_cannot_be_listed_leave_the_steered_ports_alone() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([{"match": "interface", "value": "br-lan", "exit": "default"}])));
+    h.evictions();
+    let ports = h.binding("steer")["data"].clone();
+    h.st().link_list_fails = true;
+    h.timer("tunnel_event");
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.binding("steer")["data"], ports);
+    // The map check makes up for it.
+    h.st().link_list_fails = false;
+    h.port("veth_dp0", 29);
+    h.timer("tunnel_maps");
+    assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0", "lan2", "veth_dp0"]));
+    assert_eq!(h.evictions(), [json!({"in_interface": "veth_dp0"})]);
+}
+
+#[test]
+fn the_state_of_an_older_version_is_taken_over_without_moving_flows() {
+    let rules = json!([
+        {"match": "interface", "value": "br-lan", "exit": "default"},
+        {"match": "mac", "value": MAC, "exit": "default"},
+        {"match": "source", "value": "192.168.1.9", "action": "direct"}
+    ]);
+    let mut h = bridge_exit();
+    h.steer_apply(plan(rules.clone()));
+    h.evictions();
+    // What 0.22.2 left for this plan.
+    let current = h.state();
+    let old = json!({"generation": current["generation"], "selectors": {
+        "if:br-lan": "799d1d5a426d6a9b", "mac:aa:bb:cc:dd:ee:01": "799d1d5a426d6a9b", "ip:192.168.1.9/32": "069d7077edf3c232"
+    }});
+    h.put_state(&old);
+    h.reconcile();
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.state(), current, "kept in the new form");
+    // A choice that changed meanwhile still moves its clients.
+    let mut changed = old;
+    changed["selectors"]["mac:aa:bb:cc:dd:ee:01"] = json!("0000000000000000");
+    h.put_state(&changed);
+    h.reconcile();
+    assert_eq!(h.evictions(), [json!({"client_mac": MAC})]);
 }
 
 #[test]

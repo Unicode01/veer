@@ -90,6 +90,7 @@ struct World {
     sysctl: BTreeMap<String, f64>,
     ignore_create_alias: bool,
     inventory: Vec<Value>,
+    link_list_fails: bool,
     routes: Value,
     offloads: Value,
     vnet_header: bool,
@@ -153,7 +154,10 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         Ok(merge(json!({"os": "linux", "arch": "amd64", "available_features": features, "features": []}), info.clone()))
     });
     let s = w.clone();
-    fake.adapter("net.link.list", move |_| Ok(json!(s.lock().unwrap().inventory)));
+    fake.adapter("net.link.list", move |_| {
+        let st = s.lock().unwrap();
+        if st.link_list_fails { Err("net.link.list: interrupted".to_string()) } else { Ok(json!(st.inventory)) }
+    });
     let s = w.clone();
     fake.adapter("net.link.get", move |args| {
         let mut st = s.lock().unwrap();

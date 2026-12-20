@@ -539,6 +539,23 @@ fn prepared_kernel_rules_need_attachment_reset_for_egress_nat_changes() {
     assert!(!prepared_kernel_rules_need_attachment_reset(&[main.clone(), egress], &[main, drifted]));
 }
 
+// The Egress NAT of a bridge is one rule per port: a port that joins or
+// leaves takes no flows of the others with it.
+#[test]
+fn a_bridge_port_coming_or_going_purges_only_its_own_egress_flows() {
+    let port = |id: i64, name: &str, ifindex: u32| {
+        let mut item = egress_rule(id);
+        item.rule.in_interface = name.into();
+        item.in_if_index = ifindex as i64;
+        item.key.if_index = ifindex;
+        item
+    };
+    let two = vec![port(62, "lan0", 4), port(63, "lan2", 6)];
+    let three = vec![port(62, "lan0", 4), port(63, "lan2", 6), port(64, "veth_dp0", 29)];
+    assert!(collect_prepared_kernel_rule_flow_purge_targets(&two, &three).is_empty());
+    assert_eq!(collect_prepared_kernel_rule_flow_purge_targets(&three, &two), [target(64, revision(&three[2]), 0)].into());
+}
+
 #[test]
 fn flow_continuity_needs_the_same_id_revision_and_reply_paths() {
     let base = purge_rule(91, vec![3, 55], &[(55, 3)]);
