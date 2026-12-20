@@ -16,12 +16,16 @@
 
 mod cache;
 mod config;
+mod doh;
 mod exits;
 mod formats;
 mod hosts;
 mod lists;
+mod querylog;
 mod rules;
+mod secure;
 mod server;
+mod tunnel;
 mod wire;
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,12 +38,13 @@ use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::service::ServiceThread;
 use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value};
 
-use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, Proxy, RuleRecord, Settings};
+use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, Proxy, RuleRecord, Settings, Upstream, PUBLIC_SERVERS};
 use exits::Exits;
 use formats::Reader;
 use lists::{hex_decode, Finished};
+use querylog::Wanted;
 use rules::{Action, ListTable, RuleSet, Rules, Table};
-use server::{Control, ListenStatus, LookupExit};
+use server::{Control, ListenStatus, LookupExit, Source};
 
 const RECORD_KEY: &str = "default";
 /// Addresses changed on a listen interface: bring the listeners in step.
@@ -262,7 +267,7 @@ impl Plugin for DnsCore {
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 let id = js::text(g(g(ctx, "action"), "id"));
-                if msg.request_read_only() && matches!(id.as_str(), "flush_cache" | "refresh_lists") {
+                if msg.request_read_only() && matches!(id.as_str(), "flush_cache" | "refresh_lists" | "clear_query_log") {
                     bail!("read-only mode is on; run `veer readonly off` on the host before calling {id}");
                 }
                 match id.as_str() {
@@ -273,6 +278,13 @@ impl Plugin for DnsCore {
                     "flush_cache" => {
                         if let Some(service) = &self.service {
                             service.request(CONTROL_TIMEOUT, Control::Flush)?;
+                        }
+                        Ok(Outcome::Done)
+                    }
+                    "query_log" => self.query_log(&payload),
+                    "clear_query_log" => {
+                        if let Some(service) = &self.service {
+                            service.request(CONTROL_TIMEOUT, Control::ClearLog)?;
                         }
                         Ok(Outcome::Done)
                     }
@@ -307,6 +319,8 @@ fn group_json(group: &Group) -> Value {
         "strategy": group.upstream.strategy.as_str(),
         "interface": group.upstream.interface,
         "through_exit": group.upstream.through_exit,
+        "bootstrap": group.upstream.bootstrap.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
+        "proxy": group.upstream.proxy.as_ref().map(|proxy| proxy.url.clone()),
     })
 }
 
@@ -463,15 +477,26 @@ fn pick_interface(host: &Host, subscription: &Subscription, groups: &[Group]) ->
     if !default.interface.is_empty() {
         return Ok(default.interface.clone());
     }
-    interface_to(host, default.servers.first().copied().unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53))))
+    let server = default.servers.iter().find_map(config::Server::address);
+    interface_to(host, server.unwrap_or(PUBLIC_SERVERS[0]))
 }
 
 /// The DNS servers asked over `interface`: those of the groups bound to it,
-/// then public ones when it is a VPN exit, then the default group's.
+/// then public ones when it is a VPN exit, then the default group's. They
+/// are asked by the host, which speaks plain DNS only: for a group with
+/// servers over TLS alone, its bootstrap servers.
 fn list_resolvers(groups: &[Group], interface: &str, exit: bool) -> Vec<String> {
-    let bound = groups.iter().filter(|group| group.upstream.interface == interface).flat_map(|group| &group.upstream.servers).map(SocketAddr::to_string);
+    let plain = |upstream: &Upstream| match upstream.plain_servers() {
+        none if none.is_empty() => upstream.bootstrap.clone(),
+        servers => servers,
+    };
+    let bound = groups.iter().filter(|group| group.upstream.interface == interface).flat_map(|group| plain(&group.upstream)).map(|server| server.to_string());
     let public = EXIT_RESOLVERS.iter().filter(|_| exit).map(|server| server.to_string());
-    let default = groups[0].upstream.servers.iter().map(SocketAddr::to_string);
+    let default = match plain(&groups[0].upstream) {
+        none if none.is_empty() && !groups[0].upstream.servers.is_empty() => PUBLIC_SERVERS.to_vec(),
+        servers => servers,
+    };
+    let default = default.iter().map(SocketAddr::to_string);
     let mut servers: Vec<String> = Vec::new();
     for server in bound.chain(public).chain(default) {
         if servers.len() < MAX_RESOLVERS && !servers.contains(&server) {
@@ -578,12 +603,14 @@ impl DnsCore {
                 _ => problems.push(format!("{interface}: no such interface")),
             }
         }
-        let servers = groups.iter().flat_map(|group| group.upstream.servers.iter());
-        if let Some(own) = servers
-            .clone()
-            .find(|server| listen.iter().any(|entry| config::canonical_ip(entry.address.ip()) == config::canonical_ip(server.ip()) && entry.address.port() == server.port()))
-        {
-            bail!("upstream server {own} is this server's own address");
+        let own = |server: &SocketAddr| listen.iter().any(|entry| config::canonical_ip(entry.address.ip()) == config::canonical_ip(server.ip()) && entry.address.port() == server.port());
+        for upstream in groups.iter().map(|group| &group.upstream) {
+            if let Some(server) = upstream.servers.iter().find(|server| server.address().as_ref().is_some_and(own)) {
+                bail!("upstream server {server} is this server's own address");
+            }
+            if let Some(server) = upstream.bootstrap.iter().find(|server| own(server)) {
+                bail!("bootstrap server {server} is this server's own address");
+            }
         }
         if settings.listen_interfaces.is_empty() {
             problems.push("no listen interface is set".to_string());
@@ -610,6 +637,9 @@ impl DnsCore {
             hosts,
             rules: Arc::new(rules),
             block_response: settings.block_response,
+            stale_seconds: settings.stale_seconds,
+            prefetch: settings.prefetch,
+            query_log: settings.query_log,
             ..Config::default()
         };
         if self.service.as_ref().is_some_and(|service| !service.is_running()) {
@@ -1079,6 +1109,34 @@ impl DnsCore {
         json!({"state": state, "addresses": exit.addresses, "kept": exit.held, "error": error})
     }
 
+    /// A part of the query log, newest first: `search` is looked for in
+    /// names, clients and the keys of rule sets, `rules` are keys that
+    /// match it by their name, `result` picks how the queries were answered,
+    /// and `before` continues where the last part ended.
+    fn query_log(&self, payload: &Value) -> Result<Outcome> {
+        let sources = match js::text(g(payload, "result")).as_str() {
+            "" | "all" => Vec::new(),
+            "blocked" => vec![Source::Blocked],
+            "upstream" => vec![Source::Upstream],
+            "cache" => vec![Source::Cache, Source::Stale],
+            "hosts" => vec![Source::Hosts],
+            "failed" => vec![Source::Failed],
+            other => bail!("result must be all, blocked, upstream, cache, hosts or failed, not {other:?}"),
+        };
+        let wanted = Wanted {
+            search: js::text(g(payload, "search")).trim().to_ascii_lowercase(),
+            rules: js::array(g(payload, "rules")).iter().take(config::MAX_RULE_SETS).map(js::text).collect(),
+            sources,
+            before: g(payload, "before").as_u64(),
+            limit: g(payload, "limit").as_u64().map_or(querylog::MAX_PAGE, |limit| limit.min(querylog::MAX_PAGE as u64) as usize),
+        };
+        let log = match self.service.as_ref().filter(|service| service.is_running()) {
+            Some(service) => service.request(CONTROL_TIMEOUT, |reply| Control::Log(wanted, reply))?,
+            None => json!({"enabled": false, "capacity": querylog::CAPACITY, "total": 0, "entries": [], "next": null}),
+        };
+        Ok(Outcome::Value(log))
+    }
+
     fn lookup(&self, payload: &Value) -> Result<Outcome> {
         let name = js::text(g(payload, "name"));
         let Some(wire_name) = wire::name_from_text(&name).filter(|wire_name| wire_name.len() > 1) else {
@@ -1105,7 +1163,7 @@ impl DnsCore {
             "name": name,
             "type": wire::type_text(qtype),
             "source": found.source.as_str(),
-            "server": found.server.map(|server| server.to_string()),
+            "server": found.server.as_deref(),
             "rule": found.rule,
             "upstream": found.group,
             "through_exit": found.exit.map(|exit| self.exit_json(&exit)),

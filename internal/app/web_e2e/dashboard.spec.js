@@ -2200,7 +2200,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)')).fill('');
   await saveSettings.click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' }, enabled: true } });
+  expect(writes[0]).toEqual({ method: 'PUT', resource: 'settings', key: 'default', body: { data: { enabled: true, listen_interfaces: ['br-lan', 'br-guest', 'br-iot'], port: 5353, cache_entries: 20000, min_ttl: 30, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero', stale_seconds: 0, prefetch: false }, enabled: true } });
   await expect(settings.getByLabel(text('本地名称 TTL（秒）', 'Local TTL (s)'))).toHaveValue('60');
 
   // Local names: the table lists the records; a new one is saved under a
@@ -2253,7 +2253,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await groups.getByLabel(text('出口接口（可空）', 'Interface (optional)')).fill('wg1');
   await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(4);
-  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1', through_exit: false }, enabled: true } });
+  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' }, enabled: true } });
   await expect(groups.locator('tbody tr')).toHaveCount(2);
 
   // Lookups say where the answer came from; an error stays in the card.

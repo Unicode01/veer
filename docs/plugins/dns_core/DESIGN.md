@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-Status: lab. Phase 1a (forwarding, cache, hosts, status page) is accepted; for 1b (blocking and steering to upstreams) see section 10; for 1c (handing out this router in lan_core with one click) and 1d (DoT/DoH upstreams, query log) see section 9.
+Status: lab. Phase 1a (forwarding, cache, hosts, status page) is accepted; for 1b (blocking and steering to upstreams) see section 10; for 1c (handing out this router in lan_core with one click) see section 11; for 1d (DoT/DoH upstreams, query log) see chapter 15.
 
 ## 1. Goals
 
@@ -65,9 +65,11 @@ When an answer is larger than the UDP size the client can receive (the value dec
 - NXDOMAIN and empty NOERROR: `min(TTL, MINIMUM)` of the SOA in the authority section as in RFC 2308, at most `negative_max_ttl`; without an SOA they are not cached.
 - Not cached: answers with TC=1 and other rcodes (SERVFAIL and so on).
 - The capacity is limited by the number of entries (10000 by default) and the size of one entry (4096 bytes); when it is full, the least recently used entry goes.
+- An expired answer can still be given while a new one is fetched, and answers in use can be renewed early; both are off by default (0.6.0, see 15.2).
 
 ### Upstreams
 
+- What follows is about servers that are asked in plain DNS; those over TLS (0.6.0) are in 15.1.
 - Every query opens a new UDP socket (the kernel assigns a random source port) and connects it to the upstream, which together with a random ID guards against forged answers.
 - `race` (default): all servers of the group are asked at the same time, and the first valid answer wins. `order`: they are asked in order; when a server has not answered within `timeout_ms` (2 s by default) or has answered with a failure, the next one is asked. The server asked first is not given up: a valid answer that arrives late still counts.
 - When an answer has TC, the same server is asked again over TCP.
@@ -105,8 +107,8 @@ TCP clients: a length prefix of two bytes, at most 64 connections, closed after 
 
 | Resource | Contents |
 |---|---|
-| `settings` (one record, key `default`) | `enabled`, `listen_interfaces`, `port` (default 53), `cache_entries`, `min_ttl`, `max_ttl`, `negative_max_ttl`, `local_ttl`, `block_response` (`zero` / `nxdomain`, 1b) |
-| `upstreams` (one per group, at most 16 groups) | `servers` (`223.5.5.5`, `119.29.29.29:53`, `[2400:3200::1]:53`), `strategy` (`race` / `order`), `timeout_ms`, `interface` (1b, can be empty), `through_exit` (0.3.0, see section 12); the group `default` answers names that no rule sends elsewhere |
+| `settings` (one record, key `default`) | `enabled`, `listen_interfaces`, `port` (default 53), `cache_entries`, `min_ttl`, `max_ttl`, `negative_max_ttl`, `local_ttl`, `block_response` (`zero` / `nxdomain`, 1b); `stale_seconds`, `prefetch`, `query_log` (0.6.0, chapter 15) |
+| `upstreams` (one per group, at most 16 groups) | `servers` (`223.5.5.5`, `119.29.29.29:53`, `[2400:3200::1]:53`), `strategy` (`race` / `order`), `timeout_ms`, `interface` (1b, can be empty), `through_exit` (0.3.0, see section 12); `bootstrap`, `proxy`, `proxy_username`, `proxy_password` and servers of the form `tls://` and `https://` (0.6.0, see 15.1); the group `default` answers names that no rule sends elsewhere |
 | `hosts` (one per name) | `name`, `addresses`, `enabled`; a name that starts with `*.` stands for all names under this suffix |
 | `rules` (1b, one per rule set, at most 32) | `name`, `enabled`, `action`, `upstream`, `domains`, `url`, `interval_hours`, `interface`, see 10.1; `category` (0.4.0, 13.4); `file`, `proxy`, `proxy_username`, `proxy_password` (0.5.0, chapter 14) |
 | `list_state` (1b, written by the plugin, one per rule set with a subscription or a file, with the same key) | See 10.6 |
@@ -114,12 +116,14 @@ TCP clients: a length prefix of two bytes, at most 64 connections, closed after 
 
 | Action | Description |
 |---|---|
-| `status` (query) | Statistics: queries, cache hits, local answers, forwarded, upstream timeouts, SERVFAIL, cache entries, average latency of the upstreams, queries in flight; since 1b also `blocked`, `entries` and `hits` of every rule set, the server statistics of every upstream group (`groups`), and `list_state` of every subscription (`lists`, with which the page shows the state of subscriptions without reading the resource `list_state`); since 0.5.0 `updating`, see 14.4 |
+| `status` (query) | Statistics: queries, cache hits, local answers, forwarded, upstream timeouts, SERVFAIL, cache entries, average latency of the upstreams, queries in flight; since 1b also `blocked`, `entries` and `hits` of every rule set, the server statistics of every upstream group (`groups`), and `list_state` of every subscription (`lists`, with which the page shows the state of subscriptions without reading the resource `list_state`); since 0.5.0 `updating`, see 14.4; since 0.6.0 `stale`, `refreshes`, `connections`, and `error` per server, see chapter 15 |
 | `lookup` (query) | Has the service resolve a name in the normal way and returns which step answered (hosts / cache / blocked / upstream), the rcode, the addresses and the time taken; with `rule` when blocked and `upstream` (the key of the group) when forwarded; since 0.5.0 `through_exit`, see 14.5 |
 | `flush_cache` | Empties the cache |
 | `refresh_lists` (1b) | Checks the subscriptions now; with `key` in the payload only one, which can also be an uploaded file (0.5.0) |
 | `interfaces` (query, 0.5.0) | The interfaces offered for upstream groups and downloads, see 14.1 |
 | `file_verify` (query, 0.5.0) | Called by the host before it keeps or deletes an uploaded file, see 14.3 |
+| `query_log` (query, 0.6.0) | The last queries, see 15.3 |
+| `clear_query_log` (0.6.0) | Empties the query log; refused in read-only mode |
 
 `problems` in the `status` record is a list of sentences for people about the parts of the configuration that are not in effect: local names that were refused (a wrong name or address, no address), listening interfaces that do not exist, listening interfaces without an address yet, no listening interface set, no upstream server set (only local names are answered); since 1b also: the interface that an upstream group is bound to does not exist, a `forward` rule set refers to a group that does not exist or has no server, a stored subscription table cannot be read (it is then downloaded again). Listening addresses that cannot be bound are not in `problems` but in the `error` of the address itself.
 
@@ -129,7 +133,7 @@ Values of `state`: `disabled` (`enabled` is false, the service does not run); `r
 
 - The service thread panics or returns by itself: `ServiceThread` catches it and calls `host.post`, the main instance counts it in `onWake` (`restarts` in `status`) and restarts the service after 1 s with the present configuration; from the fourth time on after 30 s.
 - The worker process ends (killed, crashed, out of memory, or stopped by the host because a handler timed out): the service thread is gone with the process, and no handler comes to start it again. The host brings it back: when a dedicated worker ends while its plugin is still enabled, the host starts a new worker after about 250 ms and runs the plugin's reconcile, and `onReconcile` reads the configuration again and starts the service thread; when it keeps ending within two minutes, the wait doubles up to 30 s (`control.worker` in `docs/PLUGIN.md`). On the test machine it answered again less than 0.5 s after `kill -9` of the worker.
-- No upstream is reachable: SERVFAIL, without falling back to expired cache entries (1a).
+- No upstream is reachable: SERVFAIL, without falling back to expired cache entries unless `stale_seconds` is set (0.6.0, see 15.2).
 - The plugin is disabled or uninstalled: the service thread is stopped and all sockets are closed. When the LAN still hands out this router as DNS then, devices cannot resolve names; in 1c lan_core says so when dns_core is not available and can fall back to the upstreams.
 - An invalid configuration (no upstream, a wrong address): it is refused, and the service goes on with the previous one.
 
@@ -171,7 +175,7 @@ About the p99: the service itself is on a par with dnsmasq on the same machine, 
 
 - **1b**: see section 10.
 - **1c**: see section 11.
-- **1d**: DoT / DoH upstreams, a query log (off by default).
+- **1d**: DoT / DoH upstreams, a query log (off by default): see chapter 15.
 
 ## 10. 1b: blocking and upstreams by name
 
@@ -597,3 +601,48 @@ When the answer belongs to an upstream group with `through_exit` (chapter 12), f
 `list_tests.rs` runs the downloads and imports against a fake host with a web server and a file area: proxy fields and interfaces, the order of the resolvers, retrying after a changed route, files replaced before, during and after an import, files that are missing or no list, `file_verify`, `updating`. `tests.rs` has the states of 14.5 with fake kernel tables. The proxy client itself is tested in the host (`plugin_control_client/tests.rs`) against HTTP and SOCKS5 proxies on loopback. The page has a Playwright case for all of it in `plugin_pages.spec.js`.
 
 Not tried yet: a download over a real VPN exit and through a proxy that other people run.
+
+## 15. Upstreams over TLS, answers past their TTL, and the query log (0.6.0)
+
+### 15.1 DNS over TLS and DNS over HTTPS
+
+A server in `servers` can be `tls://name[:port]` (port 853) or `https://name[:port]/path` (port 443, path `/dns-query` when left out; a trailing `{?dns}` is accepted). Plain and encrypted servers can be mixed in a group, and `race` / `order` work as in chapter 4.
+
+- TLS is done by the plugin itself (rustls, TLS 1.2 and 1.3), on the service thread and without blocking. The certificate is checked against the name, or the address, in the URL and the CA certificates of the system; without any (`ca-certificates` is not installed) these servers fail with that message. There is no setting that turns the check off and no fallback to plain DNS.
+- DNS over HTTPS uses `GET` (RFC 8484) over HTTP/2 or, when the server speaks nothing newer, HTTP/1.1. Every question has the ID 0.
+- A connection is kept, because setting one up costs several round trips. One connection carries up to 64 questions at once (over HTTP/1.1 one at a time); a server has at most 4, all servers together 64. A connection without questions is closed after 60 s, and nothing is sent to keep one open. A question whose connection ends is put once more over another one, within the 5 s of the query.
+- A step that hangs is given up: 2.5 s for the name, 2.5 s for each address up to the end of the TLS handshake, 5 s without a word while a question is open. After a failed setup the server rests for 250 ms, doubling to 4 s, so a dead server does not get a connection attempt per query. The last reason is in `error` of the server in `status`.
+- **Bootstrap**: the address of a server given by name is asked from `bootstrap` (addresses, plain DNS), over the interface of the group. Left empty, the plain servers of the group itself take its place, then the bootstrap servers and the plain servers of the group `default`, then 1.1.1.1, 8.8.8.8 and 223.5.5.5. The address is kept for its TTL, at least 60 s, and still used afterwards when nobody answers.
+- **Interface and proxy**: `interface` binds these connections as well. `proxy` is `http://host:port` or `socks5://host:port`, with the login in fields of its own and the password stored encrypted. The proxy resolves the names of the servers, so no bootstrap query is sent for them. A group with a proxy can only have encrypted servers: plain DNS over UDP would pass by the proxy, so this is refused instead of done silently.
+- Rule-set downloads of the host need plain DNS servers (14.1); for a group with encrypted servers only, its bootstrap servers are asked.
+
+### 15.2 Answers past their TTL, and answers renewed early
+
+- `stale_seconds` (0 = off, at most 604800): for so long after its TTL an answer in the cache is still given, with a TTL of 5 s, while a new one is asked for in the background. When the upstreams are down, names that were used before go on working for this time.
+- `prefetch` (off): an answer that was used at least twice and is asked for in the last tenth of its TTL is given as usual and renewed in the background, so names in constant use are not waited for.
+- Both happen only because of a query. There is no timer and no list of popular names, and a name that nobody asks for any more is not renewed.
+- Bounds: one answer is renewed at most every 5 s; at most 32 renewals run at once, and none is started while half of the 512 places for queries are taken. When a renewal fails, the old answer stays until `stale_seconds` are over. The memory is that of the cache, whose number of entries is limited as before.
+- For groups with `through_exit` (chapter 12) the addresses of an answer past its TTL are written to vpn_core's tables again before it is sent.
+- `status` counts `stale` (answers given past their TTL) and `refreshes`.
+
+### 15.3 The query log
+
+`query_log` (off by default) keeps the last 1000 queries of clients in the memory of the plugin's worker, less than half a megabyte. Nothing is written to disk; the log is gone when it is switched off, cleared, or the service is stopped. While it is off, a query costs one comparison.
+
+An entry has the time, the client's address, name, type and rcode, the `source` (`hosts`, `cache`, `stale`, `blocked`, `upstream`, `failed`), the rule set (`rule`) and the upstream group (`upstream`) that decided, the server that answered, the time taken, and for groups with `through_exit` `exit`: the number of addresses and how many are in vpn_core's tables. Lookups of the page and renewals of 15.2 are not in it.
+
+The action `query_log` reads it, newest first: `{"search", "rules", "result", "before", "limit"}`. `search` is part of a name, a client address or the key of a rule set; `rules` are keys that count as found too (the page knows the names of the rule sets, the log their keys); `result` is `all`, `blocked`, `upstream`, `cache` (also `stale`), `hosts` or `failed`; `limit` is at most 100. `next` in the result is the `before` of the next page, or null.
+
+Who may use the panel sees which device asked for which name: that is why the log is off until someone switches it on.
+
+### 15.4 The page
+
+- The fields for bootstrap servers and the proxy appear once a `tls://` or `https://` server is in the list.
+- The card "Query Log" is the last one. It has the switch, the search, the filter, "Refresh Log" and "Earlier Queries" (50 entries each). It is not refreshed by itself.
+- "Allow" and "Block" in a row write the name into the rule sets `quick_allow` and `quick_block`, which are created on first use and are ordinary rule sets in the list above. A name is taken out of the other one. The page says so when another rule set still allows the name, and it writes nothing while the rule set is being edited or is disabled.
+
+### 15.5 Tests
+
+`doh_tests.rs` checks HTTP/2 and HTTP/1.1 as bytes, `secure_tests.rs` runs against real TLS servers on loopback (DNS over TLS, HTTP/2, HTTP/1.1): reused connections, bootstrap, HTTP and SOCKS5 proxies, wrong certificates and names, servers that hang at every step. The cache and the log have unit tests; `plugin_pages.spec.js` has a Playwright case for the log, the quick rules and the encrypted upstreams.
+
+Not tried yet: public DoT and DoH servers, a proxy that other people run, and the load on the test machine.

@@ -147,6 +147,17 @@ async function expectCleanLayout(page, frame, label) {
   expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), label + ': dashboard scrolls sideways').toBeLessThanOrEqual(1);
 }
 
+// A plugin page is a frame in a process of its own: right after a long scroll the
+// browser may still send the mouse to where things were, and a click that comes
+// at once goes to another place. The button is pressed once the mouse is on it.
+async function clickFar(target) {
+  await expect(async () => {
+    await target.hover();
+    expect(await target.evaluate((el) => el.matches(':hover'))).toBe(true);
+  }).toPass();
+  await target.click();
+}
+
 // Long descriptions live behind a "?" whose text shows on hover, focus or tap.
 async function expectTip(page, frame, tip, text) {
   await tip.scrollIntoViewIfNeeded();
@@ -1695,6 +1706,195 @@ test('DNS page fetches lists over a chosen way, takes uploaded files and shows w
   await expect(exit).toHaveCount(0);
 });
 
+test('DNS page logs queries, turns names into rules and takes encrypted upstreams', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const records = {
+    settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'], port: 53 } }],
+    upstreams: [
+      { key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } },
+      { key: 'abroad', enabled: true, data: { servers: ['https://doh.example/dns-query'], proxy: 'socks5://192.168.1.2:1080', proxy_username: 'veer', proxy_password: '__redacted__' } }
+    ],
+    rules: [
+      { key: 'rules-0a1b2c3d', enabled: true, data: { name: '广告 Ads', action: 'block', domains: ['ads.example'] } },
+      { key: 'work', enabled: true, data: { name: 'Work', action: 'allow', domains: ['corp.example'] } }
+    ],
+    hosts: []
+  };
+  const now = Date.now();
+  const entry = (sequence, name, source, more) => ({ sequence, time: now - (100 - sequence) * 1000, client: '192.168.1.' + sequence, name, type: 'A', rcode: 'NOERROR', source, rule: null, upstream: null, server: null, elapsed_ms: 0, exit: null, ...more });
+  let log = [
+    entry(9, 'x.ads.example', 'blocked', { rule: 'rules-0a1b2c3d' }),
+    entry(8, 'a-rather-long-label-of-a-content-network.region-eu-central-1.cdn.provider.example', 'upstream', { upstream: 'abroad', server: 'https://doh.example/dns-query', elapsed_ms: 23.4, exit: { addresses: 3, kept: 1 }, type: 'HTTPS' }),
+    entry(7, 'nas.lan', 'hosts'),
+    entry(6, 'vpn.corp.example', 'cache', { upstream: 'default' }),
+    entry(5, 'gone.example', 'failed', { rcode: 'SERVFAIL', upstream: 'default', elapsed_ms: 5000 }),
+    entry(4, 'old.example', 'stale', { upstream: 'default' }),
+    entry(3, '7.1.168.192.in-addr.arpa', 'upstream', { type: 'PTR', rcode: 'NXDOMAIN', upstream: 'default', server: '223.5.5.5:53', elapsed_ms: 8 })
+  ];
+  const stats = { queries: 9, cache_hits: 2, cache_misses: 3, forwarded: 3, coalesced: 0, failed: 1, timeouts: 0, blocked: 1, stale: 4, refreshes: 6, connections: 2, cache: { entries: 4, capacity: 10000 }, rules: [],
+    groups: [{ key: 'default', interface: '', upstreams: [{ server: '223.5.5.5:53', sent: 3, answered: 3, failed: 0, timeouts: 0, average_ms: 8, last_ms: 8, demoted: false, error: '' }] },
+      { key: 'abroad', interface: '', upstreams: [{ server: 'https://doh.example/dns-query', sent: 2, answered: 0, failed: 2, timeouts: 0, average_ms: 0, last_ms: 0, demoted: false, error: "the server's certificate is for another name" }] }] };
+  const writes = [], asked = [];
+  const { frame } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, key, body, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (kind === 'resources') {
+      const recordKey = key || body.key;
+      writes.push({ method, resource: name, key: recordKey, data: body && body.data });
+      const saved = records[name].some((record) => record.key === recordKey && record.data.proxy_password);
+      records[name] = records[name].filter((record) => record.key !== recordKey);
+      if (method !== 'DELETE') {
+        // Like the host: a password left out is kept, and never shown.
+        const data = { ...body.data };
+        if (data.proxy_password || data.proxy_password === undefined && saved) data.proxy_password = '__redacted__';
+        records[name].push({ key: recordKey, enabled: true, data });
+      }
+      return {};
+    }
+    if (kind === 'files') return { area: 'rulesets', files: [] };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: [], restarts: 0 }, stats, exits: { state: 'active', error: '' }, updating: {}, lists: {} } };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
+    if (name === 'clear_query_log') { log = []; return {}; }
+    if (name === 'query_log') {
+      asked.push(payload);
+      const found = log.filter((item) => (!payload.search || item.name.includes(payload.search) || item.client.includes(payload.search) || (payload.rules || []).includes(item.rule))
+        && (payload.result === 'all' || item.source === payload.result || payload.result === 'cache' && item.source === 'stale') && (!payload.before || item.sequence < payload.before));
+      // Parts of five, whatever the page asks for.
+      return { result: { enabled: true, capacity: 1000, total: log.length, entries: found.slice(0, 5), next: found.length > 5 ? found[4].sequence : null } };
+    }
+    return undefined;
+  });
+  const button = (scope, a, b) => scope.getByRole('button', { name: text(a, b), exact: true });
+  const card = frame.locator('section').filter({ has: frame.getByRole('heading', { name: text('查询日志', 'Query Log'), exact: true }) });
+  const row = (name) => card.locator('tbody tr').filter({ hasText: name });
+
+  // Off by default; turning it on changes nothing else in the settings.
+  await expect(card).toContainText(text('日志已关闭', 'The log is off'));
+  await expect(button(card, '清空日志', 'Clear Log')).toBeHidden();
+  expect(asked).toEqual([]);
+  await clickFar(button(card, '开启日志', 'Turn Log On'));
+  await expect(card.locator('tbody tr')).toHaveCount(5);
+  expect(writes).toEqual([{ method: 'PUT', resource: 'settings', key: 'default', data: { enabled: true, listen_interfaces: ['br-lan'], port: 53, query_log: true } }]);
+  await expect(button(card, '关闭日志', 'Turn Log Off')).toBeVisible();
+  await expect(row('x.ads.example')).toContainText('广告 Ads');
+  await expect(row('x.ads.example')).toContainText(text('已拦截', 'Blocked'));
+  await expect(row('cdn.provider.example')).toContainText(text('登记了 1 / 3 个地址', '1 of 3 Registered'));
+  await expect(row('cdn.provider.example')).toContainText('23.4');
+  await expect(row('gone.example')).toContainText('SERVFAIL');
+  await expect(row('nas.lan').getByRole('button')).toHaveCount(0);
+  await clickFar(button(card, '更早的查询', 'Earlier Queries'));
+  await expect(card.locator('tbody tr')).toHaveCount(7);
+  await expect(button(card, '更早的查询', 'Earlier Queries')).toBeHidden();
+  await expect(row('old.example')).toContainText(text('过期缓存', 'Stale Cache'));
+  await expectCleanLayout(page, frame, 'dns query log');
+  await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+  await card.locator('tbody tr').first().scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath('dns-query-log.png') });
+
+  // Search and filter are the plugin's work; a rule set is found by its name.
+  const search = card.getByRole('textbox', { name: text('搜索', 'Search'), exact: true });
+  await search.fill('广告');
+  await expect(card.locator('tbody tr')).toHaveCount(1);
+  expect(asked.at(-1)).toEqual({ search: '广告', result: 'all', limit: 50, rules: ['rules-0a1b2c3d'] });
+  await search.fill('nothing');
+  await expect(card).toContainText(text('没有符合条件的查询。', 'No query matches.'));
+  await search.fill('');
+  await card.getByRole('combobox', { name: text('结果', 'Result'), exact: true }).selectOption('cache');
+  await expect(card.locator('tbody tr')).toHaveCount(2);
+  await card.getByRole('combobox', { name: text('结果', 'Result'), exact: true }).selectOption('all');
+  await expect(card.locator('tbody tr')).toHaveCount(5);
+
+  // One click makes a rule; the row then offers the opposite, and a name
+  // moves from one set to the other.
+  writes.length = 0;
+  const allow = text('放行', 'Allow'), block = text('拦截', 'Block');
+  await clickFar(row('x.ads.example').getByRole('button', { name: allow, exact: true }));
+  await expect(row('x.ads.example').getByRole('button', { name: block, exact: true })).toBeVisible();
+  expect(writes).toEqual([{ method: 'PUT', resource: 'rules', key: 'quick_allow', data: { name: text('快速放行', 'Quick Allow'), action: 'allow', enabled: true, domains: ['x.ads.example'] } }]);
+  await expect(page.locator('#toastStack')).toContainText(text('已放行 x.ads.example。', 'x.ads.example is allowed.'));
+  await clickFar(row('gone.example').getByRole('button', { name: block, exact: true }));
+  await expect(row('gone.example').getByRole('button', { name: allow, exact: true })).toBeVisible();
+  await clickFar(row('x.ads.example').getByRole('button', { name: block, exact: true }));
+  await expect(row('x.ads.example').getByRole('button', { name: allow, exact: true })).toBeVisible();
+  expect(writes.slice(1)).toEqual([
+    { method: 'PUT', resource: 'rules', key: 'quick_block', data: { name: text('快速拦截', 'Quick Block'), action: 'block', enabled: true, domains: ['gone.example'] } },
+    { method: 'DELETE', resource: 'rules', key: 'quick_allow', data: null },
+    { method: 'PUT', resource: 'rules', key: 'quick_block', data: { name: text('快速拦截', 'Quick Block'), action: 'block', enabled: true, domains: ['gone.example', 'x.ads.example'] } }
+  ]);
+  // Another rule set lets the name through: the page says so.
+  await clickFar(row('vpn.corp.example').getByRole('button', { name: block, exact: true }));
+  await expect(page.locator('#toastStack')).toContainText(text('规则集「Work」放行了 vpn.corp.example', 'the rule set "Work" allows vpn.corp.example'));
+  // Nor does it write under an editor that is open.
+  const rules = frame.locator('section').filter({ has: button(frame, '添加规则集', 'Add Rule Set') });
+  await clickFar(rules.locator('tbody tr').filter({ hasText: text('快速拦截', 'Quick Block') }).getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
+  writes.length = 0;
+  await clickFar(row('cdn.provider.example').getByRole('button', { name: block, exact: true }));
+  await expect(page.locator('#toastStack')).toContainText(text('正在编辑', 'is being edited'));
+  expect(writes).toEqual([]);
+  await clickFar(rules.locator('.dns-editor').getByRole('button', { name: text('取消', 'Cancel'), exact: true }));
+
+  await clickFar(button(card, '清空日志', 'Clear Log'));
+  await expect(card).toContainText(text('还没有查询。', 'No queries yet.'));
+
+  // Servers over TLS: what they need shows with the first of them.
+  const upstream = frame.locator('section').filter({ has: button(frame, '保存上游', 'Save Upstreams') });
+  const servers = upstream.getByRole('textbox', { name: text('服务器（每行一个）', 'Servers (one per line)'), exact: true });
+  const bootstrap = upstream.getByRole('textbox', { name: text('引导服务器（可空）', 'Bootstrap Servers (optional)'), exact: true });
+  const proxy = upstream.getByRole('combobox', { name: text('上游代理（可空）', 'Upstream Proxy (optional)'), exact: true });
+  await expect(bootstrap).toBeHidden();
+  await expect(proxy).toBeHidden();
+  await servers.fill('223.5.5.5\ntls://dot.example');
+  await expect(bootstrap).toBeVisible();
+  await bootstrap.fill('223.5.5.5, 1.1.1.1');
+  await proxy.fill('socks5://192.168.1.2:1080');
+  await upstream.locator('input[type="password"]').fill('pa ss');
+  await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+  await clickFar(button(upstream, '保存上游', 'Save Upstreams'));
+  await expect(page.locator('#toastStack')).toContainText(text('223.5.5.5 不是', '223.5.5.5 is neither'));
+  await servers.fill('tls://dot.example\nhttps://doh.example:8443/dns-query');
+  await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+  await clickFar(button(upstream, '保存上游', 'Save Upstreams'));
+  await expect(page.locator('#toastStack')).toContainText(text('填了代理密码就要填用户名', 'needs a user name'));
+  await upstream.getByRole('textbox', { name: text('代理用户名（可空）', 'Proxy User (optional)'), exact: true }).fill('someone');
+  await expectCleanLayout(page, frame, 'dns encrypted upstreams');
+  await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+  await proxy.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath('dns-encrypted-upstreams.png') });
+  expect(writes).toEqual([]);
+  await clickFar(button(upstream, '保存上游', 'Save Upstreams'));
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].data).toEqual({ servers: ['tls://dot.example', 'https://doh.example:8443/dns-query'], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false, bootstrap: ['223.5.5.5', '1.1.1.1'], proxy: 'socks5://192.168.1.2:1080', proxy_username: 'someone', proxy_password: 'pa ss' });
+
+  // A group keeps its saved password, and loses it with the proxy.
+  const groups = frame.locator('section').filter({ has: button(frame, '添加上游组', 'Add Group') });
+  const editor = groups.locator('.dns-editor');
+  await expect(groups.locator('tbody tr')).toContainText(text('经代理', 'Proxy'));
+  await clickFar(groups.locator('tbody tr').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
+  await expect(editor.locator('input[type="password"]')).toHaveAttribute('placeholder', text('已保存，留空不修改', 'Saved; leave empty to keep'));
+  await clickFar(button(editor, '保存', 'Save'));
+  await expect.poll(() => writes.length).toBe(2);
+  expect('proxy_password' in writes[1].data).toBe(false);
+  await expect(editor).toBeHidden();
+  await clickFar(button(groups, '编辑', 'Edit'));
+  await editor.getByRole('combobox', { name: text('上游代理（可空）', 'Upstream Proxy (optional)'), exact: true }).fill('');
+  await clickFar(button(editor, '保存', 'Save'));
+  await expect.poll(() => writes.length).toBe(3);
+  expect(writes[2].data).toMatchObject({ proxy: '', proxy_username: '', proxy_password: '' });
+
+  // The settings of the cache, and what the statistics say.
+  const settings = frame.locator('section').filter({ has: frame.getByRole('spinbutton', { name: text('过期后仍可用（秒）', 'Usable After Expiry (s)'), exact: true }) });
+  await settings.getByRole('spinbutton', { name: text('过期后仍可用（秒）', 'Usable After Expiry (s)'), exact: true }).fill('3600');
+  const early = settings.getByRole('checkbox', { name: text('提前更新常用应答', 'Refresh Answers in Use Early'), exact: true });
+  await clickFar(early);
+  await expect(early).toBeChecked();
+  // The settings are saved with the button in the page's header.
+  await clickFar(page.locator('#tab-plugin-dns .plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }));
+  await expect.poll(() => writes.length).toBe(4);
+  expect(writes[3].data).toMatchObject({ stale_seconds: 3600, prefetch: true, query_log: true });
+  await expect(frame.locator('.dns-error-text')).toHaveText(["the server's certificate is for another name"]);
+  await expectCleanLayout(page, frame, 'dns statistics of encrypted servers');
+});
+
 test('DNS page keeps long names, servers, rule sets and answers readable and guards unsaved edits', async ({ page }, testInfo) => {
   test.setTimeout(150000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
@@ -1767,7 +1967,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(upstreams.locator('.dns-hints')).toHaveCount(0);
   // Clicking the label text focuses the field, not its "?".
   const port = settings.getByRole('spinbutton', { name: text('端口', 'Port'), exact: true });
-  await settings.locator('.dns-field-label').filter({ hasText: text('端口', 'Port') }).locator('span').first().click();
+  await clickFar(settings.locator('.dns-field-label').filter({ hasText: text('端口', 'Port') }).locator('span').first());
   await expect(port).toBeFocused();
   await expect(frame.locator('#veer-tip-box')).toBeHidden();
 
@@ -1785,11 +1985,11 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(upstreams.locator('.dns-title-row .veer-status')).toBeVisible();
   // Reload asks first; Keep Editing keeps the edit, Discard brings the stored servers back.
   const reload = settings.getByRole('button', { name: text('重新加载', 'Reload'), exact: true });
-  await reload.click();
+  await clickFar(reload);
   await expect(page.locator('#confirmMessage')).toContainText(text('上游服务器', 'Upstream Servers'));
   await page.locator('#confirmCancelBtn').click();
   await expect(servers).toHaveValue('9.9.9.9');
-  await reload.click();
+  await clickFar(reload);
   await page.locator('#confirmSubmitBtn').click();
   await expect(servers).toHaveValue(records.upstreams[0].data.servers.join('\n'));
   await expect(upstreams.locator('.dns-title-row .veer-status')).toBeHidden();
@@ -1803,62 +2003,62 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(frame.locator('main')).toContainText('4,321');
   await expect(frame.locator('main')).toContainText(text('走出口的地址没有登记成功：', 'Addresses for the VPN exit could not be stored: '));
   await expect(upstreams.getByRole('checkbox', { name: exitLabel, exact: true })).not.toBeChecked();
-  await groupNamed('office-1').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(groupNamed('office-1').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   const groupEditor = groups.locator('.dns-editor');
   await expectTip(page, frame, groupEditor.locator('.dns-check .veer-tip'), 'VPN Core');
   await groupEditor.getByRole('checkbox', { name: exitLabel, exact: true }).check();
   await expectCleanLayout(page, frame, 'dns group editor');
-  await groupEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await clickFar(groupEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }));
   await expect(groupNamed('office-1').locator('.veer-status')).toHaveText(text('走 VPN 出口', 'VPN exit'));
   expect(writes.at(-1)).toMatchObject({ name: 'upstreams', key: 'office-1', data: { through_exit: true, strategy: 'race' } });
   status.exits = { state: 'waiting', error: 'not shared' };
   delete status.stats.exits;
-  await frame.getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }).click();
+  await clickFar(frame.getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }));
   await expect(frame.locator('main')).toContainText(text('VPN Core 没有在用直连规则集', 'VPN Core uses no direct rule set'));
 
   // Editors open in view; another entry asks before edits go; the same one just shows.
   const hostRow = (name) => hosts.locator('tbody tr').filter({ hasText: name }).first();
-  await hostRow('host-29.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(hostRow('host-29.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   const hostEditor = hosts.locator('.dns-editor');
   await expect(hostEditor).toBeInViewport();
   const hostName = hostEditor.getByRole('textbox', { name: text('名称', 'Name'), exact: true });
   await expect(hostName).toHaveValue('host-29.lan');
   await expectTip(page, frame, hostEditor.locator('.veer-tip').first(), '*.dev.lan');
   await hostName.fill('renamed.lan');
-  await hostRow('host-2.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(hostRow('host-2.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   await expect(page.locator('#confirmMessage')).toContainText('host-29.lan');
   await page.locator('#confirmCancelBtn').click();
   await expect(hostName).toHaveValue('renamed.lan');
-  await hostRow('host-29.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(hostRow('host-29.lan').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   await expect(page.locator('#confirmModal')).toBeHidden();
   await expect(hostName).toHaveValue('renamed.lan');
-  await hosts.getByRole('button', { name: text('添加名称', 'Add Name'), exact: true }).click();
+  await clickFar(hosts.getByRole('button', { name: text('添加名称', 'Add Name'), exact: true }));
   await page.locator('#confirmSubmitBtn').click();
   await expect(hostName).toHaveValue('');
   await expect(hostEditor.locator('h3')).toHaveText(text('添加本地名称', 'New Local Name'));
-  await hostEditor.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await clickFar(hostEditor.getByRole('button', { name: text('取消', 'Cancel'), exact: true }));
   await expect(hostEditor).toBeHidden();
 
   // A saved group keeps its key and says why; deleting a group names the rule sets that use it.
   const groupRow = groups.locator('tbody tr').filter({ hasText: groupKey });
-  await groupRow.getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(groupRow.getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   const keyInput = groups.getByRole('textbox', { name: text('组名', 'Group Key'), exact: true });
   await expect(keyInput).toBeDisabled();
   await expect(keyInput).toHaveAttribute('title', text(/不能修改/, /cannot change/));
   await expect(groups.locator('.dns-editor')).toBeInViewport();
-  await groupRow.getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await clickFar(groupRow.getByRole('button', { name: text('删除', 'Delete'), exact: true }));
   await expect(page.locator('#confirmMessage')).toContainText('Rule set 2');
   await expect(page.locator('#confirmMessage')).toContainText(groupKey);
   await page.locator('#confirmCancelBtn').click();
-  await groups.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await clickFar(groups.getByRole('button', { name: text('取消', 'Cancel'), exact: true }));
 
   // A forward rule set offers the groups; with groups there is no "add one first" note.
-  await rules.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }).click();
+  await clickFar(rules.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }));
   await expect(rules.locator('.dns-editor')).toBeInViewport();
   await rules.getByRole('combobox', { name: text('动作', 'Action'), exact: true }).selectOption('forward');
   await expect(rules.getByRole('combobox', { name: text('上游组', 'Upstream Group'), exact: true })).toBeVisible();
   await expect(rules.locator('.dns-editor .dns-note')).toBeHidden();
-  await rules.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await clickFar(rules.getByRole('button', { name: text('取消', 'Cancel'), exact: true }));
 
   // The list of a rule set tells its format and what it could not use; a
   // table from before that was known says neither. The categories of a
@@ -1866,28 +2066,28 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   const ruleRow = (name) => rules.locator('tbody tr').filter({ hasText: name }).first();
   await expect(ruleRow('Rule set 3 ')).toContainText(text('geosite.dat · 跳过 12,345 条', 'geosite.dat · 12,345 skipped'));
   await expect(ruleRow('Rule set 5 ')).toContainText(text('sing-box JSON · 下次检查', 'sing-box JSON · Next check'));
-  await ruleRow('Rule set 5 ').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(ruleRow('Rule set 5 ').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   const ruleForm = rules.locator('.dns-editor');
   const category = ruleForm.getByRole('textbox', { name: text('geosite 分类', 'Geosite Categories'), exact: true });
   await expect(category).toBeHidden();
-  await ruleForm.getByRole('button', { name: text('填写 geosite 分类', 'Set Geosite Categories'), exact: true }).click();
+  await clickFar(ruleForm.getByRole('button', { name: text('填写 geosite 分类', 'Set Geosite Categories'), exact: true }));
   await expect(category).toHaveValue('');
   await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('订阅地址', 'Subscription URL') }).locator('.veer-tip'), 'Quantumult X');
   await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('geosite 分类', 'Geosite Categories') }).locator('.veer-tip'), 'google@ads');
   await category.fill('cn/x');
-  await ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await clickFar(ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }));
   await expect(ruleForm.locator('.dns-note')).toContainText('google@ads');
   await category.fill('geosite:CN  google@ads,cn');
   await expectCleanLayout(page, frame, 'dns rule set editor');
   await page.screenshot({ path: testInfo.outputPath('dns-rule.png') });
-  await ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await clickFar(ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }));
   await expect(ruleForm).toBeHidden();
   expect(writes.at(-1)).toMatchObject({ name: 'rules', key: 'rules-5', data: { action: 'forward', url: longURL, category: 'cn, google@ads', interval_hours: 24 } });
 
   // A long answer wraps in its card.
   const lookup = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('解析', 'Look Up'), exact: true }) });
   await lookup.getByRole('textbox', { name: text('名字', 'Name'), exact: true }).fill(longHost);
-  await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  await clickFar(lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }));
   await expect(lookup.locator('tbody tr')).toHaveCount(2);
   await expect(lookup.locator('.dns-lookup-stats')).toContainText(groupKey);
   await expectCleanLayout(page, frame, 'dns after edits and a lookup');

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::wire::{self, Asker, Response, FLAG_AA, FLAG_AD, FLAG_CD, FLAG_QR, FLAG_RA, FLAG_RCODE, FLAG_RD, FLAG_TC, HEADER_LEN};
 
@@ -38,6 +38,23 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+/// Which upstream group and rule set a name went by: places in the
+/// configuration. The cache is emptied when those change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub group: u16,
+    /// [`NO_RULE`] when no rule set had a say.
+    pub rule: u16,
+}
+
+pub const NO_RULE: u16 = u16::MAX;
+
+impl Default for Route {
+    fn default() -> Route {
+        Route { group: 0, rule: NO_RULE }
+    }
+}
+
 pub struct Answer {
     bytes: Vec<u8>,
     ttl_offsets: Vec<u16>,
@@ -48,6 +65,7 @@ pub struct Answer {
     ttl: u32,
     /// From a group whose names belong behind a VPN exit.
     pub through_exit: bool,
+    pub route: Route,
 }
 
 impl Answer {
@@ -89,7 +107,7 @@ impl Answer {
             None if positive => shortest,
             None => 0,
         };
-        Answer { bytes, ttl_offsets: response.ttl_offsets.clone(), flags: response.flags, has_opt, ttl, through_exit: false }
+        Answer { bytes, ttl_offsets: response.ttl_offsets.clone(), flags: response.flags, has_opt, ttl, through_exit: false, route: Route::default() }
     }
 
     #[cfg(test)]
@@ -127,9 +145,10 @@ impl Answer {
             out[HEADER_LEN..question_end].copy_from_slice(asker.question);
         }
         if age > 0 {
+            let stale = age >= self.ttl;
             for offset in &self.ttl_offsets {
                 let at = *offset as usize;
-                let left = u32_at(out, at).saturating_sub(age);
+                let left = if stale { STALE_TTL } else { u32_at(out, at).saturating_sub(age) };
                 out[at..at + 4].copy_from_slice(&left.to_be_bytes());
             }
         }
@@ -141,12 +160,24 @@ impl Answer {
     }
 }
 
+/// What a client is told an answer past its TTL is good for: until the new
+/// one is here.
+const STALE_TTL: u32 = 5;
+/// An answer asked for this often since it came is worth asking for anew
+/// before it runs out.
+const HOT: u32 = 2;
+/// An answer is asked for anew at most this often.
+const REFRESH_AGAIN: Duration = Duration::from_secs(5);
+
 const NIL: usize = usize::MAX;
 
 struct Slot {
     key: Arc<[u8]>,
     answer: Answer,
     stored: Instant,
+    hits: u32,
+    /// When a newer answer was last asked for.
+    refreshed: Option<Instant>,
     newer: usize,
     older: usize,
 }
@@ -160,11 +191,24 @@ pub struct Cache {
     oldest: usize,
     capacity: usize,
     evictions: u64,
+    /// How long past its TTL an answer may be given, in seconds.
+    stale: u32,
+    prefetch: bool,
+}
+
+/// An answer found in the cache.
+pub struct Hit<'a> {
+    pub answer: &'a Answer,
+    pub age: u32,
+    /// Its TTL is over.
+    pub stale: bool,
+    /// The caller is to ask for a newer one.
+    pub refresh: bool,
 }
 
 impl Cache {
     pub fn new(capacity: usize) -> Cache {
-        Cache { index: HashMap::new(), slots: Vec::new(), free: Vec::new(), newest: NIL, oldest: NIL, capacity, evictions: 0 }
+        Cache { index: HashMap::new(), slots: Vec::new(), free: Vec::new(), newest: NIL, oldest: NIL, capacity, evictions: 0, stale: 0, prefetch: false }
     }
 
     pub fn len(&self) -> usize {
@@ -187,6 +231,13 @@ impl Cache {
         }
     }
 
+    /// Whether answers are given `stale` seconds past their TTL, and whether
+    /// those in use are asked for anew before it.
+    pub fn set_refresh(&mut self, stale: u32, prefetch: bool) {
+        self.stale = stale;
+        self.prefetch = prefetch;
+    }
+
     pub fn clear(&mut self) -> usize {
         let dropped = self.index.len();
         self.index.clear();
@@ -197,20 +248,29 @@ impl Cache {
         dropped
     }
 
-    /// The answer kept under `key` and its age in seconds.
-    pub fn get(&mut self, key: &[u8], now: Instant) -> Option<(&Answer, u32)> {
+    /// The answer kept under `key`. Past its TTL it is only given if the
+    /// cache is set to, and for so long.
+    pub fn get(&mut self, key: &[u8], now: Instant) -> Option<Hit<'_>> {
         let at = *self.index.get(key)?;
-        let slot = self.slots[at].as_ref()?;
+        let slot = self.slots[at].as_mut()?;
         let age = now.saturating_duration_since(slot.stored).as_secs();
-        if age >= slot.answer.ttl as u64 {
+        let ttl = slot.answer.ttl as u64;
+        if age >= ttl + self.stale as u64 {
             self.remove(at);
             return None;
+        }
+        slot.hits = slot.hits.saturating_add(1);
+        let stale = age >= ttl;
+        let ending = self.prefetch && slot.hits >= HOT && ttl.saturating_sub(age) <= (ttl / 10).max(1);
+        let refresh = (stale || ending) && slot.refreshed.is_none_or(|then| now.saturating_duration_since(then) >= REFRESH_AGAIN);
+        if refresh {
+            slot.refreshed = Some(now);
         }
         if self.newest != at {
             self.unlink(at);
             self.link_newest(at);
         }
-        self.slots[at].as_ref().map(|slot| (&slot.answer, age as u32))
+        self.slots[at].as_ref().map(|slot| Hit { answer: &slot.answer, age: age as u32, stale, refresh })
     }
 
     /// The answers that still hold, each with the seconds it has left.
@@ -222,18 +282,18 @@ impl Cache {
     }
 
     pub fn insert(&mut self, key: &[u8], answer: Answer, now: Instant) {
-        if self.capacity == 0 || !answer.cacheable() {
-            return;
-        }
         if let Some(&at) = self.index.get(key) {
             self.remove(at);
+        }
+        if self.capacity == 0 || !answer.cacheable() {
+            return;
         }
         while self.index.len() >= self.capacity {
             self.remove(self.oldest);
             self.evictions += 1;
         }
         let key: Arc<[u8]> = Arc::from(key);
-        let slot = Slot { key: key.clone(), answer, stored: now, newer: NIL, older: NIL };
+        let slot = Slot { key: key.clone(), answer, stored: now, hits: 0, refreshed: None, newer: NIL, older: NIL };
         let at = match self.free.pop() {
             Some(at) => {
                 self.slots[at] = Some(slot);
@@ -339,8 +399,48 @@ mod tests {
         assert!(reply.opt.is_some());
         assert_eq!(&out[HEADER_LEN..reply.question_end], parse_query(&first).unwrap().question);
         assert_eq!(answer_records(&out)[0].ttl, 300);
-        // Older than its TTL never happens through the cache; it must not wrap.
-        assert_eq!(answer_records(&rendered(&kept, &second, 1000))[0].ttl, 0);
+        // Past its TTL it is only good until the next one is here.
+        assert_eq!(answer_records(&rendered(&kept, &second, 299))[0].ttl, 1);
+        assert_eq!(answer_records(&rendered(&kept, &second, 300))[0].ttl, STALE_TTL);
+    }
+
+    #[test]
+    fn answers_past_their_ttl_are_given_for_a_while_and_asked_for_anew() {
+        let start = Instant::now();
+        let q = query(1, "a.example", TYPE_A, None);
+        let key = parse_query(&q).unwrap().key;
+        let mut cache = Cache::new(10);
+        cache.set_refresh(60, false);
+        let store = |cache: &mut Cache, at| cache.insert(key.as_bytes(), answer(&a_response(&q, 100, &[[192, 0, 2, 1]]), &TtlLimits::default()), at);
+        store(&mut cache, start);
+        let look = |cache: &mut Cache, seconds: u64| cache.get(key.as_bytes(), start + Duration::from_secs(seconds)).map(|hit| (hit.age, hit.stale, hit.refresh));
+        assert_eq!(look(&mut cache, 99), Some((99, false, false)), "not before it runs out");
+        assert_eq!(look(&mut cache, 100), Some((100, true, true)));
+        assert_eq!(look(&mut cache, 104), Some((104, true, false)), "the new one is under way");
+        assert_eq!(look(&mut cache, 105), Some((105, true, true)), "it did not come");
+        assert_eq!(look(&mut cache, 159), Some((159, true, true)));
+        assert_eq!(look(&mut cache, 160), None);
+        assert_eq!(cache.len(), 0);
+        // One that may not be kept takes the old one with it.
+        store(&mut cache, start);
+        cache.insert(key.as_bytes(), answer(&a_response(&q, 0, &[[192, 0, 2, 2]]), &TtlLimits::default()), start);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn answers_in_use_are_asked_for_before_they_run_out() {
+        let start = Instant::now();
+        let q = query(1, "a.example", TYPE_A, None);
+        let key = parse_query(&q).unwrap().key;
+        let refreshes = |ttl: u32, looks: &[u64]| -> Vec<bool> {
+            let mut cache = Cache::new(10);
+            cache.set_refresh(0, true);
+            cache.insert(key.as_bytes(), answer(&a_response(&q, ttl, &[[192, 0, 2, 1]]), &TtlLimits::default()), start);
+            looks.iter().map(|seconds| cache.get(key.as_bytes(), start + Duration::from_secs(*seconds)).unwrap().refresh).collect()
+        };
+        assert_eq!(refreshes(100, &[1, 89, 90, 94, 95]), [false, false, true, false, true], "in the last tenth, every 5 seconds");
+        assert_eq!(refreshes(100, &[95, 96]), [false, true], "one use is not enough");
+        assert_eq!(refreshes(3, &[0, 1, 2]), [false, false, true], "the last second of a short one");
     }
 
     #[test]
@@ -420,8 +520,8 @@ mod tests {
         let start = Instant::now();
         let (key, kept) = cached("example.com");
         cache.insert(&key, kept, start);
-        assert_eq!(cache.get(&key, start).map(|(_, age)| age), Some(0));
-        assert_eq!(cache.get(&key, start + Duration::from_millis(99_900)).map(|(_, age)| age), Some(99));
+        assert_eq!(cache.get(&key, start).map(|hit| hit.age), Some(0));
+        assert_eq!(cache.get(&key, start + Duration::from_millis(99_900)).map(|hit| hit.age), Some(99));
         assert!(cache.get(&key, start + Duration::from_secs(100)).is_none());
         assert_eq!(cache.len(), 0, "the expired entry is gone");
         assert!(cache.get(b"missing", start).is_none());

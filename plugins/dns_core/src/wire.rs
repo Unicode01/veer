@@ -66,13 +66,16 @@ pub struct Edns {
     pub do_bit: bool,
 }
 
+/// What follows the name in a [`Key`].
+pub const KEY_TAIL: usize = 5;
+
 /// A cache key: the name in lowercase wire form, then type, class and the
 /// query bits that change the answer (DO, CD).
 #[derive(Clone)]
 pub struct Key {
     len: usize,
     name_len: usize,
-    bytes: [u8; MAX_NAME_LEN + 5],
+    bytes: [u8; MAX_NAME_LEN + KEY_TAIL],
 }
 
 impl Key {
@@ -81,7 +84,7 @@ impl Key {
         self.bytes[at..at + 2].copy_from_slice(&qtype.to_be_bytes());
         self.bytes[at + 2..at + 4].copy_from_slice(&qclass.to_be_bytes());
         self.bytes[at + 4] = (if do_bit { KEY_DO } else { 0 }) | (if cd { KEY_CD } else { 0 });
-        self.len = at + 5;
+        self.len = at + KEY_TAIL;
     }
 
     pub fn as_bytes(&self) -> &[u8] {

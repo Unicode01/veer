@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use veer_plugin::testing::{MemoryMap, MockHost};
 
+#[path = "secure_tests.rs"]
+mod secure;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 type Answers = Arc<dyn Fn(&[u8], usize) -> Vec<Vec<u8>> + Send + Sync>;
@@ -135,6 +138,14 @@ fn read_frame(stream: &mut StdTcpStream) -> Option<Vec<u8>> {
     Some(message)
 }
 
+fn eventually(mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < end, "it did not happen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn loopback() -> Listen {
     Listen { interface: String::new(), address: "127.0.0.1:0".parse().unwrap() }
 }
@@ -144,7 +155,7 @@ fn config(servers: &[SocketAddr]) -> Config {
         listen: vec![loopback()],
         cache_entries: 100,
         local_ttl: 60,
-        groups: vec![Group { key: "default".into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }],
+        groups: vec![Group { key: "default".into(), upstream: Upstream { servers: servers.iter().map(|server| (*server).into()).collect(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }],
         query_deadline: Duration::from_secs(3),
         ..Config::default()
     }
@@ -494,7 +505,7 @@ fn lookup_says_where_the_answer_came_from() {
     let local = dns.lookup("nas.lan", TYPE_A);
     assert_eq!((local.source, local.server, addresses(&local.message)), (Source::Hosts, None, vec!["192.168.1.10".to_string()]));
     let fetched = dns.lookup("example.com", TYPE_A);
-    assert_eq!((fetched.source, fetched.server), (Source::Upstream, Some(upstream.address)));
+    assert_eq!((fetched.source, fetched.server), (Source::Upstream, Some(upstream.address.to_string().into())));
     assert_eq!(addresses(&fetched.message), ["192.0.2.1"]);
     let cached = dns.lookup("example.com", TYPE_A);
     assert_eq!((cached.source, cached.server), (Source::Cache, None));
@@ -709,7 +720,7 @@ fn the_hold_doubles_per_strike_up_to_ten_minutes_and_then_lapses() {
 
     let now = Instant::now();
     let address: SocketAddr = "192.0.2.53:53".parse().unwrap();
-    let mut servers: Vec<ServerStats> = (0..3).map(|_| ServerStats::new(address)).collect();
+    let mut servers: Vec<ServerStats> = (0..3).map(|_| ServerStats::new(&address.into())).collect();
     servers[0].strikes = 1;
     servers[0].demoted_until = Some(now + demotion_hold(1));
     servers[1].strikes = 2;
@@ -746,7 +757,7 @@ fn rule_set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSe
 }
 
 fn group(key: &str, servers: &[SocketAddr]) -> Group {
-    Group { key: key.into(), upstream: Upstream { servers: servers.to_vec(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }
+    Group { key: key.into(), upstream: Upstream { servers: servers.iter().map(|server| (*server).into()).collect(), strategy: Strategy::Race, timeout: Duration::from_millis(300), ..Upstream::default() } }
 }
 
 /// `default` asks `main`; names under `corp.example` go to `office`, which
@@ -781,7 +792,7 @@ fn names_go_to_the_upstream_group_of_their_longest_matching_suffix() {
     assert_eq!((main.udp_queries().len(), vpn.udp_queries().len()), (3, 2));
 
     let found = dns.lookup("intranet.corp.example", TYPE_A);
-    assert_eq!((found.source, found.group.as_deref(), found.server, found.rule), (Source::Upstream, Some("office"), Some(vpn.address), None));
+    assert_eq!((found.source, found.group.as_deref(), found.server, found.rule), (Source::Upstream, Some("office"), Some(vpn.address.to_string().into()), None));
     let found = dns.lookup("example.org", TYPE_A);
     assert_eq!((found.source, found.group.as_deref()), (Source::Cache, None));
 
@@ -919,4 +930,110 @@ fn the_addresses_of_an_exit_group_are_in_the_maps_before_the_answer_goes_out() {
     config.groups[1].upstream.through_exit = false;
     dns.configure(config);
     assert_eq!(dns.stats()["cache"]["entries"], 0);
+}
+
+#[test]
+fn stale_answers_are_given_at_once_and_replaced() {
+    let upstream = FakeUpstream::udp(|message, before| vec![a_response(message, 1, &[[192, 0, 2, before as u8 + 1]])]);
+    let dns = serve(Config { stale_seconds: 60, ..config(&[upstream.address]) });
+    let ask = || {
+        let records = answer_records(&dns.ask(&query(1, "a.example", TYPE_A, None)));
+        (records[0].data.clone(), records[0].ttl)
+    };
+    assert_eq!(ask(), ("192.0.2.1".to_string(), 1));
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(ask(), ("192.0.2.1".to_string(), 5));
+    eventually(|| upstream.udp_queries().len() == 2 && ask().0 == "192.0.2.2");
+    let stats = dns.stats();
+    assert_eq!((stats["stale"].as_u64().unwrap() >= 1, stats["refreshes"].as_u64(), stats["failed"].as_u64()), (true, Some(1), Some(0)));
+
+    // The upstream is gone: the last answer keeps the name working, and
+    // nobody waits for the timeout.
+    std::thread::sleep(Duration::from_millis(1100));
+    drop(upstream);
+    let started = Instant::now();
+    assert_eq!(ask(), ("192.0.2.2".to_string(), 5));
+    assert_eq!(ask(), ("192.0.2.2".to_string(), 5));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn answers_in_use_are_prefetched() {
+    let upstream = FakeUpstream::udp(|message, _| vec![a_response(message, 2, &[[192, 0, 2, 1]])]);
+    let dns = serve(Config { prefetch: true, ..config(&[upstream.address]) });
+    let ask = |name: &str| assert_eq!(answer_records(&dns.ask(&query(1, name, TYPE_A, None))).len(), 1);
+    ask("used.example");
+    ask("once.example");
+    ask("used.example");
+    std::thread::sleep(Duration::from_millis(1050));
+    ask("used.example");
+    ask("once.example");
+    eventually(|| upstream.udp_queries().len() == 3);
+    let queries = upstream.udp_queries();
+    assert_eq!(crate::wire::name_text(&queries[2], HEADER_LEN).as_deref(), Some("used.example"));
+    let stats = dns.stats();
+    assert_eq!((stats["refreshes"].as_u64(), stats["cache_misses"].as_u64(), stats["stale"].as_u64()), (Some(1), Some(2), Some(0)));
+}
+
+#[test]
+fn the_query_log_says_what_became_of_each_query() {
+    let upstream = FakeUpstream::udp(|message, _| match parse_query(message).unwrap().key.name()[1] {
+        b'f' => vec![response(message, RCODE_SERVFAIL, 0, [&[], &[], &[]], false)],
+        _ => vec![a_response(message, 300, &[[192, 0, 2, 1]])],
+    });
+    let mut hosts = Hosts::default();
+    hosts.add("nas.lan", &["192.168.1.5".parse().unwrap()]).unwrap();
+    let set = |key: &str, action, domain: &str| RuleSet {
+        key: key.into(),
+        action,
+        group: 0,
+        inline: crate::rules::Table::from_unsorted(vec![crate::rules::domain_entry(domain).unwrap()]),
+        list: None,
+    };
+    let rules = Arc::new(Rules::new(vec![set("ads", Action::Block, "ads.example"), set("split", Action::Forward, "up.example")]));
+    let logged = Config { query_log: true, hosts, rules, ..config(&[upstream.address]) };
+    let dns = serve(logged.clone());
+    let log = |search: &str| {
+        let wanted = Wanted { search: search.to_string(), limit: 50, ..Wanted::default() };
+        dns.service.request(WAIT, |reply| Control::Log(wanted, reply)).unwrap()
+    };
+    for name in ["nas.lan", "x.ads.example", "a.up.example", "A.up.example", "fail.example"] {
+        dns.ask(&query(1, name, TYPE_A, None));
+    }
+    dns.ask_tcp(&[query(2, "b.example", TYPE_AAAA, None)]);
+    dns.service.request(WAIT, |reply| Control::Lookup(question("page.example", TYPE_A), reply)).unwrap();
+    let page = log("");
+    let lines: Vec<String> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|entry| {
+            let field = |name: &str| entry[name].as_str().unwrap_or("-").to_string();
+            assert_eq!(field("client"), "127.0.0.1");
+            ["name", "type", "rcode", "source", "rule", "upstream", "server"].map(field).join(" ")
+        })
+        .collect();
+    let server = upstream.address;
+    assert_eq!(
+        lines,
+        [
+            "nas.lan A NOERROR hosts - - -".to_string(),
+            "x.ads.example A NOERROR blocked ads - -".to_string(),
+            format!("a.up.example A NOERROR upstream split default {server}"),
+            "a.up.example A NOERROR cache split default -".to_string(),
+            "fail.example A SERVFAIL failed - default -".to_string(),
+            format!("b.example AAAA NOERROR upstream - default {server}"),
+        ],
+        "a lookup of the page is not a client's query"
+    );
+    assert!(page["entries"][3]["elapsed_ms"].as_f64().unwrap() > 0.0);
+    assert_eq!(log("split")["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(dns.service.request(WAIT, Control::ClearLog).unwrap(), 6);
+    assert_eq!(log("")["total"], 0);
+    dns.ask(&query(1, "nas.lan", TYPE_A, None));
+    assert_eq!(log("")["total"], 1);
+    dns.service.request(WAIT, |reply| Control::Configure(Box::new(Config { query_log: false, ..logged }), reply)).unwrap();
+    dns.ask(&query(1, "nas.lan", TYPE_A, None));
+    assert_eq!((log("")["total"].as_u64(), log("")["enabled"].as_bool()), (Some(0), Some(false)));
 }

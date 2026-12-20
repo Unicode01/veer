@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-状态：lab。阶段 1a（转发、缓存、hosts、状态页）已验收；1b（拦截与分流上游）见第 10 节；1c（lan_core 一键下发）、1d（DoT/DoH 上游、查询日志）见第 9 节。
+状态：lab。阶段 1a（转发、缓存、hosts、状态页）已验收；1b（拦截与分流上游）见第 10 节；1c（lan_core 一键下发）见第 11 节；1d（DoT/DoH 上游、查询日志）见第 15 章。
 
 ## 1. 目标
 
@@ -65,9 +65,11 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 - NXDOMAIN 和空的 NOERROR：按 RFC 2308 取权威段 SOA 的 `min(TTL, MINIMUM)`，上限 `negative_max_ttl`；没有 SOA 不缓存。
 - 不缓存：TC=1 的应答、其他 rcode（SERVFAIL 等）。
 - 容量按条数（默认 10000）和单条大小（4096 字节）限制，满了淘汰最久没用的。
+- 过期的应答可以在取新应答期间先用着，常用的应答也可以提前更新；两项默认都关（0.6.0，见 15.2）。
 
 ### 上游
 
+- 以下说的是用普通 DNS 问的服务器；经 TLS 的（0.6.0）见 15.1。
 - 每次查询新开一个 UDP socket（内核分配随机源端口）并 connect 到上游，加上随机 ID，防伪造应答。
 - `race`（默认）：同时问组内所有服务器，先到的有效应答胜出。`order`：按顺序问；一台服务器在 `timeout_ms`（默认 2 s）内没有应答，或者答了失败，就接着问下一台。先问的那台没有被放弃，它晚到的有效应答照样算数。
 - 应答带 TC 时对同一台服务器改用 TCP 重问。
@@ -105,8 +107,8 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 
 | 资源 | 内容 |
 |---|---|
-| `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl`、`block_response`（`zero` / `nxdomain`，1b） |
-| `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）、`through_exit`（0.3.0，见第 12 节）；`default` 组回答没被分流的名字 |
+| `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl`、`block_response`（`zero` / `nxdomain`，1b）；`stale_seconds`、`prefetch`、`query_log`（0.6.0，第 15 章） |
+| `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）、`through_exit`（0.3.0，见第 12 节）；`bootstrap`、`proxy`、`proxy_username`、`proxy_password`，以及 `tls://` 和 `https://` 形式的服务器（0.6.0，见 15.1）；`default` 组回答没被分流的名字 |
 | `hosts`（每个名字一条） | `name`、`addresses`、`enabled`；`*.` 开头表示该后缀下的所有名字 |
 | `rules`（1b，每个规则集一条，最多 32 条） | `name`、`enabled`、`action`、`upstream`、`domains`、`url`、`interval_hours`、`interface`，见 10.1；`category`（0.4.0，13.4）；`file`、`proxy`、`proxy_username`、`proxy_password`（0.5.0，第 14 章） |
 | `list_state`（1b，插件写，每个有订阅或文件的规则集一条，key 相同） | 见 10.6 |
@@ -114,12 +116,14 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 
 | 动作 | 说明 |
 |---|---|
-| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数；1b 起还有 `blocked`、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计（`groups`），以及各订阅的 `list_state`（`lists`，页面靠它显示订阅状态，不需要读 `list_state` 资源）；0.5.0 起还有 `updating`，见 14.4 |
+| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数；1b 起还有 `blocked`、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计（`groups`），以及各订阅的 `list_state`（`lists`，页面靠它显示订阅状态，不需要读 `list_state` 资源）；0.5.0 起还有 `updating`，见 14.4；0.6.0 起还有 `stale`、`refreshes`、`connections` 和每台服务器的 `error`，见第 15 章 |
 | `lookup`（查询） | 让服务按正常流程解析一个名字，返回由哪一步回答（hosts / 缓存 / 拦截 / 上游）、rcode、地址和耗时；拦截时带 `rule`，转发时带 `upstream`（组的 key）；0.5.0 起还有 `through_exit`，见 14.5 |
 | `flush_cache` | 清空缓存 |
 | `refresh_lists`（1b） | 立即检查订阅；payload 可带 `key` 只查一个，这时也可以是上传的文件（0.5.0） |
 | `interfaces`（查询，0.5.0） | 上游组和下载可以选的接口，见 14.1 |
 | `file_verify`（查询，0.5.0） | 宿主在保存或删除上传的文件之前调用，见 14.3 |
+| `query_log`（查询，0.6.0） | 最近的查询，见 15.3 |
+| `clear_query_log`（0.6.0） | 清空查询日志；只读模式下拒绝 |
 
 `status` 记录里的 `problems` 是一组人能读的句子，列出配置里没有生效的部分：被拒的本地名称（名字或地址写错、没有地址）、不存在的监听接口、还没有地址的监听接口、没设监听接口、没设上游服务器（只回答本地名称）；1b 起还有：上游组绑定的接口不存在、`forward` 规则集引用的组不存在或没有服务器、存下的订阅表读不出来（随后重新下载）。绑不上的监听地址不在 `problems` 里，而是写在该地址自己的 `error` 上。
 
@@ -129,7 +133,7 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 
 - 服务线程 panic 或自己返回：`ServiceThread` 捕获后 `host.post`，主实例在 `onWake` 里记一次（`status` 的 `restarts`），1 s 后按当前配置重启服务；第四次起隔 30 s。
 - worker 进程结束（被杀、崩溃、内存不足，或某个 handler 超时被宿主停掉）：服务线程随进程一起没了，也没有 handler 会来把它叫起来。宿主负责带回来：独立 worker 在插件仍启用时结束，宿主约 250 ms 后启动新的 worker 并运行插件的 reconcile，`onReconcile` 重新读配置、起服务线程；两分钟内接连结束时等待翻倍到 30 s（`docs/PLUGIN.md` 的 `control.worker`）。测试机上 `kill -9` worker 后不到 0.5 s 恢复应答。
-- 上游全部不可达：回 SERVFAIL，不拿过期缓存顶替（1a）。
+- 上游全部不可达：回 SERVFAIL；除非设了 `stale_seconds`（0.6.0，见 15.2），不拿过期缓存顶替。
 - 插件停用或卸载：停止服务线程、关闭所有 socket。此时如果 LAN 还在下发本机作 DNS，终端会解析失败；1c 里 lan_core 在 dns_core 不可用时提示并可回退到上游。
 - 配置无效（没有上游、地址写错）：拒绝应用，保留上一份配置继续服务。
 
@@ -171,7 +175,7 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 
 - **1b**：见第 10 节。
 - **1c**：见第 11 节。
-- **1d**：DoT / DoH 上游，查询日志（默认关）。
+- **1d**：DoT / DoH 上游，查询日志（默认关）：见第 15 章。
 
 ## 10. 1b：拦截与分流上游
 
@@ -597,3 +601,48 @@ YAML 只读一行一条的列表，带不带引号都可以；写在一行里的
 `list_tests.rs` 用带网站和文件区的假宿主跑下载和导入：代理的字段和接口、解析服务器的顺序、改了线路后立即重试、文件在导入之前、之中、之后被替换、文件不在或不是列表、`file_verify`、`updating`。`tests.rs` 用假的内核表测 14.5 的各种状态。代理客户端本身在宿主里测（`plugin_control_client/tests.rs`），对着回环上的 HTTP 和 SOCKS5 代理。页面在 `plugin_pages.spec.js` 里有一个覆盖这些内容的 Playwright 用例。
 
 还没有试过：经真实的 VPN 出口下载，经别人运行的代理下载。
+
+## 15. 经 TLS 的上游、过期后的应答，以及查询日志（0.6.0）
+
+### 15.1 DNS over TLS 和 DNS over HTTPS
+
+`servers` 里的服务器可以写成 `tls://名字[:端口]`（端口 853）或 `https://名字[:端口]/路径`（端口 443，省略路径时是 `/dns-query`；末尾的 `{?dns}` 可以保留）。一组里可以混用普通和加密的服务器，`race` / `order` 与第 4 章相同。
+
+- TLS 由插件自己完成（rustls，TLS 1.2 和 1.3），在服务线程上，不阻塞。证书按 URL 里的名字或地址和系统的 CA 证书校验；系统里没有 CA 证书（没装 `ca-certificates`）时，这类服务器以这条信息失败。没有关闭校验的设置，也不会退回普通 DNS。
+- DNS over HTTPS 用 `GET`（RFC 8484），走 HTTP/2；服务器不支持时走 HTTP/1.1。每个问题的 ID 都是 0。
+- 连接会保留，因为建立一条要好几个往返。一条连接同时承载最多 64 个问题（HTTP/1.1 一次一个）；每台服务器最多 4 条，全部服务器合计 64 条。没有问题的连接 60 秒后关闭，也不发任何东西来保活。连接断开时，上面的问题在该查询的 5 秒之内换一条连接再问一次。
+- 卡住的步骤会放弃：查名字 2.5 秒，每个地址到 TLS 握手结束 2.5 秒，有问题未答时 5 秒没有任何回音。建立失败后这台服务器先歇 250 毫秒，逐次翻倍到 4 秒，所以服务器不可用时不会每个查询都去连一次。最近的原因在 `status` 里该服务器的 `error`。
+- **引导**：按名字写的服务器，地址向 `bootstrap`（地址，普通 DNS）查询，走该组的接口。留空时依次改用：本组里的普通服务器、`default` 组的引导服务器、`default` 组的普通服务器、1.1.1.1 / 8.8.8.8 / 223.5.5.5。查到的地址按 TTL 保留，至少 60 秒；过期后没人回答时仍然使用。
+- **接口和代理**：`interface` 同样绑定这些连接。`proxy` 是 `http://主机:端口` 或 `socks5://主机:端口`，账号在单独的字段里，密码加密保存。服务器的名字由代理解析，不为它发引导查询。设了代理的组只能有加密的服务器：普通 DNS 走 UDP，会绕过代理，所以直接拒绝，不会悄悄绕过。
+- 宿主下载规则集时需要普通 DNS 服务器（14.1）；只有加密服务器的组，用它的引导服务器。
+
+### 15.2 过期后仍可用的应答，以及提前更新
+
+- `stale_seconds`（0 = 关闭，最大 604800）：缓存里的应答过了 TTL 之后，在这段时间里仍然给出，TTL 写 5 秒，同时在后台要新的。上游断了时，用过的名字在这段时间里还能解析。
+- `prefetch`（默认关）：用过至少两次的应答，在 TTL 最后十分之一里又被问到时，照常给出，同时在后台更新，所以一直在用的名字不必等待。
+- 两者都只由查询触发。没有定时器，也没有热门名单；没人再问的名字不会更新。
+- 上限：同一条应答最多每 5 秒更新一次；同时最多 32 个更新，512 个查询位置用掉一半时不再开始新的。更新失败时，旧应答保留到 `stale_seconds` 结束。内存就是缓存的内存，条数限制不变。
+- 对 `through_exit` 的组（第 12 章），给出过期应答之前会先把其中的地址重新写进 vpn_core 的表。
+- `status` 里统计 `stale`（过期后给出的应答数）和 `refreshes`。
+
+### 15.3 查询日志
+
+`query_log`（默认关）把客户端最近的 1000 条查询保留在插件 worker 的内存里，不到半兆字节。不写磁盘；关闭日志、清空或停止服务后就没有了。关闭时每个查询只多一次比较。
+
+每条有时间、客户端地址、名字、类型和 rcode，`source`（`hosts`、`cache`、`stale`、`blocked`、`upstream`、`failed`），起作用的规则集（`rule`）和上游组（`upstream`），回答的服务器，耗时；`through_exit` 的组还有 `exit`：地址数，以及其中多少个在 vpn_core 的表里。页面上的解析测试和 15.2 的后台更新不进日志。
+
+动作 `query_log` 读取它，新的在前：`{"search", "rules", "result", "before", "limit"}`。`search` 是名字、客户端地址或规则集 key 的一部分；`rules` 列出的 key 也算匹配（页面知道规则集的名称，日志只有 key）；`result` 是 `all`、`blocked`、`upstream`、`cache`（包括 `stale`）、`hosts` 或 `failed`；`limit` 最多 100。结果里的 `next` 是下一页的 `before`，没有更多时为 null。
+
+能用面板的人会看到哪台设备问了哪个名字，所以日志在有人打开之前是关着的。
+
+### 15.4 页面
+
+- 列表里有 `tls://` 或 `https://` 的服务器时，才出现引导服务器和代理的字段。
+- “查询日志”是最后一张卡片，有开关、搜索、筛选、“刷新日志”和“更早的查询”（每次 50 条）。它不会自动刷新。
+- 每行的“放行”和“拦截”把名字写进规则集 `quick_allow` 和 `quick_block`；它们在第一次使用时创建，就是上面列表里的普通规则集。名字同时从另一个里删掉。还有别的规则集放行这个名字时，页面会说明；这个规则集正在编辑或已停用时，什么也不写。
+
+### 15.5 测试
+
+`doh_tests.rs` 按字节检查 HTTP/2 和 HTTP/1.1；`secure_tests.rs` 对着回环上真实的 TLS 服务器运行（DNS over TLS、HTTP/2、HTTP/1.1）：连接复用、引导、HTTP 和 SOCKS5 代理、错误的证书和名字、在每一步卡住的服务器。缓存和日志有单元测试；`plugin_pages.spec.js` 里有一个 Playwright 用例覆盖日志、快速规则和加密上游。
+
+还没试过：公共的 DoT 和 DoH 服务器、别人运行的代理，以及测试机上的负载。

@@ -210,6 +210,69 @@ fn an_upstream_on_the_servers_own_address_is_refused() {
 }
 
 #[test]
+fn encrypted_upstreams_are_checked_and_shown_without_secrets() {
+    let mut f = fixture();
+    f.running();
+    // The server itself does not do for looking names up.
+    let own = format!("127.0.0.1:{}", f.port);
+    let err = f.write("upstreams", json!({"servers": ["tls://dns.example"], "bootstrap": [own]})).unwrap_err();
+    assert_eq!(err.to_string(), format!("bootstrap server {own} is this server's own address"));
+    let group = json!({
+        "servers": ["tls://dns.example", "https://DOH.example/q?key=secret"], "timeout_ms": 300,
+        "proxy": "http://127.0.0.1:9", "proxy_username": "someone", "proxy_password": "hidden"
+    });
+    f.write("upstreams", group).unwrap();
+    let status = f.status();
+    assert_eq!(status["state"], "running", "{status}");
+    assert_eq!(status["groups"][0]["proxy"], "http://127.0.0.1:9");
+    assert_eq!(status["groups"][0]["bootstrap"], json!([]));
+    let text = status.to_string() + &f.h.query("status", json!({})).to_string();
+    assert!(!text.contains("hidden") && !text.contains("someone"), "{text}");
+    // Nobody is at the proxy's address: the query fails, and the page can
+    // say why.
+    let found = f.h.query("lookup", json!({"name": "www.example"}));
+    assert_eq!((found["source"].as_str(), found["rcode"].as_str()), (Some("failed"), Some("SERVFAIL")));
+    let servers = f.h.query("status", json!({}))["stats"]["groups"][0]["upstreams"].clone();
+    for (server, name) in servers.as_array().unwrap().iter().zip(["tls://dns.example", "https://doh.example/q?key=secret"]) {
+        assert_eq!(server["server"], name);
+        assert_ne!(server["error"], "", "{server}");
+    }
+}
+
+#[test]
+fn the_query_log_is_read_in_parts_and_cleared() {
+    let mut f = fixture();
+    f.h.reconcile().unwrap();
+    let off = f.h.query("query_log", json!({}));
+    assert_eq!((off["enabled"].as_bool(), off["entries"].as_array().unwrap().len()), (Some(false), 0));
+    let mut settings = f.settings(&["lo"]);
+    settings["query_log"] = json!(true);
+    f.h.fake.put_record("rules", "ads", json!({"name": "Ads", "action": "block", "domains": ["ads.example"]}), true);
+    f.write("settings", settings).unwrap();
+    for id in 0..3 {
+        assert_eq!(f.ask(id, "nas.lan"), ["192.168.1.10"]);
+    }
+    assert_eq!(f.ask(9, "x.ads.example"), ["0.0.0.0"]);
+    let log = |f: &mut Fixture, payload: Value| f.h.query("query_log", payload);
+    let names = |page: &Value| -> Vec<String> { page["entries"].as_array().unwrap().iter().map(|entry| js::text(g(entry, "name"))).collect() };
+    let page = log(&mut f, json!({"limit": 2}));
+    assert_eq!((names(&page), page["total"].as_u64()), (vec!["x.ads.example".to_string(), "nas.lan".to_string()], Some(4)));
+    assert_eq!((page["entries"][0]["rule"].as_str(), page["entries"][0]["source"].as_str()), (Some("ads"), Some("blocked")));
+    let rest = log(&mut f, json!({"limit": 2, "before": page["next"]}));
+    assert_eq!((names(&rest).len(), rest["next"].is_null()), (2, true));
+    assert_eq!(names(&log(&mut f, json!({"result": "blocked"}))), ["x.ads.example"]);
+    assert_eq!(names(&log(&mut f, json!({"search": " ADS "}))), ["x.ads.example"]);
+    // By the name of a rule set, which the page knows.
+    assert_eq!(names(&log(&mut f, json!({"search": "werbung", "rules": ["ads"]}))), ["x.ads.example"]);
+    assert_eq!(names(&log(&mut f, json!({"search": "werbung"}))), Vec::<String>::new());
+    assert!(f.h.action("query_log", json!({"result": "bogus"})).unwrap_err().to_string().contains("result must be"));
+    let ctx = json!({"kind": "action", "action": {"id": "clear_query_log"}, "payload": {}, "request": {"source": "api", "read_only": true}});
+    assert!(f.h.run(veer_plugin::MsgKind::Action, "onAction", ctx).unwrap_err().to_string().contains("read-only"));
+    f.h.run(veer_plugin::MsgKind::Action, "onAction", json!({"kind": "action", "action": {"id": "clear_query_log"}, "payload": {}})).unwrap();
+    assert_eq!(log(&mut f, json!({}))["total"], 0);
+}
+
+#[test]
 fn address_events_on_a_listen_interface_bring_the_listeners_in_step() {
     let mut f = fixture();
     f.running();

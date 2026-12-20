@@ -2775,12 +2775,18 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "miniz_oxide",
  "mio",
+ "rustls",
  "socket2",
+ "tokio",
+ "tokio-rustls",
  "veer-plugin",
 ]
 

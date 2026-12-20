@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "kind": "control",
   "stability": "lab",
-  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed and uploaded lists and split upstream groups, served from the plugin's own worker process.",
+  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed and uploaded lists, split upstream groups and encrypted upstreams (DoT, DoH), served from the plugin's own worker process.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -113,7 +113,7 @@
       "resources": [
         {
           "id": "settings",
-          "description": "Whether the server runs, the LAN interfaces it listens on, its port, cache size, TTL limits and the answer to blocked names. One record, key default.",
+          "description": "Whether the server runs, the LAN interfaces it listens on, its port, cache size, TTL limits, the answer to blocked names, how long expired answers stay usable (stale_seconds), prefetch, and whether the query log is on. One record, key default.",
           "methods": [
             "list",
             "get",
@@ -127,7 +127,7 @@
         },
         {
           "id": "upstreams",
-          "description": "Upstream server groups: servers, race or order, per-server timeout, an optional interface, and through_exit for names that belong behind a VPN exit. The group with key default answers everything not sent elsewhere.",
+          "description": "Upstream server groups: servers (address:port, tls://host or https://host/path), race or order, per-server timeout, an optional interface, bootstrap servers and proxy for the encrypted ones, and through_exit for names that belong behind a VPN exit. The group with key default answers everything not sent elsewhere.",
           "methods": [
             "list",
             "get",
@@ -136,6 +136,9 @@
             "delete"
           ],
           "runtime_update": "runtime_apply",
+          "secret_fields": [
+            "proxy_password"
+          ],
           "max_records": 16,
           "max_record_bytes": 4096
         },
@@ -239,6 +242,18 @@
           "max_payload_bytes": 1024
         },
         {
+          "id": "query_log",
+          "description": "The last client queries, newest first, from memory: time, client, name, type, rcode, source, rule set, upstream, time taken, and whether the addresses were kept behind the VPN exit. Payload: search (with rules, the keys it means), result (blocked, upstream, cache, hosts, failed), limit, and before to go on.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 8192
+        },
+        {
+          "id": "clear_query_log",
+          "description": "Empty the query log.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 1024
+        },
+        {
           "id": "file_verify",
           "description": "Look at an uploaded list before it is kept, and refuse to delete one a rule set uses.",
           "runtime_update": "runtime_query",
@@ -280,7 +295,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "61c523c155a9a14bba2485a2113b86a59e7583766b64bfb638e75fb7e9b791fe",
+        "sha256": "e589089b2605dd0cd585dfcc4728551b93ba89fa98946f882d5f1613fb2111c8",
         "page": "dns",
         "page_title": "DNS",
         "resources": [
@@ -321,9 +336,11 @@
           }
         ],
         "actions": [
+          "clear_query_log",
           "flush_cache",
           "interfaces",
           "lookup",
+          "query_log",
           "refresh_lists",
           "status"
         ]

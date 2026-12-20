@@ -21,6 +21,13 @@ pub const MAX_GROUPS: usize = 16;
 pub const MAX_RULE_SETS: usize = 32;
 pub const MAX_DOMAINS: usize = 2000;
 pub const MAX_URL: usize = 4096;
+/// Asked for the address of a server given by name when no plain server is
+/// configured.
+pub const PUBLIC_SERVERS: [SocketAddr; 3] = [
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), DEFAULT_PORT),
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), DEFAULT_PORT),
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5)), DEFAULT_PORT),
+];
 /// The key of the upstream group that answers what no rule set forwards.
 pub const DEFAULT_GROUP: &str = "default";
 
@@ -34,6 +41,13 @@ pub struct Settings {
     pub ttl: TtlLimits,
     pub local_ttl: u32,
     pub block_response: BlockResponse,
+    /// How long past its TTL an answer may still be given while it is asked
+    /// for anew, in seconds; 0 does not.
+    pub stale_seconds: u32,
+    /// Ask anew for answers in use shortly before they run out.
+    pub prefetch: bool,
+    /// Keep the last queries in memory for the page.
+    pub query_log: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +60,9 @@ impl Default for Settings {
             ttl: TtlLimits::default(),
             local_ttl: 60,
             block_response: BlockResponse::Zero,
+            stale_seconds: 0,
+            prefetch: false,
+            query_log: false,
         }
     }
 }
@@ -104,7 +121,62 @@ impl Settings {
             ttl,
             local_ttl: uint(data, "local_ttl", defaults.local_ttl as u64, 0, 86_400)? as u32,
             block_response,
+            stale_seconds: uint(data, "stale_seconds", defaults.stale_seconds as u64, 0, 604_800)? as u32,
+            prefetch: js::is_true(g(data, "prefetch")),
+            query_log: js::is_true(g(data, "query_log")),
         })
+    }
+}
+
+/// A server reached over TLS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SecureServer {
+    /// The way it is written, in full: `tls://dns.example:853`.
+    pub text: String,
+    /// Its name, or its address without brackets.
+    pub host: String,
+    pub port: u16,
+    /// The path of DNS over HTTPS; None is DNS over TLS.
+    pub path: Option<String>,
+}
+
+/// One upstream server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Server {
+    /// Asked over UDP, and over TCP when an answer does not fit.
+    Plain(SocketAddr),
+    Secure(Arc<SecureServer>),
+}
+
+impl Server {
+    /// Its address, unless that has to be looked up first.
+    pub fn address(&self) -> Option<SocketAddr> {
+        match self {
+            Server::Plain(address) => Some(*address),
+            Server::Secure(server) => server.host.parse().ok().map(|ip| SocketAddr::new(ip, server.port)),
+        }
+    }
+
+    fn plain(&self) -> Option<SocketAddr> {
+        match self {
+            Server::Plain(address) => Some(*address),
+            Server::Secure(_) => None,
+        }
+    }
+}
+
+impl From<SocketAddr> for Server {
+    fn from(address: SocketAddr) -> Server {
+        Server::Plain(address)
+    }
+}
+
+impl std::fmt::Display for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Server::Plain(address) => address.fmt(f),
+            Server::Secure(server) => f.write_str(&server.text),
+        }
     }
 }
 
@@ -128,7 +200,7 @@ impl Strategy {
 /// An `upstreams` record: one group of servers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upstream {
-    pub servers: Vec<SocketAddr>,
+    pub servers: Vec<Server>,
     pub strategy: Strategy,
     /// How long one server gets before the next is asked (`order`).
     pub timeout: Duration,
@@ -138,11 +210,24 @@ pub struct Upstream {
     /// The names of this group belong behind a VPN exit: their addresses go
     /// into vpn_core's steering maps (exits.rs).
     pub through_exit: bool,
+    /// Plain servers asked for the addresses of servers given by name.
+    /// [`groups_from_records`] fills them in for a group that names none.
+    pub bootstrap: Vec<SocketAddr>,
+    /// The proxy the connections to servers over TLS go through.
+    pub proxy: Option<Proxy>,
 }
 
 impl Default for Upstream {
     fn default() -> Self {
-        Upstream { servers: Vec::new(), strategy: Strategy::Race, timeout: Duration::from_millis(2000), interface: String::new(), through_exit: false }
+        Upstream {
+            servers: Vec::new(),
+            strategy: Strategy::Race,
+            timeout: Duration::from_millis(2000),
+            interface: String::new(),
+            through_exit: false,
+            bootstrap: Vec::new(),
+            proxy: None,
+        }
     }
 }
 
@@ -177,21 +262,101 @@ fn is_link_local(address: &Ipv6Addr) -> bool {
     address.segments()[0] & 0xffc0 == 0xfe80
 }
 
+/// A server over TLS as people write it: `tls://dns.example`,
+/// `tls://1.1.1.1:853`, `https://dns.example/dns-query`. None for any other
+/// kind of text.
+fn parse_secure(text: &str) -> Option<Result<SecureServer>> {
+    let text = text.trim();
+    let (scheme, rest) = text.split_once("://")?;
+    Some((|| {
+        let bad = || veer_plugin::Error::msg(format!("{text:?} is not a server: write tls://name[:port] or https://name[:port]/path"));
+        let https = match scheme.to_ascii_lowercase().as_str() {
+            "tls" => false,
+            "https" => true,
+            _ => return Err(bad()),
+        };
+        // The `{?dns}` of a template (RFC 8484) says where the question
+        // goes, which is known.
+        let rest = rest.strip_suffix("{?dns}").unwrap_or(rest);
+        let at = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(at);
+        let plain = |text: &str| text.bytes().all(|byte| byte.is_ascii_graphic()) && !text.contains(['#', '@', '"', '\\', '<', '>', '{', '}']);
+        if text.len() > 512 || !plain(authority) || !plain(path) || (!https && !matches!(path, "" | "/")) {
+            return Err(bad());
+        }
+        let (host, port) = split_authority(authority).ok_or_else(bad)?;
+        let port = port.unwrap_or(if https { 443 } else { 853 });
+        let (host, shown) = match host.parse::<IpAddr>() {
+            Ok(ip) => {
+                parse_server(&SocketAddr::new(ip, port).to_string())?;
+                (ip.to_string(), if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() })
+            }
+            Err(_) => {
+                let name = host.trim_end_matches('.').to_ascii_lowercase();
+                let numeric = name.rsplit('.').next().is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()));
+                if numeric || crate::rules::name_entry(name.as_bytes(), false).is_none() {
+                    return Err(bad());
+                }
+                (name.clone(), name)
+            }
+        };
+        let path = https.then(|| match path {
+            "" => "/dns-query".to_string(),
+            path if path.starts_with('?') => format!("/{path}"),
+            path => path.to_string(),
+        });
+        let text = match &path {
+            Some(path) if port == 443 => format!("https://{shown}{path}"),
+            Some(path) => format!("https://{shown}:{port}{path}"),
+            None if port == 853 => format!("tls://{shown}"),
+            None => format!("tls://{shown}:{port}"),
+        };
+        Ok(SecureServer { text, host, port, path })
+    })())
+}
+
+/// The list of plain servers in `data[name]`.
+fn addresses_from(data: &Value, name: &str) -> Result<Vec<SocketAddr>> {
+    let listed = g(data, name);
+    if !listed.is_null() && !listed.is_array() {
+        bail!("{name} must be a list");
+    }
+    let mut servers = Vec::new();
+    for value in js::array(listed) {
+        let server = parse_server(&js::text(&value)).map_err(|err| veer_plugin::Error::msg(format!("{name}: {err}")))?;
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    if servers.len() > MAX_SERVERS {
+        bail!("{name}: at most {MAX_SERVERS} servers");
+    }
+    Ok(servers)
+}
+
 impl Upstream {
     pub fn from_record(data: &Value) -> Result<Upstream> {
         let listed = g(data, "servers");
         if !listed.is_null() && !listed.is_array() {
             bail!("servers must be a list");
         }
-        let mut servers = Vec::new();
+        let mut servers: Vec<Server> = Vec::new();
         for value in js::array(listed) {
-            let server = parse_server(&js::text(&value))?;
+            let text = js::text(&value);
+            let server = match parse_secure(&text) {
+                Some(server) => Server::Secure(Arc::new(server?)),
+                None => Server::Plain(parse_server(&text)?),
+            };
             if !servers.contains(&server) {
                 servers.push(server);
             }
         }
         if servers.len() > MAX_SERVERS {
             bail!("at most {MAX_SERVERS} servers in one group");
+        }
+        let proxy = Proxy::from_record(data).map_err(veer_plugin::Error::msg)?;
+        if let Some(server) = servers.iter().find(|server| proxy.is_some() && server.plain().is_some()) {
+            bail!("a proxy carries only tls:// and https:// servers, and {server} is neither");
         }
         let strategy = match js::lower(g(data, "strategy")).as_str() {
             "" | "race" => Strategy::Race,
@@ -207,7 +372,27 @@ impl Upstream {
             Value::Bool(value) => *value,
             other => bail!("through_exit must be true or false, not {other}"),
         };
-        Ok(Upstream { servers, strategy, timeout: Duration::from_millis(uint(data, "timeout_ms", 2000, 200, 5000)?), interface, through_exit })
+        Ok(Upstream {
+            servers,
+            strategy,
+            timeout: Duration::from_millis(uint(data, "timeout_ms", 2000, 200, 5000)?),
+            interface,
+            through_exit,
+            bootstrap: addresses_from(data, "bootstrap")?,
+            proxy,
+        })
+    }
+
+    pub fn plain_servers(&self) -> Vec<SocketAddr> {
+        self.servers.iter().filter_map(Server::plain).collect()
+    }
+
+    /// Some server or its proxy has to be looked up before it is asked.
+    fn needs_names(&self) -> bool {
+        self.servers.iter().any(|server| matches!(server, Server::Secure(_))) && match &self.proxy {
+            Some(proxy) => proxy.address().is_none(),
+            None => self.servers.iter().any(|server| server.address().is_none()),
+        }
     }
 }
 
@@ -248,6 +433,18 @@ pub fn groups_from_records(records: &[Value]) -> Result<Vec<Group>> {
     if groups.len() > MAX_GROUPS {
         bail!("at most {MAX_GROUPS} upstream groups");
     }
+    // Who is asked for the servers given by name: the group's own plain
+    // servers, the default group's, public ones.
+    let default = [groups[0].upstream.bootstrap.clone(), groups[0].upstream.plain_servers()];
+    for group in &mut groups {
+        let upstream = &mut group.upstream;
+        if !upstream.needs_names() {
+            upstream.bootstrap.clear();
+        } else if upstream.bootstrap.is_empty() {
+            let choices = [upstream.plain_servers(), default[0].clone(), default[1].clone(), PUBLIC_SERVERS.to_vec()];
+            upstream.bootstrap = choices.into_iter().find(|servers| !servers.is_empty()).unwrap_or_default();
+        }
+    }
     Ok(groups)
 }
 
@@ -276,7 +473,8 @@ pub struct RuleRecord {
     pub proxy: Option<Proxy>,
 }
 
-/// The proxy of a subscription, in the form `net.http.request` takes it.
+/// The proxy of a subscription, in the form `net.http.request` takes it, or
+/// of an upstream group.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
     /// `http://host:port` or `socks5://host:port`.
@@ -314,14 +512,24 @@ impl Proxy {
         Ok(Some(Proxy { url, username, password }))
     }
 
-    /// The address it is at, when that is not a name that has to be looked
-    /// up first.
-    pub fn address(&self) -> Option<SocketAddr> {
+    /// Its name or address, and its port.
+    pub fn host(&self) -> Option<(String, u16)> {
         let lower = self.url.to_ascii_lowercase();
         let (_, rest) = lower.split_once("://")?;
         let (host, port) = split_authority(rest.trim_end_matches('/'))?;
         let host = if host == "localhost" { "127.0.0.1" } else { host };
-        Some(SocketAddr::new(host.parse().ok()?, port?))
+        Some((host.to_string(), port?))
+    }
+
+    /// The address it is at, when that is not a name that has to be looked
+    /// up first.
+    pub fn address(&self) -> Option<SocketAddr> {
+        let (host, port) = self.host()?;
+        Some(SocketAddr::new(host.parse().ok()?, port))
+    }
+
+    pub fn socks(&self) -> bool {
+        self.url.to_ascii_lowercase().starts_with("socks5")
     }
 
     /// The URL with `localhost` as an address: there is nobody to ask for it.
@@ -574,8 +782,15 @@ pub struct Config {
     pub hosts: Hosts,
     pub rules: Arc<Rules>,
     pub block_response: BlockResponse,
+    /// As in [`Settings`].
+    pub stale_seconds: u32,
+    pub prefetch: bool,
+    pub query_log: bool,
     /// How long a forwarded query may take before its askers get SERVFAIL.
     pub query_deadline: Duration,
+    /// A certificate trusted besides the system's.
+    #[cfg(test)]
+    pub test_root: Vec<u8>,
 }
 
 impl Default for Config {
@@ -589,7 +804,12 @@ impl Default for Config {
             hosts: Hosts::default(),
             rules: Arc::new(Rules::default()),
             block_response: BlockResponse::Zero,
+            stale_seconds: 0,
+            prefetch: false,
+            query_log: false,
             query_deadline: crate::server::QUERY_DEADLINE,
+            #[cfg(test)]
+            test_root: Vec::new(),
         }
     }
 }
@@ -605,7 +825,8 @@ mod tests {
         assert_eq!(Settings::from_record(&Value::Null).unwrap(), Settings::default());
         let settings = Settings::from_record(&json!({
             "enabled": true, "listen_interfaces": ["br-lan", "br-lan", "br-guest"], "port": 5353,
-            "cache_entries": 500, "min_ttl": 30, "max_ttl": 600, "negative_max_ttl": 60, "local_ttl": 5
+            "cache_entries": 500, "min_ttl": 30, "max_ttl": 600, "negative_max_ttl": 60, "local_ttl": 5,
+            "stale_seconds": 3600, "prefetch": true, "query_log": true
         }))
         .unwrap();
         assert_eq!(
@@ -618,6 +839,9 @@ mod tests {
                 ttl: TtlLimits { min_ttl: 30, max_ttl: 600, negative_max_ttl: 60 },
                 local_ttl: 5,
                 block_response: BlockResponse::Zero,
+                stale_seconds: 3600,
+                prefetch: true,
+                query_log: true,
             }
         );
         for (bad, message) in [
@@ -626,6 +850,7 @@ mod tests {
             (json!({"cache_entries": 1.5}), "cache_entries must be a whole number from 0 to 200000"),
             (json!({"cache_entries": 200001}), "cache_entries must be a whole number from 0 to 200000"),
             (json!({"min_ttl": 700, "max_ttl": 600}), "min_ttl must not be larger than max_ttl"),
+            (json!({"stale_seconds": 604801}), "stale_seconds must be a whole number from 0 to 604800"),
             (json!({"max_ttl": 0}), "max_ttl must be a whole number from 1 to 604800"),
             (json!({"listen_interfaces": "br-lan"}), "listen_interfaces must be a list of interface names"),
             (json!({"block_response": "refused"}), "block_response must be zero or nxdomain, not \"refused\""),
@@ -651,7 +876,7 @@ mod tests {
     #[test]
     fn an_upstream_group_has_a_strategy_and_a_timeout() {
         let group = Upstream::from_record(&json!({"servers": ["223.5.5.5", "223.5.5.5:53", "119.29.29.29"], "strategy": "Order", "timeout_ms": 800})).unwrap();
-        assert_eq!(group.servers, vec!["223.5.5.5:53".parse().unwrap(), "119.29.29.29:53".parse().unwrap()]);
+        assert_eq!(group.servers.iter().map(Server::to_string).collect::<Vec<_>>(), ["223.5.5.5:53", "119.29.29.29:53"]);
         assert_eq!((group.strategy, group.timeout), (Strategy::Order, Duration::from_millis(800)));
         assert_eq!(Upstream::from_record(&json!({})).unwrap(), Upstream::default());
         assert!(Upstream::from_record(&json!({"servers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"]})).is_err());
@@ -661,6 +886,83 @@ mod tests {
         assert_eq!(Upstream::from_record(&json!({"interface": " wg0 "})).unwrap().interface, "wg0");
         assert!(Upstream::from_record(&json!({"interface": "wg 0"})).is_err());
         assert_eq!(Settings::from_record(&json!({"block_response": "NXDOMAIN"})).unwrap().block_response, BlockResponse::Nxdomain);
+    }
+
+    #[test]
+    fn servers_over_tls_are_read_the_way_people_write_them() {
+        let read = |text: &str| parse_secure(text).map(|server| server.map(|server| (server.text.clone(), server.host.clone(), server.port, server.path.clone())).map_err(|err| err.to_string()));
+        for (text, shown, host, port, path) in [
+            ("tls://DNS.Example", "tls://dns.example", "dns.example", 853, None),
+            (" TLS://1.1.1.1 ", "tls://1.1.1.1", "1.1.1.1", 853, None),
+            ("tls://dns.example:8853/", "tls://dns.example:8853", "dns.example", 8853, None),
+            ("tls://[2606:4700:4700::1111]", "tls://[2606:4700:4700::1111]", "2606:4700:4700::1111", 853, None),
+            ("https://dns.example/dns-query", "https://dns.example/dns-query", "dns.example", 443, Some("/dns-query")),
+            ("https://dns.example/dns-query{?dns}", "https://dns.example/dns-query", "dns.example", 443, Some("/dns-query")),
+            ("https://1.1.1.1", "https://1.1.1.1/dns-query", "1.1.1.1", 443, Some("/dns-query")),
+            ("https://dns.example:8443/a/B?c=D", "https://dns.example:8443/a/B?c=D", "dns.example", 8443, Some("/a/B?c=D")),
+            ("https://dns.example/", "https://dns.example/", "dns.example", 443, Some("/")),
+        ] {
+            assert_eq!(read(text), Some(Ok((shown.to_string(), host.to_string(), port, path.map(str::to_string)))), "{text}");
+        }
+        assert_eq!(read("1.1.1.1"), None);
+        for bad in [
+            "quic://dns.example",
+            "http://dns.example/dns-query",
+            "tls://",
+            "tls://a b",
+            "tls://dns.example/x",
+            "tls://dns.example:0",
+            "tls://1.2.3",
+            "tls://0.0.0.0",
+            "https://user@dns.example/",
+            "https://dns.example/#x",
+            "https://dns.example/a b",
+            "https://dns..example/",
+            "https://dns.example/\r\nX: y",
+        ] {
+            assert!(matches!(read(bad), Some(Err(_))), "{bad:?}: {:?}", read(bad));
+        }
+        assert_eq!(
+            Upstream::from_record(&json!({"servers": ["h3://dns.example"]})).unwrap_err().to_string(),
+            "\"h3://dns.example\" is not a server: write tls://name[:port] or https://name[:port]/path"
+        );
+    }
+
+    #[test]
+    fn servers_given_by_name_are_looked_up_somewhere() {
+        let bootstrap = |groups: &[Value]| -> Vec<Vec<String>> {
+            let records: Vec<Value> = groups.iter().enumerate().map(|(n, data)| json!({"key": if n == 0 { "default".to_string() } else { format!("g{n}") }, "data": data})).collect();
+            groups_from_records(&records).unwrap().iter().map(|group| group.upstream.bootstrap.iter().map(SocketAddr::to_string).collect()).collect()
+        };
+        let none: Vec<String> = Vec::new();
+        let public = vec!["1.1.1.1:53".to_string(), "8.8.8.8:53".to_string(), "223.5.5.5:53".to_string()];
+        // Its own, else its plain servers, else the default group's, else
+        // public ones; none where nothing has to be looked up.
+        assert_eq!(
+            bootstrap(&[
+                json!({"servers": ["9.9.9.9"]}),
+                json!({"servers": ["tls://dns.example"], "bootstrap": ["10.0.0.1", "10.0.0.1:53"]}),
+                json!({"servers": ["tls://dns.example", "10.0.0.2"]}),
+                json!({"servers": ["https://dns.example"]}),
+                json!({"servers": ["https://1.1.1.1"], "bootstrap": ["10.0.0.1"]}),
+                json!({"servers": ["https://dns.example"], "proxy": "socks5://127.0.0.1:1080"}),
+                json!({"servers": ["https://1.1.1.1"], "proxy": "http://proxy.example:3128"}),
+            ]),
+            [none.clone(), vec!["10.0.0.1:53".to_string()], vec!["10.0.0.2:53".to_string()], vec!["9.9.9.9:53".to_string()], none.clone(), none.clone(), vec!["9.9.9.9:53".to_string()]]
+        );
+        assert_eq!(bootstrap(&[json!({"servers": ["tls://dns.example"]}), json!({"servers": ["tls://dns.example"]})]), [public.clone(), public]);
+        assert_eq!(bootstrap(&[json!({"servers": ["tls://dns.example"], "bootstrap": ["10.0.0.1"]}), json!({"servers": ["tls://dns.example"]})])[1], ["10.0.0.1:53"]);
+        for (data, message) in [
+            (json!({"bootstrap": "1.1.1.1"}), "bootstrap must be a list"),
+            (json!({"bootstrap": ["dns.example"]}), "bootstrap: \"dns.example\" is not an IP address or address:port"),
+            (json!({"servers": ["1.1.1.1"], "proxy": "socks5://127.0.0.1:1080"}), "a proxy carries only tls:// and https:// servers, and 1.1.1.1:53 is neither"),
+            (json!({"servers": ["tls://1.1.1.1"], "proxy": "ftp://127.0.0.1:1080"}), "the proxy \"ftp://127.0.0.1:1080\" is not http://host:port or socks5://host:port"),
+        ] {
+            assert_eq!(Upstream::from_record(&data).unwrap_err().to_string(), message, "{data}");
+        }
+        let proxied = Upstream::from_record(&json!({"servers": ["tls://1.1.1.1"], "proxy": "socks5://Proxy.Example:1080", "proxy_username": "u", "proxy_password": "p"})).unwrap();
+        let proxy = proxied.proxy.unwrap();
+        assert_eq!((proxy.host(), proxy.socks(), format!("{proxy:?}")), (Some(("proxy.example".to_string(), 1080)), true, "socks5://Proxy.Example:1080".to_string()));
     }
 
     #[test]

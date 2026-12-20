@@ -3,15 +3,18 @@
 //!
 //! A query is answered from the local names, then from the cache; on a
 //! miss the rules block it or pick the upstream group it is forwarded to.
-//! Everything here runs on the one thread, so nothing is locked. The loop sleeps without a timeout unless a forwarded query or
-//! a client connection is waiting for something.
+//! Everything here runs on the one thread, so nothing is locked. The loop
+//! sleeps without a timeout unless a forwarded query or a connection is
+//! waiting for something. Servers over TLS are asked through
+//! [`crate::secure`].
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, TcpStream, UdpSocket};
@@ -21,16 +24,23 @@ use socket2::{Domain, Protocol, Socket, Type};
 use veer_plugin::service::{Inbox, Reply, ServiceThread};
 use veer_plugin::{json, Error, Host, Result, Value};
 
-use crate::cache::{Answer, Cache};
-use crate::config::{Config, Listen, Strategy};
+use crate::cache::{Answer, Cache, Hit, Route};
+use crate::config::{self, Config, Listen, Strategy};
 use crate::exits::Exits;
-use crate::wire::{self, Asker, Edns, Query, Rejected, Response, FLAG_CD, FLAG_TC, HEADER_LEN, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL};
+use crate::querylog::{QueryLog, Seen, Wanted};
+use crate::secure::Links;
+use crate::wire::{self, Asker, Edns, Query, Rejected, Response, FLAG_CD, FLAG_TC, HEADER_LEN, KEY_TAIL, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL};
 
 const WAKE: Token = Token(usize::MAX);
+/// A token is a number times [`KINDS`] plus what its socket is for.
+pub const KINDS: usize = 8;
 const KIND_UDP: usize = 0;
 const KIND_TCP: usize = 1;
 const KIND_CLIENT: usize = 2;
 const KIND_UPSTREAM: usize = 3;
+/// The sockets of [`Links`].
+pub const KIND_LINK: usize = 4;
+pub const KIND_NAME: usize = 5;
 
 /// How long a forwarded query may take before its askers get SERVFAIL.
 pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
@@ -42,6 +52,8 @@ pub const MAX_INFLIGHT: usize = 512;
 /// service well under the process's file descriptor limit.
 const MAX_EXCHANGES: usize = 512;
 const MAX_WAITERS: usize = 64;
+/// Questions under way that nobody waits for: cached answers asked for anew.
+const MAX_REFRESHES: usize = 32;
 pub const MAX_CLIENTS: usize = 64;
 const CLIENT_IDLE: Duration = Duration::from_secs(10);
 const CLIENT_OUTPUT_LIMIT: usize = 256 * 1024;
@@ -64,6 +76,9 @@ pub enum Control {
     Lookup(Vec<u8>, Reply<Lookup>),
     /// Empty the cache; answers with the number of entries dropped.
     Flush(Reply<usize>),
+    /// A part of the query log.
+    Log(Wanted, Reply<Value>),
+    ClearLog(Reply<usize>),
     /// Where the addresses of `through_exit` groups go from now on.
     Exits(Option<Box<Exits>>, Reply<()>),
     /// Panic on the service thread, the way a bug would end it.
@@ -93,6 +108,8 @@ impl ListenStatus {
 pub enum Source {
     Hosts,
     Cache,
+    /// The cache, past the answer's TTL; a newer one is being asked for.
+    Stale,
     /// A rule set blocked the name.
     Blocked,
     Upstream,
@@ -105,6 +122,7 @@ impl Source {
         match self {
             Source::Hosts => "hosts",
             Source::Cache => "cache",
+            Source::Stale => "stale",
             Source::Blocked => "blocked",
             Source::Upstream => "upstream",
             Source::Failed => "failed",
@@ -115,7 +133,7 @@ impl Source {
 /// The result of [`Control::Lookup`].
 pub struct Lookup {
     pub source: Source,
-    pub server: Option<SocketAddr>,
+    pub server: Option<Arc<str>>,
     /// The rule set that blocked the name.
     pub rule: Option<String>,
     /// The upstream group the query went to.
@@ -160,6 +178,7 @@ struct Listener {
 
 struct Client {
     stream: TcpStream,
+    peer: IpAddr,
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
@@ -221,6 +240,8 @@ struct TcpExchange {
 enum Link {
     Udp(UdpSocket),
     Tcp(Box<TcpExchange>),
+    /// On a connection of [`Links`], which knows it by its token.
+    Secure,
 }
 
 /// One question put to one upstream server.
@@ -247,12 +268,13 @@ enum Verdict {
 enum Origin {
     Udp { listener: usize, peer: SocketAddr },
     Tcp { client: usize },
-    Lookup { reply: Reply<Lookup>, started: Instant },
+    Lookup { reply: Reply<Lookup> },
 }
 
 /// Someone waiting for a forwarded query.
 struct Waiter {
     origin: Origin,
+    since: Instant,
     id: u16,
     flags: u16,
     edns: Option<Edns>,
@@ -260,8 +282,8 @@ struct Waiter {
 }
 
 impl Waiter {
-    fn new(query: &Query, origin: Origin) -> Waiter {
-        Waiter { origin, id: query.id, flags: query.flags, edns: query.edns, question: query.question.into() }
+    fn new(query: &Query, origin: Origin, since: Instant) -> Waiter {
+        Waiter { origin, since, id: query.id, flags: query.flags, edns: query.edns, question: query.question.into() }
     }
 
     fn asker(&self) -> Asker<'_> {
@@ -284,6 +306,8 @@ struct Pending {
     key: Box<[u8]>,
     /// The upstream group asked.
     group: usize,
+    /// The rule set that chose it ([`Route::rule`]).
+    rule: u16,
     question: Box<[u8]>,
     do_bit: bool,
     cd: bool,
@@ -352,6 +376,7 @@ enum TimerKind {
     Deadline(u64),
     NextServer(u64),
     ClientIdle(usize),
+    Link(usize),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -362,7 +387,7 @@ struct Timer {
 }
 
 struct ServerStats {
-    address: SocketAddr,
+    name: Arc<str>,
     sent: u64,
     answered: u64,
     failed: u64,
@@ -373,11 +398,24 @@ struct ServerStats {
     strikes: u32,
     /// Until then the server is asked after the others.
     demoted_until: Option<Instant>,
+    /// What was wrong with the connection to it, until it answers again.
+    error: String,
 }
 
 impl ServerStats {
-    fn new(address: SocketAddr) -> ServerStats {
-        ServerStats { address, sent: 0, answered: 0, failed: 0, timeouts: 0, total_micros: 0, last_micros: 0, strikes: 0, demoted_until: None }
+    fn new(server: &config::Server) -> ServerStats {
+        ServerStats {
+            name: server.to_string().into(),
+            sent: 0,
+            answered: 0,
+            failed: 0,
+            timeouts: 0,
+            total_micros: 0,
+            last_micros: 0,
+            strikes: 0,
+            demoted_until: None,
+            error: String::new(),
+        }
     }
 
     fn demoted(&self, now: Instant) -> bool {
@@ -402,6 +440,10 @@ struct Stats {
     bogus: u64,
     tcp_retries: u64,
     blocked: u64,
+    /// Answers given past their TTL.
+    stale: u64,
+    /// Cached answers asked for anew.
+    refreshes: u64,
     /// Per upstream group, per server.
     groups: Vec<Vec<ServerStats>>,
     /// Per rule set, in the order of `Config::rules`.
@@ -412,9 +454,34 @@ struct Stats {
 enum Step<'a> {
     /// The answer is in `Server::out`.
     Answered(Source),
-    /// To the upstream group with this index.
-    Forward(Box<Query<'a>>, usize),
+    /// To the upstream group of the route.
+    Forward(Box<Query<'a>>, Route),
     Dropped,
+}
+
+/// Message IDs an outsider cannot predict.
+#[derive(Default)]
+pub struct Ids {
+    state: RandomState,
+    counter: u64,
+}
+
+impl Ids {
+    pub fn next(&mut self) -> u16 {
+        self.counter = self.counter.wrapping_add(1);
+        let mut hasher = self.state.build_hasher();
+        hasher.write_u64(self.counter);
+        hasher.finish() as u16
+    }
+}
+
+/// A cached answer to ask for anew.
+struct Refresh {
+    key: Box<[u8]>,
+    question: Box<[u8]>,
+    do_bit: bool,
+    cd: bool,
+    route: Route,
 }
 
 struct Server {
@@ -436,8 +503,13 @@ struct Server {
     last_token: usize,
     last_query: u64,
     last_timer: u64,
-    ids: RandomState,
-    id_counter: u64,
+    ids: Ids,
+    links: Links,
+    log: QueryLog,
+    /// Found due while answering, started once the answers are out.
+    refreshes: Vec<Refresh>,
+    /// How many queries under way are such.
+    refreshing: usize,
     /// The message being written: an answer for a client or a query for an
     /// upstream.
     out: Vec<u8>,
@@ -499,7 +571,7 @@ fn bind_tcp(listen: &Listen) -> io::Result<TcpListener> {
 }
 
 /// A connection to `server` under way.
-fn connect_tcp(server: SocketAddr, interface: &str) -> io::Result<TcpStream> {
+pub fn connect_tcp(server: SocketAddr, interface: &str) -> io::Result<TcpStream> {
     if interface.is_empty() {
         return TcpStream::connect(server);
     }
@@ -513,7 +585,7 @@ fn connect_tcp(server: SocketAddr, interface: &str) -> io::Result<TcpStream> {
     Ok(TcpStream::from_std(socket.into()))
 }
 
-fn open_udp_exchange(registry: &Registry, token: usize, server: SocketAddr, interface: &str, query: &[u8]) -> io::Result<UdpSocket> {
+pub fn open_udp_exchange(registry: &Registry, token: usize, server: SocketAddr, interface: &str, query: &[u8]) -> io::Result<UdpSocket> {
     // A socket of its own gives every exchange a source port of its own,
     // picked by the kernel: with the random ID, what a forged answer has
     // to guess.
@@ -550,8 +622,11 @@ impl Server {
             last_token: 0,
             last_query: 0,
             last_timer: 0,
-            ids: RandomState::new(),
-            id_counter: 0,
+            ids: Ids::default(),
+            links: Links::default(),
+            log: QueryLog::default(),
+            refreshes: Vec::new(),
+            refreshing: 0,
             out: Vec::with_capacity(QUERY_BUFFER),
             stats: Stats { groups: vec![Vec::new()], ..Stats::default() },
             started: Instant::now(),
@@ -580,36 +655,34 @@ impl Server {
                 if token == WAKE {
                     continue;
                 }
-                match token.0 & 3 {
+                match token.0 % KINDS {
                     KIND_UDP => self.udp_ready(token.0, now),
                     KIND_TCP => self.accept(token.0, now),
                     KIND_CLIENT => self.client_ready(token.0, now),
+                    KIND_LINK => self.links.ready(self.poll.registry(), token.0, now),
+                    KIND_NAME => self.links.name_ready(self.poll.registry(), token.0, now),
                     _ => self.exchange_ready(token.0, now),
                 }
             }
+            self.take_secure(now);
             while let Some(control) = inbox.try_recv() {
                 self.control(control, Instant::now());
             }
-            self.fire_timers(Instant::now());
+            self.start_refreshes(now);
+            let now = Instant::now();
+            self.fire_timers(now);
+            self.take_secure(now);
         }
     }
 
     fn token(&mut self, kind: usize) -> usize {
         self.last_token += 1;
-        (self.last_token << 2) | kind
+        (self.last_token * KINDS) | kind
     }
 
     fn timer(&mut self, at: Instant, kind: TimerKind) {
         self.last_timer += 1;
         self.timers.push(Reverse(Timer { at, sequence: self.last_timer, kind }));
-    }
-
-    /// A message ID an outsider cannot predict.
-    fn message_id(&mut self) -> u16 {
-        self.id_counter = self.id_counter.wrapping_add(1);
-        let mut hasher = self.ids.build_hasher();
-        hasher.write_u64(self.id_counter);
-        hasher.finish() as u16
     }
 
     // ---- control ----------------------------------------------------
@@ -619,6 +692,8 @@ impl Server {
             Control::Configure(config, reply) => reply.send(self.configure(*config, now)),
             Control::Stats(reply) => reply.send(self.stats_json(now)),
             Control::Flush(reply) => reply.send(self.cache.clear()),
+            Control::Log(wanted, reply) => reply.send(self.log.page(&wanted)),
+            Control::ClearLog(reply) => reply.send(self.log.clear()),
             Control::Exits(exits, reply) => {
                 self.set_exits(exits, now);
                 reply.send(())
@@ -634,7 +709,9 @@ impl Server {
         if groups_changed {
             // A query under way holds places in its group's server list:
             // those of groups that changed end.
-            let changed = |group: usize| config.groups.get(group) != self.config.groups.get(group);
+            let (old, new) = (&self.config.groups, &config.groups);
+            let same: Vec<bool> = (0..old.len().max(new.len())).map(|group| old.get(group) == new.get(group)).collect();
+            let changed = |group: usize| !same.get(group).copied().unwrap_or(false);
             let ended: Vec<u64> = self.queries.iter().filter(|(_, pending)| changed(pending.group)).map(|(query, _)| *query).collect();
             for query in ended {
                 if let Some(pending) = self.queries.remove(&query) {
@@ -648,9 +725,10 @@ impl Server {
                 .enumerate()
                 .map(|(index, group)| match old.get_mut(index) {
                     Some(stats) if self.config.groups.get(index) == Some(group) => std::mem::take(stats),
-                    _ => group.upstream.servers.iter().map(|address| ServerStats::new(*address)).collect(),
+                    _ => group.upstream.servers.iter().map(ServerStats::new).collect(),
                 })
                 .collect();
+            self.links.configure(self.poll.registry(), &config, changed);
         }
         let rules_changed = config.rules != self.config.rules;
         if rules_changed {
@@ -670,8 +748,11 @@ impl Server {
         // or be for a name that is blocked now.
         if groups_changed || rules_changed || config.ttl != self.config.ttl {
             self.cache.clear();
+            self.refreshes.clear();
         }
         self.cache.set_capacity(config.cache_entries);
+        self.cache.set_refresh(config.stale_seconds, config.prefetch);
+        self.log.configure(config.query_log, config.rules.sets.iter().map(|set| set.key.as_str()), config.groups.iter().map(|group| group.key.as_str()));
         self.listen_on(&config.listen);
         self.config = config;
         self.listeners.iter().map(|listener| ListenStatus {
@@ -756,10 +837,10 @@ impl Server {
     fn lookup(&mut self, question: &[u8], reply: Reply<Lookup>, now: Instant) {
         let mut message = Vec::with_capacity(question.len() + 24);
         wire::upstream_query(&mut message, 0, question, false, false);
-        match self.answer_locally(&message, false, now) {
+        match self.answer_locally(&message, None, false, now) {
             Step::Answered(source) => {
-                let cached = wire::parse_query(&message).ok().filter(|_| source == Source::Cache).and_then(|query| {
-                    let (answer, _) = self.cache.get(query.key.as_bytes(), now)?;
+                let cached = wire::parse_query(&message).ok().filter(|_| matches!(source, Source::Cache | Source::Stale)).and_then(|query| {
+                    let answer = self.cache.get(query.key.as_bytes(), now)?.answer;
                     answer.through_exit.then(|| answer.addresses())
                 });
                 let exit = cached.map(|addresses| self.lookup_exit(&addresses));
@@ -767,17 +848,17 @@ impl Server {
                 reply.send(Lookup { source, server: None, rule, group: None, exit, message: self.out.clone(), elapsed: Duration::ZERO })
             }
             Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, rule: None, group: None, exit: None, message: Vec::new(), elapsed: Duration::ZERO }),
-            Step::Forward(query, group) => {
-                let waiter = Waiter::new(&query, Origin::Lookup { reply, started: now });
-                if let Some(Waiter { origin: Origin::Lookup { reply, .. }, .. }) = self.forward(&query, group, waiter, now) {
-                    let group = self.config.groups.get(group).map(|group| group.key.clone());
+            Step::Forward(query, route) => {
+                let waiter = Waiter::new(&query, Origin::Lookup { reply }, now);
+                if let Some(Waiter { origin: Origin::Lookup { reply }, .. }) = self.forward(&query, route, waiter, now) {
+                    let group = self.config.groups.get(route.group as usize).map(|group| group.key.clone());
                     reply.send(Lookup { source: Source::Failed, server: None, rule: None, group, exit: None, message: self.out.clone(), elapsed: Duration::ZERO });
                 }
             }
         }
     }
 
-    fn lookup_exit(&self, addresses: &[std::net::IpAddr]) -> LookupExit {
+    fn lookup_exit(&self, addresses: &[IpAddr]) -> LookupExit {
         let held = self.exits.as_ref().map_or(0, |exits| addresses.iter().filter(|address| exits.holds(address)).count());
         LookupExit { addresses: addresses.len(), held, error: self.exits.as_ref().map(|exits| exits.error.clone()).unwrap_or_default() }
     }
@@ -788,7 +869,7 @@ impl Server {
                 .iter()
                 .map(|server| {
                     json!({
-                    "server": server.address.to_string(),
+                    "server": &*server.name,
                     "sent": server.sent,
                     "answered": server.answered,
                     "failed": server.failed,
@@ -796,6 +877,7 @@ impl Server {
                     "average_ms": server.total_micros.checked_div(server.answered).map_or(0.0, |avg| avg as f64 / 1000.0),
                     "last_ms": server.last_micros as f64 / 1000.0,
                     "demoted": server.demoted(now),
+                    "error": server.error,
                     })
                 })
                 .collect()
@@ -840,6 +922,9 @@ impl Server {
             "bogus": self.stats.bogus,
             "tcp_retries": self.stats.tcp_retries,
             "blocked": self.stats.blocked,
+            "stale": self.stats.stale,
+            "refreshes": self.stats.refreshes,
+            "connections": self.links.len(),
             "inflight": self.queries.len(),
             "clients": self.clients.len(),
             "cache": {"entries": self.cache.len(), "capacity": self.cache.capacity(), "evictions": self.cache.evictions()},
@@ -854,8 +939,9 @@ impl Server {
 
     /// Answers `message` from the local names or the cache into `out`, or
     /// says that it has to be forwarded. `udp` answers are cut down to
-    /// what the client takes in one datagram.
-    fn answer_locally<'a>(&mut self, message: &'a [u8], udp: bool, now: Instant) -> Step<'a> {
+    /// what the client takes in one datagram. Without a `client` the query
+    /// is not logged.
+    fn answer_locally<'a>(&mut self, message: &'a [u8], client: Option<IpAddr>, udp: bool, now: Instant) -> Step<'a> {
         self.stats.queries += 1;
         let query = match wire::parse_query(message) {
             Ok(query) => query,
@@ -870,41 +956,61 @@ impl Server {
             }
         };
         let asker = query.asker();
+        let (mut route, mut exit) = (Route::default(), None);
         let source = if let Some(local) = (query.qclass == wire::CLASS_IN).then(|| self.config.hosts.answer(query.key.name(), query.qtype)).flatten() {
             wire::local_reply(&mut self.out, &asker, self.config.local_ttl, &local);
             self.stats.local += 1;
             Source::Hosts
-        } else if let Some((answer, age)) = self.cache.get(query.key.as_bytes(), now) {
+        } else if let Some(Hit { answer, age, stale, refresh }) = self.cache.get(query.key.as_bytes(), now) {
             answer.render(&mut self.out, &asker, age);
             self.stats.cache_hits += 1;
-            Source::Cache
+            route = answer.route;
+            if refresh && self.refreshes.len() < MAX_REFRESHES {
+                self.refreshes.push(Refresh { key: query.key.as_bytes().into(), question: query.question.into(), do_bit: asker.do_bit(), cd: query.flags & FLAG_CD != 0, route });
+            }
+            if answer.through_exit && (stale || self.log.on() && client.is_some()) {
+                let addresses = answer.addresses();
+                if let Some(exits) = self.exits.as_mut().filter(|_| stale) {
+                    // The address may be gone from the table by now.
+                    exits.hold(&addresses, 0, self.host.monotonic_ns());
+                }
+                exit = Some((addresses.len(), self.exits.as_ref().map_or(0, |exits| addresses.iter().filter(|address| exits.holds(address)).count())));
+            }
+            self.stats.stale += stale as u64;
+            if stale { Source::Stale } else { Source::Cache }
         } else {
             self.stats.cache_misses += 1;
-            let mut group = 0;
+            let mut blocked = false;
             // Rules are read only after a miss: a hit costs no more than
             // without them, and the cache is emptied when they change.
             if query.qclass == wire::CLASS_IN && !self.config.rules.is_empty() {
                 let decision = self.config.rules.decide(query.key.name());
                 if let Some(allow) = decision.allow {
                     self.stats.rule_hits[allow] += 1;
+                    route.rule = allow as u16;
                 }
                 if let Some(forward) = decision.forward {
                     self.stats.rule_hits[forward] += 1;
-                    group = self.config.rules.sets[forward].group;
+                    route = Route { group: self.config.rules.sets[forward].group as u16, rule: forward as u16 };
                 }
                 if let Some(block) = decision.block {
                     self.stats.rule_hits[block] += 1;
                     self.stats.blocked += 1;
                     self.last_block = block;
+                    route.rule = block as u16;
                     wire::blocked_reply(&mut self.out, &asker, query.qtype, self.config.block_response);
-                    if udp && self.out.len() > asker.udp_limit() {
-                        wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
-                    }
-                    return Step::Answered(Source::Blocked);
+                    blocked = true;
                 }
             }
-            return Step::Forward(Box::new(query), group);
+            if !blocked {
+                return Step::Forward(Box::new(query), route);
+            }
+            Source::Blocked
         };
+        if let Some(client) = client {
+            let rcode = self.out[3] & 0x0f;
+            self.log.add(Seen { client, name: query.key.name(), qtype: query.qtype, rcode, source, route, server: None, micros: 0, exit });
+        }
         if udp && self.out.len() > asker.udp_limit() {
             wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
         }
@@ -926,12 +1032,12 @@ impl Server {
                 Ok((len, peer)) => {
                     taken += 1;
                     self.stats.udp += 1;
-                    let answered = match self.answer_locally(&buffer[..len], true, now) {
+                    let answered = match self.answer_locally(&buffer[..len], Some(peer.ip()), true, now) {
                         Step::Answered(_) => true,
                         Step::Dropped => false,
-                        Step::Forward(query, group) => {
-                            let waiter = Waiter::new(&query, Origin::Udp { listener: token, peer });
-                            self.forward(&query, group, waiter, now).is_some()
+                        Step::Forward(query, route) => {
+                            let waiter = Waiter::new(&query, Origin::Udp { listener: token, peer }, now);
+                            self.forward(&query, route, waiter, now).is_some()
                         }
                     };
                     if answered && socket.send_to(&self.out, peer).is_err() {
@@ -960,7 +1066,7 @@ impl Server {
                 None => return,
             };
             match accepted {
-                Ok((mut stream, _)) => {
+                Ok((mut stream, peer)) => {
                     if self.clients.len() >= MAX_CLIENTS {
                         self.stats.dropped += 1;
                         continue;
@@ -969,7 +1075,7 @@ impl Server {
                     if self.poll.registry().register(&mut stream, Token(client), Interest::READABLE).is_err() {
                         continue;
                     }
-                    self.clients.insert(client, Client { stream, input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false });
+                    self.clients.insert(client, Client { stream, peer: peer.ip(), input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false });
                     self.timer(now + CLIENT_IDLE, TimerKind::ClientIdle(client));
                     // The first query may have arrived with the connection.
                     self.client_ready(client, now);
@@ -1016,12 +1122,12 @@ impl Server {
                     break;
                 };
                 self.stats.tcp += 1;
-                let answered = match self.answer_locally(message, false, now) {
+                let answered = match self.answer_locally(message, Some(client.peer), false, now) {
                     Step::Answered(_) => true,
                     Step::Dropped => false,
-                    Step::Forward(query, group) => {
-                        let waiter = Waiter::new(&query, Origin::Tcp { client: token });
-                        self.forward(&query, group, waiter, now).is_some()
+                    Step::Forward(query, route) => {
+                        let waiter = Waiter::new(&query, Origin::Tcp { client: token }, now);
+                        self.forward(&query, route, waiter, now).is_some()
                     }
                 };
                 if answered && !push_frame(&mut client.output, &self.out) {
@@ -1057,19 +1163,26 @@ impl Server {
     /// Puts `waiter` on the query for its question, starting one if none
     /// is under way. Returns the waiter when it cannot wait: then `out`
     /// holds the SERVFAIL for it.
-    fn forward(&mut self, query: &Query, group: usize, waiter: Waiter, now: Instant) -> Option<Waiter> {
-        if let Some(pending) = self.inflight.get(query.key.as_bytes()).and_then(|id| self.queries.get_mut(id)) {
+    fn forward(&mut self, query: &Query, route: Route, waiter: Waiter, now: Instant) -> Option<Waiter> {
+        let refused = if let Some(pending) = self.inflight.get(query.key.as_bytes()).and_then(|id| self.queries.get_mut(id)) {
             self.stats.coalesced += 1;
-            if !pending.waiters.iter().any(|known| known.repeats(&waiter)) {
-                if pending.waiters.len() >= MAX_WAITERS {
-                    wire::empty_reply(&mut self.out, &waiter.asker(), 0, RCODE_SERVFAIL);
-                    return Some(waiter);
-                }
-                pending.waiters.push(waiter);
+            if pending.waiters.is_empty() {
+                // It was a refresh; now someone waits.
+                self.refreshing = self.refreshing.saturating_sub(1);
             }
+            let known = pending.waiters.iter().any(|known| known.repeats(&waiter));
+            let full = !known && pending.waiters.len() >= MAX_WAITERS;
+            let refused = if known {
+                None
+            } else if full {
+                Some(waiter)
+            } else {
+                pending.waiters.push(waiter);
+                None
+            };
             // The first send may have been lost: a client that asks again
             // gets the question put upstream again.
-            if now.saturating_duration_since(pending.last_sent) >= RESEND_AFTER {
+            if !full && now.saturating_duration_since(pending.last_sent) >= RESEND_AFTER {
                 pending.last_sent = now;
                 for token in &pending.exchanges {
                     if let Some(Exchange { id, link: Link::Udp(socket), .. }) = self.exchanges.get(token) {
@@ -1078,16 +1191,39 @@ impl Server {
                     }
                 }
             }
+            refused?
+        } else {
+            let do_bit = query.edns.is_some_and(|edns| edns.do_bit);
+            match self.start_query(query.key.as_bytes(), query.question, do_bit, query.flags & FLAG_CD != 0, route, now) {
+                Some(pending) => {
+                    pending.waiters.push(waiter);
+                    return None;
+                }
+                None => {
+                    self.stats.failed += 1;
+                    waiter
+                }
+            }
+        };
+        wire::empty_reply(&mut self.out, &refused.asker(), 0, RCODE_SERVFAIL);
+        self.log_waiter(&refused, query.key.name(), RCODE_SERVFAIL, Source::Failed, route, None, None, now);
+        Some(refused)
+    }
+
+    /// Puts a question upstream, with nobody waiting for it yet.
+    fn start_query(&mut self, key: &[u8], question: &[u8], do_bit: bool, cd: bool, route: Route, now: Instant) -> Option<&mut Pending> {
+        if self.queries.len() >= MAX_INFLIGHT {
             return None;
         }
-        let group = if group < self.config.groups.len() { group } else { 0 };
+        let group = if (route.group as usize) < self.config.groups.len() { route.group as usize } else { 0 };
         let servers = self.config.groups[group].upstream.servers.len();
         let mut pending = Pending {
-            key: query.key.as_bytes().into(),
+            key: key.into(),
             group,
-            question: query.question.into(),
-            do_bit: query.edns.is_some_and(|edns| edns.do_bit),
-            cd: query.flags & FLAG_CD != 0,
+            rule: route.rule,
+            question: question.into(),
+            do_bit,
+            cd,
             waiters: Vec::new(),
             exchanges: Vec::new(),
             order: server_order(&self.stats.groups[group], now),
@@ -1099,30 +1235,92 @@ impl Server {
         };
         self.last_query += 1;
         let id = self.last_query;
-        if self.queries.len() < MAX_INFLIGHT {
-            match self.config.groups[group].upstream.strategy {
-                Strategy::Race => {
-                    for server in 0..servers {
-                        self.start_udp_exchange(&mut pending, id, server, now);
-                    }
-                    pending.next_server = pending.order.len();
+        match self.config.groups[group].upstream.strategy {
+            Strategy::Race => {
+                for server in 0..servers {
+                    self.start_exchange(&mut pending, id, server, now);
                 }
-                Strategy::Order => {
-                    self.start_next_server(&mut pending, id, now);
-                }
+                pending.next_server = pending.order.len();
+            }
+            Strategy::Order => {
+                self.start_next_server(&mut pending, id, now);
             }
         }
         if pending.exchanges.is_empty() {
-            self.stats.failed += 1;
-            wire::empty_reply(&mut self.out, &waiter.asker(), 0, RCODE_SERVFAIL);
-            return Some(waiter);
+            return None;
         }
         self.stats.forwarded += 1;
-        pending.waiters.push(waiter);
         self.inflight.insert(pending.key.clone(), id);
-        self.queries.insert(id, pending);
         self.timer(now + self.config.query_deadline, TimerKind::Deadline(id));
-        None
+        Some(self.queries.entry(id).or_insert(pending))
+    }
+
+    /// Asks for the cached answers that were found due.
+    fn start_refreshes(&mut self, now: Instant) {
+        for Refresh { key, question, do_bit, cd, route } in std::mem::take(&mut self.refreshes) {
+            let room = self.refreshing < MAX_REFRESHES && self.queries.len() < MAX_INFLIGHT / 2;
+            if room && !self.inflight.contains_key(&key) && self.start_query(&key, &question, do_bit, cd, route, now).is_some() {
+                self.refreshing += 1;
+                self.stats.refreshes += 1;
+            }
+        }
+    }
+
+    fn start_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
+        match self.config.groups[pending.group].upstream.servers[server] {
+            config::Server::Plain(_) => self.start_udp_exchange(pending, query, server, now),
+            config::Server::Secure(_) => self.start_secure_exchange(pending, query, server, now),
+        }
+    }
+
+    fn start_secure_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
+        if self.exchanges.len() >= MAX_EXCHANGES {
+            return false;
+        }
+        let group = pending.group;
+        let token = self.token(KIND_UPSTREAM);
+        wire::upstream_query(&mut self.out, 0, &pending.question, pending.do_bit, pending.cd);
+        let asked = self.links.ask(self.poll.registry(), (group, server), token, &self.out, now);
+        self.arm_links();
+        let stats = &mut self.stats.groups[group][server];
+        stats.sent += 1;
+        match asked {
+            Ok(()) => {
+                self.exchanges.insert(token, Exchange { query, group, server, id: 0, sent: now, link: Link::Secure });
+                pending.exchanges.push(token);
+                true
+            }
+            Err(error) => {
+                stats.failed += 1;
+                stats.error = error;
+                false
+            }
+        }
+    }
+
+    fn arm_links(&mut self) {
+        for (at, link) in std::mem::take(&mut self.links.timers) {
+            self.timer(at, TimerKind::Link(link));
+        }
+    }
+
+    /// Takes what came of questions put to servers over TLS.
+    fn take_secure(&mut self, now: Instant) {
+        self.arm_links();
+        while let Some((token, result)) = self.links.done.pop() {
+            let Some(exchange) = self.exchanges.remove(&token) else { continue };
+            let verdict = match result {
+                Ok(message) => match self.judge(&message, exchange.query, 0) {
+                    Verdict::Wait | Verdict::Truncated => Err("the server sent something that is not the answer".to_string()),
+                    verdict => Ok(verdict),
+                },
+                Err(error) => Err(error),
+            };
+            if let Some(stats) = self.stats.groups.get_mut(exchange.group).and_then(|servers| servers.get_mut(exchange.server)) {
+                stats.error = verdict.as_ref().err().cloned().unwrap_or_default();
+            }
+            self.conclude(token, exchange, verdict.unwrap_or(Verdict::Failure(None)), now);
+        }
     }
 
     fn start_udp_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
@@ -1131,9 +1329,10 @@ impl Server {
         }
         let group = pending.group;
         let upstream = &self.config.groups[group].upstream;
-        let (address, interface) = (upstream.servers[server], upstream.interface.clone());
+        let config::Server::Plain(address) = upstream.servers[server] else { return false };
+        let interface = upstream.interface.clone();
         let token = self.token(KIND_UPSTREAM);
-        let id = self.message_id();
+        let id = self.ids.next();
         wire::upstream_query(&mut self.out, id, &pending.question, pending.do_bit, pending.cd);
         self.stats.groups[group][server].sent += 1;
         match open_udp_exchange(self.poll.registry(), token, address, &interface, &self.out) {
@@ -1154,14 +1353,15 @@ impl Server {
             return false;
         }
         let token = self.token(KIND_UPSTREAM);
-        let id = self.message_id();
+        let id = self.ids.next();
         wire::upstream_query(&mut self.out, id, &pending.question, pending.do_bit, pending.cd);
         let mut output = Vec::with_capacity(self.out.len() + 2);
         push_frame(&mut output, &self.out);
         self.stats.tcp_retries += 1;
         let group = pending.group;
         let upstream = &self.config.groups[group].upstream;
-        let connected = connect_tcp(upstream.servers[server], &upstream.interface).and_then(|mut stream| {
+        let config::Server::Plain(address) = upstream.servers[server] else { return false };
+        let connected = connect_tcp(address, &upstream.interface).and_then(|mut stream| {
             self.poll.registry().register(&mut stream, Token(token), Interest::READABLE | Interest::WRITABLE)?;
             Ok(stream)
         });
@@ -1186,7 +1386,7 @@ impl Server {
         while pending.next_server < servers {
             let server = pending.order.get(pending.next_server);
             pending.next_server += 1;
-            if self.start_udp_exchange(pending, query, server, now) {
+            if self.start_exchange(pending, query, server, now) {
                 pending.last_sent = now;
                 pending.waiting = pending.exchanges.last().copied();
                 if pending.next_server < servers {
@@ -1214,18 +1414,22 @@ impl Server {
         }
     }
 
-    fn close_exchange(&mut self, mut exchange: Exchange) {
+    fn close_exchange(&mut self, token: usize, mut exchange: Exchange) {
         let registry = self.poll.registry();
         let _ = match &mut exchange.link {
             Link::Udp(socket) => registry.deregister(socket),
             Link::Tcp(tcp) => registry.deregister(&mut tcp.stream),
+            Link::Secure => {
+                self.links.forget(token);
+                Ok(())
+            }
         };
     }
 
     fn close_exchanges(&mut self, pending: &mut Pending) {
         for token in std::mem::take(&mut pending.exchanges) {
             if let Some(exchange) = self.exchanges.remove(&token) {
-                self.close_exchange(exchange);
+                self.close_exchange(token, exchange);
             }
         }
     }
@@ -1317,18 +1521,25 @@ impl Server {
         let Some(mut exchange) = self.exchanges.remove(&token) else {
             return;
         };
-        let (query, id, group, server) = (exchange.query, exchange.id, exchange.group, exchange.server);
+        let (query, id) = (exchange.query, exchange.id);
         let verdict = match &mut exchange.link {
             Link::Udp(socket) => self.read_udp_exchange(socket, query, id),
             Link::Tcp(tcp) => self.drive_tcp_exchange(tcp, token, query, id),
+            Link::Secure => Verdict::Wait,
         };
         if let Verdict::Wait = verdict {
             self.exchanges.insert(token, exchange);
             return;
         }
+        self.conclude(token, exchange, verdict, now);
+    }
+
+    /// An exchange has ended: its query does too, or goes on with another.
+    fn conclude(&mut self, token: usize, exchange: Exchange, verdict: Verdict, now: Instant) {
+        let (query, group, server) = (exchange.query, exchange.group, exchange.server);
         let was_udp = matches!(exchange.link, Link::Udp(_));
         let took = now.saturating_duration_since(exchange.sent).as_micros() as u64;
-        self.close_exchange(exchange);
+        self.close_exchange(token, exchange);
         // Any reply to our question shows the server is there.
         if matches!(verdict, Verdict::Answer(..) | Verdict::Truncated | Verdict::Failure(Some(_))) {
             if let Some(stats) = self.stats.groups.get_mut(group).and_then(|servers| servers.get_mut(server)) {
@@ -1373,15 +1584,15 @@ impl Server {
         self.inflight.remove(&pending.key);
         self.close_exchanges(&mut pending);
         let mut answer = Answer::from_response(message, response, &self.config.ttl);
-        let upstream = self.config.groups.get(pending.group).map(|group| &group.upstream);
-        let address = upstream.and_then(|upstream| upstream.servers.get(server)).copied();
-        answer.through_exit = upstream.is_some_and(|upstream| upstream.through_exit);
+        let name = self.stats.groups.get(pending.group).and_then(|servers| servers.get(server)).map(|server| server.name.clone());
+        answer.through_exit = self.config.groups.get(pending.group).is_some_and(|group| group.upstream.through_exit);
+        answer.route = Route { group: pending.group as u16, rule: pending.rule };
         if let Some(exits) = self.exits.as_mut().filter(|_| answer.through_exit) {
             // Before anyone gets the answer and connects.
             exits.hold(&wire::addresses(message, response), answer.ttl(), self.host.monotonic_ns());
         }
         let key = std::mem::take(&mut pending.key);
-        self.finish(pending, Some(&answer), Source::Upstream, address, now);
+        self.finish(&key, pending, Some(&answer), Source::Upstream, name, now);
         self.cache.insert(&key, answer, now);
     }
 
@@ -1392,19 +1603,47 @@ impl Server {
         self.close_exchanges(&mut pending);
         self.stats.failed += 1;
         let answer = pending.failure.take().and_then(|message| wire::parse_response(&message).map(|response| Answer::from_response(&message, &response, &self.config.ttl)));
-        self.finish(pending, answer.as_ref(), Source::Failed, None, now);
+        let key = std::mem::take(&mut pending.key);
+        self.finish(&key, pending, answer.as_ref(), Source::Failed, None, now);
     }
 
-    fn finish(&mut self, pending: Pending, answer: Option<&Answer>, source: Source, server: Option<SocketAddr>, now: Instant) {
+    #[allow(clippy::too_many_arguments)]
+    fn log_waiter(&mut self, waiter: &Waiter, name: &[u8], rcode: u8, source: Source, route: Route, server: Option<Arc<str>>, exit: Option<(usize, usize)>, now: Instant) {
+        if !self.log.on() {
+            return;
+        }
+        let client = match waiter.origin {
+            Origin::Udp { peer, .. } => peer.ip(),
+            Origin::Tcp { client } => match self.clients.get(&client) {
+                Some(client) => client.peer,
+                None => return,
+            },
+            Origin::Lookup { .. } => return,
+        };
+        let qtype = waiter.question.len().checked_sub(4).map_or(0, |at| u16::from_be_bytes([waiter.question[at], waiter.question[at + 1]]));
+        let micros = now.saturating_duration_since(waiter.since).as_micros().min(u32::MAX as u128) as u32;
+        self.log.add(Seen { client, name, qtype, rcode, source, route, server, micros, exit });
+    }
+
+    /// Everyone who waits gets the answer; `key` is the query's.
+    fn finish(&mut self, key: &[u8], pending: Pending, answer: Option<&Answer>, source: Source, server: Option<Arc<str>>, now: Instant) {
+        if pending.waiters.is_empty() {
+            self.refreshing = self.refreshing.saturating_sub(1);
+            return;
+        }
         let group = self.config.groups.get(pending.group).map(|group| group.key.clone());
-        let through_exit = answer.filter(|answer| answer.through_exit);
-        for Waiter { origin, id, flags, edns, question } in pending.waiters {
-            let asker = Asker { id, flags, edns, question: &question };
+        let route = Route { group: pending.group as u16, rule: pending.rule };
+        let name = key.get(..key.len().saturating_sub(KEY_TAIL)).unwrap_or_default();
+        let exit = answer.filter(|answer| answer.through_exit).map(|answer| self.lookup_exit(&answer.addresses()));
+        for waiter in pending.waiters {
+            let asker = waiter.asker();
             match answer {
                 Some(answer) => answer.render(&mut self.out, &asker, 0),
                 None => wire::empty_reply(&mut self.out, &asker, 0, RCODE_SERVFAIL),
             }
-            match origin {
+            self.log_waiter(&waiter, name, self.out[3] & 0x0f, source, route, server.clone(), exit.as_ref().map(|exit| (exit.addresses, exit.held)), now);
+            let asker = waiter.asker();
+            match waiter.origin {
                 Origin::Udp { listener, peer } => {
                     if self.out.len() > asker.udp_limit() {
                         wire::empty_reply(&mut self.out, &asker, FLAG_TC, RCODE_NOERROR);
@@ -1415,15 +1654,15 @@ impl Server {
                     }
                 }
                 Origin::Tcp { client } => self.client_send(client),
-                Origin::Lookup { reply, started } => {
+                Origin::Lookup { reply } => {
                     reply.send(Lookup {
                         source,
-                        server,
+                        server: server.clone(),
                         rule: None,
                         group: group.clone(),
-                        exit: through_exit.map(|answer| self.lookup_exit(&answer.addresses())),
+                        exit: exit.as_ref().map(|exit| LookupExit { error: exit.error.clone(), ..*exit }),
                         message: self.out.clone(),
-                        elapsed: now.saturating_duration_since(started),
+                        elapsed: now.saturating_duration_since(waiter.since),
                     });
                 }
             }
@@ -1469,6 +1708,7 @@ impl Server {
                         }
                     }
                 }
+                TimerKind::Link(token) => self.links.check(self.poll.registry(), token, now),
                 TimerKind::ClientIdle(token) => {
                     if let Some(due) = self.clients.get(&token).map(|client| client.active + CLIENT_IDLE) {
                         if due <= now {

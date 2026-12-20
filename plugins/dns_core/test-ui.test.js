@@ -21,13 +21,15 @@ test('DNS manifest pins the page by its hash and grants only what the page uses'
   const stored = source.replace(/\r\n/g, '\n');
   assert.equal(register.ui.sha256, crypto.createHash('sha256').update(stored, 'utf8').digest('hex'));
   assert.equal(register.ui.page, 'dns');
-  assert.deepEqual(register.ui.actions, ['flush_cache', 'interfaces', 'lookup', 'refresh_lists', 'status']);
+  assert.deepEqual(register.ui.actions, ['clear_query_log', 'flush_cache', 'interfaces', 'lookup', 'query_log', 'refresh_lists', 'status']);
   const actions = new Map(register.actions.map((action) => [action.id, action]));
   register.ui.actions.forEach((id) => assert.ok(actions.has(id), id));
   assert.equal(actions.get('status').runtime_update, 'runtime_query');
   assert.equal(actions.get('lookup').runtime_update, 'runtime_query');
   assert.equal(actions.get('refresh_lists').runtime_update, 'runtime_apply');
   assert.equal(actions.get('interfaces').runtime_update, 'runtime_query');
+  assert.equal(actions.get('query_log').runtime_update, 'runtime_query');
+  assert.equal(actions.get('clear_query_log').runtime_update, 'runtime_apply');
   // Uploaded lists: looked at before they are kept; the host asks, not the page.
   const area = manifest.control.files.find((item) => item.area === 'rulesets');
   assert.deepEqual(area.ui, ['list', 'put', 'delete']);
@@ -36,7 +38,9 @@ test('DNS manifest pins the page by its hash and grants only what the page uses'
   assert.ok(!register.ui.actions.includes(area.verify_action));
   assert.match(source, /const FILE_AREA = 'rulesets';/);
   // A proxy password is kept encrypted and never reaches the page.
-  assert.deepEqual(register.resources.find((item) => item.id === 'rules').secret_fields, ['proxy_password']);
+  for (const id of ['rules', 'upstreams']) {
+    assert.deepEqual(register.resources.find((item) => item.id === id).secret_fields, ['proxy_password'], id);
+  }
   assert.deepEqual(manifest.control.resource_access, [{ plugin: 'vpn_core', resource: 'egress_target_plans', methods: ['list'] }]);
   // The list states come with the status action, not from a resource.
   assert.ok(!register.ui.resources.some((entry) => entry.resource === 'list_state'));
@@ -61,20 +65,24 @@ test('DNS page reads the status every 5 s only while it is visible', () => {
   assert.match(source, /const UPDATING_REFRESH_MS = 1000;/);
   assert.match(source, /if \(viewError \|\| !updating \|\| !Object\.keys\(updating\)\.length \|\| document\.visibilityState === 'hidden'\) return;/);
   assert.match(source, /window\.clearInterval\(statusTimer\);\n\s+window\.clearTimeout\(updatingTimer\);/);
+  // The log is read when asked for: no row moves away under the pointer.
+  assert.ok(!/setInterval\([^\n]*loadLog/.test(source));
+  assert.equal(source.match(/setInterval\(/g).length, 1);
 });
 
 test('DNS page turns off its write buttons in read-only mode and keeps the queries', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ rulesShape = ''; syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); \}\)/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ rulesShape = ''; syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); renderLog\(\); \}\)/);
   // A poll rewrites the rule rows in place only while records, language and read-only mode are unchanged.
   assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
   assert.match(source, /disabled: \(writes && readOnly\(\)\) \|\| /);
-  for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save', 'upload', 'deleteFile']) {
+  for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save', 'upload', 'deleteFile', 'logClear']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', true\\);"), key);
   }
-  for (const key of ['refresh', 'lookup', 'reload', 'cancel', 'category']) {
+  for (const key of ['refresh', 'lookup', 'reload', 'cancel', 'category', 'logMore']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', false\\);"), key);
   }
+  assert.match(source, /buttonState\(logToggleButton, logOn\(\) \? 'action\.logOff' : 'action\.logOn', true\);/);
   // Edit and delete in every row.
   assert.match(source, /disabled: readOnly\(\),\n\s+title: readOnly\(\) \? T\('hint\.readOnly'\) : ''/);
   assert.match(source, /veer readonly off/);
@@ -99,8 +107,8 @@ test('DNS page starts from the plugin defaults when there is no record', () => {
   const { SETTINGS_DEFAULTS, UPSTREAM_DEFAULTS, RULE_DEFAULTS, MAX_DOMAINS } = pageFunctions('const RECORD_KEY', 'const LOOKUP_TYPES', ['SETTINGS_DEFAULTS', 'UPSTREAM_DEFAULTS', 'RULE_DEFAULTS', 'MAX_DOMAINS']);
   assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' });
   assert.equal(MAX_DOMAINS, 2000);
-  assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' });
-  assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false });
+  assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero', stale_seconds: 0, prefetch: false, query_log: false });
+  assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' });
 });
 
 test('DNS page explains the order strategy and marks a moved-back server', () => {
@@ -170,6 +178,29 @@ test('DNS page names uploaded files like the host takes them and checks proxies 
   ['http://proxy.lan:3128', 'socks5://192.168.1.2:1080', 'SOCKS5H://proxy:1/', 'http://[fd00::1]:8080'].forEach((proxy) => assert.ok(validProxy(proxy), proxy));
   ['proxy.lan:3128', 'https://proxy.lan:3128', 'http://proxy.lan', 'http://me:secret@proxy.lan:1', 'socks4://a:1', 'http://a:0', 'http://a:65536', 'http://a:80/path', 'http://a b:80'].forEach((proxy) => assert.ok(!validProxy(proxy), proxy));
   assert.deepEqual([0, 1023, 1024, 3250586, 67108864, 204800000].map(bytes), ['0 B', '1023 B', '1.0 KiB', '3.1 MiB', '64.0 MiB', '195 MiB']);
+});
+
+test('DNS page tells encrypted servers and keeps saved proxy passwords', () => {
+  const { encryptedServer, keepPassword } = pageFunctions('const RECORD_KEY', '// ---- elements', ['encryptedServer', 'keepPassword']);
+  ['tls://1.1.1.1', 'TLS://dns.example:8853', 'https://dns.example/dns-query'].forEach((server) => assert.ok(encryptedServer(server), server));
+  ['1.1.1.1', '[2400:3200::1]:53', 'http://dns.example/dns-query', 'dns.example'].forEach((server) => assert.ok(!encryptedServer(server), server));
+  const kept = (typed, user, saved) => {
+    const data = { proxy_password: '__redacted__' };
+    keepPassword(data, typed, user, saved);
+    return data;
+  };
+  assert.deepEqual(kept('new', 'u', true), { proxy_password: 'new' });
+  assert.deepEqual(kept('', 'u', true), {}, 'the host keeps the one it has');
+  assert.deepEqual(kept('', '', true), { proxy_password: '' }, 'no user, no password');
+  assert.deepEqual(kept('', '', false), {});
+});
+
+test('DNS page knows which names of the log a rule set covers', () => {
+  const { covers } = pageFunctions('function covers(entry, name) {', 'async function quickRule', ['covers']);
+  for (const [entry, name, expected] of [
+    ['example.com', 'example.com', true], ['Example.com.', 'a.example.com', true], ['example.com', 'badexample.com', false],
+    ['=example.com', 'example.com', true], ['=example.com', 'a.example.com', false], ['*.example.com', 'a.example.com', true]
+  ]) assert.equal(covers(entry, name), expected, entry + ' ' + name);
 });
 
 test('DNS page says what became of the addresses of a name behind the VPN exit', () => {

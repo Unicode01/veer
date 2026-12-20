@@ -350,9 +350,11 @@ impl Download {
                 headers["If-Range"] = json!(validator);
             }
         }
+        // The next part comes over the same connection; a host that does not
+        // keep connections leaves the field alone.
         let mut request = json!({
             "url": self.url, "method": "GET", "interface": self.interface, "timeout_ms": REQUEST_TIMEOUT_MS,
-            "max_response_bytes": HOST_MAX_RESPONSE, "follow_redirects": false, "headers": headers,
+            "max_response_bytes": HOST_MAX_RESPONSE, "follow_redirects": false, "headers": headers, "reuse_connection": true,
         });
         // The name this host looks up: the proxy's when there is one, which
         // then looks up the target's itself.
