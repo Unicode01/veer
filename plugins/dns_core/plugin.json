@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "kind": "control",
   "stability": "lab",
   "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed lists and split upstream groups, served from the plugin's own worker process.",
@@ -128,7 +128,7 @@
         },
         {
           "id": "rules",
-          "description": "Rule sets: domains (written in the record and from an optional subscription URL) to block, to allow, or to send to an upstream group.",
+          "description": "Rule sets: domains (written in the record and from an optional subscription URL, with category naming the categories of a geosite.dat) to block, to allow, or to send to an upstream group.",
           "methods": [
             "list",
             "get",
@@ -160,7 +160,7 @@
         },
         {
           "id": "list_state",
-          "description": "How each subscribed list was last checked: state, entries, times, error. Written by the plugin, one record per rule set with a URL.",
+          "description": "How each subscribed list was last checked: state, format, entries, times, error. Written by the plugin, one record per rule set with a URL.",
           "methods": [
             "list",
             "get"
@@ -238,7 +238,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "1ab90e8b3686ee74472a71a7e3d10d3400ad27be42bd987e2a0750032991c075",
+        "sha256": "931cf0e8ecf19df7a69dde9e9b85583ac984bb2897b12c79148f0f3fb936f841",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

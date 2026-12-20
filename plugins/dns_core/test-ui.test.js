@@ -82,7 +82,7 @@ test('DNS page derives a stable record key from a local name', () => {
 
 test('DNS page starts from the plugin defaults when there is no record', () => {
   const { SETTINGS_DEFAULTS, UPSTREAM_DEFAULTS, RULE_DEFAULTS, MAX_DOMAINS } = pageFunctions('const RECORD_KEY', 'const LOOKUP_TYPES', ['SETTINGS_DEFAULTS', 'UPSTREAM_DEFAULTS', 'RULE_DEFAULTS', 'MAX_DOMAINS']);
-  assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', interval_hours: 24, interface: '' });
+  assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', category: '', interval_hours: 24, interface: '' });
   assert.equal(MAX_DOMAINS, 2000);
   assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' });
   assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false });
@@ -119,6 +119,20 @@ test('DNS page derives rule set keys that fit a blob name and checks group keys'
   assert.ok(!validGroupKey('default'));
   assert.ok(!validGroupKey('Office'));
   assert.ok(!validGroupKey('-x'));
+});
+
+test('DNS page checks the categories of a geosite.dat like the plugin', () => {
+  const { geositeCategories } = pageFunctions('const RECORD_KEY', '// ---- elements', ['geositeCategories']);
+  assert.deepEqual(geositeCategories(''), []);
+  assert.deepEqual(geositeCategories(' geosite:CN, Geolocation-!cn google@ads,cn '), ['cn', 'geolocation-!cn', 'google@ads']);
+  assert.equal(geositeCategories(Array.from({ length: 16 }, (_, i) => 'c' + i).join(',')).length, 16);
+  ['a/b', 'cn@', '@ads', '谷歌', 'a"b', 'a'.repeat(300), Array.from({ length: 17 }, (_, i) => 'c' + i).join(',')].forEach((text) => assert.equal(geositeCategories(text), null, text));
+  // It is saved with the URL and names what is used of the list.
+  assert.match(source, /url, category: categories\.join\(', '\), interval_hours: interval/);
+  // Every format the plugin reports has a name on the page.
+  const { listFormat } = pageFunctions('function listFormat(format) {', 'function listCell(record) {', ['listFormat: ((global) => { global.T = (key) => key; return listFormat; })(globalThis)']);
+  ['text', 'yaml', 'json', 'srs', 'mrs', 'geosite'].forEach((format) => assert.notEqual(listFormat(format), format, format));
+  assert.equal(listFormat('later'), 'later');
 });
 
 test('DNS page sends forward rule sets to a group and turns its new buttons off in read-only mode', () => {

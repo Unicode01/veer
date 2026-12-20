@@ -251,7 +251,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expectNoPageOverflow(page);
   expect(await frame.locator('body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await expectReadableThemes(page, frame.locator('body'));
-  await page.screenshot({path:testInfo.outputPath('vpn-cores.png'), fullPage:true});
+  await page.screenshot({path:testInfo.outputPath('vpn-cores.png')});
   await frame.getByRole('tab',{name:/^出口/}).click();
   await frame.getByRole('button',{name:'收起编辑',exact:true}).click();
   await expect.poll(() => page.locator('#tab-plugin-vpn iframe').evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(850);
@@ -280,7 +280,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   expect(JSON.stringify(records.vpn1.data)).not.toContain(psk);
   expect(JSON.stringify(records.vpn1.data)).not.toContain(privateKey);
   await expectReadableThemes(page, frame.locator('body'));
-  await page.screenshot({path:testInfo.outputPath('vpn-wireguard-form.png'),fullPage:true});
+  await page.screenshot({path:testInfo.outputPath('vpn-wireguard-form.png')});
   await frame.getByRole('button',{name:'sing-box',exact:true}).click();
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址',{exact:true})).toBeHidden();
@@ -359,7 +359,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   expect(JSON.stringify(records.vpn1)).not.toContain('secret@');
   for(const field of ['addresses','peers','listen_port','remote_routes']) expect(records.vpn1.data[field]).toBeUndefined();
   await expectReadableThemes(page, frame.locator('body'));
-  await page.screenshot({path:testInfo.outputPath('vpn-sing-box-form.png'),fullPage:true});
+  await page.screenshot({path:testInfo.outputPath('vpn-sing-box-form.png')});
   await frame.getByRole('button',{name:'收起编辑',exact:true}).click();
   await frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading',{name:'vpn1',exact:true})}).getByRole('button',{name:'编辑',exact:true}).click();
   await expect(frame.getByLabel('使用节点')).toHaveValue('1');
@@ -409,7 +409,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('出站 IP',{exact:true})).toHaveCount(0);
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));
-  await page.screenshot({path:testInfo.outputPath('vpn-external-tun-form.png'),fullPage:true});
+  await page.screenshot({path:testInfo.outputPath('vpn-external-tun-form.png')});
   const card=frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading',{name:'vpn1',exact:true})});
   await card.getByRole('button',{name:'更多',exact:true}).click();
   await card.getByRole('button',{name:'删除',exact:true}).click();
@@ -2237,7 +2237,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await rules.getByLabel(text('域名（每行一个）', 'Domains (one per line)')).fill('corp.example\n=git.corp.example\n');
   await rules.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', interval_hours: 24, interface: '', enabled: true, upstream: 'office' }, enabled: true } });
+  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', category: '', interval_hours: 24, interface: '', enabled: true, upstream: 'office' }, enabled: true } });
   await expect(rules.locator('tbody tr')).toHaveCount(2);
   await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
 

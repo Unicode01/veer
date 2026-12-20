@@ -185,6 +185,7 @@ The new resource `rules`; every record is a rule set: a number of names with an 
 | `upstream` | Required when `action` is `forward`: the key of a record in `upstreams` |
 | `domains` | At most 2000. `example.com` stands for this name and all names under it; `=host.example.com` only for this one name; `*.example.com` and `.example.com` are the same as `example.com` |
 | `url` | Subscription URL (`http` / `https`), can be empty |
+| `category` (0.4.0) | The categories to use when the subscription is a geosite.dat, at most 16, separated by commas, see 13.4; other formats ignore it |
 | `interval_hours` | How often the subscription is checked, 1–720, default 24 |
 | `interface` | The interface for downloading the subscription, empty = automatic (see 10.4) |
 
@@ -224,12 +225,12 @@ One answer of the host's `net.http.request` is limited to 4 MiB and its timeout 
 - The plugin follows redirects itself (at most 5, also to other domains), because the host follows only those of the same origin.
 - No compressed transfer is asked for; an answer with `Content-Encoding` is an error.
 - When everything is there, it is sorted, deduplicated and written into a `blob` (key `list-<rule set key>`: a header of 16 bytes + table + table of exceptions), then the `list_state` record is written, and a one-shot timer wakes the main instance, which reads the blob and gives the new table to the service thread. On a failure the old table stays as it is.
-- Upper limits: 1 million entries and 64 MiB of text per list. Beyond them it is an error, nothing is cut off.
+- Upper limits: 1 million entries and 64 MiB per list (8 MiB for the binary rule sets, see 13.5). Beyond them it is an error, nothing is cut off.
 - An answer in which not a single name was recognized (an error page, a sign-in page) counts as a failure, and an empty table does not replace the last good one.
 
 The interface and the resolving: `net.http.request` needs an interface. When `interface` is empty, the plugin does a UDP `connect` in its own process to the first server of the group `default` (which sends no packet), looks at the local address the kernel chose and takes the interface that has it; without an upstream server it does the same with `1.1.1.1`. The host name is resolved by the first server of the group `default` (`resolver_ip`), or without one by the host's system resolver.
 
-Lines it recognizes:
+Lines it recognizes (the formats added in 0.4.0 are in chapter 13):
 
 | Format | Example | Meaning |
 |---|---|---|
@@ -237,9 +238,9 @@ Lines it recognizes:
 | Domains | `example.com`, `*.example.com`, `.example.com` | The name and all names under it |
 | AdBlock | `\|\|example.com^`, `\|\|example.com^$important` | The name and all names under it; lines with other modifiers, paths or wildcards are skipped |
 | AdBlock exception | `@@\|\|example.com^` | An exception of this list |
-| dnsmasq | `address=/a.com/b.com/0.0.0.0`, `server=/a.com/1.2.3.4`, `local=/a.com/` | The name and all names under it |
+| dnsmasq | `address=/a.com/b.com/0.0.0.0`, `server=/a.com/1.2.3.4`, `local=/a.com/` | The name and all names under it; the address or server in the line is not used |
 
-Lines that start with `#` or `!` and ` #…` at the end of a line are comments. Names have to be ASCII (internationalized names as punycode), with labels of at most 63 bytes and at most 253 in total. Lines that are not recognized are counted and skipped; the number is in `list_state`.
+Lines that start with `#`, `!`, `;` or `//` and ` #…` at the end of a line are comments. Names have to be ASCII (internationalized names as punycode), with labels of at most 63 bytes and at most 253 in total. Lines that are not recognized are counted and skipped; the number is in `list_state`.
 
 Schedule: one one-shot timer of the host, `dns_core_lists`, set for the subscription that is due first; without subscriptions it is not set. After a failed check it is tried again after 5 minutes, doubling up to 6 hours, and after a success `interval_hours` applies again. After a restart of the daemon the tables are loaded directly from the blobs without the network; a subscription that never succeeded is fetched right after the start.
 
@@ -254,7 +255,7 @@ When a `forward` rule set refers to a group that does not exist or has no server
 | Resource | Contents |
 |---|---|
 | `rules` | See 10.1 |
-| `list_state` (written by the plugin, one per rule set with a subscription, with the same key) | `state` (`never` / `ok` / `error`), `entries`, `exceptions`, `skipped`, `bytes`, `fetched_at`, `checked_at`, `next_at`, `error`, `failures`, `etag`, `last_modified`, `url_hash`, `revision` |
+| `list_state` (written by the plugin, one per rule set with a subscription, with the same key) | `state` (`never` / `ok` / `error`), `format` (see 13.1), `entries`, `exceptions`, `skipped`, `bytes`, `fetched_at`, `checked_at`, `next_at`, `error`, `failures`, `etag`, `last_modified`, `url_hash`, `revision`, `reader` (see 13.6) |
 
 | Action | Description |
 |---|---|
@@ -454,3 +455,86 @@ dns_core tries to open the tables when it applies its configuration and afterwar
 - It affects only devices that vpn_core steers; others go direct as usual.
 
 For the results on the test machine see 4.12 of DESIGN-V2.md of vpn_core.
+
+## 13. Rule sets in the formats of other projects (0.4.0)
+
+Public domain lists are mostly published for the proxy cores and for other routers. A subscription of a rule set can be any of them; what is done with the names stays the same: block, allow or forward to an upstream group, whose names can use the VPN exit (chapter 12).
+
+### 13.1 The formats and how they are told apart
+
+The format comes from the content. The file name, the `Content-Type` and a setting play no part, so the URL of a file that a project later publishes in another format goes on working.
+
+| `format` | What it is | How it starts |
+|---|---|---|
+| `srs` | sing-box binary rule set, versions 1 to 5 | `SRS` and a version byte |
+| `mrs` | Mihomo binary rule set with the behavior `domain` | The magic number of zstd |
+| `geosite` | `geosite.dat` of V2Ray / v2fly | The first category: its length, its name, its first domain |
+| `json` | sing-box source rule set | `{` |
+| `yaml` | Rule provider of Clash / Mihomo | Text with a line `payload:` or `rules:`; from there on only the entries of that list count |
+| `text` | Everything else, line by line | |
+
+A gzip file is an error, like a compressed transfer (10.4). JSON and the binary formats show whether they are whole: a file that is cut off or damaged is an error, and the last good table stays.
+
+### 13.2 Lines of text and YAML
+
+Besides the lines of 10.4 it recognizes the following, also mixed in one file:
+
+| Source | Example | Meaning |
+|---|---|---|
+| Clash / Mihomo, domain list | `+.example.com`, `.example.com`, `*.example.com` | The name and all names under it |
+| The same, a bare name | `example.com` | In YAML, and in a text file that has a `+.` line: only this one name. In other text files a bare name is an ordinary line of a domain list (10.4): the name and all names under it |
+| Clash / Mihomo / Surge rules | `DOMAIN,example.com`, `DOMAIN-SUFFIX,example.com,Proxy` | Only this one name; the name and all names under it. What follows the name is not used |
+| Quantumult X rules | `HOST,example.com`, `HOST-SUFFIX,example.com,proxy` | The same |
+| v2fly domain-list-community | `full:example.com`, `domain:example.com`, `example.com` | Only this one name; the name and all names under it. `@attr` and `&group` at the end are removed, in the form of its releases too (`domain:example.com:@ads,@cn`) |
+| dnsmasq | `server=/.example.com/1.2.3.4`, `server=/*.example.com/1.2.3.4` | The name and all names under it |
+
+Of YAML it reads block lists with one entry per line, with or without quotes; a list written in one line (`payload: ['a', 'b']`) is not read.
+
+### 13.3 What is used of a rule set
+
+Only names and suffixes can be looked up in the tables (10.3). The rest is handled so that a list never covers more than it says, except for the first point below:
+
+- **Suffixes cover the name itself.** Where a format has "only what is under the name" (`.example.com`, `*.example.com`, `DOMAIN-SUFFIX` with a dot, the corresponding entries in `.srs` and `.mrs`), the name itself is taken along, as it always was for plain lists.
+- Keywords, patterns and wildcards inside a name are skipped and counted, and so are `include:` lines: a data file of domain-list-community is not complete by itself, the published `geosite.dat` is.
+- Addresses (`ip_cidr`, `IP-CIDR`) are skipped. An `.mrs` of the behavior `ipcidr` or `classical` is an error, because it has no names to use.
+- A rule of sing-box counts when the names alone decide it. `domain`, `domain_suffix`, `domain_keyword`, `domain_regex` and `ip_cidr` are alternatives, so the names of such a rule are used and the rest is skipped. A rule with any other condition (port, process, network, …) or with `invert` is left out as a whole and counts as one skipped entry. Of logical rules, `or` without `invert` is used with the same test for each of its rules; `and` is left out.
+
+`skipped` in `list_state` has the number, and the page shows it next to the format.
+
+### 13.4 The categories of a geosite.dat
+
+A `geosite.dat` has over a thousand categories, and together they cover names for opposite purposes. So `category` is required when the file has more than one: `cn`, or several separated by commas (`cn, geolocation-!cn`), in any case. `google@ads` takes only the domains of `google` that are marked `ads`. The prefix `geosite:` is allowed. Without `category` the error says that it is needed, and a category that the file does not have is an error that names it.
+
+The categories that were not asked for are passed over without being kept, and the download ends as soon as the last one asked for has been read.
+
+Changing `category` changes `url_hash`, like another URL: the list is fetched again, and the old table does not count for the new setting.
+
+### 13.5 Limits and memory
+
+| | Limit |
+|---|---|
+| Entries of a list | 1 million, repeats included |
+| File as text, YAML, JSON or geosite.dat | 64 MiB; read while it arrives, never kept |
+| File as `.srs` or `.mrs` | 8 MiB; has to be whole before it can be read |
+| `.srs` unpacked | 64 MiB in total, unpacked 16 KiB at a time; one set of names at most 16 MiB |
+| `.mrs` unpacked | 16 MiB |
+| A line | 4 KiB; longer ones are skipped |
+| JSON | 64 levels; longer strings than 1 KiB are skipped |
+| A domain of a geosite.dat | 4 KiB; longer ones are skipped |
+
+A limit on the file is an error as soon as the size is known, with ranged downloads after the first part. A length or a number inside a file takes no memory before the data is really there, so a small file with large numbers in it, or one that unpacks to very much, ends with an error and not with the memory of the router.
+
+The set of names in `.srs` and `.mrs` is a trie of the reversed names in two bitmaps. Before it is walked the bitmaps are checked to have as many nodes as a tree has, and the walk passes every branch once and goes at most 256 characters deep; so it ends for any input.
+
+The largest file that all limits allow needs about 35 MiB while it is read, and 8 MiB afterwards for the million entries. Measured on a desktop PC with files at the limits (2026-12-20, test `the_largest_files`): 999 thousand names as `.srs`, 7.0 MiB that unpack to 14.4 MiB, took 35 MiB at the peak and 0.9 s; a million names as text (56 MiB) 8 MiB and 0.6 s, as JSON (49 MiB) 8 MiB and 0.4 s.
+
+### 13.6 Lists that an earlier version read
+
+`list_state` has the version of the reader (`reader`, 2 since 0.4.0) that made the table. The table of an earlier version serves on after the upgrade, without a download at once; at its next regular check the list is fetched whole instead of with the last `ETag`, because it can be read differently now (the dnsmasq lines of 13.2, the bare names next to `+.`).
+
+### 13.7 Tests
+
+- `src/formats/tests.rs` reads every format in parts of 1 byte, 7 bytes, around the 512 bytes used for recognizing it, and whole.
+- The binary files in `src/formats/data/rulesets.txt` were written by the code of sing-box 1.14.9 and Mihomo 1.19.34 (`rulesets.go` beside it, which also makes the geosite.dat), with 1500 names in the larger ones.
+- Damaged input: every cut and several changed bits at up to 400 places of each of these files, bitmaps that are no tree, counts without data, JSON that ends early or is nested 100 thousand deep, files that unpack to more than the limits, more than a million entries in every format, files over the limit of their format.
+- The download (`list_tests.rs`): the size limit of the format, a geosite.dat that is read only as far as needed, a changed `category`, a table of an earlier reader.

@@ -1,6 +1,6 @@
 [package]
 name = "veer-plugin-dns-core"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -16,6 +16,9 @@ veer-plugin = { path = "../../sdk/native/rust/veer-plugin" }
 # The service thread's event loop and its sockets (docs/plugins/dns_core/DESIGN.md §3).
 mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
 socket2 = { version = "0.6", features = ["all"] }
+# The zlib data of sing-box rule sets (src/formats/packed.rs); pure Rust,
+# already in the lock file.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 # malloc_trim after a list download (src/lists.rs).
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]

@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::formats::tests::{bytes, file};
 use crate::lists::{hex_decode, hex_encode, STEP_TIMER};
 
 const URL: &str = "http://lists.example/hosts.txt";
@@ -572,7 +573,7 @@ fn a_new_address_starts_over_and_a_dropped_subscription_leaves_nothing_behind() 
     e.subscribe("ads", block_list("http://lists.example/other.txt"));
     let state = e.state("ads");
     assert_eq!((state["state"].clone(), state["revision"].clone()), (json!("never"), json!(0)));
-    assert_eq!(state["url_hash"], crate::lists::url_hash("http://lists.example/other.txt"));
+    assert_eq!(state["url_hash"], crate::lists::url_hash("http://lists.example/other.txt", ""));
     assert!(e.blob_size("list-ads").is_none());
     assert!(e.f.h.plugin.lists.is_empty());
     assert_eq!(e.lists_delay(), 10);
@@ -689,4 +690,122 @@ fn rule_sets_with_broken_references_are_named_and_left_out() {
     let mut buffer = [0u8; 1500];
     let (size, _) = client.recv_from(&mut buffer).unwrap();
     assert_eq!(parse_response(&buffer[..size]).unwrap().rcode(), crate::wire::RCODE_NXDOMAIN);
+}
+
+#[test]
+fn rule_sets_of_other_projects_block_and_forward_like_any_list() {
+    let mut e = env();
+    e.publish(file("mixed.srs"), "\"srs\"");
+    let corp = "https://rules.example/corp.mrs";
+    e.site.lock().unwrap().files.insert(corp.into(), File::new(file("plain.mrs"), "\"mrs\""));
+    e.f.h.fake.put_record("upstreams", "office", json!({"servers": ["192.0.2.54"]}), true);
+    e.f.apply("upstreams").unwrap();
+    e.subscribe("corp", json!({"action": "forward", "upstream": "office", "url": corp, "interface": "eth0"}));
+    e.check();
+    e.subscribe("ads", block_list(URL));
+    e.check();
+
+    let state = e.state("ads");
+    assert_eq!((state["state"].clone(), state["format"].clone(), state["entries"].clone(), state["skipped"].clone()), (json!("ok"), json!("srs"), json!(4), json!(11)), "{state}");
+    assert!(e.blocks(1, "a.cn"));
+    assert!(e.blocks(2, "deep.b.cn"));
+    let found = e.f.h.query("lookup", json!({"name": "www.c.cn"}));
+    assert_eq!((found["source"].clone(), found["rule"].clone()), (json!("blocked"), json!("ads")));
+    let state = e.state("corp");
+    assert_eq!((state["format"].clone(), state["entries"].clone()), (json!("mrs"), json!(5)));
+    assert_eq!(e.blob_size("list-corp"), Some(16 + 8 * 5));
+    let lists = e.f.h.query("status", json!({}))["lists"].clone();
+    assert_eq!((lists["ads"]["format"].clone(), lists["corp"]["format"].clone()), (json!("srs"), json!("mrs")));
+
+    // A damaged file leaves the table as it is.
+    let mut damaged = file("v2.srs");
+    damaged.truncate(40);
+    e.publish(damaged, "\"cut\"");
+    e.f.h.action("refresh_lists", json!({"key": "ads"})).unwrap();
+    e.check();
+    let state = e.state("ads");
+    assert_eq!((state["state"].clone(), state["error"].clone(), state["format"].clone(), state["revision"].clone()), (json!("error"), json!("the rule set ends early"), json!("srs"), json!(1)));
+    assert!(e.blocks(3, "a.cn"));
+}
+
+#[test]
+fn a_geosite_file_is_read_for_its_categories_and_no_further() {
+    let category = |name: &str, domains: &str, padding: usize| {
+        let domains = domains.split_whitespace().flat_map(|name| bytes(0x12, &[vec![0x08, 2], bytes(0x12, name.as_bytes())].concat()));
+        bytes(0x0a, &[bytes(0x0a, name.as_bytes()), domains.collect(), bytes(0x1a, &vec![0; padding])].concat())
+    };
+    let mut e = env();
+    let body = [category("ADS", "ads.example", 2 << 20), category("CN", "one.example two.example", 100), category("GOOGLE", "three.example", 5 << 20)].concat();
+    e.publish(body, "\"dat\"");
+    let data = |category: &str| {
+        let mut data = block_list(URL);
+        data["category"] = json!(category);
+        data
+    };
+    e.subscribe("ads", data("cn"));
+    assert_eq!(e.check(), 4, "three parts and the table");
+    let state = e.state("ads");
+    assert_eq!((state["state"].clone(), state["format"].clone(), state["entries"].clone(), state["bytes"].clone()), (json!("ok"), json!("geosite"), json!(2), json!(3 << 20)), "{state}");
+    assert!(e.blocks(1, "www.two.example"));
+
+    // Another category is another list: fetched whole, without the validators.
+    e.subscribe("ads", data("ads, Google"));
+    assert_eq!(e.state("ads")["state"], "never");
+    let before = e.requests().len();
+    e.check();
+    assert_eq!(header(&e.requests()[before], "If-None-Match"), None);
+    let state = e.state("ads");
+    assert_eq!((state["entries"].clone(), state["bytes"].clone()), (json!(2), json!(3 << 20)), "what follows the last domain is no use either");
+    assert!(e.blocks(2, "three.example"));
+    assert!(e.f.h.query("lookup", json!({"name": "ads.example"}))["source"] == "blocked");
+
+    for (category, error) in [
+        ("", "the geosite file has many categories: say which to use, such as cn or geolocation-!cn"),
+        ("cn,nowhere", "the geosite file has no category \"nowhere\""),
+    ] {
+        e.subscribe("ads", data(category));
+        e.check();
+        assert_eq!(e.state("ads")["error"], error);
+    }
+}
+
+#[test]
+fn a_file_over_the_limit_of_its_format_ends_after_the_first_part() {
+    for (start, size, error) in [(&b"SRS\x02"[..], (8 << 20) + 1, "the list is larger than 8 MiB"), (b"a.example\n", (64 << 20) + 1, "the list is larger than 64 MiB")] {
+        let mut e = env();
+        let mut body = vec![b'\n'; size];
+        body[..start.len()].copy_from_slice(start);
+        e.publish(body, "\"big\"");
+        e.subscribe("ads", block_list(URL));
+        e.check();
+        assert_eq!(e.state("ads")["error"], error);
+        assert_eq!(e.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_list_read_by_an_earlier_version_serves_on_and_is_fetched_whole_at_its_next_check() {
+    let mut e = env();
+    e.publish(hosts_list(100, "ads.example"), "\"s\"");
+    e.subscribe("ads", block_list(URL));
+    e.check();
+    // The record as 0.3 wrote it.
+    e.f.h.deactivate().unwrap();
+    let mut state = e.state("ads");
+    for field in ["format", "reader"] {
+        state.as_object_mut().unwrap().remove(field);
+    }
+    e.f.h.fake.put_record("list_state", "ads", state, true);
+    e.f.h = Harness::load(MANIFEST, e.f.h.fake.clone());
+    e.f.h.reconcile().unwrap();
+    assert!(e.blocks(1, "h42.ads.example"));
+    assert!(e.lists_delay() > 23 * 3_600_000, "no check of its own");
+
+    for validator in [None, Some("\"s\"")] {
+        shift_clock(24 * 3_600_000 + 1);
+        e.check();
+        assert_eq!(header(&e.requests().pop().unwrap(), "If-None-Match"), validator);
+        let state = e.state("ads");
+        assert_eq!((state["format"].clone(), state["reader"].clone(), state["revision"].clone()), (json!("text"), json!(crate::lists::READER), json!(2)));
+    }
 }

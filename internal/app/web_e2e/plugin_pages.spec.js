@@ -35,6 +35,10 @@ test.afterEach(async ({ page }) => {
 // The locale a test page uses: Chinese on the desktop project, English on the phone one.
 const localeOf = (testInfo) => testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
 
+// A picture of the full page resizes the page for a moment, and a click into a
+// plugin's frame right after it can land beside the frame. Where a click comes
+// next, the picture is of the viewport only.
+
 // Serves one bundled plugin's page; every other call goes to handler(call),
 // which returns the JSON body, {status, json} or undefined for "no fixture".
 // Calls to the plugins in `providers` (status lists the page reads) carry their id in call.plugin.
@@ -263,7 +267,7 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
   expect(await gapBelow('.vpn-details', vpnKey)).toBe(16);
   await expect(frame.locator('.vpn-outlet[data-open]')).toHaveCount(1);
   await expectCleanLayout(page, frame, 'runtime details');
-  await page.screenshot({ path: testInfo.outputPath('vpn-details.png'), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('vpn-details.png') });
   // The same button closes it again.
   await details.click();
   await expect(panels).toHaveCount(0);
@@ -479,7 +483,7 @@ test('VPN editor names the strategy group in place of the node picker and brings
   await expect(editor.locator('.vpn-via')).toHaveCount(0);
   await expect(editor).not.toContainText('JP1 Landing · ss');
   await expectCleanLayout(page, frame, 'editor with strategy groups');
-  await page.screenshot({ path: testInfo.outputPath('vpn-editor-groups.png'), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('vpn-editor-groups.png') });
   // One group: no count.
   await edit('sb');
   await expect(note.locator('.vpn-group-mode-title')).toHaveText(zh ? '节点由策略组「Proxy」选择' : 'The strategy group “Proxy” picks the node');
@@ -1528,8 +1532,8 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
         { key: groupKey, strategy: 'order', interface: 'wg-' + longKey.slice(0, 12), upstreams: [v6server(10), v6server(20)].map(serverStats) }],
       rules: records.rules.map((rule, i) => ({ key: rule.key, action: rule.data.action, entries: 120000 + i, hits: 9876543 + i })) },
     lists: Object.fromEntries(records.rules.filter((rule) => rule.data.url).map((rule, i) => [rule.key, i % 2
-      ? { state: 'error', entries: 120001, revision: 3, fetched_at: 1765500000000, next_at: 1765590300000, error: longError }
-      : { state: 'ok', entries: 1234567, revision: 4, fetched_at: 1765500000000, next_at: 1765590300000 }]))
+      ? { state: 'error', format: 'geosite', entries: 120001, skipped: 12345, revision: 3, fetched_at: 1765500000000, next_at: 1765590300000, error: longError }
+      : { state: 'ok', format: i ? 'json' : '', entries: 1234567, skipped: 0, revision: 4, fetched_at: 1765500000000, next_at: 1765590300000 }]))
   };
   const writes = [];
   const { frame, header } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, key, body, payload }) => {
@@ -1668,6 +1672,28 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(rules.locator('.dns-editor .dns-note')).toBeHidden();
   await rules.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
 
+  // The list of a rule set tells its format and what it could not use; a
+  // table from before that was known says neither. The categories of a
+  // geosite.dat are checked, and saved the way the plugin reads them.
+  const ruleRow = (name) => rules.locator('tbody tr').filter({ hasText: name }).first();
+  await expect(ruleRow('Rule set 3 ')).toContainText(text('geosite.dat · 跳过 12,345 条', 'geosite.dat · 12,345 skipped'));
+  await expect(ruleRow('Rule set 5 ')).toContainText(text('sing-box JSON · 下次检查', 'sing-box JSON · Next check'));
+  await ruleRow('Rule set 5 ').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  const ruleForm = rules.locator('.dns-editor');
+  const category = ruleForm.getByRole('textbox', { name: text('geosite 分类（可空）', 'Geosite Categories (optional)'), exact: true });
+  await expect(category).toHaveValue('');
+  await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('订阅地址', 'Subscription URL') }).locator('.veer-tip'), 'Quantumult X');
+  await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('geosite 分类', 'Geosite Categories') }).locator('.veer-tip'), 'google@ads');
+  await category.fill('cn/x');
+  await ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(ruleForm.locator('.dns-note')).toContainText('google@ads');
+  await category.fill('geosite:CN  google@ads,cn');
+  await expectCleanLayout(page, frame, 'dns rule set editor');
+  await page.screenshot({ path: testInfo.outputPath('dns-rule.png') });
+  await ruleForm.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(ruleForm).toBeHidden();
+  expect(writes.at(-1)).toMatchObject({ name: 'rules', key: 'rules-5', data: { action: 'forward', url: longURL, category: 'cn, google@ads', interval_hours: 24 } });
+
   // A long answer wraps in its card.
   const lookup = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('解析', 'Look Up'), exact: true }) });
   await lookup.getByRole('textbox', { name: text('名字', 'Name'), exact: true }).fill(longHost);
@@ -1676,7 +1702,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(lookup.locator('.dns-lookup-stats')).toContainText(groupKey);
   await expectCleanLayout(page, frame, 'dns after edits and a lookup');
   await page.screenshot({ path: testInfo.outputPath('dns-after.png'), fullPage: true });
-  expect(writes.length).toBe(2);
+  expect(writes.length).toBe(3);
 });
 
 // Status polls rewrite what ticks in place: the row a person is on keeps its

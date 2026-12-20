@@ -17,6 +17,7 @@
 mod cache;
 mod config;
 mod exits;
+mod formats;
 mod hosts;
 mod lists;
 mod rules;
@@ -273,6 +274,7 @@ fn group_json(group: &Group) -> Value {
 struct Subscription {
     key: String,
     url: String,
+    category: String,
     url_hash: String,
     interval_hours: u64,
     interface: String,
@@ -294,7 +296,8 @@ fn subscriptions(records: &[RuleRecord], states: &BTreeMap<String, Value>) -> Ve
         .map(|record| Subscription {
             key: record.key.clone(),
             url: record.url.clone(),
-            url_hash: lists::url_hash(&record.url),
+            category: record.category.clone(),
+            url_hash: record.url_hash(),
             interval_hours: record.interval_hours,
             interface: record.interface.clone(),
             state: states.get(&record.key).cloned().unwrap_or(Value::Null),
@@ -305,8 +308,8 @@ fn subscriptions(records: &[RuleRecord], states: &BTreeMap<String, Value>) -> Ve
 /// A list that has never been fetched: its state record as first written.
 fn fresh_state(url_hash: &str) -> Value {
     json!({
-        "state": "never", "entries": 0, "exceptions": 0, "skipped": 0, "bytes": 0, "fetched_at": 0, "checked_at": 0, "next_at": 0,
-        "error": "", "failures": 0, "etag": "", "last_modified": "", "url_hash": url_hash, "revision": 0,
+        "state": "never", "format": "", "entries": 0, "exceptions": 0, "skipped": 0, "bytes": 0, "fetched_at": 0, "checked_at": 0, "next_at": 0,
+        "error": "", "failures": 0, "etag": "", "last_modified": "", "url_hash": url_hash, "revision": 0, "reader": 0,
     })
 }
 
@@ -329,7 +332,7 @@ fn compile_rules(records: &[RuleRecord], groups: &[Group], lists: &BTreeMap<Stri
             }
         }
         let list = (!record.url.is_empty())
-            .then(|| lists.get(&record.key).filter(|loaded| loaded.url_hash == lists::url_hash(&record.url)).map(|loaded| loaded.table.clone()))
+            .then(|| lists.get(&record.key).filter(|loaded| loaded.url_hash == record.url_hash()).map(|loaded| loaded.table.clone()))
             .flatten();
         sets.push(RuleSet { key: record.key.clone(), action: record.action, group, inline: Table::from_unsorted(record.domains.clone()), list });
     }
@@ -552,9 +555,9 @@ impl DnsCore {
                 host.call("blob.delete", json!([{"key": lists::blob_key(key)}]))?;
             }
         }
-        self.lists.retain(|key, loaded| records.iter().any(|record| record.key == *key && record.enabled && lists::url_hash(&record.url) == loaded.url_hash));
+        self.lists.retain(|key, loaded| records.iter().any(|record| record.key == *key && record.enabled && record.url_hash() == loaded.url_hash));
         for record in records.iter().filter(|record| !record.url.is_empty()) {
-            let hash = lists::url_hash(&record.url);
+            let hash = record.url_hash();
             let state = states.get(&record.key);
             if state.is_none_or(|state| js::text(g(state, "url_hash")) != hash) {
                 if state.is_some() {
@@ -663,12 +666,12 @@ impl DnsCore {
         };
         // Ask "has it changed?" only when the table it would keep is here.
         let revision = number(&subscription.state, "revision");
-        let have = revision > 0 && self.lists.get(&subscription.key).is_some_and(|loaded| loaded.revision == revision);
+        let have = revision > 0 && number(&subscription.state, "reader") == lists::READER && self.lists.get(&subscription.key).is_some_and(|loaded| loaded.revision == revision);
         let known = |name: &str| if have { js::text(g(&subscription.state, name)) } else { String::new() };
         self.jobs_started += 1;
         let id = format!("{}-{}", now_ms(), self.jobs_started);
         let payload = json!({
-            "job": id, "start": true, "key": subscription.key, "url": subscription.url, "interface": interface,
+            "job": id, "start": true, "key": subscription.key, "url": subscription.url, "category": subscription.category, "interface": interface,
             "resolver": groups[0].upstream.servers.first().map(|server| server.to_string()).unwrap_or_default(),
             "etag": known("etag"), "last_modified": known("last_modified"),
         });
@@ -721,8 +724,10 @@ impl DnsCore {
                     state["error"] = json!("");
                     state["next_at"] = json!(next_ok);
                 }
-                Finished::Fetched { entries, exceptions, skipped, bytes, etag, last_modified } => {
+                Finished::Fetched { format, entries, exceptions, skipped, bytes, etag, last_modified } => {
                     state["state"] = json!("ok");
+                    state["format"] = json!(format);
+                    state["reader"] = json!(lists::READER);
                     state["entries"] = json!(entries);
                     state["exceptions"] = json!(exceptions);
                     state["skipped"] = json!(skipped);

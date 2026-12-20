@@ -9,6 +9,7 @@ use veer_plugin::netconf::iface_name;
 use veer_plugin::{bail, Result, Value};
 
 use crate::cache::TtlLimits;
+use crate::formats::parse_category;
 use crate::hosts::Hosts;
 use crate::rules::{domain_entry, Action, Rules};
 use crate::wire::BlockResponse;
@@ -263,6 +264,8 @@ pub struct RuleRecord {
     pub domains: Vec<u64>,
     /// The subscription address; empty without one.
     pub url: String,
+    /// The categories to read when that is a geosite.dat.
+    pub category: String,
     pub interval_hours: u64,
     /// The interface the list is fetched over; empty picks one.
     pub interface: String,
@@ -315,6 +318,11 @@ pub fn valid_url(url: &str) -> bool {
 }
 
 impl RuleRecord {
+    /// What a table fetched for this rule set has to come from.
+    pub fn url_hash(&self) -> String {
+        crate::lists::url_hash(&self.url, &self.category)
+    }
+
     pub fn from_record(key: &str, enabled: bool, data: &Value) -> Result<RuleRecord> {
         let fail = |message: String| -> Result<RuleRecord> { bail!("rule set {key}: {message}") };
         let action = match js::lower(g(data, "action")).as_str() {
@@ -349,6 +357,10 @@ impl RuleRecord {
         if !url.is_empty() && !valid_url(&url) {
             return fail(format!("{url:?} is not an http or https address"));
         }
+        let category = match parse_category(&js::text(g(data, "category"))) {
+            Ok(category) => category,
+            Err(err) => return fail(err),
+        };
         let interval_hours = match uint(data, "interval_hours", 24, 1, 720) {
             Ok(hours) => hours,
             Err(err) => return fail(err.to_string()),
@@ -368,6 +380,7 @@ impl RuleRecord {
             upstream,
             domains,
             url,
+            category,
             interval_hours,
             interface,
         })
@@ -613,12 +626,15 @@ mod tests {
             (json!({"action": "block", "domains": "a.example"}), "rule set k: domains must be a list"),
             (json!({"action": "block", "domains": ["a b.example"]}), "rule set k: \"a b.example\" is not a domain"),
             (json!({"action": "block", "url": "ftp://x.example/list"}), "rule set k: \"ftp://x.example/list\" is not an http or https address"),
+            (json!({"action": "block", "category": "cn, a/b"}), "rule set k: \"a/b\" is not a category of a geosite.dat"),
             (json!({"action": "block", "interval_hours": 0}), "rule set k: interval_hours must be a whole number from 1 to 720"),
             (json!({"action": "block", "domains": vec!["a.example"; MAX_DOMAINS + 1]}), "rule set k: at most 2000 domains"),
         ] {
             assert_eq!(RuleRecord::from_record("k", true, &data).unwrap_err().to_string(), message, "{data}");
         }
         assert!(RuleRecord::from_record("k", true, &json!({"action": "block", "interface": "a b"})).is_err());
+        let geosite = RuleRecord::from_record("k", true, &json!({"action": "block", "category": " geosite:CN, Geolocation-!cn google@ads,cn "})).unwrap();
+        assert_eq!(geosite.category, "cn,geolocation-!cn,google@ads");
         for good in ["http://a.example", "https://a.example:8443/x/y.txt?x=1", "HTTP://10.0.0.1/list"] {
             assert!(valid_url(good), "{good}");
         }

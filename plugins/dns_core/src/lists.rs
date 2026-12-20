@@ -2,10 +2,11 @@
 //!
 //! A download runs on the plugin's `lists` worker instance (`worker.dispatch`)
 //! one step per dispatch, so no handler runs long: a step makes at most one
-//! HTTP request (10 s at most) for at most 1 MiB, reads it into entries and
-//! forgets the text. The instance keeps the download between steps; when a
-//! step is done it sets the one-shot timer [`STEP_TIMER`] with what it did,
-//! which wakes the main instance, which dispatches the next step. A worker
+//! HTTP request (10 s at most) for at most 1 MiB and hands it to the reader
+//! of the list's format (`formats`), which turns it into entries. The
+//! instance keeps the download between steps; when a step is done it sets the
+//! one-shot timer [`STEP_TIMER`] with what it did, which wakes the main
+//! instance, which dispatches the next step. A worker
 //! instance cannot dispatch work itself (`worker.dispatch` belongs to the
 //! main instance), hence the round trip.
 //!
@@ -18,7 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Host, Value};
 
-use crate::rules::{blob_header, read_blob_header, LineParser, ListTable, Table, BLOB_HEADER};
+use crate::formats::{too_large, Reader, MAX_ENTRIES};
+use crate::rules::{blob_header, read_blob_header, ListTable, Table, BLOB_HEADER};
 
 /// The `worker.dispatch` instance that downloads.
 pub const WORKER: &str = "lists";
@@ -38,8 +40,10 @@ pub const REQUEST_TIMEOUT_MS: u64 = 10_000;
 /// The host's limit on one response body.
 pub const HOST_MAX_RESPONSE: u64 = 4 << 20;
 const MAX_REDIRECTS: u32 = 5;
-pub const MAX_ENTRIES: usize = 1_000_000;
-pub const MAX_TEXT: u64 = 64 << 20;
+/// Goes up when a list can be read differently from before. A table read by
+/// an earlier version serves on, but the next check fetches its list whole
+/// instead of asking whether it has changed.
+pub const READER: u64 = 2;
 /// What `blob.read` and `blob.write` move at once.
 const BLOB_CHUNK: usize = 1 << 20;
 
@@ -62,9 +66,12 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
 }
 
 /// What the `url_hash` of a list's state holds: a fetched table belongs to
-/// the address it came from.
-pub fn url_hash(url: &str) -> String {
-    format!("{:016x}", fnv64(url.as_bytes()))
+/// the address it came from and the categories that were read of it.
+pub fn url_hash(url: &str, category: &str) -> String {
+    if category.is_empty() {
+        return format!("{:016x}", fnv64(url.as_bytes()));
+    }
+    format!("{:016x}", fnv64(format!("{url}\n{category}").as_bytes()))
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -105,7 +112,7 @@ pub enum Finished {
     /// 304: the list has not changed.
     Unchanged,
     /// A new table is in the blob.
-    Fetched { entries: usize, exceptions: usize, skipped: u64, bytes: u64, etag: String, last_modified: String },
+    Fetched { format: String, entries: usize, exceptions: usize, skipped: u64, bytes: u64, etag: String, last_modified: String },
     Failed(String),
 }
 
@@ -113,8 +120,8 @@ impl Finished {
     pub fn to_json(&self) -> Value {
         match self {
             Finished::Unchanged => json!({"state": "unchanged"}),
-            Finished::Fetched { entries, exceptions, skipped, bytes, etag, last_modified } => json!({
-                "state": "fetched", "entries": entries, "exceptions": exceptions, "skipped": skipped, "bytes": bytes,
+            Finished::Fetched { format, entries, exceptions, skipped, bytes, etag, last_modified } => json!({
+                "state": "fetched", "format": format, "entries": entries, "exceptions": exceptions, "skipped": skipped, "bytes": bytes,
                 "etag": etag, "last_modified": last_modified,
             }),
             Finished::Failed(error) => json!({"state": "failed", "error": error}),
@@ -126,6 +133,7 @@ impl Finished {
         match js::text(g(value, "state")).as_str() {
             "unchanged" => Finished::Unchanged,
             "fetched" => Finished::Fetched {
+                format: js::text(g(value, "format")),
                 entries: count("entries") as usize,
                 exceptions: count("exceptions") as usize,
                 skipped: count("skipped"),
@@ -277,7 +285,8 @@ pub struct Download {
     tries: u32,
     redirects: u32,
     restarts: u32,
-    parser: LineParser,
+    category: String,
+    reader: Reader,
     bytes: u64,
     /// Every byte is in: the next step writes the table.
     received: bool,
@@ -292,6 +301,7 @@ enum Step {
 impl Download {
     pub fn new(payload: &Value) -> Download {
         let resolver = js::text(g(payload, "resolver")).parse::<SocketAddr>().ok();
+        let category = js::text(g(payload, "category"));
         Download {
             job: js::text(g(payload, "job")),
             key: js::text(g(payload, "key")),
@@ -305,7 +315,8 @@ impl Download {
             tries: 0,
             redirects: 0,
             restarts: 0,
-            parser: LineParser::default(),
+            reader: Reader::new(&category),
+            category,
             bytes: 0,
             received: false,
         }
@@ -351,19 +362,21 @@ impl Download {
         self.chunk = CHUNK;
         self.tries = 0;
         self.validator = None;
-        self.parser = LineParser::default();
+        self.reader = Reader::new(&self.category);
         None
     }
 
-    fn feed(&mut self, body: &[u8]) -> Option<Step> {
-        self.parser.feed(body);
+    /// Reads a part of the file, which is `total` bytes long if that is known.
+    fn feed(&mut self, body: &[u8], total: Option<u64>) -> Option<Step> {
         self.bytes += body.len() as u64;
         self.offset += body.len() as u64;
-        if self.bytes > MAX_TEXT {
-            return Some(self.fail(format!("the list is larger than {} MiB", MAX_TEXT >> 20)));
+        if let Err(error) = self.reader.feed(body) {
+            return Some(self.fail(error));
         }
-        if self.parser.count() > MAX_ENTRIES {
-            return Some(self.fail(format!("the list has more than {MAX_ENTRIES} entries")));
+        // What is read of a file with categories can end long before the file.
+        let limit = self.reader.max_file();
+        if self.bytes.max(total.unwrap_or(0)) > limit && !self.reader.complete() {
+            return Some(self.fail(too_large(limit)));
         }
         None
     }
@@ -408,9 +421,6 @@ impl Download {
                 let Some((first, last, total)) = content_range(&header(&response, "Content-Range")) else {
                     return self.fail("a partial response without a valid Content-Range");
                 };
-                if total.is_some_and(|t| t > MAX_TEXT) {
-                    return self.fail(format!("the list is larger than {} MiB", MAX_TEXT >> 20));
-                }
                 let expected = last.checked_sub(first).and_then(|diff| diff.checked_add(1));
                 if first != self.offset || expected != Some(body.len() as u64) {
                     return self.fail(format!("the server sent bytes {first}-{last} for a request from byte {}", self.offset));
@@ -423,15 +433,16 @@ impl Download {
                     }
                     Some(_) => {}
                 }
-                if let Some(step) = self.feed(&body) {
+                if let Some(step) = self.feed(&body, total) {
                     return step;
                 }
                 self.tries = 0;
-                self.received = match total {
-                    Some(total) => self.offset >= total,
-                    // Without a total, a short part is the last one.
-                    None => (body.len() as u64) < self.chunk,
-                };
+                self.received = self.reader.complete()
+                    || match total {
+                        Some(total) => self.offset >= total,
+                        // Without a total, a short part is the last one.
+                        None => (body.len() as u64) < self.chunk,
+                    };
                 Step::More
             }
             200 => {
@@ -443,7 +454,7 @@ impl Download {
                     }
                 }
                 self.validator = Some(Validator::of(&response));
-                if let Some(step) = self.feed(&body) {
+                if let Some(step) = self.feed(&body, None) {
                     return step;
                 }
                 self.received = true;
@@ -488,26 +499,28 @@ impl Download {
 
     /// Sorts the entries and writes the table into the blob.
     fn store(&mut self, host: &Host) -> Step {
-        self.parser.finish();
-        if self.parser.count() > MAX_ENTRIES {
-            return self.fail(format!("the list has more than {MAX_ENTRIES} entries"));
-        }
+        let found = match self.reader.finish() {
+            Ok(found) => found,
+            Err(error) => return self.fail(error),
+        };
         // A page that is not a list (an error page, a login page) must not
         // take the place of the table of the last good fetch.
-        if self.parser.entries.is_empty() {
-            return self.fail(format!("no domain names were found in the list ({} bytes, {} lines not understood)", self.bytes, self.parser.skipped));
+        if found.entries.is_empty() {
+            return self.fail(format!("no domain names were found in the list ({} bytes, {} entries skipped)", self.bytes, found.skipped));
         }
-        let entries = Table::from_unsorted(std::mem::take(&mut self.parser.entries));
-        let exceptions = Table::from_unsorted(std::mem::take(&mut self.parser.exceptions));
+        let skipped = found.skipped;
+        let entries = Table::from_unsorted(found.entries);
+        let exceptions = Table::from_unsorted(found.exceptions);
         let list = ListTable { entries, exceptions };
         if let Err(err) = write_blob(host, &blob_key(&self.key), &list) {
             return self.fail(format!("the list could not be stored: {err}"));
         }
         let validator = self.validator.clone().unwrap_or_default();
         Step::Done(Finished::Fetched {
+            format: self.reader.format().to_string(),
             entries: list.entries.len(),
             exceptions: list.exceptions.len(),
-            skipped: self.parser.skipped,
+            skipped,
             bytes: self.bytes,
             etag: validator.etag,
             last_modified: validator.last_modified,
@@ -669,11 +682,15 @@ mod tests {
         let long = "a".repeat(64);
         assert!(blob_key(&long).len() <= 64);
         assert_ne!(blob_key(&long), blob_key(&("a".repeat(63) + "b")));
+        // Pinned: the tables on disk are found again by it.
+        assert_eq!(url_hash("http://lists.example/hosts.txt", ""), format!("{:016x}", fnv64(b"http://lists.example/hosts.txt")));
+        assert_ne!(url_hash("http://lists.example/geosite.dat", "cn"), url_hash("http://lists.example/geosite.dat", ""));
+        assert_ne!(url_hash("http://lists.example/geosite.dat", "cn"), url_hash("http://lists.example/geosite.dat", "google"));
         assert_eq!((retry_delay_ms(1), retry_delay_ms(2), retry_delay_ms(7), retry_delay_ms(40)), (300_000, 600_000, 19_200_000, 21_600_000));
         for finished in [
             Finished::Unchanged,
             Finished::Failed("HTTP 404".into()),
-            Finished::Fetched { entries: 3, exceptions: 1, skipped: 2, bytes: 99, etag: "\"x\"".into(), last_modified: String::new() },
+            Finished::Fetched { format: "srs".into(), entries: 3, exceptions: 1, skipped: 2, bytes: 99, etag: "\"x\"".into(), last_modified: String::new() },
         ] {
             assert_eq!(Finished::from_json(&finished.to_json()), finished);
         }

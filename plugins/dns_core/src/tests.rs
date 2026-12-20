@@ -464,7 +464,7 @@ fn hardening_validation_utf8_blob_key_overflow_and_read_only() {
     let fake = FakeHost::new();
     let mut bad_header = Vec::new();
     bad_header.extend_from_slice(rules::BLOB_MAGIC);
-    bad_header.extend_from_slice(&(lists::MAX_ENTRIES as u32 + 1).to_le_bytes());
+    bad_header.extend_from_slice(&(crate::formats::MAX_ENTRIES as u32 + 1).to_le_bytes());
     bad_header.extend_from_slice(&0u32.to_le_bytes());
     bad_header.extend_from_slice(&0u32.to_le_bytes());
     let hex_hdr = lists::hex_encode(&bad_header);

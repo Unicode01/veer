@@ -185,6 +185,7 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 | `upstream` | `action` 为 `forward` 时必填：`upstreams` 里一条记录的 key |
 | `domains` | 最多 2000 条。`example.com` 表示这个名字和它下面的所有名字；`=host.example.com` 只表示这一个名字；`*.example.com`、`.example.com` 与 `example.com` 相同 |
 | `url` | 订阅地址（`http` / `https`），可空 |
+| `category`（0.4.0） | 订阅的是 geosite.dat 时要用的分类，最多 16 个，逗号分隔，见 13.4；其他格式不看它 |
 | `interval_hours` | 订阅多久检查一次，1–720，默认 24 |
 | `interface` | 下载订阅用的接口，空 = 自动（见 10.4） |
 
@@ -224,12 +225,12 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 - 重定向由插件自己跟（最多 5 次，可以跨域名），因为宿主只跟同源重定向。
 - 不要求压缩传输；应答带 `Content-Encoding` 时报错。
 - 全部收完后排序、去重，写进 `blob`（key `list-<规则集 key>`：16 字节头 + 表 + 例外表），再写 `list_state` 记录，然后用一次性定时器叫醒主实例；主实例读 blob、把新表交给服务线程。失败时旧表原样保留。
-- 上限：一个列表 100 万条、64 MiB 原文。超出报错，不截断。
+- 上限：一个列表 100 万条、64 MiB（二进制规则集是 8 MiB，见 13.5）。超出报错，不截断。
 - 一条域名也没认出来的应答（错误页、登录页之类）算失败，不会拿空表顶掉上一次的好表。
 
 接口和解析：`net.http.request` 必须指定接口。`interface` 为空时，插件在自己进程里对 `default` 组的第一台服务器做一次 UDP `connect`（不发包）看内核选的本地地址，取持有该地址的接口；没有上游服务器时对 `1.1.1.1` 做同样的事。域名用 `default` 组的第一台服务器解析（`resolver_ip`）；没有时用宿主的系统解析。
 
-认得的行：
+认得的行（0.4.0 增加的格式见第 13 章）：
 
 | 格式 | 例子 | 含义 |
 |---|---|---|
@@ -237,9 +238,9 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 | 域名 | `example.com`、`*.example.com`、`.example.com` | 名字和它下面的所有名字 |
 | AdBlock | `\|\|example.com^`、`\|\|example.com^$important` | 名字和它下面的所有名字；带其他修饰符、路径或通配符的行跳过 |
 | AdBlock 例外 | `@@\|\|example.com^` | 这个列表的例外 |
-| dnsmasq | `address=/a.com/b.com/0.0.0.0`、`server=/a.com/1.2.3.4`、`local=/a.com/` | 名字和它下面的所有名字 |
+| dnsmasq | `address=/a.com/b.com/0.0.0.0`、`server=/a.com/1.2.3.4`、`local=/a.com/` | 名字和它下面的所有名字；行里的地址或服务器不用 |
 
-`#`、`!` 开头的行和行尾 ` #…` 是注释。名字只收 ASCII（国际化域名要写成 punycode），标签不超过 63 字节、总长不超过 253。认不出的行计数后跳过，数目写在 `list_state` 里。
+`#`、`!`、`;`、`//` 开头的行和行尾 ` #…` 是注释。名字只收 ASCII（国际化域名要写成 punycode），标签不超过 63 字节、总长不超过 253。认不出的行计数后跳过，数目写在 `list_state` 里。
 
 时间安排：一个一次性宿主定时器 `dns_core_lists`，挂在最早到期的那个订阅上；没有订阅时不挂。检查失败后 5 分钟重试，间隔翻倍到 6 小时，成功后回到 `interval_hours`。daemon 重启后直接从 blob 装表，不需要网络；从没成功过的订阅在启动后立即取一次。
 
@@ -254,7 +255,7 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 | 资源 | 内容 |
 |---|---|
 | `rules` | 见 10.1 |
-| `list_state`（插件写，每个有订阅的规则集一条，key 相同） | `state`（`never` / `ok` / `error`）、`entries`、`exceptions`、`skipped`、`bytes`、`fetched_at`、`checked_at`、`next_at`、`error`、`failures`、`etag`、`last_modified`、`url_hash`、`revision` |
+| `list_state`（插件写，每个有订阅的规则集一条，key 相同） | `state`（`never` / `ok` / `error`）、`format`（见 13.1）、`entries`、`exceptions`、`skipped`、`bytes`、`fetched_at`、`checked_at`、`next_at`、`error`、`failures`、`etag`、`last_modified`、`url_hash`、`revision`、`reader`（见 13.6） |
 
 | 动作 | 说明 |
 |---|---|
@@ -454,3 +455,86 @@ dns_core 在应用配置时自己试着打开，之后靠 vpn_core 的事件 `pl
 - 只影响 vpn_core 分流的设备，别的设备照常直连。
 
 测试机结果见 vpn_core 的 DESIGN-V2.md 4.12。
+
+## 13. 其他项目格式的规则集（0.4.0）
+
+公开的域名列表大多是给代理核心和其他路由器发布的。规则集的订阅可以是其中任何一种；名字拿来做什么不变：拦截、放行，或者分流到上游组，上游组的域名可以走 VPN 出口（第 12 章）。
+
+### 13.1 有哪些格式，怎么认
+
+格式由内容决定，不看文件名、`Content-Type`，也没有设置项。所以某个项目以后在同一个地址换一种格式发布，订阅照常可用。
+
+| `format` | 是什么 | 开头 |
+|---|---|---|
+| `srs` | sing-box 二进制规则集，版本 1 到 5 | `SRS` 加一个版本字节 |
+| `mrs` | Mihomo 二进制规则集，behavior 为 `domain` | zstd 的魔数 |
+| `geosite` | V2Ray / v2fly 的 `geosite.dat` | 第一个分类：长度、名字、第一个域名 |
+| `json` | sing-box 源规则集 | `{` |
+| `yaml` | Clash / Mihomo 的 rule provider | 文本，其中有一行 `payload:` 或 `rules:`；从那里起只算这个列表里的条目 |
+| `text` | 其余的，按行读 | |
+
+gzip 文件报错，与压缩传输一样（10.4）。JSON 和二进制格式能看出是否完整：截断或损坏的文件报错，上一次的好表保留。
+
+### 13.2 文本和 YAML 的行
+
+除了 10.4 的行，还认得下面这些，混在一个文件里也可以：
+
+| 来源 | 例子 | 含义 |
+|---|---|---|
+| Clash / Mihomo 域名列表 | `+.example.com`、`.example.com`、`*.example.com` | 名字和它下面的所有名字 |
+| 同上，光一个名字 | `example.com` | 在 YAML 里，或者文本文件里有 `+.` 的行时：只这一个名字。在其他文本文件里，光一个名字就是域名列表的普通一行（10.4）：名字和它下面的所有名字 |
+| Clash / Mihomo / Surge 规则 | `DOMAIN,example.com`、`DOMAIN-SUFFIX,example.com,Proxy` | 只这一个名字；名字和它下面的所有名字。名字后面的内容不用 |
+| Quantumult X 规则 | `HOST,example.com`、`HOST-SUFFIX,example.com,proxy` | 同上 |
+| v2fly domain-list-community | `full:example.com`、`domain:example.com`、`example.com` | 只这一个名字；名字和它下面的所有名字。行尾的 `@attr` 和 `&group` 去掉，它发布文件里的写法（`domain:example.com:@ads,@cn`）也一样 |
+| dnsmasq | `server=/.example.com/1.2.3.4`、`server=/*.example.com/1.2.3.4` | 名字和它下面的所有名字 |
+
+YAML 只读一行一条的列表，带不带引号都可以；写在一行里的列表（`payload: ['a', 'b']`）不读。
+
+### 13.3 规则集里哪些会用
+
+表里只能查名字和后缀（10.3）。其余内容的处理原则是：除了下面第一点，一个列表覆盖的范围不会超过它自己写的。
+
+- **后缀包括名字本身。** 有些格式能写“只要名字下面的”（`.example.com`、`*.example.com`、带点的 `DOMAIN-SUFFIX`、`.srs` 和 `.mrs` 里对应的条目），这里把名字本身也算进去，与一直以来的纯域名列表相同。
+- 关键字、正则和名字中间的通配符跳过并计数，`include:` 行也一样：domain-list-community 的单个数据文件本身不完整，发布的 `geosite.dat` 才完整。
+- 地址（`ip_cidr`、`IP-CIDR`）跳过。behavior 为 `ipcidr` 或 `classical` 的 `.mrs` 报错，因为里面没有能用的名字。
+- sing-box 的一条规则，只有光凭名字就能决定时才算数。`domain`、`domain_suffix`、`domain_keyword`、`domain_regex`、`ip_cidr` 之间是“或”，所以这样的规则取名字，其余跳过。带其他条件（端口、进程、网络等）或 `invert` 的规则整条不用，算跳过一条。逻辑规则里，不带 `invert` 的 `or` 按同样的标准逐条取用；`and` 不用。
+
+`list_state` 的 `skipped` 里有数目，页面上显示在格式旁边。
+
+### 13.4 geosite.dat 的分类
+
+一个 `geosite.dat` 有一千多个分类，合在一起的名字用途是相反的。所以文件里不止一个分类时必须写 `category`：`cn`，或者用逗号分隔的几个（`cn, geolocation-!cn`），不分大小写。`google@ads` 只取 `google` 里带 `ads` 标记的域名。前缀 `geosite:` 可写可不写。没写 `category` 时错误会说需要它；文件里没有的分类也报错，并写出是哪个。
+
+没有要的分类直接略过，不留在内存里；要的最后一个分类读完，下载就结束。
+
+改 `category` 与换一个地址一样会改变 `url_hash`：列表重新下载，旧表不用在新设置上。
+
+### 13.5 上限和内存
+
+| | 上限 |
+|---|---|
+| 一个列表的条目 | 100 万，重复的也算 |
+| 文本、YAML、JSON、geosite.dat 文件 | 64 MiB；边收边读，不留原文 |
+| `.srs`、`.mrs` 文件 | 8 MiB；收完才能读 |
+| `.srs` 解开后 | 总共 64 MiB，每次解 16 KiB；一组名字最多 16 MiB |
+| `.mrs` 解开后 | 16 MiB |
+| 一行 | 4 KiB；更长的跳过 |
+| JSON | 64 层；超过 1 KiB 的字符串跳过 |
+| geosite.dat 的一个域名 | 4 KiB；更长的跳过 |
+
+文件大小一知道就按上限报错，分段下载时是在第一段之后。文件里写的长度和个数，在数据真正到来之前不占内存；所以数字写得很大的小文件、解开后非常大的文件，结果都是一个错误，不会用光路由器的内存。
+
+`.srs` 和 `.mrs` 里的名字是一棵倒写名字的前缀树，存成两个位图。遍历之前先查位图的节点数是否符合一棵树；遍历时每个分支只走一次，最深 256 个字符，所以对任何输入都会结束。
+
+所有上限都用满的文件，读的时候约需 35 MiB，读完后 100 万条占 8 MiB。在台式机上用到上限的文件实测（2026-12-20，测试 `the_largest_files`）：99.9 万个名字的 `.srs`，7.0 MiB，解开 14.4 MiB，峰值 35 MiB，用时 0.9 s；100 万个名字的文本（56 MiB）是 8 MiB、0.6 s，JSON（49 MiB）是 8 MiB、0.4 s。
+
+### 13.6 旧版本读出来的列表
+
+`list_state` 里记着这张表是哪一版读取程序做的（`reader`，0.4.0 起是 2）。升级后旧版本的表继续用，不会马上重新下载；到下一次定期检查时整份取回，而不是带上次的 `ETag` 去问，因为现在读出来的内容可能不同（13.2 的 dnsmasq 行、与 `+.` 在一起的光名字）。
+
+### 13.7 测试
+
+- `src/formats/tests.rs` 把每种格式按 1 字节、7 字节、识别用的 512 字节前后、整份几种分段各读一遍。
+- `src/formats/data/rulesets.txt` 里的二进制文件由 sing-box 1.14.9 和 Mihomo 1.19.34 自己的代码写出（旁边的 `rulesets.go`，geosite.dat 也由它生成），较大的几个有 1500 个名字。
+- 损坏的输入：对上面每个文件在最多 400 个位置截断、改几种比特，不成树的位图，只有个数没有数据，提前结束或嵌套 10 万层的 JSON，解开后超过上限的文件，每种格式都超过 100 万条，超过本格式上限的文件。
+- 下载（`list_tests.rs`）：各格式的大小上限、geosite.dat 只读到需要的地方、改了 `category`、旧版读取程序留下的表。
