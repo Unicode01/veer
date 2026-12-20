@@ -289,12 +289,12 @@
       });
     }
     const none = app.t('common.dash');
-    box.replaceChildren(
+    app.patchChildren(box, [
       kpi(app.t('devices.kpi.online'), app.listUnread(app.el.noDevices) ? none : online.toLocaleString() + ' / ' + list.length.toLocaleString()),
       kpi(app.t('devices.kpi.upload'), up == null ? none : app.formatSpeed(up)),
       kpi(app.t('devices.kpi.download'), down == null ? none : app.formatSpeed(down)),
       kpi(app.t('devices.kpi.connections'), connections == null ? none : connections.toLocaleString())
-    );
+    ]);
   }
 
   // The page's cleanup tools (docs/DEVICES.md 9.5): the automatic cleanup's
@@ -357,7 +357,6 @@
     filtered = st.sortKey ? app.sortByState(filtered, st, app.getDeviceSortValue) : defaultOrder(filtered);
     const page = app.paginateList(st, filtered).items;
 
-    app.clearNode(el.devicesBody);
     app.updateSortIndicators('devicesTable', st);
     app.renderFilterMeta('devices', filtered.length, (st.data || []).length);
     app.renderPagination('devices', filtered.length);
@@ -367,16 +366,17 @@
         message: (st.data || []).length && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('devices.list.empty'),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('devices', el.devicesBody, []);
       app.toggleTableVisibility('devicesTable', false);
       return;
     }
     app.hideEmptyState(el.noDevices);
     app.toggleTableVisibility('devicesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    page.forEach((device) => {
+    const rows = page.map((device) => {
       const rate = rateOf(device);
       const row = app.createNode('tr', { attrs: { 'data-mac': device.mac } });
+      row.patchKey = device.mac;
       row.appendChild(nameCell(device));
       row.appendChild(addressCell(device));
       row.appendChild(interfaceCell(device));
@@ -388,9 +388,9 @@
         : dash(), 'device-connections'));
       row.appendChild(statusCell(device));
       row.appendChild(actionsCell(device));
-      fragment.appendChild(row);
+      return row;
     });
-    el.devicesBody.appendChild(fragment);
+    app.renderRows('devices', el.devicesBody, rows);
   };
 
   // docs/DEVICES.md 8.4: which bridges take reservations, and from whom.

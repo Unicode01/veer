@@ -636,6 +636,7 @@ async function saveProfile() {
 - `VeerPluginHost.requestResize()`
 - `VeerPluginHost.tip(text)`
 - `VeerPluginHost.notice(content, {tone, key, dismissible, remember, className, onClose})`
+- `VeerPluginHost.patch(parent, nodes)`
 - `VeerPluginHost.scrollIntoView(element, {block})`
 
 `notify` / `notifyError` 是宿主通知，由宿主展示并标注插件名。消息最多 2000 个字符，显示时间为 1000–10000 毫秒，`tone` 为 `info`、`success`、`warning` 或 `error`。隐藏页面、参数无效或超出配额时返回 `Promise<false>`；成功返回 `Promise<true>`。`toast` / `toastError` 已废弃：它们在 iframe 里自己画提示，只为兼容旧插件保留，新代码和内置插件都不再使用。
@@ -655,6 +656,8 @@ async function saveProfile() {
 `tip(text)` 返回一个“?”按钮，说明文字放在它的 `aria-label` 里：鼠标悬停、键盘聚焦或轻点时在同一个浮层里显示，浮层不超出页面，Esc 或点别处收起。较长的字段说明和段落介绍放进这里，正文只留状态和警告。放在 `<label>` 里时，点它不会切换控件，但控件的可访问名称会带上按钮文字，所以控件要有自己的 `aria-label`，或者把“?”放在 `<label>` 外面。标题里不要放“?”，放在标题旁边。
 
 `notice(content, options)` 返回一条轻量提示：页面自身的底色、细边框和次要文字色，语气只由行首的小圆点表示（`tone` 为 `warn`（默认）、`danger`、`info` 或 `ok`），两种主题下都和页面融为一体；`danger` 的角色是 `alert`，其余是 `status`。`content` 可以是文字、节点或它们的数组。右侧有一个画出来的关闭按钮（名称随语言切换），点击后隐藏提示并调用 `onClose`；默认记住关闭（按 `key` 和提示文字），同一页面重绘出同样的提示时保持隐藏，换了文字会再次出现。需要用户做决定的提示（例如带确认按钮的倒计时）传 `dismissible: false`；一次性的操作错误传 `remember: false` 或在 `onClose` 里清掉错误。提示文字写给用户看：说明状态和下一步，不要直接露出内部配置字段名。旧宿主没有这个方法，插件应先判断再调用（例如退回带类名的 `<p>`）。
+
+`patch(parent, nodes)` 和 `parent.replaceChildren(...nodes)` 一样把 `nodes` 显示在 `parent` 里，但是就地更新：只改页面上已有节点里不同的地方。凡是定时器反复重绘的内容都用它。每隔几秒重建一次表格的页面会丢点击（按下和松开之间元素被换掉，浏览器就不产生点击），也会丢焦点和选中的文字。像第一次绘制那样建好新节点再交给它：带 `patchKey` 属性的行（`row.patchKey = record.key`）无论移到哪里都能对上；其他节点按顺序、按标签名和第一个类名对应。只写和上一次绘制不同的部分，所以展开的 `<details>` 保持展开；有焦点的输入框保留自己的值；指针在 `parent` 里按住时，绘制等到松开再做。监听器写成属性（`button.onclick = …`，`button(text, onClick)` 也是这样做的），因为只有属性会转给留下来的节点；处理函数从 `event.currentTarget` 取自己的元素。旧宿主没有这个方法，插件应先判断再调用，没有时退回 `replaceChildren`。
 
 iframe 的高度跟随内容（最高 20000 px，更长的页面在框内滚动），页面自己通常不滚动，元素的 `scrollIntoView()` 带不动外层页面。`scrollIntoView(element, {block})` 先同步一次高度，再请宿主滚动面板，以最小距离让该元素露出在顶栏下方；元素比可视区高或 `block: "start"` 时对齐顶部；页面超过高度上限时先在框内把元素滚到可见处。只有当前可见的插件页面会滚动。这两个方法在旧宿主上不存在，插件应先判断再调用（例如退回带 `title` 的“?”和元素自身的 `scrollIntoView`）。
 

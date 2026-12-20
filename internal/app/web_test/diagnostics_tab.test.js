@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function createClassList() {
@@ -63,6 +64,7 @@ function createDiagnosticsHarness(savedTab) {
   const panels = ['rules', 'diagnostics'].map((tab) => ensure('tab-' + tab));
 
   const app = {
+    ...domStub,
     el: {},
     state: {
       rules: { data: [] },

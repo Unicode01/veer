@@ -189,7 +189,6 @@
     filteredList = app.sortByState(filteredList, st, app.getSiteSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.sitesBody);
     app.updateSortIndicators('sitesTable', st);
     app.renderFilterMeta('sites', filteredList.length, st.data.length);
     app.renderPagination('sites', filteredList.length);
@@ -201,6 +200,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('sites', el.sitesBody, []);
       app.toggleTableVisibility('sitesTable', false);
       return;
     }
@@ -208,9 +208,9 @@
     app.hideEmptyState(el.noSites);
     app.toggleTableVisibility('sitesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((site) => {
+    const rows = list.map((site) => {
       const tr = document.createElement('tr');
+      tr.patchKey = site.id;
       const pending = app.isRowPending('site', site.id);
       const info = app.statusInfo(site.status, site.enabled);
       const statusTitle = [
@@ -263,10 +263,10 @@
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.sitesBody.appendChild(fragment);
+    app.renderRows('sites', el.sitesBody, rows);
 
     app.renderOverview();
   };

@@ -766,8 +766,13 @@
     const badge = managedNetworkRuntimeReloadBadgeInfo(status);
     const detailText = managedNetworkRuntimeReloadTooltipLines(status).join('\n');
 
+    // The button only shows details on hover and focus, so it reads as a
+    // status line: a "Runtime" label and the state.
     button.hidden = false;
-    button.textContent = badge.text;
+    app.patchChildren(button, [
+      app.createNode('span', { className: 'runtime-status-label', text: app.t('patchbay.runtime') }),
+      app.createNode('span', { className: 'runtime-status-value', text: badge.text })
+    ]);
     button.className = 'kernel-runtime-detail-trigger managed-network-runtime-status' +
       (badge.tone === 'success' ? ' is-success' : '') +
       (badge.tone === 'pending' ? ' is-pending' : '') +
@@ -963,9 +968,9 @@
       option.selected = choice === selected;
       select.appendChild(option);
     });
-    select.addEventListener('change', () => {
-      setManagedNetworkReservationCandidateIPv4Selection(item, select.value);
-    });
+    select.onchange = (event) => {
+      setManagedNetworkReservationCandidateIPv4Selection(item, event.currentTarget.value);
+    };
 
     return select;
   }
@@ -1026,7 +1031,6 @@
     }
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.managedNetworkReservationCandidatesBody);
     app.renderFilterMeta('managedNetworkReservationCandidates', filteredList.length, items.length);
     app.renderPagination('managedNetworkReservationCandidates', filteredList.length);
     if (!filteredList.length) {
@@ -1034,6 +1038,7 @@
         message: items.length > 0 && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('managedNetworkCandidate.list.empty'),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('managedNetworkReservationCandidates', el.managedNetworkReservationCandidatesBody, []);
       app.toggleTableVisibility('managedNetworkReservationCandidatesTable', false);
       return;
     }
@@ -1041,11 +1046,11 @@
     app.hideEmptyState(el.noManagedNetworkReservationCandidates);
     app.toggleTableVisibility('managedNetworkReservationCandidatesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const rowKey = managedNetworkReservationCandidateKey(item);
       const pending = app.isRowPending('managed-network-reservation-candidate', rowKey);
       const tr = document.createElement('tr');
+      tr.patchKey = managedNetworkReservationCandidateKey(item);
       tr.className = pending ? 'row-pending' : '';
       tr.setAttribute('aria-busy', pending ? 'true' : 'false');
 
@@ -1081,10 +1086,10 @@
       tr.appendChild(app.createCell(createManagedNetworkReservationCandidateIPv4Node(item)));
       tr.appendChild(app.createCell(createManagedNetworkReservationCandidateStatusNode(item)));
       tr.appendChild(app.createCell(app.createActionDropdown(actions, pending), 'cell-actions'));
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.managedNetworkReservationCandidatesBody.appendChild(fragment);
+    app.renderRows('managedNetworkReservationCandidates', el.managedNetworkReservationCandidatesBody, rows);
   };
 
   app.loadManagedNetworkReservationCandidates = async function loadManagedNetworkReservationCandidates() {
@@ -1663,7 +1668,6 @@
     filteredList = app.sortByState(filteredList, st, app.getManagedNetworkSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.managedNetworksBody);
     app.updateSortIndicators('managedNetworksTable', st);
     app.renderFilterMeta('managedNetworks', filteredList.length, st.data.length);
     app.renderPagination('managedNetworks', filteredList.length);
@@ -1675,6 +1679,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('managedNetworks', el.managedNetworksBody, []);
       app.toggleTableVisibility('managedNetworksTable', false);
       return;
     }
@@ -1682,9 +1687,9 @@
     app.hideEmptyState(el.noManagedNetworks);
     app.toggleTableVisibility('managedNetworksTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('managed-network', item.id);
       const toggleText = pending ? app.t('common.processing') : app.t(item.enabled === false ? 'common.enable' : 'common.disable');
       const actions = [];
@@ -1734,10 +1739,10 @@
       });
       tr.appendChild(app.createCell(app.createActionDropdown(actions, pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.managedNetworksBody.appendChild(fragment);
+    app.renderRows('managedNetworks', el.managedNetworksBody, rows);
   };
 
   app.loadManagedNetworks = async function loadManagedNetworks() {
@@ -1935,18 +1940,21 @@
       ? app.state.managedNetworks.data.slice().sort((a, b) => app.compareValues(managedNetworkReservationNetworkLabel(a), managedNetworkReservationNetworkLabel(b)))
       : [];
 
-    app.clearNode(selectEl);
+    // Every refresh of the networks comes by here.
+    const drawn = document.createElement('select');
     if (!items.length) {
-      app.addSelectPlaceholderOption(selectEl, app.t('managedNetworkReservation.form.managedNetwork.empty'), { value: '' });
+      app.addSelectPlaceholderOption(drawn, app.t('managedNetworkReservation.form.managedNetwork.empty'), { value: '' });
+      app.patchChildren(selectEl, drawn.childNodes);
       selectEl.value = '';
       selectEl.disabled = false;
       return;
     }
 
-    app.addSelectPlaceholderOption(selectEl, app.t('common.unspecified'), { value: '', hidden: true });
+    app.addSelectPlaceholderOption(drawn, app.t('common.unspecified'), { value: '', hidden: true });
     items.forEach((item) => {
-      app.addOption(selectEl, String(item.id), managedNetworkReservationNetworkLabel(item) || ('#' + String(item.id)));
+      app.addOption(drawn, String(item.id), managedNetworkReservationNetworkLabel(item) || ('#' + String(item.id)));
     });
+    app.patchChildren(selectEl, drawn.childNodes);
 
     const hasCurrent = Array.from(selectEl.options || []).some((option) => option.value === current);
     if (current && hasCurrent) selectEl.value = current;
@@ -2076,7 +2084,6 @@
     filteredList = app.sortByState(filteredList, st, app.getManagedNetworkReservationSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.managedNetworkReservationsBody);
     app.updateSortIndicators('managedNetworkReservationsTable', st);
     app.renderFilterMeta('managedNetworkReservations', filteredList.length, scopedRows.length);
     app.renderPagination('managedNetworkReservations', filteredList.length);
@@ -2088,6 +2095,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('managedNetworkReservations', el.managedNetworkReservationsBody, []);
       app.toggleTableVisibility('managedNetworkReservationsTable', false);
       return;
     }
@@ -2095,9 +2103,9 @@
     app.hideEmptyState(el.noManagedNetworkReservations);
     app.toggleTableVisibility('managedNetworkReservationsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('managed-network-reservation', item.id);
       tr.className = pending ? 'row-pending' : '';
       tr.setAttribute('aria-busy', pending ? 'true' : 'false');
@@ -2123,10 +2131,10 @@
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.managedNetworkReservationsBody.appendChild(fragment);
+    app.renderRows('managedNetworkReservations', el.managedNetworkReservationsBody, rows);
   };
 
   app.loadManagedNetworkReservations = async function loadManagedNetworkReservations() {

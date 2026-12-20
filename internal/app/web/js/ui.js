@@ -687,7 +687,7 @@
     const unread = app.listUnread(container);
     const failed = unread && container.dataset.loaded === 'failed';
     const title = container.querySelector('.empty-title');
-    if (title) title.textContent = failed ? app.t('common.listFailed') : unread ? app.t('common.loading') : opts.message || '';
+    if (title) app.setText(title, failed ? app.t('common.listFailed') : unread ? app.t('common.loading') : opts.message || '');
     if (opts.actionButton) opts.actionButton.hidden = unread || !opts.showAction;
     let retry = container.dataset && container.dataset.load ? container.querySelector('.empty-retry') : null;
     if (failed && !retry) {
@@ -704,7 +704,7 @@
     }
     if (retry) {
       retry.hidden = !failed;
-      retry.textContent = app.t('common.retry');
+      app.setText(retry, app.t('common.retry'));
     }
 
     container.classList.toggle('is-filtered-empty', !!opts.filtered && !unread);
@@ -860,7 +860,6 @@
 
     const info = app.getPaginationInfo(state, totalItems);
     config.container.hidden = false;
-    app.clearNode(config.container);
 
     const summary = app.createNode('div', {
       className: 'table-pagination-summary',
@@ -914,8 +913,7 @@
     actions.appendChild(prevBtn);
     actions.appendChild(pageLabel);
     actions.appendChild(nextBtn);
-    config.container.appendChild(summary);
-    config.container.appendChild(actions);
+    app.patchChildren(config.container, [summary, actions]);
   };
 
   app.goToPage = function goToPage(table, page) {
@@ -1141,10 +1139,10 @@
   };
 
   app.renderOverview = function renderOverview() {
-    if (app.el.overviewRulesValue) app.el.overviewRulesValue.textContent = String((app.state.rules.data || []).length);
-    if (app.el.overviewSitesValue) app.el.overviewSitesValue.textContent = String((app.state.sites.data || []).length);
-    if (app.el.overviewRangesValue) app.el.overviewRangesValue.textContent = String((app.state.ranges.data || []).length);
-    if (app.el.overviewWorkersValue) app.el.overviewWorkersValue.textContent = String((app.state.workers.data || []).length);
+    app.setText(app.el.overviewRulesValue, (app.state.rules.data || []).length);
+    app.setText(app.el.overviewSitesValue, (app.state.sites.data || []).length);
+    app.setText(app.el.overviewRangesValue, (app.state.ranges.data || []).length);
+    app.setText(app.el.overviewWorkersValue, (app.state.workers.data || []).length);
 
     const runningTotal =
       (app.state.rules.data || []).filter((item) => item.enabled !== false && item.status === 'running').length +
@@ -1152,7 +1150,7 @@
       (app.state.ranges.data || []).filter((item) => item.enabled !== false && item.status === 'running').length +
       (app.state.egressNATs.data || []).filter((item) => item.enabled !== false && item.status === 'running').length;
 
-    if (app.el.overviewRunningValue) app.el.overviewRunningValue.textContent = String(runningTotal);
+    app.setText(app.el.overviewRunningValue, runningTotal);
     const busy = app.state.activeRequests > 0;
     [app.el.refreshNowBtn, app.el.refreshWorkersBtn, app.el.emptyRefreshWorkersBtn, app.el.applyPluginUpdateBtn, app.el.refreshPluginsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
       if (!button) return;
@@ -1172,18 +1170,18 @@
       app.el.lastSyncLabel.classList.toggle('is-error', showFailure);
       app.el.lastSyncLabel.disabled = !showFailure;
       if (busy) {
-        app.el.lastSyncLabel.textContent = app.t('overview.syncing');
+        app.setText(app.el.lastSyncLabel, app.t('overview.syncing'));
         app.el.lastSyncLabel.title = '';
       } else if (showFailure) {
-        app.el.lastSyncLabel.textContent = app.t('overview.syncFailed', { count: failures.length });
+        app.setText(app.el.lastSyncLabel, app.t('overview.syncFailed', { count: failures.length }));
         app.el.lastSyncLabel.title = '';
         app.el.lastSyncLabel.setAttribute('aria-controls', 'overviewSyncPopover');
         app.el.lastSyncLabel.setAttribute('aria-haspopup', 'dialog');
         app.el.lastSyncLabel.setAttribute('aria-label', app.t('overview.syncFailed', { count: failures.length }) + '. ' + app.t('overview.syncFailuresTitle'));
       } else {
-        app.el.lastSyncLabel.textContent = app.state.lastSyncAt
+        app.setText(app.el.lastSyncLabel, app.state.lastSyncAt
           ? app.t('overview.lastSync', { time: new Intl.RelativeTimeFormat(app.state.locale, { numeric: 'auto' }).format(-Math.max(0, Math.floor((Date.now() - app.state.lastSyncAt) / 1000)), 'second') })
-          : app.t('overview.awaitingSync');
+          : app.t('overview.awaitingSync'));
         app.el.lastSyncLabel.title = app.state.lastSyncAt ? new Date(app.state.lastSyncAt).toLocaleString(app.state.locale) : '';
         app.el.lastSyncLabel.removeAttribute('aria-controls');
         app.el.lastSyncLabel.removeAttribute('aria-haspopup');
@@ -1225,13 +1223,13 @@
     const shown = typeof visibleCount === 'number' ? visibleCount : total;
     if (target.meta) {
       target.meta.hidden = app.listUnread(app.el['no' + table.charAt(0).toUpperCase() + table.slice(1)] || (table === 'ipv6Assignments' ? app.el.noIPv6Assignments : null));
-      target.meta.textContent = filtered
+      app.setText(target.meta, filtered
         ? app.t('filter.summary.filtered', { visible: shown, total: total })
-        : app.t('filter.summary.all', { count: total });
+        : app.t('filter.summary.all', { count: total }));
     }
     if (target.clear) {
       target.clear.hidden = !app.hasTableViewChanges(table);
-      target.clear.textContent = app.t('filter.reset');
+      app.setText(target.clear, app.t('filter.reset'));
     }
   };
 
@@ -1486,8 +1484,11 @@
 
   app.apiCall = (function wrapApiCall(original) {
     return async function apiCall(method, path, body) {
-      app.state.activeRequests++;
-      app.renderOverview();
+      // The 5 s refresh works in the background: it must not switch buttons
+      // off and on under someone's finger.
+      const shown = app.state.pollRequestContext ? 0 : 1;
+      app.state.activeRequests += shown;
+      if (shown) app.renderOverview();
       try {
         const result = await original(method, path, body);
         app.clearRequestFailure(method, path);
@@ -1496,7 +1497,7 @@
         app.recordRequestFailure(method, path, error);
         throw error;
       } finally {
-        app.state.activeRequests = Math.max(0, app.state.activeRequests - 1);
+        app.state.activeRequests = Math.max(0, app.state.activeRequests - shown);
         app.renderOverview();
       }
     };

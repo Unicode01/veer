@@ -271,7 +271,6 @@
     }
     filteredList = app.sortByState(filteredList, st, app.workerSortValue);
     const list = app.paginateList(st, filteredList).items;
-    app.clearNode(el.workersBody);
     app.updateSortIndicators('workersTable', st);
     app.renderFilterMeta('workers', filteredList.length, st.data.length);
     app.renderPagination('workers', filteredList.length);
@@ -283,6 +282,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('workers', el.workersBody, []);
       app.toggleTableVisibility('workersTable', false);
       return;
     }
@@ -291,9 +291,9 @@
     app.toggleTableVisibility('workersTable', true);
 
     const masterHash = st.masterHash || '';
-    const fragment = document.createDocumentFragment();
-    list.forEach((worker) => {
+    const rows = list.map((worker) => {
       const tr = document.createElement('tr');
+      tr.patchKey = worker.kind + ':' + worker.index;
       const info = app.statusInfo(worker.status);
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
@@ -340,10 +340,10 @@
       tr.appendChild(app.createCell(countText));
       tr.appendChild(app.createCell(detail));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.workersBody.appendChild(fragment);
+    app.renderRows('workers', el.workersBody, rows);
 
     app.renderOverview();
   };
@@ -358,7 +358,7 @@
       app.markDataFresh();
 
       if (app.el.masterVersion) {
-        app.el.masterVersion.textContent = app.state.workers.masterHash ? app.state.workers.masterHash.substring(0, 8) : '';
+        app.setText(app.el.masterVersion, app.state.workers.masterHash.substring(0, 8));
         app.el.masterVersion.title = app.state.workers.masterHash || '';
       }
 

@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function makeNode(tagName, opts = {}) {
@@ -270,6 +271,7 @@ function createHarness() {
   };
 
   const app = {
+    ...domStub,
     el: elements,
     __enablePluginTests: true,
     state: {

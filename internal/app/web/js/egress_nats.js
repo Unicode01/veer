@@ -623,7 +623,6 @@
     filteredList = app.sortByState(filteredList, st, app.getEgressNATSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.egressNATsBody);
     app.updateSortIndicators('egressNATsTable', st);
     app.renderFilterMeta('egressNATs', filteredList.length, st.data.length);
     app.renderPagination('egressNATs', filteredList.length);
@@ -635,6 +634,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('egressNATs', el.egressNATsBody, []);
       app.toggleTableVisibility('egressNATsTable', false);
       return;
     }
@@ -642,9 +642,9 @@
     app.hideEmptyState(el.noEgressNATs);
     app.toggleTableVisibility('egressNATsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('egress-nat', item.id);
       const info = app.statusInfo(item.status, item.enabled);
       const engine = typeof app.getRuleEngineInfo === 'function'
@@ -691,10 +691,10 @@
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.egressNATsBody.appendChild(fragment);
+    app.renderRows('egressNATs', el.egressNATsBody, rows);
   };
 
   app.loadEgressNATs = async function loadEgressNATs() {

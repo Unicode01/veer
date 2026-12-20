@@ -495,9 +495,10 @@
 
   app.updateSortIndicators = function updateSortIndicators(tableId, st) {
     document.querySelectorAll('#' + tableId + ' thead th.sortable').forEach((th) => {
-      th.classList.remove('sort-asc', 'sort-desc', 'tag-filtered');
-      if (th.dataset.sort === st.sortKey) th.classList.add(st.sortAsc ? 'sort-asc' : 'sort-desc');
-      if (th.dataset.sort === 'tag' && st.filterTag) th.classList.add('tag-filtered');
+      const sorted = th.dataset.sort === st.sortKey;
+      th.classList.toggle('sort-asc', sorted && !!st.sortAsc);
+      th.classList.toggle('sort-desc', sorted && !st.sortAsc);
+      th.classList.toggle('tag-filtered', th.dataset.sort === 'tag' && !!st.filterTag);
     });
   };
 

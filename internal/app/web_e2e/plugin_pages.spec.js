@@ -7,11 +7,10 @@ const { expect, test } = require('@playwright/test');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  pluginCatalog,
   browserErrors,
-  openDashboard,
+  localeOf,
+  openPlugin,
   expectNoPageOverflow,
-  navigatePage,
   bundledPluginEntry,
   countPluginFrameRequests,
   pacePluginFrameRequests
@@ -32,55 +31,9 @@ test.afterEach(async ({ page }) => {
   expect(browserErrors.get(page) || [], 'browser console and page errors').toEqual([]);
 });
 
-// The locale a test page uses: Chinese on the desktop project, English on the phone one.
-const localeOf = (testInfo) => testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
-
 // A picture of the full page resizes the page for a moment, and a click into a
 // plugin's frame right after it can land beside the frame. Where a click comes
 // next, the picture is of the viewport only.
-
-// Serves one bundled plugin's page; every other call goes to handler(call),
-// which returns the JSON body, {status, json} or undefined for "no fixture".
-// Calls to the plugins in `providers` (status lists the page reads) carry their id in call.plugin.
-async function openPlugin(page, testInfo, id, handler, locale, providers) {
-  await openDashboard(page, testInfo);
-  if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
-  const plugin = bundledPluginEntry(id);
-  const calls = [];
-  const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
-  // The catalog fixture's nf_counter page is also called firewall.
-  const others = pluginCatalog.plugins.filter((item) => !(item.ui && item.ui.page === plugin.ui.page));
-  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...others, ...(providers || []).map(provider), plugin] } }));
-  await page.route('**/api/plugins/*/**', async (route) => {
-    const url = new URL(route.request().url());
-    const [pid, ...rest] = url.pathname.split('/api/plugins/')[1].split('/');
-    if (pid !== id && !(providers || []).includes(pid)) return route.fallback();
-    const endpoint = rest.join('/');
-    if (pid === id && endpoint.startsWith('assets/')) {
-      const file = path.resolve(__dirname, '../../../plugins', id, 'ui', endpoint.slice('assets/'.length));
-      return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
-    }
-    const method = route.request().method();
-    let body = null;
-    try { body = route.request().postDataJSON(); } catch (_) { body = null; }
-    const parts = endpoint.split('/');
-    const call = { plugin: pid, method, endpoint, body, kind: parts[0], name: parts[1], key: parts[2] ? decodeURIComponent(parts[2]) : '', payload: body && body.payload };
-    calls.push(call);
-    const out = await handler(call);
-    if (out === undefined) {
-      // The browser logs only the status; this names the call that has no fixture.
-      console.log('missing fixture: ' + method + ' ' + pid + '/' + endpoint);
-      return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + pid + '/' + endpoint } });
-    }
-    if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
-    return route.fulfill({ json: out });
-  });
-  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
-  await navigatePage(page, 'plugin-' + plugin.ui.page);
-  const frame = page.frameLocator('#tab-plugin-' + plugin.ui.page + ' iframe');
-  await expect(frame.locator('main')).toBeVisible();
-  return { frame, panel: page.locator('#tab-plugin-' + plugin.ui.page), header: page.locator('#tab-plugin-' + plugin.ui.page + ' .plugin-header-actions'), calls };
-}
 
 // What a person would see as broken: the page scrolling sideways, an element
 // past the page edge, text cut by a hidden overflow, an ellipsis that leaves

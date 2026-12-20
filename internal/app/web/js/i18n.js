@@ -3416,6 +3416,8 @@
       el.disabled = true;
       el.setAttribute('aria-disabled', 'true');
     }
+    // As properties, which a redraw in place takes over (dom.js).
+    if (opts.on) Object.keys(opts.on).forEach((type) => { el['on' + type] = opts.on[type]; });
     if (opts.children) app.appendNodeContent(el, opts.children);
     return el;
   };

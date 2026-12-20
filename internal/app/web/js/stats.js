@@ -653,43 +653,46 @@
     if (kernelRuntimePanelLayer) kernelRuntimePanelLayer.hide();
   }
 
-  function bindKernelRuntimeTooltip(trigger, contentFactory) {
-    const show = (pinned) => {
+  // Handlers take their trigger from the event: after a redraw in place they
+  // serve the button that stayed on the page.
+  function bindKernelRuntimeTooltip(button, contentFactory) {
+    const show = (trigger, pinned) => {
       const layer = kernelTooltipLayer();
       if (layer) layer.show(trigger, contentFactory(), { pinned: pinned });
     };
-    const hideIfPreview = () => {
+    const hideIfPreview = (event) => {
       const layer = kernelRuntimeTooltipLayer;
-      if (layer && layer.isOpenFor(trigger) && !layer.pinned) layer.hide();
+      if (layer && layer.isOpenFor(event.currentTarget) && !layer.pinned) layer.hide();
     };
     const pinnedElsewhere = () => typeof app.floatingLayerPinned === 'function' && app.floatingLayerPinned();
-    trigger.addEventListener('mouseenter', () => {
+    button.onmouseenter = (event) => {
       if (pinnedElsewhere()) return;
-      show(false);
-    });
-    trigger.addEventListener('mouseleave', hideIfPreview);
-    trigger.addEventListener('focus', () => {
+      show(event.currentTarget, false);
+    };
+    button.onmouseleave = hideIfPreview;
+    button.onfocus = (event) => {
       const layer = kernelRuntimeTooltipLayer;
-      if ((layer && layer.isOpenFor(trigger)) || pinnedElsewhere()) return;
-      show(false);
-    });
-    trigger.addEventListener('blur', hideIfPreview);
-    trigger.addEventListener('click', (e) => {
+      if ((layer && layer.isOpenFor(event.currentTarget)) || pinnedElsewhere()) return;
+      show(event.currentTarget, false);
+    };
+    button.onblur = hideIfPreview;
+    button.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
       const layer = kernelRuntimeTooltipLayer;
-      if (layer && layer.isOpenFor(trigger) && layer.pinned) {
+      if (layer && layer.isOpenFor(e.currentTarget) && layer.pinned) {
         layer.hide();
         return;
       }
-      show(true);
-    });
+      show(e.currentTarget, true);
+    };
   }
 
-  function bindKernelRuntimePanel(trigger, contentFactory, label) {
-    trigger.addEventListener('click', (e) => {
+  function bindKernelRuntimePanel(button, contentFactory, label) {
+    button.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const trigger = e.currentTarget;
       const layer = kernelPanelLayer();
       if (!layer) return;
       if (layer.isOpenFor(trigger)) {
@@ -697,7 +700,7 @@
         return;
       }
       layer.show(trigger, contentFactory(() => layer.hide({ restoreFocus: true })), { pinned: true, label: label });
-    });
+    };
   }
 
   app.bindFloatingDetailTooltip = function bindFloatingDetailTooltip(trigger, contentFactory) {
@@ -1029,9 +1032,10 @@
         'aria-label': app.t('kernel.note.dismiss', { title: spec.title || spec.detail })
       }
     });
-    closeButton.addEventListener('click', async () => {
-      if (closeButton.disabled) return;
-      closeButton.disabled = true;
+    closeButton.onclick = async (event) => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
       try {
         await dismissKernelRuntimeNote(spec.key);
         hideKernelRuntimeTooltip();
@@ -1039,7 +1043,7 @@
           app.renderKernelRuntime();
         }
       } catch (e) {
-        closeButton.disabled = false;
+        button.disabled = false;
         if (e.message !== 'unauthorized') {
           app.notify('error', app.t('errors.actionFailed', {
             action: app.t('kernel.note.dismissTitle'),
@@ -1047,7 +1051,8 @@
           }));
         }
       }
-    });
+    };
+    node.patchKey = spec.key;
     node.appendChild(closeButton);
 
     return node;
@@ -1923,10 +1928,10 @@
     const el = app.el;
     const data = app.state.kernelRuntime.data;
     hideKernelRuntimeTooltip();
-    app.clearNode(el.kernelRuntimeSummary);
-    app.clearNode(el.kernelRuntimeBody);
 
     if (!data) {
+      app.patchChildren(el.kernelRuntimeSummary, []);
+      app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
       pruneKernelRuntimeDismissedNotes({});
       el.noKernelRuntime.style.display = 'block';
       app.toggleTableVisibility('kernelRuntimeTable', false);
@@ -1942,8 +1947,8 @@
     const capabilitySummary = kernelRuntimeCapabilitySummary(data.kernel_capabilities, data.kernel_xdp_native, data);
     const statusDetails = kernelRuntimeStatusDetailsNode(data);
 
-    const summaryFragment = document.createDocumentFragment();
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    const cards = [];
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.status',
       kernelRuntimeSummaryInline([
         kernelStatePill(!!data.available, 'kernel.available.yes', 'kernel.available.no'),
@@ -1972,7 +1977,7 @@
       ].filter(Boolean),
       statusDetails
     ));
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.activeKernel',
       app.t('kernel.summary.activeKernelValue', {
         rules: data.active_rule_count || 0,
@@ -1991,7 +1996,7 @@
       ].filter(Boolean),
       kernelMemoryDetailsNode(kernelMemoryState().data)
     ));
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.pressure',
       kernelRuntimePressureBadge(pressureSummary.level),
       [
@@ -2084,7 +2089,7 @@
           (cooldownWindow ? (' | ' + cooldownWindow) : '')
       }));
     }
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.retry',
       app.t('kernel.summary.retryValue', {
         full: data.kernel_retry_count || 0,
@@ -2092,7 +2097,6 @@
       }),
       retryDetails
     ));
-    el.kernelRuntimeSummary.appendChild(summaryFragment);
 
     // Notes form one list under the cards: each has a tone mark, a title and time, the message and
     // its own dismiss button, so several of them stay aligned instead of stacking as boxes.
@@ -2137,10 +2141,12 @@
       kernelRuntimeXDPAttachmentModeNote(engines),
       kernelRuntimeHelperModuleNote(data.kernel_helper_module)
     ].forEach((spec) => appendKernelRuntimeNote(notes, spec, activeKernelRuntimeNotes));
-    if (notes.childNodes.length) el.kernelRuntimeSummary.appendChild(notes);
+    if (notes.childNodes.length) cards.push(notes);
+    app.patchChildren(el.kernelRuntimeSummary, cards);
     pruneKernelRuntimeDismissedNotes(activeKernelRuntimeNotes);
 
     if (!engines.length) {
+      app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
       el.noKernelRuntime.style.display = 'block';
       app.toggleTableVisibility('kernelRuntimeTable', false);
       return;
@@ -2149,9 +2155,9 @@
     el.noKernelRuntime.style.display = 'none';
     app.toggleTableVisibility('kernelRuntimeTable', true);
 
-    const fragment = document.createDocumentFragment();
-    engines.forEach((engine) => {
+    const rows = engines.map((engine) => {
       const tr = document.createElement('tr');
+      tr.patchKey = engine.name;
       const pressureLevel = kernelRuntimePressureLevel(engine);
       tr.appendChild(app.createCell(kernelEngineBadge(engine.name, data), 'stat-mono'));
       tr.appendChild(app.createCell(kernelStatePill(!!engine.available, 'kernel.available.yes', 'kernel.available.no')));
@@ -2167,9 +2173,9 @@
         kernelRuntimeDetailNode(engine),
         'kernel-runtime-detail-cell'
       ));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.kernelRuntimeBody.appendChild(fragment);
+    app.renderRows('kernelRuntime', el.kernelRuntimeBody, rows);
   };
 
   app.renderRuleStatsTable = function renderRuleStatsTable() {
@@ -2177,22 +2183,22 @@
     const st = app.state.ruleStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.ruleStatsBody);
     app.updateSortIndicators('ruleStatsTable', st);
     app.renderPagination('ruleStats', total);
 
     if (!list.length) {
       el.noRuleStats.style.display = 'block';
+      app.renderRows('ruleStats', el.ruleStatsBody, []);
       app.toggleTableVisibility('ruleStatsTable', false);
       return;
     }
     el.noRuleStats.style.display = 'none';
     app.toggleTableVisibility('ruleStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const rule = findRuleConfig(s.rule_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.rule_id;
       tr.appendChild(app.createCell(String(s.rule_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.remark ? s.remark : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(ruleStatsTargetCellNode(rule)));
@@ -2203,9 +2209,9 @@
       tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.ruleStatsBody.appendChild(fragment);
+    app.renderRows('ruleStats', el.ruleStatsBody, rows);
   };
 
   app.renderSiteStatsTable = function renderSiteStatsTable() {
@@ -2213,22 +2219,22 @@
     const st = app.state.siteStats;
     const sortedList = app.sortByState(st.data, st, statSortValue);
     const list = app.paginateList(st, sortedList).items;
-    app.clearNode(el.siteStatsBody);
     app.updateSortIndicators('siteStatsTable', st);
     app.renderPagination('siteStats', sortedList.length);
 
     if (!sortedList.length) {
       el.noSiteStats.style.display = 'block';
+      app.renderRows('siteStats', el.siteStatsBody, []);
       app.toggleTableVisibility('siteStatsTable', false);
       return;
     }
     el.noSiteStats.style.display = 'none';
     app.toggleTableVisibility('siteStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const site = findSiteConfig(s.site_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.site_id;
       tr.appendChild(app.createCell(String(s.site_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.domain ? s.domain : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(siteStatsTargetCellNode(site)));
@@ -2238,9 +2244,9 @@
       tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.siteStatsBody.appendChild(fragment);
+    app.renderRows('siteStats', el.siteStatsBody, rows);
   };
 
   app.renderRangeStatsTable = function renderRangeStatsTable() {
@@ -2248,22 +2254,22 @@
     const st = app.state.rangeStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.rangeStatsBody);
     app.updateSortIndicators('rangeStatsTable', st);
     app.renderPagination('rangeStats', total);
 
     if (!list.length) {
       el.noRangeStats.style.display = 'block';
+      app.renderRows('rangeStats', el.rangeStatsBody, []);
       app.toggleTableVisibility('rangeStatsTable', false);
       return;
     }
     el.noRangeStats.style.display = 'none';
     app.toggleTableVisibility('rangeStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const range = findRangeConfig(s.range_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.range_id;
       tr.appendChild(app.createCell(String(s.range_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.remark ? s.remark : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(rangeStatsTargetCellNode(range)));
@@ -2274,9 +2280,9 @@
       tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.rangeStatsBody.appendChild(fragment);
+    app.renderRows('rangeStats', el.rangeStatsBody, rows);
   };
 
   app.renderEgressNATStatsTable = function renderEgressNATStatsTable() {
@@ -2284,23 +2290,23 @@
     const st = app.state.egressNATStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.egressNATStatsBody);
     app.updateSortIndicators('egressNATStatsTable', st);
     app.renderPagination('egressNATStats', total);
 
     if (!list.length) {
       el.noEgressNATStats.style.display = 'block';
+      app.renderRows('egressNATStats', el.egressNATStatsBody, []);
       app.toggleTableVisibility('egressNATStatsTable', false);
       return;
     }
     el.noEgressNATStats.style.display = 'none';
     app.toggleTableVisibility('egressNATStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       // A target has no LAN side, protocol or NAT type of its own.
       const target = isEgressTargetStats(s);
       const tr = document.createElement('tr');
+      tr.patchKey = s.egress_nat_id;
       tr.appendChild(app.createCell(
         egressNATStatsIDCellContent(s),
         target || Number(s.egress_nat_id) < 0 ? '' : 'stat-mono'
@@ -2328,9 +2334,9 @@
       tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
       tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.egressNATStatsBody.appendChild(fragment);
+    app.renderRows('egressNATStats', el.egressNATStatsBody, rows);
   };
 
   function kernelDataplaneVisibleFromRuntime(runtime) {

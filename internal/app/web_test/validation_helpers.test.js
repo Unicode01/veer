@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function createInput(name) {
@@ -471,6 +472,10 @@ function createHarness() {
   const notifications = [];
   const pendingRows = {};
   const app = {
+    ...domStub,
+    createNode(tagName, options) {
+      return { tagName, className: (options && options.className) || '', textContent: (options && options.text) || '' };
+    },
     state: {
       rules: { data: [], selectedIds: new Set(), batchDeleting: false },
       sites: { data: [] },
@@ -1183,6 +1188,7 @@ function createHarness() {
   };
 
   const documentRef = {
+    createElement: createInput,
     hidden: false,
     activeElement: null,
     listeners: {},
@@ -2356,7 +2362,7 @@ test('loadManagedNetworkRuntimeStatus renders compact recovery badge', async () 
 
   assert.deepEqual(calls, [{ method: 'GET', path: '/api/managed-networks/runtime-status' }]);
   assert.equal(elements.managedNetworkRuntimeStatusBtn.hidden, false);
-  assert.equal(elements.managedNetworkRuntimeStatusBtn.textContent, 'Recovered');
+  assert.equal(elements.managedNetworkRuntimeStatusBtn.childNodes[1].textContent, 'Recovered');
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Auto recovery completed successfully/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Triggered Interfaces: tap100i0,vmbr1/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Applied Summary: networks=1/);
@@ -2379,7 +2385,7 @@ test('loadManagedNetworkRuntimeStatus renders partial warning badge', async () =
   await app.loadManagedNetworkRuntimeStatus();
 
   assert.equal(elements.managedNetworkRuntimeStatusBtn.hidden, false);
-  assert.equal(elements.managedNetworkRuntimeStatusBtn.textContent, 'Partial');
+  assert.equal(elements.managedNetworkRuntimeStatusBtn.childNodes[1].textContent, 'Partial');
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Targeted reload completed with runtime apply errors/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Error: ipv6 assignment runtime reconcile: apply failed/);
 });

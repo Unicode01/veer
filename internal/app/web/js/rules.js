@@ -307,17 +307,17 @@
 
     if (app.el.rulesSelectionMeta) {
       app.el.rulesSelectionMeta.hidden = selectedCount === 0;
-      app.el.rulesSelectionMeta.textContent = selectedCount > 0
+      app.setText(app.el.rulesSelectionMeta, selectedCount > 0
         ? app.t('rule.selection.summary', { count: selectedCount })
-        : '';
+        : '');
     }
 
     if (app.el.batchDeleteRulesBtn) {
       app.el.batchDeleteRulesBtn.disabled = selectedCount === 0 || st.batchDeleting;
       app.el.batchDeleteRulesBtn.classList.toggle('is-busy', st.batchDeleting);
-      app.el.batchDeleteRulesBtn.textContent = st.batchDeleting
+      app.setText(app.el.batchDeleteRulesBtn, st.batchDeleting
         ? app.t('common.processing')
-        : app.t('rule.batch.delete');
+        : app.t('rule.batch.delete'));
     }
 
     app.syncRulesSelectionState(pageItems);
@@ -587,7 +587,6 @@
     const list = pageInfo.items;
     const selection = app.getRuleSelection();
 
-    app.clearNode(el.rulesBody);
     app.updateSortIndicators('rulesTable', st);
     app.renderFilterMeta('rules', filteredList.length, st.data.length);
     app.renderRulesToolbar(filteredList, list);
@@ -600,6 +599,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('rules', el.rulesBody, []);
       app.toggleTableVisibility('rulesTable', false);
       app.renderOverview();
       return;
@@ -608,9 +608,9 @@
     app.hideEmptyState(el.noRules);
     app.toggleTableVisibility('rulesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((rule) => {
+    const rows = list.map((rule) => {
       const tr = document.createElement('tr');
+      tr.patchKey = rule.id;
       const pending = app.isRowPending('rule', rule.id);
       const info = app.statusInfo(rule.status, rule.enabled);
       const engine = typeof app.getRuleEngineInfo === 'function'
@@ -690,10 +690,10 @@
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.rulesBody.appendChild(fragment);
+    app.renderRows('rules', el.rulesBody, rows);
 
     app.renderOverview();
   };

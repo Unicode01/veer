@@ -96,10 +96,12 @@
     '.modal.active'
   ]);
 
-  // While a person uses a field, list, menu, popover or dialog, the 5 s
-  // refresh neither starts nor applies a response that is under way
-  // (awaitAutoRefreshResume), so nothing closes or redraws under them.
+  // While a person uses a field, list, menu, popover or dialog, or holds a
+  // button down, the 5 s refresh neither starts nor applies a response that
+  // is under way (awaitAutoRefreshResume), so nothing closes or redraws
+  // under them.
   app.shouldPauseAutoRefresh = function shouldPauseAutoRefresh() {
+    if (typeof app.pointerPressed === 'function' && app.pointerPressed()) return true;
     if (app.patchbay && app.patchbay.activeDrawer()) return true;
     if (app.state.activeDropdown) return true;
     if (app.el.egressNATProtocolMenu && !app.el.egressNATProtocolMenu.hidden) return true;

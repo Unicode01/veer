@@ -1026,20 +1026,19 @@
         segment.apply ? 'is-apply' : '',
         segment.error ? 'is-error' : ''
       ].filter(Boolean).join(' ');
-      const button = app.createNode('button', {
+      return app.createNode('button', {
         className: classes,
         text: segment.text || app.t('common.dash'),
         title: segment.detailTitle || segment.title || segment.text || '',
-        attrs: { type: 'button', 'aria-expanded': 'false' }
+        attrs: { type: 'button', 'aria-expanded': 'false' },
+        on: {
+          click: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            togglePluginLinkPopover(e.currentTarget, row, segment, index);
+          }
+        }
       });
-      if (button && typeof button.addEventListener === 'function') {
-        button.addEventListener('click', (e) => {
-          if (e && typeof e.preventDefault === 'function') e.preventDefault();
-          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-          togglePluginLinkPopover(button, row, segment, index);
-        });
-      }
-      return button;
     };
     const rowNode = (row) => {
       return app.createNode('div', {
@@ -1100,8 +1099,7 @@
       return;
     }
     if (current) {
-      if (current.parentNode && typeof current.parentNode.replaceChild === 'function') current.parentNode.replaceChild(next, current);
-      else if (typeof current.replaceWith === 'function') current.replaceWith(next);
+      app.patchChildren(current, Array.from(next.childNodes));
       return;
     }
     const pageSection = panel.querySelector ? panel.querySelector('.plugin-page-section') : null;
@@ -2344,9 +2342,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   };
   host.button = function (text, onClick, secondary) {
     var btn = host.h('button', { className: secondary ? host.classes.secondaryButton : host.classes.button, text: text, attrs: { type: 'button' } });
-    if (typeof onClick === 'function') btn.addEventListener('click', onClick);
+    if (typeof onClick === 'function') btn.onclick = onClick;
     return btn;
   };
+  // host.patch(parent, nodes): like parent.replaceChildren(...nodes), but in place (dom.js).
+  host.patch = (${app.createDOMPatcher})().patch;
   host.setButtonState = function (button, state) {
     if (!button) return button;
     state = state || {};
@@ -2356,7 +2356,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (busy && button.dataset && !button.dataset.veerBusyWidth && typeof button.getBoundingClientRect === 'function') {
       busyWidth = Math.ceil(Number(button.getBoundingClientRect().width) || 0);
     }
-    if (state.label != null) button.textContent = String(state.label);
+    if (state.label != null && button.textContent !== String(state.label)) button.textContent = String(state.label);
     if (button.dataset) {
       if (busy && !button.dataset.veerBusyWidth && busyWidth > 0) {
         button.dataset.veerBusyWidth = String(busyWidth);
@@ -2859,13 +2859,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     el.appendChild(body);
     if (options.dismissible === false) return el;
     var id = (options.key != null ? String(options.key) : '') + '\\u0000' + body.textContent;
+    el.patchKey = 'notice' + id;
     var close = host.h('button', { className: 'veer-notice-close', attrs: { type: 'button', 'aria-label': noticeCloseLabel(), title: noticeCloseLabel() } });
-    close.addEventListener('click', function () {
+    close.onclick = function (event) {
+      var closed = event.currentTarget.parentNode;
       if (options.remember !== false) closedNotices[id] = true;
-      el.hidden = true;
+      // The same error shown again gets a new notice.
+      else closed.patchKey = 'closed' + id;
+      closed.hidden = true;
       if (typeof options.onClose === 'function') options.onClose();
       scheduleHeight();
-    });
+    };
     el.appendChild(close);
     if (options.remember !== false && closedNotices[id]) el.hidden = true;
     return el;
@@ -3684,14 +3688,20 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const panel = frame.closest && frame.closest('.plugin-page-tab-content');
       const container = panel && panel.querySelector('.plugin-header-actions');
       if (!container) throw pluginRPCFailure('plugin header is unavailable', 409, 'plugin_ui_unavailable');
-      container.replaceChildren(...actions.map((action) => {
-        const button = app.createNode('button', { className: action.primary ? 'primary-button' : 'mini-btn', text: action.label, attrs: { type: 'button' } });
+      app.patchChildren(container, actions.map((action) => {
+        const button = app.createNode('button', {
+          className: action.primary ? 'primary-button' : 'mini-btn',
+          text: action.label,
+          attrs: { type: 'button' },
+          on: {
+            click: () => {
+              if (pluginFrameCanPrompt(frame)) frame.contentWindow.postMessage({ type: 'veer-plugin-header-action', pluginId, epoch: payload.epoch, id: action.id }, '*');
+            }
+          }
+        });
         button.disabled = action.disabled;
         button.hidden = action.hidden;
         if (action.title) button.title = action.title;
-        button.addEventListener('click', () => {
-          if (pluginFrameCanPrompt(frame)) frame.contentWindow.postMessage({ type: 'veer-plugin-header-action', pluginId, epoch: payload.epoch, id: action.id }, '*');
-        });
         return button;
       }));
       return true;
@@ -3903,7 +3913,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const meta = panel.querySelector && panel.querySelector('.plugin-header-meta');
     if (!meta) return;
     const status = pluginStatusInfo(page.plugin);
-    meta.replaceChildren(app.createNode('span', { className: 'badge badge-' + status.badge, text: status.text }), app.createNode('span', { text: page.plugin.version || '—' }), app.createNode('span', { text: page.pluginID }));
+    app.patchChildren(meta, [app.createNode('span', { className: 'badge badge-' + status.badge, text: status.text }), app.createNode('span', { text: page.plugin.version || '—' }), app.createNode('span', { text: page.pluginID })]);
   }
 
   function setPluginPageLoadingState(tabID, loading) {
@@ -4088,18 +4098,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const card = app.createNode('button', {
       className: 'overview-card overview-plugin-widget',
       attrs: { type: 'button', 'data-plugin-widget': item.key, title: app.t('overview.pluginWidgetOpen', { name: item.page.title }) },
-      children
+      children,
+      on: { click: () => app.activateTab(item.page.tabID) }
     });
-    card.addEventListener('click', () => app.activateTab(item.page.tabID));
+    card.patchKey = item.key;
     return card;
   }
 
   function paintPluginDashboardWidgets(items) {
     const container = typeof document.getElementById === 'function' ? document.getElementById('overviewPluginWidgets') : null;
     if (!container) return;
-    app.clearNode(container);
     container.hidden = items.length === 0;
-    items.forEach((item) => container.appendChild(createPluginWidgetCard(item)));
+    app.patchChildren(container, items.map(createPluginWidgetCard));
   }
 
   function pluginWidgetsVisible() {
@@ -4152,7 +4162,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const attach = !!runtime.external_dataplane_attach;
     const attachEngines = pluginRuntimeEngineList(runtime.external_dataplane_engines);
     const registrationOnlyEngines = pluginRuntimeEngineList(runtime.registration_only_engines);
-    app.clearNode(el);
     const titleParts = [app.t('plugins.catalog.meta', {
       dir: catalog.directory || '',
       enabled: enabled ? app.t('common.yes') : app.t('common.no'),
@@ -4160,7 +4169,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     })];
     if (hotReload) titleParts.push(app.t('plugins.catalog.hotReloadDetail', { status: hotReloadInfo.detail }));
     el.title = titleParts.join('; ');
-    el.appendChild(app.createNode('div', {
+    const heading = app.createNode('div', {
       className: 'plugin-meta-heading',
       children: [
         app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.catalog.title') }),
@@ -4169,7 +4178,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           text: enabled ? app.t('plugins.catalog.scanOn') : app.t('plugins.catalog.scanOff')
         })
       ]
-    }));
+    });
     const items = [
       pluginMetaItem(app.t('plugins.catalog.dir'), catalog.directory || app.t('common.dash'), 'mono'),
       pluginMetaItem(app.t('plugins.catalog.scan'), enabled ? app.t('common.yes') : app.t('common.no'), enabled ? 'ok' : 'muted'),
@@ -4192,7 +4201,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         items.push(pluginMetaItem(app.t('plugins.catalog.detectedFingerprint'), hotReload.detected_fingerprint_short_hash, 'warning', hotReload.detected_fingerprint || hotReload.detected_fingerprint_short_hash));
       }
     }
-    el.appendChild(app.createNode('div', { className: 'plugin-meta-items', children: items }));
+    app.patchChildren(el, [heading, app.createNode('div', { className: 'plugin-meta-items', children: items })]);
   }
 
   function pluginMetaItem(label, value, tone, title) {
@@ -4434,22 +4443,20 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       appendPipelineNode(nodes, pluginPipelineChip(app.t('plugins.chain.replyApplyCompact'), 'apply', app.t('plugins.chain.replyApply')));
     }
 
-    app.clearNode(el);
     el.title = detail;
-    el.appendChild(app.createNode('div', {
-      className: 'plugin-meta-heading',
-      children: [
-        app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.chain.title') }),
-        app.createNode('span', {
-          className: 'plugin-meta-badge ' + (chain.length ? 'is-ok' : 'is-muted'),
-          text: chain.length ? app.t('plugins.chain.chained', { count: chain.length }) : app.t('plugins.chain.none')
-        })
-      ]
-    }));
-    el.appendChild(app.createNode('div', {
-      className: 'plugin-pipeline',
-      children: nodes
-    }));
+    app.patchChildren(el, [
+      app.createNode('div', {
+        className: 'plugin-meta-heading',
+        children: [
+          app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.chain.title') }),
+          app.createNode('span', {
+            className: 'plugin-meta-badge ' + (chain.length ? 'is-ok' : 'is-muted'),
+            text: chain.length ? app.t('plugins.chain.chained', { count: chain.length }) : app.t('plugins.chain.none')
+          })
+        ]
+      }),
+      app.createNode('div', { className: 'plugin-pipeline', children: nodes })
+    ]);
   }
 
   app.renderPluginsTable = function renderPluginsTable() {
@@ -4466,7 +4473,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     filteredList = app.sortByState(filteredList, st, pluginSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.pluginsBody);
     app.updateSortIndicators('pluginsTable', st);
     app.renderFilterMeta('plugins', filteredList.length, data.length);
     app.renderPagination('plugins', filteredList.length);
@@ -4478,6 +4484,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         message: data.length > 0 && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('plugins.empty'),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('plugins', el.pluginsBody, []);
       app.toggleTableVisibility('pluginsTable', false);
       return;
     }
@@ -4485,9 +4492,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     app.hideEmptyState(el.noPlugins);
     app.toggleTableVisibility('pluginsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((plugin) => {
+    const rows = list.map((plugin) => {
       const tr = document.createElement('tr');
+      tr.patchKey = String(plugin && plugin.id || '');
       const pluginID = String(plugin && plugin.id || '').trim();
       const pending = pluginID && app.isRowPending && app.isRowPending('plugin', pluginID);
       const info = pluginStatusInfo(plugin);
@@ -4546,10 +4553,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         title: update ? pluginUpdateChoiceTitle(update) : versionText
       }) : app.emptyCellNode('stat-muted'), 'plugin-cell-tight'));
       tr.appendChild(app.createCell(pluginControlsNode(plugin), 'plugin-cell-tight'));
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.pluginsBody.appendChild(fragment);
+    app.renderRows('plugins', el.pluginsBody, rows);
   };
 
   app.loadPlugins = async function loadPlugins(options) {

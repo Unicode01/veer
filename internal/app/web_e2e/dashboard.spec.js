@@ -5,15 +5,13 @@ const vpnShares = require('../../../plugins/vpn_core/ui/share');
 const { contrastIssues, brightDarkSurfaces } = require('./contrast.cjs');
 
 const {
-  pluginPageHTML,
-  netfilterDropper,
-  netfilterCounter,
   pluginCatalog,
   signedInView,
   signedOutView,
-  apiFixtures,
   browserErrors,
   installDashboardFixtures,
+  holdPolling,
+  redrawLikeAPoll,
   openDashboard,
   expectReadableThemes,
   expectNoPageOverflow,
@@ -3733,23 +3731,12 @@ test('in-flight polling waits for an opened floating layer before applying data'
 // The 5 s refresh holds while a person uses a menu, popover, modal or field,
 // and a response already under way waits for them; what a refresh redraws
 // once it runs leaves them open. Polling is stopped and driven by hand.
-async function holdPolling(page) {
-  await page.evaluate(() => window.VeerApp.stopPolling());
-  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
-}
 const pollPaused = (page) => page.evaluate(() => window.VeerApp.runAutoRefresh() === null);
 const pollRuns = (page) => page.evaluate(async () => {
   const refresh = window.VeerApp.runAutoRefresh();
   if (!refresh) return false;
   await refresh;
   return true;
-});
-// What a refresh does once it runs, past the pause: the active page's data
-// and the plugin list (which redraws the plugin tabs).
-const redrawLikeAPoll = (page) => page.evaluate(async () => {
-  const app = window.VeerApp;
-  await app.refreshDashboard({ activeTabOnly: true, activeTab: app.state.activeTab });
-  await app.loadPlugins();
 });
 async function openThemeMenu(page) {
   if (page.viewportSize().width < 860 && await page.locator('#mainSidebar').getAttribute('inert') !== null) await page.locator('#sidebarToggle').click();
@@ -3960,7 +3947,7 @@ test('a sidebar click survives a refresh that ends while the button is down', as
   await expect(count).toHaveText(String(plugins + 1));
   await expect(tabButton('plugin-second')).toHaveText('Second');
   expect(await order()).toEqual([...before.slice(0, before.indexOf('nav-group-runtime')), 'plugin-second', ...before.slice(before.indexOf('nav-group-runtime'))]);
-  expect([...new Set(await writes())].sort()).toEqual(['childList nav-count', 'childList tab plugin-page-tab', 'childList tabs']);
+  expect([...new Set(await writes())].sort()).toEqual(['characterData #text', 'childList tab plugin-page-tab', 'childList tabs']);
 
   // The count changes under the pointer; a new title only changes the label.
   catalog = pluginCatalog;
@@ -3972,7 +3959,7 @@ test('a sidebar click survives a refresh that ends while the button is down', as
   catalog.plugins.find((item) => item.ui && item.ui.page === 'firewall').ui.page_title = 'Packet filter';
   await press('plugin-firewall', '.nav-label', () => redrawLikeAPoll(page));
   await expect(tabButton('plugin-firewall')).toHaveText('Packet filter');
-  expect(await writes()).toEqual(['childList nav-label']);
+  expect(await writes()).toEqual(['characterData #text']);
   expect(await order()).toEqual(before);
 });
 

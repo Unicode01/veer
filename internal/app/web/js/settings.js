@@ -89,6 +89,7 @@
   }
 
   async function load(part) {
+    const before = JSON.stringify([st[part], st.errors[part]]);
     try {
       st[part] = await call('GET', part);
       delete st.errors[part];
@@ -96,7 +97,8 @@
       if (error.message === 'unauthorized') return;
       st.errors[part] = failure(error);
     }
-    render();
+    // While a restore waits this is read every 5 s: no news, no new buttons.
+    if (JSON.stringify([st[part], st.errors[part]]) !== before) render();
   }
 
   // The page changes only when someone does something here, so the 5 s

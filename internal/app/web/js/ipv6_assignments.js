@@ -682,7 +682,6 @@
     filteredList = app.sortByState(filteredList, st, app.getIPv6AssignmentSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.ipv6AssignmentsBody);
     app.updateSortIndicators('ipv6AssignmentsTable', st);
     app.renderFilterMeta('ipv6Assignments', filteredList.length, st.data.length);
     app.renderPagination('ipv6Assignments', filteredList.length);
@@ -694,6 +693,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('ipv6Assignments', el.ipv6AssignmentsBody, []);
       app.toggleTableVisibility('ipv6AssignmentsTable', false);
       return;
     }
@@ -701,9 +701,9 @@
     app.hideEmptyState(el.noIPv6Assignments);
     app.toggleTableVisibility('ipv6AssignmentsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('ipv6-assignment', item.id);
       const toggleText = pending ? app.t('common.processing') : app.t(item.enabled === false ? 'common.enable' : 'common.disable');
       tr.className = pending ? 'row-pending' : '';
@@ -738,10 +738,10 @@
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.ipv6AssignmentsBody.appendChild(fragment);
+    app.renderRows('ipv6Assignments', el.ipv6AssignmentsBody, rows);
   };
 
   app.loadIPv6Assignments = async function loadIPv6Assignments() {
