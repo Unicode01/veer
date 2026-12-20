@@ -2237,7 +2237,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await rules.getByLabel(text('域名（每行一个）', 'Domains (one per line)')).fill('corp.example\n=git.corp.example\n');
   await rules.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', category: '', interval_hours: 24, interface: '', enabled: true, upstream: 'office' }, enabled: true } });
+  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', domains: ['corp.example', '=git.corp.example'], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true, upstream: 'office' }, enabled: true } });
   await expect(rules.locator('tbody tr')).toHaveCount(2);
   await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
 

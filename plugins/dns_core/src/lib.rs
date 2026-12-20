@@ -24,7 +24,7 @@ mod rules;
 mod server;
 mod wire;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,11 +34,12 @@ use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::service::ServiceThread;
 use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value};
 
-use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, RuleRecord, Settings};
+use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, Proxy, RuleRecord, Settings};
 use exits::Exits;
-use lists::Finished;
+use formats::Reader;
+use lists::{hex_decode, Finished};
 use rules::{Action, ListTable, RuleSet, Rules, Table};
-use server::{Control, ListenStatus};
+use server::{Control, ListenStatus, LookupExit};
 
 const RECORD_KEY: &str = "default";
 /// Addresses changed on a listen interface: bring the listeners in step.
@@ -49,6 +50,9 @@ const RETRY_TIMER: &str = "dns_core_retry";
 const RESTART_TIMER: &str = "dns_core_restart";
 /// The next list check is due; while a download runs, its watchdog.
 const LISTS_TIMER: &str = "dns_core_lists";
+/// A file some rule set reads is being replaced: see whether it has been.
+const FILES_TIMER: &str = "dns_core_files";
+const ALL_TIMERS: [&str; 6] = [ADDRESS_TIMER, RETRY_TIMER, RESTART_TIMER, LISTS_TIMER, FILES_TIMER, lists::STEP_TIMER];
 const ADDRESS_DELAY_MS: u64 = 250;
 const RETRY_FIRST_MS: u64 = 2_000;
 const RETRY_LAST_MS: u64 = 60_000;
@@ -56,6 +60,11 @@ const RESTART_DELAY_MS: u64 = 1_000;
 const RESTART_SLOW_MS: u64 = 30_000;
 /// A download whose step has not reported back in this long is given up.
 const LIST_WATCHDOG_MS: u64 = 60_000;
+/// An accepted upload is in place moments later; it is looked for this often.
+const FILE_DELAY_MS: u64 = 300;
+const FILE_LOOKS: u32 = 100;
+/// The start of an uploaded file that `file_verify` looks at.
+const FILE_HEAD: u64 = 512;
 /// The host's longest timer.
 const TIMER_MAX_MS: u64 = 86_400_000;
 /// vpn_core's maps for the addresses of groups marked `through_exit`
@@ -64,6 +73,17 @@ const EXITS_FEATURE: &str = "ebpf.map_share.v1";
 const EXITS_OWNER: &str = "vpn_core";
 const EXITS_OBJECT: &str = "vpn_steer";
 const EXITS_MAPS: [&str; 2] = ["steer_proxy_v4", "steer_proxy_v6"];
+/// The records of vpn_core's applied exits: key, interface and remark.
+const EXIT_PLANS: &str = "egress_target_plans";
+/// Asked for the names of lists fetched through a VPN exit: the servers of
+/// the LAN may not be reachable there, or answer for the country they are in.
+const EXIT_RESOLVERS: [&str; 2] = ["1.1.1.1:53", "8.8.8.8:53"];
+/// The host takes a proxy in `net.http.request`.
+const PROXY_FEATURE: &str = "control.http_proxy.v1";
+/// The most servers one request may name.
+const MAX_RESOLVERS: usize = 4;
+/// The most interfaces the page is offered.
+const MAX_CHOICES: usize = 128;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(7);
 
@@ -81,6 +101,9 @@ struct Job {
     url_hash: String,
     /// When its last step reported back.
     progress_ms: u64,
+    /// What was read by then, and of how much (0: not known).
+    bytes: u64,
+    total: u64,
 }
 
 /// The exit addresses as the page shows them.
@@ -109,9 +132,15 @@ pub struct DnsCore {
     jobs_started: u64,
     /// Rule sets whose lists `refresh_lists` asked for.
     forced: Vec<String>,
-    /// Lists checked since this instance started: one that never succeeded
-    /// is checked once at start, then on its retry schedule.
-    tried: HashSet<String>,
+    /// Lists checked since this instance started, with the
+    /// [`Subscription::attempt`]: one that never succeeded is checked once
+    /// at start, then on its retry schedule.
+    tried: HashMap<String, u64>,
+    /// Lists that are due and wait for the one under way.
+    waiting: Vec<String>,
+    /// Uploads accepted for files in use: name, and SHA-256 to wait for.
+    uploads: BTreeMap<String, String>,
+    upload_looks: u32,
     /// On the `lists` instance: the download it runs.
     fetcher: lists::Fetcher,
 }
@@ -143,7 +172,10 @@ impl Plugin for DnsCore {
             job: None,
             jobs_started: 0,
             forced: Vec::new(),
-            tried: HashSet::new(),
+            tried: HashMap::new(),
+            waiting: Vec::new(),
+            uploads: BTreeMap::new(),
+            upload_looks: 0,
             fetcher: lists::Fetcher::default(),
         })
     }
@@ -171,7 +203,7 @@ impl Plugin for DnsCore {
                 Ok(Outcome::Done)
             }
             "onDeactivate" => {
-                for timer in [ADDRESS_TIMER, RETRY_TIMER, RESTART_TIMER, LISTS_TIMER, lists::STEP_TIMER] {
+                for timer in ALL_TIMERS {
                     host.timer_clear(timer)?;
                 }
                 self.service = None;
@@ -179,6 +211,8 @@ impl Plugin for DnsCore {
                 self.lists.clear();
                 self.job = None;
                 self.forced.clear();
+                self.waiting.clear();
+                self.uploads.clear();
                 // A LAN that hands out this server's addresses learns at once
                 // that nobody answers there any more. Settings that cannot be
                 // read still leave a disabled status behind.
@@ -200,6 +234,10 @@ impl Plugin for DnsCore {
                     RETRY_TIMER | RESTART_TIMER => {}
                     LISTS_TIMER => {
                         self.lists_due(host)?;
+                        return Ok(Outcome::Done);
+                    }
+                    FILES_TIMER => {
+                        self.look_for_uploads(host)?;
                         return Ok(Outcome::Done);
                     }
                     lists::STEP_TIMER => {
@@ -230,6 +268,8 @@ impl Plugin for DnsCore {
                 match id.as_str() {
                     "status" => self.status(host),
                     "lookup" => self.lookup(&payload),
+                    "interfaces" => interfaces(host),
+                    "file_verify" => self.file_verify(host, &payload),
                     "flush_cache" => {
                         if let Some(service) = &self.service {
                             service.request(CONTROL_TIMEOUT, Control::Flush)?;
@@ -270,7 +310,7 @@ fn group_json(group: &Group) -> Value {
     })
 }
 
-/// A subscribed list of an enabled rule set, with its `list_state`.
+/// The list of an enabled rule set, with its `list_state`.
 struct Subscription {
     key: String,
     url: String,
@@ -278,7 +318,46 @@ struct Subscription {
     url_hash: String,
     interval_hours: u64,
     interface: String,
+    proxy: Option<Proxy>,
     state: Value,
+    /// The uploaded file it is read from instead of `url`, and its SHA-256
+    /// now (empty: there is no such file).
+    file: Option<(String, String)>,
+}
+
+impl Subscription {
+    /// What a check depends on besides the address: after a failure, one
+    /// that would go differently does not wait for the retry.
+    fn attempt(&self) -> u64 {
+        let how = match &self.file {
+            Some((_, sha256)) => format!("{}\n{sha256}", self.url_hash),
+            None => {
+                let proxy = self.proxy.as_ref().map(|proxy| (&proxy.url, &proxy.username, &proxy.password));
+                format!("{}\n{proxy:?}", self.interface)
+            }
+        };
+        lists::fnv64(how.as_bytes())
+    }
+
+    /// The stored table is what reading the file now would give.
+    fn file_is_stored(&self, sha256: &str) -> bool {
+        number(&self.state, "revision") > 0 && js::text(g(&self.state, "etag")) == sha256 && number(&self.state, "reader") == lists::READER
+    }
+}
+
+/// The SHA-256 of every uploaded list, by name; not asked for while no rule
+/// set reads one.
+fn uploaded_files(host: &Host, records: &[RuleRecord]) -> BTreeMap<String, String> {
+    if !records.iter().any(|record| record.enabled && !record.file.is_empty()) {
+        return BTreeMap::new();
+    }
+    match host.call("files.list", json!([{"area": lists::AREA}])) {
+        Ok(files) => js::array(&files).iter().map(|file| (js::text(g(file, "name")), js::text(g(file, "sha256")))).collect(),
+        Err(err) => {
+            host.warn(&format!("the uploaded lists could not be listed: {err}"));
+            BTreeMap::new()
+        }
+    }
 }
 
 fn number(value: &Value, name: &str) -> u64 {
@@ -289,10 +368,10 @@ fn list_states(host: &Host) -> Result<BTreeMap<String, Value>> {
     Ok(host.resources_list("list_state")?.iter().filter(|record| !record.is_null()).map(|record| (js::text(g(record, "key")), g(record, "data").clone())).collect())
 }
 
-fn subscriptions(records: &[RuleRecord], states: &BTreeMap<String, Value>) -> Vec<Subscription> {
+fn subscriptions(records: &[RuleRecord], states: &BTreeMap<String, Value>, files: &BTreeMap<String, String>) -> Vec<Subscription> {
     records
         .iter()
-        .filter(|record| record.enabled && !record.url.is_empty())
+        .filter(|record| record.enabled && record.has_list())
         .map(|record| Subscription {
             key: record.key.clone(),
             url: record.url.clone(),
@@ -300,7 +379,9 @@ fn subscriptions(records: &[RuleRecord], states: &BTreeMap<String, Value>) -> Ve
             url_hash: record.url_hash(),
             interval_hours: record.interval_hours,
             interface: record.interface.clone(),
+            proxy: record.proxy.clone(),
             state: states.get(&record.key).cloned().unwrap_or(Value::Null),
+            file: (!record.file.is_empty()).then(|| (record.file.clone(), files.get(&record.file).cloned().unwrap_or_default())),
         })
         .collect()
 }
@@ -331,7 +412,8 @@ fn compile_rules(records: &[RuleRecord], groups: &[Group], lists: &BTreeMap<Stri
                 Some(index) => group = index,
             }
         }
-        let list = (!record.url.is_empty())
+        let list = record
+            .has_list()
             .then(|| lists.get(&record.key).filter(|loaded| loaded.url_hash == record.url_hash()).map(|loaded| loaded.table.clone()))
             .flatten();
         sets.push(RuleSet { key: record.key.clone(), action: record.action, group, inline: Table::from_unsorted(record.domains.clone()), list });
@@ -339,16 +421,10 @@ fn compile_rules(records: &[RuleRecord], groups: &[Group], lists: &BTreeMap<Stri
     Rules::new(sets)
 }
 
-/// The interface a list is fetched over when its rule set names none: the
-/// default group's, or the one holding the local address the kernel picks
-/// for the default group's first server (1.1.1.1 without one). The probe
-/// is a UDP connect, which sends nothing.
-fn pick_interface(host: &Host, groups: &[Group]) -> std::result::Result<String, String> {
-    let default = &groups[0].upstream;
-    if !default.interface.is_empty() {
-        return Ok(default.interface.clone());
-    }
-    let target = default.servers.first().copied().unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)));
+/// The interface that leads to `target`: the one holding the local address
+/// the kernel picks for it, or `lo` when `target` is this host itself. The
+/// probe is a UDP connect, which sends nothing.
+fn interface_to(host: &Host, target: SocketAddr) -> std::result::Result<String, String> {
     let unspecified: IpAddr = if target.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
     let local = UdpSocket::bind((unspecified, 0))
         .and_then(|socket| {
@@ -357,6 +433,9 @@ fn pick_interface(host: &Host, groups: &[Group]) -> std::result::Result<String, 
         })
         .map_err(|err| format!("no route to {target} to pick a download interface: {err}"))?
         .ip();
+    if local == target.ip() || target.ip().is_loopback() {
+        return Ok("lo".to_string());
+    }
     let links = host.call("net.link.list", json!([])).map_err(|err| err.to_string())?;
     for link in js::array(&links) {
         let holds = js::array(g(&link, "addresses")).iter().any(|address| js::text(address).split('/').next().and_then(|ip| ip.parse::<IpAddr>().ok()) == Some(local));
@@ -365,6 +444,76 @@ fn pick_interface(host: &Host, groups: &[Group]) -> std::result::Result<String, 
         }
     }
     Err(format!("no interface holds {local}, the address used to reach {target}"))
+}
+
+/// The interface a list is fetched over: what its rule set names, else the
+/// default group's, else the one that leads to the default group's first
+/// server (1.1.1.1 without one). A proxy with an address is reached over the
+/// interface that leads to it, and one on this host always over `lo`.
+fn pick_interface(host: &Host, subscription: &Subscription, groups: &[Group]) -> std::result::Result<String, String> {
+    let named = &subscription.interface;
+    if let Some(proxy) = subscription.proxy.as_ref().and_then(Proxy::address) {
+        let found = interface_to(host, proxy);
+        return if named.is_empty() || found.as_deref() == Ok("lo") { found } else { Ok(named.clone()) };
+    }
+    let default = &groups[0].upstream;
+    if !named.is_empty() {
+        return Ok(named.clone());
+    }
+    if !default.interface.is_empty() {
+        return Ok(default.interface.clone());
+    }
+    interface_to(host, default.servers.first().copied().unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53))))
+}
+
+/// The DNS servers asked over `interface`: those of the groups bound to it,
+/// then public ones when it is a VPN exit, then the default group's.
+fn list_resolvers(groups: &[Group], interface: &str, exit: bool) -> Vec<String> {
+    let bound = groups.iter().filter(|group| group.upstream.interface == interface).flat_map(|group| &group.upstream.servers).map(SocketAddr::to_string);
+    let public = EXIT_RESOLVERS.iter().filter(|_| exit).map(|server| server.to_string());
+    let default = groups[0].upstream.servers.iter().map(SocketAddr::to_string);
+    let mut servers: Vec<String> = Vec::new();
+    for server in bound.chain(public).chain(default) {
+        if servers.len() < MAX_RESOLVERS && !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    servers
+}
+
+/// vpn_core's applied exits: the interface of each, and its name. None
+/// without vpn_core.
+fn vpn_exits(host: &Host) -> BTreeMap<String, String> {
+    let plans = host.call("plugins.resources.list", json!([EXITS_OWNER, EXIT_PLANS])).unwrap_or(Value::Null);
+    js::array(&plans)
+        .iter()
+        .filter(|plan| !js::is_false(g(plan, "enabled")))
+        .map(|plan| (js::text(g(g(plan, "data"), "out_interface")), js::text(g(plan, "key"))))
+        .filter(|(interface, _)| !interface.is_empty())
+        .collect()
+}
+
+/// The interfaces the page offers for upstream groups and downloads: those
+/// with an address, VPN exits last. Any other name may still be typed.
+fn interfaces(host: &Host) -> Result<Outcome> {
+    let exits = vpn_exits(host);
+    let mut choices: Vec<Value> = Vec::new();
+    for link in js::array(&host.call("net.link.list", json!([]))?) {
+        let name = js::text(g(&link, "name"));
+        let mut addresses: Vec<String> = js::array(g(&link, "addresses")).iter().map(|address| js::text(address).split('/').next().unwrap_or("").to_string()).collect();
+        addresses.retain(|address| !address.is_empty() && !address.to_ascii_lowercase().starts_with("fe80:"));
+        if name != "lo" && !addresses.is_empty() {
+            choices.push(json!({"name": name, "up": js::is_true(g(&link, "up")), "addresses": addresses, "exit": exits.get(&name)}));
+        }
+    }
+    choices.sort_by_key(|choice| (!g(choice, "exit").is_null(), !js::is_true(g(choice, "up")), js::text(g(choice, "name"))));
+    choices.truncate(MAX_CHOICES);
+    Ok(Outcome::Value(json!({"interfaces": choices})))
+}
+
+fn host_has(host: &Host, wanted: &str) -> bool {
+    let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
+    js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(wanted))
 }
 
 impl DnsCore {
@@ -405,8 +554,10 @@ impl DnsCore {
             self.lists.clear();
             self.forced.clear();
             self.tried.clear();
+            self.waiting.clear();
+            self.uploads.clear();
             self.job = None;
-            for timer in [ADDRESS_TIMER, RETRY_TIMER, RESTART_TIMER, LISTS_TIMER, lists::STEP_TIMER] {
+            for timer in ALL_TIMERS {
                 host.timer_clear(timer)?;
             }
             return set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true);
@@ -503,9 +654,10 @@ impl DnsCore {
             "port": settings.port,
         });
         set_record_if_changed(host, "status", RECORD_KEY, &status, true)?;
+        let subscriptions = subscriptions(&records, &list_states(host)?, &uploaded_files(host, &records));
+        self.note_waiting(&subscriptions);
         if self.job.is_none() {
-            let states = list_states(host)?;
-            self.arm_lists_timer(host, &subscriptions(&records, &states))?;
+            self.arm_lists_timer(host, &subscriptions)?;
         }
         Ok(())
     }
@@ -519,8 +671,7 @@ impl DnsCore {
         let open = |map: &str| host.ebpf_map_open_shared(EXITS_OWNER, EXITS_OBJECT, map);
         let (mut state, mut error, mut tables) = ("off", String::new(), None);
         if self.through_exit {
-            let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
-            if !js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(EXITS_FEATURE)) {
+            if !host_has(host, EXITS_FEATURE) {
                 state = "unsupported";
             } else {
                 match open(EXITS_MAPS[0]).and_then(|v4| Ok((v4, open(EXITS_MAPS[1])?))) {
@@ -550,13 +701,13 @@ impl DnsCore {
     fn sync_lists(&mut self, host: &Host, records: &[RuleRecord], problems: &mut Vec<String>) -> Result<()> {
         let states = list_states(host)?;
         for key in states.keys() {
-            if !records.iter().any(|record| record.key == *key && !record.url.is_empty()) {
+            if !records.iter().any(|record| record.key == *key && record.has_list()) {
                 host.resources_delete("list_state", key)?;
                 host.call("blob.delete", json!([{"key": lists::blob_key(key)}]))?;
             }
         }
         self.lists.retain(|key, loaded| records.iter().any(|record| record.key == *key && record.enabled && record.url_hash() == loaded.url_hash));
-        for record in records.iter().filter(|record| !record.url.is_empty()) {
+        for record in records.iter().filter(|record| record.has_list()) {
             let hash = record.url_hash();
             let state = states.get(&record.key);
             if state.is_none_or(|state| js::text(g(state, "url_hash")) != hash) {
@@ -590,17 +741,25 @@ impl DnsCore {
 
     /// When a list is next checked. One that never succeeded is checked at
     /// once the first time after start; after a failure its retry time
-    /// holds; otherwise its interval after the last check.
+    /// holds, unless it is fetched another way now; otherwise its interval
+    /// after the last check. An uploaded file is read once, and again when
+    /// it was replaced.
     fn due_ms(&self, subscription: &Subscription, now: u64) -> u64 {
         let state = &subscription.state;
         if self.forced.contains(&subscription.key) {
             return now;
         }
-        if number(state, "revision") == 0 && !self.tried.contains(&subscription.key) {
+        let tried = self.tried.get(&subscription.key).copied();
+        if let Some((_, sha256)) = &subscription.file {
+            let done = subscription.file_is_stored(sha256) || tried == Some(subscription.attempt());
+            return if done { u64::MAX } else { now };
+        }
+        if number(state, "revision") == 0 && tried.is_none() {
             return now;
         }
         if number(state, "failures") > 0 {
-            return number(state, "next_at");
+            let another_way = tried.is_some_and(|tried| tried != subscription.attempt());
+            return if another_way { now } else { number(state, "next_at") };
         }
         match number(state, "checked_at") {
             0 => now,
@@ -608,10 +767,18 @@ impl DnsCore {
         }
     }
 
+    /// Keeps which lists wait for their turn, for the page.
+    fn note_waiting(&mut self, subscriptions: &[Subscription]) {
+        let now = now_ms();
+        let running = self.job.as_ref().map_or("", |job| job.key.as_str());
+        let due = subscriptions.iter().filter(|subscription| subscription.key != running && self.due_ms(subscription, now) <= now);
+        self.waiting = due.map(|subscription| subscription.key.clone()).collect();
+    }
+
     /// Arms the timer for the next list check, or clears it without one.
     fn arm_lists_timer(&mut self, host: &Host, subscriptions: &[Subscription]) -> Result<()> {
         let now = now_ms();
-        match subscriptions.iter().map(|subscription| self.due_ms(subscription, now)).min() {
+        match subscriptions.iter().map(|subscription| self.due_ms(subscription, now)).min().filter(|due| *due != u64::MAX) {
             Some(due) => host.timer_set_timeout(LISTS_TIMER, due.saturating_sub(now).clamp(lists::TIMER_MIN_MS, TIMER_MAX_MS), &json!({})),
             None => host.timer_clear(LISTS_TIMER),
         }
@@ -635,8 +802,7 @@ impl DnsCore {
             return Ok(());
         }
         let records = rules_from_records(&host.resources_list("rules")?)?;
-        let states = list_states(host)?;
-        let subscriptions = subscriptions(&records, &states);
+        let subscriptions = subscriptions(&records, &list_states(host)?, &uploaded_files(host, &records));
         self.forced.retain(|key| subscriptions.iter().any(|subscription| subscription.key == *key));
         let next = match self.forced.first() {
             Some(key) => subscriptions.iter().find(|subscription| subscription.key == *key),
@@ -648,38 +814,58 @@ impl DnsCore {
                 .map(|(_, subscription)| subscription),
         };
         match next {
-            Some(subscription) => self.start_list(host, subscription),
+            Some(subscription) => {
+                self.start_list(host, subscription)?;
+                if self.job.is_some() {
+                    self.note_waiting(&subscriptions);
+                }
+                Ok(())
+            }
             None => self.arm_lists_timer(host, &subscriptions),
         }
     }
 
     /// Hands the download of one list to the `lists` instance.
     fn start_list(&mut self, host: &Host, subscription: &Subscription) -> Result<()> {
-        let groups = groups_from_records(&host.resources_list("upstreams")?)?;
-        let interface = match subscription.interface.as_str() {
-            "" => pick_interface(host, &groups),
-            name => Ok(name.to_string()),
-        };
-        let interface = match interface {
-            Ok(interface) => interface,
-            Err(err) => return self.list_finished(host, &subscription.key, &subscription.url_hash, Finished::Failed(err)),
-        };
-        // Ask "has it changed?" only when the table it would keep is here.
-        let revision = number(&subscription.state, "revision");
-        let have = revision > 0 && number(&subscription.state, "reader") == lists::READER && self.lists.get(&subscription.key).is_some_and(|loaded| loaded.revision == revision);
-        let known = |name: &str| if have { js::text(g(&subscription.state, name)) } else { String::new() };
+        self.tried.insert(subscription.key.clone(), subscription.attempt());
         self.jobs_started += 1;
         let id = format!("{}-{}", now_ms(), self.jobs_started);
-        let payload = json!({
-            "job": id, "start": true, "key": subscription.key, "url": subscription.url, "category": subscription.category, "interface": interface,
-            "resolver": groups[0].upstream.servers.first().map(|server| server.to_string()).unwrap_or_default(),
-            "etag": known("etag"), "last_modified": known("last_modified"),
-        });
+        let mut payload = json!({"job": id, "start": true, "key": subscription.key, "category": subscription.category});
+        if let Some((file, _)) = &subscription.file {
+            payload["file"] = json!(file);
+        } else if let Err(err) = self.route(host, subscription, &mut payload) {
+            return self.list_finished(host, &subscription.key, &subscription.url_hash, Finished::Failed(err));
+        }
         if let Err(err) = host.call("worker.dispatch", json!([lists::WORKER, lists::STEP_HANDLER, payload])) {
             return self.list_finished(host, &subscription.key, &subscription.url_hash, Finished::Failed(format!("the download could not be started: {err}")));
         }
-        self.job = Some(Job { id, key: subscription.key.clone(), url_hash: subscription.url_hash.clone(), progress_ms: now_ms() });
+        self.job = Some(Job { id, key: subscription.key.clone(), url_hash: subscription.url_hash.clone(), progress_ms: now_ms(), bytes: 0, total: 0 });
         host.timer_set_timeout(LISTS_TIMER, LIST_WATCHDOG_MS, &json!({}))
+    }
+
+    /// Where a subscription is fetched from, and which way.
+    fn route(&self, host: &Host, subscription: &Subscription, payload: &mut Value) -> std::result::Result<(), String> {
+        let groups = host.resources_list("upstreams").and_then(|records| groups_from_records(&records)).map_err(|err| err.to_string())?;
+        if let Some(proxy) = &subscription.proxy {
+            // An older host would take no notice of the field and fetch the
+            // list without the proxy.
+            if !host_has(host, PROXY_FEATURE) {
+                return Err("this version of Veer cannot fetch lists through a proxy".to_string());
+            }
+            payload["proxy"] = json!({"url": proxy.dial_url(), "username": proxy.username, "password": proxy.password});
+        }
+        let interface = pick_interface(host, subscription, &groups)?;
+        payload["resolvers"] = json!(list_resolvers(&groups, &interface, vpn_exits(host).contains_key(&interface)));
+        payload["interface"] = json!(interface);
+        payload["url"] = json!(subscription.url);
+        // Ask "has it changed?" only when the table it would keep is here.
+        let revision = number(&subscription.state, "revision");
+        if revision > 0 && number(&subscription.state, "reader") == lists::READER && self.lists.get(&subscription.key).is_some_and(|loaded| loaded.revision == revision) {
+            for name in ["etag", "last_modified"] {
+                payload[name] = g(&subscription.state, name).clone();
+            }
+        }
+        Ok(())
     }
 
     /// A step of the download reported back: the next one is dispatched,
@@ -691,6 +877,7 @@ impl DnsCore {
         let (id, key, url_hash) = (job.id.clone(), job.key.clone(), job.url_hash.clone());
         if !js::is_true(g(report, "done")) {
             job.progress_ms = now_ms();
+            (job.bytes, job.total) = (number(report, "bytes"), number(report, "total"));
             if let Err(err) = host.call("worker.dispatch", json!([lists::WORKER, lists::STEP_HANDLER, {"job": id}])) {
                 self.job = None;
                 return self.list_finished(host, &key, &url_hash, Finished::Failed(format!("the download could not go on: {err}")));
@@ -704,18 +891,17 @@ impl DnsCore {
     /// Records how a check ended in `list_state`, then applies: a new table
     /// is read into the service and the next check is timed.
     fn list_finished(&mut self, host: &Host, key: &str, url_hash: &str, finished: Finished) -> Result<()> {
-        self.tried.insert(key.to_string());
         self.forced.retain(|forced| forced != key);
         let mut state = host.resources_data("list_state", key)?;
         // The address changed while the list was fetched: that one is
         // fetched anew.
         if js::text(g(&state, "url_hash")) == url_hash {
             let now = now_ms();
-            let interval_hours = rules_from_records(&host.resources_list("rules")?)
-                .ok()
-                .and_then(|records| records.into_iter().find(|record| record.key == key))
-                .map_or(24, |record| record.interval_hours);
-            let next_ok = now.saturating_add(interval_hours.saturating_mul(3_600_000));
+            let record = rules_from_records(&host.resources_list("rules")?).ok().and_then(|records| records.into_iter().find(|record| record.key == key));
+            // An uploaded file is not checked again on its own.
+            let file = record.as_ref().is_some_and(|record| !record.file.is_empty());
+            let after = |wait: u64| if file { 0 } else { now.saturating_add(wait) };
+            let next_ok = after(record.map_or(24, |record| record.interval_hours).saturating_mul(3_600_000));
             state["checked_at"] = json!(now);
             match finished {
                 Finished::Unchanged => {
@@ -745,7 +931,7 @@ impl DnsCore {
                     state["state"] = json!("error");
                     state["failures"] = json!(failures);
                     state["error"] = json!(error);
-                    state["next_at"] = json!(now.saturating_add(lists::retry_delay_ms(failures)));
+                    state["next_at"] = json!(after(lists::retry_delay_ms(failures)));
                 }
             }
             set_record_if_changed(host, "list_state", key, &state, true)?;
@@ -766,13 +952,14 @@ impl DnsCore {
         }
         let records = rules_from_records(&host.resources_list("rules")?)?;
         let wanted = js::text(g(payload, "key"));
-        let keys: Vec<String> =
-            records.iter().filter(|record| record.enabled && !record.url.is_empty() && (wanted.is_empty() || record.key == wanted)).map(|record| record.key.clone()).collect();
+        // Without a key, the subscriptions: an uploaded file has no news.
+        let asked = |record: &RuleRecord| if wanted.is_empty() { !record.url.is_empty() } else { record.key == wanted && record.has_list() };
+        let keys: Vec<String> = records.iter().filter(|record| record.enabled && asked(record)).map(|record| record.key.clone()).collect();
         if !wanted.is_empty() && keys.is_empty() {
-            if records.iter().any(|record| record.key == wanted && !record.enabled && !record.url.is_empty()) {
+            if records.iter().any(|record| !record.enabled && asked(record)) {
                 bail!("rule set {wanted} is disabled");
             }
-            bail!("rule set {wanted} has no subscription");
+            bail!("rule set {wanted} has no list to update");
         }
         for key in keys {
             if !self.forced.contains(&key) && self.job.as_ref().is_none_or(|job| job.key != key) {
@@ -781,6 +968,63 @@ impl DnsCore {
         }
         if self.job.is_none() {
             host.timer_set_timeout(LISTS_TIMER, lists::TIMER_MIN_MS, &json!({}))?;
+        }
+        Ok(())
+    }
+
+    /// The host asks before an upload takes the place of a file, and before
+    /// a file is deleted. Only the start of an upload is looked at here: the
+    /// import reads the rest and reports in the rule set's list state.
+    fn file_verify(&mut self, host: &Host, payload: &Value) -> Result<Outcome> {
+        let refuse = |error: String| Ok(Outcome::Value(json!({"accept": false, "error": error})));
+        let name = js::text(g(payload, "name"));
+        let readers: Vec<String> = host
+            .resources_list("rules")?
+            .iter()
+            .filter(|record| js::text(g(g(record, "data"), "file")) == name)
+            .map(|record| js::text(js::or(g(g(record, "data"), "name"), g(record, "key"))))
+            .collect();
+        if js::text(g(payload, "op")) == "delete" {
+            if !readers.is_empty() {
+                return refuse(format!("in use by rule set {}", readers.join(", ")));
+            }
+            return Ok(Outcome::Value(json!({"accept": true})));
+        }
+        let head = host.call("files.read", json!([{"upload": g(payload, "upload"), "offset": 0, "max_bytes": FILE_HEAD}]))?;
+        let Some(head) = hex_decode(g(&head, "payload_hex").as_str().unwrap_or("")) else {
+            bail!("the upload could not be read");
+        };
+        if let Err(error) = Reader::check_start(&head, number(payload, "bytes")) {
+            return refuse(error);
+        }
+        if !readers.is_empty() {
+            // The file is replaced after this answer, and nothing says when.
+            self.uploads.insert(name, js::text(g(payload, "sha256")));
+            self.upload_looks = 0;
+            host.timer_set_timeout(FILES_TIMER, FILE_DELAY_MS, &json!({}))?;
+        }
+        Ok(Outcome::Value(json!({"accept": true})))
+    }
+
+    /// Reads a replaced file anew once it is in place.
+    fn look_for_uploads(&mut self, host: &Host) -> Result<()> {
+        let before = self.uploads.len();
+        for file in js::array(&host.call("files.list", json!([{"area": lists::AREA}]))?) {
+            let name = js::text(g(&file, "name"));
+            if self.uploads.get(&name).is_some_and(|sha256| *sha256 == js::text(g(&file, "sha256"))) {
+                self.uploads.remove(&name);
+            }
+        }
+        let arrived = self.uploads.len() < before;
+        self.upload_looks += 1;
+        if self.upload_looks >= FILE_LOOKS {
+            self.uploads.clear();
+        }
+        if !self.uploads.is_empty() {
+            host.timer_set_timeout(FILES_TIMER, FILE_DELAY_MS, &json!({}))?;
+        }
+        if arrived {
+            self.apply(host)?;
         }
         Ok(())
     }
@@ -808,7 +1052,31 @@ impl DnsCore {
         // access to `list_state` of its own.
         let lists: veer_plugin::Map<String, Value> = list_states(host)?.into_iter().collect();
         let exits = json!({"state": self.exits.state, "error": self.exits.error});
-        Ok(Outcome::Value(json!({"status": host.resources_data("status", RECORD_KEY)?, "stats": stats, "lists": lists, "exits": exits})))
+        // The list being read now and those that wait, by rule set.
+        let mut updating: veer_plugin::Map<String, Value> = self.waiting.iter().chain(&self.forced).map(|key| (key.clone(), json!({"state": "waiting"}))).collect();
+        if let Some(job) = &self.job {
+            updating.insert(job.key.clone(), json!({"state": "running", "bytes": job.bytes, "total": job.total}));
+        }
+        Ok(Outcome::Value(json!({"status": host.resources_data("status", RECORD_KEY)?, "stats": stats, "lists": lists, "updating": updating, "exits": exits})))
+    }
+
+    /// What became of the addresses of a name that belongs behind a VPN
+    /// exit: all `kept` in vpn_core's table, some of them (`partly`), or the
+    /// state of the table that explains why none is.
+    fn exit_json(&self, exit: &LookupExit) -> Value {
+        let state = match (exit.addresses, exit.held) {
+            (0, _) => "no_address",
+            (all, held) if held == all => "kept",
+            (_, 0) if self.exits.state != "active" => self.exits.state,
+            (_, 0) => "failed",
+            _ => "partly",
+        };
+        let error = match state {
+            "kept" | "no_address" | "waiting" => "",
+            _ if exit.error.is_empty() => &self.exits.error,
+            _ => &exit.error,
+        };
+        json!({"state": state, "addresses": exit.addresses, "kept": exit.held, "error": error})
     }
 
     fn lookup(&self, payload: &Value) -> Result<Outcome> {
@@ -840,6 +1108,7 @@ impl DnsCore {
             "server": found.server.map(|server| server.to_string()),
             "rule": found.rule,
             "upstream": found.group,
+            "through_exit": found.exit.map(|exit| self.exit_json(&exit)),
             "rcode": rcode,
             "answers": answers,
             "elapsed_ms": found.elapsed.as_micros() as f64 / 1000.0,

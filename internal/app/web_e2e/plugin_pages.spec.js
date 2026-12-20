@@ -1508,6 +1508,192 @@ test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ p
   expect(calls).toEqual([{ kind: 'actions', name: 'delete_reservation', payload: { lan_id: 'default', mac_address: '02:00:00:00:00:0a' } }]);
 });
 
+test('DNS page fetches lists over a chosen way, takes uploaded files and shows what a lookup did', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const records = {
+    settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'], port: 53 } }],
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } }, { key: 'abroad', enabled: true, data: { servers: ['1.1.1.1'], interface: 'veer-vpn-tokyo', through_exit: true } }],
+    rules: [
+      { key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: [], url: 'https://lists.example/hosts.txt', interval_hours: 24, proxy: 'http://192.168.1.2:3128', proxy_username: 'veer', proxy_password: '__redacted__' } },
+      { key: 'cn', enabled: true, data: { name: 'China', action: 'allow', domains: [], file: 'geosite.dat', category: 'cn' } }
+    ],
+    hosts: []
+  };
+  let files = [{ area: 'rulesets', name: 'geosite.dat', bytes: 6291456, sha256: 'a', updated_at: '2026-12-20T00:00:00Z' }];
+  const state = { status: { state: 'running', listeners: [], problems: [], restarts: 0 }, stats: null, exits: { state: 'active', error: '' }, updating: {},
+    lists: { ads: { state: 'ok', format: 'text', entries: 1200, skipped: 0, revision: 2, fetched_at: 1765500000000, next_at: 1765590300000 }, cn: { state: 'ok', format: 'geosite', entries: 5600, skipped: 0, revision: 1, fetched_at: 1765500000000, next_at: 0 } } };
+  const exits = {
+    'kept.example': { state: 'kept', addresses: 2, kept: 2, error: '' },
+    'full.example': { state: 'partly', addresses: 2, kept: 1, error: 'the table is full' },
+    'plain.example': null
+  };
+  const writes = [], uploads = [], removed = [], refreshed = [];
+  let statusReads = 0;
+  const { frame } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, key, body, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (kind === 'resources') {
+      const recordKey = key || body.key;
+      writes.push({ key: recordKey, data: body.data });
+      const data = { ...body.data };
+      if (data.proxy_password || data.proxy_password === undefined && name === 'rules' && records.rules.some((record) => record.key === recordKey && record.data.proxy_password)) data.proxy_password = '__redacted__';
+      records[name] = records[name].filter((record) => record.key !== recordKey).concat([{ key: recordKey, enabled: true, data }]);
+      return {};
+    }
+    if (kind === 'files') {
+      if (method === 'PUT') {
+        uploads.push(key);
+        files = files.filter((file) => file.name !== key).concat([{ area: 'rulesets', name: key, bytes: 16, sha256: 'b', updated_at: '2026-12-20T00:00:00Z' }]);
+        return files.at(-1);
+      }
+      if (method === 'DELETE') { removed.push(key); files = files.filter((file) => file.name !== key); return { deleted: true }; }
+      return { area: 'rulesets', files };
+    }
+    if (name === 'status') { statusReads++; return { result: state }; }
+    if (name === 'interfaces') return { result: { interfaces: [{ name: 'br-lan', up: true, addresses: ['192.168.1.1'], exit: null }, { name: 'wan2', up: false, addresses: ['198.51.100.4'], exit: null }, { name: 'veer-vpn-tokyo', up: true, addresses: ['10.9.0.2'], exit: 'tokyo' }] } };
+    if (name === 'refresh_lists') { refreshed.push(payload); state.updating = { ads: { state: 'running', bytes: 0, total: 0 }, cn: { state: 'waiting' } }; return {}; }
+    if (name === 'lookup') return { result: { name: payload.name, type: 'A', source: 'upstream', server: '1.1.1.1:53', upstream: 'abroad', rcode: 'NOERROR', elapsed_ms: 8, through_exit: exits[payload.name], answers: [{ type: 'A', ttl: 300, data: '192.0.2.1' }] } };
+    return undefined;
+  });
+  const rules = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }) });
+  const row = (name) => rules.locator('tbody tr').filter({ hasText: name });
+  const editor = rules.locator('.dns-editor');
+  const box = (zhLabel, enLabel) => editor.getByRole('textbox', { name: text(zhLabel, enLabel), exact: true });
+  const combo = (zhLabel, enLabel) => editor.getByRole('combobox', { name: text(zhLabel, enLabel), exact: true });
+  const save = () => editor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  const source = combo('列表来源', 'List From');
+  const url = box('订阅地址（可空）', 'Subscription URL (optional)');
+  const category = box('geosite 分类', 'Geosite Categories');
+  const openCategory = editor.getByRole('button', { name: text('填写 geosite 分类', 'Set Geosite Categories'), exact: true });
+  await expect(row('Ads')).toContainText(text('文本', 'Text'));
+  await expect(row('China')).toContainText('geosite.dat');
+
+  // A list being read says so in its row, with how far it is, and the page
+  // keeps asking until it is done.
+  await row('Ads').getByRole('button', { name: text('立即更新', 'Update Now'), exact: true }).click();
+  await expect(row('Ads').locator('.dns-updating')).toHaveText(text('更新中…', 'Updating…'));
+  await expect(row('China')).toContainText(text('等待更新', 'Waiting to update'));
+  expect(refreshed).toEqual([{ key: 'ads' }]);
+  state.updating = { ads: { state: 'running', bytes: 3250586, total: 8388608 } };
+  await expect(row('Ads').locator('.dns-updating')).toHaveText(text('更新中… 3.1 MiB / 8.0 MiB', 'Updating… 3.1 MiB / 8.0 MiB'));
+  await expect(row('Ads')).toContainText('1,200');
+  await expectCleanLayout(page, frame, 'dns list being read');
+  state.updating = {};
+  await expect(rules.locator('.dns-updating')).toHaveCount(0);
+  const settled = statusReads;
+  await page.waitForTimeout(2500);
+  expect(statusReads - settled).toBeLessThanOrEqual(1);
+
+  // An ordinary list: no category field, and its proxy keeps its password.
+  await row('Ads').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(source).toHaveValue('url');
+  await expect(category).toBeHidden();
+  await expect(openCategory).toBeVisible();
+  await expect(box('代理用户名（可空）', 'Proxy User (optional)')).toHaveValue('veer');
+  const password = editor.locator('input[type="password"]');
+  await expect(password).toHaveValue('');
+  await expect(password).toHaveAttribute('placeholder', text('已保存，留空不修改', 'Saved; leave empty to keep'));
+  await url.fill('https://rules.example/geosite.dat');
+  await expect(category).toBeVisible();
+  await expect(openCategory).toBeHidden();
+  await url.fill('https://lists.example/hosts.txt');
+  await expect(category).toBeHidden();
+  await openCategory.click();
+  await expect(category).toBeFocused();
+  // The interface is offered, exits marked, and any name may be typed.
+  const listInterface = combo('下载接口（可空）', 'Download Interface (optional)');
+  const offered = frame.locator('datalist#' + await listInterface.getAttribute('list') + ' option');
+  await expect(offered).toHaveCount(3);
+  await expect(offered.last()).toHaveAttribute('label', text('veer-vpn-tokyo · VPN 出口 tokyo · 10.9.0.2', 'veer-vpn-tokyo · VPN exit tokyo · 10.9.0.2'));
+  await expect(offered.nth(1)).toHaveAttribute('label', text('wan2 · 198.51.100.4 · 未启用', 'wan2 · 198.51.100.4 · down'));
+  await expect(frame.getByRole('combobox', { name: text('出口接口（可空）', 'Interface (optional)'), exact: true }).first()).toHaveAttribute('list', await listInterface.getAttribute('list'));
+  await listInterface.fill('veer-vpn-tokyo');
+  const proxy = combo('下载代理（可空）', 'Download Proxy (optional)');
+  await proxy.fill('proxy.lan');
+  await save();
+  await expect(editor.locator('.dns-note.is-error')).toContainText('socks5://');
+  expect(writes).toEqual([]);
+  await proxy.fill('socks5://192.168.1.2:1080');
+  await expectCleanLayout(page, frame, 'dns rule editor with a proxy');
+  await page.screenshot({ path: testInfo.outputPath('dns-rule-proxy.png') });
+  await save();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ key: 'ads', data: { name: 'Ads', action: 'block', domains: [], url: 'https://lists.example/hosts.txt', file: '', category: '', interval_hours: 24, interface: 'veer-vpn-tokyo', proxy: 'socks5://192.168.1.2:1080', proxy_username: 'veer', enabled: true } });
+  // Without the proxy its password goes as well.
+  await expect(editor).toBeHidden();
+  await row('Ads').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await proxy.fill('');
+  await expect(password).toBeHidden();
+  await save();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1].data).toMatchObject({ proxy: '', proxy_username: '', proxy_password: '' });
+
+  // A rule set that reads an uploaded file: its categories show at once, and
+  // the file in use cannot be deleted.
+  await expect(editor).toBeHidden();
+  await row('China').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(source).toHaveValue('file');
+  await expect(url).toBeHidden();
+  await expect(listInterface).toBeHidden();
+  await expect(category).toHaveValue('cn');
+  const fileSelect = combo('列表文件', 'List File');
+  const removeFile = editor.getByRole('button', { name: text('删除文件', 'Delete File'), exact: true });
+  await expect(fileSelect.locator('option')).toHaveText(['geosite.dat · 6.0 MiB']);
+  await expect(removeFile).toBeDisabled();
+  await expect(removeFile).toHaveAttribute('title', new RegExp('China'));
+  await editor.getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+
+  // Upload a file for a new rule set; the same name again asks first.
+  await rules.getByRole('button', { name: text('添加规则集', 'Add Rule Set'), exact: true }).click();
+  await box('名称', 'Name').fill('Trackers');
+  await source.selectOption('file');
+  const pick = editor.locator('input[type="file"]');
+  await pick.setInputFiles({ name: 'My trackers.txt', mimeType: 'text/plain', buffer: Buffer.from('tracker.example\n') });
+  await expect(fileSelect).toHaveValue('My-trackers.txt');
+  expect(uploads).toEqual(['My-trackers.txt']);
+  await expect(category).toBeHidden();
+  await pick.setInputFiles({ name: 'My trackers.txt', mimeType: 'text/plain', buffer: Buffer.from('tracker.example\nads.example\n') });
+  await expect(page.locator('#confirmMessage')).toContainText('My-trackers.txt');
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => uploads.length).toBe(2);
+  await expect(removeFile).toBeEnabled();
+  await expectCleanLayout(page, frame, 'dns rule editor with a file');
+  await page.screenshot({ path: testInfo.outputPath('dns-rule-file.png') });
+  await save();
+  await expect.poll(() => writes.length).toBe(3);
+  expect(writes[2]).toEqual({ key: 'trackers', data: { name: 'Trackers', action: 'block', domains: [], url: '', file: 'My-trackers.txt', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true } });
+  // A file no rule set uses can go.
+  files = files.concat([{ area: 'rulesets', name: 'old.srs', bytes: 900, sha256: 'c', updated_at: '2026-12-20T00:00:00Z' }]);
+  await expect(editor).toBeHidden();
+  await row('China').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(fileSelect.locator('option')).toHaveCount(3);
+  await fileSelect.selectOption('old.srs');
+  await removeFile.click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => removed).toEqual(['old.srs']);
+  await expect(fileSelect.locator('option')).toHaveCount(2);
+
+  // The lookup says whether the addresses are behind the exit.
+  const lookup = frame.locator('section').filter({ has: frame.getByRole('button', { name: text('解析', 'Look Up'), exact: true }) });
+  const ask = async (name) => {
+    await lookup.getByRole('textbox', { name: text('名字', 'Name'), exact: true }).fill(name);
+    await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
+  };
+  const exit = lookup.locator('.dns-lookup-exit');
+  await ask('kept.example');
+  await expect(exit).toContainText(text('已登记 2 个地址', '2 addresses registered'));
+  await ask('full.example');
+  await expect(exit).toContainText(text('只登记了 1 / 2 个地址', '1 of 2 addresses registered'));
+  await expect(lookup.locator('.dns-note.is-error')).toContainText('the table is full');
+  await expectCleanLayout(page, frame, 'dns lookup with an exit');
+  await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+  await lookup.locator('tbody').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath('dns-lookup-exit.png') });
+  await ask('plain.example');
+  await expect(lookup.locator('tbody')).toContainText('192.0.2.1');
+  await expect(exit).toHaveCount(0);
+});
+
 test('DNS page keeps long names, servers, rule sets and answers readable and guards unsaved edits', async ({ page }, testInfo) => {
   test.setTimeout(150000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
@@ -1547,6 +1733,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
       return {};
     }
     if (name === 'status') return { result: status };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
     if (name === 'lookup') return { result: { name: payload.name, type: 'TXT', source: 'upstream', server: v6server(10), upstream: groupKey, rcode: 'NOERROR', elapsed_ms: 31.2,
       answers: [{ type: 'TXT', ttl: 300, data: '"v=spf1 ' + longError + '"' }, { type: 'AAAA', ttl: 300, data: fullV6.replace('/128', '') }] } };
     return undefined;
@@ -1680,7 +1867,9 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
   await expect(ruleRow('Rule set 5 ')).toContainText(text('sing-box JSON · 下次检查', 'sing-box JSON · Next check'));
   await ruleRow('Rule set 5 ').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
   const ruleForm = rules.locator('.dns-editor');
-  const category = ruleForm.getByRole('textbox', { name: text('geosite 分类（可空）', 'Geosite Categories (optional)'), exact: true });
+  const category = ruleForm.getByRole('textbox', { name: text('geosite 分类', 'Geosite Categories'), exact: true });
+  await expect(category).toBeHidden();
+  await ruleForm.getByRole('button', { name: text('填写 geosite 分类', 'Set Geosite Categories'), exact: true }).click();
   await expect(category).toHaveValue('');
   await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('订阅地址', 'Subscription URL') }).locator('.veer-tip'), 'Quantumult X');
   await expectTip(page, frame, ruleForm.locator('.dns-field-label').filter({ hasText: text('geosite 分类', 'Geosite Categories') }).locator('.veer-tip'), 'google@ads');
@@ -1770,6 +1959,7 @@ test('DNS status polls update rule hits in place and keep the rule buttons', asy
   const rules = [{ key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example'], url: longURL, interval_hours: 24 } }];
   const { frame } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name }) => {
     if (kind === 'resources' && method === 'GET') return { records: name === 'rules' ? rules : [] };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
     if (name === 'status') {
       polls += 1;
       return { result: { status: { state: 'running', listeners: [], problems: [] }, stats: { queries: 1000 * polls, cache_hits: 10, cache_misses: 5, rules: [{ key: 'ads', hits: 7000 + polls }] },

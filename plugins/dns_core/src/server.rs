@@ -120,9 +120,20 @@ pub struct Lookup {
     pub rule: Option<String>,
     /// The upstream group the query went to.
     pub group: Option<String>,
+    /// For an answer of a group marked `through_exit`.
+    pub exit: Option<LookupExit>,
     /// The answer as a client would get it over TCP.
     pub message: Vec<u8>,
     pub elapsed: Duration,
+}
+
+/// The addresses of an answer that belong behind a VPN exit, and how many of
+/// them vpn_core's table has.
+pub struct LookupExit {
+    pub addresses: usize,
+    pub held: usize,
+    /// Why the table did not take one, as far as that is known.
+    pub error: String,
 }
 
 /// Starts the service thread. It listens nowhere until it is configured.
@@ -747,18 +758,28 @@ impl Server {
         wire::upstream_query(&mut message, 0, question, false, false);
         match self.answer_locally(&message, false, now) {
             Step::Answered(source) => {
+                let cached = wire::parse_query(&message).ok().filter(|_| source == Source::Cache).and_then(|query| {
+                    let (answer, _) = self.cache.get(query.key.as_bytes(), now)?;
+                    answer.through_exit.then(|| answer.addresses())
+                });
+                let exit = cached.map(|addresses| self.lookup_exit(&addresses));
                 let rule = (source == Source::Blocked).then(|| self.config.rules.sets.get(self.last_block).map(|set| set.key.clone())).flatten();
-                reply.send(Lookup { source, server: None, rule, group: None, message: self.out.clone(), elapsed: Duration::ZERO })
+                reply.send(Lookup { source, server: None, rule, group: None, exit, message: self.out.clone(), elapsed: Duration::ZERO })
             }
-            Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, rule: None, group: None, message: Vec::new(), elapsed: Duration::ZERO }),
+            Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, rule: None, group: None, exit: None, message: Vec::new(), elapsed: Duration::ZERO }),
             Step::Forward(query, group) => {
                 let waiter = Waiter::new(&query, Origin::Lookup { reply, started: now });
                 if let Some(Waiter { origin: Origin::Lookup { reply, .. }, .. }) = self.forward(&query, group, waiter, now) {
                     let group = self.config.groups.get(group).map(|group| group.key.clone());
-                    reply.send(Lookup { source: Source::Failed, server: None, rule: None, group, message: self.out.clone(), elapsed: Duration::ZERO });
+                    reply.send(Lookup { source: Source::Failed, server: None, rule: None, group, exit: None, message: self.out.clone(), elapsed: Duration::ZERO });
                 }
             }
         }
+    }
+
+    fn lookup_exit(&self, addresses: &[std::net::IpAddr]) -> LookupExit {
+        let held = self.exits.as_ref().map_or(0, |exits| addresses.iter().filter(|address| exits.holds(address)).count());
+        LookupExit { addresses: addresses.len(), held, error: self.exits.as_ref().map(|exits| exits.error.clone()).unwrap_or_default() }
     }
 
     fn stats_json(&self, now: Instant) -> Value {
@@ -1376,6 +1397,7 @@ impl Server {
 
     fn finish(&mut self, pending: Pending, answer: Option<&Answer>, source: Source, server: Option<SocketAddr>, now: Instant) {
         let group = self.config.groups.get(pending.group).map(|group| group.key.clone());
+        let through_exit = answer.filter(|answer| answer.through_exit);
         for Waiter { origin, id, flags, edns, question } in pending.waiters {
             let asker = Asker { id, flags, edns, question: &question };
             match answer {
@@ -1399,6 +1421,7 @@ impl Server {
                         server,
                         rule: None,
                         group: group.clone(),
+                        exit: through_exit.map(|answer| self.lookup_exit(&answer.addresses())),
                         message: self.out.clone(),
                         elapsed: now.saturating_duration_since(started),
                     });

@@ -108,16 +108,18 @@ handler（主实例，串行）            服务线程（事件循环，单线�
 | `settings`（一条，key `default`） | `enabled`、`listen_interfaces`、`port`（默认 53）、`cache_entries`、`min_ttl`、`max_ttl`、`negative_max_ttl`、`local_ttl`、`block_response`（`zero` / `nxdomain`，1b） |
 | `upstreams`（每组一条，最多 16 组） | `servers`（`223.5.5.5`、`119.29.29.29:53`、`[2400:3200::1]:53`）、`strategy`（`race` / `order`）、`timeout_ms`、`interface`（1b，可空）、`through_exit`（0.3.0，见第 12 节）；`default` 组回答没被分流的名字 |
 | `hosts`（每个名字一条） | `name`、`addresses`、`enabled`；`*.` 开头表示该后缀下的所有名字 |
-| `rules`（1b，每个规则集一条，最多 32 条） | `name`、`enabled`、`action`、`upstream`、`domains`、`url`、`interval_hours`、`interface`，见 10.1 |
-| `list_state`（1b，插件写，每个有订阅的规则集一条，key 相同） | 见 10.6 |
+| `rules`（1b，每个规则集一条，最多 32 条） | `name`、`enabled`、`action`、`upstream`、`domains`、`url`、`interval_hours`、`interface`，见 10.1；`category`（0.4.0，13.4）；`file`、`proxy`、`proxy_username`、`proxy_password`（0.5.0，第 14 章） |
+| `list_state`（1b，插件写，每个有订阅或文件的规则集一条，key 相同） | 见 10.6 |
 | `status`（插件写） | `state`、每个监听地址的状态和错误、`upstreams`、`strategy`（这两项是 `default` 组的）、`groups`（每组的 `key`、`servers`、`strategy`、`interface`）、`rules`（生效的规则集数）、`block_response`、`hosts`（生效的本地名称数）、`problems`、`restarts`；0.2.1 起还有 `interfaces`（设置里列的监听接口）和 `port`，停用时也写。它也是服务 `dns.resolver` 1.0.0 的资源，1c 里 lan_core 读它判断某个 LAN 上有没有本机 DNS |
 
 | 动作 | 说明 |
 |---|---|
-| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数；1b 起还有 `blocked`、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计（`groups`），以及各订阅的 `list_state`（`lists`，页面靠它显示订阅状态，不需要读 `list_state` 资源） |
-| `lookup`（查询） | 让服务按正常流程解析一个名字，返回由哪一步回答（hosts / 缓存 / 拦截 / 上游）、rcode、地址和耗时；拦截时带 `rule`，转发时带 `upstream`（组的 key） |
+| `status`（查询） | 统计：查询数、缓存命中、本地回答、转发、上游超时、SERVFAIL、缓存条数、上游平均延迟、在途数；1b 起还有 `blocked`、每个规则集的 `entries` 和 `hits`、每个上游组各自的服务器统计（`groups`），以及各订阅的 `list_state`（`lists`，页面靠它显示订阅状态，不需要读 `list_state` 资源）；0.5.0 起还有 `updating`，见 14.4 |
+| `lookup`（查询） | 让服务按正常流程解析一个名字，返回由哪一步回答（hosts / 缓存 / 拦截 / 上游）、rcode、地址和耗时；拦截时带 `rule`，转发时带 `upstream`（组的 key）；0.5.0 起还有 `through_exit`，见 14.5 |
 | `flush_cache` | 清空缓存 |
-| `refresh_lists`（1b） | 立即检查订阅；payload 可带 `key` 只查一个 |
+| `refresh_lists`（1b） | 立即检查订阅；payload 可带 `key` 只查一个，这时也可以是上传的文件（0.5.0） |
+| `interfaces`（查询，0.5.0） | 上游组和下载可以选的接口，见 14.1 |
+| `file_verify`（查询，0.5.0） | 宿主在保存或删除上传的文件之前调用，见 14.3 |
 
 `status` 记录里的 `problems` 是一组人能读的句子，列出配置里没有生效的部分：被拒的本地名称（名字或地址写错、没有地址）、不存在的监听接口、还没有地址的监听接口、没设监听接口、没设上游服务器（只回答本地名称）；1b 起还有：上游组绑定的接口不存在、`forward` 规则集引用的组不存在或没有服务器、存下的订阅表读不出来（随后重新下载）。绑不上的监听地址不在 `problems` 里，而是写在该地址自己的 `error` 上。
 
@@ -185,9 +187,11 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 | `upstream` | `action` 为 `forward` 时必填：`upstreams` 里一条记录的 key |
 | `domains` | 最多 2000 条。`example.com` 表示这个名字和它下面的所有名字；`=host.example.com` 只表示这一个名字；`*.example.com`、`.example.com` 与 `example.com` 相同 |
 | `url` | 订阅地址（`http` / `https`），可空 |
+| `file`（0.5.0） | 上传的文件名，代替订阅，见 14.3；`url` 和 `file` 同时写是错误 |
 | `category`（0.4.0） | 订阅的是 geosite.dat 时要用的分类，最多 16 个，逗号分隔，见 13.4；其他格式不看它 |
 | `interval_hours` | 订阅多久检查一次，1–720，默认 24 |
-| `interface` | 下载订阅用的接口，空 = 自动（见 10.4） |
+| `interface` | 下载订阅用的接口，空 = 自动（见 10.4 和 14.1） |
+| `proxy`、`proxy_username`、`proxy_password`（0.5.0） | 下载订阅用的代理，见 14.2；密码加密保存 |
 
 最多 32 个规则集。`settings` 新增 `block_response`：`zero`（默认）或 `nxdomain`。
 
@@ -228,7 +232,7 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 - 上限：一个列表 100 万条、64 MiB（二进制规则集是 8 MiB，见 13.5）。超出报错，不截断。
 - 一条域名也没认出来的应答（错误页、登录页之类）算失败，不会拿空表顶掉上一次的好表。
 
-接口和解析：`net.http.request` 必须指定接口。`interface` 为空时，插件在自己进程里对 `default` 组的第一台服务器做一次 UDP `connect`（不发包）看内核选的本地地址，取持有该地址的接口；没有上游服务器时对 `1.1.1.1` 做同样的事。域名用 `default` 组的第一台服务器解析（`resolver_ip`）；没有时用宿主的系统解析。
+接口和解析：`net.http.request` 必须指定接口。`interface` 为空时，插件在自己进程里对 `default` 组的第一台服务器做一次 UDP `connect`（不发包）看内核选的本地地址，取持有该地址的接口；没有上游服务器时对 `1.1.1.1` 做同样的事。域名由 14.1 列出的服务器解析（0.5.0 之前只用 `default` 组的第一台）；一台都没有时用宿主的系统解析。
 
 认得的行（0.4.0 增加的格式见第 13 章）：
 
@@ -255,7 +259,7 @@ p99 这一项：服务本身与同机的 dnsmasq 相当，离最小回显的差�
 | 资源 | 内容 |
 |---|---|
 | `rules` | 见 10.1 |
-| `list_state`（插件写，每个有订阅的规则集一条，key 相同） | `state`（`never` / `ok` / `error`）、`format`（见 13.1）、`entries`、`exceptions`、`skipped`、`bytes`、`fetched_at`、`checked_at`、`next_at`、`error`、`failures`、`etag`、`last_modified`、`url_hash`、`revision`、`reader`（见 13.6） |
+| `list_state`（插件写，每个有订阅或文件的规则集一条，key 相同） | `state`（`never` / `ok` / `error`）、`format`（见 13.1）、`entries`、`exceptions`、`skipped`、`bytes`、`fetched_at`、`checked_at`、`next_at`、`error`、`failures`、`etag`、`last_modified`、`url_hash`、`revision`、`reader`（见 13.6） |
 
 | 动作 | 说明 |
 |---|---|
@@ -538,3 +542,58 @@ YAML 只读一行一条的列表，带不带引号都可以；写在一行里的
 - `src/formats/data/rulesets.txt` 里的二进制文件由 sing-box 1.14.9 和 Mihomo 1.19.34 自己的代码写出（旁边的 `rulesets.go`，geosite.dat 也由它生成），较大的几个有 1500 个名字。
 - 损坏的输入：对上面每个文件在最多 400 个位置截断、改几种比特，不成树的位图，只有个数没有数据，提前结束或嵌套 10 万层的 JSON，解开后超过上限的文件，每种格式都超过 100 万条，超过本格式上限的文件。
 - 下载（`list_tests.rs`）：各格式的大小上限、geosite.dat 只读到需要的地方、改了 `category`、旧版读取程序留下的表。
+
+## 14. 经出口或代理下载、上传列表，以及页面给出的信息（0.5.0）
+
+### 14.1 接口
+
+公开列表所在的服务器，主线路常常访问不到。规则集和上游组的 `interface` 可以是本机的任何接口，包括 VPN 出口的接口。页面在输入框里列出可选的接口（用 `datalist`，所以也可以写别的名字：接口可能以后才出现）。可选项由动作 `interfaces` 给出：有非链路本地地址的接口，不含 `lo`，带是否启用；vpn_core 已应用的出口排在最后，带出口的名字。出口从 vpn_core 的资源 `egress_target_plans` 读出（权限 `plugin.resource`，`resource_access` 里授权 `list`）；没有 vpn_core 时只是没有出口可选。
+
+地址里的域名从同一个接口解析，最多 4 台服务器，按这个顺序问（`net.http.request` 的 `resolvers`）：绑定到这个接口的上游组的服务器；接口是 VPN 出口时加 1.1.1.1 和 8.8.8.8，因为 LAN 用的服务器从那里可能访问不到，给出的也可能是本地的地址；最后是 `default` 组的服务器。
+
+### 14.2 代理
+
+`proxy` 写成 `http://主机:端口` 或 `socks5://主机:端口`（`socks5h` 相同：目标的域名总是由代理解析）。用户名和密码有单独的字段，写在地址里会被拒绝；`proxy_password` 列在 `secret_fields` 里，加密保存，页面只知道有没有密码。下载时把它们放进 `net.http.request` 的 `proxy`、`proxy_username`、`proxy_password`（见 PLUGIN.md“HTTP 和 SOCKS5 代理”）；重定向同样经过代理。
+
+- 代理就在本机上时（`localhost`、回环地址，或本机某个接口的地址），总是走 `lo`，规则集写了接口也一样：发往自己地址的流量不会从别的接口出去。
+- 其他按地址写的代理，走规则集指定的接口；没有指定时走内核会选的接口。和没有代理时不同，这里不看 `default` 组的接口。
+- 按名字写的代理，按 14.1 解析。
+- 宿主要有 `control.http_proxy.v1`（SDK contract 41）。旧宿主不认识这个字段，会不经代理直接下载；所以插件先查有没有这个特性，没有时这个列表报错，不发任何请求。清单里不要求这个特性，其他功能在旧宿主上照常工作。
+
+检查失败之后，改了接口、代理、用户名或密码，马上重新下载，不等重试时间。
+
+### 14.3 上传的文件
+
+清单里声明了文件区 `rulesets`（`control.files.v1`）：单个文件最大 64 MiB，最多 16 个，页面可以列出、上传和删除。规则集写了 `file` 就读其中一个。格式、上限和分类与第 13 章相同。
+
+- 宿主保存上传的文件之前先问 `file_verify`，它看前 512 字节和大小：空文件、gzip、压缩包和其他二进制数据、网页，以及超过本格式上限的文件都会被拒绝，并给出原因。其余部分能不能读，导入时才知道。
+- 导入和下载走同一条路：`lists` 实例，每步 1 MiB（`files.read`），表写进 blob，状态写进 `list_state`。文件不会整个读进内存。它的 SHA-256 代替 `ETag`：两段之间变了就从头再读；记在 `list_state` 里，说明这张表是由哪份内容做的。
+- 一个文件只导入一次。SHA-256 变了、插件的读取程序更新了、分类改了，或用 `refresh_lists` 带上它的 `key`，才重新导入。没有定期检查，也不重试：`next_at` 是 0，没有别的订阅时不设定时器。
+- 用同一个名字再上传就是替换。宿主对此没有事件，所以 `file_verify` 接受了一个正在用的文件之后，定时器 `dns_core_files` 每 0.3 秒看一次新内容是否到位（最多 30 秒），到位后导入。新表做好之前旧表继续用；新文件读不出来时旧表保留。
+- 规则集正在用的文件，`file_verify` 拒绝删除。
+
+### 14.4 进度
+
+动作 `status` 里有 `updating`，正在读和等着读的列表各一项，用规则集的 key：`{"state": "running", "bytes": 3250586, "total": 8388608}`（服务器不给大小时 `total` 是 0），或 `{"state": "waiting"}`。它只在内存里，资源 `list_state` 仍然每次检查写一次。页面把它显示成规则集那一行的标记；有这样的列表时每秒问一次，否则还是每 5 秒。
+
+### 14.5 一次解析的结果
+
+应答属于打开了 `through_exit` 的上游组（第 12 章）时，不管来自上游还是缓存，`lookup` 的结果都带 `through_exit`：`{"state", "addresses", "kept", "error"}`，给出应答里有几个地址，其中几个在 vpn_core 的表里。其他应答是 null。
+
+| `state` | 含义 |
+|---|---|
+| `kept` | 全部地址都在表里 |
+| `partly` | 只有一部分；表满时会先删最早到期的（12.2） |
+| `no_address` | 应答里没有地址，例如 TXT 记录 |
+| `waiting`、`unsupported`、`failed` | 一个都不在；原因与 12.3 的 `exits.state` 相同 |
+
+### 14.6 页面
+
+- “列表来源”选订阅或文件，只显示所选来源的字段。填了代理才出现代理的用户名和密码。
+- 地址或上传文件的文件名里有 `geosite` 或以 `.dat` 结尾、列表读出来是 geosite.dat，或已经填了分类时，才显示 geosite 分类一栏。其他情况只有一个小按钮，点开才显示。
+
+### 14.7 测试
+
+`list_tests.rs` 用带网站和文件区的假宿主跑下载和导入：代理的字段和接口、解析服务器的顺序、改了线路后立即重试、文件在导入之前、之中、之后被替换、文件不在或不是列表、`file_verify`、`updating`。`tests.rs` 用假的内核表测 14.5 的各种状态。代理客户端本身在宿主里测（`plugin_control_client/tests.rs`），对着回环上的 HTTP 和 SOCKS5 代理。页面在 `plugin_pages.spec.js` 里有一个覆盖这些内容的 Playwright 用例。
+
+还没有试过：经真实的 VPN 出口下载，经别人运行的代理下载。

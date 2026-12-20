@@ -19,7 +19,7 @@
     .dns-page [hidden] { display: none !important; }
     /* Lookup results (a source with a long server or group) wrap instead of ending in an ellipsis. */
     .dns-lookup-stats .veer-stat { align-content: start; }
-    .dns-lookup-stats .veer-stat-value { white-space: normal; overflow-wrap: anywhere; }
+    .dns-lookup-stats .veer-stat-value, .dns-lookup-exit .veer-status { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .dns-editor-actions { justify-content: flex-end; }
     .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
@@ -29,12 +29,22 @@
     .dns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .dns-list-state { gap: 2px; white-space: normal; }
+    .dns-list-state > .veer-status { justify-self: start; }
+    @media (prefers-reduced-motion: no-preference) {
+      .dns-updating::before { animation: dns-updating 1.2s ease-in-out infinite; }
+      @keyframes dns-updating { 50% { opacity: .25; } }
+    }
+    .dns-file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; min-width: 0; }
+    .dns-file-row > progress { grid-column: 1 / -1; width: 100%; height: 6px; accent-color: var(--veer-live); }
     @media (max-width: 960px) {
       .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 620px) {
       .dns-form-grid, .dns-lookup-row { grid-template-columns: minmax(0, 1fr); }
       .dns-form-grid > .dns-wide { grid-column: auto; }
+      .dns-file-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .dns-file-row > label { grid-column: 1 / -1; }
+      .dns-more .veer-button { width: 100%; }
     }
   </style>
 </head>
@@ -172,7 +182,7 @@
           'value.zero': 'zero（A 回 0.0.0.0，AAAA 回 ::）',
           'value.nxdomain': 'nxdomain（名字不存在）',
           'field.upstreamInterface': '出口接口（可空）',
-          'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。',
+          'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。点开可以选本机的接口和 VPN 出口，也可以直接写名字。',
           'field.throughExit': '这些域名走 VPN 出口',
           'help.throughExit': 'VPN Core 的直连规则集按地址放行，而境外网站有时也用国内的地址。勾选后，这一组解析出的地址不再直连，分流的设备访问它们时走出口。地址在 TTL 到期后再保留 1 小时，一直有连接就继续保留；同一地址上的其他网站在此期间也走出口。',
           'value.throughExit': '走 VPN 出口',
@@ -199,7 +209,7 @@
           'toast.groupDeleted': '已删除上游组 {{name}}。',
           'stats.group': '组 {{name}}',
           'rules.title': '规则集',
-          'rules.desc': '拦截、放行或分流一批域名。域名可以直接写，也可以订阅列表（hosts、AdBlock、dnsmasq、Clash、sing-box、geosite.dat 等格式，自动识别）。放行压过拦截；分流取最长匹配的后缀。',
+          'rules.desc': '拦截、放行或分流一批域名。域名可以直接写，也可以来自列表：订阅一个地址，或者上传一个文件（hosts、AdBlock、dnsmasq、Clash、sing-box、geosite.dat 等格式，自动识别）。放行压过拦截；分流取最长匹配的后缀。',
           'rules.new': '添加规则集',
           'rules.edit': '编辑 {{name}}',
           'rules.domainsHint': 'example.com 包括它下面的所有名字；=host.example.com 只表示这一个名字。最多 2000 行。订阅列表大于 4 MiB 时，服务器要支持分段下载（Range）。',
@@ -210,14 +220,14 @@
           'field.upstreamGroup': '上游组',
           'field.domains': '域名（每行一个）',
           'field.url': '订阅地址（可空）',
-          'field.category': 'geosite 分类（可空）',
+          'field.category': 'geosite 分类',
           'field.interval': '检查间隔（小时）',
-          'field.listInterface': '下载接口',
+          'field.listInterface': '下载接口（可空）',
           'col.action': '动作',
           'col.entries': '条目',
-          'col.list': '订阅',
+          'col.list': '列表',
           'col.hits': '命中',
-          'list.never': '尚未下载',
+          'list.never': '尚未读取',
           'list.ok': '{{count}} 条 · {{time}} 更新',
           'list.error': '失败：{{error}}',
           'list.next': '下次检查 {{time}}',
@@ -227,7 +237,7 @@
           'action.refreshLists': '立即更新订阅',
           'action.update': '立即更新',
           'empty.rules': '还没有规则集。',
-          'error.domainsOrUrl': '请写域名或订阅地址。',
+          'error.domainsOrUrl': '请写域名，或者给一个列表。',
           'error.groupRequired': '请选择上游组。',
           'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
           'error.category': 'geosite 分类写成 cn 或 google@ads 这样，逗号分隔，最多 16 个。',
@@ -236,10 +246,10 @@
           'error.maxInterfaces': '监听接口最多 16 个。',
           'error.maxServers': '单个上游组最多 4 台服务器。',
           'confirm.deleteRuleTitle': '删除规则集',
-          'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和下载的列表都不再生效。',
+          'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和列表都不再生效。',
           'toast.ruleSaved': '规则集已保存。',
           'toast.ruleDeleted': '已删除 {{name}}。',
-          'toast.refreshing': '已开始检查订阅，稍后刷新状态查看结果。',
+          'toast.refreshing': '已开始更新，进度在列表一栏显示。',
           'source.blocked': '已拦截',
           'unit.ms': '{{value}} ms',
           'help.interfaces': '逗号或空格分隔，最多 16 个。',
@@ -253,7 +263,7 @@
           'hint.groupKeyFixed': '组名保存后不能修改；要换名字，请新建一个组再删除这个组。',
           'help.url': '按检查间隔重新下载，格式自动识别：hosts、AdBlock、dnsmasq、纯域名，Clash / Mihomo / Surge / Quantumult X 的文本或 YAML 规则，v2fly 域名列表，sing-box 的 .srs 和 .json，Mihomo 的 .mrs，V2Ray 的 geosite.dat。只取域名和域名后缀；关键字、正则和 IP 规则跳过。',
           'help.category': '只用于 geosite.dat：写要用的分类，逗号分隔，最多 16 个，例如 cn 或 geolocation-!cn。google@ads 只取其中带 ads 标记的域名。其他格式不看这一项。',
-          'help.listInterface': '订阅列表从这个接口下载；留空由路由表决定。',
+          'help.listInterface': '列表从这个接口下载。点开可以选本机的接口和 VPN 出口，也可以直接写名字；留空由路由表决定。',
           'hint.noGroups': '还没有其他上游组：先在"其他上游组"里添加一个，才能分流。',
           'status.unsaved': '未保存',
           'value.new': '新条目',
@@ -261,7 +271,52 @@
           'confirm.discardMessage': '{{name}} 有未保存的修改，切换或重新加载会丢弃它们。',
           'action.discard': '放弃修改',
           'action.keepEditing': '继续编辑',
-          'confirm.deleteGroupUsed': '规则集 {{rules}} 正把域名分流到 {{name}}；删除后这些规则集不再生效。'
+          'confirm.deleteGroupUsed': '规则集 {{rules}} 正把域名分流到 {{name}}；删除后这些规则集不再生效。',
+          'field.listSource': '列表来源',
+          'value.url': '订阅地址',
+          'value.file': '上传的文件',
+          'field.file': '列表文件',
+          'help.file': '上传到本机的列表，格式和订阅一样自动识别：文本、YAML、JSON 和 geosite.dat 最大 64 MiB，.srs 和 .mrs 最大 8 MiB，最多保存 16 个文件。用同一个名字再上传就是替换，正在用它的规则集会自动重新读取。',
+          'value.noFile': '还没有上传的文件',
+          'value.fileMissing': '{{name}}（文件不在了）',
+          'action.upload': '上传文件',
+          'action.deleteFile': '删除文件',
+          'action.category': '填写 geosite 分类',
+          'status.uploading': '上传中',
+          'confirm.replaceFileTitle': '替换文件',
+          'confirm.replaceFileMessage': '已有文件 {{name}}，上传后替换它；正在用它的规则集会重新读取。',
+          'action.replace': '替换',
+          'confirm.deleteFileTitle': '删除文件',
+          'confirm.deleteFileMessage': '从本机删除上传的文件 {{name}}，此操作不能撤销。',
+          'toast.fileUploaded': '已上传 {{name}}，保存规则集后生效。',
+          'toast.fileReplaced': '已替换 {{name}}。',
+          'toast.fileDeleted': '已删除文件 {{name}}。',
+          'hint.fileInUse': '规则集 {{rules}} 正在用这个文件。',
+          'hint.filesUnsupported': '当前 Veer 版本不支持上传文件。',
+          'error.fileRequired': '请上传或选择一个列表文件。',
+          'error.fileName': '文件名里没有可用的字符，请改名后再上传。',
+          'error.fileSize': '文件超过 {{max}}，不能上传。',
+          'field.proxy': '下载代理（可空）',
+          'help.proxy': '列表经过这个代理下载，写成 http://主机:端口 或 socks5://主机:端口；域名由代理解析。',
+          'field.proxyUser': '代理用户名（可空）',
+          'field.proxyPassword': '代理密码（可空）',
+          'hint.passwordSaved': '已保存，留空不修改',
+          'error.proxy': '下载代理写成 http://主机:端口 或 socks5://主机:端口，用户名和密码单独填。',
+          'error.proxyUser': '填了代理密码就要填用户名。',
+          'choice.exit': 'VPN 出口 {{name}}',
+          'choice.down': '未启用',
+          'list.updating': '更新中…',
+          'list.updatingBytes': '更新中… {{done}}',
+          'list.updatingOf': '更新中… {{done}} / {{total}}',
+          'list.waiting': '等待更新',
+          'lookup.exit': 'VPN 出口',
+          'exit.kept': '已登记 {{count}} 个地址',
+          'exit.partly': '只登记了 {{kept}} / {{count}} 个地址',
+          'exit.none': '应答里没有地址',
+          'exit.notNeeded': '不需要登记',
+          'exit.missed': '没有登记',
+          'exit.gone': '登记表满了会先删掉最早到期的地址。清空缓存后再解析一次，会重新登记。',
+          'exit.keptHint': '这个名字属于走 VPN 出口的上游组，分流的设备访问这些地址时走出口。'
         },
         'en-US': {
           'status.idle': 'Idle',
@@ -385,7 +440,7 @@
           'value.zero': 'zero (A gets 0.0.0.0, AAAA gets ::)',
           'value.nxdomain': 'nxdomain (no such name)',
           'field.upstreamInterface': 'Interface (optional)',
-          'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail.',
+          'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail. The field offers this host\'s interfaces and VPN exits, and takes any other name.',
           'field.throughExit': 'These names use the VPN exit',
           'help.throughExit': 'VPN Core\'s direct rule sets go by address, and sites abroad sometimes use addresses inside the country. With this on, the addresses this group resolves are no longer reached directly: steered devices go through their exit. An address stays for an hour after its TTL, and longer while it is in use; other sites on the same address use the exit meanwhile.',
           'value.throughExit': 'VPN exit',
@@ -412,7 +467,7 @@
           'toast.groupDeleted': 'Deleted group {{name}}.',
           'stats.group': 'Group {{name}}',
           'rules.title': 'Rule Sets',
-          'rules.desc': 'Block, allow or forward a set of domains, written here or from a subscribed list (hosts, AdBlock, dnsmasq, Clash, sing-box, geosite.dat and others; the format is recognized). Allow beats block; forwarding follows the longest matching suffix.',
+          'rules.desc': 'Block, allow or forward a set of domains, written here or from a list: a subscribed URL or an uploaded file (hosts, AdBlock, dnsmasq, Clash, sing-box, geosite.dat and others; the format is recognized). Allow beats block; forwarding follows the longest matching suffix.',
           'rules.new': 'New Rule Set',
           'rules.edit': 'Edit {{name}}',
           'rules.domainsHint': 'example.com covers every name under it; =host.example.com is that one name only. At most 2000 lines. A subscribed list over 4 MiB needs a server that supports ranged downloads (Range).',
@@ -423,14 +478,14 @@
           'field.upstreamGroup': 'Upstream Group',
           'field.domains': 'Domains (one per line)',
           'field.url': 'Subscription URL (optional)',
-          'field.category': 'Geosite Categories (optional)',
+          'field.category': 'Geosite Categories',
           'field.interval': 'Check Every (hours)',
-          'field.listInterface': 'Download Interface',
+          'field.listInterface': 'Download Interface (optional)',
           'col.action': 'Action',
           'col.entries': 'Entries',
-          'col.list': 'Subscription',
+          'col.list': 'List',
           'col.hits': 'Hits',
-          'list.never': 'Not fetched yet',
+          'list.never': 'Not read yet',
           'list.ok': '{{count}} entries · updated {{time}}',
           'list.error': 'Failed: {{error}}',
           'list.next': 'Next check {{time}}',
@@ -440,7 +495,7 @@
           'action.refreshLists': 'Update Lists Now',
           'action.update': 'Update Now',
           'empty.rules': 'No rule sets yet.',
-          'error.domainsOrUrl': 'Enter domains or a subscription URL.',
+          'error.domainsOrUrl': 'Enter domains, or give a list.',
           'error.groupRequired': 'Choose an upstream group.',
           'error.url': 'The subscription URL must start with http:// or https://.',
           'error.category': 'Write geosite categories like cn or google@ads, separated by commas, at most 16.',
@@ -449,10 +504,10 @@
           'error.maxInterfaces': 'At most 16 listen interfaces are allowed.',
           'error.maxServers': 'At most 4 servers are allowed in one upstream group.',
           'confirm.deleteRuleTitle': 'Delete rule set?',
-          'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its downloaded list no longer apply.',
+          'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its list no longer apply.',
           'toast.ruleSaved': 'Rule set saved.',
           'toast.ruleDeleted': 'Deleted {{name}}.',
-          'toast.refreshing': 'The lists are being checked; refresh the status for the result.',
+          'toast.refreshing': 'The update has started; the List column shows how far it is.',
           'source.blocked': 'Blocked',
           'unit.ms': '{{value}} ms',
           'help.interfaces': 'Separated by commas or spaces, at most 16.',
@@ -466,7 +521,7 @@
           'hint.groupKeyFixed': 'A group key cannot change once saved; to rename, add a new group and delete this one.',
           'help.url': 'Fetched again at every check; the format is recognized: hosts, AdBlock, dnsmasq, plain domains, Clash / Mihomo / Surge / Quantumult X rules as text or YAML, v2fly domain lists, .srs and .json of sing-box, .mrs of Mihomo, geosite.dat of V2Ray. Only names and suffixes are used; keywords, patterns and IP rules are skipped.',
           'help.category': 'For a geosite.dat only: the categories to use, separated by commas, at most 16, such as cn or geolocation-!cn. google@ads takes only the domains marked ads. Other formats ignore this field.',
-          'help.listInterface': 'The list is downloaded over this interface; empty leaves the choice to the routing table.',
+          'help.listInterface': 'The list is downloaded over this interface. The field offers this host\'s interfaces and VPN exits, and takes any other name; empty leaves the choice to the routing table.',
           'hint.noGroups': 'There is no other upstream group yet: add one under Other Upstream Groups to forward to it.',
           'status.unsaved': 'Unsaved',
           'value.new': 'The new entry',
@@ -474,7 +529,52 @@
           'confirm.discardMessage': '{{name}} has unsaved changes. Switching or reloading discards them.',
           'action.discard': 'Discard',
           'action.keepEditing': 'Keep Editing',
-          'confirm.deleteGroupUsed': 'Rule sets {{rules}} forward their domains to {{name}}; after it is deleted they stop working.'
+          'confirm.deleteGroupUsed': 'Rule sets {{rules}} forward their domains to {{name}}; after it is deleted they stop working.',
+          'field.listSource': 'List From',
+          'value.url': 'Subscription URL',
+          'value.file': 'Uploaded file',
+          'field.file': 'List File',
+          'help.file': 'A list uploaded to this host; its format is recognized as for a subscription. Text, YAML, JSON and geosite.dat may be 64 MiB, .srs and .mrs 8 MiB; 16 files are kept. Uploading a file under the same name replaces it, and the rule sets that use it read it again.',
+          'value.noFile': 'No uploaded files yet',
+          'value.fileMissing': '{{name}} (missing)',
+          'action.upload': 'Upload File',
+          'action.deleteFile': 'Delete File',
+          'action.category': 'Set Geosite Categories',
+          'status.uploading': 'Uploading',
+          'confirm.replaceFileTitle': 'Replace file?',
+          'confirm.replaceFileMessage': '{{name}} exists already. The upload replaces it, and the rule sets that use it read it again.',
+          'action.replace': 'Replace',
+          'confirm.deleteFileTitle': 'Delete file?',
+          'confirm.deleteFileMessage': 'Deletes the uploaded file {{name}} from this host. This cannot be undone.',
+          'toast.fileUploaded': 'Uploaded {{name}}; save the rule set to use it.',
+          'toast.fileReplaced': 'Replaced {{name}}.',
+          'toast.fileDeleted': 'Deleted the file {{name}}.',
+          'hint.fileInUse': 'In use by rule set {{rules}}.',
+          'hint.filesUnsupported': 'This Veer version cannot take file uploads.',
+          'error.fileRequired': 'Upload or choose a list file.',
+          'error.fileName': 'The file name has no usable characters; rename the file and upload it again.',
+          'error.fileSize': 'The file is larger than {{max}} and cannot be uploaded.',
+          'field.proxy': 'Download Proxy (optional)',
+          'help.proxy': 'The list is downloaded through this proxy, written as http://host:port or socks5://host:port; the proxy looks the names up.',
+          'field.proxyUser': 'Proxy User (optional)',
+          'field.proxyPassword': 'Proxy Password (optional)',
+          'hint.passwordSaved': 'Saved; leave empty to keep',
+          'error.proxy': 'Write the download proxy as http://host:port or socks5://host:port; its user name and password have fields of their own.',
+          'error.proxyUser': 'A proxy password needs a user name.',
+          'choice.exit': 'VPN exit {{name}}',
+          'choice.down': 'down',
+          'list.updating': 'Updating…',
+          'list.updatingBytes': 'Updating… {{done}}',
+          'list.updatingOf': 'Updating… {{done}} / {{total}}',
+          'list.waiting': 'Waiting to update',
+          'lookup.exit': 'VPN Exit',
+          'exit.kept': '{{count}} addresses registered',
+          'exit.partly': '{{kept}} of {{count}} addresses registered',
+          'exit.none': 'No addresses in the answer',
+          'exit.notNeeded': 'Not needed',
+          'exit.missed': 'Not registered',
+          'exit.gone': 'A full table drops the addresses that end first. Flush the cache and look the name up again to register them anew.',
+          'exit.keptHint': 'The name belongs to an upstream group that uses the VPN exit: steered devices reach these addresses through their exit.'
         }
       };
 
@@ -483,11 +583,17 @@
       const RECORD_KEY = 'default';
       const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' };
       const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false };
-      const RULE_DEFAULTS = { action: 'block', domains: [], url: '', category: '', interval_hours: 24, interface: '' };
+      const RULE_DEFAULTS = { action: 'block', domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' };
       const MAX_DOMAINS = 2000;
       const MAX_CATEGORIES = 16;
       const LOOKUP_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'PTR', 'HTTPS'];
       const STATUS_REFRESH_MS = 5000;
+      // While a list is being read, its progress is shown about as it moves.
+      const UPDATING_REFRESH_MS = 1000;
+      const FILE_AREA = 'rulesets';
+      const INTERFACE_LIST = 'dns-interfaces';
+      const PROXY_LIST = 'dns-proxies';
+      const REDACTED = '__redacted__';
 
       const textBindings = [];
       const attrBindings = [];
@@ -506,6 +612,14 @@
       let rulesShape = '';
       const ruleLive = new Map();
       let statusInFlight = false;
+      let updatingTimer = 0;
+      let interfaceChoices = [];
+      let listFiles = [];
+      let uploading = null;
+      // The category field was opened by hand or had something in it; and
+      // whether the host keeps a proxy password for the edited rule set.
+      let categoryOpen = false;
+      let passwordSaved = false;
       let editing = null;
       let editorError = '';
       let lookupResult = null;
@@ -695,6 +809,32 @@
         return names.length > MAX_CATEGORIES ? null : names;
       }
 
+      // Whether a URL or file name looks like a geosite.dat, whose categories
+      // have to be named.
+      function looksLikeGeosite(source) {
+        const name = String(source || '').split(/[?#]/)[0].split('/').pop();
+        return /geosite/i.test(name) || /\.dat$/i.test(name);
+      }
+      // The name an uploaded file is kept under; '' when nothing usable is left.
+      function listFileName(name) {
+        let out = String(name || '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^[^A-Za-z0-9]+/, '');
+        if (out.length > 64) out = out.slice(out.length - 64).replace(/^[^A-Za-z0-9]+/, '');
+        return out;
+      }
+      // http://host:port or socks5://host:port, without credentials.
+      function validProxy(text) {
+        const match = /^(?:http|socks5h?):\/\/(\[[0-9a-f:.]+\]|[^\s:\/?#@\[\]]+):(\d{1,5})\/?$/i.exec(text);
+        return !!match && Number(match[2]) >= 1 && Number(match[2]) <= 65535;
+      }
+      function bytes(value) {
+        let number = Math.max(0, Number(value) || 0);
+        if (number < 1024) return number + ' B';
+        const units = ['KiB', 'MiB', 'GiB'];
+        let unit = -1;
+        do { number /= 1024; unit++; } while (number >= 1024 && unit < units.length - 1);
+        return (number >= 100 ? Math.round(number) : number.toFixed(1)) + ' ' + units[unit];
+      }
+
       // ---- elements -----------------------------------------------------
 
       const status = F.status(T('status.idle'));
@@ -724,13 +864,24 @@
       }
       const strategySelect = select(['race', 'order']);
       const blockResponseSelect = select(['zero', 'nxdomain']);
-      const upstreamInterfaceInput = mono(input('', 'wg0'));
+      // An interface field offers the host's interfaces and VPN exits, and
+      // takes any other name: an interface may appear later.
+      const interfaceList = F.h('datalist', { attrs: { id: INTERFACE_LIST } });
+      const proxyList = F.h('datalist', { attrs: { id: PROXY_LIST } });
+      function interfaceInput() {
+        const el = mono(input('', 'wg0'));
+        el.setAttribute('list', INTERFACE_LIST);
+        el.setAttribute('autocomplete', 'off');
+        el.addEventListener('focus', function () { loadInterfaces(); });
+        return el;
+      }
+      const upstreamInterfaceInput = interfaceInput();
       const upstreamExitInput = checkbox(false);
       const groupExitInput = checkbox(false);
       const groupKeyInput = mono(input('', 'office'));
       const groupServersInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '3', placeholder: '10.8.0.1\n10.8.0.2:53' } }));
       const groupStrategySelect = select(['race', 'order']);
-      const groupInterfaceInput = mono(input('', 'wg0'));
+      const groupInterfaceInput = interfaceInput();
       const groupEditorTitle = F.h('h3', { className: 'dns-section-title' });
       const groupErrorBody = F.h('div');
       const groupsBody = F.h('div', { className: F.classes.stack });
@@ -740,7 +891,18 @@
       const ruleDomainsInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '5', placeholder: 'ads.example.com\n=tracker.example.net' } }));
       const ruleUrlInput = mono(input('', 'https://example.com/hosts.txt'));
       const ruleCategoryInput = mono(input('', 'cn, geolocation-!cn'));
-      const ruleInterfaceInput = mono(input('', 'eth0'));
+      const ruleInterfaceInput = interfaceInput();
+      const ruleSourceSelect = select(['url', 'file']);
+      const ruleFileSelect = mono(F.h('select', { className: F.classes.input }));
+      const ruleFileInput = F.h('input', { className: 'dns-file-input', attrs: { type: 'file', hidden: true, tabindex: '-1', 'aria-hidden': 'true' } });
+      const ruleFileProgress = F.h('progress', { attrs: { max: '100', value: '0', hidden: true } });
+      const ruleProxyInput = mono(input('', 'socks5://192.168.1.2:1080'));
+      ruleProxyInput.setAttribute('list', PROXY_LIST);
+      ruleProxyInput.setAttribute('autocomplete', 'off');
+      const ruleProxyUserInput = mono(input('', ''));
+      ruleProxyUserInput.setAttribute('autocomplete', 'off');
+      const ruleProxyPasswordInput = mono(input('', '', 'password'));
+      ruleProxyPasswordInput.setAttribute('autocomplete', 'new-password');
       const ruleEnabledInput = checkbox(true);
       const ruleEditorTitle = F.h('h3', { className: 'dns-section-title' });
       const ruleErrorBody = F.h('div');
@@ -786,6 +948,13 @@
       const refreshListsButton = i18nButton('action.refreshLists', function () { refreshLists(''); }, true);
       const ruleSaveButton = i18nButton('action.save', function () { saveRule(); });
       const ruleCancelButton = i18nButton('action.cancel', function () { closeRuleEditor(); }, true);
+      const uploadButton = i18nButton('action.upload', function () { ruleFileInput.click(); }, true);
+      const deleteFileButton = i18nButton('action.deleteFile', function () { deleteFile(ruleFileSelect.value); }, true);
+      const categoryButton = i18nButton('action.category', function () {
+        categoryOpen = true;
+        syncListFields();
+        ruleCategoryInput.focus();
+      }, true);
       const groupField = field('field.upstreamGroup', ruleGroupSelect);
       const noGroupsNote = F.h('div', { className: 'dns-full', attrs: { hidden: true } });
       const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
@@ -801,6 +970,19 @@
         groupErrorBody,
         F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [groupCancelButton, groupSaveButton])
       ]);
+      const urlField = field('field.url', ruleUrlInput, 'dns-wide', 'help.url');
+      const fileBox = F.h('div', { className: 'dns-file-row dns-wide' }, [
+        field('field.file', ruleFileSelect, '', 'help.file'), uploadButton, deleteFileButton, ruleFileProgress, ruleFileInput
+      ]);
+      const categoryField = field('field.category', ruleCategoryInput, '', 'help.category');
+      // Hidden as a whole: setButtonState shows the button it is given.
+      const categoryMore = F.h('div', { className: 'dns-more' }, [categoryButton]);
+      const downloadFields = [
+        field('field.interval', numberInputs.interval_hours),
+        field('field.listInterface', ruleInterfaceInput, '', 'help.listInterface'),
+        field('field.proxy', ruleProxyInput, 'dns-wide', 'help.proxy')
+      ];
+      const proxyFields = [field('field.proxyUser', ruleProxyUserInput, 'dns-wide'), field('field.proxyPassword', ruleProxyPasswordInput, 'dns-wide')];
       const ruleEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         ruleEditorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
@@ -810,15 +992,26 @@
           checkField('field.hostEnabled', ruleEnabledInput),
           noGroupsNote,
           field('field.domains', ruleDomainsInput, 'dns-full', 'rules.domainsHint'),
-          field('field.url', ruleUrlInput, 'dns-wide', 'help.url'),
-          field('field.category', ruleCategoryInput, '', 'help.category'),
-          field('field.interval', numberInputs.interval_hours),
-          field('field.listInterface', ruleInterfaceInput, '', 'help.listInterface')
-        ]),
+          field('field.listSource', ruleSourceSelect),
+          urlField,
+          fileBox,
+          categoryField,
+          categoryMore
+        ].concat(downloadFields, proxyFields)),
         ruleErrorBody,
         F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [ruleCancelButton, ruleSaveButton])
       ]);
       ruleActionSelect.addEventListener('change', function () { syncRuleForm(); });
+      ruleSourceSelect.addEventListener('change', function () {
+        syncListFields();
+        if (ruleSourceSelect.value === 'file') loadFiles();
+      });
+      [ruleUrlInput, ruleProxyInput, ruleFileSelect].forEach(function (control) {
+        control.addEventListener('input', function () { syncListFields(); });
+        control.addEventListener('change', function () { syncListFields(); });
+      });
+      ruleCategoryInput.addEventListener('input', function () { categoryOpen = true; });
+      ruleFileInput.addEventListener('change', function () { uploadFile(ruleFileInput.files && ruleFileInput.files[0]); });
       const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         editorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
@@ -872,6 +1065,10 @@
         buttonState(refreshListsButton, 'action.refreshLists', true);
         buttonState(ruleSaveButton, 'action.save', true);
         buttonState(ruleCancelButton, 'action.cancel', false);
+        buttonState(categoryButton, 'action.category', false);
+        buttonState(uploadButton, 'action.upload', true);
+        buttonState(deleteFileButton, 'action.deleteFile', true);
+        syncFileButtons();
       }
       function setStatus(key) {
         statusKey = key;
@@ -997,6 +1194,147 @@
           return;
         }
         saveRecord(saveUpstreamsButton, 'upstreams', data, 'toast.upstreamsSaved');
+      }
+
+      // ---- interfaces and files ------------------------------------------
+
+      let interfacesAsked = 0;
+      async function loadInterfaces() {
+        if (Date.now() - interfacesAsked < 10000) return;
+        interfacesAsked = Date.now();
+        try {
+          const response = await F.action('interfaces', {});
+          const found = response && response.result && response.result.interfaces;
+          interfaceChoices = Array.isArray(found) ? found : [];
+        } catch (e) {
+          // Only suggestions: every name can still be typed.
+          interfaceChoices = [];
+        }
+        renderInterfaceChoices();
+      }
+      function interfaceLabel(choice) {
+        const parts = [String(choice.name)];
+        if (choice.exit) parts.push(T('choice.exit', { name: choice.exit }));
+        if (Array.isArray(choice.addresses) && choice.addresses.length) parts.push(String(choice.addresses[0]));
+        if (!choice.up) parts.push(T('choice.down'));
+        return parts.join(' · ');
+      }
+      function renderInterfaceChoices() {
+        interfaceList.replaceChildren.apply(interfaceList, interfaceChoices.map(function (choice) {
+          return F.h('option', { text: interfaceLabel(choice), attrs: { value: String(choice.name), label: interfaceLabel(choice) } });
+        }));
+      }
+      // The proxies other rule sets use already.
+      function renderProxyChoices() {
+        const used = Array.from(new Set(ruleRecords.map(function (record) { return String(ruleData(record).proxy || ''); }).filter(Boolean))).sort();
+        proxyList.replaceChildren.apply(proxyList, used.map(function (proxy) { return F.h('option', { attrs: { value: proxy } }); }));
+      }
+      function fileArea() {
+        const areas = F.files && Array.isArray(F.files.areas) ? F.files.areas : [];
+        return areas.find(function (area) { return area.area === FILE_AREA && Array.isArray(area.methods) && area.methods.includes('put'); }) || null;
+      }
+      async function loadFiles() {
+        if (!fileArea()) return;
+        try {
+          const response = await F.files.list(FILE_AREA);
+          listFiles = response && Array.isArray(response.files) ? response.files : [];
+        } catch (e) {
+          notifyError(e);
+        }
+        renderFileChoices();
+      }
+      function renderFileChoices(chosen) {
+        const current = chosen || ruleFileSelect.value;
+        const names = listFiles.map(function (file) { return String(file.name); }).sort();
+        const options = listFiles.slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); }).map(function (file) {
+          return F.h('option', { text: file.name + ' · ' + bytes(file.bytes), attrs: { value: file.name } });
+        });
+        if (current && !names.includes(current)) options.unshift(F.h('option', { text: T('value.fileMissing', { name: current }), attrs: { value: current } }));
+        if (!options.length) options.push(F.h('option', { text: T('value.noFile'), attrs: { value: '' } }));
+        ruleFileSelect.replaceChildren.apply(ruleFileSelect, options);
+        if (current) ruleFileSelect.value = current;
+        syncListFields();
+      }
+      function fileUsers(name) {
+        return ruleRecords.filter(function (record) { return name && ruleData(record).file === name; }).map(ruleName);
+      }
+      function syncFileButtons() {
+        const name = ruleFileSelect.value;
+        const users = fileUsers(name);
+        if (uploading) F.setButtonState(uploadButton, { label: T('status.uploading'), busy: true, disabled: false, title: '' });
+        if (!fileArea()) {
+          F.setButtonState(uploadButton, { label: T('action.upload'), busy: false, disabled: true, title: T('hint.filesUnsupported') });
+        }
+        if (!listFiles.some(function (file) { return file.name === name; }) || users.length) {
+          F.setButtonState(deleteFileButton, { label: T('action.deleteFile'), busy: false, disabled: true, title: users.length ? T('hint.fileInUse', { rules: users.join(', ') }) : '' });
+        }
+      }
+      async function uploadFile(file) {
+        ruleFileInput.value = '';
+        const area = fileArea();
+        if (!file || !area || readOnly() || pendingButton || uploading) return;
+        const name = listFileName(file.name);
+        ruleError = '';
+        if (!name) ruleError = T('error.fileName');
+        else if (area.max_bytes && file.size > area.max_bytes) ruleError = T('error.fileSize', { max: bytes(area.max_bytes) });
+        if (ruleError) {
+          renderRuleEditor();
+          return;
+        }
+        uploading = name;
+        ruleFileProgress.value = 0;
+        try {
+          await loadFiles();
+          const replaces = listFiles.some(function (item) { return item.name === name; });
+          if (replaces && !(await F.confirm({
+            title: T('confirm.replaceFileTitle'),
+            message: T('confirm.replaceFileMessage', { name }),
+            confirmText: T('action.replace'),
+            cancelText: T('action.cancel'),
+            danger: true
+          }))) return;
+          ruleFileProgress.hidden = false;
+          renderRuleEditor();
+          let sent = false;
+          await runTask(uploadButton, T('status.uploading'), async function () {
+            await F.files.put(FILE_AREA, name, file, { onProgress: function (step) {
+              if (step && step.total) ruleFileProgress.value = Math.min(100, 100 * step.loaded / step.total);
+            } });
+            sent = true;
+          });
+          if (!sent) return;
+          await loadFiles();
+          if (ruleFileSelect.value !== name) setDirty('rule', true);
+          renderFileChoices(name);
+          notify(T(replaces ? 'toast.fileReplaced' : 'toast.fileUploaded', { name }));
+          if (fileUsers(name).length) loadStatus();
+        } catch (e) {
+          ruleError = F.errorText(e);
+        } finally {
+          uploading = null;
+          ruleFileProgress.hidden = true;
+          syncButtons();
+          renderRuleEditor();
+        }
+      }
+      async function deleteFile(name) {
+        if (!name || readOnly() || pendingButton) return;
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.deleteFileTitle'),
+            message: T('confirm.deleteFileMessage', { name }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed || readOnly()) return;
+          await F.files.remove(FILE_AREA, name);
+          notify(T('toast.fileDeleted', { name }));
+          ruleFileSelect.replaceChildren();
+        } catch (e) {
+          notifyError(e);
+        }
+        await loadFiles();
       }
 
       // ---- local names --------------------------------------------------
@@ -1323,6 +1661,23 @@
         noGroupsNote.hidden = !noGroups;
         F.requestResize();
       }
+      // The fields of the chosen source: where a URL is fetched from and
+      // which way, or the file; the categories only where they mean something.
+      function syncListFields() {
+        const fromFile = ruleSourceSelect.value === 'file';
+        urlField.hidden = fromFile;
+        fileBox.hidden = !fromFile;
+        downloadFields.forEach(function (node) { node.hidden = fromFile; });
+        proxyFields.forEach(function (node) { node.hidden = fromFile || !ruleProxyInput.value.trim(); });
+        const source = fromFile ? ruleFileSelect.value : ruleUrlInput.value.trim();
+        const state = ruleEditing && view && view.lists && view.lists[ruleEditing.key];
+        const geosite = categoryOpen || looksLikeGeosite(source) || (ruleEditing && source === ruleEditing.source && !!state && state.format === 'geosite');
+        categoryField.hidden = !geosite;
+        categoryMore.hidden = geosite;
+        ruleProxyPasswordInput.placeholder = passwordSaved ? T('hint.passwordSaved') : '';
+        syncButtons();
+        F.requestResize();
+      }
       async function openRuleEditor(record) {
         const key = record ? record.key : '';
         if (ruleEditing && ruleEditing.key === key) {
@@ -1341,10 +1696,20 @@
           ruleGroupSelect.value = data.upstream;
         }
         ruleDomainsInput.value = Array.isArray(data.domains) ? data.domains.join('\n') : '';
+        ruleSourceSelect.value = data.file ? 'file' : 'url';
         ruleUrlInput.value = String(data.url || '');
         ruleCategoryInput.value = String(data.category || '');
         numberInputs.interval_hours.value = String(data.interval_hours);
         ruleInterfaceInput.value = String(data.interface || '');
+        ruleProxyInput.value = String(data.proxy || '');
+        ruleProxyUserInput.value = String(data.proxy_username || '');
+        ruleProxyPasswordInput.value = '';
+        passwordSaved = !!data.proxy_password;
+        categoryOpen = !!data.category;
+        ruleEditing.source = String(data.file || data.url || '');
+        ruleFileSelect.replaceChildren();
+        renderFileChoices(String(data.file || ''));
+        if (data.file) loadFiles();
         ruleEnabledInput.checked = record ? ruleEnabled(record) : true;
         setDirty('rule', false);
         renderRuleEditor();
@@ -1367,7 +1732,12 @@
         const name = ruleNameInput.value.trim();
         const action = ruleActionSelect.value;
         const domains = ruleDomainsInput.value.split('\n').map(function (line) { return line.trim(); }).filter(Boolean);
-        const url = ruleUrlInput.value.trim();
+        const fromFile = ruleSourceSelect.value === 'file';
+        const url = fromFile ? '' : ruleUrlInput.value.trim();
+        const file = fromFile ? ruleFileSelect.value : '';
+        const proxy = fromFile ? '' : ruleProxyInput.value.trim();
+        const proxyUser = proxy ? ruleProxyUserInput.value.trim() : '';
+        const typedPassword = proxy ? ruleProxyPasswordInput.value : '';
         const categories = geositeCategories(ruleCategoryInput.value);
         let interval;
         try {
@@ -1377,10 +1747,13 @@
           ruleError = F.errorText(e);
         }
         if (!ruleError && !name) ruleError = T('error.nameRequired');
-        if (!ruleError && !domains.length && !url) ruleError = T('error.domainsOrUrl');
+        if (!ruleError && fromFile && !file) ruleError = T('error.fileRequired');
+        if (!ruleError && !domains.length && !url && !file) ruleError = T('error.domainsOrUrl');
         if (!ruleError && domains.length > MAX_DOMAINS) ruleError = T('error.domainsMax');
         if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = T('error.url');
         if (!ruleError && !categories) ruleError = T('error.category');
+        if (!ruleError && proxy && !validProxy(proxy)) ruleError = T('error.proxy');
+        if (!ruleError && typedPassword && !proxyUser) ruleError = T('error.proxyUser');
         if (!ruleError && action === 'forward' && !ruleGroupSelect.value) ruleError = T('error.groupRequired');
         if (ruleError) {
           renderRuleEditor();
@@ -1389,8 +1762,13 @@
         const key = ruleEditing.key || ruleKey(name, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
         const previous = ruleRecords.find(function (record) { return record.key === key; });
         const enabled = ruleEnabledInput.checked;
-        const data = Object.assign({}, previous && previous.data || {}, { name, action, domains, url, category: categories.join(', '), interval_hours: interval, interface: ruleInterfaceInput.value.trim(), enabled });
+        const data = Object.assign({}, previous && previous.data || {}, { name, action, domains, url, file, category: categories.join(', '), interval_hours: interval, interface: fromFile ? '' : ruleInterfaceInput.value.trim(), proxy, proxy_username: proxyUser, enabled });
         if (action === 'forward') data.upstream = ruleGroupSelect.value; else delete data.upstream;
+        // The host keeps the password it has when the field is left out, and
+        // drops it when the field is empty.
+        delete data.proxy_password;
+        if (typedPassword) data.proxy_password = typedPassword;
+        else if (passwordSaved && !proxyUser) data.proxy_password = '';
         setBusy(ruleSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
@@ -1453,15 +1831,30 @@
         const names = { text: T('format.text'), yaml: 'YAML', json: 'sing-box JSON', srs: 'sing-box .srs', mrs: 'Mihomo .mrs', geosite: 'geosite.dat' };
         return names[format] || String(format);
       }
+      function updatingList(key) {
+        const updating = view && view.updating;
+        return updating && typeof updating === 'object' && updating[key] || null;
+      }
+      function updatingPill(updating) {
+        if (updating.state !== 'running') return pill(T('list.waiting'), 'off');
+        const done = Number(updating.bytes) || 0;
+        const total = Number(updating.total) || 0;
+        const text = !done ? T('list.updating') : (total ? T('list.updatingOf', { done: bytes(done), total: bytes(total) }) : T('list.updatingBytes', { done: bytes(done) }));
+        const node = pill(text, 'live');
+        node.classList.add('dns-updating');
+        return node;
+      }
       function listCell(record) {
         const data = ruleData(record);
-        if (!data.url) return '—';
+        if (!data.url && !data.file) return '—';
         const state = view && view.lists && view.lists[record.key];
-        if (!state || (!state.revision && state.state !== 'error')) return pill(T('list.never'), 'off');
-        const parts = [];
+        const updating = updatingList(record.key);
+        const parts = updating ? [updatingPill(updating)] : [];
+        if (!state || (!state.revision && state.state !== 'error')) return parts[0] || pill(T('list.never'), 'off');
         if (state.revision) parts.push(F.h('span', { text: T('list.ok', { count: count(state.entries), time: when(state.fetched_at) }) }));
         if (state.state === 'error') parts.push(F.h('span', { className: 'dns-error-text', text: T('list.error', { error: String(state.error || '') }) }));
         const details = [];
+        if (data.file) details.push(String(data.file));
         if (state.revision && state.format) details.push(listFormat(state.format));
         if (state.revision && state.skipped) details.push(T('list.skipped', { count: count(state.skipped) }));
         if (ruleEnabled(record) && state.next_at) details.push(T('list.next', { time: when(state.next_at) }));
@@ -1494,6 +1887,7 @@
         setLive(live.hits, ruleHits(record.key));
       }
       function renderRules() {
+        renderProxyChoices();
         const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
         if (shape === rulesShape) {
           ruleRecords.forEach(function (record) { const live = ruleLive.get(record.key); if (live) fillRuleLive(live, record); });
@@ -1518,7 +1912,7 @@
             ruleLive.set(record.key, live);
             fillRuleLive(live, record);
             const buttons = [];
-            if (enabled && data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
+            if (enabled && (data.url || data.file)) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
             buttons.push(rowButton('action.edit', function () { openRuleEditor(record); }));
             buttons.push(rowButton('action.delete', function () { deleteRule(record); }, true));
             return [
@@ -1553,7 +1947,15 @@
         } finally {
           statusInFlight = false;
           renderStatus();
+          followUpdates();
         }
+      }
+      // While lists are being read or wait for it, the status is read more often.
+      function followUpdates() {
+        window.clearTimeout(updatingTimer);
+        const updating = view && view.updating;
+        if (viewError || !updating || !Object.keys(updating).length || document.visibilityState === 'hidden') return;
+        updatingTimer = window.setTimeout(function () { loadStatus(); }, UPDATING_REFRESH_MS);
       }
       function stat(labelKey, value) {
         return F.stat(T(labelKey), value);
@@ -1719,6 +2121,20 @@
         renderLookup();
         loadStatus();
       }
+      // What became of the addresses of a name in a group marked for the VPN
+      // exit: whether they are in VPN Core's table, and if not, why.
+      function exitResult(exit) {
+        const params = { count: count(exit.addresses), kept: count(exit.kept) };
+        const failed = exit.error ? T('exits.failed', { error: String(exit.error) }) : '';
+        switch (exit.state) {
+          case 'kept': return { text: T('exit.kept', params), tone: 'live', hint: T('exit.keptHint') };
+          case 'partly': return { text: T('exit.partly', params), tone: 'warn', hint: failed ? '' : T('exit.gone'), error: failed };
+          case 'no_address': return { text: T('exit.none'), tone: 'off' };
+          case 'waiting': return { text: T('exit.notNeeded'), tone: 'off', hint: T('exits.waiting') };
+          case 'unsupported': return { text: T('exit.missed'), tone: 'warn', hint: T('exits.unsupported') };
+          default: return { text: T('exit.missed'), tone: 'warn', hint: failed ? '' : T('exit.gone'), error: failed };
+        }
+      }
       function renderLookup() {
         lookupBody.replaceChildren();
         if (lookupError) lookupBody.appendChild(note(lookupError, true, function () { lookupError = ''; }));
@@ -1731,11 +2147,18 @@
         if (result.rule) source += ' · ' + result.rule;
         if (result.server) source += ' · ' + result.server;
         if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + T('stats.group', { name: result.upstream });
+        const exit = result.through_exit && typeof result.through_exit === 'object' ? exitResult(result.through_exit) : null;
         lookupBody.appendChild(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
           F.stat(T('lookup.source'), source),
           F.stat(T('lookup.rcode'), result.rcode || '—'),
-          F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms))
+          F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms)),
+          exit ? F.h('div', { className: F.classes.stat + ' dns-lookup-exit' }, [
+            F.h('span', { className: F.classes.statLabel, text: T('lookup.exit') }),
+            F.h('span', { className: F.classes.statValue }, [pill(exit.text, exit.tone)])
+          ]) : null
         ]));
+        if (exit && exit.hint) lookupBody.appendChild(empty(exit.hint));
+        if (exit && exit.error) lookupBody.appendChild(note(exit.error, true));
         const answers = Array.isArray(result.answers) ? result.answers : [];
         if (answers.length) {
           lookupBody.appendChild(nodeTable(
@@ -1764,6 +2187,8 @@
         renderGroupEditor();
         renderRuleEditor();
         syncRuleForm();
+        renderInterfaceChoices();
+        renderFileChoices();
         renderHosts();
         renderGroups();
         renderStatus();
@@ -1778,7 +2203,7 @@
       trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput, upstreamExitInput]);
       trackDirty('host', [hostNameInput, hostAddressesInput, hostEnabledInput]);
       trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput, groupExitInput]);
-      trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleDomainsInput, ruleUrlInput, ruleCategoryInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput]);
+      trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleDomainsInput, ruleUrlInput, ruleCategoryInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput, ruleSourceSelect, ruleFileSelect, ruleProxyInput, ruleProxyUserInput, ruleProxyPasswordInput]);
 
       const page = F.h('main', { className: F.classes.page + ' dns-page' }, [
         F.stack([
@@ -1825,7 +2250,9 @@
           F.card([
             cardHead('rules.title', 'rules.desc', F.h('div', { className: 'dns-head-actions' }, [refreshListsButton, addRuleButton])),
             ruleEditor,
-            rulesBody
+            rulesBody,
+            interfaceList,
+            proxyList
           ]),
           F.card([
             cardHead('hosts.title', ['hosts.desc', 'hosts.wildcard'], addHostButton),
@@ -1860,6 +2287,7 @@
       renderGroups();
       renderRules();
       syncRuleForm();
+      syncListFields();
       renderStatus();
       if (F.headerActions) F.headerActions([saveSettingsButton]);
       setStatus('status.loading');
@@ -1868,6 +2296,7 @@
         .catch(function (e) { setStatus('status.idle'); notifyError(e); })
         .finally(F.requestResize);
       loadStatus();
+      loadInterfaces();
       // The status is read every few seconds while the page is visible, at
       // once when it becomes visible again, and never while it is hidden.
       const statusTimer = window.setInterval(function () {
@@ -1878,6 +2307,7 @@
       });
       window.addEventListener('pagehide', function () {
         window.clearInterval(statusTimer);
+        window.clearTimeout(updatingTimer);
       });
     })();
   </script>

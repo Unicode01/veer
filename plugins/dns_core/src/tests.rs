@@ -539,3 +539,57 @@ fn a_marked_group_follows_the_maps_vpn_core_shares() {
     f.h.fake.edit_record("upstreams", "abroad", |data| data["through_exit"] = json!("yes"));
     assert_eq!(f.apply("upstreams").unwrap_err().to_string(), "upstream group abroad: through_exit must be true or false, not \"yes\"");
 }
+
+/// The lookup says what became of the addresses of a name that belongs
+/// behind an exit, whether the answer is new or from the cache.
+#[test]
+fn a_lookup_tells_whether_the_addresses_are_kept_behind_the_exit() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 1500];
+        while let Ok((size, from)) = upstream.recv_from(&mut buffer) {
+            let query = &buffer[..size];
+            let addresses: &[[u8; 4]] = if crate::wire::parse_query(query).unwrap().qtype == TYPE_A { &[[192, 0, 2, 1], [192, 0, 2, 2]] } else { &[] };
+            let _ = upstream.send_to(&crate::wire::testing::a_response(query, 300, addresses), from);
+        }
+    });
+    let mut f = fixture();
+    let shared: Arc<Mutex<Option<[MemoryMap; 2]>>> = Arc::new(Mutex::new(None));
+    let maps = shared.clone();
+    f.h.fake.adapter("ebpf.mapOpen", move |args| {
+        let maps = maps.lock().unwrap();
+        Ok(maps.as_ref().ok_or("vpn_core does not share it".to_string())?[(args[1] == "steer_proxy_v6") as usize].reply())
+    });
+    f.h.fake.put_record("upstreams", "default", json!({"servers": [address]}), true);
+    f.h.fake.put_record("upstreams", "abroad", json!({"servers": [address], "through_exit": true}), true);
+    f.h.fake.put_record("rules", "abroad", json!({"action": "forward", "upstream": "abroad", "domains": ["abroad.example"]}), true);
+    f.running();
+    let lookup = |f: &mut Fixture, name: &str, qtype: &str| {
+        let found = f.h.query("lookup", json!({"name": name, "type": qtype}));
+        (found["source"].as_str().unwrap().to_string(), found["through_exit"].clone())
+    };
+
+    // Nothing to say about the other names.
+    assert_eq!(lookup(&mut f, "www.example", "A"), ("upstream".into(), Value::Null));
+    assert_eq!(lookup(&mut f, "www.example", "A"), ("cache".into(), Value::Null));
+    assert_eq!(lookup(&mut f, "nas.lan", "A"), ("hosts".into(), Value::Null));
+
+    let says = |state: &str, addresses: u32, kept: u32| json!({"state": state, "addresses": addresses, "kept": kept, "error": ""});
+    assert_eq!(lookup(&mut f, "a.abroad.example", "A"), ("upstream".into(), says("unsupported", 2, 0)));
+    f.h.fake.set_available_features(&["ebpf.map_share.v1"]);
+    f.apply("upstreams").unwrap();
+    assert_eq!(lookup(&mut f, "a.abroad.example", "A"), ("cache".into(), says("waiting", 2, 0)));
+
+    // With the maps there, also for the answer given before them.
+    *shared.lock().unwrap() = Some([MemoryMap::new(4, 8, 16), MemoryMap::new(16, 8, 16)]);
+    f.h.emit("plugin.vpn_core.proxy_addresses", json!({"shared": true})).unwrap();
+    assert_eq!(lookup(&mut f, "a.abroad.example", "A"), ("cache".into(), says("kept", 2, 2)));
+    assert_eq!(lookup(&mut f, "b.abroad.example", "A"), ("upstream".into(), says("kept", 2, 2)));
+    assert_eq!(lookup(&mut f, "b.abroad.example", "TXT"), ("upstream".into(), says("no_address", 0, 0)));
+
+    // A full map lets go of the address that ends first: no failure.
+    *shared.lock().unwrap() = Some([MemoryMap::new(4, 8, 1), MemoryMap::new(16, 8, 1)]);
+    f.h.emit("plugin.vpn_core.proxy_addresses", json!({"shared": true})).unwrap();
+    assert_eq!(lookup(&mut f, "a.abroad.example", "A"), ("cache".into(), says("partly", 2, 1)));
+}

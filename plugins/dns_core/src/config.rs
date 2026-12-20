@@ -264,11 +264,77 @@ pub struct RuleRecord {
     pub domains: Vec<u64>,
     /// The subscription address; empty without one.
     pub url: String,
-    /// The categories to read when that is a geosite.dat.
+    /// An uploaded file (in the area [`lists::AREA`]) read instead of a
+    /// subscription; empty without one.
+    pub file: String,
+    /// The categories to read when either is a geosite.dat.
     pub category: String,
     pub interval_hours: u64,
     /// The interface the list is fetched over; empty picks one.
     pub interface: String,
+    /// The proxy it is fetched through.
+    pub proxy: Option<Proxy>,
+}
+
+/// The proxy of a subscription, in the form `net.http.request` takes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Proxy {
+    /// `http://host:port` or `socks5://host:port`.
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// The password stays out of logs and panics.
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.url)
+    }
+}
+
+impl Proxy {
+    fn from_record(data: &Value) -> std::result::Result<Option<Proxy>, String> {
+        let url = js::text(g(data, "proxy")).trim().to_string();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        let lower = url.to_ascii_lowercase();
+        let rest = ["http://", "socks5://", "socks5h://"].iter().find_map(|scheme| lower.strip_prefix(scheme)).map(|rest| rest.strip_suffix('/').unwrap_or(rest));
+        let host = rest.filter(|rest| url.len() <= 300 && !rest.contains(['/', '?', '#', '@']) && !rest.chars().any(|c| c.is_whitespace() || c.is_control())).and_then(split_authority);
+        if !matches!(host, Some((_, Some(_)))) {
+            return Err(format!("the proxy {url:?} is not http://host:port or socks5://host:port"));
+        }
+        let (username, password) = (js::text(g(data, "proxy_username")), js::text(g(data, "proxy_password")));
+        if [&username, &password].iter().any(|value| value.len() > 255 || value.chars().any(char::is_control)) {
+            return Err("the proxy's user name and password may have 255 bytes each and no control characters".to_string());
+        }
+        if username.is_empty() && !password.is_empty() {
+            return Err("a proxy password needs a user name".to_string());
+        }
+        Ok(Some(Proxy { url, username, password }))
+    }
+
+    /// The address it is at, when that is not a name that has to be looked
+    /// up first.
+    pub fn address(&self) -> Option<SocketAddr> {
+        let lower = self.url.to_ascii_lowercase();
+        let (_, rest) = lower.split_once("://")?;
+        let (host, port) = split_authority(rest.trim_end_matches('/'))?;
+        let host = if host == "localhost" { "127.0.0.1" } else { host };
+        Some(SocketAddr::new(host.parse().ok()?, port?))
+    }
+
+    /// The URL with `localhost` as an address: there is nobody to ask for it.
+    pub fn dial_url(&self) -> String {
+        let scheme = self.url.split("://").next().unwrap_or("http").to_ascii_lowercase();
+        self.address().map_or_else(|| self.url.clone(), |address| format!("{scheme}://{address}"))
+    }
+}
+
+/// A name the host's file areas take.
+pub fn valid_file_name(name: &str) -> bool {
+    let allowed = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    name.len() <= 128 && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && name.as_bytes().iter().all(allowed)
 }
 
 /// An `http` or `https` address with a valid host (and optional port), without spaces or fragments.
@@ -281,46 +347,42 @@ pub fn valid_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((v6, tail)) = after_open.split_once(']') else {
-            return false;
-        };
-        if v6.parse::<Ipv6Addr>().is_err() {
-            return false;
-        }
-        match tail {
-            "" => (v6, None),
-            t => match t.strip_prefix(':') {
-                Some(p) => (v6, Some(p)),
-                None => return false,
-            },
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return false;
-        }
-        (h, Some(p))
+    !authority.contains('@') && split_authority(authority).is_some()
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port` taken apart; None when the
+/// host is empty or the port is none.
+fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (v6, tail) = after_open.split_once(']')?;
+        v6.parse::<Ipv6Addr>().ok()?;
+        (v6, if tail.is_empty() { None } else { Some(tail.strip_prefix(':')?) })
     } else {
-        (authority, None)
-    };
-    if host.is_empty() {
-        return false;
-    }
-    if let Some(p) = port_str {
-        if p.is_empty() || p.parse::<u16>().is_err_and(|_| true) || p.parse::<u16>().unwrap_or(0) == 0 {
-            return false;
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, Some(port)),
+            Some(_) => return None,
+            None => (authority, None),
         }
-    }
-    true
+    };
+    let port = match port {
+        Some(port) => Some(port.parse::<u16>().ok().filter(|port| *port != 0)?),
+        None => None,
+    };
+    (!host.is_empty()).then_some((host, port))
 }
 
 impl RuleRecord {
-    /// What a table fetched for this rule set has to come from.
+    /// Names beyond the record's own come from somewhere.
+    pub fn has_list(&self) -> bool {
+        !self.url.is_empty() || !self.file.is_empty()
+    }
+
+    /// What a table stored for this rule set has to come from.
     pub fn url_hash(&self) -> String {
-        crate::lists::url_hash(&self.url, &self.category)
+        match self.file.as_str() {
+            "" => crate::lists::url_hash(&self.url, &self.category),
+            file => crate::lists::url_hash(&format!("file:{file}"), &self.category),
+        }
     }
 
     pub fn from_record(key: &str, enabled: bool, data: &Value) -> Result<RuleRecord> {
@@ -357,6 +419,13 @@ impl RuleRecord {
         if !url.is_empty() && !valid_url(&url) {
             return fail(format!("{url:?} is not an http or https address"));
         }
+        let file = js::text(g(data, "file")).trim().to_string();
+        if !file.is_empty() && !valid_file_name(&file) {
+            return fail(format!("{file:?} is not a file name"));
+        }
+        if !url.is_empty() && !file.is_empty() {
+            return fail("its list is either fetched from a URL or read from a file, not both".to_string());
+        }
         let category = match parse_category(&js::text(g(data, "category"))) {
             Ok(category) => category,
             Err(err) => return fail(err),
@@ -372,6 +441,10 @@ impl RuleRecord {
                 Err(err) => return fail(err.to_string()),
             },
         };
+        let proxy = match Proxy::from_record(data) {
+            Ok(proxy) => proxy,
+            Err(err) => return fail(err),
+        };
         Ok(RuleRecord {
             key: key.to_string(),
             name: js::text(g(data, "name")).trim().to_string(),
@@ -380,9 +453,11 @@ impl RuleRecord {
             upstream,
             domains,
             url,
+            file,
             category,
             interval_hours,
             interface,
+            proxy,
         })
     }
 }

@@ -189,6 +189,34 @@ impl Reader {
         }
     }
 
+    /// Whether a file of `size` bytes that starts with `head` can be a list
+    /// at all, told before the file is kept. Reading it tells the rest.
+    pub fn check_start(head: &[u8], size: u64) -> Result<()> {
+        if size == 0 {
+            return Err("the file is empty".to_string());
+        }
+        let head = &head[..head.len().min(HEAD)];
+        // Any category: which one is wanted is not known yet.
+        let mut reader = Reader::new("cn");
+        reader.head = head.to_vec();
+        reader.start()?;
+        let limit = reader.max_file();
+        if size > limit {
+            return Err(too_large(limit));
+        }
+        if matches!(reader.kind, Some(Kind::Text(_))) {
+            let start = head.trim_ascii_start();
+            let page = |tag: &[u8]| start.len() >= tag.len() && start[..tag.len()].eq_ignore_ascii_case(tag);
+            if head.contains(&0) || start.starts_with(b"PK\x03\x04") {
+                return Err("the file is in no format that is known here".to_string());
+            }
+            if page(b"<!doctype") || page(b"<html") {
+                return Err("the file is a web page, not a list".to_string());
+            }
+        }
+        Ok(())
+    }
+
     fn start(&mut self) -> Result<()> {
         let head = std::mem::take(&mut self.head);
         let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head);

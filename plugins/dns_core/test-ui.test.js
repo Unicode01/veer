@@ -21,12 +21,23 @@ test('DNS manifest pins the page by its hash and grants only what the page uses'
   const stored = source.replace(/\r\n/g, '\n');
   assert.equal(register.ui.sha256, crypto.createHash('sha256').update(stored, 'utf8').digest('hex'));
   assert.equal(register.ui.page, 'dns');
-  assert.deepEqual(register.ui.actions, ['flush_cache', 'lookup', 'refresh_lists', 'status']);
+  assert.deepEqual(register.ui.actions, ['flush_cache', 'interfaces', 'lookup', 'refresh_lists', 'status']);
   const actions = new Map(register.actions.map((action) => [action.id, action]));
   register.ui.actions.forEach((id) => assert.ok(actions.has(id), id));
   assert.equal(actions.get('status').runtime_update, 'runtime_query');
   assert.equal(actions.get('lookup').runtime_update, 'runtime_query');
   assert.equal(actions.get('refresh_lists').runtime_update, 'runtime_apply');
+  assert.equal(actions.get('interfaces').runtime_update, 'runtime_query');
+  // Uploaded lists: looked at before they are kept; the host asks, not the page.
+  const area = manifest.control.files.find((item) => item.area === 'rulesets');
+  assert.deepEqual(area.ui, ['list', 'put', 'delete']);
+  assert.equal(area.max_bytes, 64 * 1024 * 1024);
+  assert.equal(actions.get(area.verify_action).runtime_update, 'runtime_query');
+  assert.ok(!register.ui.actions.includes(area.verify_action));
+  assert.match(source, /const FILE_AREA = 'rulesets';/);
+  // A proxy password is kept encrypted and never reaches the page.
+  assert.deepEqual(register.resources.find((item) => item.id === 'rules').secret_fields, ['proxy_password']);
+  assert.deepEqual(manifest.control.resource_access, [{ plugin: 'vpn_core', resource: 'egress_target_plans', methods: ['list'] }]);
   // The list states come with the status action, not from a resource.
   assert.ok(!register.ui.resources.some((entry) => entry.resource === 'list_state'));
   assert.deepEqual(register.ui.resources.find((entry) => entry.resource === 'rules').methods, ['list', 'create', 'update', 'delete']);
@@ -46,6 +57,10 @@ test('DNS page reads the status every 5 s only while it is visible', () => {
   assert.match(source, /addEventListener\('pagehide', function \(\) \{\n\s+window\.clearInterval\(statusTimer\);/);
   // One status request at a time.
   assert.match(source, /if \(statusInFlight\) return;/);
+  // About once a second while lists are being read, and only then.
+  assert.match(source, /const UPDATING_REFRESH_MS = 1000;/);
+  assert.match(source, /if \(viewError \|\| !updating \|\| !Object\.keys\(updating\)\.length \|\| document\.visibilityState === 'hidden'\) return;/);
+  assert.match(source, /window\.clearInterval\(statusTimer\);\n\s+window\.clearTimeout\(updatingTimer\);/);
 });
 
 test('DNS page turns off its write buttons in read-only mode and keeps the queries', () => {
@@ -54,10 +69,10 @@ test('DNS page turns off its write buttons in read-only mode and keeps the queri
   // A poll rewrites the rule rows in place only while records, language and read-only mode are unchanged.
   assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
   assert.match(source, /disabled: \(writes && readOnly\(\)\) \|\| /);
-  for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save']) {
+  for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save', 'upload', 'deleteFile']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', true\\);"), key);
   }
-  for (const key of ['refresh', 'lookup', 'reload', 'cancel']) {
+  for (const key of ['refresh', 'lookup', 'reload', 'cancel', 'category']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', false\\);"), key);
   }
   // Edit and delete in every row.
@@ -82,7 +97,7 @@ test('DNS page derives a stable record key from a local name', () => {
 
 test('DNS page starts from the plugin defaults when there is no record', () => {
   const { SETTINGS_DEFAULTS, UPSTREAM_DEFAULTS, RULE_DEFAULTS, MAX_DOMAINS } = pageFunctions('const RECORD_KEY', 'const LOOKUP_TYPES', ['SETTINGS_DEFAULTS', 'UPSTREAM_DEFAULTS', 'RULE_DEFAULTS', 'MAX_DOMAINS']);
-  assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', category: '', interval_hours: 24, interface: '' });
+  assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' });
   assert.equal(MAX_DOMAINS, 2000);
   assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' });
   assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false });
@@ -128,11 +143,46 @@ test('DNS page checks the categories of a geosite.dat like the plugin', () => {
   assert.equal(geositeCategories(Array.from({ length: 16 }, (_, i) => 'c' + i).join(',')).length, 16);
   ['a/b', 'cn@', '@ads', '谷歌', 'a"b', 'a'.repeat(300), Array.from({ length: 17 }, (_, i) => 'c' + i).join(',')].forEach((text) => assert.equal(geositeCategories(text), null, text));
   // It is saved with the URL and names what is used of the list.
-  assert.match(source, /url, category: categories\.join\(', '\), interval_hours: interval/);
+  assert.match(source, /url, file, category: categories\.join\(', '\), interval_hours: interval/);
   // Every format the plugin reports has a name on the page.
   const { listFormat } = pageFunctions('function listFormat(format) {', 'function listCell(record) {', ['listFormat: ((global) => { global.T = (key) => key; return listFormat; })(globalThis)']);
   ['text', 'yaml', 'json', 'srs', 'mrs', 'geosite'].forEach((format) => assert.notEqual(listFormat(format), format, format));
   assert.equal(listFormat('later'), 'later');
+});
+
+test('DNS page asks for geosite categories only where they mean something', () => {
+  const { looksLikeGeosite } = pageFunctions('const RECORD_KEY', '// ---- elements', ['looksLikeGeosite']);
+  ['https://rules.example/geosite.dat', 'https://rules.example/release/GeoSite-lite.dat?token=1', 'dlc.dat', 'geosite.dat', 'https://rules.example/geosite-cn'].forEach((source) => assert.ok(looksLikeGeosite(source), source));
+  ['', 'https://lists.example/hosts.txt', 'https://geosite.example/hosts.txt', 'ads.srs', 'https://lists.example/list.txt?file=geosite.dat'].forEach((source) => assert.ok(!looksLikeGeosite(source), source));
+  assert.match(source, /categoryField\.hidden = !geosite;\n\s+categoryMore\.hidden = geosite;/);
+});
+
+test('DNS page names uploaded files like the host takes them and checks proxies like the plugin', () => {
+  const { listFileName, validProxy, bytes } = pageFunctions('const RECORD_KEY', '// ---- elements', ['listFileName', 'validProxy', 'bytes']);
+  const pattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  assert.equal(listFileName('geosite.dat'), 'geosite.dat');
+  assert.equal(listFileName('My list (1).txt'), 'My-list-1-.txt');
+  assert.equal(listFileName('..\\..\\etc\\passwd'), 'etc-passwd');
+  assert.equal(listFileName('广告.srs'), 'srs');
+  assert.equal(listFileName('广告'), '');
+  assert.match(listFileName('x'.repeat(200) + '.txt'), pattern);
+  assert.ok(listFileName('x'.repeat(200) + '.txt').endsWith('.txt'));
+  ['http://proxy.lan:3128', 'socks5://192.168.1.2:1080', 'SOCKS5H://proxy:1/', 'http://[fd00::1]:8080'].forEach((proxy) => assert.ok(validProxy(proxy), proxy));
+  ['proxy.lan:3128', 'https://proxy.lan:3128', 'http://proxy.lan', 'http://me:secret@proxy.lan:1', 'socks4://a:1', 'http://a:0', 'http://a:65536', 'http://a:80/path', 'http://a b:80'].forEach((proxy) => assert.ok(!validProxy(proxy), proxy));
+  assert.deepEqual([0, 1023, 1024, 3250586, 67108864, 204800000].map(bytes), ['0 B', '1023 B', '1.0 KiB', '3.1 MiB', '64.0 MiB', '195 MiB']);
+});
+
+test('DNS page says what became of the addresses of a name behind the VPN exit', () => {
+  const { exitResult } = pageFunctions('function exitResult(exit) {', 'function renderLookup() {', ['exitResult: ((global) => { global.T = (key, params) => key + (params ? JSON.stringify(params) : \'\'); global.count = String; return exitResult; })(globalThis)']);
+  assert.deepEqual(exitResult({ state: 'kept', addresses: 2, kept: 2, error: '' }), { text: 'exit.kept{"count":"2","kept":"2"}', tone: 'live', hint: 'exit.keptHint' });
+  assert.equal(exitResult({ state: 'partly', addresses: 2, kept: 1, error: 'the map is full' }).error, 'exits.failed{"error":"the map is full"}');
+  assert.equal(exitResult({ state: 'no_address', addresses: 0, kept: 0, error: '' }).tone, 'off');
+  assert.equal(exitResult({ state: 'waiting', addresses: 2, kept: 0, error: 'not shared' }).hint, 'exits.waiting');
+  assert.equal(exitResult({ state: 'waiting', addresses: 2, kept: 0, error: 'not shared' }).error, undefined);
+  assert.equal(exitResult({ state: 'unsupported', addresses: 1, kept: 0, error: '' }).text, 'exit.missed');
+  for (const state of ['failed', 'off', 'later']) assert.equal(exitResult({ state, addresses: 1, kept: 0, error: '' }).text, 'exit.missed', state);
+  // Nothing failed: a full table let them go.
+  assert.equal(exitResult({ state: 'partly', addresses: 2, kept: 1, error: '' }).hint, 'exit.gone');
 });
 
 test('DNS page sends forward rule sets to a group and turns its new buttons off in read-only mode', () => {
@@ -158,7 +208,7 @@ test('DNS UI defines complete zh-CN/en-US parity and guards badInput, TTL order,
   assert.ok(manifest.compatibility.features.includes('control.read_only.v1'));
   assert.match(source, /el\.validity && el\.validity\.badInput/);
   assert.match(source, /if \(minTtl > maxTtl\) throw new Error/);
-  assert.match(source, /if \(enabled && data\.url\) buttons\.push\(rowButton\('action\.update'/);
+  assert.match(source, /if \(enabled && \(data\.url \|\| data\.file\)\) buttons\.push\(rowButton\('action\.update'/);
   assert.doesNotMatch(source, /listenBody\.appendChild\(textNode\(/);
   assert.match(source, /stats\.groups\.reduce/);
 });

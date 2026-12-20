@@ -143,6 +143,11 @@ impl Exits {
         self.v4.until.len() + self.v6.until.len()
     }
 
+    pub fn holds(&self, address: &IpAddr) -> bool {
+        let table = if address.is_ipv4() { &self.v4 } else { &self.v6 };
+        table.until.contains_key(address)
+    }
+
     /// Keeps `addresses` behind the exit for `seconds` and an hour.
     pub fn hold(&mut self, addresses: &[IpAddr], seconds: u32, now: u64) {
         for address in addresses {

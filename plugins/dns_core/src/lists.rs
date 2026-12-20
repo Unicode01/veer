@@ -13,8 +13,11 @@
 //! The last step sorts the entries and writes the table into the blob
 //! `list-<key>`; the main instance reads it back into the service. Design:
 //! docs/plugins/dns_core/DESIGN.md §10.4.
+//!
+//! A list uploaded as a file goes the same way, read from the plugin's file
+//! area in the same parts instead of over HTTP (§14).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Host, Value};
@@ -24,6 +27,8 @@ use crate::rules::{blob_header, read_blob_header, ListTable, Table, BLOB_HEADER}
 
 /// The `worker.dispatch` instance that downloads.
 pub const WORKER: &str = "lists";
+/// The plugin's file area with the uploaded lists.
+pub const AREA: &str = "rulesets";
 pub const STEP_HANDLER: &str = "onListStep";
 /// Set by the `lists` instance after every step: it wakes the main instance.
 pub const STEP_TIMER: &str = "dns_core_lists_step";
@@ -273,14 +278,21 @@ pub struct Download {
     job: String,
     key: String,
     url: String,
+    /// The uploaded file that is read instead of `url`.
+    file: String,
     interface: String,
-    resolver: Option<SocketAddr>,
+    /// The DNS servers asked for the name the host connects to.
+    resolvers: Vec<String>,
+    /// `{"url", "username", "password"}`, or null.
+    proxy: Value,
     /// What the last successful check stored: the first request is
     /// conditional on it.
     known: Validator,
     /// What the first part of this download said.
     validator: Option<Validator>,
     offset: u64,
+    /// The whole file's size, once known.
+    total: u64,
     chunk: u64,
     tries: u32,
     redirects: u32,
@@ -300,17 +312,19 @@ enum Step {
 
 impl Download {
     pub fn new(payload: &Value) -> Download {
-        let resolver = js::text(g(payload, "resolver")).parse::<SocketAddr>().ok();
         let category = js::text(g(payload, "category"));
         Download {
             job: js::text(g(payload, "job")),
             key: js::text(g(payload, "key")),
             url: js::text(g(payload, "url")),
+            file: js::text(g(payload, "file")),
             interface: js::text(g(payload, "interface")),
-            resolver,
+            resolvers: js::array(g(payload, "resolvers")).iter().map(js::text).collect(),
+            proxy: g(payload, "proxy").clone(),
             known: Validator { etag: js::text(g(payload, "etag")), last_modified: js::text(g(payload, "last_modified")) },
             validator: None,
             offset: 0,
+            total: 0,
             chunk: CHUNK,
             tries: 0,
             redirects: 0,
@@ -340,9 +354,20 @@ impl Download {
             "url": self.url, "method": "GET", "interface": self.interface, "timeout_ms": REQUEST_TIMEOUT_MS,
             "max_response_bytes": HOST_MAX_RESPONSE, "follow_redirects": false, "headers": headers,
         });
-        if let Some(resolver) = self.resolver.filter(|_| url_host(&self.url).parse::<IpAddr>().is_err()) {
-            request["resolver_ip"] = json!(resolver.ip().to_string());
-            request["resolver_port"] = json!(resolver.port());
+        // The name this host looks up: the proxy's when there is one, which
+        // then looks up the target's itself.
+        let proxy = js::text(g(&self.proxy, "url"));
+        let dialed = url_host(if proxy.is_empty() { &self.url } else { &proxy });
+        if !self.resolvers.is_empty() && dialed.parse::<IpAddr>().is_err() {
+            request["resolvers"] = json!(self.resolvers);
+        }
+        if !proxy.is_empty() {
+            request["proxy"] = json!(proxy);
+            for (field, value) in [("proxy_username", g(&self.proxy, "username")), ("proxy_password", g(&self.proxy, "password"))] {
+                if !js::text(value).is_empty() {
+                    request[field] = value.clone();
+                }
+            }
         }
         request
     }
@@ -358,6 +383,7 @@ impl Download {
         }
         self.restarts += 1;
         self.offset = 0;
+        self.total = 0;
         self.bytes = 0;
         self.chunk = CHUNK;
         self.tries = 0;
@@ -370,6 +396,7 @@ impl Download {
     fn feed(&mut self, body: &[u8], total: Option<u64>) -> Option<Step> {
         self.bytes += body.len() as u64;
         self.offset += body.len() as u64;
+        self.total = total.unwrap_or(0);
         if let Err(error) = self.reader.feed(body) {
             return Some(self.fail(error));
         }
@@ -384,6 +411,9 @@ impl Download {
     fn advance(&mut self, host: &Host) -> Step {
         if self.received {
             return self.store(host);
+        }
+        if !self.file.is_empty() {
+            return self.read_file(host);
         }
         let response = match host.call("net.http.request", json!([self.request()])) {
             Ok(response) => response,
@@ -470,8 +500,36 @@ impl Download {
                 self.received = true;
                 Step::More
             }
+            407 if !js::text(g(&self.proxy, "url")).is_empty() => {
+                let missing = js::text(g(&self.proxy, "username")).is_empty();
+                self.fail(format!("the proxy {} (HTTP 407)", if missing { "wants a user name and password" } else { "refused the user name or password" }))
+            }
             other => self.fail(format!("HTTP {other}")),
         }
+    }
+
+    /// The next part of an uploaded file. Its SHA-256 stands where a
+    /// download has its ETag: it tells whether the file was replaced since
+    /// the last part and, kept in the list's state, since the last import.
+    fn read_file(&mut self, host: &Host) -> Step {
+        let part = match host.call("files.read", json!([{"area": AREA, "name": self.file, "offset": self.offset, "max_bytes": CHUNK}])) {
+            Ok(part) if part.is_null() => return self.fail(format!("the file {} is not there; upload it again", self.file)),
+            Ok(part) => part,
+            Err(err) => return self.fail(format!("the file {} could not be read: {err}", self.file)),
+        };
+        let seen = Validator { etag: js::text(g(g(&part, "file"), "sha256")), last_modified: String::new() };
+        if self.validator.as_ref().is_some_and(|validator| validator.differs(&seen)) {
+            return self.restart().unwrap_or(Step::More);
+        }
+        self.validator = Some(seen);
+        let Some(body) = hex_decode(g(&part, "payload_hex").as_str().unwrap_or("")) else {
+            return self.fail(format!("the file {} could not be read", self.file));
+        };
+        if let Some(step) = self.feed(&body, g(&part, "size").as_u64()) {
+            return step;
+        }
+        self.received = body.is_empty() || js::is_true(g(&part, "eof")) || self.reader.complete();
+        Step::More
     }
 
     fn request_failed(&mut self, error: &str) -> Step {
@@ -548,7 +606,10 @@ impl Fetcher {
             _ => Step::Done(Finished::Failed("the download was interrupted".to_string())),
         };
         match step {
-            Step::More => json!({"job": job, "done": false}),
+            Step::More => {
+                let (bytes, total) = self.download.as_ref().map_or((0, 0), |download| (download.bytes, download.total));
+                json!({"job": job, "done": false, "bytes": bytes, "total": total})
+            }
             Step::Done(finished) => {
                 if self.download.as_ref().is_some_and(|download| download.job == job) {
                     self.download = None;

@@ -108,16 +108,18 @@ TCP clients: a length prefix of two bytes, at most 64 connections, closed after 
 | `settings` (one record, key `default`) | `enabled`, `listen_interfaces`, `port` (default 53), `cache_entries`, `min_ttl`, `max_ttl`, `negative_max_ttl`, `local_ttl`, `block_response` (`zero` / `nxdomain`, 1b) |
 | `upstreams` (one per group, at most 16 groups) | `servers` (`223.5.5.5`, `119.29.29.29:53`, `[2400:3200::1]:53`), `strategy` (`race` / `order`), `timeout_ms`, `interface` (1b, can be empty), `through_exit` (0.3.0, see section 12); the group `default` answers names that no rule sends elsewhere |
 | `hosts` (one per name) | `name`, `addresses`, `enabled`; a name that starts with `*.` stands for all names under this suffix |
-| `rules` (1b, one per rule set, at most 32) | `name`, `enabled`, `action`, `upstream`, `domains`, `url`, `interval_hours`, `interface`, see 10.1 |
-| `list_state` (1b, written by the plugin, one per rule set with a subscription, with the same key) | See 10.6 |
+| `rules` (1b, one per rule set, at most 32) | `name`, `enabled`, `action`, `upstream`, `domains`, `url`, `interval_hours`, `interface`, see 10.1; `category` (0.4.0, 13.4); `file`, `proxy`, `proxy_username`, `proxy_password` (0.5.0, chapter 14) |
+| `list_state` (1b, written by the plugin, one per rule set with a subscription or a file, with the same key) | See 10.6 |
 | `status` (written by the plugin) | `state`, the state and the error of every listening address, `upstreams`, `strategy` (these two of the group `default`), `groups` (`key`, `servers`, `strategy`, `interface` of every group), `rules` (number of rule sets in effect), `block_response`, `hosts` (number of local names in effect), `problems`, `restarts`; since 0.2.1 also `interfaces` (the listening interfaces of the settings) and `port`, which are written when it is disabled too. It is also the resource of the service `dns.resolver` 1.0.0, which lan_core reads in 1c to decide whether a LAN has DNS on this router |
 
 | Action | Description |
 |---|---|
-| `status` (query) | Statistics: queries, cache hits, local answers, forwarded, upstream timeouts, SERVFAIL, cache entries, average latency of the upstreams, queries in flight; since 1b also `blocked`, `entries` and `hits` of every rule set, the server statistics of every upstream group (`groups`), and `list_state` of every subscription (`lists`, with which the page shows the state of subscriptions without reading the resource `list_state`) |
-| `lookup` (query) | Has the service resolve a name in the normal way and returns which step answered (hosts / cache / blocked / upstream), the rcode, the addresses and the time taken; with `rule` when blocked and `upstream` (the key of the group) when forwarded |
+| `status` (query) | Statistics: queries, cache hits, local answers, forwarded, upstream timeouts, SERVFAIL, cache entries, average latency of the upstreams, queries in flight; since 1b also `blocked`, `entries` and `hits` of every rule set, the server statistics of every upstream group (`groups`), and `list_state` of every subscription (`lists`, with which the page shows the state of subscriptions without reading the resource `list_state`); since 0.5.0 `updating`, see 14.4 |
+| `lookup` (query) | Has the service resolve a name in the normal way and returns which step answered (hosts / cache / blocked / upstream), the rcode, the addresses and the time taken; with `rule` when blocked and `upstream` (the key of the group) when forwarded; since 0.5.0 `through_exit`, see 14.5 |
 | `flush_cache` | Empties the cache |
-| `refresh_lists` (1b) | Checks the subscriptions now; with `key` in the payload only one |
+| `refresh_lists` (1b) | Checks the subscriptions now; with `key` in the payload only one, which can also be an uploaded file (0.5.0) |
+| `interfaces` (query, 0.5.0) | The interfaces offered for upstream groups and downloads, see 14.1 |
+| `file_verify` (query, 0.5.0) | Called by the host before it keeps or deletes an uploaded file, see 14.3 |
 
 `problems` in the `status` record is a list of sentences for people about the parts of the configuration that are not in effect: local names that were refused (a wrong name or address, no address), listening interfaces that do not exist, listening interfaces without an address yet, no listening interface set, no upstream server set (only local names are answered); since 1b also: the interface that an upstream group is bound to does not exist, a `forward` rule set refers to a group that does not exist or has no server, a stored subscription table cannot be read (it is then downloaded again). Listening addresses that cannot be bound are not in `problems` but in the `error` of the address itself.
 
@@ -185,9 +187,11 @@ The new resource `rules`; every record is a rule set: a number of names with an 
 | `upstream` | Required when `action` is `forward`: the key of a record in `upstreams` |
 | `domains` | At most 2000. `example.com` stands for this name and all names under it; `=host.example.com` only for this one name; `*.example.com` and `.example.com` are the same as `example.com` |
 | `url` | Subscription URL (`http` / `https`), can be empty |
+| `file` (0.5.0) | The name of an uploaded file that is read instead of a subscription, see 14.3; `url` and `file` together are an error |
 | `category` (0.4.0) | The categories to use when the subscription is a geosite.dat, at most 16, separated by commas, see 13.4; other formats ignore it |
 | `interval_hours` | How often the subscription is checked, 1–720, default 24 |
-| `interface` | The interface for downloading the subscription, empty = automatic (see 10.4) |
+| `interface` | The interface for downloading the subscription, empty = automatic (see 10.4 and 14.1) |
+| `proxy`, `proxy_username`, `proxy_password` (0.5.0) | The proxy for downloading the subscription, see 14.2; the password is stored encrypted |
 
 At most 32 rule sets. `settings` gets `block_response`: `zero` (default) or `nxdomain`.
 
@@ -228,7 +232,7 @@ One answer of the host's `net.http.request` is limited to 4 MiB and its timeout 
 - Upper limits: 1 million entries and 64 MiB per list (8 MiB for the binary rule sets, see 13.5). Beyond them it is an error, nothing is cut off.
 - An answer in which not a single name was recognized (an error page, a sign-in page) counts as a failure, and an empty table does not replace the last good one.
 
-The interface and the resolving: `net.http.request` needs an interface. When `interface` is empty, the plugin does a UDP `connect` in its own process to the first server of the group `default` (which sends no packet), looks at the local address the kernel chose and takes the interface that has it; without an upstream server it does the same with `1.1.1.1`. The host name is resolved by the first server of the group `default` (`resolver_ip`), or without one by the host's system resolver.
+The interface and the resolving: `net.http.request` needs an interface. When `interface` is empty, the plugin does a UDP `connect` in its own process to the first server of the group `default` (which sends no packet), looks at the local address the kernel chose and takes the interface that has it; without an upstream server it does the same with `1.1.1.1`. The host name is resolved by the servers of 14.1 (before 0.5.0 by the first server of the group `default` only), or without any by the host's system resolver.
 
 Lines it recognizes (the formats added in 0.4.0 are in chapter 13):
 
@@ -255,7 +259,7 @@ When a `forward` rule set refers to a group that does not exist or has no server
 | Resource | Contents |
 |---|---|
 | `rules` | See 10.1 |
-| `list_state` (written by the plugin, one per rule set with a subscription, with the same key) | `state` (`never` / `ok` / `error`), `format` (see 13.1), `entries`, `exceptions`, `skipped`, `bytes`, `fetched_at`, `checked_at`, `next_at`, `error`, `failures`, `etag`, `last_modified`, `url_hash`, `revision`, `reader` (see 13.6) |
+| `list_state` (written by the plugin, one per rule set with a subscription or a file, with the same key) | `state` (`never` / `ok` / `error`), `format` (see 13.1), `entries`, `exceptions`, `skipped`, `bytes`, `fetched_at`, `checked_at`, `next_at`, `error`, `failures`, `etag`, `last_modified`, `url_hash`, `revision`, `reader` (see 13.6) |
 
 | Action | Description |
 |---|---|
@@ -538,3 +542,58 @@ The largest file that all limits allow needs about 35 MiB while it is read, and 
 - The binary files in `src/formats/data/rulesets.txt` were written by the code of sing-box 1.14.9 and Mihomo 1.19.34 (`rulesets.go` beside it, which also makes the geosite.dat), with 1500 names in the larger ones.
 - Damaged input: every cut and several changed bits at up to 400 places of each of these files, bitmaps that are no tree, counts without data, JSON that ends early or is nested 100 thousand deep, files that unpack to more than the limits, more than a million entries in every format, files over the limit of their format.
 - The download (`list_tests.rs`): the size limit of the format, a geosite.dat that is read only as far as needed, a changed `category`, a table of an earlier reader.
+
+## 14. Downloads over an exit or a proxy, uploaded lists, and what the page tells (0.5.0)
+
+### 14.1 The interface
+
+Public lists are often on servers that cannot be reached from the main line. `interface` of a rule set, and of an upstream group, can be any interface of this host, also that of a VPN exit. The page offers them in the field (a `datalist`, so any other name can be typed: an interface may appear later). The action `interfaces` supplies the choices: the interfaces that have an address other than a link-local one, without `lo`, with whether they are up; those of vpn_core's applied exits come last and have the name of the exit. They are read from vpn_core's resource `egress_target_plans` (permission `plugin.resource`, `resource_access` for `list`); without vpn_core there are just no exits.
+
+The host name of the URL is resolved over the same interface, by at most 4 servers that are asked in this order (`resolvers` of `net.http.request`): the servers of the upstream groups bound to this interface; when it is a VPN exit, 1.1.1.1 and 8.8.8.8, because the servers of the LAN may not be reachable there and may answer for the country they are in; the servers of the group `default`.
+
+### 14.2 The proxy
+
+`proxy` is `http://host:port` or `socks5://host:port` (`socks5h` is the same: the proxy always resolves the target's name). User name and password have fields of their own, and a URL with either is refused; `proxy_password` is a `secret_fields` entry, so it is stored encrypted and the page sees only that there is one. The list is fetched with the fields `proxy`, `proxy_username` and `proxy_password` of `net.http.request` ("HTTP and SOCKS5 proxies" in PLUGIN.md); redirects go through the proxy as well.
+
+- A proxy on this host (`localhost`, a loopback address or an address of one of its interfaces) is always reached over `lo`, also when the rule set names an interface: traffic to an own address never leaves over another one.
+- Another proxy that is given by address is reached over the interface the rule set names, or over the one the kernel would use for it. The interface of the group `default` does not count here, unlike without a proxy.
+- A proxy given by name is resolved as in 14.1.
+- The host needs `control.http_proxy.v1` (SDK contract 41). An older host does not know the field and would fetch the list without the proxy; so the plugin asks for the feature first, and without it the list fails with a message and nothing is sent. The feature is not required in the manifest: everything else works on older hosts.
+
+After a failed check, a changed interface, proxy, user name or password makes the list due at once instead of after the waiting time.
+
+### 14.3 Uploaded files
+
+The manifest declares the file area `rulesets` (`control.files.v1`): files of at most 64 MiB, at most 16 of them, which the page can list, upload and delete. A rule set with `file` reads one of them. The formats, limits and categories are those of chapter 13.
+
+- Before the host keeps an upload it asks `file_verify`, which looks at the first 512 bytes and the size: empty files, gzip, archives and other binary data, web pages, and files over the limit of their format are refused with the reason. Whether the rest can be read shows when it is imported.
+- The import runs like a download: an instance `lists`, steps of 1 MiB (`files.read`), the table in a blob, the state in `list_state`. A file never is in memory as a whole. Its SHA-256 takes the place of the `ETag`: when it changes between two parts, the import starts over, and in `list_state` it tells from which content the table was made.
+- A file is imported once. It is imported again when its SHA-256 is another one, when the reader of the plugin is newer, when the categories change, or with `refresh_lists` and its `key`. There is no regular check and no retry: `next_at` is 0, and without other subscriptions no timer is set.
+- Uploading under the same name replaces the file. The host has no event for this, so after `file_verify` has accepted a file that some rule set uses, the timer `dns_core_files` looks every 0.3 s whether the new content is in place (for 30 s at most) and then imports it. The old table serves until the new one is there, and stays when the new file cannot be read.
+- `file_verify` refuses to delete a file that a rule set uses.
+
+### 14.4 Progress
+
+The action `status` has `updating`, with one entry for every list that is being read or waits for its turn, under the key of its rule set: `{"state": "running", "bytes": 3250586, "total": 8388608}` (`total` is 0 when the server does not give the size) or `{"state": "waiting"}`. It is kept in memory only, and the resource `list_state` is still written once per check. The page shows it as a badge in the row of the rule set and asks once a second as long as there is an entry, otherwise every 5 s as before.
+
+### 14.5 What a lookup did
+
+When the answer belongs to an upstream group with `through_exit` (chapter 12), from upstream or from the cache, the result of `lookup` has `through_exit`: `{"state", "addresses", "kept", "error"}`, with the number of addresses in the answer and how many of them are in vpn_core's tables. For other answers it is null.
+
+| `state` | Meaning |
+|---|---|
+| `kept` | All addresses are in the tables |
+| `partly` | Only some are; a full table drops those that end first (12.2) |
+| `no_address` | The answer has no address, for example a TXT record |
+| `waiting`, `unsupported`, `failed` | None is; the reasons are those of `exits.state` in 12.3 |
+
+### 14.6 The page
+
+- "List From" chooses between a subscription and a file, and only the fields of that source show. User name and password of the proxy appear when there is a proxy.
+- The field for geosite categories shows when the file name of the URL or of the upload contains `geosite` or ends in `.dat`, when the list was read as a geosite.dat, or when categories are set. Otherwise there is a small button that opens it.
+
+### 14.7 Tests
+
+`list_tests.rs` runs the downloads and imports against a fake host with a web server and a file area: proxy fields and interfaces, the order of the resolvers, retrying after a changed route, files replaced before, during and after an import, files that are missing or no list, `file_verify`, `updating`. `tests.rs` has the states of 14.5 with fake kernel tables. The proxy client itself is tested in the host (`plugin_control_client/tests.rs`) against HTTP and SOCKS5 proxies on loopback. The page has a Playwright case for all of it in `plugin_pages.spec.js`.
+
+Not tried yet: a download over a real VPN exit and through a proxy that other people run.

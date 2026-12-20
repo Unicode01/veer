@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "kind": "control",
   "stability": "lab",
-  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed lists and split upstream groups, served from the plugin's own worker process.",
+  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed and uploaded lists and split upstream groups, served from the plugin's own worker process.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -18,6 +18,8 @@
       "ui.capabilities.v1",
       "control.blobs.v1",
       "control.dns_client.v1",
+      "control.dns_resolvers.v1",
+      "control.files.v1",
       "control.http_client.v1",
       "control.read_only.v1",
       "control.workers"
@@ -44,6 +46,7 @@
       "ebpf.map_read",
       "ebpf.map_write",
       "event",
+      "files",
       "net.admin",
       "net.dns",
       "net.http",
@@ -51,6 +54,7 @@
       "net.udp",
       "plugin.event",
       "plugin.register",
+      "plugin.resource",
       "resource",
       "timer",
       "ui",
@@ -75,6 +79,29 @@
         "plugin": "vpn_core",
         "topic_prefixes": [
           "plugin.vpn_core.proxy_addresses"
+        ]
+      }
+    ],
+    "resource_access": [
+      {
+        "plugin": "vpn_core",
+        "resource": "egress_target_plans",
+        "methods": [
+          "list"
+        ]
+      }
+    ],
+    "files": [
+      {
+        "area": "rulesets",
+        "description": "Domain lists uploaded for rule sets: .srs and .json of sing-box, .mrs of Mihomo, geosite.dat, YAML, and text lists.",
+        "max_bytes": 67108864,
+        "max_files": 16,
+        "verify_action": "file_verify",
+        "ui": [
+          "list",
+          "put",
+          "delete"
         ]
       }
     ],
@@ -128,7 +155,7 @@
         },
         {
           "id": "rules",
-          "description": "Rule sets: domains (written in the record and from an optional subscription URL, with category naming the categories of a geosite.dat) to block, to allow, or to send to an upstream group.",
+          "description": "Rule sets: domains to block, to allow, or to send to an upstream group, written in the record and from an optional list: a subscription URL (with an interface and a proxy to fetch it over) or an uploaded file; category names the categories of a geosite.dat.",
           "methods": [
             "list",
             "get",
@@ -137,6 +164,9 @@
             "delete"
           ],
           "runtime_update": "runtime_apply",
+          "secret_fields": [
+            "proxy_password"
+          ],
           "max_records": 32,
           "max_record_bytes": 524288
         },
@@ -160,7 +190,7 @@
         },
         {
           "id": "list_state",
-          "description": "How each subscribed list was last checked: state, format, entries, times, error. Written by the plugin, one record per rule set with a URL.",
+          "description": "How each list was last checked: state, format, entries, times, error. Written by the plugin, one record per rule set with a URL or a file.",
           "methods": [
             "list",
             "get"
@@ -180,13 +210,13 @@
       "actions": [
         {
           "id": "status",
-          "description": "The status record and the server's counters: queries, cache hits, local answers, blocked and forwarded queries, per-rule-set hits and per-group upstream latency.",
+          "description": "The status record and the server's counters: queries, cache hits, local answers, blocked and forwarded queries, per-rule-set hits and per-group upstream latency, and the lists being read now.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 1024
         },
         {
           "id": "lookup",
-          "description": "Resolve a name through the server and report whether the local names, the cache, a block rule or an upstream group answered.",
+          "description": "Resolve a name through the server and report whether the local names, the cache, a block rule or an upstream group answered, and whether its addresses are kept behind the VPN exit.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 1024
         },
@@ -201,6 +231,18 @@
           "description": "Check subscribed lists now; payload key checks only that rule set.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 1024
+        },
+        {
+          "id": "interfaces",
+          "description": "The host's interfaces with an address, and which of them are VPN exits, for upstream groups and list downloads.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 1024
+        },
+        {
+          "id": "file_verify",
+          "description": "Look at an uploaded list before it is kept, and refuse to delete one a rule set uses.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 4096
         }
       ],
       "services": [
@@ -238,7 +280,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "931cf0e8ecf19df7a69dde9e9b85583ac984bb2897b12c79148f0f3fb936f841",
+        "sha256": "2e3ea1a31f2f0fdcc602f066f7148908516802dc393bbbc676fbc419dd630a47",
         "page": "dns",
         "page_title": "DNS",
         "resources": [
@@ -280,6 +322,7 @@
         ],
         "actions": [
           "flush_cache",
+          "interfaces",
           "lookup",
           "refresh_lists",
           "status"
