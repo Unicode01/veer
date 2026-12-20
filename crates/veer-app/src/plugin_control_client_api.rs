@@ -117,6 +117,8 @@ impl PluginControlHost {
             max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, &["max_response_bytes"]),
             response_body: optional_string(&obj, "response_body"),
             server_name: optional_string(&obj, "server_name"),
+            reuse_connection: field(&obj, "reuse_connection").to_boolean(),
+            plugin: self.plugin().id().to_string(),
             ..Default::default()
         };
         let raw = field(&obj, "follow_redirects");
@@ -172,7 +174,7 @@ impl PluginControlHost {
         if let Some(proxy) = &req.proxy {
             // The proxy resolves the target: its address is never seen here
             // and cannot be held against remote_cidrs.
-            if remote_ip.is_none() && !req.endpoint_policy.any_ip {
+            if remote_ip.is_none() && !req.endpoint_policy.allows_any_ip() {
                 throwf!("{API}: {remote_host} is resolved by the proxy and cannot be checked against remote_cidrs");
             }
             let proxy_ip = veer_sys::goip::parse_ip(&proxy.host);

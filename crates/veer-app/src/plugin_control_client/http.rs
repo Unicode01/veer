@@ -1,9 +1,11 @@
 //! The HTTP client of the plugin network broker: Go's `http.Client` with a
-//! transport that dials through the broker, keep-alives off, HTTP/1.1, the
-//! request's timeout over the whole exchange, and the broker's redirect
-//! policy (same origin only, bounded count).
+//! transport that dials through the broker, HTTP/1.1, the request's timeout
+//! over the whole exchange, and the broker's redirect policy (same origin
+//! only, bounded count). A connection serves one request, unless the
+//! request asks for it to be kept ([`super::pool`]).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 
+use super::pool::PoolKey;
 use super::proxy::PluginControlHTTPProxy;
 use super::url::{parse_go_url, GoUrl};
 use super::{
@@ -146,52 +149,123 @@ struct RawResponse {
 const TIMEOUT_AWAITING_HEADERS: &str = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)";
 const TIMEOUT_READING_BODY: &str = "context deadline exceeded (Client.Timeout or context cancellation while reading body)";
 
-#[allow(clippy::too_many_arguments)]
-async fn send_one(
-    stream: std::net::TcpStream,
-    proxy: Option<&PluginControlHTTPProxy>,
-    tls: &PluginControlTlsConfig,
-    https: bool,
+/// An open connection to the target (or to its proxy) and what drives it:
+/// the runtime runs only while a request waits, so nothing happens on a
+/// connection that is only kept.
+pub struct Connection {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    runtime: tokio::runtime::Runtime,
+    peer: IpAddr,
+    opened: Instant,
+}
+
+impl Connection {
+    /// Speaks to the target over `stream`, which goes to it or to `proxy`.
+    fn open(
+        stream: std::net::TcpStream,
+        proxy: Option<&PluginControlHTTPProxy>,
+        tls: Option<&PluginControlTlsConfig>,
+        url: &GoUrl,
+        deadline: Instant,
+        handshake_timeout: Duration,
+    ) -> Result<Connection> {
+        let opened = Instant::now();
+        let peer = stream.peer_addr()?.ip().to_canonical();
+        stream.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let sender = runtime.block_on(async {
+            let mut tcp = tokio::net::TcpStream::from_std(stream)?;
+            let deadline = tokio::time::Instant::from_std(deadline);
+            // A proxy either takes the request for the target itself, or opens
+            // a connection on which the target is spoken to as without a proxy.
+            if let Some(proxy) = proxy.filter(|proxy| !proxy.forwards(tls.is_some())) {
+                match tokio::time::timeout_at(deadline, proxy.open(&mut tcp, &url.hostname(), plugin_control_http_remote_port(url))).await {
+                    Err(_) => return Err(anyhow!("proxy {}: {TIMEOUT_AWAITING_HEADERS}", proxy.address())),
+                    Ok(opened) => opened?,
+                }
+            }
+            let Some(tls) = tls else {
+                return start(TokioIo::new(tcp)).await;
+            };
+            let name = rustls::pki_types::ServerName::try_from(tls.server_name.clone()).map_err(|err| anyhow!("tls: {err}"))?;
+            let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
+            let handshake = tokio::time::timeout(handshake_timeout, connector.connect(name, tcp));
+            match tokio::time::timeout_at(deadline, handshake).await {
+                Err(_) => Err(anyhow!("{TIMEOUT_AWAITING_HEADERS}")),
+                Ok(Err(_)) => Err(anyhow!("net/http: TLS handshake timeout")),
+                Ok(Ok(Err(err))) => Err(anyhow!("tls: {err}")),
+                Ok(Ok(Ok(stream))) => start(TokioIo::new(stream)).await,
+            }
+        })?;
+        Ok(Connection { sender, runtime, peer, opened })
+    }
+
+    /// The address the connection goes to: the target's, or the proxy's.
+    pub fn peer(&self) -> IpAddr {
+        self.peer
+    }
+
+    pub fn opened(&self) -> Instant {
+        self.opened
+    }
+
+    /// Whether the other end has not closed it, as far as it has been heard.
+    pub fn is_open(&mut self) -> bool {
+        self.runtime.block_on(async {
+            // A turn of the runtime reads what arrived since the last request.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        });
+        self.sender.is_ready()
+    }
+
+    /// Sends `request` and waits for the head of its response.
+    fn send(&mut self, request: hyper::Request<Full<Bytes>>, deadline: Instant) -> Result<hyper::Response<hyper::body::Incoming>> {
+        let sender = &mut self.sender;
+        self.runtime.block_on(async {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), sender.send_request(request)).await {
+                Err(_) => Err(anyhow!("{TIMEOUT_AWAITING_HEADERS}")),
+                Ok(Err(err)) => Err(anyhow!("{err}")),
+                Ok(Ok(response)) => Ok(response),
+            }
+        })
+    }
+
+    /// The response with its body, up to one byte more than
+    /// `max_response_bytes`, and whether the connection can take another
+    /// request.
+    fn read(&mut self, response: hyper::Response<hyper::body::Incoming>, max_response_bytes: i64, deadline: Instant) -> Result<(RawResponse, bool)> {
+        let (response, ended) = self.runtime.block_on(read_response(response, max_response_bytes, tokio::time::Instant::from_std(deadline)))?;
+        Ok((response, ended && self.is_open()))
+    }
+}
+
+async fn start<T>(io: TokioIo<T>) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Header names go out in Go's canonical case (Host, User-Agent,
+    // X-Custom), not hyper's lowercase: some embedded servers match them
+    // case-sensitively.
+    let (sender, conn) = hyper::client::conn::http1::Builder::new().title_case_headers(true).handshake::<_, Full<Bytes>>(io).await.map_err(|err| anyhow!("{err}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+/// `forwarded`: the HTTP proxy that gets the request instead of the target,
+/// with the whole URL in the request line. `keep`: the connection may stay
+/// open after the response.
+fn build_request(
     url: &GoUrl,
     method: &str,
     headers: &BTreeMap<String, String>,
     body: &[u8],
-    max_response_bytes: i64,
-    deadline: Instant,
-    handshake_timeout: Duration,
-) -> Result<RawResponse> {
-    stream.set_nonblocking(true)?;
-    let mut tcp = tokio::net::TcpStream::from_std(stream)?;
-    let deadline = tokio::time::Instant::from_std(deadline);
-    // A proxy either takes the request for the target itself, or opens a
-    // connection on which the target is spoken to as without a proxy.
-    let forwarded = proxy.filter(|proxy| proxy.forwards(https));
-    if let Some(proxy) = proxy.filter(|proxy| !proxy.forwards(https)) {
-        match tokio::time::timeout_at(deadline, proxy.open(&mut tcp, &url.hostname(), plugin_control_http_remote_port(url))).await {
-            Err(_) => return Err(anyhow!("proxy {}: {TIMEOUT_AWAITING_HEADERS}", proxy.address())),
-            Ok(opened) => opened?,
-        }
-    }
-    let request = build_request(url, method, headers, body, forwarded)?;
-    if https {
-        let name = rustls::pki_types::ServerName::try_from(tls.server_name.clone()).map_err(|err| anyhow!("tls: {err}"))?;
-        let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
-        let handshake = tokio::time::timeout(handshake_timeout, connector.connect(name, tcp));
-        let stream = match tokio::time::timeout_at(deadline, handshake).await {
-            Err(_) => return Err(anyhow!("{TIMEOUT_AWAITING_HEADERS}")),
-            Ok(Err(_)) => return Err(anyhow!("net/http: TLS handshake timeout")),
-            Ok(Ok(Err(err))) => return Err(anyhow!("tls: {err}")),
-            Ok(Ok(Ok(stream))) => stream,
-        };
-        exchange(TokioIo::new(stream), request, max_response_bytes, deadline).await
-    } else {
-        exchange(TokioIo::new(tcp), request, max_response_bytes, deadline).await
-    }
-}
-
-/// `forwarded`: the HTTP proxy that gets the request instead of the target,
-/// with the whole URL in the request line.
-fn build_request(url: &GoUrl, method: &str, headers: &BTreeMap<String, String>, body: &[u8], forwarded: Option<&PluginControlHTTPProxy>) -> Result<hyper::Request<Full<Bytes>>> {
+    forwarded: Option<&PluginControlHTTPProxy>,
+    keep: bool,
+) -> Result<hyper::Request<Full<Bytes>>> {
     let uri = match forwarded {
         Some(_) => format!("{}://{}{}", url.scheme, url.host, url.request_uri()),
         None => url.request_uri(),
@@ -211,29 +285,15 @@ fn build_request(url: &GoUrl, method: &str, headers: &BTreeMap<String, String>, 
     if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         builder = builder.header("Content-Length", body.len().to_string());
     }
-    builder = builder.header("Connection", "close");
+    if !keep {
+        builder = builder.header("Connection", "close");
+    }
     builder.body(Full::new(Bytes::copy_from_slice(body))).map_err(|err| anyhow!("{err}"))
 }
 
-async fn exchange<T>(io: TokioIo<T>, request: hyper::Request<Full<Bytes>>, max_response_bytes: i64, deadline: tokio::time::Instant) -> Result<RawResponse>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let headers_phase = async {
-        // Header names go out in Go's canonical case (Host, User-Agent,
-        // X-Custom), not hyper's lowercase: some embedded servers match
-        // them case-sensitively.
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new().title_case_headers(true).handshake::<_, Full<Bytes>>(io).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.send_request(request).await
-    };
-    let response = match tokio::time::timeout_at(deadline, headers_phase).await {
-        Err(_) => return Err(anyhow!("{TIMEOUT_AWAITING_HEADERS}")),
-        Ok(Err(err)) => return Err(anyhow!("{err}")),
-        Ok(Ok(response)) => response,
-    };
+/// The response with its body, up to one byte more than
+/// `max_response_bytes`, and whether the body came to its end.
+async fn read_response(response: hyper::Response<hyper::body::Incoming>, max_response_bytes: i64, deadline: tokio::time::Instant) -> Result<(RawResponse, bool)> {
     let status_code = response.status().as_u16();
     let reason = response
         .extensions()
@@ -255,10 +315,14 @@ where
     let limit = max_response_bytes as usize + 1;
     let mut body = response.into_body();
     let mut out = Vec::new();
+    let mut ended = false;
     let reading = async {
         while out.len() < limit {
             match body.frame().await {
-                None => break,
+                None => {
+                    ended = true;
+                    break;
+                }
                 Some(Err(err)) => return Err(anyhow!("{err}")),
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
@@ -275,20 +339,19 @@ where
         Ok(Err(err)) => return Err(err),
         Ok(Ok(())) => {}
     }
-    Ok(RawResponse { status_code, status, headers, location, body: out })
+    Ok((RawResponse { status_code, status, headers, location, body: out }, ended))
 }
 
 /// Go's `client.Do` with the broker's redirect policy, then the body and
 /// header bounds of `HTTPRequest`.
-pub fn run_http_request(
-    broker: &DefaultPluginControlNetworkBroker,
-    req: &PluginControlHTTPRequest,
-    parsed: GoUrl,
-    tls: PluginControlTlsConfig,
-) -> Result<PluginControlHTTPResponse> {
+pub fn run_http_request(broker: &DefaultPluginControlNetworkBroker, req: &PluginControlHTTPRequest, parsed: GoUrl) -> Result<PluginControlHTTPResponse> {
     let deadline = Instant::now() + req.timeout;
     let handshake_timeout = req.timeout.min(Duration::from_secs(10));
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    // Redirects stay within the origin, so one key and one TLS
+    // configuration serve them all.
+    let key = PoolKey::of(req, &parsed);
+    let policy = if req.proxy.is_some() { &req.proxy_policy } else { &req.endpoint_policy };
+    let mut tls: Option<PluginControlTlsConfig> = None;
     let origin = plugin_control_http_origin(&parsed);
     let first_op = url_error_op(&req.method);
     let mut url = parsed;
@@ -296,22 +359,54 @@ pub fn run_http_request(
     let mut body = req.body.clone();
     let mut requests = 0i64;
     let mut dns_failures: Vec<String> = Vec::new();
+    let mut reused = false;
     loop {
         let url_text = url.to_go_string();
         let wrap = |err: anyhow::Error| anyhow!("{first_op} {}: {err:#}", veer_gocompat::fmt::quote(&url_text));
         if Instant::now() >= deadline {
             return Err(wrap(anyhow!("{TIMEOUT_AWAITING_HEADERS}")));
         }
-        let (stream, failures) = broker.http_dial(req, &url.hostname(), plugin_control_http_remote_port(&url), deadline).map_err(|err| wrap(anyhow!("dial: {err:#}")))?;
-        for failure in failures {
-            if !dns_failures.contains(&failure) {
-                dns_failures.push(failure);
+        let https = url.scheme == "https";
+        let forwarded = req.proxy.as_ref().filter(|proxy| proxy.forwards(https));
+        let request = || build_request(&url, &method, &req.headers, &body, forwarded, key.is_some());
+        let mut answered = None;
+        if let Some(mut connection) = key.as_ref().and_then(|key| broker.pool.take(key, |peer| policy.allows_ip(Some(peer)))) {
+            match connection.send(request().map_err(wrap)?, deadline) {
+                Ok(response) => {
+                    reused = true;
+                    answered = Some((connection, response));
+                }
+                Err(err) if Instant::now() >= deadline => return Err(wrap(err)),
+                // The server closed it at the same moment: the request has
+                // no effect on it (GET or HEAD) and is sent on a new one.
+                Err(_) => {}
             }
         }
-        let https = url.scheme == "https";
-        let response = runtime
-            .block_on(send_one(stream, req.proxy.as_ref(), &tls, https, &url, &method, &req.headers, &body, req.max_response_bytes, deadline, handshake_timeout))
-            .map_err(wrap)?;
+        let (mut connection, response) = match answered {
+            Some(answered) => answered,
+            None => {
+                // Made for every new connection's request, so that wrong TLS
+                // material is refused whatever the scheme.
+                if tls.is_none() {
+                    tls = Some(plugin_control_http_client_tls_config(req, &url)?);
+                }
+                let tls = tls.as_ref().filter(|_| https);
+                let (stream, failures) =
+                    broker.http_dial(req, &url.hostname(), plugin_control_http_remote_port(&url), deadline).map_err(|err| wrap(anyhow!("dial: {err:#}")))?;
+                for failure in failures {
+                    if !dns_failures.contains(&failure) {
+                        dns_failures.push(failure);
+                    }
+                }
+                let mut connection = Connection::open(stream, req.proxy.as_ref(), tls, &url, deadline, handshake_timeout).map_err(wrap)?;
+                let response = connection.send(request().map_err(wrap)?, deadline).map_err(wrap)?;
+                (connection, response)
+            }
+        };
+        let (response, open) = connection.read(response, req.max_response_bytes, deadline).map_err(wrap)?;
+        if let Some(key) = key.as_ref().filter(|_| open) {
+            broker.pool.put(key.clone(), connection);
+        }
         requests += 1;
         let redirect = matches!(response.status_code, 301 | 302 | 303 | 307 | 308);
         if let (true, Some(location)) = (redirect, response.location.clone()) {
@@ -319,7 +414,7 @@ pub fn run_http_request(
                 .map(|reference| url.resolve_reference(&reference))
                 .map_err(|err| wrap(anyhow!("failed to parse Location header {}: {err:#}", veer_gocompat::fmt::quote(&location))))?;
             if !req.follow_redirects {
-                return finish(req, response, &url, dns_failures);
+                return finish(req, response, &url, dns_failures, reused);
             }
             let redirect_err = |err: anyhow::Error| anyhow!("{first_op} {}: {err:#}", veer_gocompat::fmt::quote(&location));
             if requests > req.max_redirects {
@@ -340,11 +435,11 @@ pub fn run_http_request(
             url = next;
             continue;
         }
-        return finish(req, response, &url, dns_failures);
+        return finish(req, response, &url, dns_failures, reused);
     }
 }
 
-fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl, resolver_failures: Vec<String>) -> Result<PluginControlHTTPResponse> {
+fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl, resolver_failures: Vec<String>, reused: bool) -> Result<PluginControlHTTPResponse> {
     if response.body.len() as i64 > req.max_response_bytes {
         return Err(anyhow!("HTTP response body exceeds {} bytes", req.max_response_bytes));
     }
@@ -356,5 +451,6 @@ fn finish(req: &PluginControlHTTPRequest, response: RawResponse, url: &GoUrl, re
         body: response.body,
         final_url: url.to_go_string(),
         resolver_failures,
+        connection_reused: req.reuse_connection.then_some(reused),
     })
 }

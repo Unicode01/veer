@@ -63,8 +63,12 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `hook_bindings` records: the maps of the hook's object nothing uses yet,
 /// which then take no memory (`dataplane.idle_maps.v1`). 41: `proxy`,
 /// `proxy_username` and `proxy_password` of `net.http.request`: an HTTP or
-/// SOCKS5 proxy (`control.http_proxy.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 41;
+/// SOCKS5 proxy (`control.http_proxy.v1`). 42: `reuse_connection` of
+/// `net.http.request`: the connection is kept for a moment for the plugin's
+/// next request to the same place (`control.http_keep_alive.v1`); the same
+/// proxy fields in `process.binaryInstall`
+/// (`control.process_binaries.proxy.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 42;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

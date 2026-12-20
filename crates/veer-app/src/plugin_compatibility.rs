@@ -41,6 +41,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.dns_client.v1",
     "control.dns_resolvers.v1",
     "control.http_proxy.v1",
+    "control.http_keep_alive.v1",
     "control.net_events.v1",
     "control.net_icmp.v1",
     "control.net_policy_events.v1",
@@ -66,6 +67,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process_binaries.v1",
     "control.process_binaries.zip.v1",
     "control.process_binaries.interface.v1",
+    "control.process_binaries.proxy.v1",
     "control.raw_l2",
     "control.read_only.v1",
     "control.read_only_events.v1",
@@ -138,6 +140,7 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                     "control.process_binaries.v1"
                         | "control.process_binaries.zip.v1"
                         | "control.process_binaries.interface.v1"
+                        | "control.process_binaries.proxy.v1"
                         | "control.process.v1"
                         | "control.process.config_json.v1"
                         | "control.process.work_dir.v1"

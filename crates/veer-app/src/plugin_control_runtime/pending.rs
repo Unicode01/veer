@@ -320,10 +320,19 @@ fn close_plugin_processes(rt: &PluginControlManager, plugin_id: &str) {
     }
 }
 
+/// The HTTP connections kept for a plugin's next request.
+fn close_plugin_connections(rt: &PluginControlManager, plugin_id: &str) {
+    let broker = rt.ext.network_broker.lock().clone();
+    if let Some(broker) = broker {
+        broker.close_plugin(plugin_id);
+    }
+}
+
 /// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
-/// its processes, sockets and blob uploads.
+/// its processes, sockets, kept HTTP connections and blob uploads.
 pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
     close_plugin_processes(rt, plugin_id);
+    close_plugin_connections(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }
@@ -359,6 +368,7 @@ pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &s
     rt.stop_plugin_ring_subscriptions(plugin_id);
     rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
     close_plugin_processes(rt, plugin_id);
+    close_plugin_connections(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }

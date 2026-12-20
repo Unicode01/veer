@@ -6,8 +6,9 @@
 //! redirects and records as Go did.
 //!
 //! The HTTP client is hyper (HTTP/1.1, one connection per request, as Go's
-//! transport with keep-alives off and HTTP/2 not forced) over the
-//! transport's TCP socket, with rustls for TLS 1.2+ (system roots from
+//! transport with keep-alives off and HTTP/2 not forced; [`pool`] for
+//! requests that ask for their connection to be kept) over the transport's
+//! TCP socket, with rustls for TLS 1.2+ (system roots from
 //! Go's certificate locations, plus `ca_pem`). The resolver is Go's
 //! pure-Go resolver ([`dns`]).
 //!
@@ -18,6 +19,7 @@
 //! net/http (the `<Method> "<url>": ` prefix of Go's url.Error is kept).
 
 pub mod dns;
+mod pool;
 pub mod proxy;
 pub mod url;
 
@@ -56,6 +58,8 @@ pub const PLUGIN_CONTROL_DNS_MAX_RECORD_BYTES: usize = 64 << 10;
 pub trait PluginControlNetworkBroker: Send + Sync {
     fn http_request(&self, req: PluginControlHTTPRequest) -> Result<PluginControlHTTPResponse>;
     fn dns_lookup(&self, req: PluginControlDNSRequest) -> Result<PluginControlDNSResponse>;
+    /// Drops what is kept for a plugin that is no longer active.
+    fn close_plugin(&self, _plugin: &str) {}
 }
 
 /// Go `pluginControlHTTPRequest`.
@@ -94,6 +98,11 @@ pub struct PluginControlHTTPRequest {
     pub resolver_policy: PluginControlNetEndpointPolicy,
     /// The endpoint policy of `proxy`.
     pub proxy_policy: PluginControlNetEndpointPolicy,
+    /// Use a connection an earlier request left, and leave this one's for
+    /// the next (`control.http_keep_alive.v1`; GET and HEAD only).
+    pub reuse_connection: bool,
+    /// The plugin that asks: kept connections are its own.
+    pub plugin: String,
 }
 
 /// Go `pluginControlHTTPResponse`.
@@ -108,6 +117,9 @@ pub struct PluginControlHTTPResponse {
     /// `server: reason` of the DNS servers that failed before one answered
     /// (or that all failed for an address the request did not need).
     pub resolver_failures: Vec<String>,
+    /// With `reuse_connection`: whether an earlier request's connection
+    /// was used.
+    pub connection_reused: Option<bool>,
 }
 
 /// Go `pluginControlDNSRequest`.
@@ -143,11 +155,12 @@ pub struct PluginControlDNSResponse {
 /// Go `defaultPluginControlNetworkBroker`.
 pub struct DefaultPluginControlNetworkBroker {
     pub transport: Option<Arc<dyn pending::PluginControlSocketTransport>>,
+    pool: Arc<pool::HttpPool>,
 }
 
 /// Go `newPluginControlNetworkBroker`.
 pub fn new_plugin_control_network_broker(transport: Option<Arc<dyn pending::PluginControlSocketTransport>>) -> Arc<dyn PluginControlNetworkBroker> {
-    Arc::new(DefaultPluginControlNetworkBroker { transport })
+    Arc::new(DefaultPluginControlNetworkBroker { transport, pool: pool::HttpPool::new() })
 }
 
 /// Go `pluginControlDNSDialConfig`.
@@ -379,8 +392,11 @@ impl PluginControlNetworkBroker for DefaultPluginControlNetworkBroker {
         if req.proxy.is_some() && !req.proxy_policy.authorized {
             return Err(anyhow!("HTTP proxy endpoint policy is required"));
         }
-        let tls = http::plugin_control_http_client_tls_config(&req, &parsed)?;
-        http::run_http_request(self, &req, parsed, tls)
+        http::run_http_request(self, &req, parsed)
+    }
+
+    fn close_plugin(&self, plugin: &str) {
+        self.pool.close_plugin(plugin);
     }
 
     /// Go `DNSLookup`.
@@ -764,6 +780,9 @@ fn http_response_object(response: &PluginControlHTTPResponse, hex: bool, text: O
     }
     if let Some(text) = text {
         out.insert("body_text".to_string(), GoValue::String(text.to_string()));
+    }
+    if let Some(reused) = response.connection_reused {
+        out.insert("connection_reused".to_string(), GoValue::Bool(reused));
     }
     if !response.resolver_failures.is_empty() {
         out.insert("resolver_failures".to_string(), GoValue::Array(response.resolver_failures.iter().cloned().map(GoValue::String).collect()));

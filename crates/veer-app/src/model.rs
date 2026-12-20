@@ -3230,6 +3230,11 @@ veer_gocompat::go_json_struct! {
         /// DNS servers asked in order for the source's name through
         /// `interface` (`ip`, `ip:port`; control.dns_resolvers.v1).
         pub resolvers: GoSlice<String> => "resolvers" [omitempty],
+        /// Download through this HTTP or SOCKS5 proxy, as `proxy` of
+        /// `net.http.request` (control.process_binaries.proxy.v1).
+        pub proxy: String => "proxy" [omitempty],
+        pub proxy_username: String => "proxy_username" [omitempty],
+        pub proxy_password: String => "proxy_password" [omitempty],
         /// Install from this file of the plugin's file areas,
         /// `<area>/<name>`, instead of a download
         /// (control.files.v1).

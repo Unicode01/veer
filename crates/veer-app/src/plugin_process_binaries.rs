@@ -32,6 +32,7 @@ use crate::gosync::Mutex;
 use crate::model::Config;
 pub use crate::model::{PluginBinaryInfo, PluginBinaryProgress, PluginBinaryRequest, PluginBinarySelection, PluginBinaryStatus};
 use crate::plugin_blob_store::{normalize_plugin_blob_digest, replace_plugin_blob_file, sync_plugin_blob_directory};
+use crate::plugin_control_client::proxy::PluginControlHTTPProxy;
 use crate::plugin_control_exec::{run_plugin_exec, PluginExecRequest};
 use crate::plugin_control_process::{platform, plugin_process_id_matches, PluginProcessRegistry};
 use crate::plugin_control_runtime::pending::{filepath_abs, filepath_eval_symlinks, filepath_join};
@@ -102,6 +103,8 @@ pub struct PluginBinaryRoute {
     /// The DNS servers asked through `interface`, in order; empty asks
     /// the system's.
     pub resolvers: Vec<(std::net::IpAddr, i64)>,
+    /// The connection goes to this proxy, which resolves the source's name.
+    pub proxy: Option<PluginControlHTTPProxy>,
 }
 
 impl PluginBinaryRoute {
@@ -111,9 +114,12 @@ impl PluginBinaryRoute {
             interface: req.interface.clone(),
             source_ip: veer_sys::goip::parse_ip(&req.source_ip),
             resolvers: req.resolvers.iter().filter_map(|server| crate::plugin_control_client::parse_plugin_control_resolver(server).ok()).collect(),
+            proxy: PluginControlHTTPProxy::parse(&req.proxy, &req.proxy_username, &req.proxy_password).ok(),
         }
     }
 
+    /// No interface is named: the host's routes are used, to the source or
+    /// to the proxy.
     pub fn is_direct(&self) -> bool {
         self.interface.is_empty()
     }
@@ -158,13 +164,23 @@ pub fn validate_plugin_binary_request(req: &PluginBinaryRequest) -> Result<()> {
             seen.push(parsed);
         }
     }
+    if !req.proxy.is_empty() {
+        PluginControlHTTPProxy::parse(&req.proxy, &req.proxy_username, &req.proxy_password)?;
+        // net_access is declared by interface.
+        if req.interface.is_empty() && req.file.is_empty() {
+            return Err(anyhow!("proxy needs interface, the one that leads to it"));
+        }
+    } else if !req.proxy_username.is_empty() || !req.proxy_password.is_empty() {
+        return Err(anyhow!("proxy_username and proxy_password need a proxy"));
+    }
     if !req.file.is_empty() {
         let valid = crate::plugin_file_store::parse_plugin_file_ref(&req.file).is_ok()
             && req.url.is_empty()
             && req.release_url.is_empty()
             && req.asset.is_empty()
             && req.interface.is_empty()
-            && req.source_ip.is_empty();
+            && req.source_ip.is_empty()
+            && req.proxy.is_empty();
         if !valid {
             return Err(anyhow!("file must name <area>/<name> of the plugin's file areas and cannot be combined with download fields"));
         }
@@ -216,11 +232,14 @@ pub trait PluginBinaryFetcher: Send + Sync {
     /// HTTP <code>`).
     fn get(&self, url: &str, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload>;
 
-    /// `get` over `route`; a fetcher that cannot bind an interface refuses
-    /// anything but the host's routes.
+    /// `get` over `route`; a fetcher that cannot bind an interface or use a
+    /// proxy refuses anything but the host's routes.
     fn get_via(&self, url: &str, route: &PluginBinaryRoute, cancel: Arc<AtomicBool>, deadline: Instant) -> Result<PluginBinaryDownload> {
         if !route.is_direct() {
             return Err(anyhow!("binary source request failed: this fetcher cannot bind an interface"));
+        }
+        if route.proxy.is_some() {
+            return Err(anyhow!("binary source request failed: this fetcher cannot use a proxy"));
         }
         self.get(url, cancel, deadline)
     }
@@ -1223,14 +1242,25 @@ mod https {
         Err(last)
     }
 
-    fn connect(fetcher: &HttpsPluginBinaryFetcher, url: &GoUrl, route: &PluginBinaryRoute, deadline: Instant) -> Result<std::net::TcpStream> {
-        let port: u16 = if url.port().is_empty() { 443 } else { url.port().parse().map_err(|_| anyhow!("invalid port"))? };
-        if !route.is_direct() {
-            return connect_via(fetcher, &url.hostname(), port, route, deadline);
+    fn source_port(url: &GoUrl) -> Result<u16> {
+        match url.port() {
+            port if port.is_empty() => Ok(443),
+            port => port.parse().map_err(|_| anyhow!("invalid port")),
         }
-        let addrs: Vec<std::net::SocketAddr> = match fetcher.connect_to {
+    }
+
+    /// A connection to the source, or to the proxy on the way to it.
+    fn connect(fetcher: &HttpsPluginBinaryFetcher, url: &GoUrl, route: &PluginBinaryRoute, deadline: Instant) -> Result<std::net::TcpStream> {
+        let (host, port) = match &route.proxy {
+            Some(proxy) => (proxy.host.clone(), proxy.port as u16),
+            None => (url.hostname(), source_port(url)?),
+        };
+        if !route.is_direct() {
+            return connect_via(fetcher, &host, port, route, deadline);
+        }
+        let addrs: Vec<std::net::SocketAddr> = match fetcher.connect_to.filter(|_| route.proxy.is_none()) {
             Some(addr) => vec![addr],
-            None => (url.hostname().as_str(), port).to_socket_addrs()?.collect(),
+            None => (host.as_str(), port).to_socket_addrs()?.collect(),
         };
         let mut last = anyhow!("no addresses");
         for addr in addrs {
@@ -1255,9 +1285,14 @@ mod https {
         route: &PluginBinaryRoute,
         deadline: Instant,
     ) -> Result<hyper::Response<hyper::body::Incoming>> {
-        let stream = connect(fetcher, url, route, deadline)?;
+        let stream = connect(fetcher, url, route, deadline).map_err(|err| match &route.proxy {
+            Some(proxy) => anyhow!("proxy {}: {err:#}", proxy.address()),
+            None => err,
+        })?;
         stream.set_nonblocking(true)?;
         let host = url.hostname();
+        let port = source_port(url)?;
+        let proxy = route.proxy.clone();
         let request = hyper::Request::builder()
             .method("GET")
             .uri(url.request_uri())
@@ -1270,7 +1305,10 @@ mod https {
         runtime.block_on(async move {
             let deadline = tokio::time::Instant::from_std(deadline);
             let exchange = async {
-                let tcp = tokio::net::TcpStream::from_std(stream)?;
+                let mut tcp = tokio::net::TcpStream::from_std(stream)?;
+                if let Some(proxy) = &proxy {
+                    proxy.open(&mut tcp, &host, port as i64).await?;
+                }
                 let name = rustls::pki_types::ServerName::try_from(host).map_err(|err| anyhow!("{err}"))?;
                 let tls_stream = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(tls).connect(name, tcp)).await.map_err(|_| anyhow!("TLS handshake timeout"))??;
                 let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(tls_stream)).await?;
@@ -1294,14 +1332,13 @@ mod https {
         let mut url = parse_go_url(raw).map_err(|_| anyhow!("{REQUEST_FAILED}"))?;
         let mut requests = 0;
         loop {
-            // Through an interface the cause helps (the exit is down, its
-            // resolvers fail); the URL never carries a secret.
-            let response = send(fetcher, &runtime, &tls, &url, route, deadline).map_err(|err| {
-                if route.is_direct() {
-                    anyhow!("{REQUEST_FAILED}")
-                } else {
-                    anyhow!("{REQUEST_FAILED} through {}: {err:#}", route.interface)
-                }
+            // Through an interface or a proxy the cause helps (the exit is
+            // down, its resolvers fail, the proxy wants a password); the URL
+            // never carries a secret, and the error no credentials.
+            let response = send(fetcher, &runtime, &tls, &url, route, deadline).map_err(|err| match (route.is_direct(), &route.proxy) {
+                (true, None) => anyhow!("{REQUEST_FAILED}"),
+                (true, Some(_)) => anyhow!("{REQUEST_FAILED}: {err:#}"),
+                (false, _) => anyhow!("{REQUEST_FAILED} through {}: {err:#}", route.interface),
             })?;
             requests += 1;
             let status = response.status().as_u16();
@@ -1354,6 +1391,22 @@ impl PluginControlHost {
         }
     }
 
+    /// The sources of cores are fixed, a proxy is not: it must be where the
+    /// plugin may send HTTP.
+    fn require_binary_proxy_access(&self, req: &PluginBinaryRequest) -> HostResult<()> {
+        const API: &str = "process.binaryInstall";
+        let Some(proxy) = PluginBinaryRoute::of(req).proxy else {
+            return Ok(());
+        };
+        let ip = veer_sys::goip::parse_ip(&proxy.host);
+        let name = if ip.is_some() { "" } else { proxy.host.as_str() };
+        let policy = crate::plugin_control_net::require_net_endpoint_access(self, "http", &req.interface, name, ip, proxy.port, API)?;
+        if ip.is_none() && !policy.allows_any_ip() {
+            throwf!("{API}: the proxy must be given by its address to be checked against remote_cidrs");
+        }
+        Ok(())
+    }
+
     /// Go `processBinaryInstall`.
     pub fn process_binary_install(&self, call: &FunctionCall) -> HostResult<Value> {
         let store = self.managed_binary_store("process.binaryInstall")?;
@@ -1376,6 +1429,7 @@ impl PluginControlHost {
         if !req.interface.is_empty() {
             crate::plugin_control_net::require_net_access(self, "http", &req.interface, "process.binaryInstall")?;
         }
+        self.require_binary_proxy_access(&req)?;
         if !req.resolvers.is_empty() {
             self.require_permission("net.dns")?;
             crate::plugin_control_net::require_net_access(self, "dns", &req.interface, "process.binaryInstall")?;

@@ -359,25 +359,27 @@ fn default_broker_requires_endpoint_policy() {
     assert!(format!("{err:#}").contains("endpoint policy is required"), "{err:#}");
 }
 
+fn test_server_config() -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(TEST_SERVER_CHAIN.as_bytes()).map(|cert| cert.unwrap()).collect();
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY.as_bytes()).unwrap();
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    )
+}
+
 /// A one-request-per-connection HTTP/1.1 server on the loopback: `handler`
 /// gets the request path and returns the raw response.
 fn serve_http(handler: impl Fn(&str, u16) -> String + Send + Sync + 'static, tls: bool) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handler = Arc::new(handler);
-    let tls_config = tls.then(|| {
-        use rustls::pki_types::pem::PemObject;
-        let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(TEST_SERVER_CHAIN.as_bytes()).map(|cert| cert.unwrap()).collect();
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY.as_bytes()).unwrap();
-        Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap(),
-        )
-    });
+    let tls_config = tls.then(test_server_config);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
@@ -1230,7 +1232,8 @@ fn proxies_reach_the_broker_inside_net_access() {
     "net_access": [
       {"interfaces": ["eth0"], "operations": ["http"], "remote_hosts": ["lists.example.test"]},
       {"interfaces": ["eth0"], "operations": ["http"], "remote_cidrs": ["192.0.2.0/24"], "remote_ports": [3128]},
-      {"interfaces": ["eth1"], "operations": ["http"], "remote_cidrs": ["0.0.0.0/0"]}
+      {"interfaces": ["eth1"], "operations": ["http"], "remote_cidrs": ["0.0.0.0/0"]},
+      {"interfaces": ["eth2"], "operations": ["http"], "remote_cidrs": ["0.0.0.0/0", "::/0"]}
     ]
   }
 }"#,
@@ -1269,5 +1272,241 @@ fn proxies_reach_the_broker_inside_net_access() {
     }
     assert_eq!(broker.http_requests.lock().unwrap().len(), 1, "a refused call reached the broker");
     run(r#"{interface: "eth1", url: "https://203.0.113.7/", proxy: "socks5://192.0.2.1:1080"}"#).unwrap();
+    // All of IPv4 and IPv6 is no limit: whatever the name is, it is inside.
+    run(r#"{interface: "eth2", url: "https://lists.example.test/", proxy: "http://proxy.example.test:3128", reuse_connection: true}"#).unwrap();
+    {
+        let requests = broker.http_requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!((last.plugin.as_str(), last.reuse_connection), ("client_proxy", true));
+        assert!(!requests[0].reuse_connection, "connections are kept on request only");
+    }
     rt.close_runtime().unwrap();
+}
+
+/// An HTTP/1.1 server that keeps its connections: every request is logged
+/// as `<connection> <head>`. `/close` says that it closes, `/drop` closes
+/// without a word after its answer, and `/once` hangs up on every request
+/// of a connection but the first.
+fn keep_alive_server(tls: bool, log: ProxyLog) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = tls.then(test_server_config);
+    std::thread::spawn(move || {
+        for (number, stream) in listener.incoming().flatten().enumerate() {
+            let (log, config) = (log.clone(), config.clone());
+            std::thread::spawn(move || {
+                let serve = |io: &mut dyn ReadWrite| {
+                    for served in 0.. {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if io.read(&mut byte).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let head = String::from_utf8(head).unwrap();
+                        let path = head.split_whitespace().nth(1).unwrap().to_string();
+                        log.lock().unwrap().push(format!("{number} {head}"));
+                        if path == "/once" && served > 0 {
+                            return;
+                        }
+                        let body = if head.starts_with("HEAD") { "" } else { path.as_str() };
+                        let extra = if path == "/close" { "Connection: close\r\n" } else { "" };
+                        let answer = match path.as_str() {
+                            "/moved" => "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n".to_string(),
+                            _ => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra}\r\n{body}", path.len()),
+                        };
+                        if io.write_all(answer.as_bytes()).and_then(|_| io.flush()).is_err() || matches!(path.as_str(), "/close" | "/drop") {
+                            return;
+                        }
+                    }
+                };
+                match config {
+                    Some(config) => serve(&mut rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream)),
+                    None => {
+                        let mut stream = stream;
+                        serve(&mut stream)
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn kept_request(url: String) -> PluginControlHTTPRequest {
+    PluginControlHTTPRequest {
+        url,
+        interface: "test0".into(),
+        timeout: Duration::from_secs(5),
+        follow_redirects: true,
+        ca_pem: TEST_CA.as_bytes().to_vec(),
+        endpoint_policy: policy(&["127.0.0.1/32"]),
+        reuse_connection: true,
+        plugin: "dns_core".into(),
+        ..Default::default()
+    }
+}
+
+/// Parts of one file come over one connection, TLS included; a request
+/// that does not ask for it opens and closes its own.
+#[test]
+fn a_kept_connection_serves_the_next_request() {
+    for tls in [false, true] {
+        let log = ProxyLog::default();
+        let port = keep_alive_server(tls, log.clone());
+        let transport = Arc::new(DirectTransport::default());
+        let broker = new_plugin_control_network_broker(Some(transport.clone()));
+        let scheme = if tls { "https" } else { "http" };
+        let get = |path: &str, edit: &dyn Fn(&mut PluginControlHTTPRequest)| {
+            let mut request = kept_request(format!("{scheme}://127.0.0.1:{port}{path}"));
+            edit(&mut request);
+            let response = broker.http_request(request).unwrap_or_else(|err| panic!("{path}: {err:#}"));
+            (String::from_utf8(response.body).unwrap(), response.connection_reused)
+        };
+        let as_is = |_: &mut PluginControlHTTPRequest| {};
+        assert_eq!(get("/1", &as_is), ("/1".into(), Some(false)));
+        assert_eq!(get("/2", &as_is), ("/2".into(), Some(true)));
+        assert_eq!(get("/3", &|request| request.method = "HEAD".into()), (String::new(), Some(true)));
+        // A redirect and its target, on the same connection as well.
+        assert_eq!(get("/moved", &as_is), ("/target".into(), Some(true)));
+        assert_eq!(transport.dials.lock().unwrap().len(), 1);
+        assert!(log.lock().unwrap().iter().all(|entry| entry.starts_with("0 ") && !entry.contains("Connection:")), "{:?}", log.lock().unwrap());
+
+        // Not asked for, or not a request that may be sent twice.
+        assert_eq!(get("/4", &|request| request.reuse_connection = false), ("/4".into(), None));
+        assert!(log.lock().unwrap().last().unwrap().contains("\r\nConnection: close\r\n"));
+        assert_eq!(get("/5", &|request| request.method = "POST".into()), ("/5".into(), Some(false)));
+        assert!(log.lock().unwrap().last().unwrap().contains("\r\nConnection: close\r\n"));
+        assert_eq!(transport.dials.lock().unwrap().len(), 3);
+        assert_eq!(get("/6", &as_is), ("/6".into(), Some(true)));
+
+        // Whatever decides where the request goes or who is trusted.
+        let others: [&dyn Fn(&mut PluginControlHTTPRequest); 7] = [
+            &|request| request.plugin = "vpn_core".into(),
+            &|request| request.interface = "test1".into(),
+            &|request| request.source_ip = Some("127.0.0.1".parse().unwrap()),
+            &|request| request.namespace = "lab".into(),
+            &|request| request.resolvers = vec![("127.0.0.1".parse().unwrap(), 53)],
+            &|request| request.server_name = "127.0.0.1".into(),
+            &|request| request.ca_pem.push(b'\n'),
+        ];
+        for (number, other) in others.iter().enumerate() {
+            let edit = |request: &mut PluginControlHTTPRequest| {
+                request.resolver_policy = policy(&["127.0.0.1/32"]);
+                other(request)
+            };
+            assert_eq!(get("/7", &edit).1, Some(false), "change {number}");
+        }
+        assert_eq!(get("/8", &|request| request.plugin = String::new()).1, Some(false), "nobody to keep it for");
+        // What the plugin may reach now counts, not what it could then.
+        let refused = PluginControlHTTPRequest { endpoint_policy: policy(&["192.0.2.0/24"]), ..kept_request(format!("{scheme}://127.0.0.1:{port}/9")) };
+        assert!(format!("{:#}", broker.http_request(refused).unwrap_err()).contains("outside declared remote_cidrs"));
+    }
+}
+
+#[test]
+fn a_kept_connection_goes_to_the_same_proxy_login() {
+    let (log, proxied) = (ProxyLog::default(), ProxyLog::default());
+    let port = keep_alive_server(true, log.clone());
+    let http = http_proxy(Some("me:secret"), proxied.clone());
+    let socks = socks5_proxy(Some(("me", "secret")), proxied.clone());
+    let broker = new_plugin_control_network_broker(Some(Arc::new(DirectTransport::default())));
+    for url in [format!("http://127.0.0.1:{http}"), format!("socks5://127.0.0.1:{socks}")] {
+        let get = |password: &str| {
+            broker.http_request(PluginControlHTTPRequest { proxy: proxy(&url, "me", password), proxy_policy: policy(&["127.0.0.1/32"]), ..kept_request(format!("https://127.0.0.1:{port}/part")) })
+        };
+        assert_eq!(get("secret").unwrap().connection_reused, Some(false));
+        assert_eq!(get("secret").unwrap().connection_reused, Some(true));
+        assert!(format!("{:#}", get("wrong").unwrap_err()).contains("was refused"), "a connection opened with another password was used");
+    }
+}
+
+/// A server may close at any moment: told, untold, or just as the next
+/// request arrives. None of that is an error of the request.
+#[test]
+fn a_closed_kept_connection_is_replaced() {
+    for tls in [false, true] {
+        let log = ProxyLog::default();
+        let port = keep_alive_server(tls, log.clone());
+        let transport = Arc::new(DirectTransport::default());
+        let broker = DefaultPluginControlNetworkBroker { transport: Some(transport.clone()), pool: pool::HttpPool::new() };
+        let scheme = if tls { "https" } else { "http" };
+        let get = |path: &str| broker.http_request(kept_request(format!("{scheme}://127.0.0.1:{port}{path}"))).unwrap_or_else(|err| panic!("{path}: {err:#}"));
+        assert_eq!(get("/close").connection_reused, Some(false));
+        assert_eq!(broker.pool.idle_connections(), 0, "the server said that it closes");
+        assert_eq!(get("/drop").connection_reused, Some(false));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(get("/once").connection_reused, Some(false));
+        let dials = transport.dials.lock().unwrap().len();
+        let response = get("/once");
+        assert_eq!((response.connection_reused, response.body.as_slice()), (Some(false), b"/once".as_slice()));
+        assert_eq!(transport.dials.lock().unwrap().len(), dials + 1);
+        // The rest of a body that is too large is not read.
+        let long = PluginControlHTTPRequest { max_response_bytes: 4, ..kept_request(format!("{scheme}://127.0.0.1:{port}/longer")) };
+        broker.pool.close_plugin("dns_core");
+        assert!(format!("{:#}", broker.http_request(long).unwrap_err()).contains("exceeds 4 bytes"));
+        assert_eq!(broker.pool.idle_connections(), 0);
+    }
+}
+
+#[test]
+fn kept_connections_are_few_and_short_lived() {
+    let log = ProxyLog::default();
+    let ports: Vec<u16> = (0..12).map(|_| keep_alive_server(false, log.clone())).collect();
+    let broker = DefaultPluginControlNetworkBroker { transport: Some(Arc::new(DirectTransport::default())), pool: pool::HttpPool::with_idle(Duration::from_millis(400)) };
+    let get = |port: u16, plugin: &str| {
+        broker.http_request(PluginControlHTTPRequest { plugin: plugin.into(), ..kept_request(format!("http://127.0.0.1:{port}/x")) }).unwrap_or_else(|err| panic!("{err:#}")).connection_reused
+    };
+    for port in &ports {
+        assert_eq!(get(*port, "dns_core"), Some(false));
+    }
+    assert!(broker.pool.idle_connections() <= 8, "{} kept", broker.pool.idle_connections());
+    assert_eq!(get(ports[11], "dns_core"), Some(true), "the newest is kept");
+    assert_eq!(get(ports[0], "vpn_core"), Some(false));
+    broker.close_plugin("dns_core");
+    assert_eq!(broker.pool.idle_connections(), 1, "a plugin that went takes only its own connections along");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while broker.pool.idle_connections() > 0 {
+        assert!(Instant::now() < deadline, "an idle connection was never closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The thread that closes them starts again with the next one.
+    assert_eq!(get(ports[0], "vpn_core"), Some(false));
+    assert_eq!(get(ports[0], "vpn_core"), Some(true));
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(broker.pool.idle_connections(), 0);
+}
+
+/// `process.binaryInstall` downloads: through the proxy only, TLS checked
+/// against the source, and an error says what the proxy said.
+#[test]
+fn core_downloads_go_through_proxies() {
+    use crate::plugin_process_binaries::{HttpsPluginBinaryFetcher, PluginBinaryFetcher, PluginBinaryRoute};
+    use rustls::pki_types::pem::PemObject;
+    let source = serve_http(|path, _| ok_response(&format!("core {path}"), ""), true);
+    let fetcher = HttpsPluginBinaryFetcher {
+        extra_roots: rustls::pki_types::CertificateDer::pem_slice_iter(TEST_CA.as_bytes()).map(|cert| cert.unwrap()).collect(),
+        // Were the source dialed, it would be here: nothing listens.
+        connect_to: Some("127.0.0.1:9".parse().unwrap()),
+    };
+    let get = |url: &str, proxy: Option<proxy::PluginControlHTTPProxy>| -> Result<String> {
+        let route = PluginBinaryRoute { proxy, ..Default::default() };
+        let mut download = fetcher.get_via(url, &route, Default::default(), Instant::now() + Duration::from_secs(5))?;
+        let mut body = String::new();
+        download.body.read_to_string(&mut body)?;
+        Ok(body)
+    };
+    let log = ProxyLog::default();
+    let http = format!("http://127.0.0.1:{}", http_proxy(Some("me:secret"), log.clone()));
+    let socks = format!("socks5://127.0.0.1:{}", socks5_proxy(Some(("me", "secret")), log.clone()));
+    let url = format!("https://127.0.0.1:{source}/mihomo.gz");
+    assert_eq!(get(&url, proxy(&http, "me", "secret")).unwrap(), "core /mihomo.gz");
+    assert_eq!(get(&url, proxy(&socks, "me", "secret")).unwrap(), "core /mihomo.gz");
+    assert_eq!(log.lock().unwrap().len(), 2);
+    let refused = format!("{:#}", get(&url, proxy(&http, "me", "wrong")).unwrap_err());
+    assert!(refused.contains("the user name or password was refused") && !refused.contains("wrong"), "{refused}");
+    let closed = format!("{:#}", get(&url, proxy("http://127.0.0.1:9", "", "")).unwrap_err());
+    assert!(closed.starts_with("binary source request failed: proxy 127.0.0.1:9: "), "{closed}");
 }

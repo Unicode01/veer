@@ -170,6 +170,13 @@ pub struct PluginControlNetEndpointPolicy {
 }
 
 impl PluginControlNetEndpointPolicy {
+    /// Whether no address is outside it: declared without `remote_cidrs`,
+    /// or with all of IPv4 and all of IPv6.
+    pub fn allows_any_ip(&self) -> bool {
+        let all = |bits: i32| self.prefixes.iter().any(|prefix| prefix.prefix_len == 0 && prefix.bits() == bits);
+        self.authorized && (self.any_ip || (all(32) && all(128)))
+    }
+
     /// Go `AllowsIP`.
     pub fn allows_ip(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip else { return false };
