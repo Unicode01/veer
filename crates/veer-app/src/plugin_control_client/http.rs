@@ -12,6 +12,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 
+use super::proxy::PluginControlHTTPProxy;
 use super::url::{parse_go_url, GoUrl};
 use super::{
     bounded_plugin_control_http_headers, canonical_header_key, plugin_control_http_origin, plugin_control_http_remote_port, DefaultPluginControlNetworkBroker,
@@ -148,6 +149,7 @@ const TIMEOUT_READING_BODY: &str = "context deadline exceeded (Client.Timeout or
 #[allow(clippy::too_many_arguments)]
 async fn send_one(
     stream: std::net::TcpStream,
+    proxy: Option<&PluginControlHTTPProxy>,
     tls: &PluginControlTlsConfig,
     https: bool,
     url: &GoUrl,
@@ -159,9 +161,18 @@ async fn send_one(
     handshake_timeout: Duration,
 ) -> Result<RawResponse> {
     stream.set_nonblocking(true)?;
-    let tcp = tokio::net::TcpStream::from_std(stream)?;
-    let request = build_request(url, method, headers, body)?;
+    let mut tcp = tokio::net::TcpStream::from_std(stream)?;
     let deadline = tokio::time::Instant::from_std(deadline);
+    // A proxy either takes the request for the target itself, or opens a
+    // connection on which the target is spoken to as without a proxy.
+    let forwarded = proxy.filter(|proxy| proxy.forwards(https));
+    if let Some(proxy) = proxy.filter(|proxy| !proxy.forwards(https)) {
+        match tokio::time::timeout_at(deadline, proxy.open(&mut tcp, &url.hostname(), plugin_control_http_remote_port(url))).await {
+            Err(_) => return Err(anyhow!("proxy {}: {TIMEOUT_AWAITING_HEADERS}", proxy.address())),
+            Ok(opened) => opened?,
+        }
+    }
+    let request = build_request(url, method, headers, body, forwarded)?;
     if https {
         let name = rustls::pki_types::ServerName::try_from(tls.server_name.clone()).map_err(|err| anyhow!("tls: {err}"))?;
         let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
@@ -178,8 +189,17 @@ async fn send_one(
     }
 }
 
-fn build_request(url: &GoUrl, method: &str, headers: &BTreeMap<String, String>, body: &[u8]) -> Result<hyper::Request<Full<Bytes>>> {
-    let mut builder = hyper::Request::builder().method(method).uri(url.request_uri()).header("Host", url.host.as_str());
+/// `forwarded`: the HTTP proxy that gets the request instead of the target,
+/// with the whole URL in the request line.
+fn build_request(url: &GoUrl, method: &str, headers: &BTreeMap<String, String>, body: &[u8], forwarded: Option<&PluginControlHTTPProxy>) -> Result<hyper::Request<Full<Bytes>>> {
+    let uri = match forwarded {
+        Some(_) => format!("{}://{}{}", url.scheme, url.host, url.request_uri()),
+        None => url.request_uri(),
+    };
+    let mut builder = hyper::Request::builder().method(method).uri(uri).header("Host", url.host.as_str());
+    if let Some(value) = forwarded.and_then(PluginControlHTTPProxy::authorization) {
+        builder = builder.header("Proxy-Authorization", value);
+    }
     let mut has_user_agent = false;
     for (name, value) in headers {
         has_user_agent |= name.eq_ignore_ascii_case("User-Agent");
@@ -290,7 +310,7 @@ pub fn run_http_request(
         }
         let https = url.scheme == "https";
         let response = runtime
-            .block_on(send_one(stream, &tls, https, &url, &method, &req.headers, &body, req.max_response_bytes, deadline, handshake_timeout))
+            .block_on(send_one(stream, req.proxy.as_ref(), &tls, https, &url, &method, &req.headers, &body, req.max_response_bytes, deadline, handshake_timeout))
             .map_err(wrap)?;
         requests += 1;
         let redirect = matches!(response.status_code, 301 | 302 | 303 | 307 | 308);

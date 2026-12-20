@@ -18,6 +18,7 @@
 //! net/http (the `<Method> "<url>": ` prefix of Go's url.Error is kept).
 
 pub mod dns;
+pub mod proxy;
 pub mod url;
 
 use std::collections::BTreeMap;
@@ -85,8 +86,14 @@ pub struct PluginControlHTTPRequest {
     pub ca_pem: Vec<u8>,
     pub client_cert_pem: Vec<u8>,
     pub client_key_pem: Vec<u8>,
+    /// The proxy the request goes through (`control.http_proxy.v1`). The
+    /// host then connects to the proxy only, and the proxy resolves the
+    /// target's name.
+    pub proxy: Option<proxy::PluginControlHTTPProxy>,
     pub endpoint_policy: PluginControlNetEndpointPolicy,
     pub resolver_policy: PluginControlNetEndpointPolicy,
+    /// The endpoint policy of `proxy`.
+    pub proxy_policy: PluginControlNetEndpointPolicy,
 }
 
 /// Go `pluginControlHTTPResponse`.
@@ -297,13 +304,17 @@ impl DefaultPluginControlNetworkBroker {
         Ok((values, resolver.failures.take()))
     }
 
-    /// Go `pluginHTTPDialContext`: a TCP connection to `host:port`, trying
-    /// each address inside the endpoint policy, and the DNS servers that
-    /// failed before one answered.
+    /// Go `pluginHTTPDialContext`: a TCP connection to `host:port` (or to
+    /// the request's proxy), trying each address inside the endpoint
+    /// policy, and the DNS servers that failed before one answered.
     fn http_dial(&self, req: &PluginControlHTTPRequest, host: &str, port: i64, deadline: Instant) -> Result<(std::net::TcpStream, Vec<String>)> {
         let transport = self.transport()?;
+        let (what, host, port, policy) = match &req.proxy {
+            Some(proxy) => ("proxy", proxy.host.as_str(), proxy.port, &req.proxy_policy),
+            None => ("destination", host, port, &req.endpoint_policy),
+        };
         if !(1..=65535).contains(&port) {
-            return Err(anyhow!("HTTP destination port is invalid"));
+            return Err(anyhow!("HTTP {what} port is invalid"));
         }
         let (ips, dns_failures) = self.lookup_plugin_control_ips(
             host,
@@ -322,8 +333,8 @@ impl DefaultPluginControlNetworkBroker {
         )?;
         let mut failures = Vec::new();
         for ip in ips {
-            if !req.endpoint_policy.allows_ip(Some(ip)) {
-                failures.push(format!("{}: destination is outside declared remote_cidrs", veer_sys::goip::ip_string(&ip)));
+            if !policy.allows_ip(Some(ip)) {
+                failures.push(format!("{}: {what} is outside declared remote_cidrs", veer_sys::goip::ip_string(&ip)));
                 continue;
             }
             let network = match pending::plugin_control_socket_resolve_network("tcp", req.source_ip, Some(ip)) {
@@ -350,7 +361,7 @@ impl DefaultPluginControlNetworkBroker {
                 Err(err) => failures.push(format!("{}: {err:#}", veer_sys::goip::ip_string(&ip))),
             }
         }
-        Err(anyhow!("HTTP destination dial failed: {}", failures.join("; ")))
+        Err(anyhow!("HTTP {what} dial failed: {}", failures.join("; ")))
     }
 }
 
@@ -364,6 +375,9 @@ impl PluginControlNetworkBroker for DefaultPluginControlNetworkBroker {
         }
         if (req.resolver_ip.is_some() || !req.resolvers.is_empty()) && !req.resolver_policy.authorized {
             return Err(anyhow!("HTTP custom resolver endpoint policy is required"));
+        }
+        if req.proxy.is_some() && !req.proxy_policy.authorized {
+            return Err(anyhow!("HTTP proxy endpoint policy is required"));
         }
         let tls = http::plugin_control_http_client_tls_config(&req, &parsed)?;
         http::run_http_request(self, &req, parsed, tls)

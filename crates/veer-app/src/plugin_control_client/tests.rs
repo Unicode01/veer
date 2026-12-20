@@ -981,3 +981,293 @@ fn resolvers_reach_the_broker_inside_net_access() {
     assert_eq!(broker.http_requests.lock().unwrap().len(), before, "a refused call reached the broker");
     rt.close_runtime().unwrap();
 }
+
+/// What a client asked the test proxy for, in its own words.
+type ProxyLog = Arc<Mutex<Vec<String>>>;
+
+fn pipe(client: TcpStream, port: u16) {
+    let target = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (mut from_client, mut to_target) = (client.try_clone().unwrap(), target.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from_client, &mut to_target);
+        let _ = to_target.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut from_target, mut to_client) = (target, client);
+    let _ = std::io::copy(&mut from_target, &mut to_client);
+    let _ = to_client.shutdown(std::net::Shutdown::Write);
+}
+
+/// An HTTP proxy for which every target is the loopback: CONNECT opens a
+/// tunnel, anything else is answered by the proxy itself. `user:password`
+/// when `login` is given.
+fn http_proxy(login: Option<&'static str>, log: ProxyLog) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut client = client;
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && client.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let line = head.lines().next().unwrap_or("").to_string();
+                log.lock().unwrap().push(head.clone());
+                let wanted = login.map(|login| format!("Proxy-Authorization: Basic {}\r\n", veer_gocompat::base64::encode_to_string(login.as_bytes())));
+                if wanted.is_some_and(|wanted| !head.contains(&wanted)) {
+                    let _ = client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                let Some(target) = line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()) else {
+                    let _ = client.write_all(ok_response("by the proxy", "").as_bytes());
+                    return;
+                };
+                let port: u16 = target.rsplit(':').next().unwrap().parse().unwrap();
+                if port == 1 {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                client.write_all(b"HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n").unwrap();
+                pipe(client, port);
+            });
+        }
+    });
+    port
+}
+
+/// A SOCKS5 proxy for which every target is the loopback.
+fn socks5_proxy(login: Option<(&'static str, &'static str)>, log: ProxyLog) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut client = client;
+                let read = |client: &mut TcpStream, count: usize| {
+                    let mut bytes = vec![0u8; count];
+                    client.read_exact(&mut bytes).unwrap();
+                    bytes
+                };
+                let methods = read(&mut client, 2)[1] as usize;
+                let methods = read(&mut client, methods);
+                let method = if login.is_some() { 2 } else { 0 };
+                if !methods.contains(&method) {
+                    client.write_all(&[5, 0xff]).unwrap();
+                    return;
+                }
+                client.write_all(&[5, method]).unwrap();
+                if let Some((user, password)) = login {
+                    let length = read(&mut client, 2)[1] as usize;
+                    let got_user = read(&mut client, length);
+                    let length = read(&mut client, 1)[0] as usize;
+                    let got_password = read(&mut client, length);
+                    let right = got_user == user.as_bytes() && got_password == password.as_bytes();
+                    client.write_all(&[1, !right as u8]).unwrap();
+                    if !right {
+                        return;
+                    }
+                }
+                let request = read(&mut client, 4);
+                assert_eq!(request[..3], [5, 1, 0]);
+                let host = match request[3] {
+                    1 => read(&mut client, 4).iter().map(u8::to_string).collect::<Vec<_>>().join("."),
+                    3 => {
+                        let length = read(&mut client, 1)[0] as usize;
+                        String::from_utf8(read(&mut client, length)).unwrap()
+                    }
+                    other => panic!("address type {other}"),
+                };
+                let port = u16::from_be_bytes(read(&mut client, 2).try_into().unwrap());
+                log.lock().unwrap().push(format!("{host}:{port}"));
+                if port == 1 {
+                    client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                    return;
+                }
+                // The bound address as a name: the longest form to skip.
+                client.write_all(&[5, 0, 0, 3, 4, b'b', b'a', b'c', b'k', 0, 80]).unwrap();
+                pipe(client, port);
+            });
+        }
+    });
+    port
+}
+
+fn proxy(url: &str, username: &str, password: &str) -> Option<proxy::PluginControlHTTPProxy> {
+    Some(proxy::PluginControlHTTPProxy::parse(url, username, password).unwrap_or_else(|err| panic!("{url}: {err:#}")))
+}
+
+/// Through a proxy the host opens one connection, to the proxy; the target's
+/// name goes to the proxy unresolved, and TLS is end to end.
+#[test]
+fn default_broker_http_through_proxies() {
+    let plain = serve_http(|path, _| ok_response(&format!("plain {path}"), ""), false);
+    let tls = serve_http(|path, _| ok_response(&format!("tls {path}"), ""), true);
+    let transport = Arc::new(DirectTransport::default());
+    let broker = new_plugin_control_network_broker(Some(transport.clone()));
+    let base = PluginControlHTTPRequest {
+        interface: "test0".into(),
+        timeout: Duration::from_secs(5),
+        server_name: "127.0.0.1".into(),
+        ca_pem: TEST_CA.as_bytes().to_vec(),
+        // What a plugin without remote_cidrs has: the name is not checked.
+        endpoint_policy: PluginControlNetEndpointPolicy { authorized: true, any_ip: true, ..Default::default() },
+        proxy_policy: policy(&["127.0.0.1/32"]),
+        ..Default::default()
+    };
+    let get = |url: &str, proxy: Option<proxy::PluginControlHTTPProxy>| broker.http_request(PluginControlHTTPRequest { url: url.into(), proxy, ..base.clone() });
+    let text = |result: Result<PluginControlHTTPResponse>| String::from_utf8(result.unwrap_or_else(|err| panic!("{err:#}")).body).unwrap();
+    let error = |result: Result<PluginControlHTTPResponse>| format!("{:#}", result.unwrap_err());
+
+    let log = ProxyLog::default();
+    let port = http_proxy(Some("me:p:ss"), log.clone());
+    let url = format!("http://127.0.0.1:{port}");
+    let login = proxy(&url, "me", "p:ss");
+    assert_eq!(text(get("http://lists.example.test:8080/a%20b?x=1", login.clone())), "by the proxy");
+    let head = log.lock().unwrap().pop().unwrap();
+    assert!(head.starts_with("GET http://lists.example.test:8080/a%20b?x=1 HTTP/1.1\r\n"), "{head}");
+    assert!(head.contains("\r\nHost: lists.example.test:8080\r\n"), "{head}");
+    assert_eq!(text(get(&format!("https://lists.example.test:{tls}/list"), login.clone())), "tls /list");
+    let head = log.lock().unwrap().pop().unwrap();
+    assert!(head.starts_with(&format!("CONNECT lists.example.test:{tls} HTTP/1.1\r\nHost: lists.example.test:{tls}\r\nProxy-Authorization: Basic ")), "{head}");
+    assert!(error(get("https://lists.example.test:1/", login.clone())).ends_with(&format!("proxy 127.0.0.1:{port}: CONNECT to lists.example.test:1 was refused: HTTP 502 Bad Gateway")));
+    assert!(error(get("https://lists.example.test/", proxy(&url, "", ""))).ends_with("a user name and password are required (HTTP 407)"));
+    let refused = error(get("https://lists.example.test/", proxy(&url, "me", "wrong-secret")));
+    assert!(refused.ends_with("the user name or password was refused (HTTP 407)") && !refused.contains("wrong-secret"), "{refused}");
+    assert_eq!(get("http://lists.example.test/", proxy(&url, "", "")).unwrap().status_code, 407, "a forwarded request gets the proxy's own answer");
+
+    let log = ProxyLog::default();
+    let port = socks5_proxy(Some(("me", "secret")), log.clone());
+    let url = format!("socks5://127.0.0.1:{port}");
+    let login = proxy(&url, "me", "secret");
+    assert_eq!(text(get(&format!("http://lists.example.test:{plain}/x"), login.clone())), "plain /x");
+    assert_eq!(text(get(&format!("https://127.0.0.1:{tls}/y"), login.clone())), "tls /y");
+    assert_eq!(*log.lock().unwrap(), [format!("lists.example.test:{plain}"), format!("127.0.0.1:{tls}")]);
+    assert!(error(get("http://lists.example.test:1/", login)).ends_with("the connection to lists.example.test:1 failed: connection refused (SOCKS5 5)"));
+    assert!(error(get("http://lists.example.test/", proxy(&url, "me", "wrong"))).ends_with("the user name or password was refused"));
+    assert!(error(get("http://lists.example.test/", proxy(&url, "", ""))).ends_with("a user name and password are required"));
+    let open = socks5_proxy(None, ProxyLog::default());
+    assert_eq!(text(get(&format!("http://lists.example.test:{plain}/z"), proxy(&format!("socks5h://127.0.0.1:{open}"), "unused", "x"))), "plain /z");
+
+    // Something that is no proxy, and one that says nothing.
+    let web = serve_http(|_, _| "SSH-2.0-test\r\n\r\n".to_string(), false);
+    assert!(error(get("https://lists.example.test/", proxy(&format!("http://127.0.0.1:{web}"), "", ""))).ends_with("the answer to CONNECT is not HTTP"));
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let waiting = PluginControlHTTPRequest {
+        url: "https://lists.example.test/".into(),
+        proxy: proxy(&format!("http://127.0.0.1:{}", silent.local_addr().unwrap().port()), "", ""),
+        timeout: Duration::from_millis(200),
+        ..base.clone()
+    };
+    assert!(error(broker.http_request(waiting)).contains("Client.Timeout exceeded"));
+
+    let dials = transport.dials.lock().unwrap().clone();
+    assert!(dials.iter().all(|dial| dial.interface == "test0" && dial.remote_ip == Some("127.0.0.1".parse().unwrap())), "{dials:?}");
+    assert!(!dials.iter().any(|dial| [plain as i64, tls as i64].contains(&dial.remote_port)), "a target was dialed directly: {dials:?}");
+
+    // The proxy's own address is held against its policy.
+    let outside = PluginControlHTTPRequest { url: "http://lists.example.test/".into(), proxy: proxy(&url, "", ""), proxy_policy: policy(&["192.0.2.0/24"]), ..base.clone() };
+    assert!(error(broker.http_request(outside)).contains("127.0.0.1: proxy is outside declared remote_cidrs"));
+    let unchecked = PluginControlHTTPRequest { url: "http://lists.example.test/".into(), proxy: proxy(&url, "", ""), proxy_policy: Default::default(), ..base.clone() };
+    assert_eq!(error(broker.http_request(unchecked)), "HTTP proxy endpoint policy is required");
+}
+
+#[test]
+fn proxies_parse_and_validate() {
+    let parse = |url: &str, username: &str, password: &str| proxy::PluginControlHTTPProxy::parse(url, username, password);
+    for (url, address) in [
+        ("http://proxy.lan:3128", "proxy.lan:3128"),
+        ("HTTP://Proxy.LAN:3128/", "proxy.lan:3128"),
+        ("socks5://192.0.2.1:1080", "192.0.2.1:1080"),
+        ("socks5h://[2001:db8::1]:1080", "[2001:db8::1]:1080"),
+    ] {
+        assert_eq!(parse(url, "", "").unwrap_or_else(|err| panic!("{url}: {err:#}")).address(), address);
+    }
+    let form = "HTTP proxy must be http://host:port or socks5://host:port";
+    for (url, username, password, want) in [
+        ("", "", "", form),
+        ("proxy.lan:3128", "", "", form),
+        ("http://proxy.lan", "", "", form),
+        ("http://proxy.lan:0", "", "", form),
+        ("http://proxy.lan:3128/path", "", "", form),
+        ("http://proxy.lan:3128?x=1", "", "", form),
+        ("socks4://proxy.lan:1080", "", "", form),
+        ("http://0.0.0.0:3128", "", "", form),
+        ("http://pro_xy!.lan:3128", "", "", form),
+        ("https://proxy.lan:3128", "", "", "HTTP proxy over TLS (https://) is not supported"),
+        ("http://me:secret@proxy.lan:3128", "", "", "HTTP proxy credentials go in proxy_username and proxy_password, not in the address"),
+        ("http://proxy.lan:3128", "", "secret", "HTTP proxy_password needs a proxy_username"),
+        ("http://proxy.lan:3128", "a:b", "", "HTTP proxy_username must not contain a colon"),
+        ("http://proxy.lan:3128", "a\r\nX: 1", "", "HTTP proxy credentials must be at most 255 bytes without control characters"),
+    ] {
+        assert_eq!(format!("{:#}", parse(url, username, password).map(|_| ()).unwrap_err()), want, "{url} {username:?}");
+    }
+    let shown = format!("{:?}", parse("http://proxy.lan:3128", "me", "secret").unwrap());
+    assert!(shown.contains("proxy.lan:3128") && !shown.contains("secret"), "{shown}");
+}
+
+/// `proxy` from a plugin: the target and the proxy are both held against
+/// net_access before the broker sees the request.
+#[test]
+fn proxies_reach_the_broker_inside_net_access() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "client_proxy",
+        r#"{
+  "api_version": "v1",
+  "id": "client_proxy",
+  "name": "Client Proxy",
+  "version": "1.0.0",
+  "kind": "control",
+  "actions": [{"id": "request", "runtime_update": "runtime_query"}],
+  "control": {
+    "main": "control.js",
+    "permissions": ["net.http"],
+    "net_access": [
+      {"interfaces": ["eth0"], "operations": ["http"], "remote_hosts": ["lists.example.test"]},
+      {"interfaces": ["eth0"], "operations": ["http"], "remote_cidrs": ["192.0.2.0/24"], "remote_ports": [3128]},
+      {"interfaces": ["eth1"], "operations": ["http"], "remote_cidrs": ["0.0.0.0/0"]}
+    ]
+  }
+}"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = new_test_runtime(&db, &cfg);
+    let broker = Arc::new(TestBroker { http_response: PluginControlHTTPResponse { status_code: 200, ..Default::default() }, ..Default::default() });
+    *rt.ext.network_broker.lock() = Some(broker.clone());
+    let run = |request: &str| {
+        write_plugin_control_script(&dir.0, "client_proxy", &format!("exports.onAction = function () {{ return net.http.request({request}); }};"));
+        let plugin = load_test_plugin_by_id(&cfg, "client_proxy");
+        rt.query_action(&plugin, &plugin.actions[0], b"{}").map(|_| ()).map_err(|err| format!("{err:#}"))
+    };
+
+    run(r#"{interface: "eth0", url: "https://lists.example.test/a", proxy: "http://192.0.2.1:3128", proxy_username: "me", proxy_password: "secret"}"#).unwrap();
+    {
+        let requests = broker.http_requests.lock().unwrap();
+        let proxy = requests[0].proxy.as_ref().unwrap();
+        assert_eq!((proxy.address().as_str(), proxy.username.as_str(), proxy.password.as_str()), ("192.0.2.1:3128", "me", "secret"));
+        let policy = &requests[0].proxy_policy;
+        assert!(policy.allows_ip(Some("192.0.2.1".parse().unwrap())) && !policy.allows_ip(Some("198.51.100.1".parse().unwrap())));
+        assert!(!format!("{:?}", requests[0]).contains("secret"), "the password is in the request's debug form");
+    }
+    for (request, want) in [
+        (r#"{interface: "eth0", url: "https://lists.example.test/", proxy: "http://198.51.100.1:3128"}"#, "for 198.51.100.1:3128 is outside remote_cidrs"),
+        (r#"{interface: "eth0", url: "https://lists.example.test/", proxy: "http://192.0.2.1:8080"}"#, "for 192.0.2.1:8080 is not declared"),
+        (r#"{interface: "eth0", url: "https://other.example.test/", proxy: "http://192.0.2.1:3128"}"#, "for other.example.test:443 is not declared"),
+        // A name limited by addresses: through a proxy they are never seen.
+        (r#"{interface: "eth1", url: "https://lists.example.test/", proxy: "http://192.0.2.1:3128"}"#, "lists.example.test is resolved by the proxy and cannot be checked against remote_cidrs"),
+        (r#"{interface: "eth0", url: "https://lists.example.test/", proxy: "https://192.0.2.1:3128"}"#, "over TLS (https://) is not supported"),
+        (r#"{interface: "eth0", url: "https://lists.example.test/", proxy_username: "me"}"#, "proxy_username and proxy_password need a proxy"),
+    ] {
+        let err = run(request).unwrap_err();
+        assert!(err.contains(want), "{request}: {err}");
+    }
+    assert_eq!(broker.http_requests.lock().unwrap().len(), 1, "a refused call reached the broker");
+    run(r#"{interface: "eth1", url: "https://203.0.113.7/", proxy: "socks5://192.0.2.1:1080"}"#).unwrap();
+    rt.close_runtime().unwrap();
+}

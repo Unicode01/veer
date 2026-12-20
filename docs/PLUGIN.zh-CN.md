@@ -1214,6 +1214,8 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 `resolvers`（feature `control.dns_resolvers.v1`，SDK 契约 36）给出 1–4 台按顺序尝试的 DNS：`"1.1.1.1"`、`"8.8.8.8:53"` 或 `"[2001:db8::53]:53"`，默认端口 53，不能和 `resolver_ip` 同时用，不能重复。`net.http.request`、`net.dns.lookup` 和 `process.binaryInstall`（带 `interface` 时）都接受；授权同 `resolver_ip`，每一台都要在 DNS 的 `net_access` 范围内，`binaryInstall` 还要求插件持有 `net.dns`。某台返回 SERVFAIL、REFUSED 等非零 RCODE、超时或连不上时换下一台，NXDOMAIN 是确定答复，直接返回。错误写明 RCODE 名称和扩展错误（RFC 8914 EDE，如 `server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing)`）；几台都失败时错误列出每一台：`lookup <name>: 1.1.1.1:53: ...; 8.8.8.8:53: ...`。前面的服务器失败、后面的答上时，结果带 `resolver_failures`（`["1.1.1.1:53: ...", ...]`），插件可以记日志。不带 `resolvers` 和 `resolver_ip` 时仍用本机 resolv.conf。经 VPN 出口这类隧道发请求时，建议给出列表，不要依赖本机配置的单台 DNS。
 
+**HTTP 和 SOCKS5 代理**（feature `control.http_proxy.v1`，SDK contract 41）：`proxy` 让请求经过代理：`"http://主机:端口"` 或 `"socks5://主机:端口"`（`socks5h` 相同）。端口必须写，不支持 `https://` 代理，地址里带用户名密码会被拒绝；`proxy_username` 和 `proxy_password`（各最长 255 字节）用 Basic 授权或 SOCKS5 的用户名方式（RFC 1929）发出。`https` 目标经 `CONNECT` 隧道，TLS 照常按目标校验；`http` 目标用完整 URL 向 HTTP 代理请求。`interface`、`source_ip` 和 `resolvers` 用于到代理的连接，超时也包括代理。目标的域名由代理解析，本机不解析。授权：代理的地址要在 `net_access` 的 `http` 范围里，目标也一样；这个范围限制了 `remote_cidrs` 时，按域名写的目标会被拒绝，因为本机不知道它的地址。代理的错误以 `proxy <主机:端口>:` 开头。旧宿主会忽略这个字段并直接连接：在意这一点时，先查 `available_features`。
+
 响应体整体读入内存，超过 `max_response_bytes` 时请求失败，不会截断返回。`max_response_bytes` 默认 4 MiB，最大 8 MiB（feature `control.http_large_response.v1`，SDK 契约 29；更早的宿主上限 4 MiB）。结果默认同时带 `body_hex` 和（正文是 UTF-8 时）`body_text`，用 `response_body` 只取一种：`"text"` 只返回 `body_text`（正文不是 UTF-8 时请求失败），`"hex"` 只返回 `body_hex`，`"both"` 为默认。`max_response_bytes` 超过 4 MiB 时必须选 `"text"` 或 `"hex"`，这样一次结果占的内存不超过默认上限时两种编码都带的情况。`bytes` 总是正文字节数。拉取大订阅、规则集一类数据：
 
 ```json

@@ -61,8 +61,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// map another plugin shares with it (`ebpf.map_share.v1`); replies of
 /// `ebpf.mapOpen` name the map's kernel `id`. 40: the `idle_maps` field of
 /// `hook_bindings` records: the maps of the hook's object nothing uses yet,
-/// which then take no memory (`dataplane.idle_maps.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 40;
+/// which then take no memory (`dataplane.idle_maps.v1`). 41: `proxy`,
+/// `proxy_username` and `proxy_password` of `net.http.request`: an HTTP or
+/// SOCKS5 proxy (`control.http_proxy.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 41;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

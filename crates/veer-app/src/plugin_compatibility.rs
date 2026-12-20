@@ -40,6 +40,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.net_offloads.v1",
     "control.dns_client.v1",
     "control.dns_resolvers.v1",
+    "control.http_proxy.v1",
     "control.net_events.v1",
     "control.net_icmp.v1",
     "control.net_policy_events.v1",
