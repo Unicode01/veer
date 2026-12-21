@@ -75,3 +75,20 @@ panic = "unwind"
 # (24 minutes, now 15). The binary is 1.6 % larger.
 [profile.release.package.veer-app]
 codegen-units = 16
+
+# The embedded edition (scripts/build-edition.sh, docs/EDITIONS.md), for
+# devices short of space and memory. A panic ends the process instead of
+# unwinding: without unwind tables and landing pads the binary is 3.1 MB
+# smaller; in return a panic in an API handler or a plugin host method,
+# which the release profile answers with an error, ends the daemon, and its
+# service manager starts it again. "z" over "s": 1.8 MB smaller and 1.7 MB
+# less PSS, for 11 % slower rule writes and 3-15 % slower API reads (the
+# dataplane is eBPF and does not change). Measured with
+# scripts/edition-box/profile.py.
+[profile.embedded]
+inherits = "release"
+opt-level = "z"
+panic = "abort"
+
+[profile.embedded.package.veer-app]
+codegen-units = 16

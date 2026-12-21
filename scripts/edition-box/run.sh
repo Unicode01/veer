@@ -19,13 +19,27 @@
 #
 # The machine needs python3 and ping. About 3 minutes.
 #
-# usage: run.sh
-# The log is run.log in this directory; run.done holds the exit status once
-# the run has finished. The last line of the log is "RESULT pass=N fail=N".
+# "run.sh profile" compares builds of the edition that differ only in their
+# Cargo profile instead (profile.py, next to veer-s, veer-z and veer-unwind:
+# build-edition.sh with CARGO_PROFILE_EMBEDDED_OPT_LEVEL=s, without it, and
+# with --unwind); about 4 minutes.
+#
+# usage: run.sh [profile]
+# The log is run.log (run-profile.log) in this directory; run.done
+# (run-profile.done) holds the exit status once the run has finished. The
+# last line of the log is "RESULT pass=N fail=N".
 D=$(cd "$(dirname "$0")" && pwd)
 cd "$D" || exit 1
-rm -f run.log run.done
+case ${1:-} in
+"") SCRIPT=edition.py LOG=run ;;
+profile) SCRIPT=profile.py LOG=run-profile ;;
+*)
+	echo "usage: run.sh [profile]"
+	exit 2
+	;;
+esac
+rm -f "$LOG.log" "$LOG.done"
 EDITION_WRAP=${EDITION_WRAP:-$D/netns_wrap.sh}
-export EDITION_WRAP D
-setsid nohup sh -c 'sh "$EDITION_WRAP" --tag edition --scratch "$D/tmp" --state "$D/state" -- python3 -u "$D/edition.py" >"$D/run.log" 2>&1; echo $? >"$D/run.done"' >/dev/null 2>&1 &
+export EDITION_WRAP D SCRIPT LOG
+setsid nohup sh -c 'sh "$EDITION_WRAP" --tag edition --scratch "$D/tmp" --state "$D/state" -- python3 -u "$D/$SCRIPT" >"$D/$LOG.log" 2>&1; echo $? >"$D/$LOG.done"' >/dev/null 2>&1 &
 echo "started"

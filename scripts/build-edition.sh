@@ -2,7 +2,8 @@
 # Builds a veer with only the parts asked for (docs/EDITIONS.md). Without
 # options: the embedded edition, one static binary with no panel, no plugin
 # host, no SQLite, no userspace forwarding and no sites, with the router
-# plugins linked in.
+# plugins linked in, compiled with the embedded profile of Cargo.toml
+# (panic=abort, opt-level z).
 #
 # Usage: scripts/build-edition.sh [options]
 #   --arch amd64|arm64       the target (default: this host's)
@@ -18,6 +19,10 @@
 #   --kfuncs                 with the optional kernel module's helper
 #   --line-info              keep the source lines in the eBPF objects, for
 #                            readable verifier errors (5 MB)
+#   --unwind                 the release profile (unwind, opt-level s), as
+#                            the full edition: a panic in a request fails
+#                            that request instead of ending the process;
+#                            about 5 MB larger
 #   --skip-ebpf              use the eBPF objects that are there
 #   --output FILE            default: veer-embedded-linux-<arch>
 #
@@ -44,6 +49,7 @@ features=()
 store="store-fs"
 ebpf=1
 line_info=0
+profile=embedded
 output=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -56,6 +62,7 @@ while [ "$#" -gt 0 ]; do
         --sites) features+=(sites) ;;
         --kfuncs) features+=(veer_kfuncs) ;;
         --line-info) line_info=1 ;;
+        --unwind) profile=release ;;
         --skip-ebpf) ebpf=0 ;;
         --output) output="${2:?--output needs a value}"; shift ;;
         -h | --help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -95,13 +102,13 @@ export VEER_EBPF_OBJECT_DIR="${VEER_EBPF_OBJECT_DIR:-$ROOT/internal/app/ebpf}"
 [ -s "$VEER_EBPF_OBJECT_DIR/forward-tc-bpf.o" ] || die "no eBPF objects in $VEER_EBPF_OBJECT_DIR (leave out --skip-ebpf)"
 
 list="$(IFS=,; echo "${features[*]}")"
-echo "==> veer for $target with: $list"
+echo "==> veer for $target with: $list (profile $profile)"
 nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
 flags="--remap-path-prefix=$ROOT=veer --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
 VEER_BUILD_NONCE="$nonce" VEER_EBPF_LINE_INFO="$line_info" RUSTFLAGS="$flags ${RUSTFLAGS:-}" \
-    cargo zigbuild --locked --release --target "$target" -p veer --no-default-features --features "$list"
+    cargo zigbuild --locked --profile "$profile" --target "$target" -p veer --no-default-features --features "$list"
 
 target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
 output="${output:-$ROOT/veer-embedded-linux-$arch}"
-install -m 0755 "$target_dir/$target/release/veer" "$output"
+install -m 0755 "$target_dir/$target/$profile/veer" "$output"
 echo "==> $output ($(du -h "$output" | cut -f1))"

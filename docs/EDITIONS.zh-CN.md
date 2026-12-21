@@ -38,11 +38,11 @@ scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态�
 直接用 cargo 时：
 
 ```bash
-cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer \
+cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
   --no-default-features --features store-fs,plugin-wan-core,plugin-lan-core,plugin-pppoe-client
 ```
 
-eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）；缺少时 cargo 会给出警告。`VEER_EBPF_LINE_INFO=0` 去掉核心 eBPF 对象里的源码行号，二进制小 5 MB，内核里的程序也少占内存；代价是校验器报错时不再附带源码行。`build-edition.sh` 默认这样做，`--line-info` 保留行号。`VEER_PLUGINS_SOURCE_DIR` 可以指定从哪里读插件的清单和对象，默认是仓库的 `plugins/`。同一条 cargo 命令里不要既编译带 `plugin-<id>` 的 veer 又编译插件自己的 `.so`：前者会让插件不再导出 `.so` 需要的入口。
+编出的文件在 `target/x86_64-unknown-linux-musl/embedded/`；把 `--profile embedded` 换成 `--release` 就用 release profile，见[构建配置](#构建配置)。eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）；缺少时 cargo 会给出警告。`VEER_EBPF_LINE_INFO=0` 去掉核心 eBPF 对象里的源码行号，二进制小 5 MB，内核里的程序也少占内存；代价是校验器报错时不再附带源码行。`build-edition.sh` 默认这样做，`--line-info` 保留行号。`VEER_PLUGINS_SOURCE_DIR` 可以指定从哪里读插件的清单和对象，默认是仓库的 `plugins/`。同一条 cargo 命令里不要既编译带 `plugin-<id>` 的 veer 又编译插件自己的 `.so`：前者会让插件不再导出 `.so` 需要的入口。
 
 ## 只由内核转发
 
@@ -65,9 +65,28 @@ eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）�
 
 从带用户态转发、站点的版本换成不带的，数据不会丢：存着的规则和站点都留在数据库里。内核转发的规则在热重启期间不断流；原来由用户态转发的规则变成错误状态，可以停用或删除；站点不再生效，启动日志写明有几个。换回原来的版本后全部恢复。两个版本用的存储要相同，见[文件存储](#文件存储)。
 
+## 构建配置
+
+`build-edition.sh` 用工作区 `Cargo.toml` 里的 Cargo profile `embedded` 编译：在 release profile 的基础上设 `panic = "abort"`，并把 `opt-level` 从 `"s"` 换成 `"z"`。`--unwind` 改用 release profile，与完整版相同。
+
+- **panic 会结束守护进程。** panic 是程序缺陷。用 release profile 时，API 请求或插件宿主方法里的 panic 只让这一次请求返回错误，守护进程继续运行；用 `abort` 时守护进程退出，日志里留下 panic 的信息。请把它放在会自动重启的服务管理器下运行，例如 systemd 的 `Restart=always` 或 procd 的 `respawn`。
+- **更小，用户态略慢。** 转发由内核里的 eBPF 完成，三种构建完全相同。2026-12-21 在测试机上实测（x86_64，内核 6.12，默认组合；三个构建轮流运行五轮，取中位数；内存是处理完请求、有 100 条端口转发时的值）：
+
+| | `--unwind`（release） | `abort`，`opt-level = "s"` | `embedded`（`abort`，`"z"`） |
+|---|---|---|---|
+| 可执行文件 | 22.6 MB | 19.5 MB | 17.7 MB |
+| 用 xz 压缩后 | 6.6 MB | 5.5 MB | 5.0 MB |
+| 内存（PSS） | 22.7 MB | 21.0 MB | 19.3 MB |
+| 写一条端口转发 | 23.7 ms | 23.0 ms | 25.5 ms |
+| `GET /api/rules`，100 条规则 | 1.12 ms | 1.11 ms | 1.27 ms |
+| `GET /api/plugins` | 2.29 ms | 2.27 ms | 2.60 ms |
+| `GET /api/kernel/runtime?refresh=1` | 3.98 ms | 4.05 ms | 4.16 ms |
+
+测量脚本是 `scripts/edition-box/profile.py`（`run.sh profile`）。
+
 ## 体积和内存
 
-2026-12-19 在测试机上用正式构建实测（x86_64，内核 6.12），两边都运行 `wan_core`、`lan_core`、`pppoe_client`，刚启动、没有规则：
+2026-12-19 在测试机上用 release profile 实测（x86_64，内核 6.12；即现在的 `--unwind`，`embedded` profile 更小，见[构建配置](#构建配置)），两边都运行 `wan_core`、`lan_core`、`pppoe_client`，刚启动、没有规则：
 
 | | 完整版 | 嵌入式版 | 嵌入式版加 `--userspace-forward --sites` |
 |---|---|---|---|

@@ -38,11 +38,11 @@ They are Cargo features of `crates/veer`. The full edition is the default, `webu
 With cargo directly:
 
 ```bash
-cargo zigbuild --release --target x86_64-unknown-linux-musl -p veer \
+cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
   --no-default-features --features store-fs,plugin-wan-core,plugin-lan-core,plugin-pppoe-client
 ```
 
-The eBPF objects have to be compiled first (`scripts/build-ebpf.sh`, `plugins/<id>/build.sh`); cargo warns when they are missing. `VEER_EBPF_LINE_INFO=0` removes the source line numbers from the core eBPF objects, which makes the binary 5 MB smaller and the programs take less kernel memory; in return, verifier errors no longer come with source lines. `build-edition.sh` does this by default, and `--line-info` keeps the line numbers. `VEER_PLUGINS_SOURCE_DIR` sets where the manifests and objects of plugins are read from, the repository's `plugins/` by default. Do not compile a veer with `plugin-<id>` and the plugin's own `.so` in the same cargo command: the former makes the plugin stop exporting the entry points the `.so` needs.
+The binary is then in `target/x86_64-unknown-linux-musl/embedded/`; `--release` instead of `--profile embedded` gives the release profile, see [Build profile](#build-profile). The eBPF objects have to be compiled first (`scripts/build-ebpf.sh`, `plugins/<id>/build.sh`); cargo warns when they are missing. `VEER_EBPF_LINE_INFO=0` removes the source line numbers from the core eBPF objects, which makes the binary 5 MB smaller and the programs take less kernel memory; in return, verifier errors no longer come with source lines. `build-edition.sh` does this by default, and `--line-info` keeps the line numbers. `VEER_PLUGINS_SOURCE_DIR` sets where the manifests and objects of plugins are read from, the repository's `plugins/` by default. Do not compile a veer with `plugin-<id>` and the plugin's own `.so` in the same cargo command: the former makes the plugin stop exporting the entry points the `.so` needs.
 
 ## Forwarding in the kernel only
 
@@ -65,9 +65,28 @@ The site proxy forwards by the Host of HTTP and the SNI of TLS and QUIC; it does
 
 Changing from an edition with userspace forwarding and sites to one without loses no data: stored rules and sites stay in the database. Rules forwarded by the kernel are not interrupted during a hot restart. Rules that were forwarded in userspace become errors and can be disabled or deleted; sites no longer work, and the start-up log says how many there are. Everything comes back when you return to the original edition. Both editions must use the same store, see [File storage](#file-storage).
 
+## Build profile
+
+`build-edition.sh` compiles with the Cargo profile `embedded` of the workspace's `Cargo.toml`: the release profile with `panic = "abort"`, and `opt-level = "z"` instead of `"s"`. `--unwind` uses the release profile, as the full edition does.
+
+- **A panic ends the daemon.** A panic is a bug. With the release profile a panic in an API request or a plugin host method fails that request with an error and the daemon goes on; with `abort` the daemon ends, with the panic's message in its log. Run it under a service manager that starts it again, such as systemd with `Restart=always` or procd with `respawn`.
+- **Smaller, and a little slower in user space.** Forwarding is eBPF in the kernel and is the same in all three builds. Measured on the test machine on 2026-12-21 (x86_64, kernel 6.12, the default combination; the builds in turn, five rounds, medians; memory after the requests and 100 port forwards):
+
+| | `--unwind` (release) | `abort`, `opt-level = "s"` | `embedded` (`abort`, `"z"`) |
+|---|---|---|---|
+| Executable | 22.6 MB | 19.5 MB | 17.7 MB |
+| Compressed with xz | 6.6 MB | 5.5 MB | 5.0 MB |
+| Memory (PSS) | 22.7 MB | 21.0 MB | 19.3 MB |
+| Writing a port forward | 23.7 ms | 23.0 ms | 25.5 ms |
+| `GET /api/rules`, 100 rules | 1.12 ms | 1.11 ms | 1.27 ms |
+| `GET /api/plugins` | 2.29 ms | 2.27 ms | 2.60 ms |
+| `GET /api/kernel/runtime?refresh=1` | 3.98 ms | 4.05 ms | 4.16 ms |
+
+The measurement is `scripts/edition-box/profile.py` (`run.sh profile`).
+
 ## Size and memory
 
-Measured on the test machine on 2026-12-19 with release builds (x86_64, kernel 6.12), both running `wan_core`, `lan_core` and `pppoe_client`, right after start and without rules:
+Measured on the test machine on 2026-12-19 with the release profile (x86_64, kernel 6.12; `--unwind` today, the `embedded` profile is smaller, see [Build profile](#build-profile)), both running `wan_core`, `lan_core` and `pppoe_client`, right after start and without rules:
 
 | | Full edition | Embedded edition | Embedded edition with `--userspace-forward --sites` |
 |---|---|---|---|
