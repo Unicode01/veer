@@ -67,8 +67,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `net.http.request`: the connection is kept for a moment for the plugin's
 /// next request to the same place (`control.http_keep_alive.v1`); the same
 /// proxy fields in `process.binaryInstall`
-/// (`control.process_binaries.proxy.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 42;
+/// (`control.process_binaries.proxy.v1`). 43: `output_interface` of
+/// `hook_bindings` records: where the hook sends the frames it takes
+/// (`dataplane.hook_output.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 43;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

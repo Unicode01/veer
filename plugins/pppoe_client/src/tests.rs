@@ -1136,6 +1136,7 @@ fn raw_l2_random_identity_and_cleanup() {
     assert_eq!(session["tunnel"]["wan_src_mac"], mac.as_str(), "TC encapsulation should replace a stale WAN source MAC with the raw-L2 identity");
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-ingress")["interfaces"]), ["eth0"]);
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-egress")["interfaces"]), [PIPELINE]);
+    assert_eq!(t.data("hook_bindings", "pppoe-egress")["output_interface"], "eth0", "the host paces device limits by the physical port");
     assert!(
         t.w().l2_exchanges.iter().any(|item| item["src_mac"] == mac.as_str() && item["recv_dst_mac"] == mac.as_str()),
         "raw-L2 requests must send and receive with the selected MAC"
@@ -2707,6 +2708,7 @@ fn direct_helper_boundary() {
     assert_eq!(original["pipeline_ifindex"], original["local_ifindex"]);
     assert_eq!(t.record("hook_bindings", "pppoe-egress")["enabled"], false);
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-local-egress")["interfaces"]), ["veerlocal0"]);
+    assert_eq!(t.data("hook_bindings", "pppoe-local-egress")["output_interface"], "eth0");
     assert_eq!(t.data("wan_links", "default")["handoff_mode"], "direct_gro");
     let sends = t.w().l2_sends.len();
     for change in ["down", "wrong-kind", "missing-helper"] {

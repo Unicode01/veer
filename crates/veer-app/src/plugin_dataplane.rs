@@ -421,6 +421,7 @@ impl ProcessManager {
     pub fn reconcile_plugin_dataplane_for_catalog(&self, catalog: &PluginCatalog) -> (PluginRuntimeSnapshot, bool) {
         let mut snapshots = Vec::with_capacity(2);
         let mut redistributed = false;
+        self.sync_device_hook_outputs(catalog);
         let pipeline = kernel_plugin_pipeline(self);
         if let Some(runtime) = pipeline {
             if self.kernel_runtime.as_deref().is_some_and(|rt| rt.as_with_plugin_catalog().is_some()) {

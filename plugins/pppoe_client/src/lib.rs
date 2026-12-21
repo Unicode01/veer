@@ -1124,12 +1124,14 @@ impl<'a> Ctx<'a> {
         if wan.is_empty() || pipeline.is_empty() {
             return Ok(json!({"status": "skipped", "reason": "no hook interfaces"}));
         }
+        // The hooks that take what this machine sends over the session put it
+        // on the physical port: device limits can then wait in the fq there.
         let apply = flag(profile, "apply_hook_bindings");
         self.res_set_apply("hook_bindings", "pppoe-ingress", &json!({"hook_id": "pppoe-ingress", "interfaces": [wan]}), true, apply)?;
-        self.res_set_apply("hook_bindings", "pppoe-egress", &json!({"hook_id": "pppoe-egress", "interfaces": if direct { json!([]) } else { json!([pipeline]) }}), !direct, apply)?;
+        self.res_set_apply("hook_bindings", "pppoe-egress", &json!({"hook_id": "pppoe-egress", "interfaces": if direct { json!([]) } else { json!([pipeline]) }, "output_interface": wan}), !direct, apply)?;
         if self.kfuncs {
             let interfaces = if direct { json!([pipeline]) } else { json!([]) };
-            self.res_set_apply("hook_bindings", "pppoe-local-egress", &json!({"hook_id": "pppoe-local-egress", "interfaces": interfaces}), direct, apply)?;
+            self.res_set_apply("hook_bindings", "pppoe-local-egress", &json!({"hook_id": "pppoe-local-egress", "interfaces": interfaces, "output_interface": wan}), direct, apply)?;
         }
         Ok(json!({"status": if apply { "applied" } else { "stored" }, "ingress": [wan], "egress": [pipeline], "applied": apply}))
     }

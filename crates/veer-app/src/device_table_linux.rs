@@ -7,7 +7,7 @@ use veer_sys::netlink::{AF_INET, AF_INET6};
 use veer_sys::nlretry;
 
 use crate::device_table::{
-    interface_paces, neighbour_device_mac, DeviceCounters, DeviceNeighbour, DeviceNetwork, PaceLink, PaceQdisc, TerminalIdKey, TerminalMaps,
+    follow_hook_outputs, interface_paces, neighbour_device_mac, DeviceCounters, DeviceNeighbour, DeviceNetwork, HookOutput, PaceLink, PaceQdisc, TerminalIdKey, TerminalMaps,
     TerminalStateValue, TerminalStatsValue,
 };
 
@@ -91,6 +91,8 @@ impl NetlinkDeviceNetwork {
                 master: link.attrs.master_index,
                 bridge: matches!(link.kind, veer_sys::netlink::LinkKind::Bridge(_)),
                 lower: if matches!(link.kind, veer_sys::netlink::LinkKind::Vlan(_)) { link.attrs.parent_index } else { 0 },
+                peer: if matches!(link.kind, veer_sys::netlink::LinkKind::Veth(_)) { link.attrs.parent_index } else { 0 },
+                taken: false,
             })
             .collect();
         let qdiscs = qdiscs.into_iter().map(|q| PaceQdisc { ifindex: q.ifindex, handle: q.handle, parent: q.parent, kind: q.kind }).collect();
@@ -99,11 +101,12 @@ impl NetlinkDeviceNetwork {
 }
 
 impl DeviceNetwork for NetlinkDeviceNetwork {
-    fn paces(&self, names: &[String]) -> bool {
+    fn paces(&self, names: &[String], outputs: &[HookOutput]) -> bool {
         if names.is_empty() {
             return false;
         }
-        let Some((links, qdiscs)) = NetlinkDeviceNetwork::pace_view() else { return false };
+        let Some((mut links, qdiscs)) = NetlinkDeviceNetwork::pace_view() else { return false };
+        follow_hook_outputs(&mut links, outputs);
         names.iter().all(|name| interface_paces(name, &links, &qdiscs))
     }
 

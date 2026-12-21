@@ -11,7 +11,10 @@
 #
 # The router is this namespace: a real daemon with "device_table": true and
 # lan_core (bridge and egress NAT, br-lan its parent interface). The WAN is
-# a plain veth, so the device limit is the only bottleneck.
+# a plain veth, so the device limit is the only bottleneck. QOS_WAN=pppoe
+# dials a PPPoE session over it instead (pppoe.sh; also staged: wan_core/
+# and pppoe_client/): with it "pace" checks that a session's uploads wait in
+# the fq of the physical port.
 #
 # usage: limit.sh
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
@@ -23,6 +26,8 @@
 # is "RESULT pass=N fail=N".
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
+. "$D/pppoe.sh"
+WAN=${QOS_WAN:-ipoe}
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-limit}
@@ -114,6 +119,7 @@ BG_PIDS=
 cleanup() {
 	[ -z "$VEER_PID" ] || { kill "$VEER_PID" 2>/dev/null; wait "$VEER_PID" 2>/dev/null; }
 	for p in $SRV_PIDS $BG_PIDS; do kill "$p" 2>/dev/null; done
+	pppoe_server_stop
 	echo "daemon log: $(wc -l <"$OUT/veer.log" 2>/dev/null) lines, panic lines: $(grep -ci panic "$OUT/veer.log" 2>/dev/null)"
 	grep -i 'panic' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | head -5
 	grep -i 'device table' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | tail -5
@@ -140,8 +146,19 @@ ip netns exec cl2 ip route add default via 192.168.1.1
 ip netns exec srv ip link set eth0 up
 ip netns exec srv ip addr add 203.0.113.1/24 dev eth0
 ip netns exec srv ip addr add 8.8.8.8/32 dev lo
-ip addr add 203.0.113.2/24 dev wan0
-ip route add default via 203.0.113.1
+EGRESS=wan0
+WANREF=
+NEED=lan_core
+if [ "$WAN" = pppoe ]; then
+	pppoe_needs || exit 1
+	EGRESS=veerl0
+	WANREF='"wan_ref": "rb",'
+	NEED="lan_core wan_core pppoe_client"
+	pppoe_server srv eth0 || exit 1
+else
+	ip addr add 203.0.113.2/24 dev wan0
+	ip route add default via 203.0.113.1
+fi
 sysctl -qw net.ipv4.ip_forward=1
 # Per-packet interface counters to compare the device counters with (the
 # counters part also turns segmentation offload off at the senders).
@@ -158,8 +175,10 @@ done
 echo "tools: $(iperf3 --version 2>&1 | head -1); kernel $(uname -r); A $A_MAC, B $B_MAC"
 
 # --- daemon and plugins ------------------------------------------------------
-[ -d "$PLUGINS/lan_core" ] || { echo "$PLUGINS/lan_core is not staged"; exit 1; }
-cp -R "$PLUGINS/lan_core" "$W/veer/plugins/"
+for p in $NEED; do
+	[ -d "$PLUGINS/$p" ] || { echo "$PLUGINS/$p is not staged"; exit 1; }
+	cp -R "$PLUGINS/$p" "$W/veer/plugins/"
+done
 write_config() { # device_table true|false
 	cat >"$W/veer/config.json" <<EOF
 {
@@ -199,7 +218,7 @@ wait_api() {
 lan_apply() { # prints the HTTP status
 	act lan_core apply_network "{
   \"lan_id\": \"q\", \"bridge\": \"br-lan\", \"ports\": [\"lan0\", \"lan1\"], \"addresses\": [\"192.168.1.1/24\"],
-  \"mtu\": 1500, \"wan_egress_interface\": \"wan0\", \"protocol\": \"tcp+udp+icmp\", \"auto_egress_nat\": true,
+  \"mtu\": 1500, $WANREF \"wan_egress_interface\": \"$EGRESS\", \"protocol\": \"tcp+udp+icmp\", \"auto_egress_nat\": true,
   \"dhcpv4_enabled\": false
 }"
 }
@@ -224,6 +243,7 @@ write_config true
 start_daemon
 wait_api
 check "the daemon has its kernel dataplane" "$(grep -c 'kernel dataplane unavailable' "$OUT/veer.log")" 0
+[ "$WAN" = ipoe ] || pppoe_dial
 plugin_state lan_core true
 sleep 1
 check "lan_core apply_network" "$(lan_apply)" 200

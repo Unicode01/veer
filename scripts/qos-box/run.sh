@@ -15,7 +15,7 @@
 #
 # Staged next to this file:
 #
-#   inner.sh sqm.sh limit.sh bpftime.sh
+#   inner.sh sqm.sh limit.sh bpftime.sh pppoe.sh
 #                            this directory's files
 #   netns_wrap.sh            crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                     the daemon (static musl build, with its eBPF
@@ -39,7 +39,8 @@
 #   sqm parts: base sqm fair up path rate state idle (default: all, about 9
 #              minutes); QOS_WAN=pppoe runs it over PPPoE
 #   limit parts: list counters down up info block delete restart pace off
-#              (default: all, about 6 minutes)
+#              (default: all, about 6 minutes); QOS_WAN=pppoe pace runs
+#              pace over PPPoE
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".

@@ -228,8 +228,41 @@ pub struct PaceLink {
     /// The bridge it is a port of, 0 for none.
     pub master: i32,
     pub bridge: bool,
-    /// For a VLAN, the link it sends by; 0 otherwise.
+    /// The link its frames go on to: a VLAN's parent, or where the plugin
+    /// hook that takes them sends them ([`follow_hook_outputs`]); 0 for none.
     pub lower: i32,
+    /// For a veth, the other end; 0 otherwise.
+    pub peer: i32,
+    /// A hook at its egress takes the frames before its own qdisc.
+    pub taken: bool,
+}
+
+/// Where a plugin's TC hook sends the frames it takes from `interface`
+/// (`output_interface` of its binding record), such as the PPPoE client's
+/// from its local boundary to the physical port. `egress`: it runs at the
+/// interface's egress, before the qdisc there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HookOutput {
+    pub interface: String,
+    pub output: String,
+    pub egress: bool,
+}
+
+/// Points the links whose frames a plugin hook takes at the link it sends
+/// them by. A hook at a veth's ingress takes what the other end sent, which
+/// has been through that end's qdisc.
+pub fn follow_hook_outputs(links: &mut [PaceLink], outputs: &[HookOutput]) {
+    let find = |links: &[PaceLink], name: &str| links.iter().find(|link| link.name == name).map(|link| (link.ifindex, link.peer));
+    for output in outputs {
+        let (Some((ifindex, peer)), Some((lower, _))) = (find(links, &output.interface), find(links, &output.output)) else { continue };
+        let target = if output.egress { ifindex } else { peer };
+        // Both ends have to name each other: a peer in another namespace
+        // has an ifindex that means another link here.
+        for link in links.iter_mut().filter(|link| link.ifindex == target && (output.egress || link.peer == ifindex)) {
+            link.lower = lower;
+            link.taken = output.egress;
+        }
+    }
 }
 
 /// A qdisc as [`interface_paces`] sees it.
@@ -247,8 +280,9 @@ const QDISC_ROOT: u32 = 0xffff_ffff;
 /// Whether what `name` sends leaves by fq, which honours the departure
 /// time a paced limit gives a packet: fq is its root qdisc, or mq is and
 /// every queue of it has fq. A bridge's packets leave by its ports, each of
-/// which must; a VLAN without a queue of its own (noqueue) leaves by its
-/// parent's. A bridge without ports and a link that is not there do not.
+/// which must; a link without a queue of its own (noqueue) leaves by the one
+/// below it: a VLAN by its parent, the boundary of a plugin's session by the
+/// interface the plugin's hook names. A bridge without ports and a link that is not there do not.
 pub fn interface_paces(name: &str, links: &[PaceLink], qdiscs: &[PaceQdisc]) -> bool {
     let Some(link) = links.iter().find(|link| link.name == name) else { return false };
     if !link.bridge {
@@ -260,6 +294,10 @@ pub fn interface_paces(name: &str, links: &[PaceLink], qdiscs: &[PaceQdisc]) -> 
 
 fn link_paces(link: &PaceLink, links: &[PaceLink], qdiscs: &[PaceQdisc], depth: usize) -> bool {
     let ifindex = link.ifindex;
+    let below = || depth < 4 && links.iter().find(|lower| lower.ifindex == link.lower).is_some_and(|lower| link_paces(lower, links, qdiscs, depth + 1));
+    if link.taken {
+        return below();
+    }
     let root = qdiscs.iter().find(|q| q.ifindex == ifindex && q.parent == QDISC_ROOT);
     match root.map(|q| q.kind.as_str()) {
         Some("fq") => true,
@@ -268,11 +306,9 @@ fn link_paces(link: &PaceLink, links: &[PaceLink], qdiscs: &[PaceQdisc], depth: 
             let mut queues = qdiscs.iter().filter(|q| q.ifindex == ifindex && q.parent != QDISC_ROOT && q.parent & 0xffff_0000 == major).peekable();
             queues.peek().is_some() && queues.all(|q| q.kind == "fq")
         }
-        // A VLAN's frames queue at the link below it (stacked VLANs: a few
-        // levels at most).
-        Some("noqueue") | None if link.lower != 0 && depth < 4 => {
-            links.iter().find(|lower| lower.ifindex == link.lower).is_some_and(|lower| link_paces(lower, links, qdiscs, depth + 1))
-        }
+        // Without a queue of its own the frames queue at the link below
+        // (stacked VLANs, a PPPoE session on one: a few levels at most).
+        Some("noqueue") | None if link.lower != 0 => below(),
         _ => false,
     }
 }
@@ -430,8 +466,9 @@ pub trait DeviceNetwork {
     fn link_index(&self, name: &str) -> Option<i32>;
     /// The entries of one interface that are devices (IPv4 and IPv6).
     fn neighbours(&self, ifindex: i32) -> Vec<DeviceNeighbour>;
-    /// Whether there are `names` and each of them [`interface_paces`].
-    fn paces(&self, _names: &[String]) -> bool {
+    /// Whether there are `names` and each of them [`interface_paces`], with
+    /// `outputs` followed ([`follow_hook_outputs`]).
+    fn paces(&self, _names: &[String], _outputs: &[HookOutput]) -> bool {
         false
     }
 }
@@ -736,6 +773,8 @@ struct DeviceTableState {
     pacing: DevicePacing,
     /// By direction, the interfaces it leaves by.
     pace_names: [Vec<String>; 2],
+    /// Where plugin hooks send what they take ([`TerminalTable::set_hook_outputs`]).
+    hook_outputs: Vec<HookOutput>,
 }
 
 impl DeviceTableState {
@@ -752,6 +791,7 @@ impl DeviceTableState {
             full_logged: false,
             pacing: DevicePacing::default(),
             pace_names: [Vec::new(), Vec::new()],
+            hook_outputs: Vec::new(),
         }
     }
 
@@ -1084,10 +1124,32 @@ impl DeviceTable {
         if !self.enabled {
             return;
         }
-        let fq = if available { [net.paces(&names[TERMINAL_UP]), net.paces(&names[TERMINAL_DOWN])] } else { [false; 2] };
+        let outputs = self.state.lock().hook_outputs.clone();
+        let fq = if available { [net.paces(&names[TERMINAL_UP], &outputs), net.paces(&names[TERMINAL_DOWN], &outputs)] } else { [false; 2] };
         let mut st = self.state.lock();
         st.pace_names = names;
         st.apply_pacing(DevicePacing { available, fq });
+        let stale = st.hook_outputs != outputs;
+        drop(st);
+        if stale {
+            self.refresh_pacing(net);
+        }
+    }
+
+    /// Where the plugins' hooks send the frames they take, which decides
+    /// what an interface such a hook empties leaves by.
+    pub fn set_hook_outputs(&self, outputs: Vec<HookOutput>, net: &dyn DeviceNetwork) {
+        if !self.enabled {
+            return;
+        }
+        {
+            let mut st = self.state.lock();
+            if st.hook_outputs == outputs {
+                return;
+            }
+            st.hook_outputs = outputs;
+        }
+        self.refresh_pacing(net);
     }
 
     /// Looks at the interfaces of [`Self::set_pacing_interfaces`] again: a
@@ -1096,17 +1158,17 @@ impl DeviceTable {
         if !self.enabled {
             return;
         }
-        let (pacing, names) = {
+        let (pacing, names, outputs) = {
             let st = self.state.lock();
-            (st.pacing, st.pace_names.clone())
+            (st.pacing, st.pace_names.clone(), st.hook_outputs.clone())
         };
         if !pacing.available {
             return;
         }
-        let fq = [net.paces(&names[TERMINAL_UP]), net.paces(&names[TERMINAL_DOWN])];
+        let fq = [net.paces(&names[TERMINAL_UP], &outputs), net.paces(&names[TERMINAL_DOWN], &outputs)];
         let mut st = self.state.lock();
         // A newer set of interfaces has been looked at meanwhile.
-        if st.pace_names == names {
+        if st.pace_names == names && st.hook_outputs == outputs {
             st.apply_pacing(DevicePacing { fq, ..pacing });
         }
     }
@@ -1408,6 +1470,13 @@ impl crate::procmgr::ProcessManager {
     pub fn refresh_device_pacing(&self) {
         let Some(table) = self.enabled_device_table() else { return };
         table.refresh_pacing(host_device_network().as_ref());
+    }
+
+    /// The hooks of `catalog` that say where they send what they take (the
+    /// PPPoE client's from its boundary to the physical port).
+    pub fn sync_device_hook_outputs(&self, catalog: &crate::model::PluginCatalog) {
+        let Some(table) = self.enabled_device_table() else { return };
+        table.set_hook_outputs(crate::plugin_hook_bindings::plugin_hook_outputs(catalog), host_device_network().as_ref());
     }
 
     /// A neighbour event from the netlink monitor.

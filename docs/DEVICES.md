@@ -161,7 +161,7 @@ A direction is paced when fq is the root qdisc of every interface it leaves by, 
 - Download leaves by the LAN interfaces. A bridge's packets leave by its ports, so every port needs fq.
 - Upload leaves by the `out_interface` of the egress NAT items of these LAN interfaces and of the egress targets. An item without `out_interface` leaves by the route, and then upload is not paced.
 
-Other qdiscs ignore the departure time and send the packet at once, so such a direction keeps the dropping limit of section 3.4. With PPPoE through `pppoe_client` the egress NAT sends to the plugin's own interface, whose egress hook hands the frames to the physical port before any qdisc: there upload is not paced.
+Other qdiscs ignore the departure time and send the packet at once, so such a direction keeps the dropping limit of section 3.4. With PPPoE through `pppoe_client` the egress NAT sends to the plugin's own interface, whose hook puts the frames on the physical port: upload is paced when the physical port (for a VLAN without a qdisc of its own, its parent) has fq. The plugin says which port that is in its `hook_bindings` (pppoe_client 1.13.8); another plugin that sends frames on in a hook can do the same (`output_interface`, `docs/PLUGIN.md`).
 
 The daemon looks again after each dataplane reconcile, when a root qdisc comes, goes or changes, and on link events (a port joins or leaves a bridge). When the paced directions change, it logs them and writes every device with a limit again, which also starts its limiter from idle.
 
@@ -319,6 +319,8 @@ The `pace` part of `scripts/qos-box/run.sh limit` (Linux 6.12): A is limited to 
 | B's rate | 100,033 kbit/s | 100,033 kbit/s |
 
 Paced, the rate is exactly the setting: 9654 kbit/s of TCP payload are 10 Mbit/s of IPv4 bytes on the wire. The limit that drops goes about 2.5% above it, because its burst lets bytes through at line speed after each pause of the sender. At 1 Mbit/s the paced download got 968 kbit/s.
+
+`QOS_WAN=pppoe` runs the same part over a PPPoE session dialled by `pppoe_client`, with fq on the physical port under it. The upload got 9652 kbit/s with 335 retransmissions (3753 when dropped) and a ping of 43.6 ms while loaded: the departure time survives the way through the session's boundary and the encapsulation. All 21 checks pass.
 
 The price is the device's own queue: its TCP flows fill fq up to the horizon, so its other traffic waits there too, about 40 ms with a horizon of 50 ms. Other devices do not wait (fq keeps departure times per flow). Before 50 ms was chosen, 20 ms was tried, on the rig's path and with 20 ms more round trip (download, 15 seconds):
 

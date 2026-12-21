@@ -2665,6 +2665,7 @@ veer_gocompat::go_json_struct! {
         pub interfaces: GoSlice<String> => "interfaces",
         pub tc_egress: Option<Box<bool>> => "tc_egress" [omitempty],
         pub idle_maps: GoSlice<String> => "idle_maps" [omitempty],
+        pub output_interface: String => "output_interface" [omitempty],
     }
 }
 
@@ -4315,6 +4316,9 @@ veer_gocompat::go_json_struct! {
         /// The maps of the hook's object nothing uses yet, from the hook's
         /// binding record (crate::plugin_hook_bindings).
         pub idle_maps: Vec<String>,
+        /// The interface the hook sends the frames it takes from its
+        /// interfaces by, from its binding record; empty when it does not say.
+        pub output_interface: String,
     }
 }
 

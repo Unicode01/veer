@@ -72,8 +72,9 @@ struct FakeNetwork {
 }
 
 impl DeviceNetwork for FakeNetwork {
-    fn paces(&self, names: &[String]) -> bool {
-        !names.is_empty() && names.iter().all(|name| self.fq.contains(&name.as_str()))
+    fn paces(&self, names: &[String], outputs: &[HookOutput]) -> bool {
+        let leaves_by = |name: &String| outputs.iter().find(|o| o.interface == *name).map_or(name.clone(), |o| o.output.clone());
+        !names.is_empty() && names.iter().all(|name| self.fq.contains(&leaves_by(name).as_str()))
     }
     fn link_index(&self, name: &str) -> Option<i32> {
         (name == "br-lan").then_some(7)
@@ -148,7 +149,7 @@ fn paced_directions_flag_their_limits_and_wait_instead_of_bursting() {
 
 #[test]
 fn fq_at_the_root_or_on_every_queue_of_mq_paces() {
-    let link = |name: &str, ifindex: i32, master: i32, bridge: bool| PaceLink { name: name.into(), ifindex, master, bridge, lower: 0 };
+    let link = |name: &str, ifindex: i32, master: i32, bridge: bool| PaceLink { name: name.into(), ifindex, master, bridge, ..Default::default() };
     let vlan = |name: &str, ifindex: i32, lower: i32| PaceLink { name: name.into(), ifindex, lower, ..Default::default() };
     let qdisc = |ifindex: i32, handle: u32, parent: u32, kind: &str| PaceQdisc { ifindex, handle, parent, kind: kind.into() };
     let links = [
@@ -206,6 +207,60 @@ fn fq_at_the_root_or_on_every_queue_of_mq_paces() {
     assert!(!paces("gone0.9"), "a VLAN whose link is gone");
     // An mq without queues listed does not pace.
     assert!(!interface_paces("eth1", &links, &qdiscs[2..3]));
+}
+
+#[test]
+fn a_session_paces_by_the_interface_its_hook_sends_to() {
+    let link = |name: &str, ifindex: i32, peer: i32| PaceLink { name: name.into(), ifindex, peer, ..Default::default() };
+    let qdisc = |ifindex: i32, kind: &str| PaceQdisc { ifindex, handle: 0x8001_0000 * u32::from(kind != "noqueue"), parent: 0xffff_ffff, kind: kind.into() };
+    let output = |interface: &str, output: &str, egress: bool| HookOutput { interface: interface.into(), output: output.into(), egress };
+    let base = [
+        link("eth0", 2, 0),
+        PaceLink { name: "eth0.7".into(), ifindex: 3, lower: 2, ..Default::default() },
+        // A session's veth boundary (ppp-l is the side egress NAT names), a
+        // veerwan boundary, a guest's veth whose peer lives in another
+        // namespace under the number of ppp-p.
+        link("ppp-l", 10, 11),
+        link("ppp-p", 11, 10),
+        link("veerwan0", 12, 0),
+        link("guest", 13, 11),
+    ];
+    let paces = |name: &str, outputs: &[HookOutput], qdiscs: &[PaceQdisc]| {
+        let mut links = base.to_vec();
+        follow_hook_outputs(&mut links, outputs);
+        interface_paces(name, &links, qdiscs)
+    };
+    let fq = [qdisc(2, "fq"), qdisc(10, "noqueue"), qdisc(12, "noqueue"), qdisc(13, "noqueue")];
+    let session = [output("ppp-p", "eth0", false), output("veerwan0", "eth0.7", true)];
+    assert!(!paces("ppp-l", &[], &fq), "nothing says where the frames go");
+    assert!(paces("ppp-l", &session, &fq), "the hook at the other end sends by eth0");
+    assert!(paces("veerwan0", &session, &fq), "a session on a VLAN of eth0");
+    assert!(!paces("guest", &session, &fq), "a veth that only shares the number");
+    assert!(!paces("ppp-l", &session, &[qdisc(2, "cake"), qdisc(10, "noqueue")]), "cake sends at once");
+    // The veth's own qdisc comes before the hook at its peer; an egress
+    // hook takes the frames before the qdisc of its interface.
+    assert!(paces("ppp-l", &session, &[qdisc(2, "cake"), qdisc(10, "fq")]));
+    assert!(!paces("ppp-l", &session, &[qdisc(2, "fq"), qdisc(10, "pfifo_fast")]));
+    assert!(!paces("veerwan0", &session, &[qdisc(2, "cake"), qdisc(12, "fq")]));
+    assert!(paces("veerwan0", &session, &[qdisc(2, "fq"), qdisc(12, "pfifo_fast")]));
+    // The named interface is gone.
+    assert!(!paces("ppp-l", &[output("ppp-p", "eth9", false)], &fq));
+}
+
+#[test]
+fn a_dialled_session_turns_pacing_on() {
+    let (table, _maps) = table(8, 2);
+    let net = FakeNetwork { fq: vec!["eth0"], ..Default::default() };
+    table.set_pacing_interfaces(true, [vec!["ppp0".to_string()], vec!["br-lan".to_string()]], &net);
+    assert_eq!(table.pacing().fq, [false, false]);
+    let session = vec![HookOutput { interface: "ppp0".into(), output: "eth0".into(), egress: true }];
+    table.set_hook_outputs(session, &net);
+    assert_eq!(table.pacing().fq, [true, false]);
+    // It stays with the next set of interfaces and ends with the session.
+    table.set_pacing_interfaces(true, [vec!["ppp0".to_string()], vec!["eth0".to_string()]], &net);
+    assert_eq!(table.pacing().fq, [true, true]);
+    table.set_hook_outputs(Vec::new(), &net);
+    assert_eq!(table.pacing().fq, [false, true]);
 }
 
 #[test]

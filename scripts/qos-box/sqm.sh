@@ -33,6 +33,7 @@
 # Every check prints PASS or FAIL; the last line is "RESULT pass=N fail=N".
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
+. "$D/pppoe.sh"
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-sqm}
@@ -71,10 +72,7 @@ pppoe)
 	EXTRA_UP=24
 	EXTRA_DOWN=32
 	LINE='"wan":"rb","link":"auto"'
-	[ -x /opt/accel-ppp/sbin/accel-pppd ] || {
-		echo "pppoe needs /opt/accel-ppp (scripts/router-bench/build-accel.sh)"
-		exit 1
-	}
+	pppoe_needs || exit 1
 	;;
 *)
 	echo "QOS_WAN is ipoe or pppoe"
@@ -178,18 +176,7 @@ BG_PIDS=
 cleanup() {
 	[ -z "$VEER_PID" ] || { kill "$VEER_PID" 2>/dev/null; wait "$VEER_PID" 2>/dev/null; }
 	for p in $SRV_PIDS $BG_PIDS; do kill "$p" 2>/dev/null; done
-	if [ -s "$W/accel.pid" ]; then
-		# accel-pppd ends its sessions before it exits: wait for it, so the
-		# run leaves no process behind.
-		a_pid=$(cat "$W/accel.pid")
-		kill "$a_pid" 2>/dev/null
-		i=0
-		while kill -0 "$a_pid" 2>/dev/null && [ $i -lt 50 ]; do
-			sleep 0.2
-			i=$((i + 1))
-		done
-		kill -9 "$a_pid" 2>/dev/null
-	fi
+	pppoe_server_stop
 	echo "daemon log: $(wc -l <"$OUT/veer.log" 2>/dev/null) lines, panic lines: $(grep -ci panic "$OUT/veer.log" 2>/dev/null)"
 	grep -i 'panic' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | head -5
 	echo "RESULT pass=$pass fail=$fail"
@@ -227,58 +214,7 @@ if [ "$WAN" = ipoe ]; then
 	ip addr add 203.0.113.2/24 dev wan0
 	ip route add default via 203.0.113.1
 else
-	printf 'rb * rb 198.18.0.2\n' >"$W/chap-secrets"
-	cat >"$W/accel-ppp.conf" <<CONF
-[modules]
-log_file
-pppoe
-auth_pap
-auth_chap_md5
-auth_mschap_v2
-chap-secrets
-ippool
-
-[core]
-log-error=$OUT/accel-core.log
-thread-count=2
-
-[common]
-single-session=replace
-
-[ppp]
-verbose=1
-min-mtu=1280
-mtu=1492
-mru=1492
-ipv4=require
-ipv6=deny
-lcp-echo-interval=10
-lcp-echo-failure=6
-unit-cache=0
-
-[pppoe]
-verbose=1
-interface=eth0
-ac-name=qos-ac
-
-[ip-pool]
-gw-ip-address=8.8.8.8
-198.18.0.2-9
-
-[chap-secrets]
-gw-ip-address=8.8.8.8
-chap-secrets=$W/chap-secrets
-
-[log]
-log-file=$OUT/accel-ppp.log
-log-emerg=$OUT/accel-emerg.log
-copy=1
-level=3
-CONF
-	ip netns exec srv /opt/accel-ppp/sbin/accel-pppd -c "$W/accel-ppp.conf" -d -p "$W/accel.pid" || {
-		echo "accel-pppd did not start"
-		exit 1
-	}
+	pppoe_server srv eth0 || exit 1
 fi
 # The line: bytes of queue = rate * 0.6 s.
 ip netns exec isp tc qdisc add dev i1 root tbf rate ${LINE_UP}mbit burst 64kb limit $((LINE_UP * 75000))
@@ -335,35 +271,7 @@ WANREF=
 if [ "$WAN" = pppoe ]; then
 	EGRESS=veerl0
 	WANREF='"wan_ref": "rb",'
-	plugin_state wan_core true
-	plugin_state pppoe_client true
-	sleep 1
-	check "wan_core prepare_handoff" "$(act wan_core prepare_handoff '{
-  "wan_id": "rb", "profile_key": "rb", "driver": "pppoe", "driver_plugin": "pppoe_client",
-  "state": "prepared", "usable": false,
-  "real_interface": "wan0", "local_interface": "veerl0", "pipeline_interface": "veerp0",
-  "handoff_mode": "segmented_veth", "mtu": 1492, "addresses": ["198.18.0.2/32"],
-  "install_default_route": true,
-  "routes": [{"dst":"8.8.8.8/32","dev":"veerl0","src":"198.18.0.2"}]
-}')" 200
-	dialled=
-	for attempt in 1 2 3 4 5; do
-		if [ "$(act pppoe_client traffic_probe '{
-  "interface": "wan0", "wan_interface": "wan0", "local_interface": "veerl0", "pipeline_interface": "veerp0",
-  "wan_id": "rb", "profile_key": "rb",
-  "username": "rb", "password": "rb",
-  "negotiate_ipv4": true, "negotiate_ipv6": false,
-  "request_ipv6_address": false, "request_ipv6_router": false, "request_pd": false,
-  "prepare_interfaces": true, "sync_hook_bindings": true, "apply_hook_bindings": true,
-  "send_padt": false, "post_session_control_ms": 5000,
-  "decap_mode": "auto", "wan_core_sync": true, "wan_core_required": true, "wan_core_apply": true
-}')" = 200 ]; then
-			dialled=$attempt
-			break
-		fi
-		sleep 2
-	done
-	check "pppoe_client dialled (attempt)" "${dialled:-none}" 1
+	pppoe_dial
 fi
 lan_apply() { # prints the HTTP status
 	act lan_core apply_network "{
