@@ -22,6 +22,7 @@ fn run(dir: &TempDir, items: &[&str]) -> (String, String, Result<()>) {
 
 // TestTLSCLIFingerprintAndRegenerate.
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn tls_cli_fingerprint_and_regenerate() {
     let dir = TempDir::new();
     write_tls_test_config(&dir, ",\"web_tls\":true");

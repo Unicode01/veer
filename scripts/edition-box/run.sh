@@ -24,17 +24,22 @@
 # build-edition.sh with CARGO_PROFILE_EMBEDDED_OPT_LEVEL=s, without it, and
 # with --unwind); about 4 minutes.
 #
-# usage: run.sh [profile]
-# The log is run.log (run-profile.log) in this directory; run.done
-# (run-profile.done) holds the exit status once the run has finished. The
-# last line of the log is "RESULT pass=N fail=N".
+# "run.sh local" checks a build without the network API (localonly.py, next
+# to veer-local: build-edition.sh --no-net-api; and veer for the sizes);
+# about 20 seconds.
+#
+# usage: run.sh [profile | local]
+# The log is run.log (run-profile.log, run-local.log) in this directory;
+# run.done (run-profile.done, run-local.done) holds the exit status once the
+# run has finished. The last line of the log is "RESULT pass=N fail=N".
 D=$(cd "$(dirname "$0")" && pwd)
 cd "$D" || exit 1
 case ${1:-} in
 "") SCRIPT=edition.py LOG=run ;;
 profile) SCRIPT=profile.py LOG=run-profile ;;
+local) SCRIPT=localonly.py LOG=run-local ;;
 *)
-	echo "usage: run.sh [profile]"
+	echo "usage: run.sh [profile | local]"
 	exit 2
 	;;
 esac

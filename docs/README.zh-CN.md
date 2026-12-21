@@ -82,7 +82,7 @@ ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 
 升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（没有 Rust 的源码构建），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
 
-空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、插件宿主、SQLite、用户态转发或站点，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.zh-CN.md)。
+空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、网络 API、插件宿主、SQLite、用户态转发或站点，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.zh-CN.md)。
 
 部署默认把 `/opt/veer/veer` 链接为 `/usr/local/bin/veer`，之后可直接运行 `veer help`、`veer version`、`veer kfuncs status`、`veer tls fingerprint`、`veer config check`、`veer backup create` 和 `veer plugin ...`。已有同名普通文件时不会覆盖，只给出警告；`VEER_LINK_CLI=0` 不创建链接，并移除此前为本安装创建的链接；`VEER_CLI_LINK_DIR` 可改为其他绝对路径目录。RHEL 系列 sudo 的 `secure_path` 默认不含 `/usr/local/bin`，可在 root shell 中运行或写完整路径。`plugin backup/restore` 在当前目录没有 `forward.db` 时，自动使用可执行文件所在安装目录的数据库和配置里的 `plugins_dir`。未知子命令会直接报错退出，不会误启动第二个 daemon。
 

@@ -12,6 +12,11 @@
 /// The `webui` feature: the panel's files are embedded and served.
 pub const WEB_UI: bool = cfg!(feature = "webui");
 
+/// The `net-api` feature: the management API over TCP, with HTTPS, sign-in
+/// and sessions. Without it the routes are served on the local socket
+/// only, where the peer is root on the host.
+pub const NET_API: bool = cfg!(feature = "net-api");
+
 /// Plugin pages are registered. They are files of the plugins, shown by the
 /// panel only. (The tests check the registration in every edition.)
 pub const PLUGIN_PAGES: bool = cfg!(any(feature = "webui", test));
@@ -46,6 +51,9 @@ pub const NO_PLUGIN_HOST: &str = "this build of veer has no plugin host: its plu
 /// `--worker` and `--range-worker` answer, without `USERSPACE_FORWARD`.
 pub const NO_USERSPACE_FORWARD: &str = "this build of veer has no userspace forwarding: rules and ranges are forwarded by the kernel dataplane or not at all";
 
+/// The answer where a request or a command needs `NET_API`.
+pub const NO_NET_API: &str = "this build of veer has no network API: it is managed through the local socket api.sock, with the veer commands";
+
 /// The answer where a request or a process needs `SITES`.
 pub const NO_SITES: &str = "this build of veer has no sites: the HTTP and TLS proxy behind them was left out";
 
@@ -61,6 +69,9 @@ pub fn summary() -> String {
     let mut parts: Vec<String> = Vec::new();
     if !WEB_UI {
         parts.push("no webui".to_string());
+    }
+    if !NET_API {
+        parts.push("no network API".to_string());
     }
     if !cfg!(feature = "plugin-host") {
         parts.push("no plugin host".to_string());

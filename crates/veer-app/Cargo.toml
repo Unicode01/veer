@@ -167,9 +167,14 @@ boa_engine = { version = "0.22", default-features = false }
 
 [features]
 # What the binary contains (docs/EDITIONS.md; src/edition.rs).
-default = ["webui", "plugin-host", "store-sqlite", "userspace-forward", "sites"]
-# The panel's files, and the plugins' pages of the linked plugins.
-webui = ["veer-builtin-plugins/webui"]
+default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites"]
+# The panel's files, and the plugins' pages of the linked plugins. The
+# panel is served by the network API.
+webui = ["net-api", "veer-builtin-plugins/webui"]
+# The management API over TCP (web_bind, web_port): HTTPS with the panel's
+# certificate, sign-in and sessions, the API key. Without it the daemon is
+# managed through the local socket api.sock only (the veer commands).
+net-api = []
 # Plugins installed and loaded at run time, in worker processes.
 plugin-host = []
 # Forwarding in user space (the worker processes) for the rules and ranges

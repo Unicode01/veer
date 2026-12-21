@@ -444,6 +444,7 @@ fn the_local_socket_serves_the_cli() {
 /// and shutdown closing both.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
     let dir = TempDir::new();
     let base = dir.0.to_string_lossy().into_owned();

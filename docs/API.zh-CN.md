@@ -244,7 +244,7 @@ veer readonly                 # 查看状态
 
 ## 本机 API socket 与命令行
 
-daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式限制，也是安装插件的唯一途径：经 TCP 时插件包、仓库、受信任发布者和 `/api/plugins/reload` 的路由一律返回 `403`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
+daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式限制，也是安装插件的唯一途径：经 TCP 时插件包、仓库、受信任发布者和 `/api/plugins/reload` 的路由一律返回 `403`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。[裁剪掉网络 API](EDITIONS.zh-CN.md#没有网络-api) 的 veer 只在这里提供 API。
 
 `veer` 命令通过它调用 API（需要 root；`--install-dir`、`--socket` 可指定位置，`--json` 输出原始 JSON）：
 

@@ -208,15 +208,16 @@ fn read_only_mode_leaves_looking_and_exporting() {
     write_read_only_file(panel.mode.path(), &ReadOnlyRecord { enabled: true, changed_by: "test".into(), ..Default::default() }).unwrap();
     panel.mode.invalidate();
     for path in ["/api/settings/system", "/api/settings/backup", "/api/settings/certificate"] {
-        panel.get(path);
+        // The certificate is the network API's (edition/tests.rs).
+        if crate::edition::NET_API || !path.ends_with("certificate") {
+            panel.get(path);
+        }
     }
     assert_eq!(panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#).code, 200);
     for (method, path) in [
         ("POST", "/api/settings/backup/upload"),
         ("POST", "/api/settings/backup/restore"),
         ("DELETE", "/api/settings/backup/restore"),
-        ("POST", "/api/settings/certificate/upload"),
-        ("POST", "/api/settings/certificate/self-signed"),
         ("DELETE", "/api/settings/backup/saved/x"),
         ("PUT", "/api/settings/config"),
         ("POST", "/api/settings/config/check"),
@@ -224,10 +225,16 @@ fn read_only_mode_leaves_looking_and_exporting() {
     ] {
         assert_eq!(panel.send(method, path, b"{}").code, 423, "{method} {path}");
     }
+    if crate::edition::NET_API {
+        for path in ["/api/settings/certificate/upload", "/api/settings/certificate/self-signed"] {
+            assert_eq!(panel.send("POST", path, b"{}").code, 423, "POST {path}");
+        }
+    }
     panel.get("/api/settings/config");
 }
 
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn the_certificate_is_shown_checked_and_replaced() {
     let panel = Panel::new("alpha", "\n  \"web_tls\": true,");
     let status = panel.get("/api/settings/certificate");
@@ -260,6 +267,7 @@ fn the_certificate_is_shown_checked_and_replaced() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn without_https_there_is_no_certificate_to_change() {
     let panel = Panel::new("alpha", "");
     assert_eq!(panel.get("/api/settings/certificate"), serde_json::json!({"enabled": false}));

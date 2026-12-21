@@ -245,6 +245,9 @@ fn prune_expired_locked(entries: &mut HashMap<String, ApiAuthFailureEntry>, now:
 /// Its state (tls/, auth/) is under `host.base_dir`, the daemon's working
 /// directory.
 pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, host: ApiHost) -> Result<ApiServer> {
+    if !edition::NET_API {
+        return start_local_only_api(cfg, db, pm, host);
+    }
     let base_dir = &host.base_dir.clone();
     let addr = api_listen_addr(Some(&cfg));
     let mut panel = None;
@@ -283,6 +286,25 @@ pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager
         None => veer_gocompat::log::printf!("web server listening on {addr}"),
     }
     Ok(server)
+}
+
+/// [`start_api`] in a build without the network API: the routes on the
+/// local socket alone, with no listener on web_bind:web_port, no TLS, no
+/// sign-in and no session key. A socket that does not start is logged;
+/// the daemon goes on forwarding with what it has stored.
+fn start_local_only_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>, host: ApiHost) -> Result<ApiServer> {
+    let base_dir = host.base_dir.clone();
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), None, WebAuthOptions::default()));
+    if let Some(pm) = &pm {
+        let _ = pm.live_config.set(Arc::clone(&auth.live));
+    }
+    let read_only = pm.as_ref().and_then(|pm| pm.read_only_mode()).unwrap_or_else(|| crate::api_read_only::ReadOnlyMode::in_dir(&base_dir));
+    let _ = read_only.status();
+    let settings = Arc::new(HostSettings::new(Arc::clone(&cfg), db.clone(), host, None)?);
+    settings.remove_leftovers();
+    let handlers = build_api_handlers(cfg, db, pm, auth, Some(read_only), Some(settings));
+    veer_gocompat::log::printf!("{}; web_bind, web_port and web_tls are not used", edition::NO_NET_API);
+    Ok(ApiServer::local_only(start_local_api_logged(&base_dir, handlers.local)))
 }
 
 /// Starts the local API socket in `base_dir`; a failure is logged and
@@ -364,6 +386,12 @@ pub fn build_api_handler_with_auth(cfg: Arc<Config>, db: Option<Db>, pm: Option<
     build_api_handlers(cfg, db, pm, auth, None, None).tcp
 }
 
+/// The TCP chain and the sign-in routes: with the network API, and in
+/// tests of every build, which drive the routes through that chain
+/// ([`build_api_handler`]). Without the network API the daemon builds
+/// neither (edition/tests.rs has the socket side).
+const SIGN_IN: bool = edition::NET_API || cfg!(test);
+
 /// The two ways into one route table (not in Go).
 pub struct ApiHandlers {
     /// The panel and API over TCP: security headers -> gzip -> web login ->
@@ -394,7 +422,10 @@ pub fn build_api_handlers(
         Some(mode) => crate::api_read_only::read_only_gate_middleware(Arc::clone(mode), policy),
         None => policy,
     };
-    ApiHandlers { tcp: security_headers_middleware(gohttp::gzip::gzip_middleware(auth.middleware(gated))), local: crate::api_local::local_api_middleware(read_only, routes) }
+    // Without the network API nothing serves the TCP chain; it is not
+    // built, so its sign-in code is not in the binary.
+    let tcp = if SIGN_IN { security_headers_middleware(gohttp::gzip::gzip_middleware(auth.middleware(gated))) } else { gated };
+    ApiHandlers { tcp, local: crate::api_local::local_api_middleware(read_only, routes) }
 }
 
 /// The routes for installing plugins in a build without a plugin host: the
@@ -435,7 +466,12 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
     use reservations as res;
     let cfg = Arc::clone(&d.cfg);
     let mut mux = ServeMux::new();
-    auth.register(&mut mux);
+    if SIGN_IN {
+        auth.register(&mut mux);
+    } else {
+        use crate::web_auth_api::{WEB_AUTH_LOGIN_PATH, WEB_AUTH_LOGOUT_PATH, WEB_AUTH_SESSION_PATH};
+        refuse_routes(&mut mux, &cfg, &[WEB_AUTH_SESSION_PATH, WEB_AUTH_LOGIN_PATH, WEB_AUTH_LOGOUT_PATH], edition::NO_NET_API);
+    }
 
     mux.handle_func("/healthz", |w, r| {
         if r.method != "GET" {

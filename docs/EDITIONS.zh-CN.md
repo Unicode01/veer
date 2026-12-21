@@ -23,11 +23,12 @@ scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态�
 
 ## 开关
 
-都是 `crates/veer` 的 Cargo feature。完整版等于默认的 `webui,plugin-host,store-sqlite,userspace-forward,sites`。
+都是 `crates/veer` 的 Cargo feature。完整版等于默认的 `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites`。
 
 | feature | 默认 | 去掉以后 |
 |---|---|---|
 | `webui` | 开 | 不含面板文件，`/` 返回 404。管理 API、登录、HTTPS 和 `veer` 命令照常。编入的插件也不带页面 |
+| `net-api` | 开 | 没有经 TCP 的管理 API：Veer 不监听自己的端口，`web_bind`、`web_port`、`web_tls` 都不起作用，也没有 HTTPS、登录和会话。由本机 root 用 `veer` 命令经本机 socket `api.sock` 管理，见[没有网络 API](#没有网络-api)。`webui` 依赖它，会自动打开 |
 | `plugin-host` | 开 | 不能安装、更新、加载外部插件：不读 `plugins_dir`，没有插件 worker 程序，安装类接口在本机 socket 上返回 501（经 TCP 与所有构建一样返回 403），`veer plugin` 只剩管理命令（`list`、`enable`、`action` 等） |
 | `userspace-forward` | 开 | 没有用户态转发进程，规则和端口范围只由内核转发，见[只由内核转发](#只由内核转发) |
 | `sites` | 开 | 没有站点的 HTTP、TLS、QUIC 代理，见[没有站点](#没有站点) |
@@ -54,6 +55,14 @@ cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
 - 配置里的 `default_engine: userspace` 按 `auto` 处理，日志里有说明。
 - `veer --worker` 和 `veer --range-worker`（平时由 daemon 自己启动）报错退出。
 - 出向 NAT、托管网络、插件的数据面本来就只在内核里，没有变化。
+
+## 没有网络 API
+
+不带 `net-api` 的构建（`build-edition.sh --no-net-api`）只在所在目录的本机 socket `api.sock` 上提供管理 API，对端是本机的 root；`veer` 命令在所有构建里都走它。网络上没有任何途径管理这台设备，HTTPS、面板证书、登录和会话的代码也不在二进制里。
+
+- 启动日志会写明这一点，以及 `web_bind`、`web_port`、`web_tls` 不起作用。配置里留着这些项也仍然有效；配置仍然需要 API Key，这样同一份配置在各种构建里都能用，只是没有地方检查它。
+- 在 socket 上，`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 以及 `/api/settings/certificate` 和它下面的路径返回 `501`；`veer tls` 报错退出。其他接口与完整版相同。
+- 插件的 `net.http` 不受影响：访问其他主机（包括 HTTPS）与这个开关无关。
 
 ## 没有站点
 
@@ -132,4 +141,4 @@ cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
 cd /opt/veer && ./veer --config config.json
 ```
 
-`forward.db` 写在启动时所在的目录。没有面板时用[管理 API](API.zh-CN.md) 或本机的 `veer` 命令配置，例如 `veer plugin list`、`veer plugin record-set`；换了目录时给命令加上 `--install-dir`。
+`forward.db` 写在启动时所在的目录。没有面板时用[管理 API](API.zh-CN.md) 或本机的 `veer` 命令配置，例如 `veer plugin list`、`veer plugin record-set`；换了目录时给命令加上 `--install-dir`。没有网络 API 的构建只能用 `veer` 命令配置，也不在 HTTP 上回答 `/readyz`，需要检查 daemon 的服务管理器改用 `veer api /readyz`。

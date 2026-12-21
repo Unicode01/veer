@@ -23,11 +23,12 @@ scripts/build-edition.sh --userspace-forward --sites      # with userspace forwa
 
 ## Switches
 
-They are Cargo features of `crates/veer`. The full edition is the default, `webui,plugin-host,store-sqlite,userspace-forward,sites`.
+They are Cargo features of `crates/veer`. The full edition is the default, `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites`.
 
 | feature | Default | Without it |
 |---|---|---|
 | `webui` | on | No panel files; `/` returns 404. The management API, sign-in, HTTPS and the `veer` commands work as usual. Linked plugins have no pages either |
+| `net-api` | on | No management API over TCP: Veer listens on no port of its own, `web_bind`, `web_port` and `web_tls` are not used, and there is no HTTPS, sign-in or session. It is managed by root on the host with the `veer` commands through the local socket `api.sock`, see [Without the network API](#without-the-network-api). `webui` needs it and turns it on |
 | `plugin-host` | on | External plugins cannot be installed, updated or loaded: `plugins_dir` is not read, there is no plugin worker program, the installation APIs return 501 on the local socket (over TCP 403, as in every build), and `veer plugin` has only the management commands (`list`, `enable`, `action` and so on) |
 | `userspace-forward` | on | No userspace forwarding processes; rules and port ranges are forwarded by the kernel only, see [Forwarding in the kernel only](#forwarding-in-the-kernel-only) |
 | `sites` | on | No HTTP, TLS and QUIC proxy for sites, see [Without sites](#without-sites) |
@@ -54,6 +55,14 @@ In the full edition, a userspace process takes over rules the kernel cannot forw
 - `default_engine: userspace` in the configuration is treated as `auto`, with a note in the log.
 - `veer --worker` and `veer --range-worker` (normally started by the daemon itself) end with an error.
 - Outbound NAT, managed networks and the dataplane of plugins are in the kernel anyway and do not change.
+
+## Without the network API
+
+A build without `net-api` (`build-edition.sh --no-net-api`) serves the management API on the local socket `api.sock` in its directory only, where the peer is root on the host; the `veer` commands use it in every build. Nothing on the network can manage the device, and the code of HTTPS, the panel's certificate, sign-in and sessions is not in the binary.
+
+- The start-up log says so, and that `web_bind`, `web_port` and `web_tls` are not used. A configuration that has them is still valid, and it still needs its API key, so that it works with every build; nothing checks the key.
+- On the socket, `/api/auth/session`, `/api/auth/login`, `/api/auth/logout` and `/api/settings/certificate` with everything under it return `501`; `veer tls` ends with an error. Everything else answers as in the full edition.
+- Plugins keep `net.http`: requests to other hosts, HTTPS included, do not depend on this switch.
 
 ## Without sites
 
@@ -132,4 +141,4 @@ Linked plugins take the same way as installed ones: the same manifests, permissi
 cd /opt/veer && ./veer --config config.json
 ```
 
-`forward.db` is written to the directory it is started in. Without the panel, configure it through the [management API](API.md) or with the `veer` commands on the host, such as `veer plugin list` and `veer plugin record-set`; add `--install-dir` to the command when the directory is another one.
+`forward.db` is written to the directory it is started in. Without the panel, configure it through the [management API](API.md) or with the `veer` commands on the host, such as `veer plugin list` and `veer plugin record-set`; add `--install-dir` to the command when the directory is another one. A build without the network API is configured only with the `veer` commands; it does not answer `/readyz` over HTTP either, so a service manager that checks the daemon uses `veer api /readyz`.

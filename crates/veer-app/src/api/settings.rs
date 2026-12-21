@@ -100,6 +100,10 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
     if config::route(w, r, d, &settings, &parts) {
         return;
     }
+    // The panel's certificate is the network API's.
+    if !crate::edition::NET_API && parts.first() == Some(&"certificate") {
+        return write_json(w, 501, &crate::api::string_map(&[("error", crate::edition::NO_NET_API)]));
+    }
     match (parts.as_slice(), r.method.as_str()) {
         (["system"], "GET") => write_json(w, 200, &system_value(&settings)),
         (["certificate"], "GET") => write_json(w, 200, &certificate_value(&settings, d)),

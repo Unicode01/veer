@@ -244,7 +244,7 @@ veer readonly                 # show the state
 
 ## Local API socket and command line
 
-The daemon listens on `api.sock` in the install directory (a Unix socket, 0600) and offers all the routes of TCP there. It accepts only connections of root (or of the daemon's own user), checked with `SO_PEERCRED`; the identity is that user under `local`. The socket is not restricted by read-only mode, and it is the only way to install plugins: over TCP the routes of packages, repositories, trusted publishers and `/api/plugins/reload` answer `403`. Writes are logged as `local api: <method> <path> by root pid <pid>`.
+The daemon listens on `api.sock` in the install directory (a Unix socket, 0600) and offers all the routes of TCP there. It accepts only connections of root (or of the daemon's own user), checked with `SO_PEERCRED`; the identity is that user under `local`. The socket is not restricted by read-only mode, and it is the only way to install plugins: over TCP the routes of packages, repositories, trusted publishers and `/api/plugins/reload` answer `403`. Writes are logged as `local api: <method> <path> by root pid <pid>`. A veer built [without the network API](EDITIONS.md#without-the-network-api) serves the API here only.
 
 The `veer` command calls the API through it (needs root; `--install-dir` and `--socket` set the place, `--json` prints the raw JSON):
 

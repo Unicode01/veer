@@ -489,7 +489,9 @@ prepare_portable() {
 }
 
 # The embedded edition's features (scripts/build-edition.sh), as cargo takes
-# them for more than one package.
+# them for more than one package; without net-api, which build-edition.sh
+# adds unless --no-net-api, so these runs cover the build without the
+# network API and the workspace's cover the one with it.
 EMBEDDED_APP_FEATURES="veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-lan-core,veer-app/plugin-pppoe-client"
 
 # The workspace's Rust tests.

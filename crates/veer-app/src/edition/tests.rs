@@ -6,6 +6,13 @@
 use super::*;
 
 #[test]
+fn the_summary_names_a_build_without_the_network_api() {
+    assert_eq!(summary().contains("no network API"), !NET_API, "{}", summary());
+    // The panel is served by the network API (Cargo: webui = ["net-api"]).
+    assert!(NET_API || !WEB_UI);
+}
+
+#[test]
 fn the_summary_and_the_panel_name_the_same_missing_parts() {
     let (summary, missing) = (summary(), missing_panel_parts());
     for (built, part, words) in [(USERSPACE_FORWARD, "userspace-forward", "no userspace forwarding"), (SITES, "sites", "no sites")] {
@@ -269,4 +276,61 @@ fn settings_of_a_full_build_are_adapted() {
     let mut cfg = crate::model::Config { default_engine: "kernel".into(), ..Default::default() };
     crate::run::adapt_to_edition(&mut cfg, &db.db);
     assert_eq!(cfg.default_engine, "kernel");
+}
+
+// Without the network API the daemon listens on no TCP port and serves its
+// routes on the local socket; the panel's certificate and `veer tls` say
+// why they are not there. (The sign-in routes are refused too, outside
+// tests: api.rs SIGN_IN.)
+#[cfg(all(target_os = "linux", not(feature = "net-api")))]
+mod local_only {
+    use std::sync::Arc;
+
+    use crate::api_cli::{ApiTransport, UnixSocketTransport};
+    use crate::api_local::local_api_socket_path;
+    use crate::db::test_support::{open_test_db, TempDir};
+    use crate::host_settings::ApiHost;
+    use crate::model::Config;
+    use crate::procmgr::ProcessManager;
+
+    #[test]
+    fn the_api_is_served_on_the_local_socket_only() {
+        let dir = TempDir::new();
+        let base = dir.0.to_string_lossy().into_owned();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let _enter = runtime.enter();
+        let db = open_test_db();
+        // A port that is taken: a build that listened would fail to start.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port() as i64;
+        let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_tls_setting: Some(Box::new(true)), api_key: "local-only-token-0123456789".into(), ..Default::default() });
+        let host = ApiHost { base_dir: base.clone(), config_path: "config.json".into(), ..Default::default() };
+        let server = crate::api::start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host).unwrap();
+        assert!(server.serves_local());
+        assert_eq!(server.open_connections(), 0);
+        // No certificate and no session key were made.
+        for made in ["tls", "auth"] {
+            assert!(!dir.0.join(made).exists(), "{made}/ in {base}");
+        }
+
+        let socket = UnixSocketTransport { path: local_api_socket_path(&base) };
+        assert_eq!(socket.call("GET", "/api/rules", None).unwrap().status, 200);
+        for (method, path) in [("GET", "/api/settings/certificate"), ("POST", "/api/settings/certificate/self-signed"), ("POST", "/api/settings/certificate/check")] {
+            let reply = socket.call(method, path, Some(b"{}")).unwrap();
+            let body = String::from_utf8_lossy(&reply.body).into_owned();
+            assert!(reply.status == 501 && body.contains(super::NO_NET_API), "{method} {path}: {} {body}", reply.status);
+        }
+
+        runtime.block_on(server.shutdown(std::time::Duration::from_secs(5))).unwrap();
+        assert!(socket.call("GET", "/api/rules", None).is_err());
+        drop(taken);
+    }
+
+    #[test]
+    fn veer_tls_says_why_not() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (handled, result) = crate::tls_cli::run_tls_cli(&["tls".to_string(), "fingerprint".to_string()], &mut out, &mut err);
+        assert!(handled);
+        assert_eq!(format!("{:#}", result.unwrap_err()), super::NO_NET_API);
+    }
 }

@@ -27,6 +27,10 @@ pub fn run_tls_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
     if args.first().map(String::as_str) != Some("tls") {
         return (false, Ok(()));
     }
+    // The panel's certificate is the network API's.
+    if !crate::edition::NET_API {
+        return (true, Err(anyhow!("{}", crate::edition::NO_NET_API)));
+    }
     if args.len() < 2 {
         write_tls_cli_usage(stderr);
         return (true, Err(anyhow!("tls subcommand is required")));

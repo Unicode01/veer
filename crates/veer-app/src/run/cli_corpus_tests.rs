@@ -181,6 +181,11 @@ fn expected_for_this_build(case: &Value, mut want: Outcome) -> Outcome {
         // `veer kfuncs` also has `dkms` and `build --dkms-output`.
         *text = text.replace(GO_KFUNCS_USAGE, crate::kernel_module_cli::KERNEL_HELPER_CLI_USAGE);
     }
+    // Without the network API `veer tls` only says why it is not there
+    // (edition/tests.rs).
+    if !crate::edition::NET_API && case["args"][0] == "tls" {
+        return Outcome { code: 1, stdout: String::new(), stderr: format!("veer tls: {}\n", crate::edition::NO_NET_API) };
+    }
     if case["go_panics"].as_bool() == Some(true) {
         // A Go bug fixed on purpose: `veer tls fingerprint -h` and `tls
         // regenerate -h` print the usage, then Go dereferences the nil

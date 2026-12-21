@@ -326,6 +326,7 @@ fn build_api_handler_can_disable_static_web_ui_only() {
 
 // TestStartAPIReportsBindFailure.
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn start_api_reports_bind_failure() {
     // startAPI keeps its state (session key, certificate) in its base
     // directory (Go's test chdirs to a temporary one).

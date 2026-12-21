@@ -10,6 +10,9 @@
 #   --plugins "id id ..."    the linked plugins, "all" or "none"
 #                            (default: "wan_core lan_core pppoe_client")
 #   --webui                  with the panel
+#   --no-net-api             without the management API over TCP: no HTTPS,
+#                            sign-in or sessions; managed with the veer
+#                            commands through the local socket only
 #   --plugin-host            with installable plugins; their worker comes from
 #                            scripts/build-native-plugins.sh
 #   --sqlite                 with SQLite instead of the file store
@@ -46,6 +49,7 @@ case "$(uname -m)" in
 esac
 plugins="wan_core lan_core pppoe_client"
 features=()
+net_api=1
 store="store-fs"
 ebpf=1
 line_info=0
@@ -56,6 +60,7 @@ while [ "$#" -gt 0 ]; do
         --arch) arch="${2:?--arch needs a value}"; shift ;;
         --plugins) plugins="${2?--plugins needs a value}"; shift ;;
         --webui) features+=(webui) ;;
+        --no-net-api) net_api=0 ;;
         --plugin-host) features+=(plugin-host) ;;
         --sqlite) store="store-sqlite" ;;
         --userspace-forward) features+=(userspace-forward) ;;
@@ -76,6 +81,13 @@ case "$arch" in
     *) die "unknown --arch $arch (amd64 or arm64)" ;;
 esac
 features+=("$store")
+if [ "$net_api" = 1 ]; then
+    features+=(net-api)
+else
+    case " ${features[*]} " in
+        *" webui "*) die "--webui needs the network API (leave out --no-net-api)" ;;
+    esac
+fi
 
 # A linked plugin is a plugins directory with a Cargo.toml.
 known=()
