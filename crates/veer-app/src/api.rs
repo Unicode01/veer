@@ -605,7 +605,7 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         plugin_events::handle_plugin_event_dead_letter_discard_api(w, r, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-secrets", &d, |w, r, d| plugin_secrets::handle_plugin_secrets_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/plugin-admin/status", &d, |w, r, d| {
+    auth_route(&mut mux, "/api/plugin-admin/status", &d, |w, r, _d| {
         if r.method != "GET" {
             method_not_allowed(w);
             return;

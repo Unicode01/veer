@@ -428,7 +428,7 @@ fn plugin_package_batch_api_end_to_end() {
 fn plugin_package_provenance_api_reports_installed_trust_state() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
+    let cfg = plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
     {
         let manager = crate::plugin_package_trust::new_plugin_package_manager(Some(Arc::new(cfg.clone())), Some(db.db.clone()), None).unwrap();
         let provenance = plugin_package_provenance_for_test("api_origin", "1.0.0", "c");
