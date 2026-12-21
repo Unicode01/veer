@@ -67,9 +67,10 @@ veer_gocompat::go_json_struct! {
 /// says: where the plugins are, and what may be installed how.
 const HOST_CONFIG_KEYS: &[&str] = &["plugins_dir", "plugins_remote_install_enabled", "plugins_require_signed_packages", "plugins_min_sandbox_level"];
 
-/// Config members that decide how the panel is reached and who gets in.
+/// Config members that decide how the panel is reached and who gets in (the
+/// API key under either name).
 fn panel_config_key(key: &str) -> bool {
-    key.starts_with("web_") || key.starts_with("plugin_admin_token")
+    key.starts_with("web_") || key.starts_with("api_key") || key.starts_with("plugin_admin_token")
 }
 
 /// The config a restore installs.
@@ -86,7 +87,7 @@ pub struct RestoredConfig {
 /// and, unless `panel_access`, for what decides access to the panel.
 pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access: bool) -> Result<RestoredConfig> {
     if panel_access && !opened.info().includes_secrets {
-        return Err(anyhow!("the backup holds no management tokens, so the panel's access settings cannot come from it"));
+        return Err(anyhow!("the backup holds no API key, so the panel's access settings cannot come from it"));
     }
     let current = ConfigDocument::read(&host.config_path)?;
     let kept = |key: &str| {

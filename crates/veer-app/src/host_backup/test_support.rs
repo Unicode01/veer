@@ -20,7 +20,7 @@ impl Install {
     pub fn new(marker: &str) -> Install {
         let dir = TempDir::new();
         let base = dir.0.to_string_lossy().into_owned();
-        let config = format!("{{\n  \"web_port\": 8443,\n  \"web_token\": \"{WEB_TOKEN}\",\n  \"max_workers\": {},\n  \"plugins_dir\": \"plugins\"\n}}\n", marker.len());
+        let config = format!("{{\n  \"web_port\": 8443,\n  \"api_key\": \"{WEB_TOKEN}\",\n  \"max_workers\": {},\n  \"plugins_dir\": \"plugins\"\n}}\n", marker.len());
         std::fs::write(dir.0.join("config.json"), config).unwrap();
         let host = HostPaths::new(&base, "config.json", "plugins").unwrap();
         std::fs::create_dir_all(&host.plugins_root).unwrap();

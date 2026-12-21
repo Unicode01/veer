@@ -33,9 +33,6 @@ pub fn plugins_enabled_test_config(mut cfg: Config) -> Config {
     if cfg.plugins_require_signed.is_none() {
         cfg.plugins_require_signed = Some(Box::new(false));
     }
-    if cfg.plugin_admin_token.is_empty() {
-        cfg.plugin_admin_token = "test-plugin-admin".to_string();
-    }
     cfg
 }
 

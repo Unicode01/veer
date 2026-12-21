@@ -4602,7 +4602,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     app.state.plugins.applyingUpdate = true;
     app.renderPluginsTable();
     try {
-      const resp = await (typeof app.pluginAdminAPICall === 'function' ? app.pluginAdminAPICall : app.apiCall)('POST', '/api/plugins/reload', { plugin_ids: pluginIDs });
+      const resp = await app.apiCall('POST', '/api/plugins/reload', { plugin_ids: pluginIDs });
       app.state.plugins.catalog = resp || {};
       app.state.plugins.data = Array.isArray(resp && resp.plugins) ? resp.plugins : [];
       app.state.plugins.selectedUpdateIDs = {};
@@ -4627,7 +4627,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (app.setRowPending) app.setRowPending('plugin', id, true);
     app.renderPluginsTable();
     try {
-      await (typeof app.pluginAdminAPICall === 'function' ? app.pluginAdminAPICall : app.apiCall)('PUT', '/api/plugins/' + encodeURIComponent(id) + '/state', { enabled: willEnable });
+      await app.apiCall('PUT', '/api/plugins/' + encodeURIComponent(id) + '/state', { enabled: willEnable });
       await app.loadPlugins();
       app.notify('success', app.t(willEnable ? 'toast.enabled' : 'toast.disabled', { item: app.t('noun.plugin') }));
     } catch (e) {

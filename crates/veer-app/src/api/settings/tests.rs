@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::*;
-use crate::api::{build_api_handlers, ApiHandlers, PLUGIN_ADMIN_TOKEN_HEADER};
+use crate::api::{build_api_handlers, ApiHandlers};
 use crate::api_read_only::{write_read_only_file, ReadOnlyMode, ReadOnlyRecord};
 use crate::api_tls::setup_panel_tls;
 use crate::host_backup::test_support::{Install, WEB_TOKEN};
@@ -11,8 +11,6 @@ use crate::host_restore::{last_host_restore, recover_pending_host_restore};
 use crate::host_settings::ApiHost;
 use crate::procmgr::ProcessManager;
 use crate::web_auth::{new_web_auth, WebAuthOptions};
-
-const ADMIN_TOKEN: &str = "fixture-admin-token-0001";
 
 struct Panel {
     install: Install,
@@ -46,30 +44,27 @@ impl Panel {
         Panel { install, handlers, settings, mode }
     }
 
-    fn send(&self, method: &str, path: &str, body: &[u8], admin: bool) -> Answer {
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> Answer {
         let mut r = Request::new(method, path, body.to_vec());
         r.host = "panel.example:8443".into();
         r.header.set("Authorization", &format!("Bearer {WEB_TOKEN}"));
-        if admin {
-            r.header.set(PLUGIN_ADMIN_TOKEN_HEADER, ADMIN_TOKEN);
-        }
         let mut w = ResponseWriter::for_request(&r);
         self.handlers.tcp.serve_http(&mut w, &mut r);
         Answer { code: w.code(), body: serde_json::from_slice(w.body()).unwrap_or(Value::Null), raw: w }
     }
 
     fn get(&self, path: &str) -> Value {
-        let answer = self.send("GET", path, b"", false);
+        let answer = self.send("GET", path, b"");
         assert_eq!(answer.code, 200, "{path}: {}", answer.raw.body_string());
         answer.body
     }
 
-    fn post(&self, path: &str, body: &str, admin: bool) -> Answer {
-        self.send("POST", path, body.as_bytes(), admin)
+    fn post(&self, path: &str, body: &str) -> Answer {
+        self.send("POST", path, body.as_bytes())
     }
 
     fn fetch(&self, url: &str) -> Vec<u8> {
-        let answer = self.send("GET", url, b"", false);
+        let answer = self.send("GET", url, b"");
         assert_eq!(answer.code, 200, "{}", answer.raw.body_string());
         let file = answer.raw.file_body().expect("sent from the file");
         let mut data = Vec::new();
@@ -79,24 +74,18 @@ impl Panel {
     }
 }
 
-fn admin_config() -> String {
-    format!("\n  \"plugin_admin_token\": \"{ADMIN_TOKEN}\",")
-}
-
 #[test]
 fn the_system_facts() {
-    let panel = Panel::new("alpha", &admin_config());
+    let panel = Panel::new("alpha", "");
     let facts = panel.get("/api/settings/system");
     assert_eq!(facts["rollback"]["present"], false);
-    assert_eq!(facts["administrator"]["configured"], true);
-    assert_eq!(facts["administrator"]["authorized"], false);
+    assert!(facts.get("administrator").is_none(), "{facts}");
     assert_eq!(facts["install_dir"], panel.install.host.base_dir.as_str());
     assert!(facts["version"].is_string() && facts["kernel_helper"]["name"] == "veer_kfuncs", "{facts}");
     std::fs::write(panel.install.path("veer.rollback"), b"old").unwrap();
-    let facts = panel.send("GET", "/api/settings/system", b"", true).body;
+    let facts = panel.send("GET", "/api/settings/system", b"").body;
     assert_eq!((&facts["rollback"]["present"], &facts["rollback"]["bytes"]), (&Value::from(true), &Value::from(3)));
     assert!(facts["rollback"]["saved_at"].as_str().unwrap().ends_with('Z'));
-    assert_eq!(facts["administrator"]["authorized"], true);
 }
 
 #[test]
@@ -113,28 +102,26 @@ fn routes_need_the_panel_sign_in_and_the_right_method() {
         ("GET", "/api/settings/backup/download/nothing", 404),
         ("POST", "/api/settings/backup/export", 400),
     ] {
-        assert_eq!(panel.send(method, path, b"", false).code, code, "{method} {path}");
+        assert_eq!(panel.send(method, path, b"").code, code, "{method} {path}");
     }
 }
 
 #[test]
 fn an_export_is_downloaded_from_its_address() {
-    let panel = Panel::new("alpha", &admin_config());
-    let made = panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#, false);
+    let panel = Panel::new("alpha", "");
+    let made = panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#);
     assert_eq!(made.code, 200, "{}", made.raw.body_string());
     let data = panel.fetch(made.body["url"].as_str().unwrap());
     assert_eq!(data.len() as i64, made.body["bytes"].as_i64().unwrap());
-    let answer = panel.send("GET", made.body["url"].as_str().unwrap(), b"", false);
+    let answer = panel.send("GET", made.body["url"].as_str().unwrap(), b"");
     assert!(answer.raw.result_header().get("Content-Disposition").contains(made.body["name"].as_str().unwrap()));
 
-    // The keys take the administrator token.
-    let refused = panel.post("/api/settings/backup/export", r#"{"include_secrets": true}"#, false);
-    assert_eq!(refused.code, 403);
-    let with_keys = panel.post("/api/settings/backup/export", r#"{"include_secrets": true}"#, true);
+    // The keys take nothing more than the API key.
+    let with_keys = panel.post("/api/settings/backup/export", r#"{"include_secrets": true}"#);
     assert_eq!(with_keys.code, 200);
     assert!(with_keys.body["name"].as_str().unwrap().contains("with-secrets"));
     // A new export takes the place of the one before.
-    assert_eq!(panel.send("GET", made.body["url"].as_str().unwrap(), b"", false).code, 404);
+    assert_eq!(panel.send("GET", made.body["url"].as_str().unwrap(), b"").code, 404);
     let left = std::fs::read_dir(panel.install.host.backup_dir()).unwrap().count();
     assert_eq!(left, 1);
     panel.settings.remove_leftovers();
@@ -143,14 +130,13 @@ fn an_export_is_downloaded_from_its_address() {
 
 #[test]
 fn a_backup_is_looked_at_and_restored() {
-    let source = Panel::new("source-marker", &admin_config());
-    let made = source.post("/api/settings/backup/export", r#"{"include_secrets": true}"#, true);
+    let source = Panel::new("source-marker", "");
+    let made = source.post("/api/settings/backup/export", r#"{"include_secrets": true}"#);
     let archive = source.fetch(made.body["url"].as_str().unwrap());
 
-    let mut panel = Panel::new("target", &admin_config());
+    let mut panel = Panel::new("target", "");
     let upload = "/api/settings/backup/upload?name=home.tar.gz";
-    assert_eq!(panel.send("POST", upload, &archive, false).code, 403);
-    let status = panel.send("POST", upload, &archive, true);
+    let status = panel.send("POST", upload, &archive);
     assert_eq!(status.code, 200, "{}", status.raw.body_string());
     let candidate = &status.body["candidate"];
     assert_eq!((&candidate["file_name"], &candidate["includes_secrets"]), (&Value::from("home.tar.gz"), &Value::from(true)));
@@ -161,10 +147,9 @@ fn a_backup_is_looked_at_and_restored() {
 
     let id = candidate["id"].as_str().unwrap().to_string();
     let body = |id: &str| format!(r#"{{"id": "{id}", "panel_access": false}}"#);
-    assert_eq!(panel.post("/api/settings/backup/restore", &body(&id), false).code, 403);
-    let other = panel.post("/api/settings/backup/restore", &body("other"), true);
+    let other = panel.post("/api/settings/backup/restore", &body("other"));
     assert_eq!((other.code, &other.body["code"]), (409, &Value::from("other_candidate")));
-    let started = panel.post("/api/settings/backup/restore", &body(&id), true);
+    let started = panel.post("/api/settings/backup/restore", &body(&id));
     assert_eq!(started.code, 200, "{}", started.raw.body_string());
     // Started by hand (a test): nobody would start it again.
     assert_eq!(started.body["restarting"], false);
@@ -173,10 +158,10 @@ fn a_backup_is_looked_at_and_restored() {
     assert!(status["candidate"].is_null());
 
     // A second one waits its turn; the first can be dropped and done again.
-    assert_eq!(panel.send("DELETE", "/api/settings/backup/restore", b"", true).body["pending"], false);
-    let status = panel.send("POST", upload, &archive, true);
+    assert_eq!(panel.send("DELETE", "/api/settings/backup/restore", b"").body["pending"], false);
+    let status = panel.send("POST", upload, &archive);
     let id = status.body["candidate"]["id"].as_str().unwrap().to_string();
-    assert_eq!(panel.post("/api/settings/backup/restore", &body(&id), true).code, 200);
+    assert_eq!(panel.post("/api/settings/backup/restore", &body(&id)).code, 200);
 
     let host = panel.install.host.clone();
     panel.install.close();
@@ -187,56 +172,45 @@ fn a_backup_is_looked_at_and_restored() {
 
 #[test]
 fn the_state_before_a_restore_can_come_back() {
-    let panel = Panel::new("alpha", &admin_config());
-    let made = panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#, false);
+    let panel = Panel::new("alpha", "");
+    let made = panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#);
     let archive = panel.fetch(made.body["url"].as_str().unwrap());
-    let status = panel.send("POST", "/api/settings/backup/upload", &archive, true);
+    let status = panel.send("POST", "/api/settings/backup/upload", &archive);
     let id = status.body["candidate"]["id"].as_str().unwrap().to_string();
-    let started = panel.post("/api/settings/backup/restore", &format!(r#"{{"id": "{id}"}}"#), true);
+    let started = panel.post("/api/settings/backup/restore", &format!(r#"{{"id": "{id}"}}"#));
     let name = started.body["safety_backup"].as_str().unwrap().to_string();
     let saved = format!("/api/settings/backup/saved/{name}");
-    for (method, path) in [("POST", format!("{saved}/download")), ("POST", format!("{saved}/open")), ("DELETE", saved.clone())] {
-        assert_eq!(panel.send(method, &path, b"", false).code, 403, "{method} {path}");
-    }
-    let download = panel.send("POST", &format!("{saved}/download"), b"", true);
+    let download = panel.send("POST", &format!("{saved}/download"), b"");
     assert!(!panel.fetch(download.body["url"].as_str().unwrap()).is_empty());
-    let opened = panel.send("POST", &format!("{saved}/open"), b"", true);
+    let opened = panel.send("POST", &format!("{saved}/open"), b"");
     assert_eq!((opened.code, &opened.body["candidate"]["file_name"]), (200, &Value::from(name.as_str())));
-    assert_eq!(panel.send("DELETE", "/api/settings/backup/upload", b"", false).body["candidate"], Value::Null);
-    assert_eq!(panel.send("DELETE", &saved, b"", true).body["saved"], Value::Array(Vec::new()));
-    assert_eq!(panel.send("DELETE", &saved, b"", true).code, 404);
-    assert_eq!(panel.send("DELETE", "/api/settings/backup/saved/..%2Fconfig.json", b"", true).code, 404);
+    assert_eq!(panel.send("DELETE", "/api/settings/backup/upload", b"").body["candidate"], Value::Null);
+    assert_eq!(panel.send("DELETE", &saved, b"").body["saved"], Value::Array(Vec::new()));
+    assert_eq!(panel.send("DELETE", &saved, b"").code, 404);
+    assert_eq!(panel.send("DELETE", "/api/settings/backup/saved/..%2Fconfig.json", b"").code, 404);
 }
 
 #[test]
 fn a_file_that_is_no_backup_is_explained() {
-    let panel = Panel::new("alpha", &admin_config());
-    let refused = panel.send("POST", "/api/settings/backup/upload", b"hello", true);
+    let panel = Panel::new("alpha", "");
+    let refused = panel.send("POST", "/api/settings/backup/upload", b"hello");
     assert_eq!((refused.code, &refused.body["code"]), (422, &Value::from("invalid_backup")));
     assert!(panel.get("/api/settings/backup")["candidate"].is_null());
     let left = std::fs::read_dir(panel.install.host.backup_dir()).unwrap().count();
     assert_eq!(left, 0, "the upload is removed");
-    let refused = panel.post("/api/settings/backup/restore", r#"{"id": "x"}"#, true);
+    let refused = panel.post("/api/settings/backup/restore", r#"{"id": "x"}"#);
     assert_eq!((refused.code, &refused.body["code"]), (409, &Value::from("no_candidate")));
 }
 
 #[test]
-fn without_an_administrator_token_the_restore_is_off() {
-    let panel = Panel::new("alpha", "");
-    assert_eq!(panel.get("/api/settings/system")["administrator"]["configured"], false);
-    let refused = panel.send("POST", "/api/settings/backup/upload", b"x", true);
-    assert!(refused.code == 403 && refused.body["error"].as_str().unwrap().contains("plugin_admin_token"));
-}
-
-#[test]
 fn read_only_mode_leaves_looking_and_exporting() {
-    let panel = Panel::new("alpha", &format!("{}\n  \"web_tls\": true,", admin_config()));
+    let panel = Panel::new("alpha", "\n  \"web_tls\": true,");
     write_read_only_file(panel.mode.path(), &ReadOnlyRecord { enabled: true, changed_by: "test".into(), ..Default::default() }).unwrap();
     panel.mode.invalidate();
     for path in ["/api/settings/system", "/api/settings/backup", "/api/settings/certificate"] {
         panel.get(path);
     }
-    assert_eq!(panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#, false).code, 200);
+    assert_eq!(panel.post("/api/settings/backup/export", r#"{"include_secrets": false}"#).code, 200);
     for (method, path) in [
         ("POST", "/api/settings/backup/upload"),
         ("POST", "/api/settings/backup/restore"),
@@ -244,9 +218,13 @@ fn read_only_mode_leaves_looking_and_exporting() {
         ("POST", "/api/settings/certificate/upload"),
         ("POST", "/api/settings/certificate/self-signed"),
         ("DELETE", "/api/settings/backup/saved/x"),
+        ("PUT", "/api/settings/config"),
+        ("POST", "/api/settings/config/check"),
+        ("POST", "/api/settings/restart"),
     ] {
-        assert_eq!(panel.send(method, path, b"{}", true).code, 423, "{method} {path}");
+        assert_eq!(panel.send(method, path, b"{}").code, 423, "{method} {path}");
     }
+    panel.get("/api/settings/config");
 }
 
 #[test]
@@ -256,12 +234,12 @@ fn the_certificate_is_shown_checked_and_replaced() {
     assert_eq!((&status["enabled"], &status["origin"]), (&Value::from(true), &Value::from("generated")));
     let before = status["certificate"]["sha256"].as_str().unwrap().to_string();
     assert!(status["certificate"]["self_signed"] == true && status["certificate"]["key_type"] == "ECDSA P-384", "{status}");
-    let download = panel.send("GET", "/api/settings/certificate/download", b"", false);
+    let download = panel.send("GET", "/api/settings/certificate/download", b"");
     let pem = download.raw.body_string();
     assert!(pem.starts_with("-----BEGIN CERTIFICATE-----") && !pem.contains("PRIVATE"));
     assert!(download.raw.result_header().get("Content-Disposition").ends_with(".crt\""));
 
-    let renewed = panel.post("/api/settings/certificate/self-signed", r#"{"renew": true}"#, false);
+    let renewed = panel.post("/api/settings/certificate/self-signed", r#"{"renew": true}"#);
     let after = renewed.body["certificate"]["sha256"].as_str().unwrap().to_string();
     assert!(renewed.code == 200 && after != before);
 
@@ -269,15 +247,15 @@ fn the_certificate_is_shown_checked_and_replaced() {
     let names = crate::api_tls::PanelCertificateNameSet { dns: vec!["panel.example".into()], ips: Vec::new() };
     let (cert, key) = crate::api_tls::x509::generate_self_signed("panel.example", &names, now - 3600, now + 90 * 86400).unwrap();
     let pair = |cert: &[u8], key: &[u8]| serde_json::json!({"certificate": String::from_utf8_lossy(cert), "private_key": String::from_utf8_lossy(key)}).to_string();
-    let checked = panel.post("/api/settings/certificate/check", &pair(&cert, &key), false);
+    let checked = panel.post("/api/settings/certificate/check", &pair(&cert, &key));
     assert_eq!((checked.code, &checked.body["covers_host"], &checked.body["current"]), (200, &Value::from(true), &Value::from(false)));
     assert_eq!(panel.get("/api/settings/certificate")["certificate"]["sha256"], after.as_str(), "a check changes nothing");
-    let refused = panel.post("/api/settings/certificate/upload", &pair(&cert, b"nothing"), false);
+    let refused = panel.post("/api/settings/certificate/upload", &pair(&cert, b"nothing"));
     assert_eq!((refused.code, &refused.body["code"]), (422, &Value::from("key_pem")));
-    let installed = panel.post("/api/settings/certificate/upload", &pair(&cert, &key), false);
+    let installed = panel.post("/api/settings/certificate/upload", &pair(&cert, &key));
     assert_eq!((installed.code, &installed.body["origin"]), (200, &Value::from("uploaded")));
     assert_eq!(installed.body["certificate"]["sha256"], checked.body["sha256"]);
-    let back = panel.post("/api/settings/certificate/self-signed", r#"{"renew": false}"#, false);
+    let back = panel.post("/api/settings/certificate/self-signed", r#"{"renew": false}"#);
     assert_eq!((&back.body["origin"], &back.body["certificate"]["sha256"]), (&Value::from("generated"), &Value::from(after)));
 }
 
@@ -285,7 +263,74 @@ fn the_certificate_is_shown_checked_and_replaced() {
 fn without_https_there_is_no_certificate_to_change() {
     let panel = Panel::new("alpha", "");
     assert_eq!(panel.get("/api/settings/certificate"), serde_json::json!({"enabled": false}));
-    assert_eq!(panel.send("GET", "/api/settings/certificate/download", b"", false).code, 404);
-    let refused = panel.post("/api/settings/certificate/self-signed", r#"{"renew": true}"#, false);
+    assert_eq!(panel.send("GET", "/api/settings/certificate/download", b"").code, 404);
+    let refused = panel.post("/api/settings/certificate/self-signed", r#"{"renew": true}"#);
     assert_eq!((refused.code, &refused.body["code"]), (409, &Value::from("tls_off")));
+}
+
+fn field<'a>(config: &'a Value, key: &str) -> &'a Value {
+    config["fields"].as_array().unwrap().iter().find(|field| field["key"] == key).unwrap_or_else(|| panic!("{key} in {config}"))
+}
+
+fn change(revision: &Value, changes: Value) -> String {
+    serde_json::json!({ "revision": revision, "changes": changes }).to_string()
+}
+
+#[test]
+fn config_json_is_read_checked_and_saved() {
+    // The test request comes from another host, to a panel on every address.
+    let panel = Panel::new("alpha", "\n  \"web_bind\": \"0.0.0.0\",\n  \"unknown_setting\": {\"kept\": [1, 2]},");
+    let path = panel.install.host.config_path.clone();
+    let config = panel.get("/api/settings/config");
+    let text = config.to_string();
+    assert!(!text.contains("api_key") && !text.contains(WEB_TOKEN), "no keys: {text}");
+    let port = field(&config, "web_port");
+    assert_eq!((&port["value"], &port["default"], &port["set"], &port["apply"], &port["pending"]), (&Value::from(8443), &Value::from(8080), &Value::from(true), &Value::from("restart"), &Value::from(false)));
+    assert_eq!((&field(&config, "tags")["apply"], &field(&config, "kernel_flows_map_limit")["auto"]), (&Value::from("live"), &Value::from(true)));
+    assert_eq!(field(&config, "web_ui_enabled")["locked"], true);
+    assert_eq!(field(&config, "experimental_features.bridge_xdp")["value"], false);
+    assert_eq!(config["restart"]["available"], false, "no service manager in a test");
+
+    // A check writes nothing.
+    let before = std::fs::read(&path).unwrap();
+    let checked = panel.post("/api/settings/config/check", &change(&config["revision"], serde_json::json!({"web_port": 9443})));
+    assert_eq!((checked.code, &checked.body["ok"]), (200, &Value::from(true)), "{}", checked.raw.body_string());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let saved = panel.send("PUT", "/api/settings/config", change(&config["revision"], serde_json::json!({
+        "web_port": 9443, "tags": ["edge", "lab"], "web_session_idle_minutes": 5, "plugins_resource_limits.control_pids": 80,
+    })).as_bytes());
+    assert_eq!(saved.code, 200, "{}", saved.raw.body_string());
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("\"web_port\": 9443") && written.contains(&format!("\"api_key\": \"{WEB_TOKEN}\"")), "{written}");
+    assert!(written.contains("\"unknown_setting\": {\"kept\": [1, 2]}"), "{written}");
+    assert!(written.contains("\"plugins_resource_limits\": {\"control_pids\":80}"), "{written}");
+    let config = saved.body;
+    assert_eq!(config["pending_restart"], serde_json::json!(["web_port", "plugins_resource_limits.control_pids"]), "the live ones apply at once");
+    assert_eq!((&field(&config, "web_port")["pending"], &field(&config, "tags")["pending"]), (&Value::from(true), &Value::from(false)));
+    assert_eq!(panel.get("/api/tags"), serde_json::json!(["edge", "lab"]));
+
+    // The file changed since the page read it.
+    let stale = panel.send("PUT", "/api/settings/config", change(&Value::from("0000000000000000"), serde_json::json!({"web_port": 8080})).as_bytes());
+    assert_eq!((stale.code, &stale.body["code"]), (409, &Value::from("changed")));
+    let revision = &config["revision"];
+    for (changes, code, status, key) in [
+        (serde_json::json!({"web_port": 70000}), "invalid_value", 422, "web_port"),
+        (serde_json::json!({"api_key": "x"}), "unknown_field", 400, "api_key"),
+        (serde_json::json!({"web_ui_enabled": false}), "locked", 403, "web_ui_enabled"),
+        (serde_json::json!({"kernel_nat_port_min": 40000, "kernel_nat_port_max": 30000}), "invalid_config", 422, ""),
+        (serde_json::json!({"web_auth_realms": ["system"]}), "lockout", 409, "web_auth_realms"),
+        (serde_json::json!({"web_bind": "127.0.0.1"}), "lockout", 409, "web_bind"),
+    ] {
+        let refused = panel.send("PUT", "/api/settings/config", change(revision, changes.clone()).as_bytes());
+        assert_eq!((refused.code, refused.body["code"].as_str(), refused.body["field"].as_str()), (status, Some(code), Some(key)), "{changes}: {}", refused.raw.body_string());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written, "nothing refused was written");
+    // Back to the default: the setting leaves the file.
+    let reset = panel.send("PUT", "/api/settings/config", change(revision, serde_json::json!({"tags": null})).as_bytes());
+    assert_eq!(reset.code, 200, "{}", reset.raw.body_string());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("\"tags\""));
+    assert_eq!(panel.get("/api/tags"), serde_json::json!([]));
+    let restart = panel.post("/api/settings/restart", "{}");
+    assert_eq!((restart.code, &restart.body["code"]), (409, &Value::from("no_service_manager")));
 }

@@ -74,7 +74,6 @@ mod linux {
             plugins_enabled_setting: Some(Box::new(true)),
             plugins_min_sandbox_level: "none".to_string(),
             plugins_require_signed: Some(Box::new(false)),
-            plugin_admin_token: "test-plugin-admin".to_string(),
             ..Default::default()
         };
         let catalog = load_plugin_catalog_with_control_registration(Some(&cfg));

@@ -14,7 +14,7 @@ use crate::kernel_runtime::KERNEL_ENGINE_TC;
 use crate::procmgr::{ProcessManager, WorkerInfo};
 
 fn cfg(token: &str) -> Arc<Config> {
-    Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: token.into(), ..Default::default() })
+    Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: token.into(), ..Default::default() })
 }
 
 fn serve(handler: &BoxHandler, mut req: Request) -> ResponseWriter {
@@ -311,7 +311,7 @@ fn build_api_handler_can_disable_static_web_ui_only() {
     let cfg = Arc::new(Config {
         web_bind: "127.0.0.1".into(),
         web_port: 8080,
-        web_token: "test-token".into(),
+        api_key: "test-token".into(),
         web_ui_enabled_setting: Some(Box::new(false)),
         ..Default::default()
     });
@@ -335,7 +335,7 @@ fn start_api_reports_bind_failure() {
     let db = open_test_db();
     let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = ln.local_addr().unwrap().port() as i64;
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "test-token".into(), ..Default::default() });
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, api_key: "test-token".into(), ..Default::default() });
     let host = ApiHost { base_dir: dir.0.to_string_lossy().into_owned(), config_path: "config.json".into(), ..Default::default() };
     match start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host) {
         Ok(server) => {
@@ -349,7 +349,7 @@ fn start_api_reports_bind_failure() {
 #[test]
 fn route_table_auth_and_method_order() {
     let db = open_test_db();
-    let cfg = Arc::new(Config { web_token: "tok".into(), plugin_admin_token: "admin-tok".into(), ..Default::default() });
+    let cfg = Arc::new(Config { api_key: "tok".into(), ..Default::default() });
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
     let call = |method: &str, path: &str, headers: &[(&str, &str)]| {
         let mut r = Request::new(method, path, Vec::new());
@@ -375,21 +375,17 @@ fn route_table_auth_and_method_order() {
     assert_eq!((rec.code(), rec.body_string().as_str()), (200, "[]
 "));
     assert_eq!(rec.result_header().get("Content-Type"), "application/json");
-    // Plugin admin before the method; the install gate before both.
+    // The install gate answers before the handler.
     let rec = call("POST", "/api/plugin-packages/stage", &[bearer]);
     assert_eq!(rec.code(), 403, "{}", rec.body_string());
     assert_eq!(rec.body_string(), "{\"error\":\"remote plugin installation is disabled; configure plugins_remote_install_enabled locally and restart Veer\"}\n");
-    // GET under /api/plugin-packages/ stays readable: the admin check answers.
-    let rec = call("GET", "/api/plugin-packages/stage", &[bearer]);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
-    let rec = call("POST", "/api/plugin-event-dead-letters/retry", &[bearer]);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
-    // With the admin token the handler's own method check answers.
-    let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
+    // The API key is all plugin administration takes: the handler's own
+    // method check answers.
+    let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer]);
     assert_eq!((rec.code(), rec.body_string().as_str()), (405, "method not allowed
 "));
-    let rec = call("GET", "/api/plugin-admin/status", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
-    assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}\n");
+    let rec = call("GET", "/api/plugin-admin/status", &[bearer]);
+    assert_eq!(rec.body_string(), "{\"exec_enabled\":true,\"remote_install_enabled\":false}\n");
     // /api/plugins/ subtree: auth without the JSON preset headers.
     let rec = call("GET", "/api/plugins/x/assets/a.js", &[]);
     assert_eq!((rec.code(), rec.result_header().get("Cache-Control")), (401, "no-store"));
@@ -397,24 +393,15 @@ fn route_table_auth_and_method_order() {
     assert_eq!((rec.code(), rec.body_string().as_str()), (404, "404 page not found
 "), "an unknown plugin's asset");
     assert_eq!(rec.result_header().get("Cache-Control"), "");
-    let no_admin = build_api_handler(Arc::new(Config { web_token: "tok".into(), ..Default::default() }), Some(db.db.clone()), None);
-    let mut r = Request::new("POST", "/api/plugin-event-dead-letters/discard", Vec::new());
-    r.header.set("Authorization", "Bearer tok");
-    let rec = serve(&no_admin, r);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administration API is disabled; configure plugin_admin_token\"}\n");
 }
 
-// A config that keeps only the SHA-256 of its tokens authorizes the same
-// requests; the stored hashes are not tokens.
+// A config that keeps only the SHA-256 of its API key authorizes the same
+// requests; the stored hash is not a key.
 #[test]
-fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
+fn a_hashed_api_key_authorizes_requests() {
     use crate::management_token::management_token_sha256_hex;
     let db = open_test_db();
-    let cfg = Arc::new(Config {
-        web_token_sha256: management_token_sha256_hex("tok"),
-        plugin_admin_token_sha256: management_token_sha256_hex("admin-tok"),
-        ..Default::default()
-    });
+    let cfg = Arc::new(Config { api_key_sha256: management_token_sha256_hex("tok"), ..Default::default() });
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
     let call = |path: &str, headers: &[(&str, &str)]| {
         let mut r = Request::new("GET", path, Vec::new());
@@ -425,15 +412,14 @@ fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
         serve(&handler, r)
     };
     assert_eq!(call("/api/rules", &[("Authorization", "Bearer tok")]).code(), 200);
-    assert_eq!(call("/api/rules", &[("Authorization", &format!("Bearer {}", cfg.web_token_sha256))]).code(), 401);
+    assert_eq!(call("/api/rules", &[("Authorization", &format!("Bearer {}", cfg.api_key_sha256))]).code(), 401);
     assert_eq!(call("/api/rules", &[]).code(), 401);
-    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", "admin-tok")]);
-    assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
-");
-    let hash = cfg.plugin_admin_token_sha256.clone();
-    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", &hash)]);
-    assert_eq!(rec.body_string(), "{\"authorized\":false,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
-");
+    // A config with the key under its former name, as loaded.
+    let legacy = crate::config::load_config_data(format!(r#"{{"web_token_sha256":"{}"}}"#, management_token_sha256_hex("tok")).as_bytes()).unwrap();
+    let handler = build_api_handler(Arc::new(legacy), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
+    let mut r = Request::new("POST", "/api/plugin-event-dead-letters/retry", b"{}".to_vec());
+    r.header.set("Authorization", "Bearer tok");
+    assert_ne!(serve(&handler, r).code(), 401);
 }
 
 #[test]

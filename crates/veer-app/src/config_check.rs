@@ -36,7 +36,11 @@ const EXPERIMENTAL_FEATURES: &[&str] = &[
 
 /// Settings earlier versions had. deploy.sh wrote them into every config,
 /// so the daemon does not log them; `veer config check` lists them.
-const RETIRED: &[(&str, &str)] = &[("plugins_isolation", "plugins always run in their own processes")];
+const RETIRED: &[(&str, &str)] = &[
+    ("plugins_isolation", "plugins always run in their own processes"),
+    ("plugin_admin_token", "the API key does what it did (veer token hash deletes it)"),
+    ("plugin_admin_token_sha256", "the API key does what it did (veer token hash deletes it)"),
+];
 const RETIRED_EXPERIMENTAL: &[(&str, &str)] = &[("xdp_generic", "it is a setting of its own now, outside experimental_features")];
 
 /// What [`check_config`] found.
@@ -261,7 +265,7 @@ mod tests {
             assert_eq!(findings(members), ConfigFindings::default(), "{members}");
         }
         // The example, with a token of its own, and what deploy.sh makes of it.
-        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.json")).unwrap().replace("change-me-to-a-secure-token", TOKEN);
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.json")).unwrap().replace("change-me-to-a-secure-api-key", TOKEN);
         let cfg = load_config_data(example.as_bytes()).unwrap();
         assert_eq!(check_config(example.as_bytes(), &cfg), ConfigFindings::default());
     }
@@ -283,8 +287,8 @@ mod tests {
         ] {
             assert_eq!(findings(members), ConfigFindings { warnings: vec![want.to_string()], retired: Vec::new() }, "{members}");
         }
-        let old = findings(r#""plugins_isolation": true, "experimental_features": {"xdp_generic": false}"#);
-        assert!(old.warnings.is_empty() && old.retired.len() == 2, "{old:?}");
+        let old = findings(r#""plugins_isolation": true, "experimental_features": {"xdp_generic": false}, "plugin_admin_token_sha256": "00""#);
+        assert!(old.warnings.is_empty() && old.retired.len() == 3, "{old:?}");
     }
 
     #[test]
@@ -307,7 +311,11 @@ mod tests {
             stdout,
             "warning: there is no setting \"device_tabel\"; it is ignored; did you mean device_table?\ncan be deleted: plugins_isolation no longer does anything: plugins always run in their own processes\nFILE: loads, 1 warning\n"
         );
-        assert_eq!(check("{}"), (String::new(), Err("FILE: web_token must not be empty".to_string())));
+        assert_eq!(check("{}"), (String::new(), Err("FILE: api_key must not be empty".to_string())));
+        // A config from before the API key loads; its plugin administrator
+        // token can go.
+        let (stdout, result) = check(&format!(r#"{{"web_token": "{TOKEN}", "plugin_admin_token": "{TOKEN}x"}}"#));
+        assert!(result.is_ok() && stdout.contains("can be deleted: plugin_admin_token"), "{stdout}");
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         assert!(run_config_cli(&["config".to_string(), "lint".to_string()], &mut stdout, &mut stderr).1.is_err() && !stderr.is_empty());
         assert!(!run_config_cli(&["token".to_string()], &mut stdout, &mut stderr).0);

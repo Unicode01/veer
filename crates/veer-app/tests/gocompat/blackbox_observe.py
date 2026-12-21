@@ -62,7 +62,7 @@ while time.time() - start < limit and not os.path.exists(stop):
         except Exception as err:  # noqa: BLE001
             trace.write(f"{ts} pid {pid}: {err}\n")
             continue
-        port, token = conf.get("web_port"), conf.get("web_token", "")
+        port, token = conf.get("web_port"), conf.get("api_key") or conf.get("web_token", "")
         trace.write(f"{ts} pid {pid} egress-nats {api(port, token, '/api/egress-nats')[:3000]}\n")
     links = sorted(os.listdir("/sys/class/net"))
     for link in links:

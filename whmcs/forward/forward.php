@@ -45,7 +45,7 @@ function forward_config()
                 'FriendlyName' => '默认 Veer Bearer Token',
                 'Type' => 'password',
                 'Size' => '50',
-                'Description' => '对应 Veer 配置里的 web_token；仅作为默认端点令牌，会以 Authorization: Bearer <token> 调用',
+                'Description' => '即 Veer 的 API Key（config.json 的 api_key，旧版叫 web_token）；仅作为默认端点令牌，会以 Authorization: Bearer <token> 调用',
                 'Default' => '',
             ],
             'api_server_map' => [
@@ -2127,7 +2127,7 @@ function forward_api_error_message($status, $response = '', $decoded = null)
     }
 
     if ($status === 401 || strtolower($message) === 'unauthorized') {
-        return 'Veer Bearer Token 认证失败：请确认 WHMCS 中填写的 Bearer Token 与 config.json 的 web_token 一致';
+        return 'Veer Bearer Token 认证失败：请确认 WHMCS 中填写的 Bearer Token 就是 Veer 的 API Key';
     }
     if ($status === 403) {
         return 'Veer API 拒绝访问：请检查 Token 权限或反向代理访问控制';

@@ -11,6 +11,16 @@ use crate::ip_family::normalize_kernel_nat_port_range;
 use crate::kernel_capacity::{normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, normalize_kernel_rules_map_limit};
 use crate::kernel_runtime::normalize_kernel_engine_order;
 use crate::management_token::{configured_token_digest, management_token_sha256_hex, normalize_management_token_sha256, TokenDigest};
+
+/// The API key's members, and those of its former name.
+pub const API_KEY: &str = "api_key";
+pub const API_KEY_SHA256: &str = "api_key_sha256";
+pub const LEGACY_WEB_TOKEN: &str = "web_token";
+pub const LEGACY_WEB_TOKEN_SHA256: &str = "web_token_sha256";
+/// The plugin administrator token and its hash: configs from before the API
+/// key may have them; nothing reads them.
+pub const RETIRED_PLUGIN_ADMIN_TOKEN: &str = "plugin_admin_token";
+pub const RETIRED_PLUGIN_ADMIN_TOKEN_SHA256: &str = "plugin_admin_token_sha256";
 use crate::model::Config;
 use crate::plugin_resource_limits::normalize_plugin_resource_limit_config;
 use crate::plugin_runtime::{
@@ -30,8 +40,9 @@ pub const EXPERIMENTAL_FEATURE_KERNEL_TC_LEGACY_ATTACH: &str = "kernel_tc_legacy
 /// Runs XDP plugin hooks in generic mode where native XDP is missing,
 /// ignoring their tc_fallback programs.
 pub const EXPERIMENTAL_FEATURE_XDP_PLUGIN_NO_TC_FALLBACK: &str = "xdp_plugin_no_tc_fallback";
-pub const INSECURE_DEFAULT_WEB_TOKEN: &str = "change-me-to-a-secure-token";
-pub const INSECURE_DEFAULT_PLUGIN_ADMIN_TOKEN: &str = "change-me-to-a-separate-plugin-admin-token";
+pub const INSECURE_DEFAULT_API_KEY: &str = "change-me-to-a-secure-api-key";
+/// The placeholder config.example.json had while the key was web_token.
+pub const INSECURE_LEGACY_WEB_TOKEN: &str = "change-me-to-a-secure-token";
 pub const REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS: usize = 24;
 pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_AUTO: &str = "auto";
 pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_FIXED: &str = "fixed";
@@ -69,38 +80,7 @@ pub fn load_config_data(data: &[u8]) -> Result<Config> {
         cfg.web_port = 8080;
     }
     cfg.web_bind = normalize_web_bind(&cfg.web_bind);
-    validate_configured_management_token("web_token", &cfg.web_token)?;
-    if !cfg.plugin_admin_token.is_empty() {
-        validate_configured_management_token("plugin_admin_token", &cfg.plugin_admin_token)?;
-    }
-    cfg.web_token = go_trim_space(&cfg.web_token).to_string();
-    cfg.plugin_admin_token = go_trim_space(&cfg.plugin_admin_token).to_string();
-    cfg.web_token_sha256 = normalize_management_token_sha256("web_token_sha256", &cfg.web_token_sha256)?;
-    cfg.plugin_admin_token_sha256 = normalize_management_token_sha256("plugin_admin_token_sha256", &cfg.plugin_admin_token_sha256)?;
-    if !cfg.web_token.is_empty() && !cfg.web_token_sha256.is_empty() {
-        return Err(anyhow!("set either web_token or web_token_sha256, not both"));
-    }
-    if !cfg.plugin_admin_token.is_empty() && !cfg.plugin_admin_token_sha256.is_empty() {
-        return Err(anyhow!("set either plugin_admin_token or plugin_admin_token_sha256, not both"));
-    }
-    if cfg.web_token.is_empty() && cfg.web_token_sha256.is_empty() {
-        return Err(anyhow!("web_token must not be empty"));
-    }
-    if cfg.web_token == INSECURE_DEFAULT_WEB_TOKEN {
-        return Err(anyhow!("web_token must not use the example placeholder value"));
-    }
-    if cfg.web_token_sha256 == management_token_sha256_hex(INSECURE_DEFAULT_WEB_TOKEN) {
-        return Err(anyhow!("web_token_sha256 must not be the hash of the example placeholder value"));
-    }
-    if cfg.plugin_admin_token == INSECURE_DEFAULT_PLUGIN_ADMIN_TOKEN {
-        return Err(anyhow!("plugin_admin_token must not use the example placeholder value"));
-    }
-    if cfg.plugin_admin_token_sha256 == management_token_sha256_hex(INSECURE_DEFAULT_PLUGIN_ADMIN_TOKEN) {
-        return Err(anyhow!("plugin_admin_token_sha256 must not be the hash of the example placeholder value"));
-    }
-    if cfg.plugin_admin_token_digest().is_some() && cfg.plugin_admin_token_digest() == cfg.web_token_digest() {
-        return Err(anyhow!("plugin_admin_token must differ from web_token"));
-    }
+    normalize_api_key(&mut cfg)?;
     cfg.web_tls_cert_file = go_trim_space(&cfg.web_tls_cert_file).to_string();
     cfg.web_tls_key_file = go_trim_space(&cfg.web_tls_key_file).to_string();
     if cfg.web_tls_cert_file.is_empty() != cfg.web_tls_key_file.is_empty() {
@@ -143,6 +123,47 @@ pub fn load_config_data(data: &[u8]) -> Result<Config> {
     Ok(cfg)
 }
 
+/// Checks the API key and moves it from its former names (web_token,
+/// web_token_sha256) into api_key and api_key_sha256. A config may name it
+/// both ways when both say the same key. plugin_admin_token and its hash,
+/// which configs from before the API key may still have, are not read:
+/// the API key does what they did.
+fn normalize_api_key(cfg: &mut Config) -> Result<()> {
+    validate_configured_management_token(API_KEY, &cfg.api_key)?;
+    validate_configured_management_token(LEGACY_WEB_TOKEN, &cfg.legacy_web_token)?;
+    let key = go_trim_space(&cfg.api_key).to_string();
+    let legacy = go_trim_space(&std::mem::take(&mut cfg.legacy_web_token)).to_string();
+    let hashed = normalize_management_token_sha256(API_KEY_SHA256, &cfg.api_key_sha256)?;
+    let legacy_hashed = normalize_management_token_sha256(LEGACY_WEB_TOKEN_SHA256, &std::mem::take(&mut cfg.legacy_web_token_sha256))?;
+    for placeholder in [INSECURE_DEFAULT_API_KEY, INSECURE_LEGACY_WEB_TOKEN] {
+        for (name, value) in [(API_KEY, &key), (LEGACY_WEB_TOKEN, &legacy)] {
+            if value == placeholder {
+                return Err(anyhow!("{name} must not use the example placeholder value"));
+            }
+        }
+        for (name, value) in [(API_KEY_SHA256, &hashed), (LEGACY_WEB_TOKEN_SHA256, &legacy_hashed)] {
+            if *value == management_token_sha256_hex(placeholder) {
+                return Err(anyhow!("{name} must not be the hash of the example placeholder value"));
+            }
+        }
+    }
+    let current = configured_token_digest(&key, &hashed);
+    let former = configured_token_digest(&legacy, &legacy_hashed);
+    if current.is_some() && former.is_some() && current != former {
+        return Err(anyhow!("api_key and web_token (its former name) hold different keys; keep api_key only"));
+    }
+    let (key, hashed) = if current.is_some() { (key, hashed) } else { (legacy, legacy_hashed) };
+    if !key.is_empty() && !hashed.is_empty() {
+        return Err(anyhow!("set either api_key or api_key_sha256, not both"));
+    }
+    if key.is_empty() && hashed.is_empty() {
+        return Err(anyhow!("api_key must not be empty"));
+    }
+    cfg.api_key = key;
+    cfg.api_key_sha256 = hashed;
+    Ok(())
+}
+
 pub fn validate_kernel_tcp_established_idle_timeout_seconds(value: i64) -> Result<()> {
     if !(0..=KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MAX_SECONDS).contains(&value) {
         return Err(anyhow!(
@@ -175,17 +196,12 @@ pub fn remote_management_token_warnings(cfg: Option<&Config>) -> GoSlice<String>
     if !crate::api::api_bind_exposes_remote_clients(Some(cfg)) {
         return GoSlice::nil();
     }
-    // Only a plaintext token can be measured; a hashed one was checked
-    // where it was made (deploy.sh, `veer token reset`).
-    let mut warnings = GoSlice::from_vec(Vec::with_capacity(2));
-    if !cfg.web_token.is_empty() && cfg.web_token.chars().count() < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS {
+    // Only a plaintext key can be measured; a hashed one was checked where
+    // it was made (deploy.sh, `veer token reset`).
+    let mut warnings = GoSlice::from_vec(Vec::with_capacity(1));
+    if !cfg.api_key.is_empty() && cfg.api_key.chars().count() < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS {
         warnings.push(format!(
-            "web_token contains fewer than {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} characters while web_bind exposes remote clients; accepted for compatibility, but rotating to a generated token is recommended"
-        ));
-    }
-    if !cfg.plugin_admin_token.is_empty() && cfg.plugin_admin_token.chars().count() < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS {
-        warnings.push(format!(
-            "plugin_admin_token contains fewer than {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} characters while web_bind exposes remote clients; accepted for compatibility, but rotating to a generated token is recommended"
+            "api_key contains fewer than {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} characters while web_bind exposes remote clients; accepted for compatibility, but rotating to a generated key (veer token reset) is recommended"
         ));
     }
     warnings
@@ -294,19 +310,11 @@ impl Config {
         !self.plugin_remote_install_enabled()
     }
 
-    pub fn plugin_admin_api_enabled(&self) -> bool {
-        self.plugin_admin_token_digest().is_some()
-    }
-
-    /// The SHA-256 of the web token, from web_token_sha256 or web_token.
-    pub fn web_token_digest(&self) -> Option<TokenDigest> {
-        configured_token_digest(&self.web_token, &self.web_token_sha256)
-    }
-
-    /// The SHA-256 of the plugin admin token; None when the plugin
-    /// administration API is off.
-    pub fn plugin_admin_token_digest(&self) -> Option<TokenDigest> {
-        configured_token_digest(&self.plugin_admin_token, &self.plugin_admin_token_sha256)
+    /// The SHA-256 of the API key, from api_key_sha256 or api_key (after
+    /// load_config_data; before it, from their former names too).
+    pub fn api_key_digest(&self) -> Option<TokenDigest> {
+        configured_token_digest(&self.api_key, &self.api_key_sha256)
+            .or_else(|| configured_token_digest(&self.legacy_web_token, &self.legacy_web_token_sha256))
     }
 
     /// Nil when no feature is listed; otherwise a non-nil list of the
@@ -403,52 +411,44 @@ mod tests {
     }
 
     #[test]
-    fn management_tokens_load_from_plaintext_or_sha256() {
+    fn the_api_key_loads_from_plaintext_or_sha256_and_from_its_former_name() {
         use crate::management_token::{management_token_matches, management_token_sha256_hex};
-        let web = "0123456789abcdefghijklmnopqrstuv";
-        let admin = "zyxwvutsrqponmlkjihgfedcba987654";
+        let key = "0123456789abcdefghijklmnopqrstuv";
+        let other = "zyxwvutsrqponmlkjihgfedcba987654";
         let load = |text: String| load_config_data(text.as_bytes());
 
-        let cfg = load(format!(
-            r#"{{"web_bind":"0.0.0.0","web_token_sha256":" {} ","plugin_admin_token_sha256":"{}"}}"#,
-            management_token_sha256_hex(web).to_ascii_uppercase(),
-            management_token_sha256_hex(admin)
-        ))
-        .unwrap();
-        assert_eq!(cfg.web_token_sha256, management_token_sha256_hex(web), "trimmed and lowercase");
-        assert!(management_token_matches(cfg.web_token_digest().as_ref(), web));
-        assert!(management_token_matches(cfg.plugin_admin_token_digest().as_ref(), admin));
-        assert!(cfg.plugin_admin_api_enabled());
-        // A hashed token cannot be measured: no short-token warning.
+        let cfg = load(format!(r#"{{"web_bind":"0.0.0.0","api_key_sha256":" {} "}}"#, management_token_sha256_hex(key).to_ascii_uppercase())).unwrap();
+        assert_eq!(cfg.api_key_sha256, management_token_sha256_hex(key), "trimmed and lowercase");
+        assert!(management_token_matches(cfg.api_key_digest().as_ref(), key));
+        // A hashed key cannot be measured: no short-key warning.
         assert!(remote_management_token_warnings(Some(&cfg)).is_empty());
 
-        let cfg = load(format!(r#"{{"web_token":"{web}"}}"#)).unwrap();
-        assert!(management_token_matches(cfg.web_token_digest().as_ref(), web));
-        assert!(!cfg.plugin_admin_api_enabled());
+        let cfg = load(format!(r#"{{"api_key":"{key}"}}"#)).unwrap();
+        assert!(management_token_matches(cfg.api_key_digest().as_ref(), key));
+
+        // The former names load into the new ones; a plugin administrator
+        // token is not read.
+        let cfg = load(format!(r#"{{"web_token":"{key}","plugin_admin_token":"{other}"}}"#)).unwrap();
+        assert_eq!((cfg.api_key.as_str(), cfg.legacy_web_token.as_str()), (key, ""));
+        assert!(management_token_matches(cfg.api_key_digest().as_ref(), key));
+        assert!(!management_token_matches(cfg.api_key_digest().as_ref(), other));
+        let cfg = load(format!(r#"{{"web_token_sha256":"{}","plugin_admin_token_sha256":"{}"}}"#, management_token_sha256_hex(key), management_token_sha256_hex(other))).unwrap();
+        assert_eq!((cfg.api_key_sha256.clone(), cfg.legacy_web_token_sha256.as_str()), (management_token_sha256_hex(key), ""));
+        // Both names for the same key, in either form.
+        let cfg = load(format!(r#"{{"api_key":"{key}","web_token_sha256":"{}"}}"#, management_token_sha256_hex(key))).unwrap();
+        assert_eq!((cfg.api_key.as_str(), cfg.api_key_sha256.as_str()), (key, ""));
 
         for (text, want) in [
-            (format!(r#"{{"web_token":"{web}","web_token_sha256":"{}"}}"#, management_token_sha256_hex(web)), "set either web_token or web_token_sha256"),
-            (
-                format!(r#"{{"web_token":"{web}","plugin_admin_token":"{admin}","plugin_admin_token_sha256":"{}"}}"#, management_token_sha256_hex(admin)),
-                "set either plugin_admin_token or plugin_admin_token_sha256",
-            ),
+            (format!(r#"{{"api_key":"{key}","api_key_sha256":"{}"}}"#, management_token_sha256_hex(key)), "set either api_key or api_key_sha256"),
+            (format!(r#"{{"web_token":"{key}","web_token_sha256":"{}"}}"#, management_token_sha256_hex(key)), "set either api_key or api_key_sha256"),
+            (format!(r#"{{"api_key":"{key}","web_token":"{other}"}}"#), "hold different keys"),
+            (r#"{"api_key_sha256":"sha256:abc"}"#.to_string(), "api_key_sha256 must be 64 hexadecimal digits"),
             (r#"{"web_token_sha256":"sha256:abc"}"#.to_string(), "web_token_sha256 must be 64 hexadecimal digits"),
-            (format!(r#"{{"web_token":"{web}","plugin_admin_token_sha256":"{}"}}"#, "0".repeat(63)), "plugin_admin_token_sha256 must be 64"),
-            (r#"{"web_token":"","plugin_admin_token":"x"}"#.to_string(), "web_token must not be empty"),
-            (
-                format!(r#"{{"web_token_sha256":"{}"}}"#, management_token_sha256_hex(INSECURE_DEFAULT_WEB_TOKEN)),
-                "web_token_sha256 must not be the hash of the example placeholder value",
-            ),
-            (
-                format!(r#"{{"web_token":"{web}","plugin_admin_token_sha256":"{}"}}"#, management_token_sha256_hex(INSECURE_DEFAULT_PLUGIN_ADMIN_TOKEN)),
-                "plugin_admin_token_sha256 must not be the hash of the example placeholder value",
-            ),
-            // The same token in two forms is still the same token.
-            (format!(r#"{{"web_token":"{web}","plugin_admin_token_sha256":"{}"}}"#, management_token_sha256_hex(web)), "plugin_admin_token must differ from web_token"),
-            (
-                format!(r#"{{"web_token_sha256":"{}","plugin_admin_token":"{web}"}}"#, management_token_sha256_hex(web)),
-                "plugin_admin_token must differ from web_token",
-            ),
+            (r#"{"api_key":"","plugin_admin_token":"x"}"#.to_string(), "api_key must not be empty"),
+            (r#"{"api_key":"a b"}"#.to_string(), "api_key must not contain whitespace"),
+            (format!(r#"{{"api_key":"{INSECURE_DEFAULT_API_KEY}"}}"#), "api_key must not use the example placeholder value"),
+            (format!(r#"{{"web_token":"{INSECURE_LEGACY_WEB_TOKEN}"}}"#), "web_token must not use the example placeholder value"),
+            (format!(r#"{{"api_key_sha256":"{}"}}"#, management_token_sha256_hex(INSECURE_LEGACY_WEB_TOKEN)), "api_key_sha256 must not be the hash of the example placeholder value"),
         ] {
             let err = load(text.clone()).expect_err(&text);
             assert!(err.to_string().contains(want), "{text}: {err}");

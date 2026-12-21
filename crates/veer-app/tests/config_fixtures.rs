@@ -1,7 +1,10 @@
 //! Config loading against the Go daemon: tests/fixtures/config/cases.json
 //! holds config files, results.jsonl what Go's loadConfig and the Config
 //! methods make of each (see tests/gocompat/config_fixture_test.go.txt).
-//! Every line must match byte for byte.
+//! Every line must match byte for byte. Intentional changes since (the API
+//! key in place of web_token and plugin_admin_token) are edited into
+//! results.jsonl; RIIR_CONFIG_RUST_RESULTS=<file> writes what Rust makes of
+//! every case, for review.
 
 use std::path::Path;
 
@@ -31,7 +34,6 @@ go_json_struct! {
         signed: bool => "signed",
         remote_install: bool => "remote_install",
         exec: bool => "exec",
-        admin_api: bool => "admin_api",
         enabled_experimental: GoSlice<String> => "enabled_experimental",
         listen_addr: String => "listen_addr",
         exposes_remote: bool => "exposes_remote",
@@ -77,7 +79,6 @@ fn derived(cfg: &Config) -> Derived {
         signed: cfg.plugins_require_signed_packages(),
         remote_install: cfg.plugin_remote_install_enabled(),
         exec: cfg.plugin_exec_enabled(),
-        admin_api: cfg.plugin_admin_api_enabled(),
         enabled_experimental: cfg.enabled_experimental_features(),
         listen_addr: api_listen_addr(Some(cfg)),
         exposes_remote: api_bind_exposes_remote_clients(Some(cfg)),
@@ -101,6 +102,7 @@ fn load_config_matches_go() {
     std::fs::create_dir_all(&tmp).unwrap();
     let path = tmp.join("config.json");
     let mut failures = Vec::new();
+    let mut lines = Vec::new();
     for (case, want) in cases.iter().zip(want) {
         std::fs::write(&path, &case.config).unwrap();
         let mut result = CaseResult { name: case.name.clone(), ..Default::default() };
@@ -112,11 +114,15 @@ fn load_config_matches_go() {
             Err(err) => result.error = format!("{err:#}"),
         }
         let got = json::marshal_string(&result).unwrap();
+        lines.push(format!("{got}\n"));
         if got != want {
             failures.push(format!("{}\n  go:   {want}\n  rust: {got}", case.name));
         }
     }
     std::fs::remove_dir_all(&tmp).ok();
+    if let Ok(out) = std::env::var("RIIR_CONFIG_RUST_RESULTS") {
+        std::fs::write(out, lines.concat()).unwrap();
+    }
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
 }
 

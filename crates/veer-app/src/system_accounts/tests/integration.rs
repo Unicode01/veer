@@ -94,7 +94,7 @@ fn system_account_login_linux_integration() {
     assert_eq!(root.map(|r| r.uid), Some(0), "root from the real files");
 
     let cfg = Arc::new(Config {
-        web_token: "integration-web-token-0123456789".into(),
+        api_key: "integration-web-token-0123456789".into(),
         web_auth_realms_setting: vec!["system".to_string(), "token".to_string()].into_iter().collect(),
         ..Default::default()
     });

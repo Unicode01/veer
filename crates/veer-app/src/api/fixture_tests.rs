@@ -73,13 +73,11 @@ const RESULTS: &str = include_str!("../../tests/fixtures/api/results.jsonl");
 const PLUGINS: &str = include_str!("../../tests/fixtures/api/plugins.json");
 
 const TOKEN: &str = "corpus-web-token-0123456789";
-const ADMIN: &str = "corpus-admin-token-0123456789";
 
 fn profile_config(name: &str) -> Config {
     let mut cfg = Config {
-        web_token: TOKEN.into(),
+        api_key: TOKEN.into(),
         web_auth_realms_setting: vec!["system".to_string(), "token".to_string()].into_iter().collect(),
-        plugin_admin_token: ADMIN.into(),
         ..Default::default()
     };
     match name {
@@ -87,7 +85,6 @@ fn profile_config(name: &str) -> Config {
         "gate_open" => cfg.plugins_remote_install_enabled = true,
         "noui" => {
             cfg.web_ui_enabled_setting = Some(Box::new(false));
-            cfg.plugin_admin_token = String::new();
         }
         "tokenonly" => cfg.web_auth_realms_setting = Default::default(),
         "tls" => cfg.web_tls_setting = Some(Box::new(true)),
@@ -196,7 +193,7 @@ fn ticket(p: &Profile, realm: &str, iat: i64, seen: i64) -> String {
 }
 
 fn expand(p: &Profile, text: &str, saved: &BTreeMap<String, Saved>) -> String {
-    let mut text = text.replace("{{addr}}", &p.addr.to_string()).replace("{{token}}", TOKEN).replace("{{admin}}", ADMIN);
+    let mut text = text.replace("{{addr}}", &p.addr.to_string()).replace("{{token}}", TOKEN);
     for (name, session) in saved {
         text = text.replace(&format!("{{{{cookie:{name}}}}}"), &session.cookie).replace(&format!("{{{{csrf:{name}}}}}"), &session.csrf);
     }

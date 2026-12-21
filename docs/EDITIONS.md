@@ -105,8 +105,7 @@ Linked plugins take the same way as installed ones: the same manifests, permissi
 {
   "web_bind": "127.0.0.1",
   "web_port": 8080,
-  "web_token": "replace with a long random string",
-  "plugin_admin_token": "replace with another long random string"
+  "api_key": "replace with a long random string"
 }
 ```
 

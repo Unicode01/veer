@@ -715,6 +715,9 @@ pub struct ProcessManager {
     /// Go `panelRelay` (an `atomic.Value` holding a string); see
     /// notePanelRelayForward.
     pub panel_relay: Mutex<String>,
+    /// The settings that apply while the daemon runs (host_config.rs),
+    /// set when the API starts.
+    pub live_config: OnceLock<Arc<crate::host_config::LiveConfig>>,
     /// Set by changes that can move the managed network fingerprint.
     pub managed_runtime_drift_dirty: AtomicBool,
     /// True while the netlink monitor holds both its link and address
@@ -775,6 +778,7 @@ impl ProcessManager {
             plugin_package_mu: Mutex::new(()),
             plugin_catalog_update: Mutex::new(PluginCatalogUpdateState::default()),
             panel_relay: Mutex::new(String::new()),
+            live_config: OnceLock::new(),
             managed_runtime_drift_dirty: AtomicBool::new(false),
             netlink_inventory_watched: AtomicBool::new(false),
             listener: Mutex::new(None),

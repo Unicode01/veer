@@ -1,9 +1,8 @@
 //! `/api/settings/...` (not in Go): the panel's Settings page. Version and
-//! maintenance facts, the panel's certificate, and full backups
-//! (host_settings.rs). Whoever may use the API may look, change the
-//! certificate and export a backup without keys; what moves keys or
-//! replaces the state takes the plugin administrator token as well.
-//! Read-only mode refuses everything here but the GETs and an export.
+//! maintenance facts, config.json (settings/config.rs), the panel's
+//! certificate, and full backups (host_settings.rs). Whoever may use the API (a session or the API key)
+//! may do all of it. Read-only mode refuses everything here but the GETs
+//! and an export.
 
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::time::GoTime;
 
 use super::support::write_error;
-use super::{authorized_plugin_admin_request, method_not_allowed, require_plugin_admin_request, write_json, ApiDeps};
+use super::{method_not_allowed, write_json, ApiDeps};
 use crate::api_request::decode_json_request_body;
 use crate::api_tls::manage::{
     certificate_chain_pem, certificate_origin, certificate_warnings, check_certificate, CertificateRefusal, CertificateStore, PANEL_PEM_MAX_BYTES,
@@ -21,6 +20,7 @@ use crate::api_tls::manage::{
 use crate::api_tls::{panel_certificate_fingerprint, KeyPair};
 use crate::gohttp::{not_found, Request, ResponseWriter};
 use crate::host_backup::ensure_free_space;
+use crate::host_config::ChangeRefusal;
 use crate::host_settings::{object, refusal, Download, HostSettings, SettingsRefusal, UPLOAD_MAX_BYTES};
 use crate::plugin_state_backup::paths;
 
@@ -61,8 +61,17 @@ veer_gocompat::go_json_struct! {
 }
 
 /// An error of the settings as its status, with a `code` the panel
-/// explains.
+/// explains (and the setting of config.json it is about).
 fn write_failure(w: &mut ResponseWriter, err: &anyhow::Error) {
+    if let Some(refused) = err.downcast_ref::<ChangeRefusal>() {
+        let entries = vec![
+            ("error", GoValue::from(refused.to_string().as_str())),
+            ("code", GoValue::from(refused.code)),
+            ("field", GoValue::from(refused.field.as_str())),
+            ("reason", GoValue::from(refused.message.as_str())),
+        ];
+        return write_json(w, refused.status, &object(entries));
+    }
     let (status, code) = match (err.downcast_ref::<SettingsRefusal>(), err.downcast_ref::<CertificateRefusal>()) {
         (Some(refusal), _) => (refusal.status, refusal.code),
         (_, Some(refusal)) => (422, refusal.code),
@@ -88,26 +97,29 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
     };
     let path = r.url.path.clone();
     let parts: Vec<&str> = path.strip_prefix(SETTINGS_PREFIX).unwrap_or_default().split('/').collect();
+    if config::route(w, r, d, &settings, &parts) {
+        return;
+    }
     match (parts.as_slice(), r.method.as_str()) {
-        (["system"], "GET") => write_json(w, 200, &system_value(&settings, d, r)),
+        (["system"], "GET") => write_json(w, 200, &system_value(&settings)),
         (["certificate"], "GET") => write_json(w, 200, &certificate_value(&settings, d)),
         (["certificate", "download"], "GET") => download_certificate(w, &settings),
         (["certificate", "check"], "POST") => check_uploaded_certificate(w, r, &settings),
         (["certificate", "upload"], "POST") => install_certificate(w, r, &settings, d),
         (["certificate", "self-signed"], "POST") => use_self_signed(w, r, &settings, d),
         (["backup"], "GET") => reply(w, settings.backup_status()),
-        (["backup", "export"], "POST") => export(w, r, &settings, d),
+        (["backup", "export"], "POST") => export(w, r, &settings),
         (["backup", "download", id], "GET" | "HEAD") => send_download(w, &settings, id),
-        (["backup", "upload"], "POST") => admin(w, r, d, |w, r| upload(w, r, &settings)),
+        (["backup", "upload"], "POST") => upload(w, r, &settings),
         (["backup", "upload"], "DELETE") => reply(w, settings.discard_candidate().and_then(|()| settings.backup_status())),
-        (["backup", "restore"], "POST") => admin(w, r, d, |w, r| restore(w, r, &settings)),
-        (["backup", "restore"], "DELETE") => admin(w, r, d, |w, _| reply(w, settings.cancel_restore().and_then(|()| settings.backup_status()))),
-        (["backup", "saved", name, "download"], "POST") => admin(w, r, d, |w, _| reply(w, settings.download_saved(name).map(|download| download_value(&download)))),
+        (["backup", "restore"], "POST") => restore(w, r, &settings),
+        (["backup", "restore"], "DELETE") => reply(w, settings.cancel_restore().and_then(|()| settings.backup_status())),
+        (["backup", "saved", name, "download"], "POST") => reply(w, settings.download_saved(name).map(|download| download_value(&download))),
         (["backup", "saved", name, "open"], "POST") => {
             r.body.allow_slow();
-            admin(w, r, d, |w, _| reply(w, settings.open_saved(name).and_then(|()| settings.backup_status())))
+            reply(w, settings.open_saved(name).and_then(|()| settings.backup_status()))
         }
-        (["backup", "saved", name], "DELETE") => admin(w, r, d, |w, _| reply(w, settings.delete_saved(name).and_then(|()| settings.backup_status()))),
+        (["backup", "saved", name], "DELETE") => reply(w, settings.delete_saved(name).and_then(|()| settings.backup_status())),
         (parts, _) if known(parts) => method_not_allowed(w),
         _ => not_found(w, r),
     }
@@ -115,7 +127,8 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
 
 /// Whether a path exists, for 405 instead of 404.
 fn known(parts: &[&str]) -> bool {
-    matches!(
+    config::known(parts)
+        || matches!(
         parts,
         ["system"]
             | ["certificate"]
@@ -128,12 +141,6 @@ fn known(parts: &[&str]) -> bool {
     )
 }
 
-fn admin(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps, then: impl FnOnce(&mut ResponseWriter, &mut Request)) {
-    if require_plugin_admin_request(w, r, Some(&d.cfg)) {
-        then(w, r);
-    }
-}
-
 fn reply(w: &mut ResponseWriter, result: anyhow::Result<GoValue>) {
     match result {
         Ok(value) => write_json(w, 200, &value),
@@ -143,7 +150,7 @@ fn reply(w: &mut ResponseWriter, result: anyhow::Result<GoValue>) {
 
 // ---- version and maintenance ----
 
-fn system_value(settings: &HostSettings, d: &ApiDeps, r: &Request) -> GoValue {
+fn system_value(settings: &HostSettings) -> GoValue {
     let build = crate::cli_main::veer_build_info(&settings.stamp);
     let host = crate::host_summary::current_host_summary();
     let mut helper = GoValue::Nil;
@@ -179,13 +186,6 @@ fn system_value(settings: &HostSettings, d: &ApiDeps, r: &Request) -> GoValue {
         ("install_dir", GoValue::from(settings.paths.base_dir.as_str())),
         ("service_manager", GoValue::from(crate::daemon_restart::service_manager().unwrap_or_default())),
         ("started_at", GoValue::from(settings.started_at.utc().format_rfc3339().as_str())),
-        (
-            "administrator",
-            object(vec![
-                ("configured", GoValue::Bool(d.cfg.plugin_admin_api_enabled())),
-                ("authorized", GoValue::Bool(authorized_plugin_admin_request(Some(&d.cfg), Some(r)))),
-            ]),
-        ),
     ])
 }
 
@@ -265,7 +265,7 @@ fn check_uploaded_certificate(w: &mut ResponseWriter, r: &mut Request, settings:
 fn install_certificate(w: &mut ResponseWriter, r: &mut Request, settings: &HostSettings, d: &ApiDeps) {
     let Some(request) = read_certificate(w, r) else { return };
     let installed = panel_or_refuse(settings).and_then(|panel| {
-        let _changing = settings.certificate.lock();
+        let _changing = settings.config_file.lock();
         let store = CertificateStore { base_dir: &settings.paths.base_dir, config_path: &settings.paths.config_path };
         store.install(panel, request.certificate.as_bytes(), request.private_key.as_bytes())
     });
@@ -275,7 +275,7 @@ fn install_certificate(w: &mut ResponseWriter, r: &mut Request, settings: &HostS
 fn use_self_signed(w: &mut ResponseWriter, r: &mut Request, settings: &HostSettings, d: &ApiDeps) {
     let Some(request) = read_body::<SelfSignedRequest>(w, r, 1 << 10) else { return };
     let used = panel_or_refuse(settings).and_then(|panel| {
-        let _changing = settings.certificate.lock();
+        let _changing = settings.config_file.lock();
         let store = CertificateStore { base_dir: &settings.paths.base_dir, config_path: &settings.paths.config_path };
         store.use_self_signed(panel, &d.cfg, request.renew)
     });
@@ -295,11 +295,8 @@ fn download_value(download: &Download) -> GoValue {
     ])
 }
 
-fn export(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>, d: &ApiDeps) {
+fn export(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>) {
     let Some(request) = read_body::<BackupExportRequest>(w, r, 1 << 10) else { return };
-    if request.include_secrets && !require_plugin_admin_request(w, r, Some(&d.cfg)) {
-        return;
-    }
     r.body.allow_slow();
     reply(w, settings.export(request.include_secrets).map(|download| download_value(&download)));
 }
@@ -358,6 +355,8 @@ fn restore(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>
     });
     reply(w, started);
 }
+
+mod config;
 
 #[cfg(test)]
 mod tests;

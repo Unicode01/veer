@@ -12,7 +12,7 @@ On a Linux host running systemd or OpenRC, open a root shell and run:
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)
 ```
 
-The panel is at `http://127.0.0.1:8080` by default. Sign in with the host's root account (or a member of the sudo or wheel group), or with the access token: a new installation shows the token once in the terminal at the end of the deployment and `config.json` keeps only its SHA-256. If you lose it, `veer token reset --web` makes a new one; see [Web sign-in](docs/README.md#web-sign-in). The script downloads the prebuilt package of the latest release, checks its SHA-256 and installs or updates Veer; without a release, or when `VEER_REF` is set, it builds from source. Plugins are not installed by default. For Alpine, restricted access to GitHub and manual deployment, see the [user guide](docs/README.md#one-command-deployment).
+The panel is at `http://127.0.0.1:8080` by default. Sign in with the host's root account (or a member of the sudo or wheel group), or with the API Key: a new installation shows the key once in the terminal at the end of the deployment and `config.json` keeps only its SHA-256. If you lose it, `veer token reset` makes a new one; see [Web sign-in](docs/README.md#web-sign-in). The script downloads the prebuilt package of the latest release, checks its SHA-256 and installs or updates Veer; without a release, or when `VEER_REF` is set, it builds from source. Plugins are not installed by default. For Alpine, restricted access to GitHub and manual deployment, see the [user guide](docs/README.md#one-command-deployment).
 
 ## Documentation
 

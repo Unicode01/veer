@@ -4211,7 +4211,8 @@ test('token sign-in warns about plain HTTP and says why system accounts are unav
   if (page.viewportSize().width < 860) await page.locator('#sidebarToggle').click();
   const tokenName = await page.evaluate(() => window.VeerApp.t('auth.realm.token'));
   await expect(page.locator('#sessionIdentityName')).toHaveText(tokenName);
-  await expect(page.locator('#sessionIdentityRealm')).toHaveText('web_token');
+  const keySession = await page.evaluate(() => window.VeerApp.t('auth.realm.keySession'));
+  await expect(page.locator('#sessionIdentityRealm')).toHaveText(keySession);
 });
 
 test('with only token sign-in turned on the form shows no method switch', async ({ page }, testInfo) => {

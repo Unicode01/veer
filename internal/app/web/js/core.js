@@ -402,40 +402,6 @@
     );
   };
 
-	app.getPluginAdminToken = function getPluginAdminToken() {
-		try {
-			return sessionStorage.getItem('veer_plugin_admin_token') || '';
-		} catch (_) {
-			return '';
-		}
-	};
-	app.setPluginAdminToken = function setPluginAdminToken(token) {
-		try {
-			const value = String(token || '').trim();
-			if (value) sessionStorage.setItem('veer_plugin_admin_token', value);
-			else sessionStorage.removeItem('veer_plugin_admin_token');
-		} catch (_) {}
-	};
-	app.clearPluginAdminToken = function clearPluginAdminToken() {
-		app.setPluginAdminToken('');
-	};
-	app.pluginAdminAPICall = async function pluginAdminAPICall(method, path, body) {
-		const headers = { 'Content-Type': 'application/json' };
-		const adminToken = app.getPluginAdminToken();
-		if (adminToken) headers['X-Veer-Plugin-Admin'] = adminToken;
-		const opts = { method, headers };
-		if (body !== undefined && body !== null) opts.body = JSON.stringify(body);
-		const resp = await app.authFetch(path, opts);
-		const payload = await resp.json().catch(() => ({ error: resp.statusText }));
-		if (!resp.ok) {
-			const error = new Error(payload.error || resp.statusText);
-			error.payload = payload;
-			error.status = resp.status;
-			throw error;
-		}
-		return payload;
-	};
-
   // apiCall sends a JSON request with the session (see auth.js). GET requests
   // made by the auto refresh are marked as background polls, which do not
   // keep an idle session alive.

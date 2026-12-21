@@ -22,11 +22,11 @@
 #                 (新安装默认 true；已有安装不指定时保持原状，未设置过的写为 false)
 #   WEB_AUTH_REALMS 网页登录方式，逗号分隔的 system（系统账户）/token（访问令牌），对应 web_auth_realms
 #                 (新安装默认 system,token；已有安装不指定时保持原状，未设置过的写为 token)
-#   WEB_TOKEN     Bearer Token，对应 config.json 的 web_token (默认随机生成；新远程配置至少 24 个字符)
-#   PLUGIN_ADMIN_TOKEN 插件高权限 Token，对应 plugin_admin_token (首次安装默认独立随机生成；新远程配置至少 24 个字符)
-#                 新安装的 config.json 只保存令牌的 SHA-256 (web_token_sha256 / plugin_admin_token_sha256)，
-#                 令牌只在首次安装时于终端显示一次；已有安装保持原有形式，可用 veer token hash 转换，
-#                 忘记令牌时用 veer token reset --web / --plugin-admin 重新生成
+#   API_KEY       API Key：网页按密钥登录、Bearer 请求和插件管理都用它，对应 config.json 的 api_key
+#                 (默认随机生成；新远程配置至少 24 个字符；旧名 WEB_TOKEN 仍然有效)
+#                 新安装的 config.json 只保存它的 SHA-256 (api_key_sha256)，密钥只在首次安装时于终端显示一次；
+#                 已有安装保持原有形式 (旧名 web_token 改写为 api_key)，可用 veer token hash 转换，
+#                 忘记时用 veer token reset 重新生成。旧版的 plugin_admin_token 不再使用，部署时会删除
 #   VEER_SERVICE_MANAGER 服务管理器，auto/systemd/openrc，默认 auto
 #   VEER_LINK_CLI 设为 0 时不把 veer 命令链接进 PATH (默认 1，链接到 /usr/local/bin/veer)
 #
@@ -104,10 +104,17 @@ WEB_AUTH_REALMS_EXPLICIT=0
 [[ ${WEB_AUTH_REALMS+x} ]] && WEB_AUTH_REALMS_EXPLICIT=1
 WEB_PORT_EXPLICIT=0
 [[ ${WEB_PORT+x} ]] && WEB_PORT_EXPLICIT=1
-WEB_TOKEN_EXPLICIT=0
-[[ ${WEB_TOKEN+x} ]] && WEB_TOKEN_EXPLICIT=1
-PLUGIN_ADMIN_TOKEN_EXPLICIT=0
-[[ ${PLUGIN_ADMIN_TOKEN+x} ]] && PLUGIN_ADMIN_TOKEN_EXPLICIT=1
+API_KEY_EXPLICIT=0
+if [[ ${API_KEY+x} ]]; then
+    API_KEY_EXPLICIT=1
+elif [[ ${WEB_TOKEN+x} ]]; then
+    # The former name of API_KEY.
+    API_KEY="${WEB_TOKEN}"
+    API_KEY_EXPLICIT=1
+fi
+PLUGIN_ADMIN_TOKEN_GIVEN=0
+[[ ${PLUGIN_ADMIN_TOKEN+x} ]] && PLUGIN_ADMIN_TOKEN_GIVEN=1
+unset WEB_TOKEN PLUGIN_ADMIN_TOKEN
 INSTALL_DIR_EXPLICIT=0
 [[ ${INSTALL_DIR+x} ]] && INSTALL_DIR_EXPLICIT=1
 
@@ -128,8 +135,7 @@ WEB_BIND="${WEB_BIND:-127.0.0.1}"
 WEB_UI_ENABLED="${WEB_UI_ENABLED:-true}"
 WEB_TLS="${WEB_TLS:-true}"
 WEB_AUTH_REALMS="${WEB_AUTH_REALMS:-system,token}"
-WEB_TOKEN="${WEB_TOKEN:-$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 32)}"
-PLUGIN_ADMIN_TOKEN="${PLUGIN_ADMIN_TOKEN:-$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 32)}"
+API_KEY="${API_KEY:-$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 32)}"
 REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS=24
 BPF_STATE_DIR="${VEER_BPF_STATE_DIR:-${FORWARD_BPF_STATE_DIR:-/sys/fs/bpf/forward}}"
 RUNTIME_STATE_DIR="${VEER_RUNTIME_STATE_DIR:-${FORWARD_RUNTIME_STATE_DIR:-${INSTALL_DIR}/.kernel-state}}"
@@ -172,8 +178,7 @@ PREVIOUS_SERVICE_RUNNING=false
 ORIGINAL_BINARY_NAME=""
 CONFIG_BACKED_UP=false
 CONFIG_CREATED=false
-WEB_TOKEN_HASHED=false
-PLUGIN_ADMIN_TOKEN_HASHED=false
+API_KEY_HASHED=false
 BINARY_BACKED_UP=false
 SERVICE_BACKED_UP=false
 PLUGIN_BUNDLE_APPLIED=false
@@ -1357,22 +1362,19 @@ sync_config_file() {
     FORWARD_DEPLOY_DEFAULT_WEB_BIND="${missing_bind_default}" \
     FORWARD_DEPLOY_DEFAULT_WEB_UI_ENABLED="true" \
     FORWARD_DEPLOY_DEFAULT_WEB_PORT="${WEB_PORT}" \
-    FORWARD_DEPLOY_DEFAULT_WEB_TOKEN="${WEB_TOKEN}" \
-    FORWARD_DEPLOY_DEFAULT_PLUGIN_ADMIN_TOKEN="${PLUGIN_ADMIN_TOKEN}" \
+    FORWARD_DEPLOY_DEFAULT_API_KEY="${API_KEY}" \
     FORWARD_DEPLOY_EXPLICIT_WEB_BIND="${WEB_BIND_EXPLICIT}" \
     FORWARD_DEPLOY_EXPLICIT_WEB_UI_ENABLED="${WEB_UI_ENABLED_EXPLICIT}" \
     FORWARD_DEPLOY_EXPLICIT_WEB_TLS="${WEB_TLS_EXPLICIT}" \
     FORWARD_DEPLOY_EXPLICIT_WEB_AUTH_REALMS="${WEB_AUTH_REALMS_EXPLICIT}" \
     FORWARD_DEPLOY_EXPLICIT_WEB_PORT="${WEB_PORT_EXPLICIT}" \
-    FORWARD_DEPLOY_EXPLICIT_WEB_TOKEN="${WEB_TOKEN_EXPLICIT}" \
-    FORWARD_DEPLOY_EXPLICIT_PLUGIN_ADMIN_TOKEN="${PLUGIN_ADMIN_TOKEN_EXPLICIT}" \
+    FORWARD_DEPLOY_EXPLICIT_API_KEY="${API_KEY_EXPLICIT}" \
     FORWARD_DEPLOY_WEB_BIND="${WEB_BIND}" \
     FORWARD_DEPLOY_WEB_UI_ENABLED="${WEB_UI_ENABLED}" \
     FORWARD_DEPLOY_WEB_TLS="${WEB_TLS}" \
     FORWARD_DEPLOY_WEB_AUTH_REALMS="${WEB_AUTH_REALMS}" \
     FORWARD_DEPLOY_WEB_PORT="${WEB_PORT}" \
-    FORWARD_DEPLOY_WEB_TOKEN="${WEB_TOKEN}" \
-    FORWARD_DEPLOY_PLUGIN_ADMIN_TOKEN="${PLUGIN_ADMIN_TOKEN}" \
+    FORWARD_DEPLOY_API_KEY="${API_KEY}" \
     python3 - "$config_path" <<'PY'
 from collections import OrderedDict
 import hashlib
@@ -1382,10 +1384,15 @@ import os
 import sys
 import unicodedata
 
-PLACEHOLDER_WEB_TOKEN = "change-me-to-a-secure-token"
-PLACEHOLDER_PLUGIN_ADMIN_TOKEN = "change-me-to-a-separate-plugin-admin-token"
+# The placeholder of config.example.json, and the one it had while the key
+# was called web_token.
+PLACEHOLDERS = ("change-me-to-a-secure-api-key", "change-me-to-a-secure-token")
 REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS = 24
-TOKEN_FIELDS = (("web_token", "web_token_sha256"), ("plugin_admin_token", "plugin_admin_token_sha256"))
+# The API key's members, and the former names configs from before it have.
+API_KEY_FIELDS = ("api_key", "api_key_sha256")
+LEGACY_KEY_NAMES = (("web_token", "api_key"), ("web_token_sha256", "api_key_sha256"))
+# The plugin administrator token: the API key does what it did.
+RETIRED_TOKEN_FIELDS = ("plugin_admin_token", "plugin_admin_token_sha256")
 
 config_path = sys.argv[1]
 config_exists = os.path.exists(config_path)
@@ -1409,6 +1416,32 @@ template_path = os.environ.get("FORWARD_DEPLOY_CONFIG_TEMPLATE_PATH", "")
 template_defaults = OrderedDict()
 if template_path and os.path.exists(template_path):
     template_defaults = load_json_object(template_path, template_path)
+for retired in RETIRED_TOKEN_FIELDS + tuple(old for old, _ in LEGACY_KEY_NAMES):
+    template_defaults.pop(retired, None)
+
+
+def key_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def present(value) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+# An existing config may name the key web_token / web_token_sha256: it
+# continues as api_key / api_key_sha256. Both names may say the same key.
+for old, new in LEGACY_KEY_NAMES:
+    if old not in current:
+        continue
+    old_value = current.pop(old)
+    if present(current.get(new)) and present(old_value) and current[new].strip().lower() != old_value.strip().lower():
+        raise SystemExit(f"config.json 中的 {new} 和它的旧名 {old} 是两个不同的密钥，请只保留 {new}")
+    if not present(current.get(new)):
+        current[new] = old_value
+if present(current.get("api_key")) and present(current.get("api_key_sha256")):
+    if key_hash(current["api_key"].strip()) != current["api_key_sha256"].strip().lower():
+        raise SystemExit("config.json 同时设置了 api_key 和 api_key_sha256（或它们的旧名 web_token、web_token_sha256），请删掉其中一个")
+    del current["api_key_sha256"]
 
 
 def env_bool(name: str) -> bool:
@@ -1481,12 +1514,10 @@ def choose_value(key: str, default_value):
         value = get_current_bool(key)
     elif key == "web_port":
         value = get_current_port(key)
-    elif key == "web_token":
+    elif key == "api_key":
         value = get_current_string(key)
-        if value is not None and value == "":
-            raise SystemExit("config.json 中的 web_token 不能为空")
-    elif key == "plugin_admin_token":
-        value = get_current_string(key)
+        if value is not None and value == "" and not present(current.get("api_key_sha256")):
+            raise SystemExit("config.json 中的 api_key 不能为空")
     else:
         value = current.get(key)
         if value is None:
@@ -1502,8 +1533,7 @@ explicit_keys = {
     "web_tls": os.environ.get("FORWARD_DEPLOY_EXPLICIT_WEB_TLS", "0") == "1",
     "web_auth_realms": os.environ.get("FORWARD_DEPLOY_EXPLICIT_WEB_AUTH_REALMS", "0") == "1",
     "web_port": os.environ["FORWARD_DEPLOY_EXPLICIT_WEB_PORT"] == "1",
-    "web_token": os.environ["FORWARD_DEPLOY_EXPLICIT_WEB_TOKEN"] == "1",
-    "plugin_admin_token": os.environ["FORWARD_DEPLOY_EXPLICIT_PLUGIN_ADMIN_TOKEN"] == "1",
+    "api_key": os.environ["FORWARD_DEPLOY_EXPLICIT_API_KEY"] == "1",
 }
 
 explicit_values = {
@@ -1512,8 +1542,7 @@ explicit_values = {
     "web_tls": os.environ.get("FORWARD_DEPLOY_WEB_TLS", "true") == "true",
     "web_auth_realms": parse_web_auth_realms(os.environ.get("FORWARD_DEPLOY_WEB_AUTH_REALMS", "system,token"), "WEB_AUTH_REALMS", from_env=True),
     "web_port": env_int("FORWARD_DEPLOY_WEB_PORT"),
-    "web_token": os.environ["FORWARD_DEPLOY_WEB_TOKEN"],
-    "plugin_admin_token": os.environ["FORWARD_DEPLOY_PLUGIN_ADMIN_TOKEN"],
+    "api_key": os.environ["FORWARD_DEPLOY_API_KEY"],
 }
 
 hardcoded_defaults = OrderedDict([
@@ -1523,8 +1552,7 @@ hardcoded_defaults = OrderedDict([
     ("web_tls_cert_file", ""),
     ("web_tls_key_file", ""),
     ("web_port", env_int("FORWARD_DEPLOY_DEFAULT_WEB_PORT")),
-    ("web_token", os.environ["FORWARD_DEPLOY_DEFAULT_WEB_TOKEN"]),
-    ("plugin_admin_token", os.environ["FORWARD_DEPLOY_DEFAULT_PLUGIN_ADMIN_TOKEN"]),
+    ("api_key", os.environ["FORWARD_DEPLOY_DEFAULT_API_KEY"]),
     ("web_auth_realms", ["system", "token"]),
     ("web_session_idle_minutes", 30),
     ("web_session_max_hours", 12),
@@ -1610,8 +1638,7 @@ defaults["web_tls"] = not config_exists
 # only and keeps exactly that.
 defaults["web_auth_realms"] = ["system", "token"] if not config_exists else ["token"]
 defaults["web_port"] = env_int("FORWARD_DEPLOY_DEFAULT_WEB_PORT")
-defaults["web_token"] = os.environ["FORWARD_DEPLOY_DEFAULT_WEB_TOKEN"]
-defaults["plugin_admin_token"] = os.environ["FORWARD_DEPLOY_DEFAULT_PLUGIN_ADMIN_TOKEN"]
+defaults["api_key"] = os.environ["FORWARD_DEPLOY_DEFAULT_API_KEY"]
 
 result = OrderedDict()
 for key, default_value in defaults.items():
@@ -1635,10 +1662,6 @@ if isinstance(experimental_features, dict):
 result["web_auth_realms"] = parse_web_auth_realms(result["web_auth_realms"], "config.json 中的 web_auth_realms")
 
 
-def token_sha256(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def current_token_sha256(key: str):
     value = get_current_string(key)
     if value is None or value.strip() == "":
@@ -1649,50 +1672,30 @@ def current_token_sha256(key: str):
     return value
 
 
-# A new install keeps only the SHA-256 of each token (web_token_sha256,
-# plugin_admin_token_sha256). An existing config keeps the form it has:
-# plaintext until `veer token hash` converts it. A hash already stored
-# stays unless WEB_TOKEN=/PLUGIN_ADMIN_TOKEN= replaces the token.
-hashed_tokens = set()
-kept_token_hashes = {}
-for plain_key, hashed_key in TOKEN_FIELDS:
-    stored_hash = current_token_sha256(hashed_key) if config_exists else None
-    if stored_hash is not None:
-        if (get_current_string(plain_key) or "").strip() != "":
-            raise SystemExit(f"config.json 同时设置了 {plain_key} 和 {hashed_key}，请删掉其中一个")
-        hashed_tokens.add(plain_key)
-        if not explicit_keys[plain_key]:
-            kept_token_hashes[plain_key] = stored_hash
-    elif not config_exists:
-        hashed_tokens.add(plain_key)
+# A new install keeps only the SHA-256 of the API key (api_key_sha256). An
+# existing config keeps the form it has: plaintext until `veer token hash`
+# converts it. A hash already stored stays unless API_KEY= replaces the key.
+key_hashed = not config_exists
+kept_key_hash = None
+stored_hash = current_token_sha256("api_key_sha256") if config_exists else None
+if stored_hash is not None:
+    key_hashed = True
+    if not explicit_keys["api_key"]:
+        kept_key_hash = stored_hash
+        result["api_key"] = ""
 
-web_token_kept = "web_token" in kept_token_hashes
-plugin_admin_token_kept = "plugin_admin_token" in kept_token_hashes
-if not web_token_kept:
-    if result["web_token"] == "":
-        raise SystemExit("web_token 不能为空")
-    if result["web_token"] == PLACEHOLDER_WEB_TOKEN:
-        if config_exists and not explicit_keys["web_token"]:
+if kept_key_hash is None:
+    if result["api_key"] == "":
+        raise SystemExit("api_key 不能为空")
+    if result["api_key"] in PLACEHOLDERS:
+        if config_exists and not explicit_keys["api_key"]:
             raise SystemExit(
-                "现有 config.json 仍使用示例占位 web_token，请先修改 config.json，"
-                "或在部署时通过 WEB_TOKEN=... 覆盖"
+                "现有 config.json 仍使用示例占位的 API Key，请先修改 config.json，"
+                "或在部署时通过 API_KEY=... 覆盖"
             )
-        raise SystemExit("web_token 不能使用示例占位值 change-me-to-a-secure-token")
-elif kept_token_hashes["web_token"] == token_sha256(PLACEHOLDER_WEB_TOKEN):
-    raise SystemExit("config.json 中的 web_token_sha256 是示例占位值的哈希，请通过 WEB_TOKEN=... 覆盖")
-if plugin_admin_token_kept and kept_token_hashes["plugin_admin_token"] == token_sha256(PLACEHOLDER_PLUGIN_ADMIN_TOKEN):
-    raise SystemExit("config.json 中的 plugin_admin_token_sha256 是示例占位值的哈希，请通过 PLUGIN_ADMIN_TOKEN=... 覆盖")
-
-
-def configured_token_digest(key: str):
-    if key in kept_token_hashes:
-        return kept_token_hashes[key]
-    value = result.get(key, "")
-    return token_sha256(value) if value else None
-
-
-if configured_token_digest("plugin_admin_token") == configured_token_digest("web_token"):
-    raise SystemExit("plugin_admin_token 必须与 web_token 不同")
+        raise SystemExit(f"api_key 不能使用示例占位值 {result['api_key']}")
+elif kept_key_hash in (key_hash(placeholder) for placeholder in PLACEHOLDERS):
+    raise SystemExit("config.json 中的 api_key_sha256 是示例占位值的哈希，请通过 API_KEY=... 覆盖")
 
 
 def validate_management_token(name: str, value: str):
@@ -1714,54 +1717,33 @@ def bind_exposes_remote_clients(value: str) -> bool:
         return True
 
 
-if not web_token_kept:
-    validate_management_token("web_token", result["web_token"])
-if not plugin_admin_token_kept and result.get("plugin_admin_token", ""):
-    validate_management_token("plugin_admin_token", result["plugin_admin_token"])
+if kept_key_hash is None:
+    validate_management_token("api_key", result["api_key"])
 # A stored hash cannot be measured; it was checked when it was made.
 if bind_exposes_remote_clients(result["web_bind"]):
     previous_bind = get_current_string("web_bind") if config_exists else None
     previous_bind_exposed_remote_clients = bind_exposes_remote_clients(previous_bind or "127.0.0.1")
-    previous_web_token = get_current_string("web_token") if config_exists else None
-    previous_plugin_admin_token = get_current_string("plugin_admin_token") if config_exists else None
-    web_token_changed = explicit_keys["web_token"] and result["web_token"] != previous_web_token
-    plugin_admin_token_changed = (
-        explicit_keys["plugin_admin_token"]
-        and result.get("plugin_admin_token", "") != (previous_plugin_admin_token or "")
-    )
+    previous_key = get_current_string("api_key") if config_exists else None
+    key_changed = explicit_keys["api_key"] and result["api_key"] != previous_key
     enforce_new_remote_policy = not config_exists or not previous_bind_exposed_remote_clients
     if (
-        not web_token_kept
-        and len(result["web_token"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
-        and (enforce_new_remote_policy or web_token_changed)
+        kept_key_hash is None
+        and len(result["api_key"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
+        and (enforce_new_remote_policy or key_changed)
     ):
         raise SystemExit(
-            f"web_bind 暴露远程管理面时，web_token 至少需要 {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符"
-        )
-    if (
-        not plugin_admin_token_kept
-        and result.get("plugin_admin_token", "")
-        and len(result["plugin_admin_token"]) < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS
-        and (enforce_new_remote_policy or plugin_admin_token_changed)
-    ):
-        raise SystemExit(
-            f"web_bind 暴露远程管理面时，plugin_admin_token 至少需要 {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符"
+            f"web_bind 暴露远程管理面时，API Key 至少需要 {REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符"
         )
 
-# Hashed tokens take the place of their plaintext member. An empty
-# plugin_admin_token (the API off) stays plaintext: there is nothing to hide.
-# plugins_isolation does nothing any more (plugins always run in their own
-# processes), but earlier versions of this script wrote it into every config.
-dropped_keys = {"plugins_isolation"}
-for plain_key, hashed_key in TOKEN_FIELDS:
-    if plain_key not in hashed_tokens:
-        continue
-    digest = configured_token_digest(plain_key)
-    if digest is None:
-        dropped_keys.add(hashed_key)
-        continue
-    result = OrderedDict((hashed_key, digest) if key == plain_key else (key, value) for key, value in result.items())
-    dropped_keys.add(plain_key)
+# A hashed key takes the place of the plaintext member. The plugin
+# administrator token and the former names of the key go: the API key does
+# what they did. plugins_isolation does nothing any more (plugins always run
+# in their own processes), but earlier versions of this script wrote it into
+# every config.
+dropped_keys = {"plugins_isolation", *RETIRED_TOKEN_FIELDS, *(old for old, _ in LEGACY_KEY_NAMES), *API_KEY_FIELDS}
+if key_hashed:
+    digest = kept_key_hash or key_hash(result["api_key"])
+    result = OrderedDict(("api_key_sha256", digest) if key == "api_key" else (key, value) for key, value in result.items())
 
 for key, value in current.items():
     if key not in result and key not in dropped_keys:
@@ -1791,16 +1773,13 @@ values = {
     "WEB_PORT": str(data.get("web_port", 8080)),
     "PLUGINS_DIR": str(data.get("plugins_dir", "plugins")),
 }
-# A token kept as SHA-256 is not in the config: the shell keeps the value it
-# has (forget_unknown_hashed_tokens drops it unless it is the real token).
-for name, plain_key, hashed_key in (
-    ("WEB_TOKEN", "web_token", "web_token_sha256"),
-    ("PLUGIN_ADMIN_TOKEN", "plugin_admin_token", "plugin_admin_token_sha256"),
-):
-    hashed = str(data.get(hashed_key) or "").strip() != ""
-    values[f"{name}_HASHED"] = "true" if hashed else "false"
-    if not hashed:
-        values[name] = str(data.get(plain_key, ""))
+# A key kept as SHA-256 is not in the config: the shell keeps the value it
+# has (forget_unknown_hashed_key drops it unless it is the real key). A
+# config restored by a rollback may still name the key web_token.
+hashed = str(data.get("api_key_sha256") or data.get("web_token_sha256") or "").strip() != ""
+values["API_KEY_HASHED"] = "true" if hashed else "false"
+if not hashed:
+    values["API_KEY"] = str(data.get("api_key") or data.get("web_token") or "")
 
 for key, value in values.items():
     print(f"{key}={shlex.quote(value)}")
@@ -1824,51 +1803,44 @@ log_explicit_config_overrides() {
     if [[ "${WEB_PORT_EXPLICIT}" == "1" ]]; then
         overrides="${overrides} web_port"
     fi
-    if [[ "${WEB_TOKEN_EXPLICIT}" == "1" ]]; then
-        overrides="${overrides} web_token"
+    if [[ "${API_KEY_EXPLICIT}" == "1" ]]; then
+        overrides="${overrides} api_key"
     fi
-	if [[ "${PLUGIN_ADMIN_TOKEN_EXPLICIT}" == "1" ]]; then
-		overrides="${overrides} plugin_admin_token"
-	fi
     overrides="$(printf '%s' "$overrides" | sed 's/^[[:space:]]*//')"
     if [[ -n "$overrides" ]]; then
         info "本次部署通过环境变量覆盖配置项: ${overrides}"
     fi
 }
 
-# A token the config keeps as SHA-256 is known here only on a new install or
-# when WEB_TOKEN=/PLUGIN_ADMIN_TOKEN= set it; otherwise the shell holds a
-# random default that is not the token, so forget it.
-forget_unknown_hashed_tokens() {
-    if [[ "${WEB_TOKEN_HASHED}" == "true" && "${CONFIG_CREATED}" != "true" && "${WEB_TOKEN_EXPLICIT}" != "1" ]]; then
-        WEB_TOKEN=""
-    fi
-    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" && "${CONFIG_CREATED}" != "true" && "${PLUGIN_ADMIN_TOKEN_EXPLICIT}" != "1" ]]; then
-        PLUGIN_ADMIN_TOKEN=""
+# A key the config keeps as SHA-256 is known here only on a new install or
+# when API_KEY= set it; otherwise the shell holds a random default that is
+# not the key, so forget it.
+forget_unknown_hashed_key() {
+    if [[ "${API_KEY_HASHED}" == "true" && "${CONFIG_CREATED}" != "true" && "${API_KEY_EXPLICIT}" != "1" ]]; then
+        API_KEY=""
     fi
 }
 
-# The token line of the summary when the token itself is not printed.
-hidden_token_note() {
-    local hashed="$1" explicit="$2" reset_flag="$3"
-    if [[ "${hashed}" != "true" ]]; then
+# The key line of the summary when the key itself is not printed.
+hidden_key_note() {
+    if [[ "${API_KEY_HASHED}" != "true" ]]; then
         printf '[hidden; stored in config.json]'
-    elif [[ "${explicit}" == "1" ]]; then
+    elif [[ "${API_KEY_EXPLICIT}" == "1" ]]; then
         printf '[the value passed to deploy.sh; config.json keeps only its SHA-256]'
     else
-        printf '[not shown; config.json keeps only its SHA-256. A new one: %s token reset %s]' "${INSTALL_DIR}/veer" "${reset_flag}"
+        printf '[not shown; config.json keeps only its SHA-256. A new one: %s token reset]' "${INSTALL_DIR}/veer"
     fi
 }
 
-warn_short_remote_management_tokens() {
+warn_short_remote_management_key() {
+    if [[ "${PLUGIN_ADMIN_TOKEN_GIVEN}" == "1" ]]; then
+        warn "PLUGIN_ADMIN_TOKEN 已不再使用：API Key 就能管理插件，config.json 里的 plugin_admin_token 已删除"
+    fi
     if is_loopback_bind "$WEB_BIND"; then
         return
     fi
-    if [[ "${WEB_TOKEN_HASHED}" != "true" ]] && (( ${#WEB_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
-        warn "现有 web_token 少于 ${REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符；为兼容升级已保留，建议后续轮换为部署脚本生成的随机令牌"
-    fi
-    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" != "true" && -n "${PLUGIN_ADMIN_TOKEN}" ]] && (( ${#PLUGIN_ADMIN_TOKEN} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
-        warn "现有 plugin_admin_token 少于 ${REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符；为兼容升级已保留，建议后续轮换为独立随机令牌"
+    if [[ "${API_KEY_HASHED}" != "true" ]] && (( ${#API_KEY} < REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS )); then
+        warn "现有 API Key 少于 ${REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS} 个字符；为兼容升级已保留，建议后续用 veer token reset 换成随机密钥"
     fi
 }
 
@@ -2048,8 +2020,8 @@ else
     log_explicit_config_overrides
     ok "配置文件已保留现有值，并补齐缺失默认项"
 fi
-forget_unknown_hashed_tokens
-warn_short_remote_management_tokens
+forget_unknown_hashed_key
+warn_short_remote_management_key
 secure_runtime_secret_files
 
 if [[ "${INSTALL_BUNDLED_PLUGINS}" == "1" || -n "${PLUGIN_UPGRADE_IDS}" ]]; then
@@ -2305,23 +2277,13 @@ case ",${WEB_AUTH_REALMS}," in
 esac
 echo -e "  就绪探针:  ${CYAN}${API_READY_URL}${NC}"
 echo -e "  就绪超时:  ${CYAN}${READY_TIMEOUT_SECONDS}s${NC}"
-if [[ "${CONFIG_BACKED_UP}" != "true" && -t 1 && -n "${WEB_TOKEN}" ]]; then
-    echo -e "  Bearer Token (web_token): ${YELLOW}${WEB_TOKEN}${NC}"
-    if [[ -n "${PLUGIN_ADMIN_TOKEN}" ]]; then
-	    echo -e "  Plugin Admin Token:       ${YELLOW}${PLUGIN_ADMIN_TOKEN}${NC}"
-    else
-	    echo -e "  Plugin Admin API:         ${YELLOW}disabled${NC}"
-    fi
-    if [[ "${WEB_TOKEN_HASHED}" == "true" || "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" ]]; then
-        echo -e "             ${YELLOW}config.json 只保存令牌的 SHA-256，令牌只显示这一次，请现在保存${NC}"
+if [[ "${CONFIG_BACKED_UP}" != "true" && -t 1 && -n "${API_KEY}" ]]; then
+    echo -e "  API Key:   ${YELLOW}${API_KEY}${NC}"
+    if [[ "${API_KEY_HASHED}" == "true" ]]; then
+        echo -e "             ${YELLOW}config.json 只保存它的 SHA-256，密钥只显示这一次，请现在保存${NC}"
     fi
 else
-    echo -e "  Bearer Token (web_token): ${YELLOW}$(hidden_token_note "${WEB_TOKEN_HASHED}" "${WEB_TOKEN_EXPLICIT}" --web)${NC}"
-    if [[ "${PLUGIN_ADMIN_TOKEN_HASHED}" == "true" || -n "${PLUGIN_ADMIN_TOKEN}" ]]; then
-        echo -e "  Plugin Admin Token:       ${YELLOW}$(hidden_token_note "${PLUGIN_ADMIN_TOKEN_HASHED}" "${PLUGIN_ADMIN_TOKEN_EXPLICIT}" --plugin-admin)${NC}"
-    else
-	    echo -e "  Plugin Admin API:         ${YELLOW}disabled${NC}"
-    fi
+    echo -e "  API Key:   ${YELLOW}$(hidden_key_note)${NC}"
 fi
 echo ""
 echo -e "  服务管理:"

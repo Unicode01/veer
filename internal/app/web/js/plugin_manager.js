@@ -6,7 +6,7 @@
   const auditPageSize = 50;
 	const deadLetterPageSize = 100;
   const trustPageSize = 10;
-  const managerAdvancedViews = new Set(['advanced', 'repositories', 'trust', 'audit', 'dead-letters', 'secrets', 'access']);
+  const managerAdvancedViews = new Set(['advanced', 'repositories', 'trust', 'audit', 'dead-letters', 'secrets']);
   let managerFocusReturn = null;
 
   function managerRemoteInstallEnabled() {
@@ -326,8 +326,7 @@
       children: [
         managerSection(app.t('plugins.manager.security'), [managerMenu([
           ...(managerRemoteInstallEnabled() ? [{ label: app.t('plugins.trust.title'), open: () => app.openPluginManager('trust') }] : []),
-          { label: app.t('plugins.secrets.title'), open: () => app.openPluginManager('secrets') },
-          { label: app.t('plugins.admin.title'), open: () => app.openPluginManager('access') }
+          { label: app.t('plugins.secrets.title'), open: () => app.openPluginManager('secrets') }
         ])]),
         managerSection(app.t('plugins.manager.operationsAndAudit'), [managerMenu([
           { label: app.t('plugins.audit.title'), open: () => app.openPluginManager('audit') },
@@ -413,8 +412,6 @@
   async function managerRawRequest(method, path, body, headers) {
     managerRequireInstallAPI(method, path);
     const requestHeaders = Object.assign({}, headers || {});
-	const adminToken = typeof app.getPluginAdminToken === 'function' ? app.getPluginAdminToken() : '';
-	if (adminToken) requestHeaders['X-Veer-Plugin-Admin'] = adminToken;
     app.state.activeRequests = Number(app.state.activeRequests || 0) + 1;
     if (typeof app.renderOverview === 'function') app.renderOverview();
     try {
@@ -440,85 +437,7 @@
 
 	function managerAPIRequest(method, path, body) {
 		managerRequireInstallAPI(method, path);
-		if (typeof app.pluginAdminAPICall === 'function') return app.pluginAdminAPICall(method, path, body);
 		return app.apiCall(method, path, body);
-	}
-
-	function managerRenderAccess() {
-		const state = managerState();
-		const status = state.adminStatus || {};
-		managerSetHeader(app.t('plugins.admin.title'), app.t('plugins.admin.meta'));
-		const tokenInput = app.createNode('input', {
-			attrs: {
-				type: 'password',
-				name: 'veer-plugin-admin-token',
-				autocomplete: 'new-password',
-				spellcheck: 'false',
-				placeholder: app.t('plugins.admin.placeholder'),
-				'data-1p-ignore': 'true',
-				'data-lpignore': 'true',
-				'data-bwignore': 'true',
-				'data-form-type': 'other'
-			}
-		});
-		const unlockButton = managerButton(app.t('plugins.admin.unlock'), '', async () => {
-			const token = String(tokenInput.value || '').trim();
-			if (!token) {
-				app.notify('error', app.t('plugins.admin.required'));
-				return;
-			}
-			if (typeof app.setPluginAdminToken === 'function') app.setPluginAdminToken(token);
-			managerSetButtonBusy(unlockButton, true, app.t('plugins.admin.checking'), app.t('plugins.admin.unlock'));
-			try {
-				const checked = await managerAPIRequest('GET', '/api/plugin-admin/status');
-				if (!checked.authorized) throw new Error(app.t('plugins.admin.invalid'));
-				state.adminStatus = checked;
-				tokenInput.value = '';
-				app.notify('success', app.t('plugins.admin.unlocked'));
-			} catch (error) {
-				if (typeof app.clearPluginAdminToken === 'function') app.clearPluginAdminToken();
-				state.adminStatus = { configured: status.configured, authorized: false };
-				app.notify('error', app.t('plugins.admin.unlockFailed', { message: managerErrorText(error) }));
-			} finally {
-				managerSetButtonBusy(unlockButton, false, app.t('plugins.admin.checking'), app.t('plugins.admin.unlock'));
-				if (state.open && state.view === 'access') managerRenderAccess();
-			}
-		});
-		const clearButton = managerButton(app.t('plugins.admin.lock'), 'mini-btn', () => {
-			if (typeof app.clearPluginAdminToken === 'function') app.clearPluginAdminToken();
-			state.adminStatus = { configured: !!status.configured, authorized: false };
-			app.notify('success', app.t('plugins.admin.locked'));
-			managerRenderAccess();
-		}, { disabled: !status.authorized });
-		const tone = !status.configured ? 'danger' : (status.authorized ? '' : 'warning');
-		const statusText = !status.configured
-			? app.t('plugins.admin.disabled')
-			: (status.authorized ? app.t('plugins.admin.active') : app.t('plugins.admin.lockedStatus'));
-		managerRender(app.createNode('div', {
-			className: 'plugin-manager-stack',
-			children: [
-				managerNotice(statusText, tone),
-				managerSection(app.t('plugins.admin.sessionTitle'), [
-					app.createNode('div', { className: 'plugin-manager-form-grid', children: [managerField(app.t('plugins.admin.token'), tokenInput, app.t('plugins.admin.sessionHint'), true)] }),
-					app.createNode('div', { className: 'plugin-manager-inline-actions', children: [unlockButton, clearButton] })
-				])
-			]
-		}));
-		managerFocusInitial();
-	}
-
-	async function managerLoadAccess() {
-		const requestID = managerNextRequest();
-		managerSetHeader(app.t('plugins.admin.title'), app.t('plugins.admin.meta'));
-		managerRender(managerLoading());
-		try {
-			const status = await managerAPIRequest('GET', '/api/plugin-admin/status');
-			if (!managerRequestCurrent(requestID, 'access')) return;
-			managerState().adminStatus = status || {};
-			managerRenderAccess();
-		} catch (error) {
-			if (managerRequestCurrent(requestID, 'access')) managerShowError(error, managerLoadAccess);
-		}
 	}
 
   function managerStageOperation(stage) {
@@ -2202,10 +2121,6 @@
       managerLoadSecrets();
       return;
     }
-	if (state.view === 'access') {
-	  managerLoadAccess();
-	  return;
-	}
     if (state.view === 'plugin') {
       if (!state.pluginID) {
         managerShowError(new Error(app.t('plugins.manager.pluginMissing')));
@@ -2303,7 +2218,6 @@
       else if (state.view === 'audit') managerRenderAudit();
 	  else if (state.view === 'dead-letters') managerRenderDeadLetters();
       else if (state.view === 'secrets') managerRenderSecrets();
-	  else if (state.view === 'access') managerRenderAccess();
       else if (state.view === 'plugin' && state.tab === 'history') managerRenderPluginHistory();
       else if (state.view === 'plugin' && state.tab === 'logs') managerRenderPluginLogs();
       else if (state.view === 'plugin') managerRenderPluginOverview();
@@ -2322,6 +2236,5 @@
     app.__pluginManagerLoadHistoryForTest = managerLoadPluginHistory;
     app.__pluginManagerLoadLogsForTest = managerLoadPluginLogs;
     app.__pluginManagerLoadOverviewForTest = managerLoadPluginOverview;
-	app.__pluginManagerLoadAccessForTest = managerLoadAccess;
   }
 })();

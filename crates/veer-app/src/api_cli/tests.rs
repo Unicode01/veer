@@ -45,7 +45,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = TempDir::new();
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: "cli-test-token".into(), ..Default::default() });
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: "cli-test-token".into(), ..Default::default() });
     let db = open_test_db();
     let pm = Arc::new(ProcessManager::bare());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
@@ -344,7 +344,7 @@ fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
     let db = open_test_db();
     // Port 0 means the default 8080: take a free one.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64;
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "e2e-token-0123456789abcdef".into(), ..Default::default() });
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, api_key: "e2e-token-0123456789abcdef".into(), ..Default::default() });
     let host = crate::host_settings::ApiHost { base_dir: base.clone(), config_path: "config.json".into(), ..Default::default() };
     let server = crate::api::start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host).unwrap();
     assert!(server.serves_local());

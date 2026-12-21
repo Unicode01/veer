@@ -12,8 +12,8 @@
 //!
 //! Plugin packages, process binaries, trusted publishers and repositories
 //! are not in it, so restoring an uploaded backup never installs code; the
-//! manifest lists what was installed. Without secrets the management tokens
-//! are cut out of config.json, and plugin secrets stay in the database
+//! manifest lists what was installed. Without secrets the API key
+//! is cut out of config.json, and plugin secrets stay in the database
 //! encrypted, without the key.
 
 use std::collections::BTreeMap;
@@ -66,8 +66,10 @@ pub const HOST_TABLES: &[&str] = &[
 pub const CARRIED_TABLES: &[&str] =
     &["plugin_owned_resources", "plugin_net_transactions", "web_session_revocations", "plugin_audit_logs", "plugin_logs"];
 
-/// The config members only a backup with secrets has.
-pub const SECRET_CONFIG_KEYS: &[&str] = &["web_token", "web_token_sha256", "plugin_admin_token", "plugin_admin_token_sha256"];
+/// The config members only a backup with secrets has: the API key, under its
+/// present and its former name, and the plugin administrator token configs
+/// from before the API key may still hold.
+pub const SECRET_CONFIG_KEYS: &[&str] = &["api_key", "api_key_sha256", "web_token", "web_token_sha256", "plugin_admin_token", "plugin_admin_token_sha256"];
 
 /// Where an installation keeps its state, as absolute paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

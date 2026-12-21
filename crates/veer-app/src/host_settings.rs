@@ -111,8 +111,9 @@ pub struct HostSettings {
     cfg: Arc<Config>,
     db: Option<Db>,
     work: Mutex<Work>,
-    /// One change of the certificate at a time.
-    pub certificate: Mutex<()>,
+    /// One change of config.json at a time (the certificate's paths are in
+    /// it too).
+    pub config_file: Mutex<()>,
 }
 
 /// Ends the operation under way when it goes away.
@@ -152,7 +153,7 @@ impl HostSettings {
             cfg,
             db,
             work: Mutex::new(Work::default()),
-            certificate: Mutex::new(()),
+            config_file: Mutex::new(()),
         })
     }
 
@@ -166,6 +167,11 @@ impl HostSettings {
                 let _ = fsx::remove_all(&paths::join(&dir, &name));
             }
         }
+    }
+
+    /// Whether a restore waits for the next start.
+    pub fn restore_pending(&self) -> bool {
+        pending_host_restore(&self.paths.database).is_ok_and(|pending| pending.is_some())
     }
 
     fn database(&self) -> Result<&Db> {

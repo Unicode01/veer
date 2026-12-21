@@ -38,7 +38,7 @@ Only these external contracts have to be compatible with the Go version. What is
 | Kind | List | Contents |
 |---|---|---|
 | Configuration and command line | `config-cli.md` | Every key of config.json with its default and checks; the subcommands of `veer` with their output format and exit codes (parsed by deploy.sh); internal process modes; environment variables; signals; files in the installation directory; the order of start and exit |
-| HTTP API | `api.md` | Request and response of every route; authentication (bearer, sessions, CSRF, the plugin administrator token); TLS; static files; the fields the WebUI depends on |
+| HTTP API | `api.md` | Request and response of every route; authentication (bearer, sessions, CSRF, the plugin administrator token, retired in favour of the single API key); TLS; static files; the fields the WebUI depends on |
 | Storage | `storage.md` | Tables, indexes and the order of migrations of forward.db; formats of key files; the plugin state directory; forward compatibility when rolling back to the Go version |
 | Kernel dataplane | `dataplane.md` | eBPF objects, programs and the layout of tail calls; type, key and value layout and size computation of every map; load-time settings; ways of attaching; pin paths on bpffs; the reconcile and maintenance loops; the handover in a hot restart |
 | Plugin host | `plugins.md` | The manifest; the protocol between host and worker; host API methods; resources, events, timers; the plugin dataplane; managed processes and the keeper; packages, repositories and signature checks |

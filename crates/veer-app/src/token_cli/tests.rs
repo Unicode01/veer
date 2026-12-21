@@ -3,8 +3,8 @@ use crate::config::load_config;
 use crate::db::test_support::TempDir;
 use crate::management_token::{management_token_matches, management_token_sha256};
 
-const WEB: &str = "0123456789abcdefghijklmnopqrstuv";
-const ADMIN: &str = "zyxwvutsrqponmlkjihgfedcba987654";
+const KEY: &str = "0123456789abcdefghijklmnopqrstuv";
+const OTHER: &str = "zyxwvutsrqponmlkjihgfedcba987654";
 
 fn run(dir: &TempDir, items: &[&str]) -> (String, String, Result<()>) {
     let mut args: Vec<String> = items.iter().map(|s| s.to_string()).collect();
@@ -26,35 +26,29 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-/// The token each line `name: token` of reset's output issued.
-fn issued(stdout: &str, name: &str) -> String {
-    let prefix = format!("{name}: ");
-    stdout.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap_or_else(|| panic!("no {name} in {stdout:?}")).to_string()
+/// The key the line `api_key: <key>` of reset's output issued.
+fn issued(stdout: &str) -> String {
+    stdout.lines().find_map(|line| line.strip_prefix("api_key: ")).unwrap_or_else(|| panic!("no api_key in {stdout:?}")).to_string()
 }
 
 #[test]
-fn hash_replaces_plaintext_tokens_and_keeps_the_rest() {
+fn hash_replaces_the_plaintext_key_and_keeps_the_rest() {
     let dir = TempDir::new();
     let path = write_config(
         &dir,
-        &format!(
-            "{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token\": \"{WEB}\",\n  \"plugin_admin_token\": \"{ADMIN}\",\n  \"unknown_key\": {{\"b\": 1, \"a\": [2]}},\n  \"max_workers\": 0\n}}\n"
-        ),
+        &format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"api_key\": \"{KEY}\",\n  \"unknown_key\": {{\"b\": 1, \"a\": [2]}},\n  \"max_workers\": 0\n}}\n"),
     );
     let (stdout, stderr, result) = run(&dir, &["token", "hash"]);
     assert!(result.is_ok(), "{result:?} {stderr}");
-    assert_eq!(stdout, "web_token -> web_token_sha256\nplugin_admin_token -> plugin_admin_token_sha256\n");
+    assert_eq!(stdout, "api_key -> api_key_sha256\n");
     let want = format!(
-        "{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token_sha256\": \"{}\",\n  \"plugin_admin_token_sha256\": \"{}\",\n  \"unknown_key\": {{\"b\": 1, \"a\": [2]}},\n  \"max_workers\": 0\n}}\n",
-        management_token_sha256_hex(WEB),
-        management_token_sha256_hex(ADMIN)
+        "{{\n  \"web_bind\": \"127.0.0.1\",\n  \"api_key_sha256\": \"{}\",\n  \"unknown_key\": {{\"b\": 1, \"a\": [2]}},\n  \"max_workers\": 0\n}}\n",
+        management_token_sha256_hex(KEY)
     );
     assert_eq!(read(&path), want);
     let cfg = load_config(&path).unwrap();
-    assert!(cfg.web_token.is_empty() && cfg.plugin_admin_token.is_empty());
-    assert!(management_token_matches(cfg.web_token_digest().as_ref(), WEB));
-    assert!(management_token_matches(cfg.plugin_admin_token_digest().as_ref(), ADMIN));
-    assert!(cfg.plugin_admin_api_enabled());
+    assert!(cfg.api_key.is_empty());
+    assert!(management_token_matches(cfg.api_key_digest().as_ref(), KEY));
 
     let (stdout, stderr, result) = run(&dir, &["token", "hash"]);
     assert!(result.is_ok() && stdout.is_empty() && stderr.contains("nothing to do"), "{result:?} {stdout} {stderr}");
@@ -62,110 +56,116 @@ fn hash_replaces_plaintext_tokens_and_keeps_the_rest() {
 }
 
 #[test]
-fn hash_leaves_a_disabled_plugin_admin_token_alone() {
+fn hash_moves_the_former_names_and_drops_the_plugin_administrator_token() {
     let dir = TempDir::new();
-    let path = write_config(&dir, &format!("{{\"web_token\":\"{WEB}\",\"plugin_admin_token\":\"\"}}"));
+    let path = write_config(
+        &dir,
+        &format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token\": \"{KEY}\",\n  \"plugin_admin_token\": \"{OTHER}\",\n  \"max_workers\": 0\n}}\n"),
+    );
     let (stdout, _, result) = run(&dir, &["token", "hash"]);
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(stdout, "web_token -> web_token_sha256\n");
-    assert_eq!(read(&path), format!("{{\"web_token_sha256\": \"{}\",\"plugin_admin_token\":\"\"}}", management_token_sha256_hex(WEB)));
-    assert!(!load_config(&path).unwrap().plugin_admin_api_enabled());
+    assert_eq!(stdout, "web_token -> api_key_sha256\nplugin_admin_token removed (the API key does what it did)\n");
+    assert_eq!(
+        read(&path),
+        format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"api_key_sha256\": \"{}\",\n  \"max_workers\": 0\n}}\n", management_token_sha256_hex(KEY))
+    );
+
+    // A hash under the former name moves too; the key stays the same.
+    let path = write_config(
+        &dir,
+        &format!("{{\"plugin_admin_token_sha256\":\"{}\",\"web_token_sha256\":\"{}\"}}", management_token_sha256_hex(OTHER), management_token_sha256_hex(KEY)),
+    );
+    let (stdout, _, result) = run(&dir, &["token", "hash"]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stdout, "plugin_admin_token_sha256 removed (the API key does what it did)\nweb_token_sha256 -> api_key_sha256\n");
+    assert_eq!(read(&path), format!("{{\"api_key_sha256\": \"{}\"}}", management_token_sha256_hex(KEY)));
 }
 
 #[test]
 fn hash_refuses_a_config_that_does_not_load() {
     let dir = TempDir::new();
-    let text = format!("{{\"web_token\":\"{WEB}\",\"plugin_admin_token\":\"{WEB}\"}}");
+    let text = format!("{{\"api_key\":\"{KEY}\",\"web_token\":\"{OTHER}\"}}");
     let path = write_config(&dir, &text);
     let (_, _, result) = run(&dir, &["token", "hash"]);
-    assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("must differ")), "{result:?}");
+    assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("different keys")), "{result:?}");
     assert_eq!(read(&path), text);
 }
 
 #[test]
-fn reset_issues_new_tokens_and_keeps_only_their_hash() {
+fn reset_issues_a_new_key_and_keeps_only_its_hash() {
     let dir = TempDir::new();
-    let path = write_config(&dir, &format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token\": \"{WEB}\",\n  \"max_workers\": 0\n}}\n"));
-    let (stdout, stderr, result) = run(&dir, &["token", "reset", "--web", "--plugin-admin"]);
+    let path = write_config(
+        &dir,
+        &format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token\": \"{KEY}\",\n  \"plugin_admin_token_sha256\": \"{}\",\n  \"max_workers\": 0\n}}\n", management_token_sha256_hex(OTHER)),
+    );
+    let (stdout, stderr, result) = run(&dir, &["token", "reset"]);
     assert!(result.is_ok(), "{result:?} {stderr}");
     assert!(stderr.contains("not shown again"), "{stderr}");
-    let web = issued(&stdout, "web_token");
-    let admin = issued(&stdout, "plugin_admin_token");
-    assert!(web.len() == 32 && admin.len() == 32 && web != admin && web != WEB, "{stdout}");
-    // The admin token goes in after the web token, indented like it.
+    let key = issued(&stdout);
+    assert!(key.len() == 32 && key != KEY, "{stdout}");
+    // In the place of the former name, indented like it.
     assert_eq!(
         read(&path),
-        format!(
-            "{{\n  \"web_bind\": \"127.0.0.1\",\n  \"web_token_sha256\": \"{}\",\n  \"plugin_admin_token_sha256\": \"{}\",\n  \"max_workers\": 0\n}}\n",
-            management_token_sha256_hex(&web),
-            management_token_sha256_hex(&admin)
-        )
+        format!("{{\n  \"web_bind\": \"127.0.0.1\",\n  \"api_key_sha256\": \"{}\",\n  \"max_workers\": 0\n}}\n", management_token_sha256_hex(&key))
     );
-    let text = read(&path);
-    assert!(!text.contains(&web) && !text.contains(&admin), "the config holds a token");
+    assert!(!read(&path).contains(&key), "the config holds the key");
     let cfg = load_config(&path).unwrap();
-    assert!(management_token_matches(cfg.web_token_digest().as_ref(), &web));
-    assert!(!management_token_matches(cfg.web_token_digest().as_ref(), WEB));
-    assert_eq!(cfg.plugin_admin_token_digest(), Some(management_token_sha256(&admin)));
+    assert!(management_token_matches(cfg.api_key_digest().as_ref(), &key));
+    assert!(!management_token_matches(cfg.api_key_digest().as_ref(), KEY));
 
-    // A hashed token is replaced in place; the other one stays.
-    let (stdout, _, result) = run(&dir, &["token", "reset", "--plugin-admin"]);
+    // A hashed key is replaced in place; --web is what it was.
+    let (stdout, _, result) = run(&dir, &["token", "reset", "--web"]);
     assert!(result.is_ok(), "{result:?}");
-    let next = issued(&stdout, "plugin_admin_token");
-    let cfg = load_config(&path).unwrap();
-    assert_eq!(cfg.plugin_admin_token_digest(), Some(management_token_sha256(&next)));
-    assert!(management_token_matches(cfg.web_token_digest().as_ref(), &web));
-    assert_eq!(read(&path).matches("plugin_admin_token").count(), 1);
+    let next = issued(&stdout);
+    assert_eq!(load_config(&path).unwrap().api_key_digest(), Some(management_token_sha256(&next)));
+    assert_eq!(read(&path).matches("api_key").count(), 1);
 }
 
 #[test]
-fn reset_replaces_a_disabled_plugin_admin_token_and_handles_compact_files() {
+fn reset_handles_compact_files_and_both_forms() {
     let dir = TempDir::new();
-    let path = write_config(&dir, &format!("{{\"web_token\":\"{WEB}\",\"plugin_admin_token\":\"\"}}"));
-    let (stdout, _, result) = run(&dir, &["token", "reset", "--plugin-admin"]);
+    let path = write_config(&dir, &format!("{{\"web_bind\":\"127.0.0.1\",\"api_key\":\"{KEY}\",\"web_token_sha256\":\"{}\"}}", management_token_sha256_hex(KEY)));
+    let (stdout, _, result) = run(&dir, &["token", "reset"]);
     assert!(result.is_ok(), "{result:?}");
-    let admin = issued(&stdout, "plugin_admin_token");
-    assert_eq!(read(&path), format!("{{\"web_token\":\"{WEB}\",\"plugin_admin_token_sha256\": \"{}\"}}", management_token_sha256_hex(&admin)));
+    let key = issued(&stdout);
+    assert_eq!(read(&path), format!("{{\"web_bind\":\"127.0.0.1\",\"api_key_sha256\": \"{}\"}}", management_token_sha256_hex(&key)));
 
-    let path = write_config(&dir, &format!("{{\"web_token\":\"{WEB}\"}}"));
-    let (stdout, _, result) = run(&dir, &["token", "reset", "--plugin-admin"]);
+    // A config without a key (it does not load) gets one at the end.
+    let path = write_config(&dir, "{\"web_bind\":\"127.0.0.1\"}");
+    let (stdout, _, result) = run(&dir, &["token", "reset"]);
     assert!(result.is_ok(), "{result:?}");
-    let admin = issued(&stdout, "plugin_admin_token");
-    assert_eq!(read(&path), format!("{{\"web_token\":\"{WEB}\", \"plugin_admin_token_sha256\": \"{}\"}}", management_token_sha256_hex(&admin)));
-    assert!(load_config(&path).unwrap().plugin_admin_api_enabled());
+    let key = issued(&stdout);
+    assert_eq!(read(&path), format!("{{\"web_bind\":\"127.0.0.1\", \"api_key_sha256\": \"{}\"}}", management_token_sha256_hex(&key)));
 }
 
 #[test]
-fn reset_refuses_ambiguous_or_missing_choices() {
+fn reset_refuses_the_plugin_administrator_token_and_ambiguous_files() {
     let dir = TempDir::new();
-    let text = format!("{{\"web_token\":\"{WEB}\",\"web_token_sha256\":\"{}\"}}", management_token_sha256_hex(ADMIN));
+    let text = format!("{{\"api_key\":\"{KEY}\"}}");
     let path = write_config(&dir, &text);
-    let (_, _, result) = run(&dir, &["token", "reset"]);
-    assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("--web, --plugin-admin")), "{result:?}");
-    let (_, _, result) = run(&dir, &["token", "reset", "--web"]);
-    assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("sets both")), "{result:?}");
+    let (_, _, result) = run(&dir, &["token", "reset", "--plugin-admin"]);
+    assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("no plugin administrator token")), "{result:?}");
     assert_eq!(read(&path), text);
 
-    let text = format!("{{\"web_token\":\"{WEB}\",\"web_token\":\"{ADMIN}\"}}");
+    let text = format!("{{\"web_token\":\"{KEY}\",\"web_token\":\"{OTHER}\"}}");
     let path = write_config(&dir, &text);
     let (_, _, result) = run(&dir, &["token", "hash"]);
     assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("more than once")), "{result:?}");
     assert_eq!(read(&path), text);
 
     // The daemon reads keys without case, so the commands do too.
-    let text = format!("{{\"WEB_TOKEN\":\"{WEB}\",\"web_token\":\"{ADMIN}\"}}");
+    let text = format!("{{\"WEB_TOKEN\":\"{KEY}\",\"web_token\":\"{OTHER}\"}}");
     let path = write_config(&dir, &text);
-    let (_, _, result) = run(&dir, &["token", "reset", "--web"]);
+    let (_, _, result) = run(&dir, &["token", "reset"]);
     assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("more than once")), "{result:?}");
     assert_eq!(read(&path), text);
-    let path = write_config(&dir, &format!("{{\"Web_Token\":\"{WEB}\"}}"));
+    let path = write_config(&dir, &format!("{{\"Web_Token\":\"{KEY}\"}}"));
     let (stdout, _, result) = run(&dir, &["token", "hash"]);
-    assert!(result.is_ok() && stdout == "web_token -> web_token_sha256
-", "{result:?} {stdout}");
-    assert_eq!(read(&path), format!("{{\"web_token_sha256\": \"{}\"}}", management_token_sha256_hex(WEB)));
+    assert!(result.is_ok() && stdout == "Web_Token -> api_key_sha256\n", "{result:?} {stdout}");
+    assert_eq!(read(&path), format!("{{\"api_key_sha256\": \"{}\"}}", management_token_sha256_hex(KEY)));
 
     let path = write_config(&dir, "[1]");
-    let (_, _, result) = run(&dir, &["token", "reset", "--web"]);
+    let (_, _, result) = run(&dir, &["token", "reset"]);
     assert!(result.as_ref().is_err_and(|err| format!("{err:#}").contains("not a JSON object")), "{result:?}");
     assert_eq!(read(&path), "[1]");
 }
@@ -174,7 +174,7 @@ fn reset_refuses_ambiguous_or_missing_choices() {
 fn usage_and_unknown_subcommands() {
     let dir = TempDir::new();
     let (stdout, _, result) = run(&dir, &["token", "help"]);
-    assert!(result.is_ok() && stdout.contains("veer token reset"), "{stdout}");
+    assert!(result.is_ok() && stdout.contains("veer token reset") && stdout.contains("API Key"), "{stdout}");
     let (_, stderr, result) = run(&dir, &["token", "rotate"]);
     assert!(result.is_err() && stderr.contains("Usage:"), "{result:?}");
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());

@@ -1,13 +1,13 @@
 //! Port of internal/app/web_auth.go: panel sessions.
 //!
-//! A login (with a system account or web_token) yields a cookie holding a
+//! A login (with a system account or the API key) yields a cookie holding a
 //! signed ticket (session id, realm, user, issue time, last activity and a
 //! fingerprint of the credential it was issued for). The signing key is
 //! auth/session.key under the install directory, so Go and Rust accept
 //! each other's tickets on the same key across restarts, hot restarts and
 //! rollbacks. Every request is checked again: a logout revokes the session
 //! id (kept in `web_session_revocations` until the session would have
-//! expired), a changed password or web_token changes the fingerprint, and
+//! expired), a changed password or API key changes the fingerprint, and
 //! a system account that is locked, expired or no longer an administrator
 //! stops working at once.
 //!
@@ -38,6 +38,7 @@ use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM, WEB_AUT
 use crate::gohttp::cookie::{set_cookie, Cookie, SameSite};
 use crate::gohttp::{self, BoxHandler, Request, ResponseWriter};
 use crate::gosync::Mutex;
+use crate::host_config::LiveConfig;
 use crate::management_token::management_token_matches;
 use crate::model::{Config, WebSessionTicket};
 use crate::system_accounts::{default_system_account_files, new_system_account_store, SystemAccountFiles, SystemAccountStore, SystemLoginPolicy};
@@ -138,6 +139,9 @@ impl HashSlots {
 /// Go `webAuth`.
 pub struct WebAuth {
     pub cfg: Arc<Config>,
+    /// The settings of `cfg` the Settings page changes while the daemon
+    /// runs (session lifetimes among them).
+    pub live: Arc<LiveConfig>,
     key: Vec<u8>,
     pub accounts: SystemAccountStore,
     pub revoked: WebSessionRevocations,
@@ -240,6 +244,7 @@ pub fn new_web_auth(
     limiter.set_now(Arc::clone(&now));
     let proxies = cfg.web_trusted_proxies.iter().filter_map(|v| parse_trusted_proxy(go_trim_space(v)).ok()).collect();
     WebAuth {
+        live: Arc::new(LiveConfig::new(&cfg)),
         revoked: WebSessionRevocations { db, now: Arc::clone(&now), state: Mutex::new((HashMap::new(), GoTime::default())) },
         cfg,
         key,
@@ -509,15 +514,17 @@ impl WebAuth {
         raw_url_encode(&self.mac(&["csrf", &ticket.id])[..18])
     }
 
-    /// Go `tokenFingerprint`. With web_token_sha256 the MAC covers the
-    /// hash (under its own label); a plaintext web_token keeps Go's value,
+    /// Go `tokenFingerprint`, of the API key. With api_key_sha256 the MAC
+    /// covers the hash (under its own label); a plaintext api_key keeps Go's
+    /// value of the same web_token (the labels stay, so sessions outlive
+    /// the rename),
     /// so its sessions survive an upgrade.
     pub fn token_fingerprint(&self) -> String {
-        let hashed = go_trim_space(&self.cfg.web_token_sha256).to_ascii_lowercase();
+        let hashed = go_trim_space(&self.cfg.api_key_sha256).to_ascii_lowercase();
         if !hashed.is_empty() {
             return raw_url_encode(&self.mac(&["token-sha256", &hashed])[..16]);
         }
-        raw_url_encode(&self.mac(&["token", go_trim_space(&self.cfg.web_token)])[..16])
+        raw_url_encode(&self.mac(&["token", go_trim_space(&self.cfg.api_key)])[..16])
     }
 
     /// Go `systemFingerprint`.
@@ -532,7 +539,7 @@ impl WebAuth {
 
     /// Go `bearerMatches`.
     pub fn bearer_matches(&self, token: &str) -> bool {
-        management_token_matches(self.cfg.web_token_digest().as_ref(), token)
+        management_token_matches(self.cfg.api_key_digest().as_ref(), token)
     }
 
     /// Go `newSession`: issues a session and sets its cookie.
@@ -582,7 +589,7 @@ impl WebAuth {
 
     /// Go `sessionExpiry`.
     pub fn session_expiry(&self, ticket: &WebSessionTicket) -> GoTime {
-        GoTime::unix(ticket.issued_at, 0).add(GoDuration::from_std(self.cfg.web_session_lifetime()))
+        GoTime::unix(ticket.issued_at, 0).add(GoDuration::from_std(self.live.session_lifetime()))
     }
 
     /// Go `checkSession`: "" when the ticket is still good for `r`.
@@ -595,7 +602,7 @@ impl WebAuth {
         if !now.before(&self.session_expiry(ticket)) {
             return WEB_SESSION_EXPIRED;
         }
-        if !now.before(&GoTime::unix(ticket.seen_at, 0).add(GoDuration::from_std(self.cfg.web_session_idle_timeout()))) {
+        if !now.before(&GoTime::unix(ticket.seen_at, 0).add(GoDuration::from_std(self.live.session_idle_timeout()))) {
             return WEB_SESSION_IDLE;
         }
         if !self.cfg.web_auth_realm_enabled(&ticket.realm) {

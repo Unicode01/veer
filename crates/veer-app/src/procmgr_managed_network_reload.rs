@@ -1094,6 +1094,9 @@ impl ProcessManager {
         if normalize_managed_network_runtime_reload_source(source) != "link_change" {
             return false;
         }
+        if let Some(live) = self.live_config.get() {
+            return live.managed_network_auto_repair();
+        }
         match &self.cfg {
             None => true,
             Some(cfg) => cfg.managed_network_auto_repair_enabled(),

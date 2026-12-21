@@ -56,7 +56,7 @@ pub fn write_backup_cli_usage(w: &mut dyn Write) {
   veer backup cancel [--install-dir DIR] [--config FILE]
 
 create writes a full backup: config.json, the database and the data of the
-plugins. --include-secrets adds the management tokens, the key of the plugin
+plugins. --include-secrets adds the API key, the key of the plugin
 secrets and the panel's certificates; keep such a file like a password.
 Without --output the file goes into the current directory.
 restore checks FILE, saves the present state under <install-dir>/backups/ and
@@ -110,7 +110,7 @@ fn open_database(host: &HostPaths) -> Result<OpenDb> {
 fn create(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<()> {
     let mut flags = flags("backup create");
     flags.string("output", "", "file to write (default: veer-backup-<host>-<time>.tar.gz in the current directory)");
-    flags.bool("include-secrets", false, "add the management tokens, the plugin secrets' key and the panel's certificates");
+    flags.bool("include-secrets", false, "add the API key, the plugin secrets' key and the panel's certificates");
     let Some(Installation { host, cfg }) = installation(&mut flags, args, 0, stderr)? else { return Ok(()) };
     let include_secrets = flags.get_bool("include-secrets");
     let db = open_database(&host)?;
@@ -127,7 +127,7 @@ fn create(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: &
     let _ = writeln!(stdout, "{output}");
     let _ = writeln!(stderr, "{} bytes, sha256 {}", made.bytes, made.sha256);
     if include_secrets {
-        let _ = writeln!(stderr, "the file holds the management tokens and keys of this host: keep it like a password");
+        let _ = writeln!(stderr, "the file holds the API key and the keys of this host: keep it like a password");
     }
     Ok(())
 }

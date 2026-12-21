@@ -105,8 +105,7 @@ eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）�
 {
   "web_bind": "127.0.0.1",
   "web_port": 8080,
-  "web_token": "换成随机的长字符串",
-  "plugin_admin_token": "换成另一个随机的长字符串"
+  "api_key": "换成随机的长字符串"
 }
 ```
 

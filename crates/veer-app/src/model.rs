@@ -233,17 +233,21 @@ veer_gocompat::go_json_struct! {
         pub web_port: i64 => "web_port" as "int",
         pub web_bind: String => "web_bind",
         pub web_ui_enabled_setting: Option<Box<bool>> => "web_ui_enabled" [omitempty],
-        pub web_token: String => "web_token",
-        /// The lowercase hex SHA-256 of the web token, in place of web_token
-        /// (crate::management_token). Not in Go.
-        pub web_token_sha256: String => "web_token_sha256" [omitempty],
+        /// The API key: Bearer requests, the key login of the panel and
+        /// everything a plugin administrator token was once needed for
+        /// (crate::management_token). Not in Go, which called it web_token.
+        pub api_key: String => "api_key" [omitempty],
+        /// The lowercase hex SHA-256 of the API key, in place of api_key.
+        /// Not in Go.
+        pub api_key_sha256: String => "api_key_sha256" [omitempty],
+        /// The former names of the two above, which configs written before
+        /// the API key keep; load_config_data moves them over and empties
+        /// these.
+        pub legacy_web_token: String => "web_token" [omitempty],
+        pub legacy_web_token_sha256: String => "web_token_sha256" [omitempty],
         pub web_tls_setting: Option<Box<bool>> => "web_tls" [omitempty],
         pub web_tls_cert_file: String => "web_tls_cert_file" [omitempty],
         pub web_tls_key_file: String => "web_tls_key_file" [omitempty],
-        pub plugin_admin_token: String => "plugin_admin_token" [omitempty],
-        /// The lowercase hex SHA-256 of the plugin admin token, in place of
-        /// plugin_admin_token. Not in Go.
-        pub plugin_admin_token_sha256: String => "plugin_admin_token_sha256" [omitempty],
         pub web_auth_realms_setting: GoSlice<String> => "web_auth_realms" [omitempty],
         pub web_session_idle_minutes: i64 => "web_session_idle_minutes" [omitempty] as "int",
         pub web_session_max_hours: i64 => "web_session_max_hours" [omitempty] as "int",
@@ -4937,7 +4941,7 @@ veer_gocompat::go_json_struct! {
         pub edition: String => "edition" [omitempty],
         /// The database engine: `sqlite` or `file`.
         pub store: String => "store",
-        /// The archive holds the management tokens, the plugin secrets' key
+        /// The archive holds the API key, the plugin secrets' key
         /// and the panel's certificates.
         pub includes_secrets: bool => "includes_secrets",
         pub plugins: GoSlice<HostBackupPlugin> => "plugins" [omitempty],

@@ -1,10 +1,12 @@
 (function () {
   'use strict';
 
-  // The Settings page: full backups and restores, the panel's certificate,
-  // the version and its maintenance commands, and what this browser keeps
-  // about the panel. Diagnostics only looks; what changes the installation
-  // itself is here.
+  // The Settings page, one sub-tab at a time: config.json (General & access,
+  // Dataplane & kernel, Plugins & sandbox), the panel's certificate, full
+  // backups and restores, and the version with its maintenance commands.
+  // Diagnostics only looks; what changes the installation itself is here.
+  // Settings are drafted on the page and saved together; those that need a
+  // restart say so, and the page can ask for it.
   const app = window.VeerApp;
   if (!app) return;
 
@@ -12,15 +14,19 @@
   const ICON_CHECK = 'M5 12.5l4.5 4.5L19 7.5';
   const ICON_LOCK = 'M7 11h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z M8.5 11V8a3.5 3.5 0 0 1 7 0v3 M12 14.5v2';
   const BOOTSTRAP = 'bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh)';
-  const ADMIN_TOKEN_COMMAND = 'veer token reset --plugin-admin';
   const PEM_MAX_BYTES = 256 * 1024;
   const RESTART_POLL_MS = 1500;
   const RESTART_SLOW_MS = 45000;
 
   const st = app.state.settings = {
+    section: 'general',
     system: null,
     certificate: null,
     backup: null,
+    config: null,
+    draft: {},
+    fieldErrors: {},
+    customBind: false,
     errors: {},
     includeSecrets: false,
     panelAccess: false,
@@ -40,9 +46,8 @@
 
   // ---- requests ----
 
-  // Every request carries the administrator token this tab has, if any.
   function call(method, path, body) {
-    return app.pluginAdminAPICall(method, '/api/settings/' + path, body);
+    return app.apiCall(method, '/api/settings/' + path, body);
   }
 
   // What went wrong, in the panel's language where the server sent a code
@@ -60,31 +65,21 @@
     app.notify('error', failure(error));
   }
 
-  // One action at a time; the page shows which. What takes the
-  // administrator token asks for it first, and again when the server does
-  // not take the one this tab has. Resolves to undefined when the action
-  // failed (and said so) or the token was not given.
-  async function run(name, task, admin) {
+  // One action at a time; the page shows which. Resolves to undefined when
+  // the action failed (and said so).
+  async function run(name, task) {
     if (st.busy) return undefined;
-    let allowed = !admin || app.getPluginAdminToken() !== '';
-    for (;;) {
-      if (!allowed && !(await unlock())) return undefined;
-      st.busy = name;
+    st.busy = name;
+    render();
+    try {
+      return await task();
+    } catch (error) {
+      reportFailure(error);
+      return undefined;
+    } finally {
+      st.busy = '';
+      st.progress = -1;
       render();
-      try {
-        return await task();
-      } catch (error) {
-        if (!admin || error.status !== 403) {
-          reportFailure(error);
-          return undefined;
-        }
-        allowed = false;
-        app.clearPluginAdminToken();
-      } finally {
-        st.busy = '';
-        st.progress = -1;
-        render();
-      }
     }
   }
 
@@ -104,10 +99,10 @@
   // The page changes only when someone does something here, so the 5 s
   // refresh reads it again only after a failure or while a restore waits.
   app.loadSettings = function loadSettings() {
-    const settled = st.system && st.certificate && st.backup && !Object.keys(st.errors).length;
+    const settled = st.system && st.certificate && st.backup && st.config && !Object.keys(st.errors).length;
     if (app.state.pollRequestContext && (st.busy || (settled && !st.backup.pending))) return Promise.resolve();
     render();
-    return Promise.all(['system', 'certificate', 'backup'].map(load)).then(() => app.markDataFresh());
+    return Promise.all(['system', 'certificate', 'backup', 'config'].map(load)).then(() => app.markDataFresh());
   };
 
   // ---- small parts ----
@@ -140,7 +135,10 @@
   function copyButton(value, label) {
     const button = h('button', { className: 'icon-button settings-copy', attrs: { type: 'button', 'aria-label': label, title: label } }, app.icon(ICON_COPY));
     let timer = 0;
-    button.addEventListener('click', async () => {
+    // A redraw keeps the button on the page and hands it this handler: the
+    // handlers below act on the element they run on, not on the one built here.
+    button.onclick = async (event) => {
+      const button = event.currentTarget;
       if (!(await app.copyText(value))) {
         app.notify('error', t('copy.failed'));
         return;
@@ -154,7 +152,7 @@
         button.classList.remove('is-done');
         button.setAttribute('aria-label', label);
       }, 1600);
-    });
+    };
     return button;
   }
 
@@ -172,7 +170,7 @@
     } else if (opts.disabled || st.busy) {
       item.disabled = true;
     }
-    item.addEventListener('click', onClick);
+    item.onclick = onClick;
     return item;
   }
 
@@ -181,7 +179,7 @@
     const input = h('input', { attrs: { type: 'checkbox', id, 'aria-describedby': id + 'Hint' } });
     input.checked = checked;
     input.disabled = !!st.busy || (opts.changes && readOnly());
-    input.addEventListener('change', () => onChange(input.checked));
+    input.onchange = (event) => onChange(event.currentTarget.checked);
     return h('div', 'settings-check', [
       input,
       h('div', 'settings-text', [h('label', { attrs: { for: id } }, label), h('p', { attrs: { id: id + 'Hint' } }, hint)])
@@ -297,47 +295,6 @@
     line.hidden = !text;
   }
 
-  // ---- the administrator token ----
-
-  // Asks for the token (kept in this tab, as on the Plugins page) and
-  // resolves to whether the server takes it.
-  function unlock() {
-    const configured = !st.system || st.system.administrator.configured;
-    const error = errorLine();
-    const token = h('input', { attrs: { type: 'password', id: 'settingsAdminToken', autocomplete: 'off', spellcheck: 'false', 'data-1p-ignore': 'true', 'data-lpignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other' } });
-    const body = configured
-      ? [h('p', {}, t('unlock.message')), h('label', { className: 'settings-field', attrs: { for: 'settingsAdminToken' } }, [h('span', {}, t('unlock.token')), token]), error]
-      : [h('p', {}, t('unlock.none')), codeLine(ADMIN_TOKEN_COMMAND, t('copy.command'))];
-    const dialog = openDialog({
-      id: 'settingsUnlockModal',
-      title: t('unlock.title'),
-      body,
-      async submit(self) {
-        const value = token.value.trim();
-        if (!value) { setError(error, t('unlock.required')); token.focus(); return; }
-        app.setPluginAdminToken(value);
-        self.locked = true;
-        let granted = false;
-        try {
-          granted = (await app.pluginAdminAPICall('GET', '/api/plugin-admin/status')).authorized === true;
-          if (!granted) setError(error, t('unlock.wrong'));
-        } catch (err) {
-          setError(error, failure(err));
-        }
-        self.locked = false;
-        if (!granted) { app.clearPluginAdminToken(); token.select(); return; }
-        self.close(true);
-      },
-      open(self) {
-        self.setActions(configured
-          ? [dialogButton(app.t('common.cancel'), () => self.close(), { cancel: true }), dialogButton(t('unlock.submit'), null, { submit: true })]
-          : [dialogButton(app.t('common.close'), () => self.close(), { cancel: true })]);
-        token.addEventListener('input', () => setError(error, ''));
-      }
-    });
-    return dialog.closed.then((value) => value === true);
-  }
-
   // ---- backups ----
 
   // The browser saves what the address answers; the session cookie goes
@@ -351,7 +308,7 @@
 
   async function exportBackup() {
     const secrets = st.includeSecrets;
-    const made = await run('export', () => call('POST', 'backup/export', { include_secrets: secrets }), secrets);
+    const made = await run('export', () => call('POST', 'backup/export', { include_secrets: secrets }));
     if (!made) return;
     saveFile(made.url, made.name);
     app.notify('success', t('export.done', { name: made.name, size: app.formatBytes(made.bytes) }));
@@ -361,7 +318,7 @@
     return new Promise((resolve, reject) => {
       const request = new XMLHttpRequest();
       request.open('POST', '/api/settings/backup/upload?name=' + encodeURIComponent(file.name));
-      const headers = app.authHeaders('POST', { 'Content-Type': 'application/gzip', 'X-Veer-Plugin-Admin': app.getPluginAdminToken() });
+      const headers = app.authHeaders('POST', { 'Content-Type': 'application/gzip' });
       Object.keys(headers).forEach((name) => request.setRequestHeader(name, headers[name]));
       request.upload.addEventListener('progress', (event) => {
         const progress = event.lengthComputable && event.total ? Math.floor((event.loaded / event.total) * 100) : -1;
@@ -403,7 +360,7 @@
       app.notify('error', t('error.too_large'));
       return;
     }
-    const status = await run('upload', () => sendBackup(file), true);
+    const status = await run('upload', () => sendBackup(file));
     if (status) showCandidate(status);
   }
 
@@ -415,8 +372,8 @@
     if (box) { box.focus({ preventScroll: true }); box.scrollIntoView({ block: 'nearest' }); }
   }
 
-  async function updateBackup(name, request, admin) {
-    const status = await run(name, request, admin);
+  async function updateBackup(name, request) {
+    const status = await run(name, request);
     if (!status) return false;
     st.backup = status;
     render();
@@ -428,7 +385,7 @@
   }
 
   async function dropRestore() {
-    if (await updateBackup('cancel', () => call('DELETE', 'backup/restore'), true)) app.notify('success', t('pending.dropped'));
+    if (await updateBackup('cancel', () => call('DELETE', 'backup/restore'))) app.notify('success', t('pending.dropped'));
   }
 
   async function restoreCandidate() {
@@ -440,7 +397,7 @@
     parts.push(t('restore.confirm.safety'));
     const confirmed = await app.confirmAction({ title: t('restore.confirm.title'), message: parts.join('\n\n'), confirmText: t('restore.confirm.submit'), danger: true });
     if (!confirmed) return;
-    const started = await run('restore', () => call('POST', 'backup/restore', { id: candidate.id, panel_access: access }), true);
+    const started = await run('restore', () => call('POST', 'backup/restore', { id: candidate.id, panel_access: access }));
     if (!started) { load('backup'); return; }
     if (started.restarting) watchRestore(started);
     else load('backup');
@@ -496,18 +453,18 @@
   }
 
   async function downloadSaved(name) {
-    const made = await run('saved', () => call('POST', 'backup/saved/' + encodeURIComponent(name) + '/download'), true);
+    const made = await run('saved', () => call('POST', 'backup/saved/' + encodeURIComponent(name) + '/download'));
     if (made) saveFile(made.url, made.name);
   }
 
   async function openSaved(name) {
-    const status = await run('open', () => call('POST', 'backup/saved/' + encodeURIComponent(name) + '/open'), true);
+    const status = await run('open', () => call('POST', 'backup/saved/' + encodeURIComponent(name) + '/open'));
     if (status) showCandidate(status);
   }
 
   async function deleteSaved(item) {
     const confirmed = await app.confirmAction({ title: t('saved.deleteTitle'), message: t('saved.deleteMessage', { time: when(item.created_at) }), confirmText: app.t('common.delete'), danger: true });
-    if (confirmed) await updateBackup('saved', () => call('DELETE', 'backup/saved/' + encodeURIComponent(item.name)), true);
+    if (confirmed) await updateBackup('saved', () => call('DELETE', 'backup/saved/' + encodeURIComponent(item.name)));
   }
 
   function candidateWarning(warning) {
@@ -569,12 +526,12 @@
 
   function renderBackup(backup) {
     const file = h('input', { attrs: { type: 'file', id: 'settingsBackupFile', accept: '.gz,.tgz,application/gzip', hidden: true } });
-    file.addEventListener('change', () => { const chosen = file.files[0]; file.value = ''; chooseBackup(chosen); });
+    file.onchange = (event) => { const input = event.currentTarget; const chosen = input.files[0]; input.value = ''; chooseBackup(chosen); };
     const last = backup.last_restore;
     const saved = backup.saved || [];
     const waiting = backup.pending || backup.restarting;
     const restore = [
-      line(t('restore.title'), t('restore.hint'), [file, button('settingsChooseBackup', uploadLabel(), () => file.click(), { changes: true, disabled: waiting, busy: st.busy === 'upload' })])
+      line(t('restore.title'), t('restore.hint'), [file, button('settingsChooseBackup', uploadLabel(), () => app.$('settingsBackupFile').click(), { changes: true, disabled: waiting, busy: st.busy === 'upload' })])
     ];
     if (waiting) {
       restore.push(note('warn', t(backup.restarting ? 'pending.restarting' : 'pending.message'),
@@ -797,7 +754,8 @@
           commandItem(t('commands.upgrade'), t('commands.upgradeHint'), BOOTSTRAP),
           rollback.present ? commandItem(t('commands.rollback'), t('commands.rollbackHint'), rollbackCommand(system)) : null
         ])
-      ])
+      ]),
+      st.config ? block([restartLine()]) : null
     ];
   }
 
@@ -822,44 +780,563 @@
     const chosen = app.getStartPage();
     const select = h('select', { className: 'settings-select', attrs: { id: 'settingsStartPage', 'aria-label': t('start.title') } }, startPageOptions(chosen));
     select.value = chosen;
-    select.addEventListener('change', () => {
-      app.setStartPage(select.value);
+    select.onchange = (event) => {
+      app.setStartPage(event.currentTarget.value);
       app.notify('success', t('start.saved'));
-    });
+    };
     return [block([line(t('start.title'), t('start.hint'), select)])];
   }
+
+  // ---- config.json ----
+
+  // The settings of config.json each sub-tab draws: a few everyday ones in
+  // view, the rest folded away (Advanced, Experimental, plugin limits) and
+  // closed until someone opens them.
+  const SECTIONS = ['general', 'dataplane', 'plugins', 'certificate', 'backup', 'system'];
+  const GROUPS = {
+    general: [
+      { id: 'panel', keys: ['web_bind', 'web_port', 'web_tls'] },
+      { id: 'signIn', keys: ['web_auth_realms', 'web_session_idle_minutes', 'web_session_max_hours'] },
+      { id: 'tags', keys: ['tags'] },
+      { id: 'browser', browser: true },
+      { id: 'accessMore', fold: 'advanced', keys: ['web_root_login', 'web_admin_groups', 'web_trusted_proxies'] }
+    ],
+    dataplane: [
+      { id: 'engine', keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'kernel_ipv6_maps'] },
+      { id: 'kernelMore', fold: 'advanced', grid: true, keys: ['kernel_engine_order', 'xdp_generic', 'kernel_rules_map_limit', 'kernel_flows_map_limit', 'kernel_nat_ports_map_limit', 'kernel_tcp_established_idle_timeout_seconds', 'kernel_nat_port_min', 'kernel_nat_port_max', 'max_workers', 'drain_timeout_hours'] },
+      { id: 'experimental', fold: 'experimental', grid: true, prefix: 'experimental_features.' }
+    ],
+    plugins: [
+      { id: 'pluginsMain', keys: ['plugins_enabled', 'plugins_dataplane_enabled', 'plugins_min_sandbox_level', 'plugins_require_signed_packages', 'plugins_remote_install_enabled'] },
+      { id: 'pluginsMore', fold: 'advanced', grid: true, keys: ['plugins_max_installed', 'plugins_max_staged', 'plugins_storage_limit_mb', 'plugins_repository_refresh_minutes'] },
+      { id: 'limits', fold: 'limits', grid: true, prefix: 'plugins_resource_limits.', parts: {
+        counts: ['objects_per_plugin', 'capabilities_per_plugin', 'programs_per_plugin', 'maps_per_plugin', 'hooks_per_plugin', 'resources_per_plugin', 'actions_per_plugin', 'services_per_plugin', 'virtual_interfaces_per_plugin'],
+        instructions: ['instructions_per_program', 'instructions_per_plugin'],
+        memory: ['map_memory_mb', 'plugin_map_memory_mb', 'global_map_memory_mb'],
+        storage: ['plugin_database_mb', 'global_database_mb', 'blob_objects_per_plugin', 'blob_object_mb', 'plugin_blob_mb', 'global_blob_mb', 'plugin_file_mb', 'global_file_mb'],
+        control: ['control_memory_mb', 'global_control_memory_mb', 'control_process_memory_mb', 'control_pids', 'global_control_pids', 'control_cpu_percent']
+      } }
+    ]
+  };
+  const BINDS = [['127.0.0.1', 'local'], ['0.0.0.0', 'ipv4'], ['::', 'all']];
+  const ENGINE_ORDERS = ['tc', 'xdp,tc', 'tc,xdp', 'xdp'];
+  const SANDBOX_LEVELS = ['none', 'minimal', 'partial', 'full'];
+  const PANEL_KEYS = ['web_bind', 'web_port', 'web_tls'];
+
+  const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  // A text the catalog may lack (hints of the folded settings): '' then.
+  function optional(key) {
+    const text = app.t('settings.' + key);
+    return text === 'settings.' + key ? '' : text;
+  }
+
+  function configFields() { return (st.config && st.config.fields) || []; }
+  function fieldOf(key) { return configFields().find((field) => field.key === key); }
+  function shownOnPage(field) { return field && !field.locked && field.available !== false; }
+  function label(field) { return t('cfg.' + field.key); }
+
+  // What a setting shows: its draft when it has one, else the file.
+  function shown(field) {
+    if (!own(st.draft, field.key)) return field.value;
+    return st.draft[field.key] === null ? field.default : st.draft[field.key];
+  }
+
+  function unitOf(key) {
+    if (/_minutes$/.test(key)) return 'minutes';
+    if (/_hours$/.test(key)) return 'hours';
+    if (/_seconds$/.test(key)) return 'seconds';
+    if (/_mb$/.test(key)) return 'mb';
+    if (/_percent$/.test(key)) return 'percent';
+    if (/_map_limit$/.test(key)) return 'entries';
+    return '';
+  }
+
+  function rangeText(field) {
+    return t(field.auto ? 'cfg.rangeAuto' : 'cfg.range', { min: field.min, max: field.max });
+  }
+
+  // A drafted value; back to what the file says, no draft at all.
+  function changeField(field, value, problem) {
+    if (problem) st.fieldErrors[field.key] = problem;
+    else delete st.fieldErrors[field.key];
+    if (same(value, field.value)) delete st.draft[field.key];
+    else st.draft[field.key] = value;
+    render();
+  }
+
+  // Back to the default: the setting leaves config.json when it was there.
+  function resetField(field) {
+    delete st.fieldErrors[field.key];
+    if (field.set && !same(field.value, field.default)) st.draft[field.key] = null;
+    else if (same(field.value, field.default)) delete st.draft[field.key];
+    else st.draft[field.key] = null;
+  }
+
+  function controlId(field) { return 'cfg-' + field.key.replace(/[^a-z0-9]+/gi, '-'); }
+
+  function splitList(text) {
+    return Array.from(new Set(String(text).split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean)));
+  }
+
+  function isAddress(text) {
+    return /^(\d{1,3}\.){3}\d{1,3}$/.test(text) && text.split('.').every((part) => Number(part) <= 255) || /^[0-9a-f:.]+$/i.test(text) && text.includes(':');
+  }
+
+  function numberControl(field, id, value, off, described) {
+    const input = h('input', { className: 'settings-input is-number', attrs: { type: 'number', id, inputmode: 'numeric', step: '1', min: String(field.auto ? 0 : field.min), max: String(field.max), placeholder: field.auto ? t('cfg.auto') : String(field.default), 'aria-describedby': described } });
+    input.value = field.auto && value === 0 ? '' : String(value);
+    input.disabled = off;
+    input.onchange = (event) => {
+      const text = event.currentTarget.value.trim();
+      if (!text) {
+        if (field.auto) changeField(field, 0);
+        else { resetField(field); render(); }
+        return;
+      }
+      const number = Number(text);
+      const whole = Number.isInteger(number);
+      const fits = whole && ((field.auto && number === 0) || (number >= field.min && number <= field.max));
+      changeField(field, whole ? number : text, fits ? '' : rangeText(field));
+    };
+    const unit = unitOf(field.key);
+    return h('span', 'settings-number', [input, unit ? h('span', 'settings-unit', t('unit.' + unit)) : null]);
+  }
+
+  function selectControl(id, described, options, value, off, onChange) {
+    const select = h('select', { className: 'settings-select', attrs: { id, 'aria-describedby': described } },
+      options.map(([choice, text]) => h('option', { attrs: { value: choice } }, text)));
+    select.value = value;
+    select.disabled = off;
+    select.onchange = (event) => onChange(event.currentTarget.value);
+    return select;
+  }
+
+  function choiceText(field, choice) {
+    const text = t('cfg.choice.' + field.key + '.' + choice);
+    return choice === field.default ? t('cfg.recommended', { choice: text }) : text;
+  }
+
+  function addressControl(field, id, value, off, described) {
+    const preset = BINDS.some(([address]) => address === value);
+    const custom = st.customBind || !preset;
+    const options = BINDS.map(([address, name]) => [address, t('cfg.bind.' + name)]).concat([['', t('cfg.bind.other')]]);
+    const select = selectControl(id, described, options, custom ? '' : value, off, (chosen) => {
+      st.customBind = !chosen;
+      if (chosen) changeField(field, chosen);
+      else render();
+    });
+    if (!custom) return select;
+    const input = h('input', { className: 'settings-input', attrs: { type: 'text', id: id + '-address', spellcheck: 'false', autocomplete: 'off', placeholder: '192.0.2.10', 'aria-label': label(field) } });
+    input.value = preset ? '' : value;
+    input.disabled = off;
+    input.onchange = (event) => {
+      const text = event.currentTarget.value.trim().replace(/^\[(.*)\]$/, '$1');
+      changeField(field, text, isAddress(text) ? '' : t('cfg.bindInvalid'));
+    };
+    return h('span', 'settings-address', [select, input]);
+  }
+
+  function subsetControl(field, id, value, off, described) {
+    if (field.key === 'kernel_engine_order') {
+      const options = ENGINE_ORDERS.map((order) => [order, t('cfg.order.' + order)]);
+      return selectControl(id, described, options, value.join(','), off, (chosen) => changeField(field, chosen.split(',')));
+    }
+    return h('span', { className: 'settings-choices', attrs: { role: 'group', id, 'aria-labelledby': id + '-label', 'aria-describedby': described } }, field.choices.map((choice) => {
+      const box = h('input', { attrs: { type: 'checkbox', id: id + '-' + choice } });
+      box.checked = value.includes(choice);
+      box.disabled = off;
+      box.onchange = (event) => {
+        const next = event.currentTarget.checked ? value.concat(choice) : value.filter((item) => item !== choice);
+        changeField(field, next, next.length ? '' : t('cfg.realmsNone'));
+      };
+      return h('label', { className: 'settings-choice', attrs: { for: box.id } }, [box, h('span', {}, t('cfg.realm.' + choice))]);
+    }));
+  }
+
+  function fieldControl(field) {
+    const id = controlId(field);
+    const value = shown(field);
+    const off = readOnly() || !!st.busy;
+    const described = id + '-hint';
+    switch (field.type) {
+      case 'bool': {
+        const input = h('input', { className: 'settings-switch', attrs: { type: 'checkbox', role: 'switch', id, 'aria-describedby': described } });
+        input.checked = value === true;
+        input.disabled = off;
+        input.onchange = (event) => changeField(field, event.currentTarget.checked);
+        return input;
+      }
+      case 'int': return numberControl(field, id, value, off, described);
+      case 'choice': return selectControl(id, described, field.choices.slice().reverse().map((choice) => [choice, choiceText(field, choice)]), value, off, (chosen) => changeField(field, chosen));
+      case 'address': return addressControl(field, id, value, off, described);
+      case 'subset': return subsetControl(field, id, value, off, described);
+      default: {
+        const input = h('input', { className: 'settings-input is-wide', attrs: { type: 'text', id, spellcheck: 'false', autocomplete: 'off', placeholder: t('cfg.listPlaceholder'), 'aria-describedby': described } });
+        input.value = (value || []).join(', ');
+        input.disabled = off;
+        input.onchange = (event) => changeField(field, splitList(event.currentTarget.value));
+        return input;
+      }
+    }
+  }
+
+  // One setting: its name, marks and hint, and the control.
+  function fieldRow(field, compact) {
+    const id = controlId(field);
+    const hint = optional('cfg.' + field.key + '.hint');
+    const error = st.fieldErrors[field.key];
+    const drafted = own(st.draft, field.key);
+    const marks = [];
+    if (field.apply === 'live') marks.push(h('span', 'settings-mark is-live', t('cfg.live')));
+    if (drafted) marks.push(h('span', 'settings-mark is-changed', t('cfg.changed')));
+    else if (field.pending) marks.push(h('span', 'settings-mark is-pending', t('cfg.pending')));
+    const name = field.type === 'subset' && field.key !== 'kernel_engine_order'
+      ? h('span', { className: 'settings-label-text', attrs: { id: id + '-label' } }, label(field))
+      : h('label', { attrs: { for: id, id: id + '-label' } }, label(field));
+    const row = h('div', 'settings-option' + (compact ? ' is-compact' : '') + (field.type === 'bool' ? ' is-switch' : '') + (error ? ' has-error' : ''), [
+      h('div', 'settings-text', [
+        h('div', 'settings-label', [name].concat(marks)),
+        hint ? h('p', { attrs: { id: id + '-hint' } }, hint) : null,
+        error ? h('p', { className: 'settings-option-error', attrs: { role: 'alert' } }, error) : null
+      ]),
+      h('div', 'settings-control', fieldControl(field))
+    ]);
+    row.patchKey = field.key;
+    return row;
+  }
+
+  function groupFields(group, keys) {
+    const names = keys || group.keys || configFields().filter((field) => field.key.startsWith(group.prefix)).map((field) => field.key.slice(group.prefix.length));
+    return names.map((name) => fieldOf((group.prefix || '') + name)).filter(shownOnPage);
+  }
+
+  function resetGroup(fields) {
+    fields.forEach(resetField);
+    render();
+  }
+
+  // A group in view: a card with its name on the left.
+  function groupCard(group, children) {
+    const hint = optional('group.' + group.id + '.hint');
+    const card = h('section', { className: 'settings-card', attrs: { 'aria-labelledby': 'settingsGroup-' + group.id } }, [
+      h('div', 'settings-card-head', [h('h2', { attrs: { id: 'settingsGroup-' + group.id } }, t('group.' + group.id)), hint ? h('p', 'section-desc', hint) : null]),
+      h('div', 'settings-card-body', children)
+    ]);
+    card.patchKey = group.id;
+    return card;
+  }
+
+  // A folded group: closed by default, with a count of what is not at its
+  // default and a way back to the defaults.
+  function foldCard(group, fields, body) {
+    const changed = fields.filter((field) => !same(shown(field), field.default)).length;
+    const summary = h('summary', {}, [
+      h('span', 'settings-more-title', t('fold.' + group.fold)),
+      h('span', 'settings-more-hint', t('group.' + group.id)),
+      changed ? h('span', 'settings-count', t('fold.changed', { count: changed })) : null
+    ]);
+    const reset = changed ? h('div', 'settings-more-actions', button('settingsReset-' + group.id, t('fold.reset'), () => resetGroup(fields), { changes: true })) : null;
+    const details = h('details', { className: 'settings-more', attrs: { id: 'settingsFold-' + group.id } }, [summary, h('div', 'settings-more-body', [body, reset])]);
+    details.patchKey = group.id;
+    return details;
+  }
+
+  function groupBlock(group) {
+    if (group.browser) return groupCard(group, renderPreferences());
+    const fields = groupFields(group);
+    if (!fields.length) return null;
+    let body;
+    if (group.parts) {
+      body = h('div', 'settings-parts', Object.keys(group.parts).map((part) => {
+        const rows = groupFields(group, group.parts[part]).map((field) => fieldRow(field, true));
+        const item = h('div', 'settings-part', [h('h4', {}, t('limits.' + part)), h('div', 'settings-grid', rows)]);
+        item.patchKey = part;
+        return item;
+      }));
+    } else {
+      body = h('div', group.grid ? 'settings-grid' : 'settings-options', fields.map((field) => fieldRow(field, !!group.grid)));
+    }
+    return group.fold ? foldCard(group, fields, body) : groupCard(group, [body]);
+  }
+
+  function renderConfigSection(section) {
+    if (!st.config) {
+      const waiting = st.errors.config
+        ? [line(t('loadFailed'), st.errors.config, button('settingsRetry-config', app.t('common.retry'), () => load('config')))]
+        : [h('p', 'settings-hint', app.t('common.loading'))];
+      return GROUPS[section].filter((group) => group.browser).map((group) => groupBlock(group))
+        .concat([groupCard({ id: section === 'general' ? 'panel' : (section === 'dataplane' ? 'engine' : 'pluginsMain') }, waiting)]);
+    }
+    const folds = [];
+    const cards = [];
+    GROUPS[section].forEach((group) => {
+      const item = groupBlock(group);
+      if (item) (group.fold ? folds : cards).push(item);
+    });
+    const note = h('p', 'settings-section-note', t('cfg.restartNote'));
+    note.patchKey = 'note';
+    return [note].concat(cards, folds.length ? [h('div', 'settings-folds', folds)] : []);
+  }
+
+  // ---- saving ----
+
+  function draftKeys() { return Object.keys(st.draft); }
+
+  function risks(changes) {
+    const next = (key) => {
+      const field = fieldOf(key);
+      if (!field || !own(changes, key)) return undefined;
+      return changes[key] === null ? field.default : changes[key];
+    };
+    const current = (key) => { const field = fieldOf(key); return field ? shown(field) : undefined; };
+    const out = [];
+    if (next('plugins_enabled') === false) out.push(t('risk.pluginsOff'));
+    if (next('plugins_dataplane_enabled') === false) out.push(t('risk.pluginDataplaneOff'));
+    if (next('plugins_remote_install_enabled') === true) out.push(t('risk.remoteInstall'));
+    if (next('plugins_require_signed_packages') === false) out.push(t('risk.unsigned'));
+    const level = next('plugins_min_sandbox_level');
+    const before = fieldOf('plugins_min_sandbox_level');
+    if (level && before && SANDBOX_LEVELS.indexOf(level) < SANDBOX_LEVELS.indexOf(before.value)) out.push(t('risk.sandbox'));
+    if ((own(changes, 'web_bind') || own(changes, 'web_tls')) && !['127.0.0.1', '::1'].includes(current('web_bind')) && current('web_tls') === false) out.push(t('risk.plainHttp'));
+    return out;
+  }
+
+  // The field a refusal names gets its text under it.
+  function fieldFailure(error) {
+    const payload = (error && error.payload) || {};
+    const field = payload.field && fieldOf(payload.field);
+    if (!field) return failure(error);
+    if (payload.code === 'invalid_value') {
+      st.fieldErrors[field.key] = payload.reason || failure(error);
+      return t('error.invalid_value', { field: label(field) });
+    }
+    if (payload.code === 'lockout') {
+      st.fieldErrors[field.key] = optional('lockout.' + field.key) || payload.reason || '';
+      return t('error.lockout', { field: label(field) });
+    }
+    return failure(error);
+  }
+
+  async function saveConfig() {
+    const changes = Object.assign({}, st.draft);
+    if (!Object.keys(changes).length || Object.keys(st.fieldErrors).length) return;
+    const warnings = risks(changes);
+    if (warnings.length) {
+      const confirmed = await app.confirmAction({ title: t('risk.title'), message: warnings.join('\n\n'), confirmText: t('risk.submit'), danger: true });
+      if (!confirmed) return;
+    }
+    if (st.busy) return;
+    st.busy = 'config';
+    render();
+    try {
+      st.config = await call('PUT', 'config', { revision: st.config.revision, changes });
+      const restart = Object.keys(changes).filter((key) => { const field = fieldOf(key); return field && field.apply !== 'live'; });
+      st.draft = {};
+      st.fieldErrors = {};
+      st.customBind = false;
+      app.notify('success', t(restart.length ? 'save.doneRestart' : 'save.done'));
+    } catch (error) {
+      if (error && error.message === 'unauthorized') return;
+      if (error && error.payload && error.payload.code === 'changed') {
+        app.notify('error', t('error.changed'));
+        load('config');
+      } else {
+        app.notify('error', fieldFailure(error));
+      }
+    } finally {
+      st.busy = '';
+      render();
+    }
+  }
+
+  function discardDraft() {
+    st.draft = {};
+    st.fieldErrors = {};
+    st.customBind = false;
+    render();
+  }
+
+  function renderSaveBar() {
+    const keys = draftKeys();
+    if (!keys.length) return [];
+    const restart = keys.filter((key) => { const field = fieldOf(key); return field && field.apply !== 'live'; }).length;
+    const invalid = Object.keys(st.fieldErrors).length;
+    const saving = st.busy === 'config';
+    return [
+      h('div', 'settings-savebar-text', [
+        h('strong', {}, keys.length === 1 ? t('save.one') : t('save.count', { count: keys.length })),
+        invalid ? h('span', 'settings-savebar-bad', t('save.invalid')) : (restart ? h('span', {}, t('save.restart', { count: restart })) : null)
+      ]),
+      h('div', 'settings-savebar-actions', [
+        button('settingsDiscard', t('save.discard'), discardDraft, { disabled: saving }),
+        button('settingsSave', t(saving ? 'save.working' : 'save.action'), saveConfig, { primary: true, changes: true, busy: saving, disabled: invalid > 0 })
+      ])
+    ];
+  }
+
+  // ---- restarting ----
+
+  function restartInfo() { return (st.config && st.config.restart) || {}; }
+
+  // Where the panel is after the restart, when a saved setting moves it.
+  function panelAddress() {
+    const pending = PANEL_KEYS.map(fieldOf).filter((field) => field && field.pending);
+    if (!pending.length) return '';
+    const tls = fieldOf('web_tls');
+    const port = fieldOf('web_port');
+    const host = window.location.hostname.includes(':') ? '[' + window.location.hostname + ']' : window.location.hostname;
+    const url = (tls && tls.value ? 'https://' : 'http://') + host + ':' + (port ? port.value : window.location.port) + '/';
+    return url === window.location.origin + '/' ? '' : url;
+  }
+
+  function renderRestartNotice() {
+    const pending = ((st.config && st.config.pending_restart) || []).map(fieldOf).filter(shownOnPage);
+    const info = restartInfo();
+    if (info.requested) return [note('info', t('restart.running'))];
+    if (!pending.length) return [];
+    const names = pending.slice(0, 4).map(label).join(t('listSeparator')) + (pending.length > 4 ? t('listSeparator') + '…' : '');
+    const text = [t('restart.pending', { fields: names })];
+    if (info.restore_pending) text.push(' ' + t('restart.withRestore'));
+    if (!info.available) text.push(' ' + t('restart.manual'));
+    return [note('info', text, info.available ? button('settingsRestartNow', t('restart.now'), restartVeer, { changes: true }) : null)];
+  }
+
+  async function restartVeer() {
+    const info = restartInfo();
+    const message = [t(info.hot ? 'restart.confirmHot' : 'restart.confirmCold')];
+    if (info.restore_pending) message.push(t('restart.withRestore'));
+    const confirmed = await app.confirmAction({ title: t('restart.confirmTitle'), message: message.join('\n\n'), confirmText: t('restart.submit') });
+    if (!confirmed) return;
+    const moved = panelAddress();
+    const started = await run('restart', () => call('POST', 'restart', {}));
+    if (started) watchRestart(moved);
+  }
+
+  // Waits for the daemon to come back, then reloads; a panel that moved
+  // is opened at its new address instead.
+  async function watchRestart(moved) {
+    const before = st.system && st.system.started_at;
+    const text = h('p', { attrs: { role: 'status' } }, moved ? t('restart.moved', { url: moved }) : t('restart.progress'));
+    const slow = h('p', { attrs: { hidden: true } }, t('restart.slow'));
+    const dialog = openDialog({
+      id: 'settingsRestartModal',
+      title: t('restart.title'),
+      dismissible: false,
+      body: [h('div', { className: 'settings-progress', attrs: { 'aria-hidden': 'true' } }), text, slow],
+      open: (self) => self.setActions(moved ? [dialogButton(t('restart.open'), () => { window.location.href = moved; })] : [])
+    });
+    if (typeof app.stopPolling === 'function') app.stopPolling();
+    if (moved) return;
+    const since = Date.now();
+    for (;;) {
+      await new Promise((resolve) => window.setTimeout(resolve, RESTART_POLL_MS));
+      const started = await startedAt();
+      if (started === 'signed-out' || (started && started !== before)) { window.location.reload(); return; }
+      if (slow.hidden && Date.now() - since > RESTART_SLOW_MS) {
+        slow.hidden = false;
+        dialog.setActions([dialogButton(t('progress.reload'), () => window.location.reload())]);
+      }
+    }
+  }
+
+  async function startedAt() {
+    try {
+      if (!(await fetch('/readyz', { cache: 'no-store' })).ok) return null;
+      const response = await fetch('/api/settings/system', { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Veer-Background': '1' } });
+      if (response.status === 401) return 'signed-out';
+      const system = response.ok ? await response.json() : null;
+      return system && system.started_at;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function restartLine() {
+    const info = restartInfo();
+    if (!st.config) return null;
+    if (!info.available) return line(t('restart.title'), t('restart.unavailable'));
+    return line(t('restart.title'), t(info.hot ? 'restart.hintHot' : 'restart.hint'),
+      button('settingsRestart', t('restart.now'), restartVeer, { changes: true, disabled: info.requested, busy: st.busy === 'restart' }));
+  }
+
 
   // ---- the page ----
 
   const cards = [
     ['backup', 'settingsBackupBody', renderBackup],
     ['certificate', 'settingsCertificateBody', renderCertificate],
-    ['system', 'settingsSystemBody', renderSystem],
-    ['', 'settingsPreferencesBody', renderPreferences]
+    ['system', 'settingsSystemBody', renderSystem]
   ];
 
   function cardContent(part, draw) {
-    if (!part || st[part]) return draw(st[part]);
+    if (st[part]) return draw(st[part]);
     if (!st.errors[part]) return [h('p', 'settings-hint', app.t('common.loading'))];
     return [line(t('loadFailed'), st.errors[part], button('settingsRetry-' + part, app.t('common.retry'), () => load(part)))];
   }
 
-  // Draws the cards again; what had the focus keeps it.
+  function sectionName(name) { return name.charAt(0).toUpperCase() + name.slice(1); }
+
+  function chooseSection(name, focus) {
+    if (!SECTIONS.includes(name) || st.section === name) return;
+    st.section = name;
+    render();
+    if (focus) app.$('settingsTab-' + name).focus();
+  }
+
+  // The sub-tabs: arrows, Home and End move between them.
+  function wireSectionTabs() {
+    const list = app.$('settingsTabs');
+    if (!list || list.dataset.wired) return;
+    list.dataset.wired = '1';
+    list.addEventListener('click', (event) => {
+      const tab = event.target.closest('[data-section]');
+      if (tab) chooseSection(tab.dataset.section, false);
+    });
+    list.addEventListener('keydown', (event) => {
+      const at = SECTIONS.indexOf(st.section);
+      const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: SECTIONS.length - 1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      chooseSection(SECTIONS[(to + SECTIONS.length) % SECTIONS.length], true);
+    });
+  }
+
+  // Draws the page again in place: what is selected, focused, opened or
+  // typed stays.
   function render() {
     if (app.state.activeTab !== 'settings') return;
     const banner = app.$('settingsReadOnly');
     if (!banner) return;
+    wireSectionTabs();
     banner.hidden = !readOnly();
-    banner.replaceChildren(app.icon(ICON_LOCK), h('span', {}, t('readOnly.banner')));
-    const focused = document.activeElement && document.activeElement.id;
+    app.patchChildren(banner, [app.icon(ICON_LOCK), h('span', {}, t('readOnly.banner'))]);
+    SECTIONS.forEach((name) => {
+      const tab = app.$('settingsTab-' + name);
+      const chosen = name === st.section;
+      tab.setAttribute('aria-selected', String(chosen));
+      tab.tabIndex = chosen ? 0 : -1;
+      app.$('settingsPanel-' + name).hidden = !chosen;
+    });
+    const notice = app.$('settingsNotice');
+    const notes = renderRestartNotice();
+    notice.hidden = !notes.length;
+    app.patchChildren(notice, notes);
+    ['general', 'dataplane', 'plugins'].forEach((name) => {
+      const body = app.$('settings' + sectionName(name) + 'Body');
+      app.patchChildren(body, renderConfigSection(name).filter(Boolean));
+      body.setAttribute('aria-busy', String(!st.config && !st.errors.config));
+    });
     cards.forEach(([part, id, draw]) => {
       const body = app.$(id);
-      const inside = focused && body.contains(document.activeElement);
-      body.replaceChildren(...cardContent(part, draw).filter(Boolean));
-      body.setAttribute('aria-busy', String(!!part && !st[part] && !st.errors[part]));
-      const again = inside ? document.getElementById(focused) : null;
-      if (again) again.focus({ preventScroll: true });
+      app.patchChildren(body, cardContent(part, draw).filter(Boolean));
+      body.setAttribute('aria-busy', String(!st[part] && !st.errors[part]));
     });
+    const bar = app.$('settingsSaveBar');
+    const saving = renderSaveBar();
+    bar.hidden = !saving.length || readOnly();
+    app.patchChildren(bar, saving);
   }
   app.renderSettings = render;
 

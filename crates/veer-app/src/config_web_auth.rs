@@ -10,9 +10,9 @@ use crate::config::{go_trim_space, normalize_bounded_config_value};
 use crate::model::Config;
 use crate::system_accounts::{contains_string, valid_system_account_name};
 
-// Web login realms. "token" is the web_token entered on the login page;
+// Web login realms. "token" is the API key entered on the login page;
 // "system" is a host account checked against /etc/shadow. Bearer requests
-// with web_token are API calls, not a realm, and always work.
+// with the API key are API calls, not a realm, and always work.
 pub const WEB_AUTH_REALM_SYSTEM: &str = "system";
 pub const WEB_AUTH_REALM_TOKEN: &str = "token";
 

@@ -206,8 +206,10 @@ fn a_restore_for_another_config_stops_the_start() {
 fn the_config_keeps_what_belongs_to_the_host() {
     let source = Install::new("source-marker");
     let target = Install::new("target");
-    std::fs::write(&source.host.config_path, "{\"web_port\": 1111, \"web_token\": \"source-web-token-0000001\", \"web_tls\": true, \"web_tls_cert_file\": \"/nowhere/a.crt\", \"web_tls_key_file\": \"/nowhere/a.key\", \"plugins_dir\": \"plugins\", \"plugins_remote_install_enabled\": true, \"max_workers\": 7}").unwrap();
-    std::fs::write(&target.host.config_path, "{\"web_port\": 2222, \"web_token\": \"target-web-token-0000001\", \"plugins_require_signed_packages\": true, \"max_workers\": 3}").unwrap();
+    // A backup from before the API key (its former name and a plugin
+    // administrator token) on a host with the key under its present name.
+    std::fs::write(&source.host.config_path, "{\"web_port\": 1111, \"web_token\": \"source-web-token-0000001\", \"plugin_admin_token\": \"source-admin-token-000001\", \"web_tls\": true, \"web_tls_cert_file\": \"/nowhere/a.crt\", \"web_tls_key_file\": \"/nowhere/a.key\", \"plugins_dir\": \"plugins\", \"plugins_remote_install_enabled\": true, \"max_workers\": 7}").unwrap();
+    std::fs::write(&target.host.config_path, "{\"web_port\": 2222, \"api_key\": \"target-web-token-0000001\", \"plugins_require_signed_packages\": true, \"max_workers\": 3}").unwrap();
     let (archive, _) = source.backup(true);
     let opened = open_host_backup(&archive, &target.path("opened"), &target.host).unwrap();
     let own = restored_config(&opened, &target.host, false).unwrap();
@@ -215,7 +217,7 @@ fn the_config_keeps_what_belongs_to_the_host() {
     for want in ["2222", "target-web-token-0000001", "\"max_workers\": 7", "\"plugins_require_signed_packages\": true"] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    for gone in ["1111", "source-web-token", "web_tls", "plugins_remote_install_enabled", "plugins_dir"] {
+    for gone in ["1111", "source-web-token", "source-admin-token", "web_tls", "plugins_remote_install_enabled", "plugins_dir"] {
         assert!(!text.contains(gone), "{gone}: {text}");
     }
     let all = restored_config(&opened, &target.host, true).unwrap();
@@ -224,7 +226,7 @@ fn the_config_keeps_what_belongs_to_the_host() {
     for want in ["1111", "source-web-token-0000001", "\"web_tls\": true", "\"plugins_require_signed_packages\": true"] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    assert!(!text.contains("plugins_remote_install_enabled"), "{text}");
+    assert!(!text.contains("plugins_remote_install_enabled") && !text.contains("\"api_key\""), "{text}");
     // Tokens can only come from a backup that has them.
     let (archive, _) = source.backup(false);
     let opened = open_host_backup(&archive, &target.path("opened-2"), &target.host).unwrap();

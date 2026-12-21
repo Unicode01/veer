@@ -1721,9 +1721,9 @@ workspace 是 `0700` 私有发布目录，包含 Ed25519 私钥、不可变包�
 
 同一插件、版本和 channel 的 archive digest 不可替换，撤销也不可取消。root 轮换由旧、新 root 双签；targets/snapshot/timestamp 轮换通过新 root 授权。客户端必须以 `public/metadata/root.json` 的原始 JSON 作为初始 trust root，并分别配置以 `/metadata/`、`/targets/` 结尾的 HTTPS URL。仓库撤销只阻止后续 stage/apply 并显示来源告警，不会自动卸载正在承担网络功能的插件。
 
-插件包安装、应用、回滚、卸载、信任密钥变更、Secret keyring 轮换、插件启停和代码热加载除了 `Authorization: Bearer <web_token>`，还要求 `X-Veer-Plugin-Admin: <plugin_admin_token>`。两个 token 必须不同；`plugin_admin_token` 为空时这些高权限 API 禁用，读取 catalog、历史、日志和审计不受影响。WebUI 只把插件管理员 token 保存在当前标签页的 `sessionStorage`。
+插件包安装、应用、回滚、卸载、信任密钥变更、Secret keyring 轮换、插件启停和代码热加载，和其他写操作一样只需要 API Key（`Authorization: Bearer <api_key>`）或已登录的网页会话，没有第二个令牌。远程安装默认关闭，只能在主机上设置 `plugins_remote_install_enabled` 开启。
 
-trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，该密钥签署的新包会在审核中显示高风险且不能从安装流程重新建立长期信任，但插件管理员仍可明确批准当前候选；添加新公钥时可设置 `replaces`，持久 rotation journal 会先确保新键存在，再把旧键写成 `revoked/replaced_by`，断电后启动恢复会幂等完成。
+trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，该密钥签署的新包会在审核中显示高风险且不能从安装流程重新建立长期信任，但管理员仍可明确批准当前候选；添加新公钥时可设置 `replaces`，持久 rotation journal 会先确保新键存在，再把旧键写成 `revoked/replaced_by`，断电后启动恢复会幂等完成。
 
 `backup` 使用 SQLite `VACUUM INTO` 创建一致性快照，并把数据库、Secret keyring、插件目录和 `plugins.veer-state` 写入带逐文件 SHA256 的有界归档。`restore` 只验证并暂存恢复请求，不在线替换运行中的数据库；服务下次启动会在打开 SQLite 前按 journal 切换四类状态，失败时恢复旧状态。用 `veer plugin restore --status|--retry|--cancel` 管理待处理请求。
 

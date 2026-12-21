@@ -1,9 +1,8 @@
-//! The management tokens of the config: `web_token` (Bearer, token login)
-//! and `plugin_admin_token` (`X-Veer-Plugin-Admin`). A config keeps each
-//! one in plaintext, or only as the lowercase hex SHA-256 of the token
-//! (`web_token_sha256`, `plugin_admin_token_sha256`). deploy.sh writes the
-//! hash form for new installs; `veer token` (crate::token_cli) converts an
-//! existing config or issues new tokens.
+//! The API key of the config (Bearer requests, the key login of the panel;
+//! `web_token` before it was renamed). A config keeps it in plaintext as
+//! `api_key`, or only as its lowercase hex SHA-256 as `api_key_sha256`.
+//! deploy.sh writes the hash form for new installs; `veer token`
+//! (crate::token_cli) converts an existing config or issues a new key.
 //!
 //! The daemon never needs a token back: it hashes what a client presents
 //! and compares digests, the same way for both forms. Tokens are random
@@ -125,10 +124,10 @@ mod tests {
     #[test]
     fn sha256_fields_normalize() {
         let hex = management_token_sha256_hex("x");
-        assert_eq!(normalize_management_token_sha256("web_token_sha256", &format!(" {} ", hex.to_ascii_uppercase())).unwrap(), hex);
-        assert_eq!(normalize_management_token_sha256("web_token_sha256", "  ").unwrap(), "");
-        let err = normalize_management_token_sha256("web_token_sha256", "sha256:abc").unwrap_err();
-        assert!(err.to_string().contains("web_token_sha256 must be 64 hexadecimal digits"), "{err}");
+        assert_eq!(normalize_management_token_sha256("api_key_sha256", &format!(" {} ", hex.to_ascii_uppercase())).unwrap(), hex);
+        assert_eq!(normalize_management_token_sha256("api_key_sha256", "  ").unwrap(), "");
+        let err = normalize_management_token_sha256("api_key_sha256", "sha256:abc").unwrap_err();
+        assert!(err.to_string().contains("api_key_sha256 must be 64 hexadecimal digits"), "{err}");
     }
 
     #[test]

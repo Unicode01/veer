@@ -119,7 +119,7 @@ fn migration_survives_crash_and_blocks_concurrent_writes() {
     let db = open_test_db();
     let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(crate::model::Config {
         plugins_dir: dir.0.to_string_lossy().into_owned(),
-        web_token: "migration-token".into(),
+        api_key: "migration-token".into(),
         ..Default::default()
     }));
     write_resource_migration_plugin(&dir.0, "1.0.0", 1, MIGRATION_SCHEMA_V1, "");

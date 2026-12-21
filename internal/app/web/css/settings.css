@@ -1,5 +1,6 @@
-/* Settings: one card per subject, its name on the left and the controls on the right. Inside a card,
-   hairlines part the routine from what changes the host; nothing is a card within a card. */
+/* Settings: sub-tabs under the page header, one subject at a time. Each group is a card with its
+   name on the left and the settings on the right; hairlines part one setting from the next, and
+   the rarely touched ones wait folded below. Nothing is a card within a card. */
 .settings-banner { display: flex; align-items: center; gap: 10px; margin: 0 0 20px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-md); line-height: 1.5; }
 .settings-banner[hidden] { display: none; }
 .settings-banner svg { flex: none; }
@@ -110,6 +111,113 @@
 .settings-progress::after { content: ''; position: absolute; inset: 0 auto 0 0; width: 36%; border-radius: inherit; background: var(--accent); animation: settings-progress 1.6s var(--ease) infinite; }
 @keyframes settings-progress { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
 @media (prefers-reduced-motion: reduce) { .settings-progress::after { width: 100%; opacity: .5; } }
+
+/* The sub-tabs: one line that scrolls sideways on a phone rather than wrapping. */
+.settings-subtabs { overflow-x: auto; scrollbar-width: none; }
+.settings-subtabs::-webkit-scrollbar { display: none; }
+.settings-subtabs button { flex: none; white-space: nowrap; }
+.settings-panel { min-width: 0; }
+.settings-panel:focus { outline: none; }
+.settings-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.settings-config { display: grid; gap: 0; min-width: 0; }
+.settings-notice { margin: 0 0 16px; }
+.settings-notice[hidden] { display: none; }
+.settings-section-note { margin: -4px 0 12px; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; }
+
+/* One setting: its name, marks and hint on the left, the control on the right. */
+.settings-options { display: grid; min-width: 0; }
+.settings-option { display: flex; align-items: center; justify-content: space-between; gap: 8px 32px; min-width: 0; padding: 14px 0; border-top: 1px solid var(--line); }
+.settings-options > .settings-option:first-child { padding-top: 0; border-top: 0; }
+.settings-options > .settings-option:last-child { padding-bottom: 0; }
+.settings-option > .settings-text { flex: 1 1 auto; }
+.settings-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.settings-label :is(label, .settings-label-text) { color: var(--ink); font-size: var(--fs-base); font-weight: 500; line-height: 1.45; }
+.settings-control { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; max-width: 100%; min-width: 0; }
+.settings-mark { padding: 0 7px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-xs); font-weight: 500; line-height: 18px; white-space: nowrap; }
+.settings-mark.is-live { color: var(--live); }
+.settings-mark.is-pending { color: var(--warn); }
+.settings-mark.is-changed { border-color: var(--line-strong); color: var(--ink); }
+.settings-text .settings-option-error { color: var(--danger); font-size: var(--fs-sm); }
+
+/* Controls: one height, one border, aligned to the right edge. */
+.settings-input { width: 260px; max-width: 100%; min-height: var(--h-ctl); padding: 5px 9px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); }
+.settings-input.is-number { width: 120px; font-variant-numeric: tabular-nums; text-align: right; }
+.settings-input.is-wide { width: 320px; }
+.settings-input::placeholder { color: var(--ink-2); opacity: .7; }
+:is(.settings-input, .settings-select):focus { border-color: var(--ink-2); outline: none; box-shadow: 0 0 0 3px var(--focus); }
+:is(.settings-input, .settings-select):disabled { cursor: not-allowed; opacity: .55; }
+.settings-option.has-error :is(.settings-input, .settings-select) { border-color: var(--danger); }
+.settings-number { display: inline-flex; align-items: center; gap: 8px; }
+.settings-unit { min-width: 2.5em; color: var(--ink-2); font-size: var(--fs-sm); }
+.settings-address { display: grid; gap: 8px; justify-items: end; }
+.settings-choices { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; }
+.settings-choice { display: inline-flex; align-items: center; gap: 8px; color: var(--ink); font-size: var(--fs-md); cursor: pointer; }
+.settings-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.settings-switch { position: relative; flex: none; width: 34px; height: 20px; margin: 0; border: 1px solid var(--line-strong); border-radius: var(--r-pill); background: var(--surface-2); cursor: pointer; appearance: none; -webkit-appearance: none; transition: background-color .15s var(--ease), border-color .15s var(--ease); }
+.settings-switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink-2); transition: transform .15s var(--ease), background-color .15s var(--ease); }
+.settings-switch:checked { border-color: var(--accent); background: var(--accent); }
+.settings-switch:checked::after { background: var(--on-accent); transform: translateX(14px); }
+.settings-switch:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+.settings-switch:disabled { cursor: not-allowed; opacity: .5; }
+@media (prefers-reduced-motion: reduce) { .settings-switch, .settings-switch::after { transition: none; } }
+
+/* Folded settings: closed by default, a count when something is not at its default. */
+.settings-folds { display: grid; gap: 12px; margin-top: 4px; }
+.settings-more { min-width: 0; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-solid); }
+.settings-more > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 16px 28px; color: var(--ink); cursor: pointer; list-style: none; }
+.settings-more > summary::-webkit-details-marker { display: none; }
+.settings-more > summary::before { content: ''; flex: none; align-self: center; width: 6px; height: 6px; margin-right: 2px; border-right: 1.5px solid var(--ink-2); border-bottom: 1.5px solid var(--ink-2); transform: rotate(-45deg); transition: transform .15s var(--ease); }
+.settings-more[open] > summary::before { transform: rotate(45deg); }
+.settings-more > summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus); border-radius: var(--r-lg); }
+.settings-more-title { font-size: var(--fs-base); font-weight: 500; }
+.settings-more-hint { flex: 1 1 16em; min-width: 0; color: var(--ink-2); font-size: var(--fs-md); }
+.settings-count { padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--r-pill); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; }
+.settings-more-body { display: grid; gap: 20px; padding: 4px 28px 24px; }
+.settings-more-actions { display: flex; justify-content: flex-end; padding-top: 16px; border-top: 1px solid var(--line); }
+@media (prefers-reduced-motion: reduce) { .settings-more > summary::before { transition: none; } }
+
+/* Folded settings sit two to a row: name and hint above, control below. */
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; min-width: 0; }
+.settings-option.is-compact { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 8px; padding: 12px 0; }
+.settings-option.is-compact.is-switch { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.settings-option.is-compact .settings-control { justify-content: flex-start; }
+.settings-option.is-compact .settings-text p { font-size: var(--fs-sm); }
+.settings-option.is-compact .settings-label :is(label, .settings-label-text) { font-size: var(--fs-md); }
+.settings-option.is-compact :is(.settings-select, .settings-input:not(.is-number)) { width: 100%; }
+.settings-grid > .settings-option:nth-child(-n + 2) { border-top: 0; }
+.settings-parts { display: grid; gap: 20px; }
+.settings-part h4 { margin: 0 0 4px; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 500; }
+
+/* The bar that holds unsaved changes, at the bottom of the screen while there are some. */
+.settings-savebar { position: sticky; bottom: 16px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 24px; margin-top: 16px; padding: 12px 16px 12px 20px; border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface-solid); box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.settings-savebar[hidden] { display: none; }
+.settings-savebar-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; min-width: 0; font-size: var(--fs-md); }
+.settings-savebar-text strong { color: var(--ink); font-weight: 500; }
+.settings-savebar-text span { color: var(--ink-2); }
+.settings-savebar-text .settings-savebar-bad { color: var(--danger); }
+.settings-savebar-actions { display: flex; gap: 8px; }
+.patchbay .settings-savebar :is(.mini-btn, .primary-button) { min-height: var(--h-ctl); padding: 5px 14px; font-size: var(--fs-md); }
+.patchbay .settings-savebar .mini-btn { color: var(--ink); }
+
+@media (max-width: 1079px) {
+    .settings-more > summary { padding: 14px 20px; }
+    .settings-more-body { padding: 4px 20px 20px; }
+}
+@media (max-width: 679px) {
+    .settings-option { flex-direction: column; align-items: stretch; gap: 10px; }
+    .settings-option.is-switch { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .settings-control { justify-content: flex-start; }
+    .settings-option:not(.is-switch) :is(.settings-select, .settings-input:not(.is-number), .settings-address) { width: 100%; }
+    .settings-address { justify-items: stretch; }
+    .settings-choices { justify-content: flex-start; }
+    .settings-grid { grid-template-columns: minmax(0, 1fr); }
+    .settings-grid > .settings-option:nth-child(2) { border-top: 1px solid var(--line); }
+    .settings-more > summary { padding: 14px 16px; }
+    .settings-more-body { padding: 4px 16px 16px; }
+    .settings-savebar { bottom: 8px; padding: 12px; }
+    .settings-savebar-actions { width: 100%; }
+    .settings-savebar-actions > button { flex: 1; }
+}
 
 @media (max-width: 1079px) {
     .patchbay .settings-card { grid-template-columns: minmax(0, 1fr); gap: 20px; }

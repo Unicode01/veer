@@ -43,6 +43,40 @@ pub const PLUGIN_DEFAULT_CONTROL_PIDS: i64 = 64;
 pub const PLUGIN_DEFAULT_GLOBAL_CONTROL_PIDS: i64 = 512;
 pub const PLUGIN_DEFAULT_CONTROL_CPU_PERCENT: i64 = 200;
 
+/// Each limit of `plugins_resource_limits` as (name, default, lowest,
+/// highest): what [`normalize_plugin_resource_limit_config`] keeps a value
+/// in, for the Settings page (host_config.rs tests that they agree).
+pub const PLUGIN_RESOURCE_LIMIT_BOUNDS: &[(&str, i64, i64, i64)] = &[
+    ("objects_per_plugin", PLUGIN_DEFAULT_MAX_OBJECTS_PER_PLUGIN, 1, 128),
+    ("capabilities_per_plugin", PLUGIN_DEFAULT_MAX_CAPABILITIES_PER_PLUGIN, 1, 1024),
+    ("programs_per_plugin", PLUGIN_DEFAULT_MAX_PROGRAMS_PER_PLUGIN, 1, 2048),
+    ("maps_per_plugin", PLUGIN_DEFAULT_MAX_MAPS_PER_PLUGIN, 1, 2048),
+    ("hooks_per_plugin", PLUGIN_DEFAULT_MAX_HOOKS_PER_PLUGIN, 1, 1024),
+    ("resources_per_plugin", PLUGIN_DEFAULT_MAX_RESOURCES_PER_PLUGIN, 1, 1024),
+    ("actions_per_plugin", PLUGIN_DEFAULT_MAX_ACTIONS_PER_PLUGIN, 1, 1024),
+    ("services_per_plugin", PLUGIN_DEFAULT_MAX_SERVICES_PER_PLUGIN, 1, 1024),
+    ("virtual_interfaces_per_plugin", PLUGIN_DEFAULT_MAX_VIRTUAL_IFACES_PER_PLUGIN, 1, 1024),
+    ("instructions_per_program", PLUGIN_DEFAULT_MAX_INSTRUCTIONS_PER_PROGRAM, 4096, 1_000_000),
+    ("instructions_per_plugin", PLUGIN_DEFAULT_MAX_INSTRUCTIONS_PER_PLUGIN, 4096, 16_000_000),
+    ("map_memory_mb", PLUGIN_DEFAULT_MAX_MAP_MEMORY_MB, 1, 16384),
+    ("plugin_map_memory_mb", PLUGIN_DEFAULT_MAX_PLUGIN_MAP_MEMORY_MB, 1, 32768),
+    ("global_map_memory_mb", PLUGIN_DEFAULT_MAX_GLOBAL_MAP_MEMORY_MB, 1, 65536),
+    ("plugin_database_mb", PLUGIN_DEFAULT_MAX_PLUGIN_DATABASE_MB, 1, 16384),
+    ("global_database_mb", PLUGIN_DEFAULT_MAX_GLOBAL_DATABASE_MB, 1, 65536),
+    ("blob_objects_per_plugin", PLUGIN_DEFAULT_MAX_BLOB_OBJECTS_PER_PLUGIN, 1, 65536),
+    ("blob_object_mb", PLUGIN_DEFAULT_MAX_BLOB_OBJECT_MB, 1, 4096),
+    ("plugin_blob_mb", PLUGIN_DEFAULT_MAX_PLUGIN_BLOB_MB, 1, 65536),
+    ("global_blob_mb", PLUGIN_DEFAULT_MAX_GLOBAL_BLOB_MB, 1, 262144),
+    ("plugin_file_mb", PLUGIN_DEFAULT_MAX_PLUGIN_FILE_MB, 1, 1 << 20),
+    ("global_file_mb", PLUGIN_DEFAULT_MAX_GLOBAL_FILE_MB, 1, 1 << 22),
+    ("control_memory_mb", PLUGIN_DEFAULT_CONTROL_MEMORY_MB, 32, 16384),
+    ("global_control_memory_mb", PLUGIN_DEFAULT_GLOBAL_CONTROL_MEMORY_MB, 32, 65536),
+    ("control_process_memory_mb", PLUGIN_DEFAULT_CONTROL_PROCESS_MEMORY_MB, 16, 16384),
+    ("control_pids", PLUGIN_DEFAULT_CONTROL_PIDS, 1, 4096),
+    ("global_control_pids", PLUGIN_DEFAULT_GLOBAL_CONTROL_PIDS, 1, 65536),
+    ("control_cpu_percent", PLUGIN_DEFAULT_CONTROL_CPU_PERCENT, 10, 6400),
+];
+
 /// Go `normalizePluginResourceLimitConfig`. On error Go returns a zero
 /// config with the error; callers only use the error then.
 pub fn normalize_plugin_resource_limit_config(mut cfg: PluginResourceLimitConfig) -> Result<PluginResourceLimitConfig> {

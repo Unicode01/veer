@@ -2,7 +2,7 @@
   'use strict';
 
   // Panel sign-in. The browser keeps no credential: logging in (with a
-  // system account or the access token) gets an HttpOnly session cookie, and
+  // system account or the API key) gets an HttpOnly session cookie, and
   // requests that change something carry the session's CSRF token. A token
   // that an older panel saved in localStorage is exchanged for a session once
   // and then deleted.
@@ -441,7 +441,6 @@
     }
     app.state.session = null;
     app.clearLegacyToken();
-    if (typeof app.clearPluginAdminToken === 'function') app.clearPluginAdminToken();
     app.renderSessionIdentity();
     app.showTokenModal({ loggedOut: true });
     return true;
@@ -465,7 +464,7 @@
     // user, so it shows the method instead.
     const user = system ? (identity.user || String(identity.name || '').replace(/@system$/, '')) : '';
     el.identityName.textContent = system ? user : app.t('auth.realm.token');
-    if (el.identityRealm) el.identityRealm.textContent = system ? app.t('auth.realm.system') : 'web_token';
+    if (el.identityRealm) el.identityRealm.textContent = app.t(system ? 'auth.realm.system' : 'auth.realm.keySession');
     if (el.identityAvatar) {
       el.identityAvatar.dataset.realm = system ? 'system' : 'token';
       el.identityAvatar.dataset.initial = system ? (Array.from(user)[0] || '?').toUpperCase() : '';

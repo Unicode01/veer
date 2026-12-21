@@ -46,7 +46,7 @@ VEER_INSTALL_PLUGINS=1 bash <(curl -fsSL https://raw.githubusercontent.com/Unico
 bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/main/bootstrap.sh) -- --no-inherit-stats
 ```
 
-`WEB_BIND=0.0.0.0` makes the management interface accept remote connections. New installations use HTTPS for it by default (`web_tls: true`, self-signed certificate). Upgrading keeps an existing installation as it is: if `config.json` has no `web_tls`, it is written as `false` and plain HTTP stays in use; redeploy with `WEB_TLS=true`, or change the configuration and restart, to turn HTTPS on, and use `WEB_TLS=false` to turn it off. Use a plain HTTP management interface only inside a trusted management network or a VPN. See "HTTPS for the management interface" below. In a new installation `config.json` keeps only the SHA-256 of the two tokens (`web_token_sha256`, `plugin_admin_token_sha256`); the tokens themselves are shown once in the terminal at the end of the first installation, so save them then. Without a terminal (automated deployment, for example) they are not shown; `veer token reset --web` makes a new one. Upgrading leaves the tokens written the way they were; see "Keeping only the SHA-256 of tokens" below. `WEB_AUTH_REALMS` selects the ways to sign in on the web page: new installations default to `system,token` (an administrator account of the host, or the access token), an upgrade keeps what is set and writes `token` where nothing was; see "Web sign-in" below. For a new configuration that does not listen on loopback, for a first change from loopback to a remote address, and for an explicit token change while listening remotely, `deploy.sh` requires `web_token` (and a `plugin_admin_token` that is not empty) to have at least 24 characters; the random 32 character tokens made by the one-command deployment satisfy this. To stay compatible with existing and hand-managed configurations, Veer itself only logs a security warning about a short token on a remote listener and does not refuse to start. Plan to rotate such tokens, but do not replace one without updating WHMCS and other API clients at the same time.
+`WEB_BIND=0.0.0.0` makes the management interface accept remote connections. New installations use HTTPS for it by default (`web_tls: true`, self-signed certificate). Upgrading keeps an existing installation as it is: if `config.json` has no `web_tls`, it is written as `false` and plain HTTP stays in use; redeploy with `WEB_TLS=true`, or change the configuration and restart, to turn HTTPS on, and use `WEB_TLS=false` to turn it off. Use a plain HTTP management interface only inside a trusted management network or a VPN. See "HTTPS for the management interface" below. In a new installation `config.json` keeps only the SHA-256 of the API Key (`api_key_sha256`); the key itself is shown once in the terminal at the end of the first installation, so save it then. Without a terminal (automated deployment, for example) it is not shown; `veer token reset` makes a new one. Upgrading keeps the key and the way it is written, moves a `web_token` of earlier versions to `api_key` and drops the retired `plugin_admin_token`; see "Keeping only the SHA-256 of the API Key" below. `WEB_AUTH_REALMS` selects the ways to sign in on the web page: new installations default to `system,token` (an administrator account of the host, or the API Key), an upgrade keeps what is set and writes `token` where nothing was; see "Web sign-in" below. For a new configuration that does not listen on loopback, for a first change from loopback to a remote address, and for an explicit key change while listening remotely, `deploy.sh` requires the API Key (`API_KEY`; `WEB_TOKEN` is still accepted as its former name) to have at least 24 characters; the random 32 character key made by the one-command deployment satisfies this. To stay compatible with existing and hand-managed configurations, Veer itself only logs a security warning about a short key on a remote listener and does not refuse to start. Plan to rotate such a key, but do not replace it without updating WHMCS and other API clients at the same time.
 
 By default `bootstrap.sh` downloads `veer-linux-<arch>.tar.gz` for the host's architecture from the latest [GitHub Release](https://github.com/Unicode01/veer/releases), checks it against `sha256sums.txt` of the same release, and installs or hot-updates with the `deploy.sh` in the package. The target host needs only the runtime dependencies; Go, clang and Git are not installed. These variables control the way of installation:
 
@@ -123,7 +123,7 @@ Core features:
 - Managed networks: create a bridge or manage an existing bridge, with IPv4 DHCP, reservations and automatic egress NAT
 - IPv6 assignment: hand out a `/128` or `/64` to an interface
 - Diagnostics page: kernel runtime, worker state, and statistics of rules, sites, ranges and egress NAT (including the exits of plugins)
-- Settings page: full backups and restores, the certificate of the panel, the version with its maintenance commands, and the page the panel opens on
+- Settings page, in sub-tabs: the common settings of `config.json` (panel access, dataplane, plugins) with the rest folded under Advanced, saved together and applied by a restart from the page where needed; full backups and restores; the certificate of the panel; the version with its maintenance commands; and the page the panel opens on
 
 Around them:
 
@@ -207,9 +207,9 @@ Copy-Item config.example.json config.json
 
 Edit `config.json`:
 
-- `web_token` must be a real random value
-- `change-me-to-a-secure-token` cannot be kept
-- To keep no plain text in the configuration, use `web_token_sha256` instead (see "Keeping only the SHA-256 of tokens" below)
+- `api_key` must be a real random value
+- `change-me-to-a-secure-api-key` cannot be kept
+- To keep no plain text in the configuration, use `api_key_sha256` instead (see "Keeping only the SHA-256 of the API Key" below)
 
 Start it (run `sh scripts/build-all-ebpf.sh` first to build the eBPF objects to embed and the plugin worker for this host):
 
@@ -226,10 +226,10 @@ http://127.0.0.1:8080
 API authentication:
 
 ```text
-Authorization: Bearer <web_token>
+Authorization: Bearer <api_key>
 ```
 
-Sign in on the web page with `web_token` (the access token), or with an administrator account of the host after adding `system` to `web_auth_realms` (see "Web sign-in" below).
+Sign in on the web page with the API Key, or with an administrator account of the host after adding `system` to `web_auth_realms` (see "Web sign-in" below).
 
 ## Configuration
 
@@ -242,9 +242,9 @@ Main settings:
 - `web_bind`: the address the Web UI and API listen on, `127.0.0.1` by default
 - `web_ui_enabled`: whether the static Web UI is served; when off, `/api/*`, `/metrics`, `/debug/pprof/`, `/healthz` and `/readyz` remain
 - `web_port`: the port to listen on
-- `web_token`: the Bearer token of the API, and the access token for signing in on the web page
-- `web_token_sha256`: instead of `web_token`, keeps only the token's SHA-256 (64 hexadecimal digits); use either this or `web_token`, see "Keeping only the SHA-256 of tokens" below
-- `web_auth_realms`: the ways to sign in on the web page, `system` (accounts of the host) and/or `token` (the access token); without this setting only `token`. `deploy.sh` writes `["system", "token"]` in new installations, see "Web sign-in" below
+- `api_key`: the API Key: the Bearer token of the API, the key for signing in on the web page, and enough for every operation, plugin administration included. Configurations of earlier versions call it `web_token`; that still loads, and the next deployment or `veer token hash` renames it
+- `api_key_sha256`: instead of `api_key`, keeps only the key's SHA-256 (64 hexadecimal digits); use either this or `api_key`, see "Keeping only the SHA-256 of the API Key" below
+- `web_auth_realms`: the ways to sign in on the web page, `system` (accounts of the host) and/or `token` (the API Key); without this setting only `token`. `deploy.sh` writes `["system", "token"]` in new installations, see "Web sign-in" below
 - `web_session_idle_minutes` / `web_session_max_hours`: the idle timeout of a web session (30 minutes by default, 1–1440) and its longest life (12 hours by default, 1–720)
 - `web_admin_groups`: the groups whose members may sign in with a system account besides uid 0, `["sudo", "wheel"]` by default; `[]` allows uid 0 only
 - `web_root_login`: whether uid 0 accounts may sign in directly, `true` by default
@@ -259,8 +259,6 @@ Main settings:
 - `plugins_min_sandbox_level`: the resource limits required for the processes plugins run (`process.start`): `none`, `minimal`, `partial` or `full`; `full` by default, which refuses to start a process when no cgroup limits can be set up
 - `plugins_remote_install_enabled`: whether plugins can be installed, updated, rolled back and removed remotely, repositories and trust managed, and code reloaded; off by default, with the entries hidden in the WebUI. While it is off, a locally trusted plugin may be granted the `exec` permission; when it is on, exec is forbidden. It can be changed only in the configuration on the host, followed by a restart; plugin pages and access to resources and actions are not affected
 - `plugins_require_signed_packages`: whether plugin packages need an Ed25519 signature that can be verified on its own; on by default. A publisher seen for the first time can be confirmed in the installation review, so no trust list has to be kept beforehand; in a development environment it can be turned off, after which unsigned packages can be approved
-- `plugin_admin_token`: a separate, highly privileged token for installing, trusting, enabling, disabling and hot-loading plugins; while it is empty the write APIs for this are disabled, and otherwise it must differ from `web_token`
-- `plugin_admin_token_sha256`: instead of `plugin_admin_token`, keeps only its SHA-256; use either this or `plugin_admin_token`
 - `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`: the limits on installed plugins, staged plugins and the total persistent state of plugins; `plugins_repository_refresh_minutes` sets how often the TUF metadata is refreshed in the background when both plugins and remote installation are enabled
 - With `plugins_enabled=true`, `lab` / `preview` / `stable` plugins can run their control scripts; entering the external dataplane (TC/XDP/Netfilter) also needs `plugins_dataplane_enabled`; `deprecated` plugins are always disabled
 - `plugins_dir`: the runtime plugin directory, `plugins` by default
@@ -307,9 +305,9 @@ The Settings page of the WebUI shows the certificate in use (fingerprint, names,
 The WebUI has two ways to sign in, chosen by `web_auth_realms`:
 
 - **System account** (`system`): the account and password of the host, similar to `root@pam` in PVE; after signing in the identity is shown as `root@system` or `alice@system`.
-- **Access token** (`token`): enter the access token (`web_token`, or the token that belongs to `web_token_sha256`); the identity is shown as `token`.
+- **API Key** (`token`): enter the API Key (the one in `api_key`, or the key that belongs to `api_key_sha256`); the identity is shown as `token`.
 
-`deploy.sh` writes `["system", "token"]` in new installations; when upgrading an installation without this setting it writes `["token"]`, which behaves as before. To turn system accounts on, redeploy with `WEB_AUTH_REALMS=system,token`, or change the configuration and restart. Scripts and integrations call the API with `Authorization: Bearer <web_token>` and are not affected by the sign-in methods.
+`deploy.sh` writes `["system", "token"]` in new installations; when upgrading an installation without this setting it writes `["token"]`, which behaves as before. To turn system accounts on, redeploy with `WEB_AUTH_REALMS=system,token`, or change the configuration and restart. Scripts and integrations call the API with `Authorization: Bearer <api_key>` and are not affected by the sign-in methods.
 
 **System accounts**
 
@@ -329,23 +327,23 @@ The WebUI has two ways to sign in, chosen by `web_auth_realms`:
 
 **Sessions**
 
-After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, and Secure over HTTPS), and the browser no longer stores the token. A `web_token` stored in the browser by earlier versions is exchanged for a session and deleted when the panel is opened.
+After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, and Secure over HTTPS), and the browser no longer stores the key. A key stored in the browser by earlier versions is exchanged for a session and deleted when the panel is opened.
 
 - **Life time:** a session ends after `web_session_idle_minutes` (30 by default) minutes without activity, or `web_session_max_hours` (12 by default) hours after signing in. The panel's automatic refresh does not count as activity.
 - **Restarts:** sessions are signed with `auth/session.key` in the installation directory and stay valid across restarts and hot restarts. Deleting this file and restarting ends all sessions at once.
-- **Invalidation:** signing out revokes the session. It also ends at once when a system account's password changes or the account is locked, expires or leaves the administrator groups, and, for access token sessions, when `web_token` is rotated.
+- **Invalidation:** signing out revokes the session. It also ends at once when a system account's password changes or the account is locked, expires or leaves the administrator groups, and, for API Key sessions, when the key is rotated.
 - **Writes:** write requests with the cookie must carry the CSRF token given at sign-in, and their `Origin` is checked; see [API.md](API.md#web-sign-in-and-sessions).
 
-**Keeping only the SHA-256 of tokens**
+**Keeping only the SHA-256 of the API Key**
 
-`config.json` can do without the tokens themselves and keep only their SHA-256 (64 hexadecimal digits): `web_token_sha256` instead of `web_token`, and `plugin_admin_token_sha256` instead of `plugin_admin_token`, one of the two for each token. Clients, WHMCS and the web sign-in still use the token itself; the server computes the SHA-256 of what it receives and compares. The hash in the configuration cannot be used as a token. The tokens made by the deployment script are 32 random letters and digits, for which SHA-256 is enough to prevent recovery from the hash. A token you choose yourself must be long and random enough, or it can be found by offline guessing once the configuration leaks.
+`config.json` can do without the key itself and keep only its SHA-256 (64 hexadecimal digits): `api_key_sha256` instead of `api_key`, one of the two. Clients, WHMCS and the web sign-in still use the key itself; the server computes the SHA-256 of what it receives and compares. The hash in the configuration cannot be used as a key. The key made by the deployment script is 32 random letters and digits, for which SHA-256 is enough to prevent recovery from the hash. A key you choose yourself must be long and random enough, or it can be found by offline guessing once the configuration leaks.
 
-- **New installations:** `deploy.sh` writes only the SHA-256; the tokens are shown once in the terminal at the end of the deployment.
-- **Existing installations:** an upgrade keeps the way the tokens are written and does not convert them. To convert, run `veer token hash` on the host: it replaces the plain tokens in the configuration with their SHA-256. The tokens stay the same, so clients need no change; make sure they are saved somewhere else first, because the host no longer keeps them afterwards.
-- **A token is lost or should be rotated:** `veer token reset --web` (or `--plugin-admin`, or both) makes a new random token, keeps only its SHA-256 and prints it this one time; clients with the old token must change to the new one.
-- Both commands change the `config.json` in the directory of `veer` by default (`--install-dir` and `--config` select another). They change only the token settings, keep everything else and its order, and take effect after `systemctl restart veer`. After either change, web sessions signed in with the token have to sign in again.
-- This only keeps tokens from leaking when `config.json` alone gets out (a pasted configuration, a screenshot, a configuration backup). In the same directory, `auth/session.key` signs the sessions and `*.veer-secrets.key` encrypts plugin secrets; they must be directly usable and cannot be replaced by hashes, so a backup of the whole installation directory is still sensitive data.
-- v0.4.2 and earlier do not know these two settings and refuse to start because `web_token` is empty. Before downgrading, change `web_token_sha256` and `plugin_admin_token_sha256` back to `web_token` and `plugin_admin_token` with the tokens themselves.
+- **New installations:** `deploy.sh` writes only the SHA-256; the key is shown once in the terminal at the end of the deployment.
+- **Existing installations:** an upgrade keeps the way the key is written and does not convert it. To convert, run `veer token hash` on the host: it replaces the plain key in the configuration with its SHA-256. The key stays the same, so clients need no change; make sure it is saved somewhere else first, because the host no longer keeps it afterwards.
+- **The key is lost or should be rotated:** `veer token reset` makes a new random key, keeps only its SHA-256 and prints it this one time; clients with the old key must change to the new one.
+- Both commands change the `config.json` in the directory of `veer` by default (`--install-dir` and `--config` select another). They change only the key settings (a `web_token` of earlier versions is written as `api_key`, and a leftover plugin administrator token is deleted), keep everything else and its order, and take effect after `systemctl restart veer`. After either change, web sessions signed in with the key have to sign in again.
+- This only keeps the key from leaking when `config.json` alone gets out (a pasted configuration, a screenshot, a configuration backup). In the same directory, `auth/session.key` signs the sessions and `*.veer-secrets.key` encrypts plugin secrets; they must be directly usable and cannot be replaced by hashes, so a backup of the whole installation directory is still sensitive data.
+- Versions before the rename know the key only as `web_token` / `web_token_sha256`, and v0.4.2 and earlier know only `web_token`. Before downgrading, rename `api_key` back to `web_token` (or `api_key_sha256` to `web_token_sha256`); the automatic rollback of `deploy.sh` restores the old configuration by itself.
 
 **Read-only mode:** `veer readonly on` lets the panel and the API over the network read but not change anything (writes get `423`, and the panel shows "Read-only" in its lower left corner). To make changes, use `veer readonly off`, or `veer readonly off --for 30m` to open it for a while and have it restored automatically. The `veer` commands on the host are not affected. See [API.md](API.md#read-only-mode).
 
@@ -366,7 +364,7 @@ veer backup cancel                        # drops a waiting restore
 ```
 
 - **What is in it:** `config.json`, a consistent copy of the database (taken while the daemon runs) and the files and state of the plugins. Plugin packages, the binary and the list of trusted publishers are not in it: restoring never installs code. Reinstall missing plugins afterwards; their data is there already.
-- **Keys are opt-in:** by default the tokens are cut out of `config.json`, the panel's certificates and the key of the plugin secrets stay out, and passwords saved by plugins are unreadable on another host. With `--include-secrets` (the checkbox in the panel, which then asks for the plugin administrator token) a restore on a new host needs nothing typed in again. Keep such a file like a password.
+- **Keys are opt-in:** by default the API Key is cut out of `config.json`, the panel's certificates and the key of the plugin secrets stay out, and passwords saved by plugins are unreadable on another host. With `--include-secrets` (the checkbox in the panel) a restore on a new host needs nothing typed in again. Keep such a file like a password.
 - **Nothing is replaced while Veer runs.** The panel first shows what a backup would change (rules, networks, plugins and versions, warnings such as another host or a newer version) and asks for confirmation. Then it saves the present state in `backups/` of the installation directory (the last three are kept, with keys, and can be downloaded or restored from the same page), checks and unpacks the backup, and restarts the service; the new state is put in place before the database is opened. If Veer does not come up with it twice in a row, the previous state is put back by itself. A restore is a cold restart, so established connections are interrupted.
 - **What stays as it is on this host:** the address, port, sign-in, tokens and certificate of the panel, unless you choose to restore them too (`--panel-access`), the plugin directory and the installation policy of plugins, the logs and the audit log.
 - A backup is read only by builds with the same kind of store: SQLite, or the file store of the [embedded edition](EDITIONS.md).
@@ -703,7 +701,7 @@ modules/addons/forward/
 The minimum configuration:
 
 - `默认 Veer API 地址` (the default Veer API address)
-- `默认 Veer Bearer Token` (the default Veer Bearer token), which is `web_token` in `config.json`
+- `默认 Veer Bearer Token` (the default Veer Bearer token), which is the API Key (`api_key` in `config.json`)
 - `默认入口 IP` (the default entry IP), or `server_ip_server_map` per host
 
 Recommended with several hosts:
@@ -718,18 +716,18 @@ Synchronizing, suspending, unsuspending and terminating a client only synchroniz
 ## Security recommendations
 
 - Do not commit your real `config.json`
-- Do not leak `web_token`
+- Do not leak the API Key
 - Only administrators (uid 0 and `web_admin_groups`) can sign in with a system account, and the password is accepted only over HTTPS or a local connection; to be stricter, forbid root to sign in directly with `web_root_login: false`
 - The management interface is bound to `127.0.0.1` by default; do not expose it to the Internet without protection
 - For remote management, put it behind a VPN, a bastion host, a reverse proxy with authentication or a restricted management network
-- The deployment script shows newly made management tokens only in a first, interactive installation; upgrades and non-interactive runs hide them, so that they do not end up in automation logs
-- The Veer Bearer token in the WHMCS addon means the same authentication as `web_token`
+- The deployment script shows a newly made API Key only in a first, interactive installation; upgrades and non-interactive runs hide it, so that they do not end up in automation logs
+- The Veer Bearer token in the WHMCS addon is the API Key
 
 This section describes Veer's trust model, its default gates and the boundaries that remain the job of whoever deploys it.
 
 ### Trust model
 
-Veer is a control plane for the host's network, and its core process has to change interfaces, routes, TC/XDP, nftables and network namespaces. Whoever has `web_token`, and every host administrator who can sign in with a system account, is equivalent to a network administrator; whoever has both `web_token` and `plugin_admin_token` can also install, trust, enable, disable and update plugins. The host's root is always inside the trust boundary, and Veer does not try to defend against root.
+Veer is a control plane for the host's network, and its core process has to change interfaces, routes, TC/XDP, nftables and network namespaces. Whoever has the API Key, and every host administrator who can sign in with a system account, is equivalent to a network administrator and can also install, trust, enable, disable and update plugins (installing from outside only when `plugins_remote_install_enabled` is on). The host's root is always inside the trust boundary, and Veer does not try to defend against root.
 
 Listening on loopback, the default, is the security baseline. Remote management must be inside a trusted management network or a VPN, behind a bastion host, or behind a reverse proxy with TLS and access control; an interface that can be reached from outside should have `web_tls` on. `/healthz` and `/readyz` are open without authentication on purpose and return only a minimal liveness state; all other `/api/*`, `/metrics` and `/debug/pprof/` need a Bearer token or a web session (except the sign-in endpoints under `/api/auth/*`).
 
@@ -737,8 +735,8 @@ Listening on loopback, the default, is the security baseline. Remote management 
 
 | Boundary | Gate | What it means in use |
 | --- | --- | --- |
-| Management interface | `127.0.0.1` by default, constant-time token comparison, rate limit on failed attempts (shared by web sign-in and Bearer, counted by the real client behind a trusted proxy); system accounts are limited to administrators and their password is accepted only over HTTPS or a local connection; `deploy.sh` requires at least 24 characters for a new remote configuration, a first change from loopback to a remote address, or an explicit token rotation on a remote listener, while a short token in an existing remote configuration only causes a warning, so that upgrades keep working; the web session cookie is HttpOnly + SameSite=Strict (Secure over HTTPS), and writes need a CSRF token and have their Origin checked; no CORS, limits on request bodies and HTTP timeouts | Normal requests notice nothing; repeated wrong passwords or tokens get `429` for a short time; plan to rotate existing short tokens |
-| Browser | CSP, no embedding, no referrer, a permissions policy; plugin UIs run in a sandboxed iframe without same-origin rights and cannot reach the session | The browser holds only an HttpOnly session cookie and must sign in again after 30 idle minutes or 12 hours; a token kept in `localStorage` by an old version is exchanged for a session and deleted when the panel opens; the privileged plugin token is kept only in the tab's `sessionStorage` and cleared at sign-out |
+| Management interface | `127.0.0.1` by default, constant-time token comparison, rate limit on failed attempts (shared by web sign-in and Bearer, counted by the real client behind a trusted proxy); system accounts are limited to administrators and their password is accepted only over HTTPS or a local connection; `deploy.sh` requires at least 24 characters for a new remote configuration, a first change from loopback to a remote address, or an explicit key rotation on a remote listener, while a short key in an existing remote configuration only causes a warning, so that upgrades keep working; the web session cookie is HttpOnly + SameSite=Strict (Secure over HTTPS), and writes need a CSRF token and have their Origin checked; no CORS, limits on request bodies and HTTP timeouts | Normal requests notice nothing; repeated wrong passwords or keys get `429` for a short time; plan to rotate an existing short key |
+| Browser | CSP, no embedding, no referrer, a permissions policy; plugin UIs run in a sandboxed iframe without same-origin rights and cannot reach the session | The browser holds only an HttpOnly session cookie and must sign in again after 30 idle minutes or 12 hours; a key kept in `localStorage` by an old version is exchanged for a session and deleted when the panel opens |
 | Local files | The configuration, SQLite/WAL/SHM, plugin keys and IPC are `0600/0700` by default; symbolic links at sensitive paths are refused | Unsafe permissions are tightened at start, or the start is refused |
 | Plugin supply chain | Plugins are off by default; package signatures, publisher review, TUF repository metadata, digests checked again, atomic installation/rollback and quotas | The first use of a publisher and any extension of permissions need one explicit review |
 | Plugin runtime | A separate process by default, full sandbox, seccomp/cgroup/resource limits, explicit permissions and network CIDRs, a host broker | If the host cannot offer the full sandbox, external plugins are refused instead of silently degraded |
@@ -749,7 +747,7 @@ Shared HTTP chooses the route per request and rebuilds the forwarding headers, s
 
 ### Deployment requirements
 
-- Use the random tokens made by the deployment script, store `web_token` and `plugin_admin_token` separately and do not reuse them. The configuration of a new installation keeps only their SHA-256; convert an existing one with `veer token hash` (see "Keeping only the SHA-256 of tokens").
+- Use the random API Key made by the deployment script and do not reuse it elsewhere. The configuration of a new installation keeps only its SHA-256; convert an existing one with `veer token hash` (see "Keeping only the SHA-256 of the API Key").
 - Do not upload `config.json`, `forward.db*`, `*.veer-secrets.key` or the output of the deployment to tickets, log platforms or artifact repositories.
 - A management listener outside loopback must not be exposed directly on a plain Internet link. A reverse proxy should limit the sources itself and verify certificates.
 - Install plugins only from sources you trust. A signature proves the publisher and integrity and is not a security audit of the code; external dataplane plugins run trusted eBPF objects.
@@ -759,7 +757,7 @@ Shared HTTP chooses the route per request and rebuilds the forwarding headers, s
 
 ### Remaining risks and further gates
 
-1. Signing in with a system account reads `/etc/shadow` directly and does not go through PAM: lockout, second factors and access control policies in PAM do not apply to the web sign-in, and LDAP/SSSD accounts cannot sign in. The web sign-in has no second factor at present and relies on the rate limit and fail2ban against guessing. The access token is still one long-lived shared credential; several named API tokens are not supported yet.
+1. Signing in with a system account reads `/etc/shadow` directly and does not go through PAM: lockout, second factors and access control policies in PAM do not apply to the web sign-in, and LDAP/SSSD accounts cannot sign in. The web sign-in has no second factor at present and relies on the rate limit and fail2ban against guessing. The API Key is still one long-lived shared credential; several named API keys are not supported yet.
 2. The core service is still a network daemon with high privileges. systemd limits the writable paths and the capability set, but `CAP_SYS_ADMIN` and others are needed for plugin namespaces and network orchestration; operations that a broker with low privileges could take over should go on being split off.
 3. Domain ownership and quotas across processes in WHMCS are boundaries of business authorization and of concurrency. The quota race has been fixed; domain verification has to be designed around the actual source of domain assets, and a DNS result must not be passed off as proof of ownership.
 4. Stability and performance tests need Linux as root, real kernel capabilities and a repeatable hardware baseline. Before a release, run `sh scripts/verify-plugin-release.sh stability` and `performance` on a dedicated test machine according to the risk of the release. `privileged` (privileged plugin integration and the PPPoE black box) already runs as root in GitHub CI and can still be repeated by hand on a dedicated test machine.

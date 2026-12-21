@@ -212,7 +212,7 @@ mod no_sites {
     fn the_site_routes_answer_501_and_the_rest_of_the_api_works() {
         let db = open_test_db();
         db_add_site(&db.db, &site()).unwrap();
-        let cfg = Arc::new(Config { web_token: "test-token".into(), ..Default::default() });
+        let cfg = Arc::new(Config { api_key: "test-token".into(), ..Default::default() });
         let handler = build_api_handler(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
         let call = |method: &str, path: &str, token: &str| {
             let mut req = Request::new(method, path, Vec::new());

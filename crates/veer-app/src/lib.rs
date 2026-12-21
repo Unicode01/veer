@@ -43,6 +43,7 @@ pub mod gohttp;
 pub mod gocontext;
 pub mod gosync;
 pub mod host_backup;
+pub mod host_config;
 pub mod host_network;
 pub mod host_restore;
 pub mod host_settings;

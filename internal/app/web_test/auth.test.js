@@ -75,7 +75,8 @@ const dictionary = {
   'auth.error.rateLimited': 'slow-down {{seconds}}',
   'auth.error.passwordRequired': 'need-password',
   'auth.realm.system': 'System account',
-  'auth.realm.token': 'Access token',
+  'auth.realm.token': 'API Key',
+  'auth.realm.keySession': 'Key session',
   'auth.identityLabel': 'Signed in as',
   'auth.sessionEnds': 'ends {{time}}'
 };
@@ -131,7 +132,6 @@ function createHarness(options) {
     closeDropdowns() {},
     notify(type, message) { calls.notify.push({ type, message }); },
     confirmAction: async () => true,
-    clearPluginAdminToken() { calls.pluginAdminCleared = true; }
   };
   const context = vm.createContext({
     window: { VeerApp: app, location: { host: 'router.example:8889' } },
@@ -177,8 +177,8 @@ test('a token saved by the old panel is exchanged for a session and deleted', as
   assert.equal(h.app.state.session.csrf, 'csrf-123');
   assert.equal(h.elements.sessionIdentity.hidden, false);
   // The token has no user: the sidebar names the method instead.
-  assert.equal(h.elements.sessionIdentityName.textContent, 'Access token');
-  assert.equal(h.elements.sessionIdentityRealm.textContent, 'web_token');
+  assert.equal(h.elements.sessionIdentityName.textContent, 'API Key');
+  assert.equal(h.elements.sessionIdentityRealm.textContent, 'Key session');
   assert.equal(h.elements.sessionAvatar.dataset.realm, 'token');
 });
 
@@ -375,7 +375,6 @@ test('signing out ends the session on the server and forgets local credentials',
   assert.equal(logout.method, 'POST');
   assert.equal(logout.headers['X-Veer-CSRF'], 'csrf-123');
   assert.equal(h.app.isAuthenticated(), false);
-  assert.equal(h.calls.pluginAdminCleared, true);
   assert.equal(h.elements.tokenModal.classList.contains('active'), true);
   assert.equal(h.elements.loginStatus.textContent, 'signed-out');
   assert.equal(h.storage.has('veer_token'), false);

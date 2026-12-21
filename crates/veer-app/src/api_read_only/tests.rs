@@ -60,7 +60,7 @@ impl Fixture {
     fn with(configure: impl FnOnce(&std::path::Path), plugins: bool) -> Fixture {
         let dir = TempDir::new();
         configure(&dir.0);
-        let mut cfg = Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: TOKEN.into(), ..Default::default() };
+        let mut cfg = Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: TOKEN.into(), ..Default::default() };
         if plugins {
             cfg = plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..cfg });
         }
@@ -284,13 +284,13 @@ fn the_local_socket_serves_root_and_is_never_read_only() {
 }
 
 #[test]
-fn the_local_socket_passes_the_plugin_admin_checks() {
+fn the_local_socket_passes_the_remote_install_gate() {
     let f = Fixture::new();
-    // No plugin administrator token is configured: over TCP the package
-    // routes are closed, on the socket they are root's.
+    // Remote plugin installation is off: over TCP the package routes are
+    // closed, on the socket they are root's.
     let tcp = f.tcp("GET", "/api/plugin-trust", "");
     let local = serve(&f.handlers.local, local_request("GET", "/api/plugin-trust", "", 0));
-    assert_ne!(local.code(), tcp.code(), "tcp {} {} local {} {}", tcp.code(), tcp.body_string(), local.code(), local.body_string());
+    assert!(tcp.code() == 403 && tcp.body_string().contains("remote plugin installation is disabled"), "{} {}", tcp.code(), tcp.body_string());
     assert!(local.code() < 400, "{} {}", local.code(), local.body_string());
 }
 
@@ -363,7 +363,7 @@ fn an_action_read_only_field_is_checked_by_the_manifest() {
 fn every_route_has_been_reviewed_for_read_only_mode() {
     let cfg = Arc::new(Config::default());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), None, None, WebAuthOptions::default()));
-    let patterns = build_api_mux(ApiDeps { cfg, db: None, pm: None, settings: None }, &auth).patterns();
+    let patterns = build_api_mux(ApiDeps { cfg, db: None, pm: None, settings: None, auth: None }, &auth).patterns();
     let want: &[&str] = REVIEWED_ROUTES;
     if patterns != want {
         panic!("the API routes changed; review the new ones for read-only mode and update REVIEWED_ROUTES:\n{patterns:#?}");

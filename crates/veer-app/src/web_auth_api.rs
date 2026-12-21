@@ -89,7 +89,7 @@ impl WebAuth {
             view.session = Some(Box::new(WebSessionInfoView {
                 issued_at: GoTime::unix(ticket.issued_at, 0).utc(),
                 expires_at: self.session_expiry(ticket).utc(),
-                idle_timeout_seconds: GoDuration::from_std(self.cfg.web_session_idle_timeout()).nanoseconds() / 1_000_000_000,
+                idle_timeout_seconds: GoDuration::from_std(self.live.session_idle_timeout()).nanoseconds() / 1_000_000_000,
             }));
         }
         view

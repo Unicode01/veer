@@ -24,8 +24,8 @@ Veer's API is more than rule forwarding. It also covers:
 - Base URL: `http://<host>:<web_port>`
 - Default port: `8080`
 - API prefix: `/api`
-- Authentication: `Authorization: Bearer <web_token>` (scripts and integrations); the WebUI uses the session cookie it gets by signing in, see [Web sign-in and sessions](#web-sign-in-and-sessions)
-- Privileged plugin operations also need: `X-Veer-Plugin-Admin: <plugin_admin_token>`
+- Authentication: `Authorization: Bearer <api_key>` (scripts and integrations); the WebUI uses the session cookie it gets by signing in, see [Web sign-in and sessions](#web-sign-in-and-sessions)
+- One key for everything: the API Key also covers plugin administration and backups with secrets; there is no second token
 - Writes use `application/json` by default
 - Health endpoints: `/healthz` and `/readyz`, without the `/api` prefix
 - Prometheus endpoint: `/metrics`, without the `/api` prefix but still with a Bearer token
@@ -34,33 +34,32 @@ Veer's API is more than rule forwarding. It also covers:
 - Read-only mode: while it is on, every write over the network returns `423`, see [Read-only mode](#read-only-mode)
 - Compression: when the client sends `Accept-Encoding: gzip`, text responses such as JSON, HTML, CSS and JavaScript are returned with gzip (`Content-Encoding: gzip`); responses below about 1.4 KB and the local API socket are not compressed
 
-`web_token` comes from `config.json`:
+The API Key comes from `config.json`:
 
 ```json
 {
   "web_port": 8080,
-  "web_token": "replace-with-a-real-token",
-  "plugin_admin_token": "use-a-different-plugin-admin-token"
+  "api_key": "replace-with-a-real-random-key"
 }
 ```
 
 Note:
 
-- `web_token` must not be empty
-- The program refuses the example placeholder `change-me-to-a-secure-token`
-- Neither `web_token` nor a non-empty `plugin_admin_token` may contain whitespace or control characters
-- `plugin_admin_token` can be left empty to disable the privileged plugin API; when it is not empty it must differ from `web_token`
-- `plugins_remote_install_enabled` is `false` by default and can only be changed in the local configuration, with a restart to take effect. While it is off, installing, applying, rolling back and uninstalling remote packages, repositories, trust management and code reloads are refused; plugin pages, resources, actions, enabling/disabling and diagnostics stay available. When it is on, the separate administrator token and the signature review are still needed, plugins may not use `process.exec`, and remote packages that declare the `exec` permission are refused.
-- The deployment script requires the token concerned to have at least 24 characters when it creates a remote listener, changes a loopback listener to a remote one for the first time, or rotates a token explicitly while listening remotely
-- When an existing remote deployment is upgraded, a shorter old token stays valid for compatibility and causes a security warning; it is not replaced just because of the upgrade
-- `config.json` can store only the SHA-256 of the tokens: use `web_token_sha256` / `plugin_admin_token_sha256` (64 hexadecimal digits) instead of `web_token` / `plugin_admin_token`; each token may be written in one of the two ways only. Clients still send the token itself, and the server computes the SHA-256 of what it receives and compares; the stored hash cannot be used as a token. New installations by `deploy.sh` are written this way, existing ones stay as they are
-- `veer token hash` replaces the plaintext tokens of an existing configuration with their SHA-256 (the tokens do not change); `veer token reset --web` / `--plugin-admin` creates a new token, stores only its SHA-256 and prints it this one time. Both take effect after the service is restarted, and web sessions signed in with the token have to sign in again
+- `api_key` must not be empty
+- The program refuses the example placeholders `change-me-to-a-secure-api-key` and `change-me-to-a-secure-token`
+- `api_key` may not contain whitespace or control characters
+- Configurations of earlier versions name the key `web_token` / `web_token_sha256`: they load as they are (the same key, nothing to change in clients), and holding both names with different keys is refused. A `plugin_admin_token` / `plugin_admin_token_sha256` left there is ignored; `veer token hash`, `veer token reset` and the next deployment write the key under its present name and delete them
+- `plugins_remote_install_enabled` is `false` by default and can only be changed in the local configuration, with a restart to take effect. While it is off, installing, applying, rolling back and uninstalling remote packages, repositories, trust management and code reloads are refused; plugin pages, resources, actions, enabling/disabling and diagnostics stay available. When it is on, the signature review is still needed, plugins may not use `process.exec`, and remote packages that declare the `exec` permission are refused.
+- The deployment script requires the token concerned to have at least 24 characters when it creates a remote listener, changes a loopback listener to a remote one for the first time, or rotates the key explicitly while listening remotely
+- When an existing remote deployment is upgraded, a shorter old key stays valid for compatibility and causes a security warning; it is not replaced just because of the upgrade
+- `config.json` can store only the SHA-256 of the key: use `api_key_sha256` (64 hexadecimal digits) instead of `api_key`, one of the two only. Clients still send the key itself, and the server computes the SHA-256 of what it receives and compares; the stored hash cannot be used as a key. New installations by `deploy.sh` are written this way, existing ones stay as they are
+- `veer token hash` replaces the plaintext key of an existing configuration with its SHA-256 (the key does not change); `veer token reset` creates a new key, stores only its SHA-256 and prints it this one time. Both take effect after the service is restarted, and web sessions signed in with the key have to sign in again
 
 ## Authentication and errors
 
 All `/api/*` endpoints as well as `/metrics` and `/debug/pprof/` need a Bearer token or a valid web session; `/api/auth/session`, `/api/auth/login` and `/api/auth/logout` are the exceptions (see [Web sign-in and sessions](#web-sign-in-and-sessions)). `/healthz` and `/readyz` are for probes on the host or by a load balancer and need no Bearer token. Scripts and integrations use just the Bearer token as before, without cookies or a CSRF header.
 
-Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer tokens and failed web sign-ins (system account or access token) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. A wrong plugin administrator token returns `403` and is not counted in this limit. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
+Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
 
 Example request headers:
 
@@ -69,10 +68,10 @@ Authorization: Bearer your-token-here
 Content-Type: application/json
 ```
 
-The following plugin operations need the plugin administrator token as well as the Bearer token: reloading the plugin directory; stage/apply/apply-batch/rollback/uninstall of plugin packages; enabling and disabling plugins; changes to trusted keys, repositories and repository policies; refresh/stage/plan of repositories; rotating secrets; and retry/discard of dead letters.
+Plugin operations (reloading the plugin directory; stage/apply/apply-batch/rollback/uninstall of plugin packages; enabling and disabling plugins; trusted keys, repositories and repository policies; rotating secrets; dead letters) take the same API Key or session as everything else. Requests from earlier clients that still send `X-Veer-Plugin-Admin` work; the header is ignored.
 
 ```http
-X-Veer-Plugin-Admin: your-separate-plugin-admin-token
+X-Veer-CSRF: <csrf from the sign-in, for writes with the session cookie>
 ```
 
 Common status codes:
@@ -80,7 +79,7 @@ Common status codes:
 - `200 OK`: success
 - `400 Bad Request`: wrong parameters or an invalid body
 - `401 Unauthorized`: the token is wrong or missing, or the session is no longer valid (the header `X-Veer-Auth-Reason` gives the reason)
-- `403 Forbidden`: the plugin administrator token is missing or wrong, or that API is not configured; or a session request has no or a wrong `X-Veer-CSRF`, or comes from another origin (`code` is `csrf` / `cross_origin`)
+- `403 Forbidden`: a policy of the host refuses the operation (remote plugin installation is off, for example); or a session request has no or a wrong `X-Veer-CSRF`, or comes from another origin (`code` is `csrf` / `cross_origin`)
 - `404 Not Found`: the resource does not exist
 - `405 Method Not Allowed`: the method is not supported
 - `423 Locked`: a write in read-only mode (`code` is `read_only`), see [Read-only mode](#read-only-mode)
@@ -128,9 +127,9 @@ Note that:
 
 ## Web sign-in and sessions
 
-The WebUI does not store `web_token`: signing in hands the credentials to the server and gets a session cookie in return. `web_auth_realms` in `config.json` sets the ways to sign in:
+The WebUI does not store the API Key: signing in hands the credentials to the server and gets a session cookie in return. `web_auth_realms` in `config.json` sets the ways to sign in:
 
-- `token` (access token): sign in with `web_token`; the identity shows as `token`. It works over plain HTTP too, but the log and the sign-in page warn that the token is sent in plaintext.
+- `token` (API Key): sign in with the API Key; the identity shows as `token`. It works over plain HTTP too, but the log and the sign-in page warn that the key is sent in plaintext.
 - `system` (system account): enter an account of the host and its password; the identity shows as `root@system` or `alice@system`. Only accounts with uid 0 (not when `web_root_login: false`) and members of `web_admin_groups` (`sudo` and `wheel` by default) are accepted. The connection must use TLS (`web_tls`), be loopback on the host, or come from `web_trusted_proxies` with the proxy stating that the client uses HTTPS; otherwise `403` with `code: insecure_channel` is returned.
 
 An old configuration without `web_auth_realms` has only `token` enabled and behaves as before.
@@ -142,7 +141,7 @@ System accounts are checked by the daemon itself, which reads `/etc/passwd`, `/e
 - Cookie `veer_session`: HttpOnly, SameSite=Strict, `Path=/`, and Secure under TLS (including HTTPS stated by a trusted proxy); it has no expiry time and is dropped when the browser is closed.
 - Its content is a ticket signed with `auth/session.key` (in the install directory, 0600, created at the first start), so sessions stay valid across restarts and hot restarts. Deleting that file and restarting ends all sessions.
 - A session ends after `web_session_idle_minutes` (30 by default) minutes without user activity, or `web_session_max_hours` (12 by default) hours after signing in. Requests with `X-Veer-Background: 1` (the automatic refresh of the WebUI) do not count as activity and do not extend the idle time; other requests refresh the cookie at most once per minute.
-- Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and token sessions when `web_token` is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
+- Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and API Key sessions when the key is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
 
 When a session is no longer valid, endpoints that need authentication return `401` with the reason in `X-Veer-Auth-Reason`: `session_idle`, `session_expired`, `session_revoked`, `session_credentials_changed`, `session_account_refused`, `session_realm_disabled`, `session_insecure_channel` or `session_invalid`.
 
@@ -184,7 +183,7 @@ The body must be `application/json`; when a browser sends `Origin`, it must be t
 ```
 
 ```json
-{ "realm": "token", "token": "<web_token>" }
+{ "realm": "token", "token": "<api_key>" }
 ```
 
 On success it returns `200`, sets `veer_session`, and has the same body as `GET /api/auth/session`. Failures:
@@ -245,7 +244,7 @@ veer readonly                 # show the state
 
 ## Local API socket and command line
 
-The daemon listens on `api.sock` in the install directory (a Unix socket, 0600) and offers all the routes of TCP there. It accepts only connections of root (or of the daemon's own user), checked with `SO_PEERCRED`; the identity is that user under `local`. The socket is not restricted by read-only mode or `plugins_remote_install_enabled`, and the plugin administrator routes need no `X-Veer-Plugin-Admin` there. Writes are logged as `local api: <method> <path> by root pid <pid>`.
+The daemon listens on `api.sock` in the install directory (a Unix socket, 0600) and offers all the routes of TCP there. It accepts only connections of root (or of the daemon's own user), checked with `SO_PEERCRED`; the identity is that user under `local`. The socket is not restricted by read-only mode or `plugins_remote_install_enabled`. Writes are logged as `local api: <method> <path> by root pid <pid>`.
 
 The `veer` command calls the API through it (needs root; `--install-dir` and `--socket` set the place, `--json` prints the raw JSON):
 
@@ -284,21 +283,25 @@ veer api POST /api/rules/toggle?id=3             # any route
 ### Settings
 
 - `GET /api/settings/system`
+- `GET /api/settings/config`
+- `POST /api/settings/config/check`
+- `PUT /api/settings/config`
+- `POST /api/settings/restart`
 - `GET /api/settings/certificate`
 - `GET /api/settings/certificate/download`
 - `POST /api/settings/certificate/check`
 - `POST /api/settings/certificate/upload`
 - `POST /api/settings/certificate/self-signed`
 - `GET /api/settings/backup`
-- `POST /api/settings/backup/export` (with `include_secrets`: plugin administrator)
+- `POST /api/settings/backup/export`
 - `GET /api/settings/backup/download/{id}`
-- `POST /api/settings/backup/upload?name=` (plugin administrator)
+- `POST /api/settings/backup/upload?name=`
 - `DELETE /api/settings/backup/upload`
-- `POST /api/settings/backup/restore` (plugin administrator)
-- `DELETE /api/settings/backup/restore` (plugin administrator)
-- `POST /api/settings/backup/saved/{name}/download` (plugin administrator)
-- `POST /api/settings/backup/saved/{name}/open` (plugin administrator)
-- `DELETE /api/settings/backup/saved/{name}` (plugin administrator)
+- `POST /api/settings/backup/restore`
+- `DELETE /api/settings/backup/restore`
+- `POST /api/settings/backup/saved/{name}/download`
+- `POST /api/settings/backup/saved/{name}/open`
+- `DELETE /api/settings/backup/saved/{name}`
 
 ### Discovery
 
@@ -307,10 +310,10 @@ veer api POST /api/rules/toggle?id=3             # any route
 - `GET /api/tags`
 - `GET /api/plugins`
 - `GET /api/plugin-sdk-contract`
-- `POST /api/plugins/reload` (plugin administrator)
+- `POST /api/plugins/reload`
 - `GET /api/plugins/<id>/logs`
 - `GET /api/plugins/<id>/state`
-- `POST|PUT /api/plugins/<id>/state` (plugin administrator)
+- `POST|PUT /api/plugins/<id>/state`
 - `GET|HEAD /api/plugins/<id>/assets/<path>`
 - `GET /api/plugins/<id>/resources/<resource>`
 - `GET /api/plugins/<id>/resources/<resource>/<key>`
@@ -320,33 +323,33 @@ veer api POST /api/rules/toggle?id=3             # any route
 - `POST /api/plugins/<id>/actions/<action>`
 - `GET /api/plugins/<id>/files[/<area>]`
 - `GET|HEAD|PUT|DELETE /api/plugins/<id>/files/<area>/<name>`
-- `GET /api/plugin-admin/status`
-- `POST /api/plugin-packages/stage` (plugin administrator)
-- `POST /api/plugin-packages/apply` (plugin administrator)
-- `POST /api/plugin-packages/apply-batch` (plugin administrator)
+- `GET /api/plugin-admin/status` (policy only)
+- `POST /api/plugin-packages/stage`
+- `POST /api/plugin-packages/apply`
+- `POST /api/plugin-packages/apply-batch`
 - `GET /api/plugin-packages/history`
 - `GET /api/plugin-packages/provenance`
 - `GET /api/plugin-packages/probations`
 - `GET /api/plugin-packages/probation-groups`
-- `POST /api/plugin-packages/rollback` (plugin administrator)
-- `POST /api/plugin-packages/uninstall` (plugin administrator)
+- `POST /api/plugin-packages/rollback`
+- `POST /api/plugin-packages/uninstall`
 - `GET /api/plugin-trust`
-- `POST|DELETE /api/plugin-trust` (plugin administrator)
+- `POST|DELETE /api/plugin-trust`
 - `GET /api/plugin-secrets`
-- `POST /api/plugin-secrets` (plugin administrator)
+- `POST /api/plugin-secrets`
 - `GET /api/plugin-repositories`
-- `POST|DELETE /api/plugin-repositories` (plugin administrator)
+- `POST|DELETE /api/plugin-repositories`
 - `GET /api/plugin-repositories/catalog`
-- `POST /api/plugin-repositories/refresh` (plugin administrator)
-- `POST /api/plugin-repositories/stage` (plugin administrator)
-- `POST /api/plugin-repositories/plan` (plugin administrator)
+- `POST /api/plugin-repositories/refresh`
+- `POST /api/plugin-repositories/stage`
+- `POST /api/plugin-repositories/plan`
 - `GET /api/plugin-repository-policies`
-- `PUT|DELETE /api/plugin-repository-policies` (plugin administrator)
+- `PUT|DELETE /api/plugin-repository-policies`
 - `GET /api/plugin-repositories/updates`
 - `GET /api/plugin-audit`
 - `GET /api/plugin-event-dead-letters`
-- `POST /api/plugin-event-dead-letters/retry` (plugin administrator)
-- `POST /api/plugin-event-dead-letters/discard` (plugin administrator)
+- `POST /api/plugin-event-dead-letters/retry`
+- `POST /api/plugin-event-dead-letters/discard`
 
 A veer built [without the plugin host](EDITIONS.md) cannot install plugins: `/api/plugins/reload`, `/api/plugin-packages/…`, `/api/plugin-trust` and `/api/plugin-repositories…` return `501`, and only the four queries `history`, `provenance`, `probations` and `probation-groups` still return empty lists. `runtime.manifest_discovery=false` in `GET /api/plugins` marks such a build.
 
@@ -619,9 +622,9 @@ Fields:
 
 Data endpoints of the plugin control plane:
 
-- `POST /api/plugins/reload`: applies the current candidate version of the plugin source directory by hand; needs the plugin administrator. The service watches the source directory and checks the fingerprint of its content within about 2 seconds of a change (every 2 seconds when it cannot watch the directory). A change only marks an update as waiting in `hot_reload.update_available` of `GET /api/plugins`; it never loads candidate plugin libraries or changes the dataplane by itself. Applying first copies a stable snapshot and checks the manifest, the plugin library, the UI and the eBPF objects, then runs reconcile and the dataplane distribution; on failure it returns `5xx` and keeps the snapshot applied before. `hot_reload.applied_fingerprint*` and `detected_fingerprint*` are the running version and the candidate in the source directory; when they differ, an update is waiting. Ordinary files are hashed by content with a bounded SHA256; very large files count only with metadata such as path, size and mtime
+- `POST /api/plugins/reload`: applies the current candidate version of the plugin source directory by hand. The service watches the source directory and checks the fingerprint of its content within about 2 seconds of a change (every 2 seconds when it cannot watch the directory). A change only marks an update as waiting in `hot_reload.update_available` of `GET /api/plugins`; it never loads candidate plugin libraries or changes the dataplane by itself. Applying first copies a stable snapshot and checks the manifest, the plugin library, the UI and the eBPF objects, then runs reconcile and the dataplane distribution; on failure it returns `5xx` and keeps the snapshot applied before. `hot_reload.applied_fingerprint*` and `detected_fingerprint*` are the running version and the candidate in the source directory; when they differ, an update is waiting. Ordinary files are hashed by content with a bounded SHA256; very large files count only with metadata such as path, size and mtime
 - `GET /api/plugins/<id>/state`: reads the stored enabled state of an external plugin and its view in the current catalog. The built-in `veer_core` does not support this endpoint
-- `POST|PUT /api/plugins/<id>/state`: sets the enabled state of an external plugin; both methods mean the same and both need the plugin administrator. The body is `{"enabled":true}` or `{"enabled":false}`. Disabling unloads the plugin's runtime surface while running, stops its instance and timers, removes its TC pipeline hooks, and stops the synthetic runtimes of its `forward_rule_plans`, `egress_nat_plans`, `dhcpv4_plans` and `ipv6_assignment_plans`; the plugin's own resource records are kept and used again once it is enabled
+- `POST|PUT /api/plugins/<id>/state`: sets the enabled state of an external plugin; both methods mean the same. The body is `{"enabled":true}` or `{"enabled":false}`. Disabling unloads the plugin's runtime surface while running, stops its instance and timers, removes its TC pipeline hooks, and stops the synthetic runtimes of its `forward_rule_plans`, `egress_nat_plans`, `dhcpv4_plans` and `ipv6_assignment_plans`; the plugin's own resource records are kept and used again once it is enabled
 - `GET|HEAD /api/plugins/<id>/assets/<path>`: reads the static assets an enabled plugin registered; both methods need only the ordinary Bearer token
 - `GET /api/plugins/<id>/resources/<resource>`: lists the records of a resource the plugin registered with `list` allowed, and returns the `runtime_status` of that resource. Supports the query parameters `limit` and `offset`, with `limit=1000` by default and `limit=5000` at most; the response has `total/limit/offset/has_more`
 - `GET /api/plugins/<id>/resources/<resource>/<key>`: reads one record the plugin registered with `get` allowed
@@ -637,14 +640,14 @@ Data endpoints of the plugin control plane:
   - `PUT /api/plugins/<id>/files/<area>/<name>`: the body is the content of the file, which is written as a stream while its SHA-256 is computed; with `X-Veer-File-Sha256` the host compares it. When the area declares a `verify_action`, the plugin checks the file before it is committed; a refusal returns `422 {"error": "<the plugin's reason>", "code": "plugin_file_rejected"}` and the old file stays as it was. On success the file's information is returned. Going over the size of the area returns `413`, a full number of files `409`, going over the quota `plugins_resource_limits.plugin_file_mb`/`global_file_mb` `507`, and too many uploads at once `429`
   - `DELETE /api/plugins/<id>/files/<area>/<name>`: the plugin checks this too before anything is deleted (it can refuse to delete a file in use); returns `{"deleted": true}` on success
   - Writes and deletions are recorded in the plugin audit log (`file.put`/`file.delete`) and return `423` in read-only mode. Plugin pages use these endpoints through `VeerPluginHost.files`; the `ui` of the area decides which methods they can use
-- The resource, action and file area endpoints above need only the ordinary Bearer token, and the `methods` of the target resource or the registered surface of the action decide whether a call is allowed; they do not need `X-Veer-Plugin-Admin`
+- The resource, action and file area endpoints above need only the ordinary Bearer token, and the `methods` of the target resource or the registered surface of the action decide whether a call is allowed; like every route, they take the API Key or a session
 - `GET /api/plugins/<id>/logs?level=<level>&limit=<n>&before_id=<id>`: reads the plugin's stored structured logs, newest first. `level` can be `debug/info/warn/error` and `limit` `1..500`; `before_id` is a positive cursor: use the `sequence` of the last item of a page to read earlier records. In a deployment with working persistence, `state.entries` of the response is the number of records kept, `state.dropped` the number dropped by the runtime rate limit and `state.persistence_dropped` the number dropped by the asynchronous write queue. Log fields are redacted recursively and written to SQLite in asynchronous batches, so records that were committed can still be queried after the service restarts
 
 Endpoints for plugin packages and operations:
 
-- `GET /api/plugin-admin/status`: returns `configured`, and `authorized` for the current request; the WebUI uses it to check the `X-Veer-Plugin-Admin` given in the current tab. The endpoint itself needs only the ordinary Bearer token
-- The following fixed operations routes are protected as a whole by `plugin_admin_middleware` and accept only the `POST` method listed: `/api/plugins/reload`, `/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`, `/api/plugin-repositories/refresh|stage|plan`, and `/api/plugin-event-dead-letters/retry|discard`
-- The other routes, which mix reads and writes, are checked per method: `POST|DELETE /api/plugin-trust`, `POST|DELETE /api/plugin-repositories`, `PUT|DELETE /api/plugin-repository-policies`, `POST /api/plugin-secrets` and `POST|PUT /api/plugins/<id>/state` need the plugin administrator; `GET` on these routes needs only the ordinary Bearer token
+- `GET /api/plugin-admin/status`: returns `exec_enabled` and `remote_install_enabled`, the plugin policy of the host. The `configured` and `authorized` of earlier versions are gone with the plugin administrator token
+- The following fixed operations routes accept only the `POST` method listed: `/api/plugins/reload`, `/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`, `/api/plugin-repositories/refresh|stage|plan`, and `/api/plugin-event-dead-letters/retry|discard`
+- The other routes mix reads and writes: `POST|DELETE /api/plugin-trust`, `POST|DELETE /api/plugin-repositories`, `PUT|DELETE /api/plugin-repository-policies`, `POST /api/plugin-secrets` and `POST|PUT /api/plugins/<id>/state`; reads and writes take the same API Key or session
 - The history/provenance/probation of packages, the catalog/updates of repositories, the audit, the list of dead letters and plugin logs also need only the ordinary Bearer token
 
 - `POST /api/plugin-packages/stage`: uploads a single-file `.veerpkg` made by `veer plugin sign`, or an unsigned `.tar.gz`, and runs the preflight: bounded unpacking, manifest/control/UI/objects, compatibility, dependencies, signature and the difference in permissions. The body is the raw bytes of the package, not JSON; the payload is at most 32 MiB, and a `.veerpkg` may contain only the fixed members `package.tar.gz` and `signature.json`. The server checks the payload's SHA256, the Ed25519 signature, the signer ID and the public key from inside the container; the external headers `X-Veer-Plugin-Signer`, `X-Veer-Plugin-Public-Key` and `X-Veer-Plugin-Signature` are refused. A publisher that is unknown, revoked or outside its granted scope does not stop the preflight, but applying then needs an explicit approval. On success it returns a one-time `stage.id`, the candidate version, `signed/trusted/publisher_status`, the publisher's fingerprint, the summary of permissions, added permissions, dependencies/conflicts and the runtime surface; a stage expires after 24 hours, and the preflight itself does not replace a running plugin. For a joint upgrade pass `?defer_relationships=true`: the package, signature, permissions, registered surface and host compatibility are still checked, but the final decision on dependencies/conflicts is left to the batch apply
@@ -659,14 +662,14 @@ Endpoints for plugin packages and operations:
 - `GET /api/plugin-trust`: lists the Ed25519 public keys of publishers, their `active/revoked` state and optional `scope`. Trust serves to recognize later packages and to spare the repeated confirmation of an unknown publisher; it is not a precondition for installing. `POST /api/plugin-trust` adds or atomically rotates a key with `{"name":"...","public_key":"base64-or-hex","replaces":"optional-old-key-id","scope":{"plugin_ids":["vendor_*"],"permissions":["plugin.register","ui"],"permissions_restricted":true,"execution_tiers":["control"],"stabilities":["stable","preview"]}}`. An empty scope field means no limit in that dimension, `permissions_restricted=true` can turn an empty permission list into an explicit limit to no permissions, and leaving out `scope` entirely means a global publisher. A rotation without `scope` inherits the old scope, and an explicit one may only keep or narrow it. `DELETE /api/plugin-trust` revokes with `{"id":"..."}`. Revoked records are not physically deleted; later signatures show `publisher_status=revoked` and need an explicit approval for that installation, and existing plugins are not uninstalled
 - `GET /api/plugin-audit?plugin_id=<id>&limit=<n>&before_id=<id>`: reads the stored plugin audit records, newest first. `limit` is `1..500`; use the `id` of the last item of a page as `before_id` to go back
 - `GET /api/plugin-event-dead-letters?plugin_id=<optional>&limit=<n>&before_id=<id>`: reads the dead letters of durable events across plugins, newest first. An empty `plugin_id` returns all plugins, `limit` is `1..500`, and the numeric `id` of the last item of a page is the `before_id` for going back; the items have the original `delivery_id/topic/payload`, the subscription, the source, the number of attempts and the latest error
-- `POST /api/plugin-event-dead-letters/retry`: puts a dead letter back to pending; the body is `{"plugin_id":"...","delivery_id":"..."}`. It needs the plugin administrator, uses the original delivery and payload again without publishing the event anew, and is recorded in the audit log
-- `POST /api/plugin-event-dead-letters/discard`: deletes a dead letter for good; the body is the same as for retry. It needs the plugin administrator and is recorded in the audit log; only a delivery that is still dead can be deleted, never a pending one
+- `POST /api/plugin-event-dead-letters/retry`: puts a dead letter back to pending; the body is `{"plugin_id":"...","delivery_id":"..."}`. It uses the original delivery and payload again without publishing the event anew, and is recorded in the audit log
+- `POST /api/plugin-event-dead-letters/discard`: deletes a dead letter for good; the body is the same as for retry. It is recorded in the audit log; only a delivery that is still dead can be deleted, never a pending one
 - `GET /api/plugin-secrets`: reads whether the AEAD keyring for secrets is available and persistent, the ID of the active key and the number of keys, without any key material; `POST /api/plugin-secrets` makes a new active key while running and encrypts all declared secret fields again. The rotation is refused while a resource migration is unfinished
-- `GET /api/plugin-repositories`: lists the TUF repositories whose initial root has been pinned; `POST` adds one with `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}`; `DELETE` removes one with `{"id":"..."}`. Adding and removing need the plugin administrator, the URLs must be HTTPS, and `root` is the original TUF root JSON object
+- `GET /api/plugin-repositories`: lists the TUF repositories whose initial root has been pinned; `POST` adds one with `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}`; `DELETE` removes one with `{"id":"..."}`. The URLs must be HTTPS, and `root` is the original TUF root JSON object
 - `GET /api/plugin-repositories/catalog?repository_id=<id>`: reads the catalog verified and cached last; `POST /api/plugin-repositories/refresh` with `{"repository_id":"..."}` runs the complete TUF root/timestamp/snapshot/targets update
 - `POST /api/plugin-repositories/stage`: creates a single stage from a verified target with `{"repository_id":"...","plugin_id":"...","version":"optional","defer_relationships":false}`
 - `POST /api/plugin-repositories/plan`: with `{"repository_id":"...","plugin_id":"...","version":"optional"}` it solves the complete closure of required dependencies with backtracking and creates up to 16 stages. Installed versions that meet all constraints are listed in `reused`; the permission digests of the returned stages still have to be given to `/api/plugin-packages/apply-batch` for an atomic apply
-- `GET /api/plugin-repository-policies`: lists the repository policy of each plugin; `PUT` creates or replaces one with `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}`, and `DELETE` clears one with `{"plugin_id":"..."}`. pin and hold constrain the root plugin and the dependency solver alike; writes need the plugin administrator. A repository that a policy refers to cannot be deleted
+- `GET /api/plugin-repository-policies`: lists the repository policy of each plugin; `PUT` creates or replaces one with `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}`, and `DELETE` clears one with `{"plugin_id":"..."}`. pin and hold constrain the root plugin and the dependency solver alike. A repository that a policy refers to cannot be deleted
 - `GET /api/plugin-repositories/updates`: returns, from the verified cached catalog, `current_version/available_version/status/policy/provenance` and `execution_tier` of the installed plugins. `status` is one of `current/update_available/held/pinned/revoked/unavailable/metadata_unavailable`; the endpoint does not use the network, download or apply anything
 - With `plugins_enabled=true` and `plugins_remote_install_enabled=true` the host refreshes all TUF repositories every `plugins_repository_refresh_minutes` minutes in a separate background loop, 360 by default, with a range of 15 to 10080. A refresh updates only the metadata, catalog and revocation state and creates no stage; with either switch off there is no refresh
 - The global number and disk quota of package management are set by `plugins_max_installed`, `plugins_max_staged` and `plugins_storage_limit_mb`. Before a limit is exceeded, the oldest history that no probation refers to is cleaned up; when that is not enough, the write endpoints return a conflict or parameter error, and running plugins are not affected
@@ -1134,7 +1137,7 @@ After the process starts or hot-restarts it still returns `503` until the first 
 Purpose and limits:
 
 - prints the runtime metrics of plugins in the Prometheus text exposition format
-- supports only `GET` and needs `Authorization: Bearer <web_token>`
+- supports only `GET` and needs `Authorization: Bearer <api_key>`
 - the `Content-Type` of the response is `text/plain; version=0.0.4; charset=utf-8`
 - at present it has only the `veer_plugin_*` metrics of plugins; it is not an interface for metrics of core rules, ranges, egress NAT or whole forwarding paths
 
@@ -1142,7 +1145,7 @@ Purpose and limits:
 
 Purpose and limits:
 
-- the path and the authentication are those of the Go version: it needs `Authorization: Bearer <web_token>` and returns `401` without it
+- the path and the authentication are those of the Go version: it needs `Authorization: Bearer <api_key>` and returns `401` without it
 - the Rust version has no Go runtime profiles: authenticated requests always get `501`, with a text that says to sample with perf instead (docs/RIIR.md 5.1)
 
 Example:
@@ -1202,7 +1205,7 @@ Notes:
 - `plugins_min_sandbox_level = "full"` is the default; a process hosted for a plugin (`process.start`) is refused when the cgroup resource limits cannot be set up. It can be lowered explicitly for debugging on an old kernel
 - `plugins_require_signed_packages = true` is the default; the package manager does not accept `approve_unsigned` as an override, but any v2 package that contains its public key and has a valid signature can be applied after its publisher status has been reviewed, without writing the key into the trust store first; verified history and TUF targets can be applied too
 - `plugins_remote_install_enabled = false` is the default; the WebUI hides adding plugins, code updates, rollback, uninstalling, repositories and publisher management. `runtime.remote_install_enabled`, `runtime.exec_enabled` and the fields of the same names in `GET /api/plugin-admin/status` show the current policy. With remote installation on, `exec_enabled=false`; there is no WebUI or plugin API that switches the mode
-- External plugins can be enabled and disabled while running with `POST|PUT /api/plugins/<id>/state`; both methods need the plugin administrator. The disabled state is stored and stays after a restart. Disabling does not delete the plugin's resource records, but stops its instance, timers, UI/assets/API surface and TC/XDP/Netfilter hooks, and the synthetic forward, egress NAT, DHCPv4 and IPv6 assignment plans it made
+- External plugins can be enabled and disabled while running with `POST|PUT /api/plugins/<id>/state`. The disabled state is stored and stays after a restart. Disabling does not delete the plugin's resource records, but stops its instance, timers, UI/assets/API surface and TC/XDP/Netfilter hooks, and the synthetic forward, egress NAT, DHCPv4 and IPv6 assignment plans it made
 - Changes in the plugin source directory are scanned within about 2 seconds (or every 2 seconds when the directory cannot be watched) and only mark an update as waiting; with remote installation on, `POST /api/plugins/reload` checks and applies the candidate snapshot. With it off, deploy on the host and restart the service to load the update. When applying fails, the old plugin instance, static assets and dataplane keep running. Ordinary files are hashed by content with a bounded SHA256; very large files count only with their metadata
 - For external plugins that register objects with `ebpf.loadObject()`, the existence and path of the object, the optional sha256, the program section/type and the references of hooks are checked; when a check fails the plugin returns `status=error`
 - The static assets of a plugin are at `/api/plugins/<id>/assets/` and need the Bearer token as well
@@ -2202,11 +2205,11 @@ Every hour (the first time 10 minutes after it starts) the daemon deletes the re
 
 ## 12. Settings
 
-What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. "Plugin administrator" means the request also needs `X-Veer-Plugin-Admin`; without it the answer is `403`.
+What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. Every route takes the API Key or a session; backups with keys need nothing more.
 
 ### 12.1 Version and host
 
-`GET /api/settings/system` returns the version, `release` (whether it is a tagged release), the commit, the platform, the edition (empty for the full one), the host name and kernel, the state of the [kernel extension](KERNEL.md) (`kernel_helper`), the binary kept by the last upgrade (`rollback`: `present`, `bytes`, `saved_at`), `install_dir`, `service_manager` (`systemd`, `openrc` or empty) and `administrator` (`configured`, `authorized`).
+`GET /api/settings/system` returns the version, `release` (whether it is a tagged release), the commit, the platform, the edition (empty for the full one), the host name and kernel, the state of the [kernel extension](KERNEL.md) (`kernel_helper`), the binary kept by the last upgrade (`rollback`: `present`, `bytes`, `saved_at`), `install_dir`, `service_manager` (`systemd`, `openrc` or empty) and `started_at`.
 
 ### 12.2 Certificate of the panel
 
@@ -2260,6 +2263,42 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 `GET /api/settings/backup` also has `pending` (a restore waits; `DELETE /api/settings/backup/restore` cancels it), `saved` (the states saved before earlier restores) and `upload_max_bytes`. `POST /api/settings/backup/saved/{name}/open` makes a saved state the candidate, `.../download` returns a `url` like an export, and `DELETE` deletes it.
 
 Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someone uploaded another one meanwhile), `invalid_backup`, `too_large`, `upload_failed`.
+
+### 12.5 config.json
+
+`GET /api/settings/config` lists the settings of `config.json` the panel may change, with what the file says and what the running Veer uses. Keys and their hashes are never part of it; `api_key` and the files named in the configuration are changed elsewhere (`veer token`, the certificate above).
+
+```json
+{
+  "revision": "a1b2c3d4e5f60718",
+  "restart": { "available": true, "hot": true, "requested": false, "restore_pending": false },
+  "pending_restart": ["web_port"],
+  "fields": [
+    { "key": "web_port", "section": "access", "type": "int", "apply": "restart", "value": 9443, "default": 8080, "set": true, "pending": true, "min": 1, "max": 65535 },
+    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true }
+  ]
+}
+```
+
+- `section`: `access`, `dataplane` or `plugins`. `type`: `bool`, `int`, `choice` (one of `choices`), `address`, `words` (a list of names), `networks` (addresses or CIDRs) or `subset` (some of `choices`). `experimental_features` and `plugins_resource_limits` are listed one member at a time, as `experimental_features.<name>`.
+- `value` is what the file says, or the default when it says nothing (`set: false`). `int` settings with `auto: true` take `0` for "let Veer choose".
+- `apply: live` settings (`web_session_idle_minutes`, `web_session_max_hours`, `tags`, `managed_network_auto_repair`) are used at once. The others wait for the next start: `pending` says that the file and the running Veer differ, and `pending_restart` lists them all.
+- `locked: true` (`web_ui_enabled`) is shown, never changed here; `available: false` marks a setting this edition does not have.
+
+`PUT /api/settings/config` with `{"revision": "<from GET>", "changes": {"web_port": 9443, "tags": ["edge"], "max_workers": null}}` changes those members of the file and nothing else: other members, their order and unknown members stay as they are. `null` removes a member, which gives its default. The whole file is loaded as Veer would load it before it is written, at mode `0600`; the answer is the new state, like `GET`. `POST .../check` takes the same body and writes nothing. In read-only mode both return `423`.
+
+Refusals have `code` and, for one setting, `field`:
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `409` | `changed` | The file changed since `revision`: read it again |
+| `400` | `unknown_field`, `no_change` | A setting this API does not change, or no change at all |
+| `403` | `locked` | `web_ui_enabled` |
+| `409` | `unavailable` | Not in this edition |
+| `422` | `invalid_value`, `invalid_config` | A value out of range, or a file Veer would not load (for example `kernel_nat_port_min` above `kernel_nat_port_max`) |
+| `409` | `lockout` | The change would turn the request's own way in away: its sign-in method, a system account under the new groups or root setting, the proxy it comes through, HTTPS for a system account from another host, or a panel that would listen only on this host for a request from another one. The local socket (`veer api`) is never refused |
+
+`POST /api/settings/restart` restarts Veer to apply what waits: a hot restart (`kind: hot`, forwarding keeps running) where one is possible, else the service restarts (`cold`). It needs a service manager (`409` `no_service_manager` without one). Then poll `GET /readyz`. A staged restore is applied by the same restart.
 
 ## Advice for integrations
 

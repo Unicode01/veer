@@ -8,7 +8,6 @@ const {
   navigatePage
 } = require('./fixtures.cjs');
 
-const ADMIN_TOKEN = 'fixture-administrator-token';
 const DAY = 86400000;
 
 const sha256 = (seed) => Array.from({ length: 32 }, (_, i) => ((i * 37 + seed) % 256).toString(16).padStart(2, '0').toUpperCase()).join(':');
@@ -59,10 +58,84 @@ function candidate(overrides) {
   };
 }
 
+// config.json as GET /api/settings/config draws it (host_config.rs): every
+// setting the page knows, a few of them set in the file.
+const LIMITS = [['objects_per_plugin', 16, 1, 128], ['capabilities_per_plugin', 128, 1, 1024], ['programs_per_plugin', 128, 1, 2048], ['maps_per_plugin', 128, 1, 2048],
+  ['hooks_per_plugin', 128, 1, 1024], ['resources_per_plugin', 64, 1, 1024], ['actions_per_plugin', 64, 1, 1024], ['services_per_plugin', 64, 1, 1024],
+  ['virtual_interfaces_per_plugin', 64, 1, 1024], ['instructions_per_program', 262144, 4096, 1000000], ['instructions_per_plugin', 1048576, 4096, 16000000],
+  ['map_memory_mb', 64, 1, 16384], ['plugin_map_memory_mb', 256, 1, 32768], ['global_map_memory_mb', 1024, 1, 65536], ['plugin_database_mb', 256, 1, 16384],
+  ['global_database_mb', 2048, 1, 65536], ['blob_objects_per_plugin', 1024, 1, 65536], ['blob_object_mb', 64, 1, 4096], ['plugin_blob_mb', 256, 1, 65536],
+  ['global_blob_mb', 2048, 1, 262144], ['plugin_file_mb', 4096, 1, 1048576], ['global_file_mb', 16384, 1, 4194304], ['control_memory_mb', 512, 32, 16384],
+  ['global_control_memory_mb', 2048, 32, 65536], ['control_process_memory_mb', 224, 16, 16384], ['control_pids', 64, 1, 4096], ['global_control_pids', 512, 1, 65536],
+  ['control_cpu_percent', 200, 10, 6400]];
+const EXPERIMENTAL = ['bridge_xdp', 'kernel_traffic_stats', 'kernel_tc_diag', 'kernel_tc_diag_verbose', 'kernel_tc_redirect_neigh_fast', 'kernel_tc_prepared_l2', 'kernel_tc_reply_l2_cache', 'kernel_tc_legacy_attach', 'xdp_plugin_no_tc_fallback'];
+
+function configFields(values) {
+  const bool = (key, section, def, apply) => ({ key, section, type: 'bool', default: def, apply: apply || 'restart' });
+  const int = (key, section, def, min, max, apply, auto) => ({ key, section, type: 'int', default: def, min, max, apply: apply || 'restart', ...(auto ? { auto: true } : {}) });
+  const fields = [
+    { key: 'web_bind', section: 'access', type: 'address', default: '127.0.0.1', apply: 'restart' },
+    int('web_port', 'access', 8080, 1, 65535),
+    bool('web_tls', 'access', false),
+    { key: 'web_auth_realms', section: 'access', type: 'subset', default: ['token'], choices: ['system', 'token'], apply: 'restart' },
+    bool('web_root_login', 'access', true),
+    { key: 'web_admin_groups', section: 'access', type: 'words', default: ['sudo', 'wheel'], apply: 'restart' },
+    int('web_session_idle_minutes', 'access', 30, 1, 1440, 'live'),
+    int('web_session_max_hours', 'access', 12, 1, 720, 'live'),
+    { key: 'web_trusted_proxies', section: 'access', type: 'networks', default: [], apply: 'restart' },
+    { key: 'tags', section: 'access', type: 'words', default: [], apply: 'live' },
+    { ...bool('web_ui_enabled', 'access', true), locked: true },
+    { key: 'default_engine', section: 'dataplane', type: 'choice', default: 'auto', choices: ['auto', 'kernel', 'userspace'], apply: 'restart' },
+    { key: 'kernel_engine_order', section: 'dataplane', type: 'subset', default: ['tc'], choices: ['tc', 'xdp'], apply: 'restart' },
+    bool('managed_network_auto_repair', 'dataplane', true, 'live'),
+    bool('kernel_tc_flow_cache', 'dataplane', true),
+    bool('xdp_generic', 'dataplane', true),
+    bool('device_table', 'dataplane', false),
+    bool('kernel_ipv6_maps', 'dataplane', false),
+    int('max_workers', 'dataplane', 0, 0, 1024, 'restart', true),
+    int('drain_timeout_hours', 'dataplane', 24, 1, 720),
+    int('kernel_rules_map_limit', 'dataplane', 0, 0, 16777216, 'restart', true),
+    int('kernel_flows_map_limit', 'dataplane', 0, 0, 16777216, 'restart', true),
+    int('kernel_nat_ports_map_limit', 'dataplane', 0, 0, 16777216, 'restart', true),
+    int('kernel_nat_port_min', 'dataplane', 20000, 1024, 65535),
+    int('kernel_nat_port_max', 'dataplane', 65535, 1024, 65535),
+    int('kernel_tcp_established_idle_timeout_seconds', 'dataplane', 0, 0, 9223372036, 'restart', true),
+    ...EXPERIMENTAL.map((name) => bool('experimental_features.' + name, 'dataplane', false)),
+    bool('plugins_enabled', 'plugins', true),
+    bool('plugins_dataplane_enabled', 'plugins', true),
+    { key: 'plugins_min_sandbox_level', section: 'plugins', type: 'choice', default: 'full', choices: ['none', 'minimal', 'partial', 'full'], apply: 'restart' },
+    bool('plugins_require_signed_packages', 'plugins', true),
+    bool('plugins_remote_install_enabled', 'plugins', false),
+    int('plugins_max_installed', 'plugins', 128, 1, 1024),
+    int('plugins_max_staged', 'plugins', 32, 1, 256),
+    int('plugins_storage_limit_mb', 'plugins', 2048, 256, 65536),
+    int('plugins_repository_refresh_minutes', 'plugins', 360, 15, 10080),
+    ...LIMITS.map(([name, def, min, max]) => int('plugins_resource_limits.' + name, 'plugins', def, min, max))
+  ];
+  return fields.map((field) => {
+    const set = Object.prototype.hasOwnProperty.call(values, field.key);
+    return { ...field, value: set ? values[field.key] : field.default, set, pending: false };
+  });
+}
+
+function configState(values) {
+  return { revision: 'a1b2c3d4e5f60718', restart: { available: true, hot: true, requested: false, restore_pending: false }, pending_restart: [], fields: configFields(values) };
+}
+
+// What PUT /api/settings/config does to the state: null takes a setting
+// back to its default; those that wait for a restart say so.
+function saveConfig(config, changes) {
+  const fields = config.fields.map((field) => {
+    if (!Object.prototype.hasOwnProperty.call(changes, field.key)) return field;
+    const value = changes[field.key] === null ? field.default : changes[field.key];
+    return { ...field, value, set: changes[field.key] !== null, pending: field.apply === 'restart' };
+  });
+  return { ...config, revision: 'f00dfeedc0ffee01', fields, pending_restart: fields.filter((field) => field.pending).map((field) => field.key) };
+}
+
 // The daemon's side of the page: what it answers, and what it was asked.
 async function installSettings(page, overrides) {
   const server = {
-    token: ADMIN_TOKEN,
     readOnly: false,
     requests: [],
     system: {
@@ -70,7 +143,7 @@ async function installSettings(page, overrides) {
       toolchain: 'rustc 1.100.0', platform: 'linux/amd64', edition: '', hostname: 'pve-node-03', kernel_release: '6.8.12-pve',
       kernel_helper: { name: 'veer_kfuncs', compiled: true, loaded: true, available: true, module_installed: true },
       rollback: { present: true, bytes: 14680064, saved_at: '2026-12-17T14:37:00Z' },
-      install_dir: '/opt/veer', service_manager: 'systemd', started_at: '2026-12-17T14:37:20Z', administrator: { configured: true, authorized: false }
+      install_dir: '/opt/veer', service_manager: 'systemd', started_at: '2026-12-17T14:37:20Z'
     },
     certificate: { enabled: true, origin: 'generated', path: '', certificate: certificate() },
     checked: certificate({ sha256: sha256(91), common_name: 'panel.example.net', organization: '', issuer_common_name: 'E7', issuer_organization: "Let's Encrypt", self_signed: false, dns_names: ['panel.example.net'], ip_addresses: [], not_after: new Date(Date.now() + 74.5 * DAY).toISOString(), covers_host: true, host: '127.0.0.1', current: false }),
@@ -80,14 +153,14 @@ async function installSettings(page, overrides) {
     },
     candidate: candidate(),
     afterRestart: { outcome: 'applied', backup_created_at: '2026-12-18T09:30:00Z' },
+    config: configState({ web_port: 8443, web_tls: true, web_bind: '0.0.0.0', tags: ['edge'], kernel_flows_map_limit: 262144 }),
+    configRefusal: null,
     ready: true,
     ...overrides
   };
   const json = (route, value, status) => route.fulfill({ status: status || 200, json: value, headers: { 'X-Veer-Read-Only': server.readOnly ? '1' : '0' } });
-  const authorized = (request) => !!server.token && request.headers()['x-veer-plugin-admin'] === server.token;
 
   await page.route('**/readyz', (route) => route.fulfill({ status: server.ready ? 200 : 503, body: '' }));
-  await page.route('**/api/plugin-admin/status', (route) => json(route, { configured: !!server.token, authorized: authorized(route.request()) }));
   await page.route('**/api/settings/**', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -98,10 +171,8 @@ async function installSettings(page, overrides) {
     server.requests.push({ key, query: url.search, body: path === 'backup/upload' ? null : request.postData() });
     const refuse = (status, code, error) => json(route, { code, error: error || code }, status);
     if (server.readOnly && method !== 'GET' && key !== 'POST backup/export') return refuse(423, 'read_only');
-    const needsAdmin = ['POST backup/upload', 'POST backup/restore', 'DELETE backup/restore'].includes(key) || path.startsWith('backup/saved/') || (key === 'POST backup/export' && body().include_secrets);
-    if (needsAdmin && !authorized(request)) return refuse(403, '', 'plugin administrator authorization is required');
     switch (key) {
-      case 'GET system': return json(route, { ...server.system, administrator: { configured: !!server.token, authorized: authorized(request) } });
+      case 'GET system': return json(route, server.system);
       case 'GET certificate': return json(route, server.certificate);
       case 'GET certificate/download': return route.fulfill({ headers: { 'Content-Disposition': 'attachment; filename="veer-panel-pve-node-03.crt"' }, body: '-----BEGIN CERTIFICATE-----\n' });
       case 'POST certificate/check': return /BEGIN/.test(body().private_key) ? json(route, server.checked) : refuse(422, 'key_pem');
@@ -111,6 +182,17 @@ async function installSettings(page, overrides) {
       case 'POST certificate/self-signed':
         server.certificate = { enabled: true, origin: 'generated', path: '', certificate: certificate(body().renew ? { sha256: sha256(57) } : {}) };
         return json(route, server.certificate);
+      case 'GET config': return json(route, server.config);
+      case 'POST config/check': return json(route, { ok: true });
+      case 'PUT config': {
+        if (server.configRefusal) return json(route, server.configRefusal, server.configRefusal.status);
+        server.config = saveConfig(server.config, body().changes);
+        return json(route, server.config);
+      }
+      case 'POST restart':
+        server.config = { ...server.config, restart: { ...server.config.restart, requested: true } };
+        server.ready = false;
+        return json(route, { restarting: true, kind: 'hot' });
       case 'GET backup': return json(route, server.backup);
       case 'POST backup/export': {
         const name = 'veer-backup-pve-node-03-20261220-201500' + (body().include_secrets ? '-with-secrets' : '') + '.tar.gz';
@@ -154,23 +236,23 @@ async function installSettings(page, overrides) {
 
 const asked = (server, key) => server.requests.filter((request) => request.key === key);
 
-async function openSettings(page, testInfo, overrides) {
+async function showSection(page, name) {
+  await page.locator('#settingsTab-' + name).click();
+  await expect(page.locator('#settingsPanel-' + name)).toBeVisible();
+}
+
+// Opens the page on `section` (General & access by default).
+async function openSettings(page, testInfo, overrides, section) {
   await openDashboard(page, testInfo);
   // The steps read the Chinese page; the phone project opens it in English
   // in the layout test.
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
   const server = await installSettings(page, overrides);
   await navigatePage(page, 'settings');
-  await expect(page.locator('#settingsSystemBody dl')).toBeVisible();
+  await expect(page.locator('#settingsSystemBody dl')).toBeAttached();
+  await expect(page.locator('#cfg-web-port')).toBeAttached();
+  if (section) await showSection(page, section);
   return server;
-}
-
-async function unlock(page) {
-  const dialog = page.locator('#settingsUnlockModal');
-  await expect(dialog).toBeVisible();
-  await dialog.getByLabel('插件管理员令牌').fill(ADMIN_TOKEN);
-  await dialog.getByRole('button', { name: '继续' }).click();
-  await expect(dialog).toHaveCount(0);
 }
 
 const backupFile = { name: 'veer-backup.tar.gz', mimeType: 'application/gzip', buffer: Buffer.from('archive') };
@@ -196,16 +278,18 @@ test('settings sit below diagnostics and read well on every screen', async ({ pa
   await page.locator('#tab-settings-button').click();
   await expect(page).toHaveURL(/#settings$/);
   await expect(page.locator('#pageTitle')).toHaveText(phone ? 'Settings' : '设置');
-  await expect(page.locator('.settings-card')).toHaveCount(4);
+  await expect(page.locator('#settingsTabs [role="tab"]')).toHaveCount(6);
+  await expect(page.locator('#settingsTab-general')).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('#settingsSystemBody dl')).toContainText('v0.7.0');
   await expect(page.locator('#settingsReadOnly')).toBeHidden();
-  await expectNoPageOverflow(page);
-  // The heading starts where the cards do, short as its text is.
+  // The heading starts where the sub-tabs and cards do, short as its text is.
   const left = (selector) => page.locator(selector).first().evaluate((el) => Math.round(el.getBoundingClientRect().left));
   for (const locale of ['zh-CN', 'en-US', phone ? 'en-US' : 'zh-CN']) {
     await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
-    expect(await left('#pageTitle'), locale).toBe(await left('.settings-card'));
+    expect(await left('#pageTitle'), locale).toBe(await left('#settingsTabs'));
+    expect(await left('#pageTitle'), locale).toBe(await left('#settingsPanel-general .settings-card'));
   }
+  await expectNoPageOverflow(page);
   await shots(page, testInfo, 'settings');
   await expectReadableThemes(page, page.locator('#tab-settings'));
   await page.evaluate(() => window.VeerApp.setTheme('light'));
@@ -222,8 +306,37 @@ test('settings sit below diagnostics and read well on every screen', async ({ pa
   expect(browserErrors.get(page)).toEqual([]);
 });
 
+test('every sub-tab fits the screen and reads well, its folds opened', async ({ page }, testInfo) => {
+  // Six sub-tabs, each checked in both themes.
+  test.slow();
+  await openSettings(page, testInfo);
+  for (const name of ['general', 'dataplane', 'plugins', 'certificate', 'backup', 'system']) {
+    await showSection(page, name);
+    await expect(page.locator('.settings-panel:not([hidden])')).toHaveCount(1);
+    await expectNoPageOverflow(page);
+    // Folded settings stay folded until opened.
+    for (const fold of await page.locator('#settingsPanel-' + name + ' details.settings-more').all()) {
+      await expect(fold).not.toHaveAttribute('open', '');
+      await fold.locator('summary').click();
+      await expect(fold).toHaveAttribute('open', '');
+    }
+    await expectNoPageOverflow(page);
+    await shots(page, testInfo, 'settings-' + name);
+    await expectReadableThemes(page, page.locator('#settingsPanel-' + name));
+    await page.evaluate(() => window.VeerApp.setTheme('light'));
+  }
+  // The arrow keys move between the sub-tabs.
+  await page.locator('#settingsTab-system').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#settingsTab-general')).toBeFocused();
+  await expect(page.locator('#settingsPanel-general')).toBeVisible();
+  await page.keyboard.press('End');
+  await expect(page.locator('#settingsTab-system')).toHaveAttribute('aria-selected', 'true');
+  expect(browserErrors.get(page)).toEqual([]);
+});
+
 test('a backup is exported with and without its keys', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'backup');
   let download = page.waitForEvent('download');
   await page.locator('#settingsExportBackup').click();
   expect((await download).suggestedFilename()).toMatch(/^veer-backup/);
@@ -235,33 +348,19 @@ test('a backup is exported with and without its keys', async ({ page }, testInfo
   await expect(page.locator('#settingsIncludeSecrets')).toBeFocused();
   await expect(page.locator('#settingsBackupBody .settings-note')).toContainText('可以登录面板');
 
-  // Keys take the administrator token; a wrong one says so and stays open.
-  await page.locator('#settingsExportBackup').click();
-  const dialog = page.locator('#settingsUnlockModal');
-  await expect(dialog.getByLabel('插件管理员令牌')).toBeFocused();
-  await shots(page, testInfo, 'unlock', dialog);
-  await expect(page.locator('#settingsExportBackup')).toHaveText('导出');
-  await dialog.getByRole('button', { name: '继续' }).click();
-  await expect(dialog.getByRole('alert')).toHaveText('请输入令牌。');
-  await dialog.getByLabel('插件管理员令牌').fill('something else');
-  await page.keyboard.press('Enter');
-  await expect(dialog.getByRole('alert')).toHaveText('令牌不对。');
+  // Keys take nothing more than the session.
   download = page.waitForEvent('download');
-  await unlock(page);
+  await page.locator('#settingsExportBackup').click();
   await download;
   const exports = asked(server, 'POST backup/export');
   expect(JSON.parse(exports[exports.length - 1].body)).toEqual({ include_secrets: true });
   await expect(page.locator('#settingsExportBackup')).toBeEnabled();
-  // The token is known now: no second question.
-  download = page.waitForEvent('download');
-  await page.locator('#settingsExportBackup').click();
-  await download;
+  await expect(page.locator('#settingsUnlockModal')).toHaveCount(0);
 });
 
 test('a backup is looked at before it replaces anything', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'backup');
   await page.locator('#settingsBackupFile').setInputFiles(backupFile);
-  await unlock(page);
   const box = page.locator('#settingsCandidate');
   await expect(box).toBeVisible();
   expect(asked(server, 'POST backup/upload').pop().query).toBe('?name=veer-backup.tar.gz');
@@ -309,10 +408,9 @@ test('a backup is looked at before it replaces anything', async ({ page }, testI
 });
 
 test('a restore that did not work says so', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo, { afterRestart: { outcome: 'rolled_back', error: 'open database: file is not a database', backup_created_at: '2026-12-18T09:30:00Z' } });
+  const server = await openSettings(page, testInfo, { afterRestart: { outcome: 'rolled_back', error: 'open database: file is not a database', backup_created_at: '2026-12-18T09:30:00Z' } }, 'backup');
   server.uploadError = 'backup.json is missing';
   await page.locator('#settingsBackupFile').setInputFiles(backupFile);
-  await unlock(page);
   await expect(page.locator('#toastStack')).toContainText('不是可用的 Veer 备份');
   await expect(page.locator('#settingsCandidate')).toHaveCount(0);
   server.uploadError = '';
@@ -329,10 +427,9 @@ test('a restore that did not work says so', async ({ page }, testInfo) => {
 });
 
 test('a restore waits when nothing restarts Veer, and can be dropped', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'backup');
   server.backup = { ...server.backup, restarts_itself: false };
   await page.locator('#settingsBackupFile').setInputFiles(backupFile);
-  await unlock(page);
   await page.locator('#settingsRestoreBackup').click();
   await page.locator('#confirmSubmitBtn').click();
   const waiting = page.locator('#settingsBackupBody .settings-note');
@@ -346,7 +443,7 @@ test('a restore waits when nothing restarts Veer, and can be dropped', async ({ 
 
 test('the states saved before a restore can be fetched, restored and deleted', async ({ page }, testInfo) => {
   const saved = [['veer-before-restore-20261220-201600.tar.gz', '2026-12-20T12:16:00Z'], ['veer-before-restore-20261201-080000.tar.gz', '2026-12-01T00:00:00Z']].map(([name, created_at]) => ({ name, bytes: 18874368, created_at }));
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'backup');
   server.backup = { ...server.backup, saved, last_restore: { id: 'r', outcome: 'applied', finished_at: '2026-12-20T12:16:30Z' } };
   await page.evaluate(() => window.VeerApp.loadSettings());
   const rows = page.locator('#settingsBackupBody .settings-list li');
@@ -355,7 +452,6 @@ test('the states saved before a restore can be fetched, restored and deleted', a
   await expectNoPageOverflow(page);
   await shots(page, testInfo, 'saved', page.locator('#settingsBackupBody'));
   await rows.first().getByRole('button', { name: '查看并恢复' }).click();
-  await unlock(page);
   await expect(page.locator('#settingsCandidate')).toContainText(saved[0].name);
   await rows.last().getByRole('button', { name: '删除' }).click();
   await expect(page.locator('#confirmMessage')).toContainText('不能找回');
@@ -365,7 +461,7 @@ test('the states saved before a restore can be fetched, restored and deleted', a
 
 test('the certificate is shown, copied, downloaded and renewed', async ({ page, context }, testInfo) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'certificate');
   const body = page.locator('#settingsCertificateBody');
   await expect(body).toContainText('HTTPS 已开启');
   await expect(body.locator('.settings-fingerprint')).toHaveText(server.certificate.certificate.sha256);
@@ -394,7 +490,7 @@ test('the certificate is shown, copied, downloaded and renewed', async ({ page, 
 });
 
 test('an uploaded certificate is checked before it is used', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo);
+  const server = await openSettings(page, testInfo, {}, 'certificate');
   server.checked = { ...server.checked, covers_host: false, warnings: ['p256_issuer'] };
   await page.locator('#settingsUploadCertificate').click();
   const dialog = page.locator('#settingsCertificateModal');
@@ -432,7 +528,7 @@ test('an uploaded certificate is checked before it is used', async ({ page }, te
 });
 
 test('read-only mode leaves looking and exporting', async ({ page }, testInfo) => {
-  const server = await openSettings(page, testInfo, { readOnly: true });
+  const server = await openSettings(page, testInfo, { readOnly: true }, 'backup');
   server.backup = { ...server.backup, candidate: candidate(), saved: [{ name: 'veer-before-restore-20261220-201600.tar.gz', bytes: 18874368, created_at: '2026-12-20T12:16:00Z' }] };
   await page.evaluate(() => window.VeerApp.loadSettings());
   await expect(page.locator('#settingsReadOnly')).toContainText('只读模式');
@@ -442,6 +538,10 @@ test('read-only mode leaves looking and exporting', async ({ page }, testInfo) =
   }
   await expect(page.locator('#settingsRestoreBackup')).toHaveAttribute('title', '只读模式下不能执行');
   for (const button of await page.locator('.settings-list button').all()) await expect(button).toBeDisabled();
+  // config.json is shown, not changed: no control takes input, no save bar.
+  for (const control of await page.locator('.settings-config :is(input, select):not(#settingsStartPage)').all()) await expect(control).toBeDisabled();
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+  await expect(page.locator('#settingsRestart')).toBeDisabled();
   await shots(page, testInfo, 'read-only');
   const download = page.waitForEvent('download');
   await page.locator('#settingsExportBackup').click();
@@ -459,7 +559,7 @@ test('a panel over plain HTTP and a bare host are explained', async ({ page }, t
     kernel_helper: { name: 'veer_kfuncs', compiled: true, loaded: false, available: false, module_installed: false, kernel_release: '6.12.63-generic', reason: 'missing', rebuild_command: '/opt/veer/veer kfuncs build' },
     rollback: { present: false }, install_dir: '/opt/veer', service_manager: '', started_at: '2026-12-20T02:10:00Z'
   };
-  const server = await openSettings(page, testInfo, { token: '', certificate: { enabled: false }, system });
+  const server = await openSettings(page, testInfo, { certificate: { enabled: false }, system }, 'system');
   await expect(page.locator('#settingsCertificateBody')).toContainText('HTTPS 没有开启');
   await expect(page.locator('#settingsCertificateBody code')).toHaveText('"web_tls": true');
   const facts = page.locator('#settingsSystemBody');
@@ -469,13 +569,6 @@ test('a panel over plain HTTP and a bare host are explained', async ({ page }, t
   await expect(facts).toContainText('当前内核 6.12.63-generic 没有对应的模块');
   await expect(facts.locator('code')).toHaveText(['/opt/veer/veer kfuncs build', 'veer backup create', /bootstrap\.sh/]);
   await shots(page, testInfo, 'bare');
-  // Without a token on the host there is nothing to type: how to make one.
-  await page.locator('#settingsBackupFile').setInputFiles(backupFile);
-  const dialog = page.locator('#settingsUnlockModal');
-  await expect(dialog.locator('code')).toHaveText('veer token reset --plugin-admin');
-  await expect(dialog.locator('input')).toHaveCount(0);
-  await dialog.getByRole('button', { name: '关闭' }).click();
-  expect(asked(server, 'POST backup/upload')).toHaveLength(0);
   // A part that cannot be read does not hide the others.
   await page.route('**/api/settings/system', (route) => route.fulfill({ status: 503, json: { error: 'restarting' } }));
   await page.evaluate(() => { window.VeerApp.state.settings.system = null; return window.VeerApp.loadSettings(); });
@@ -531,4 +624,129 @@ test('the panel opens on the last visited page or on a chosen one', async ({ pag
   await expect(select.locator('option:checked')).toContainText('gone');
   await select.selectOption('');
   expect(await page.evaluate(() => localStorage.getItem('veer_start_page'))).toBe(null);
+});
+
+
+test('config.json settings are drafted, saved and applied by a restart', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo);
+  const general = page.locator('#settingsGeneralBody');
+  // Everyday settings in view, the rest folded; no key names on the page.
+  await expect(page.locator('#cfg-web-port')).toHaveValue('8443');
+  await expect(page.locator('#cfg-web-tls')).toBeChecked();
+  await expect(page.locator('#cfg-web-bind')).toHaveValue('0.0.0.0');
+  await expect(page.locator('#settingsFold-accessMore')).not.toHaveAttribute('open', '');
+  await expect(page.locator('#cfg-web-session-idle-minutes')).toHaveValue('30');
+  await expect(general.locator('.settings-option').filter({ hasText: '闲置多久后退出' }).locator('.settings-mark')).toHaveText('立即生效');
+  await expect(page.locator('#tab-settings')).not.toContainText(/web_port|web_bind|plugins_resource_limits/);
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+
+  // A change and its way back leave nothing to save.
+  await page.locator('#cfg-web-port').fill('9443');
+  await page.locator('#cfg-web-port').press('Tab');
+  await expect(page.locator('#settingsSaveBar')).toContainText('1 项更改未保存');
+  await expect(page.locator('#settingsSaveBar')).toContainText('其中 1 项在重启后生效');
+  await page.locator('#cfg-web-port').fill('8443');
+  await page.locator('#cfg-web-port').press('Tab');
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+
+  // A value out of range is marked where it is, and nothing is saved.
+  await page.locator('#cfg-web-port').fill('70000');
+  await page.locator('#cfg-web-port').press('Tab');
+  await expect(general.getByRole('alert')).toHaveText('请输入 1 到 65535 之间的整数。');
+  await expect(page.locator('#settingsSave')).toBeDisabled();
+  await page.locator('#cfg-web-port').fill('9443');
+  await page.locator('#cfg-web-port').press('Tab');
+  await expect(general.getByRole('alert')).toHaveCount(0);
+
+  await page.locator('#cfg-tags').fill('edge, lab  edge');
+  await page.locator('#cfg-tags').press('Tab');
+  await page.locator('#cfg-web-session-idle-minutes').fill('5');
+  await page.locator('#cfg-web-session-idle-minutes').press('Tab');
+  // A draft outlives a look at another sub-tab.
+  await showSection(page, 'certificate');
+  await expect(page.locator('#settingsSaveBar')).toContainText('3 项更改未保存');
+  await showSection(page, 'general');
+  await expect(page.locator('#cfg-tags')).toHaveValue('edge, lab');
+  await shots(page, testInfo, 'config-draft');
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#toastStack')).toContainText('设置已保存，部分设置在重启后生效。');
+  expect(JSON.parse(asked(server, 'PUT config')[0].body)).toEqual({ revision: 'a1b2c3d4e5f60718', changes: { web_port: 9443, tags: ['edge', 'lab'], web_session_idle_minutes: 5 } });
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+
+  // What waits for a restart says so, and the restart is offered.
+  const notice = page.locator('#settingsNotice');
+  await expect(notice).toContainText('已保存的设置在 Veer 重启后生效：端口');
+  await expect(general.locator('.settings-option').filter({ hasText: '端口' }).locator('.settings-mark')).toHaveText('等待重启');
+  await page.locator('#settingsRestartNow').click();
+  await expect(page.locator('#confirmMessage')).toContainText('热重启');
+  await page.locator('#confirmSubmitBtn').click();
+  const dialog = page.locator('#settingsRestartModal');
+  await expect(dialog).toContainText('面板改到了新地址：https://127.0.0.1:9443/');
+  expect(asked(server, 'POST restart')).toHaveLength(1);
+  await shots(page, testInfo, 'config-restart', dialog);
+});
+
+test('folded settings show what is not default and go back to the defaults', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'dataplane');
+  const fold = page.locator('#settingsFold-kernelMore');
+  await expect(fold.locator('summary')).toContainText('1 项不是默认值');
+  await expect(page.locator('#settingsFold-experimental summary .settings-count')).toHaveCount(0);
+  await fold.locator('summary').click();
+  // 0 is shown as automatic, not as a number.
+  await expect(page.locator('#cfg-kernel-rules-map-limit')).toHaveValue('');
+  await expect(page.locator('#cfg-kernel-rules-map-limit')).toHaveAttribute('placeholder', '自动');
+  await expect(page.locator('#cfg-kernel-flows-map-limit')).toHaveValue('262144');
+  await page.locator('#cfg-kernel-nat-port-min').fill('30000');
+  await page.locator('#cfg-kernel-nat-port-min').press('Tab');
+  await expect(fold.locator('summary')).toContainText('2 项不是默认值');
+  await page.locator('#settingsReset-kernelMore').click();
+  await expect(fold.locator('summary .settings-count')).toHaveCount(0);
+  await expect(fold).toHaveAttribute('open', '');
+  await page.locator('#settingsFold-experimental summary').click();
+  await page.locator('#cfg-experimental-features-kernel-tc-diag').check();
+  await shots(page, testInfo, 'config-folds');
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+  expect(JSON.parse(asked(server, 'PUT config')[0].body).changes).toEqual({ kernel_flows_map_limit: null, 'experimental_features.kernel_tc_diag': true });
+
+  // Plugin limits sit in parts of their own.
+  await showSection(page, 'plugins');
+  await page.locator('#settingsFold-limits summary').click();
+  await expect(page.locator('#settingsFold-limits .settings-part h4')).toHaveText(['每个插件的数量', 'eBPF 指令', 'eBPF 映射内存', '存储', '控制进程']);
+  await expect(page.locator('#cfg-plugins-resource-limits-control-cpu-percent')).toHaveValue('200');
+  await expectNoPageOverflow(page);
+});
+
+test('risky changes are confirmed and refusals are shown at the setting', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'plugins');
+  await page.locator('#cfg-plugins-remote-install-enabled').check();
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#confirmMessage')).toContainText('任何能登录面板的人都可以安装插件');
+  await page.locator('#confirmCancelBtn').click();
+  expect(asked(server, 'PUT config')).toHaveLength(0);
+  await page.locator('#settingsDiscard').click();
+  await expect(page.locator('#cfg-plugins-remote-install-enabled')).not.toBeChecked();
+
+  // The daemon refuses what would lock this session out.
+  await showSection(page, 'general');
+  server.configRefusal = { status: 409, code: 'lockout', field: 'web_auth_realms', reason: 'you are signed in with the API key: keep that way of signing in, or sign in another way first' };
+  await page.locator('#cfg-web-auth-realms-token').uncheck();
+  await expect(page.locator('#settingsGeneralBody').getByRole('alert')).toHaveText('至少保留一种登录方式。');
+  await page.locator('#cfg-web-auth-realms-system').check();
+  await expect(page.locator('#settingsGeneralBody').getByRole('alert')).toHaveCount(0);
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#toastStack')).toContainText('这样会把你自己挡在面板外：登录方式');
+  await expect(page.locator('#settingsGeneralBody').getByRole('alert')).toHaveText('你正用这种方式登录，不能把它关掉。请保留它，或先换一种方式登录。');
+  await expect(page.locator('#settingsSave')).toBeDisabled();
+  await shots(page, testInfo, 'config-lockout');
+  // Changing the setting again clears the refusal; a file changed meanwhile
+  // is read again and the draft kept.
+  await page.locator('#cfg-web-auth-realms-token').check();
+  await expect(page.locator('#settingsSaveBar')).toContainText('1 项更改未保存');
+  server.configRefusal = { status: 409, code: 'changed', error: 'config.json changed since the page read it' };
+  const reads = asked(server, 'GET config').length;
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#toastStack')).toContainText('配置文件刚被改过');
+  await expect(page.locator('#settingsSaveBar')).toBeVisible();
+  await expect.poll(() => asked(server, 'GET config').length).toBeGreaterThan(reads);
 });

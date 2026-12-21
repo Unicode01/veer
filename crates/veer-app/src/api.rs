@@ -1,7 +1,7 @@
 //! Port of internal/app/api.go, the server half: `startAPI`, the route
 //! table of `buildAPIHandlerWithAuth` (every pattern, method check and
 //! per-route middleware), the security headers, the authentication failure
-//! limiter, the auth/plugin-admin/static middlewares, `writeJSON`,
+//! limiter, the auth/static middlewares, `writeJSON`,
 //! `/healthz`, `/readyz` and the embedded WebUI (`//go:embed web`, served
 //! like Go's `http.FileServer`).
 //!
@@ -262,6 +262,9 @@ pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager
     });
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), panel_relay.clone(), WebAuthOptions { key: session_key, ..Default::default() }));
     log_web_auth_startup(&cfg, &auth);
+    if let Some(pm) = &pm {
+        let _ = pm.live_config.set(Arc::clone(&auth.live));
+    }
     // The daemon's plugins share the mode (one cache, one log line a change).
     let read_only = pm.as_ref().and_then(|pm| pm.read_only_mode()).unwrap_or_else(|| crate::api_read_only::ReadOnlyMode::in_dir(base_dir));
     // Logs the mode at startup when it is on.
@@ -345,6 +348,9 @@ pub struct ApiDeps {
     pub pm: Option<Arc<ProcessManager>>,
     /// The installation, for the Settings page; None without a daemon.
     pub settings: Option<Arc<HostSettings>>,
+    /// The panel's sign-in: who asks, and the settings that apply while
+    /// the daemon runs.
+    pub auth: Option<Arc<WebAuth>>,
 }
 
 fn method_not_allowed(w: &mut ResponseWriter) {
@@ -379,7 +385,7 @@ pub fn build_api_handlers(
     read_only: Option<Arc<crate::api_read_only::ReadOnlyMode>>,
     settings: Option<Arc<HostSettings>>,
 ) -> ApiHandlers {
-    let mux = build_api_mux(ApiDeps { cfg: Arc::clone(&cfg), db, pm, settings }, &auth);
+    let mux = build_api_mux(ApiDeps { cfg: Arc::clone(&cfg), db, pm, settings, auth: Some(Arc::clone(&auth)) }, &auth);
     let routes: BoxHandler = Arc::new(mux);
     // Without a plugin host the routes themselves refuse.
     let policy = if edition::PLUGIN_HOST { plugin_installation_policy_middleware(&cfg, Arc::clone(&routes)) } else { Arc::clone(&routes) };
@@ -452,10 +458,6 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         let deps = d.clone();
         mux.handle(pattern, auth_middleware(&d.cfg, Arc::new(move |w: &mut ResponseWriter, r: &mut Request| f(w, r, &deps))));
     };
-    let admin_route = |mux: &mut ServeMux, pattern: &str, d: &ApiDeps, f: fn(&mut ResponseWriter, &mut Request, &ApiDeps)| {
-        let deps = d.clone();
-        mux.handle(pattern, plugin_admin_middleware(&d.cfg, Arc::new(move |w: &mut ResponseWriter, r: &mut Request| f(w, r, &deps))));
-    };
     auth_route(&mut mux, settings::SETTINGS_PREFIX, &d, settings::handle_settings);
     auth_route(&mut mux, "/metrics", &d, |w, r, d| plugin_metrics::handle_plugin_prometheus_metrics(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
     register_pprof_handlers(&mut mux, &cfg);
@@ -517,7 +519,7 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
             method_not_allowed(w);
             return;
         }
-        let tags: Vec<String> = d.cfg.tags.to_vec();
+        let tags: Vec<String> = d.auth.as_ref().map_or_else(|| d.cfg.tags.to_vec(), |auth| auth.live.tags());
         write_json(w, 200, &tags);
     });
     auth_route(&mut mux, "/api/plugins", &d, |w, r, d| {
@@ -541,16 +543,16 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         write_json(w, 200, &crate::plugin_sdk_contract::current_plugin_sdk_api_contract());
     });
     if edition::PLUGIN_HOST {
-        admin_route(&mut mux, "/api/plugins/reload", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugins/reload", &d, |w, r, d| {
             if r.method != "POST" {
                 method_not_allowed(w);
                 return;
             }
             plugin_data::handle_plugins_reload(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| pkg::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-        admin_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| pkg::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
-        admin_route(&mut mux, "/api/plugin-packages/apply-batch", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-packages/stage", &d, |w, r, d| pkg::handle_plugin_package_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/plugin-packages/apply", &d, |w, r, d| pkg::handle_plugin_package_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/plugin-packages/apply-batch", &d, |w, r, d| {
             pkg::handle_plugin_package_batch_apply_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
         auth_route(&mut mux, "/api/plugin-packages/history", &d, |w, r, d| {
@@ -565,10 +567,10 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         auth_route(&mut mux, "/api/plugin-packages/probation-groups", &d, |w, r, d| {
             pkg::handle_plugin_package_probation_groups_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-packages/rollback", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-packages/rollback", &d, |w, r, d| {
             pkg::handle_plugin_package_rollback_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-packages/uninstall", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-packages/uninstall", &d, |w, r, d| {
             pkg::handle_plugin_package_uninstall_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
         auth_route(&mut mux, "/api/plugin-trust", &d, |w, r, d| pkg::handle_plugin_trust_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
@@ -576,13 +578,13 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         auth_route(&mut mux, "/api/plugin-repositories/catalog", &d, |w, r, d| {
             repo::handle_plugin_repository_catalog_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-repositories/refresh", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-repositories/refresh", &d, |w, r, d| {
             repo::handle_plugin_repository_refresh_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-repositories/stage", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-repositories/stage", &d, |w, r, d| {
             repo::handle_plugin_repository_stage_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
-        admin_route(&mut mux, "/api/plugin-repositories/plan", &d, |w, r, d| {
+        auth_route(&mut mux, "/api/plugin-repositories/plan", &d, |w, r, d| {
             repo::handle_plugin_repository_plan_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref())
         });
         auth_route(&mut mux, "/api/plugin-repository-policies", &d, |w, r, d| {
@@ -596,10 +598,10 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
     }
     auth_route(&mut mux, "/api/plugin-audit", &d, |w, r, d| plugin_audit::handle_plugin_audit_api(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/plugin-event-dead-letters", &d, |w, r, d| plugin_events::handle_plugin_event_dead_letters_api(w, r, d.db.as_ref()));
-    admin_route(&mut mux, "/api/plugin-event-dead-letters/retry", &d, |w, r, d| {
+    auth_route(&mut mux, "/api/plugin-event-dead-letters/retry", &d, |w, r, d| {
         plugin_events::handle_plugin_event_dead_letter_retry_api(w, r, d.db.as_ref(), d.pm.as_ref())
     });
-    admin_route(&mut mux, "/api/plugin-event-dead-letters/discard", &d, |w, r, d| {
+    auth_route(&mut mux, "/api/plugin-event-dead-letters/discard", &d, |w, r, d| {
         plugin_events::handle_plugin_event_dead_letter_discard_api(w, r, d.db.as_ref(), d.pm.as_ref())
     });
     auth_route(&mut mux, "/api/plugin-secrets", &d, |w, r, d| plugin_secrets::handle_plugin_secrets_api(w, r, &d.cfg, d.db.as_ref(), d.pm.as_ref()));
@@ -608,9 +610,9 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
             method_not_allowed(w);
             return;
         }
+        // The API key does what a plugin administrator token once did: what
+        // is left to tell is the installation policy.
         let status: BTreeMap<String, bool> = [
-            ("configured", d.cfg.plugin_admin_api_enabled()),
-            ("authorized", authorized_plugin_admin_request(Some(&d.cfg), Some(r))),
             ("remote_install_enabled", d.cfg.plugin_remote_install_enabled()),
             ("exec_enabled", d.cfg.plugin_exec_enabled()),
         ]
@@ -882,50 +884,6 @@ pub fn auth_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandler {
     })
 }
 
-pub const PLUGIN_ADMIN_TOKEN_HEADER: &str = "X-Veer-Plugin-Admin";
-
-/// Go `pluginAdminMiddleware`.
-pub fn plugin_admin_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandler {
-    let inner_cfg = Arc::clone(cfg);
-    auth_middleware(
-        cfg,
-        Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
-            if !require_plugin_admin_request(w, r, Some(&inner_cfg)) {
-                return;
-            }
-            next.serve_http(w, r);
-        }),
-    )
-}
-
-/// Go `requirePluginAdminRequest`. A request on the local API socket is
-/// root on this host and passes without a plugin administrator token.
-pub fn require_plugin_admin_request(w: &mut ResponseWriter, r: &Request, cfg: Option<&Config>) -> bool {
-    if crate::api_local::local_api_request(r).is_some() {
-        return true;
-    }
-    if !cfg.map(|c| c.plugin_admin_api_enabled()).unwrap_or(false) {
-        write_json(w, 403, &string_map(&[("error", "plugin administration API is disabled; configure plugin_admin_token")]));
-        return false;
-    }
-    if !authorized_plugin_admin_request(cfg, Some(r)) {
-        write_json(w, 403, &string_map(&[("error", "plugin administrator authorization is required")]));
-        return false;
-    }
-    true
-}
-
-/// Go `authorizedPluginAdminRequest`; also a request on the local API
-/// socket.
-pub fn authorized_plugin_admin_request(cfg: Option<&Config>, r: Option<&Request>) -> bool {
-    if r.is_some_and(|r| crate::api_local::local_api_request(r).is_some()) {
-        return true;
-    }
-    let (Some(cfg), Some(r)) = (cfg, r) else { return false };
-    let provided = go_trim_space(r.header.get(PLUGIN_ADMIN_TOKEN_HEADER));
-    management_token_matches(cfg.plugin_admin_token_digest().as_ref(), provided)
-}
-
 /// Go `authStaticMiddleware`.
 pub fn auth_static_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandler {
     let cfg = Arc::clone(cfg);
@@ -948,7 +906,7 @@ pub fn authorized_api_request(cfg: Option<&Config>, r: Option<&Request>) -> bool
     let header = go_trim_space(r.header.get("Authorization"));
     let fields = go_fields(header);
     let token = if fields.len() == 2 && veer_gocompat::strings::equal_fold(fields[0], "Bearer") { fields[1] } else { "" };
-    management_token_matches(cfg.web_token_digest().as_ref(), token)
+    management_token_matches(cfg.api_key_digest().as_ref(), token)
 }
 
 /// Go `writeJSON`: Content-Type application/json, the status, then

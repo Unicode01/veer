@@ -107,7 +107,6 @@ function createHarness() {
   let apiHandler = async () => ({});
   let rawHandler = async () => ({ ok: true, status: 201, statusText: 'Created', json: async () => ({}) });
   let confirmResult = true;
-	let pluginAdminToken = 'test-plugin-admin';
   const documentListeners = {};
   const document = {
     activeElement: null,
@@ -211,15 +210,6 @@ function createHarness() {
       return String(Number(value || 0)) + ' B';
     },
 
-	getPluginAdminToken() {
-	  return pluginAdminToken;
-	},
-	setPluginAdminToken(value) {
-	  pluginAdminToken = String(value || '').trim();
-	},
-	clearPluginAdminToken() {
-	  pluginAdminToken = '';
-	},
     isAuthenticated() {
       return true;
     },
@@ -252,10 +242,6 @@ function createHarness() {
       calls.push({ method, path: requestPath, body });
       return apiHandler(method, requestPath, body);
     },
-	async pluginAdminAPICall(method, requestPath, body) {
-	  calls.push({ method, path: requestPath, body, pluginAdminToken });
-	  return apiHandler(method, requestPath, body);
-	},
     async confirmAction(options) {
       confirmations.push(options || {});
       return confirmResult;
@@ -355,33 +341,14 @@ test('package staging sends one self-contained package without detached signatur
   assert.equal(rawRequest.options.headers.Authorization, undefined);
   assert.equal(rawRequest.options.headers['X-Veer-CSRF'], 'test-csrf');
   assert.equal(rawRequest.options.credentials, 'same-origin');
-	assert.equal(rawRequest.options.headers['X-Veer-Plugin-Admin'], 'test-plugin-admin');
+	// The session is all it takes: there is no second token.
+	assert.equal(rawRequest.options.headers['X-Veer-Plugin-Admin'], undefined);
 	assert.equal(rawRequest.options.headers['Content-Type'], 'application/zip');
 	assert.equal(rawRequest.options.headers['X-Veer-Plugin-Signer'], undefined);
 	assert.equal(rawRequest.options.headers['X-Veer-Plugin-Public-Key'], undefined);
 	assert.equal(rawRequest.options.headers['X-Veer-Plugin-Signature'], undefined);
   assert.equal(app.state.plugins.manager.busy, false);
   assert.equal(app.state.plugins.manager.stage.id, stage.id);
-});
-
-test('plugin admin access status uses the session-scoped admin request path', async () => {
-	const app = createHarness();
-	app.__setAPIHandler(async (method, requestPath) => {
-		assert.equal(method, 'GET');
-		assert.equal(requestPath, '/api/plugin-admin/status');
-		return { configured: true, authorized: true };
-	});
-	app.openPluginManager('access');
-	await new Promise((resolve) => setImmediate(resolve));
-	assert.equal(app.__calls[0].pluginAdminToken, 'test-plugin-admin');
-	assert.equal(app.state.plugins.manager.adminStatus.authorized, true);
-	const tokenInput = findDescendant(app.el.pluginManagerBody, (node) => node.attributes.type === 'password');
-	assert.ok(tokenInput);
-	assert.equal(tokenInput.attributes.name, 'veer-plugin-admin-token');
-	assert.equal(tokenInput.attributes.autocomplete, 'new-password');
-	assert.equal(tokenInput.attributes['data-1p-ignore'], 'true');
-	assert.equal(tokenInput.attributes['data-lpignore'], 'true');
-	assert.equal(tokenInput.attributes['data-bwignore'], 'true');
 });
 
 test('batch staging accepts mixed signed and unsigned package files without sidecar matching', async () => {
@@ -956,7 +923,7 @@ test('plugin manager keeps routine navigation separate from advanced operations'
   assert.match(bodyText, /plugins\.audit\.title/);
   assert.match(bodyText, /plugins\.deadLetters\.title/);
   assert.match(bodyText, /plugins\.secrets\.title/);
-  assert.match(bodyText, /plugins\.admin\.title/);
+  assert.doesNotMatch(bodyText, /plugins\.admin\.title/);
 });
 
 test('add plugin opens local package installation without loading a repository', async () => {

@@ -489,6 +489,7 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     if let Some(session) = restored.take() {
         session.confirm();
     }
+    crate::daemon_restart::finish_settings_restart();
     // After a kernel upgrade: build the optional module in the background
     // and hot-restart to load it (docs/KERNEL.md).
     crate::kernel_module_autobuild::start_after_ready();
@@ -517,7 +518,8 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     }
     if crate::daemon_restart::restart_requested() {
         let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
-        log::printf!("exiting with status {code}: the service manager starts Veer again, which applies the restore");
+        let why = if crate::daemon_restart::hot_restart_requested() { "takes over the dataplane and reads config.json again" } else { "applies a staged restore and reads config.json again" };
+        log::printf!("exiting with status {code}: the service manager starts Veer again, which {why}");
         std::process::exit(code);
     }
 }

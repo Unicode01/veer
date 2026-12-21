@@ -24,8 +24,8 @@ Veer 当前不只是规则转发 API，还包含：
 - Base URL: `http://<host>:<web_port>`
 - 默认端口: `8080`
 - API 前缀: `/api`
-- 认证方式: `Authorization: Bearer <web_token>`（脚本与集成）；WebUI 用登录换来的会话 Cookie，见[网页登录与会话](#网页登录与会话)
-- 插件高权限操作额外要求: `X-Veer-Plugin-Admin: <plugin_admin_token>`
+- 认证方式: `Authorization: Bearer <api_key>`（脚本与集成）；WebUI 用登录换来的会话 Cookie，见[网页登录与会话](#网页登录与会话)
+- 一个密钥管全部：API Key 也覆盖插件管理和带密钥的备份，没有第二个令牌
 - 写操作默认使用 `application/json`
 - 探活端点: `/healthz`、`/readyz` 不使用 `/api` 前缀
 - Prometheus 端点: `/metrics` 不使用 `/api` 前缀，但仍需要 Bearer Token
@@ -34,33 +34,32 @@ Veer 当前不只是规则转发 API，还包含：
 - 只读模式: 开启后经网络的所有写操作返回 `423`，见[只读模式](#只读模式)
 - 响应压缩: 客户端声明 `Accept-Encoding: gzip` 时，JSON、HTML、CSS、JavaScript 等文本响应以 gzip 返回（`Content-Encoding: gzip`）；约 1.4 KB 以下的响应和本机 API socket 不压缩
 
-`web_token` 来自 `config.json`：
+API Key 来自 `config.json`：
 
 ```json
 {
   "web_port": 8080,
-  "web_token": "replace-with-a-real-token",
-  "plugin_admin_token": "use-a-different-plugin-admin-token"
+  "api_key": "replace-with-a-real-random-key"
 }
 ```
 
 注意：
 
-- `web_token` 不能为空
-- 程序会拒绝使用示例占位值 `change-me-to-a-secure-token`
-- `web_token` 和非空的 `plugin_admin_token` 都不能包含空白或控制字符
-- `plugin_admin_token` 可留空以禁用插件高权限 API；非空时必须与 `web_token` 不同
-- `plugins_remote_install_enabled` 默认 `false`，只能通过本机配置修改并重启生效。关闭时拒绝远程包安装、应用、回滚、卸载、仓库、信任管理和代码 reload；插件页面、资源、动作、启停及诊断访问保留。开启后仍需原有独立管理员令牌和签名审核，同时禁止插件 `process.exec`，拒绝声明 `exec` 权限的远程包。
-- 部署脚本在新建远程监听、首次从回环监听改为远程监听，或在远程监听下显式轮换 Token 时，要求相应 Token 至少 24 个字符
-- 升级已有远程部署时，较短的旧 Token 会为兼容继续生效并产生安全告警，不会仅因升级被强制替换
-- `config.json` 可以只保存令牌的 SHA-256：用 `web_token_sha256` / `plugin_admin_token_sha256`（64 位十六进制）代替 `web_token` / `plugin_admin_token`，同一个令牌只能用其中一种写法。客户端照样发送令牌本身，服务端对收到的令牌算 SHA-256 再比较；存的哈希值本身不能当令牌用。`deploy.sh` 新安装就这样写，已有安装保持原样
-- `veer token hash` 把现有配置里的明文令牌换成 SHA-256（令牌不变）；`veer token reset --web` / `--plugin-admin` 生成新令牌、只保存它的 SHA-256 并只打印这一次。两者都在重启服务后生效，令牌登录的网页会话需要重新登录
+- `api_key` 不能为空
+- 程序会拒绝使用示例占位值 `change-me-to-a-secure-api-key` 和 `change-me-to-a-secure-token`
+- `api_key` 不能包含空白或控制字符
+- 以前版本的配置把它叫 `web_token` / `web_token_sha256`：照常读取（同一个密钥，客户端不用改），两个名字填了不同的密钥会被拒绝。留下的 `plugin_admin_token` / `plugin_admin_token_sha256` 不再起作用；`veer token hash`、`veer token reset` 和下次部署会把密钥写成现在的名字，并删掉它们
+- `plugins_remote_install_enabled` 默认 `false`，只能通过本机配置修改并重启生效。关闭时拒绝远程包安装、应用、回滚、卸载、仓库、信任管理和代码 reload；插件页面、资源、动作、启停及诊断访问保留。开启后仍需签名审核，同时禁止插件 `process.exec`，拒绝声明 `exec` 权限的远程包。
+- 部署脚本在新建远程监听、首次从回环监听改为远程监听，或在远程监听下显式轮换密钥时，要求 API Key 至少 24 个字符
+- 升级已有远程部署时，较短的旧密钥会为兼容继续生效并产生安全告警，不会仅因升级被强制替换
+- `config.json` 可以只保存密钥的 SHA-256：用 `api_key_sha256`（64 位十六进制）代替 `api_key`，二者只能用其一。客户端照样发送密钥本身，服务端对收到的密钥算 SHA-256 再比较；存的哈希值本身不能当密钥用。`deploy.sh` 新安装就这样写，已有安装保持原样
+- `veer token hash` 把现有配置里的明文密钥换成 SHA-256（密钥不变）；`veer token reset` 生成新密钥、只保存它的 SHA-256 并只打印这一次。两者都在重启服务后生效，用 API Key 登录的网页会话需要重新登录
 
 ## 认证与错误约定
 
 所有 `/api/*` 端点以及 `/metrics`、`/debug/pprof/` 都需要 Bearer Token 或有效的网页会话；`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 例外（见[网页登录与会话](#网页登录与会话)）。`/healthz` 和 `/readyz` 用于本机或负载均衡探活，不需要 Bearer Token。脚本和集成照旧只用 Bearer Token，不需要 Cookie，也不需要 CSRF 头。
 
-认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer Token 和失败的网页登录（系统账户或访问令牌）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录；插件管理员 Token 错误返回 `403`，不单独计入这组限流。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
+认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer 密钥和失败的网页登录（系统账户或 API Key）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
 
 请求头示例：
 
@@ -69,10 +68,10 @@ Authorization: Bearer your-token-here
 Content-Type: application/json
 ```
 
-以下插件运维操作除 Bearer Token 外还需要插件管理员 Token：插件目录 reload，插件包 stage/apply/apply-batch/rollback/uninstall，插件启停，信任键、仓库和仓库策略变更，仓库 refresh/stage/plan，Secret 轮换，以及死信 retry/discard。
+插件运维操作（插件目录 reload，插件包 stage/apply/apply-batch/rollback/uninstall，插件启停，信任键、仓库和仓库策略，Secret 轮换，死信）和其他接口一样只需要 API Key 或会话。旧客户端仍发送 `X-Veer-Plugin-Admin` 也能用，这个头会被忽略。
 
 ```http
-X-Veer-Plugin-Admin: your-separate-plugin-admin-token
+X-Veer-CSRF: <登录时下发的 csrf，用会话 Cookie 写入时需要>
 ```
 
 常见状态码：
@@ -80,7 +79,7 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 - `200 OK`: 成功
 - `400 Bad Request`: 参数错误或请求体非法
 - `401 Unauthorized`: Token 错误或缺失，或会话已失效（响应头 `X-Veer-Auth-Reason` 说明原因）
-- `403 Forbidden`: 插件管理员 Token 缺失、错误或该 API 未配置启用；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
+- `403 Forbidden`: 主机策略不允许该操作（例如远程插件安装关闭）；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
 - `404 Not Found`: 资源不存在
 - `405 Method Not Allowed`: 请求方法不支持
 - `423 Locked`: 只读模式下的写操作（`code` 为 `read_only`），见[只读模式](#只读模式)
@@ -128,9 +127,9 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 
 ## 网页登录与会话
 
-WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个会话 Cookie。登录方式由 `config.json` 的 `web_auth_realms` 决定：
+WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Cookie。登录方式由 `config.json` 的 `web_auth_realms` 决定：
 
-- `token`（访问令牌）：输入 `web_token` 登录，身份显示为 `token`。明文 HTTP 下照常可用，但日志和登录页会提示令牌以明文传输。
+- `token`（API Key）：输入 API Key 登录，身份显示为 `token`。明文 HTTP 下照常可用，但日志和登录页会提示密钥以明文传输。
 - `system`（系统账户）：输入宿主机账户和密码，身份显示为 `root@system`、`alice@system`。只接受 uid 0 账户（`web_root_login: false` 时不接受）和 `web_admin_groups`（默认 `sudo`、`wheel`）的成员。连接必须是 TLS（`web_tls`）、本机回环，或来自 `web_trusted_proxies` 且代理声明客户端使用 HTTPS；否则返回 `403`、`code: insecure_channel`。
 
 老配置没有 `web_auth_realms` 时只启用 `token`，行为不变。
@@ -142,7 +141,7 @@ WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个�
 - Cookie `veer_session`：HttpOnly、SameSite=Strict、`Path=/`，TLS 下（含可信代理声明的 HTTPS）带 Secure；不设过期时间，关闭浏览器即丢弃。
 - 内容是用 `auth/session.key`（安装目录下，0600，首次启动生成）签名的票据，所以重启和热重启后会话仍然有效。删除该文件并重启会让所有会话失效。
 - 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
-- 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，访问令牌会话在 `web_token` 轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
+- 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，API Key 会话在密钥轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
 
 会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。
 
@@ -184,7 +183,7 @@ WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个�
 ```
 
 ```json
-{ "realm": "token", "token": "<web_token>" }
+{ "realm": "token", "token": "<api_key>" }
 ```
 
 成功返回 `200`、设置 `veer_session`，响应体同 `GET /api/auth/session`。失败：
@@ -245,7 +244,7 @@ veer readonly                 # 查看状态
 
 ## 本机 API socket 与命令行
 
-daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式和 `plugins_remote_install_enabled` 限制，插件管理员路由也不需要 `X-Veer-Plugin-Admin`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
+daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式和 `plugins_remote_install_enabled` 限制。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
 
 `veer` 命令通过它调用 API（需要 root；`--install-dir`、`--socket` 可指定位置，`--json` 输出原始 JSON）：
 
@@ -284,21 +283,25 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 ### 设置
 
 - `GET /api/settings/system`
+- `GET /api/settings/config`
+- `POST /api/settings/config/check`
+- `PUT /api/settings/config`
+- `POST /api/settings/restart`
 - `GET /api/settings/certificate`
 - `GET /api/settings/certificate/download`
 - `POST /api/settings/certificate/check`
 - `POST /api/settings/certificate/upload`
 - `POST /api/settings/certificate/self-signed`
 - `GET /api/settings/backup`
-- `POST /api/settings/backup/export`（带 `include_secrets` 时需要插件管理员）
+- `POST /api/settings/backup/export`
 - `GET /api/settings/backup/download/{id}`
-- `POST /api/settings/backup/upload?name=`（插件管理员）
+- `POST /api/settings/backup/upload?name=`
 - `DELETE /api/settings/backup/upload`
-- `POST /api/settings/backup/restore`（插件管理员）
-- `DELETE /api/settings/backup/restore`（插件管理员）
-- `POST /api/settings/backup/saved/{name}/download`（插件管理员）
-- `POST /api/settings/backup/saved/{name}/open`（插件管理员）
-- `DELETE /api/settings/backup/saved/{name}`（插件管理员）
+- `POST /api/settings/backup/restore`
+- `DELETE /api/settings/backup/restore`
+- `POST /api/settings/backup/saved/{name}/download`
+- `POST /api/settings/backup/saved/{name}/open`
+- `DELETE /api/settings/backup/saved/{name}`
 
 ### 基础发现
 
@@ -307,10 +310,10 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/tags`
 - `GET /api/plugins`
 - `GET /api/plugin-sdk-contract`
-- `POST /api/plugins/reload`（插件管理员）
+- `POST /api/plugins/reload`
 - `GET /api/plugins/<id>/logs`
 - `GET /api/plugins/<id>/state`
-- `POST|PUT /api/plugins/<id>/state`（插件管理员）
+- `POST|PUT /api/plugins/<id>/state`
 - `GET|HEAD /api/plugins/<id>/assets/<path>`
 - `GET /api/plugins/<id>/resources/<resource>`
 - `GET /api/plugins/<id>/resources/<resource>/<key>`
@@ -320,33 +323,33 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugins/<id>/actions/<action>`
 - `GET /api/plugins/<id>/files[/<area>]`
 - `GET|HEAD|PUT|DELETE /api/plugins/<id>/files/<area>/<name>`
-- `GET /api/plugin-admin/status`
-- `POST /api/plugin-packages/stage`（插件管理员）
-- `POST /api/plugin-packages/apply`（插件管理员）
-- `POST /api/plugin-packages/apply-batch`（插件管理员）
+- `GET /api/plugin-admin/status`（只有策略）
+- `POST /api/plugin-packages/stage`
+- `POST /api/plugin-packages/apply`
+- `POST /api/plugin-packages/apply-batch`
 - `GET /api/plugin-packages/history`
 - `GET /api/plugin-packages/provenance`
 - `GET /api/plugin-packages/probations`
 - `GET /api/plugin-packages/probation-groups`
-- `POST /api/plugin-packages/rollback`（插件管理员）
-- `POST /api/plugin-packages/uninstall`（插件管理员）
+- `POST /api/plugin-packages/rollback`
+- `POST /api/plugin-packages/uninstall`
 - `GET /api/plugin-trust`
-- `POST|DELETE /api/plugin-trust`（插件管理员）
+- `POST|DELETE /api/plugin-trust`
 - `GET /api/plugin-secrets`
-- `POST /api/plugin-secrets`（插件管理员）
+- `POST /api/plugin-secrets`
 - `GET /api/plugin-repositories`
-- `POST|DELETE /api/plugin-repositories`（插件管理员）
+- `POST|DELETE /api/plugin-repositories`
 - `GET /api/plugin-repositories/catalog`
-- `POST /api/plugin-repositories/refresh`（插件管理员）
-- `POST /api/plugin-repositories/stage`（插件管理员）
-- `POST /api/plugin-repositories/plan`（插件管理员）
+- `POST /api/plugin-repositories/refresh`
+- `POST /api/plugin-repositories/stage`
+- `POST /api/plugin-repositories/plan`
 - `GET /api/plugin-repository-policies`
-- `PUT|DELETE /api/plugin-repository-policies`（插件管理员）
+- `PUT|DELETE /api/plugin-repository-policies`
 - `GET /api/plugin-repositories/updates`
 - `GET /api/plugin-audit`
 - `GET /api/plugin-event-dead-letters`
-- `POST /api/plugin-event-dead-letters/retry`（插件管理员）
-- `POST /api/plugin-event-dead-letters/discard`（插件管理员）
+- `POST /api/plugin-event-dead-letters/retry`
+- `POST /api/plugin-event-dead-letters/discard`
 
 [裁剪掉插件宿主](EDITIONS.zh-CN.md)的 veer 不能安装插件：`/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`，只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
 
@@ -619,9 +622,9 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 插件控制面数据接口：
 
-- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本，要求插件管理员权限。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
+- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
 - `GET /api/plugins/<id>/state`：读取外部插件的持久启用状态和当前 catalog 中的插件视图。内置 `veer_core` 不支持该接口
-- `POST|PUT /api/plugins/<id>/state`：设置外部插件启用状态，两个方法语义相同且都要求插件管理员权限。请求体为 `{"enabled":true}` 或 `{"enabled":false}`。禁用会热卸载该插件 runtime surface，停止插件实例和 timer，移除 TC pipeline hook，并停止该插件贡献的 `forward_rule_plans`、`egress_nat_plans`、`dhcpv4_plans` 和 `ipv6_assignment_plans` synthetic runtime；插件自身资源记录会保留，重新启用后继续使用
+- `POST|PUT /api/plugins/<id>/state`：设置外部插件启用状态，两个方法语义相同。请求体为 `{"enabled":true}` 或 `{"enabled":false}`。禁用会热卸载该插件 runtime surface，停止插件实例和 timer，移除 TC pipeline hook，并停止该插件贡献的 `forward_rule_plans`、`egress_nat_plans`、`dhcpv4_plans` 和 `ipv6_assignment_plans` synthetic runtime；插件自身资源记录会保留，重新启用后继续使用
 - `GET|HEAD /api/plugins/<id>/assets/<path>`：读取已启用插件注册的静态资源；两个方法都只要求普通 Bearer Token
 - `GET /api/plugins/<id>/resources/<resource>`：列出插件注册且允许 `list` 的资源记录，并返回该资源的 `runtime_status`。支持 `limit` 和 `offset` 查询参数，默认 `limit=1000`，最大 `limit=5000`；响应包含 `total/limit/offset/has_more`
 - `GET /api/plugins/<id>/resources/<resource>/<key>`：读取插件注册且允许 `get` 的单条记录
@@ -637,14 +640,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
   - `PUT /api/plugins/<id>/files/<area>/<name>`：请求体即文件内容，流式写入并计算 SHA-256；可带 `X-Veer-File-Sha256` 让宿主比对。区域声明了 `verify_action` 时，提交前由插件校验，拒绝时返回 `422 {"error": "<插件给的原因>", "code": "plugin_file_rejected"}`，旧文件不变。成功返回文件信息。超出区域大小返回 `413`，个数已满 `409`，超出 `plugins_resource_limits.plugin_file_mb`/`global_file_mb` 配额 `507`，同时上传过多 `429`
   - `DELETE /api/plugins/<id>/files/<area>/<name>`：删除前同样经过插件校验（插件可以拒绝删除正在使用的文件），成功返回 `{"deleted": true}`
   - 写入和删除记入插件审计日志（`file.put`/`file.delete`），只读模式下返回 `423`。插件页面经 `VeerPluginHost.files` 使用这些接口，能用的方法由区域的 `ui` 决定
-- 上述资源 CRUD、Action 和文件区接口只要求普通 Bearer Token，并由目标资源的 `methods` 或 Action 注册 surface 决定是否允许；它们不要求 `X-Veer-Plugin-Admin`
+- 上述资源 CRUD、Action 和文件区接口只要求普通 Bearer Token，并由目标资源的 `methods` 或 Action 注册 surface 决定是否允许；和所有路由一样接受 API Key 或会话
 - `GET /api/plugins/<id>/logs?level=<level>&limit=<n>&before_id=<id>`：读取该插件持久化的结构化日志，最新记录优先。`level` 可选 `debug/info/warn/error`，`limit` 为 `1..500`；`before_id` 是正整数游标，用当前页最后一项的 `sequence` 读取更早记录。正常持久化部署中，响应的 `state.entries` 是当前保留记录数，`state.dropped` 是运行时速率限制丢弃量，`state.persistence_dropped` 是异步持久化队列丢弃量。日志字段会递归脱敏，异步批量写入 SQLite，服务重启后仍可查询已提交记录
 
 插件包和运维接口：
 
-- `GET /api/plugin-admin/status`：返回 `configured` 和当前请求的 `authorized`，用于 WebUI 校验当前标签页提供的 `X-Veer-Plugin-Admin`。该接口本身只要求普通 Bearer Token
-- 以下固定运维路由由 `plugin_admin_middleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
-- 其余混合读写路由按方法校验：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state` 要求插件管理员权限；这些路由的 `GET` 只要求普通 Bearer Token
+- `GET /api/plugin-admin/status`：返回 `exec_enabled` 和 `remote_install_enabled`，即主机的插件策略。以前版本的 `configured`、`authorized` 随插件管理员令牌一起去掉了
+- 以下固定运维路由只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
+- 其余路由读写混合：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state`；读和写都用同一个 API Key 或会话
 - 包 history/provenance/probation、仓库 catalog/updates、audit、dead-letter 列表和插件 logs 也只要求普通 Bearer Token
 
 - `POST /api/plugin-packages/stage`：上传由 `veer plugin sign` 生成的单文件 `.veerpkg`，或未签名的 `.tar.gz`，并执行有界解包、manifest/control/UI/object、兼容性、依赖、签名和权限差异预检。请求体是原始包字节，不是 JSON；payload 最大 32 MiB，`.veerpkg` 只允许固定的 `package.tar.gz` 与 `signature.json` 成员。服务端从容器内验证 payload SHA256、Ed25519 签名、signer ID 和公钥，外置的 `X-Veer-Plugin-Signer`、`X-Veer-Plugin-Public-Key`、`X-Veer-Plugin-Signature` 会被拒绝。未知、已撤销或超出授权范围的发布者不会阻止预检，但应用时需要明确批准。成功返回一次性 `stage.id`、候选版本、`signed/trusted/publisher_status`、发布者指纹、权限摘要、新增权限、依赖/冲突和运行时表面；stage 24 小时后过期，预检本身不会替换运行中插件。联合升级时传 `?defer_relationships=true`，仍会执行包、签名、权限、注册 surface 和宿主兼容性校验，但把依赖/冲突的最终判断延迟到批量应用
@@ -659,14 +662,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/plugin-trust`：列出 Ed25519 发布者公钥、`active/revoked` 状态及可选 `scope`。信任用于识别后续包并免去重复的陌生发布者确认，不是安装前置条件。`POST /api/plugin-trust` 用 `{"name":"...","public_key":"base64-or-hex","replaces":"optional-old-key-id","scope":{"plugin_ids":["vendor_*"],"permissions":["plugin.register","ui"],"permissions_restricted":true,"execution_tiers":["control"],"stabilities":["stable","preview"]}}` 添加或原子轮换；范围字段为空表示该维度不限制，`permissions_restricted=true` 可把空权限列表明确限制为零权限，整个 `scope` 省略表示全局发布者。轮换省略 `scope` 时继承旧范围，显式范围只能保持或收窄。`DELETE /api/plugin-trust` 用 `{"id":"..."}` 撤销。撤销记录不会物理删除，后续签名显示为 `publisher_status=revoked` 并要求当前安装明确批准，不会自动卸载已有插件
 - `GET /api/plugin-audit?plugin_id=<id>&limit=<n>&before_id=<id>`：读取持久化插件审计记录，最新记录优先。`limit` 为 `1..500`，使用当前页最后一项的 `id` 作为 `before_id` 向前翻页
 - `GET /api/plugin-event-dead-letters?plugin_id=<optional>&limit=<n>&before_id=<id>`：跨插件读取 durable 事件死信，最新记录优先。`plugin_id` 为空时返回全部插件，`limit` 为 `1..500`，使用当前页最后一项的数字 `id` 作为 `before_id` 向前翻页；返回项包含原始 `delivery_id/topic/payload`、订阅、来源、尝试次数和最近错误
-- `POST /api/plugin-event-dead-letters/retry`：把指定死信恢复为 pending，请求体为 `{"plugin_id":"...","delivery_id":"..."}`。该操作要求插件管理员权限，复用原 delivery 和 payload，不重新发布事件，并写入审计日志
-- `POST /api/plugin-event-dead-letters/discard`：永久删除指定死信，请求体同 retry。该操作要求插件管理员权限并写入审计日志；只允许删除仍为 dead 的 delivery，不能删除 pending 投递
+- `POST /api/plugin-event-dead-letters/retry`：把指定死信恢复为 pending，请求体为 `{"plugin_id":"...","delivery_id":"..."}`。该操作复用原 delivery 和 payload，不重新发布事件，并写入审计日志
+- `POST /api/plugin-event-dead-letters/discard`：永久删除指定死信，请求体同 retry。该操作写入审计日志；只允许删除仍为 dead 的 delivery，不能删除 pending 投递
 - `GET /api/plugin-secrets`：读取 Secret AEAD keyring 的可用性、持久化状态、活动 key ID 和 key 数量，不返回密钥材料；`POST /api/plugin-secrets` 在线生成新活动密钥并重新加密所有已声明 Secret 字段。存在未完成资源迁移时轮换会被拒绝
-- `GET /api/plugin-repositories`：列出已固定初始 root 的 TUF 仓库；`POST` 用 `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}` 添加；`DELETE` 用 `{"id":"..."}` 删除。添加、删除要求插件管理员权限，URL 必须为 HTTPS，`root` 是原始 TUF root JSON 对象
+- `GET /api/plugin-repositories`：列出已固定初始 root 的 TUF 仓库；`POST` 用 `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}` 添加；`DELETE` 用 `{"id":"..."}` 删除。URL 必须为 HTTPS，`root` 是原始 TUF root JSON 对象
 - `GET /api/plugin-repositories/catalog?repository_id=<id>`：读取上次验证并缓存的 catalog；`POST /api/plugin-repositories/refresh` 用 `{"repository_id":"..."}` 执行完整 TUF root/timestamp/snapshot/targets 更新
 - `POST /api/plugin-repositories/stage`：用 `{"repository_id":"...","plugin_id":"...","version":"optional","defer_relationships":false}` 从已验证 target 创建单个 stage
 - `POST /api/plugin-repositories/plan`：用 `{"repository_id":"...","plugin_id":"...","version":"optional"}` 回溯求解完整必需依赖闭包并创建最多 16 个 stage。满足全部约束的已安装版本会列入 `reused`；最终仍需把返回 stages 的权限摘要交给 `/api/plugin-packages/apply-batch` 原子应用
-- `GET /api/plugin-repository-policies`：列出每插件仓库策略；`PUT` 用 `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}` 创建或替换，`DELETE` 用 `{"plugin_id":"..."}` 清除。pin 和 hold 同时约束根插件与依赖求解；写操作要求插件管理员权限。有策略引用时对应仓库不能删除
+- `GET /api/plugin-repository-policies`：列出每插件仓库策略；`PUT` 用 `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}` 创建或替换，`DELETE` 用 `{"plugin_id":"..."}` 清除。pin 和 hold 同时约束根插件与依赖求解。有策略引用时对应仓库不能删除
 - `GET /api/plugin-repositories/updates`：基于已验证的缓存 catalog 返回已安装插件的 `current_version/available_version/status/policy/provenance` 和 `execution_tier`。`status` 包括 `current/update_available/held/pinned/revoked/unavailable/metadata_unavailable`；该接口不联网、不下载且不自动应用
 - `plugins_enabled=true` 且 `plugins_remote_install_enabled=true` 时宿主每 `plugins_repository_refresh_minutes` 分钟在独立后台循环刷新所有 TUF 仓库，默认 360、范围 15 至 10080。刷新只更新 metadata/catalog/撤销状态，不创建 stage；任一开关关闭时不刷新
 - 包管理全局数量和磁盘配额由 `plugins_max_installed`、`plugins_max_staged`、`plugins_storage_limit_mb` 控制。超限前会清理最旧且未被 probation 引用的历史；仍不足时写接口返回冲突/参数错误，不影响运行中的插件
@@ -1134,7 +1137,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 用途与约束：
 
 - 以 Prometheus text exposition format 输出插件运行时指标
-- 只支持 `GET`，并需要 `Authorization: Bearer <web_token>`
+- 只支持 `GET`，并需要 `Authorization: Bearer <api_key>`
 - 响应 `Content-Type` 为 `text/plain; version=0.0.4; charset=utf-8`
 - 当前只包含 `veer_plugin_*` 插件指标，不是核心规则、范围、Egress NAT 或完整转发链路的指标接口
 
@@ -1142,7 +1145,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 用途与约束：
 
-- 路径与认证沿用 Go 版：需要 `Authorization: Bearer <web_token>`，未认证返回 `401`
+- 路径与认证沿用 Go 版：需要 `Authorization: Bearer <api_key>`，未认证返回 `401`
 - Rust 版没有 Go 运行时 profile：认证通过的请求一律返回 `501`，正文说明改用 perf 采样（docs/RIIR.md 5.1）
 
 示例：
@@ -1202,7 +1205,7 @@ perf report
 - `plugins_min_sandbox_level = "full"` 是默认值；插件托管进程（`process.start`）无法建立 cgroup 资源限制时拒绝启动。旧内核调试可显式降低该值
 - `plugins_require_signed_packages = true` 是默认值；包管理器不会接受 `approve_unsigned` 覆盖，但任何携带自包含公钥且签名有效的 v2 包都可在审核发布者状态后应用，不要求预先写入 trust store；受校验历史和 TUF target 同样可应用
 - `plugins_remote_install_enabled = false` 是默认值；WebUI 隐藏添加插件、代码更新、回滚、卸载、仓库和发布者管理入口。`runtime.remote_install_enabled`、`runtime.exec_enabled` 以及 `GET /api/plugin-admin/status` 中的同名字段用于发现当前策略。远程安装开启时 `exec_enabled=false`；不提供切换模式的 WebUI 或插件 API
-- 外部插件可通过 `POST|PUT /api/plugins/<id>/state` 热启用/禁用，这两个写方法都要求插件管理员权限；禁用状态会持久化，重启后仍生效。禁用不会删除插件资源记录，但会停止插件实例、timer、UI/assets/API surface、TC/XDP/Netfilter Hook，以及插件生成的 synthetic forward、Egress NAT、DHCPv4 和 IPv6 assignment plan
+- 外部插件可通过 `POST|PUT /api/plugins/<id>/state` 热启用/禁用；禁用状态会持久化，重启后仍生效。禁用不会删除插件资源记录，但会停止插件实例、timer、UI/assets/API surface、TC/XDP/Netfilter Hook，以及插件生成的 synthetic forward、Egress NAT、DHCPv4 和 IPv6 assignment plan
 - 插件源目录有变化时最迟约 2 秒扫描一次（无法监视目录时每 2 秒扫描），变化只标记待更新；远程安装开启时可通过 `POST /api/plugins/reload` 校验并应用候选快照。关闭时请在本机部署并重启服务加载更新。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
 - 通过 `ebpf.loadObject()` 注册对象的外部插件会校验对象存在性、路径边界、可选 sha256、program section/type 和 hook 引用；校验失败时该插件返回 `status=error`
 - 插件静态资源路径为 `/api/plugins/<id>/assets/`，同样需要 Bearer Token
@@ -2202,11 +2205,11 @@ daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多
 
 ## 12. 设置
 
-WebUI“设置”页使用的接口。拒绝时返回 `error` 文本，原因明确时还有 `code`。“插件管理员”表示请求还需要 `X-Veer-Plugin-Admin`，缺少时返回 `403`。
+WebUI“设置”页使用的接口。拒绝时返回 `error` 文本，原因明确时还有 `code`。所有路由都接受 API Key 或会话；带密钥的备份也不需要别的凭据。
 
 ### 12.1 版本与主机
 
-`GET /api/settings/system` 返回版本、`release`（是否为打过标签的正式版）、提交、平台、版本类型（完整版为空）、主机名和内核、[内核扩展](KERNEL.zh-CN.md)的状态（`kernel_helper`）、上次升级保留的程序（`rollback`：`present`、`bytes`、`saved_at`）、`install_dir`、`service_manager`（`systemd`、`openrc` 或空）以及 `administrator`（`configured`、`authorized`）。
+`GET /api/settings/system` 返回版本、`release`（是否为打过标签的正式版）、提交、平台、版本类型（完整版为空）、主机名和内核、[内核扩展](KERNEL.zh-CN.md)的状态（`kernel_helper`）、上次升级保留的程序（`rollback`：`present`、`bytes`、`saved_at`）、`install_dir`、`service_manager`（`systemd`、`openrc` 或空）以及 `started_at`。
 
 ### 12.2 面板证书
 
@@ -2260,6 +2263,42 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 `GET /api/settings/backup` 还有 `pending`（有恢复在等待，`DELETE /api/settings/backup/restore` 可取消）、`saved`（此前各次恢复前保存的状态）和 `upload_max_bytes`。`POST /api/settings/backup/saved/{name}/open` 把某个保存的状态作为 candidate，`.../download` 像导出一样返回 `url`，`DELETE` 删除它。
 
 错误代码：`busy`、`restarting`、`pending`、`no_candidate`、`other_candidate`（其间有人上传了另一份）、`invalid_backup`、`too_large`、`upload_failed`。
+
+### 12.5 config.json
+
+`GET /api/settings/config` 列出面板可以修改的 `config.json` 设置，以及文件里写的值和正在运行的 Veer 使用的值。密钥及其哈希从不出现在这里；`api_key` 和配置里指定的文件在别处修改（`veer token`、上面的证书接口）。
+
+```json
+{
+  "revision": "a1b2c3d4e5f60718",
+  "restart": { "available": true, "hot": true, "requested": false, "restore_pending": false },
+  "pending_restart": ["web_port"],
+  "fields": [
+    { "key": "web_port", "section": "access", "type": "int", "apply": "restart", "value": 9443, "default": 8080, "set": true, "pending": true, "min": 1, "max": 65535 },
+    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true }
+  ]
+}
+```
+
+- `section`：`access`、`dataplane` 或 `plugins`。`type`：`bool`、`int`、`choice`（`choices` 之一）、`address`、`words`（名称列表）、`networks`（地址或 CIDR）或 `subset`（`choices` 中的若干项）。`experimental_features` 和 `plugins_resource_limits` 按成员逐个列出，形如 `experimental_features.<名称>`。
+- `value` 是文件里写的值；文件没写时为默认值（`set: false`）。带 `auto: true` 的 `int` 设置用 `0` 表示“由 Veer 决定”。
+- `apply: live` 的设置（`web_session_idle_minutes`、`web_session_max_hours`、`tags`、`managed_network_auto_repair`）立即生效。其余的等到下次启动：`pending` 表示文件与正在运行的 Veer 不一致，`pending_restart` 列出全部这类设置。
+- `locked: true`（`web_ui_enabled`）只显示，不能在这里修改；`available: false` 表示当前版本类型没有这个设置。
+
+`PUT /api/settings/config`，内容为 `{"revision": "<GET 返回的值>", "changes": {"web_port": 9443, "tags": ["edge"], "max_workers": null}}`：只改文件里的这些成员，其他成员、成员顺序和不认识的成员都保持原样。`null` 删除该成员，即恢复默认值。写入前先按 Veer 启动时的方式加载整个文件，写入时权限为 `0600`；返回新的状态，格式同 `GET`。`POST .../check` 接受同样的内容，但不写入。只读模式下两者都返回 `423`。
+
+拒绝时有 `code`，针对单个设置时还有 `field`：
+
+| 状态码 | `code` | 含义 |
+| --- | --- | --- |
+| `409` | `changed` | 文件在 `revision` 之后被改过，请重新读取 |
+| `400` | `unknown_field`、`no_change` | 这个接口不修改该设置，或者没有任何改动 |
+| `403` | `locked` | `web_ui_enabled` |
+| `409` | `unavailable` | 当前版本类型没有这个设置 |
+| `422` | `invalid_value`、`invalid_config` | 值超出范围，或者文件改后 Veer 无法加载（例如 `kernel_nat_port_min` 大于 `kernel_nat_port_max`） |
+| `409` | `lockout` | 改后会挡住这个请求自己的进入方式：它的登录方式、新的管理员组或 root 设置下的系统账号、它经过的代理、系统账号从其他主机登录所需的 HTTPS，或者请求来自其他主机而面板将只在本机监听。本地套接字（`veer api`）从不被拒绝 |
+
+`POST /api/settings/restart` 重启 Veer，使等待中的设置生效：能热重启时热重启（`kind: hot`，转发不中断），否则重启服务（`cold`）。需要服务管理器（没有时返回 `409` `no_service_manager`）。之后轮询 `GET /readyz`。等待中的恢复也由这次重启完成。
 
 ## 对接建议
 
