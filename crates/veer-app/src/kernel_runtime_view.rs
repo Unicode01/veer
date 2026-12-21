@@ -90,9 +90,9 @@ impl ProcessManager {
         resp.kernel_map_profile = kernel_adaptive_map_profile_name(&profile).to_string();
         resp.kernel_map_total_memory_bytes = profile.total_memory_bytes;
         resp.kernel_rules_map_base_limit = if profile.rules_base_limit > 0 { profile.rules_base_limit } else { KERNEL_RULES_MAP_BASE_LIMIT };
-        resp.kernel_flows_map_base_limit = profile.flows_base_limit;
-        resp.kernel_nat_map_base_limit = profile.nat_base_limit;
-        resp.kernel_egress_nat_auto_floor = profile.egress_nat_auto_floor;
+        (resp.kernel_flows_map_base_limit, resp.kernel_nat_map_base_limit, resp.kernel_egress_nat_auto_floor) =
+            veer_sys::kernelcap::capacity::adaptive_map_profile_starting_limits(&profile);
+        resp.kernel_maps_on_demand = profile.on_demand;
         if resp.kernel_rules_map_capacity_mode.is_empty() {
             resp.kernel_rules_map_capacity_mode = kernel_rules_map_capacity_mode(0).to_string();
         }

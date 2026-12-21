@@ -5,6 +5,7 @@
 //! The profile is process state (Go's `sync.Once` and the test override);
 //! the override is a `RwLock` so tests can swap it under a test lock.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::gosync::RwLock;
@@ -42,13 +43,34 @@ pub fn kernel_adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> 
 }
 
 /// Go `currentKernelAdaptiveMapProfile`: the profile of this host's
-/// memory, detected once per process.
+/// memory, detected once per process, with the map allocation
+/// [`configure_kernel_map_allocation`] decided.
 pub fn current_kernel_adaptive_map_profile() -> KernelAdaptiveMapProfile {
     if let Some(profile) = *KERNEL_ADAPTIVE_MAP_PROFILE_OVERRIDE.read() {
         return profile;
     }
-    *KERNEL_ADAPTIVE_MAP_PROFILE_CACHED
-        .get_or_init(|| kernel_adaptive_map_profile_for_total_memory(detect_kernel_adaptive_map_total_memory()))
+    let profile = *KERNEL_ADAPTIVE_MAP_PROFILE_CACHED
+        .get_or_init(|| kernel_adaptive_map_profile_for_total_memory(detect_kernel_adaptive_map_total_memory()));
+    KernelAdaptiveMapProfile { on_demand: KERNEL_MAPS_ON_DEMAND.load(Ordering::Relaxed), ..profile }
+}
+
+/// Whether the flow and NAT maps allocate per entry (kernelcap's
+/// `AdaptiveMapProfile::on_demand`); off until the daemon decides at start.
+static KERNEL_MAPS_ON_DEMAND: AtomicBool = AtomicBool::new(false);
+
+/// Decides at the daemon's start how its flow and NAT maps take memory: per
+/// entry on Linux 6.6 and later (`release`, uname's) unless config
+/// `kernel_maps_preallocate` asks for every entry up front, as before.
+/// Returns the decision. Not in Go.
+pub fn configure_kernel_map_allocation(preallocate: bool, release: &str) -> bool {
+    let on_demand = kernel_maps_on_demand(preallocate, release);
+    KERNEL_MAPS_ON_DEMAND.store(on_demand, Ordering::Relaxed);
+    on_demand
+}
+
+/// What [`configure_kernel_map_allocation`] decides.
+pub fn kernel_maps_on_demand(preallocate: bool, release: &str) -> bool {
+    !preallocate && kernelcap::on_demand_maps_supported(crate::kernel_memory::kernel_release_version(release))
 }
 
 /// MemAvailable for the growth of the flow and NAT maps (0: unknown); tests
@@ -266,6 +288,9 @@ mod linux {
         fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32> {
             self.0.max_entries_mut(name)
         }
+        fn hash_map_flags_mut(&mut self, name: &str) -> Option<&mut u32> {
+            self.0.maps.get_mut(name).filter(|m| m.map_type == veer_ebpf::MapType::HASH).map(|m| &mut m.flags)
+        }
     }
 
     /// Go `desiredKernelMapCapacitiesWithOccupancy`. `ipv6_maps`: the
@@ -327,9 +352,13 @@ mod linux {
         )
     }
 
-    /// Writes capacities worked out before into the spec's maps (not in Go).
+    /// Writes capacities worked out before into the spec's maps, and how the
+    /// flow and NAT maps take memory (not in Go).
     pub fn apply_kernel_map_capacities(spec: &mut CollectionSpec, c: &KernelMapCapacities, include_nat: bool) -> Result<()> {
-        kernelcap::apply_map_capacities(&mut SpecMaps(spec), c, include_nat, &kernel_cap_map_names())
+        let names = kernel_cap_map_names();
+        kernelcap::apply_map_capacities(&mut SpecMaps(spec), c, include_nat, &names)?;
+        kernelcap::apply_map_allocation(&mut SpecMaps(spec), current_kernel_adaptive_map_profile().on_demand, &names);
+        Ok(())
     }
 
     /// A growth of the flow and NAT maps the memory did not give
@@ -347,8 +376,18 @@ mod linux {
         include_nat: bool,
         layout: &dyn Fn(&str) -> Option<kernelcap::MapLayout>,
     ) -> (KernelMapCapacities, Option<KernelMapGrowthMemory>) {
-        let total = current_kernel_adaptive_map_profile().total_memory_bytes;
-        kernelcap::hold_map_growth_to_memory(actual, desired, include_nat, &kernel_cap_map_names(), layout, &super::kernel_available_memory, total)
+        let profile = current_kernel_adaptive_map_profile();
+        // The new bank allocates as the profile says, whatever the maps it
+        // replaces do (a predecessor's preallocated ones).
+        let layout = |name: &str| {
+            layout(name).map(|mut layout| {
+                if profile.on_demand {
+                    layout.flags |= kernelcap::BPF_F_NO_PREALLOC;
+                }
+                layout
+            })
+        };
+        kernelcap::hold_map_growth_to_memory(actual, desired, include_nat, &kernel_cap_map_names(), &layout, &super::kernel_available_memory, profile.total_memory_bytes)
     }
 
     /// The layouts of a spec's maps, for [`hold_kernel_map_growth_to_memory`].
@@ -411,6 +450,7 @@ mod linux {
         //! kernel_capacity_linux_test.go.
         use std::collections::BTreeMap;
 
+        use super::super::{with_kernel_adaptive_map_profile_for_test, with_kernel_available_memory_for_test, KernelAdaptiveMapProfile};
         use super::*;
         use crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
 
@@ -488,6 +528,62 @@ mod linux {
             apply_kernel_map_capacities_with_occupancy(&mut spec, 0, 0, 0, 64, KernelMapCountSnapshot::default(), false, false, false, true).unwrap();
             assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4), OLD);
             assert_eq!(max(&spec, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6), OLD);
+        }
+
+        // The active flow and NAT maps of the TC object take memory per entry
+        // with an on-demand profile; the rule maps and old banks keep the
+        // object's flags; without it all of them do. Not in Go.
+        #[test]
+        fn on_demand_profiles_make_the_active_flow_and_nat_maps_allocate_per_entry() {
+            if EMBEDDED_FORWARD_TC_OBJECT.is_empty() {
+                eprintln!("skipped: forward-tc-bpf.o was not embedded");
+                return;
+            }
+            let object = CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).unwrap();
+            let c = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
+            let active = [
+                KERNEL_FLOWS_MAP_NAME,
+                KERNEL_FLOWS_MAP_NAME_V6,
+                KERNEL_NAT_PORTS_MAP_NAME,
+                KERNEL_NAT_PORTS_MAP_NAME_V6,
+                KERNEL_NAT_PEERS_MAP_NAME_V4,
+                KERNEL_NAT_PEERS_MAP_NAME_V6,
+            ];
+            let kept = [KERNEL_RULES_MAP_NAME, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4];
+            let no_prealloc = kernelcap::BPF_F_NO_PREALLOC;
+            for on_demand in [true, false] {
+                let profile = KernelAdaptiveMapProfile { on_demand, ..super::super::default_kernel_adaptive_map_profile() };
+                let mut spec = object.clone();
+                with_kernel_adaptive_map_profile_for_test(profile, || apply_kernel_map_capacities(&mut spec, &c, true)).unwrap();
+                for name in active {
+                    assert_eq!(spec.maps[name].flags & no_prealloc != 0, on_demand, "{name}, on_demand {on_demand}");
+                    assert_eq!(spec.maps[name].flags & !no_prealloc, object.maps[name].flags & !no_prealloc, "{name}: other flags");
+                }
+                for name in kept {
+                    assert_eq!(spec.maps[name].flags, object.maps[name].flags, "{name}, on_demand {on_demand}");
+                }
+            }
+        }
+
+        // A growth to maps that allocate per entry needs only their buckets,
+        // whatever the maps it replaces did.
+        #[test]
+        fn growth_to_on_demand_maps_counts_their_buckets() {
+            let actual = KernelMapCapacities { rules: 64, flows: 4096, nat_ports: 2048, ipv6: false };
+            let desired = KernelMapCapacities { flows: 1 << 20, nat_ports: 1 << 19, ..actual };
+            let preallocated = |_: &str| Some(kernelcap::MapLayout { key_size: 20, value_size: 104, flags: 0 });
+            // flows_v4 2^20 buckets, nat_ports_v4 and nat_peers_v4 2^19
+            // each, 16 bytes a bucket, and the three IPv6 placeholders one.
+            let buckets = ((1u64 << 20) + (1 << 20) + 3) * 16;
+            let reserve = kernelcap::map_growth_memory_reserve(1 << 30);
+            let profile = |on_demand| KernelAdaptiveMapProfile { total_memory_bytes: 1 << 30, on_demand, ..super::super::default_kernel_adaptive_map_profile() };
+            with_kernel_available_memory_for_test(buckets + reserve, || {
+                let grown = with_kernel_adaptive_map_profile_for_test(profile(true), || hold_kernel_map_growth_to_memory(&actual, desired, true, &preallocated));
+                assert_eq!(grown, (desired, None));
+                let (held, short) = with_kernel_adaptive_map_profile_for_test(profile(false), || hold_kernel_map_growth_to_memory(&actual, desired, true, &preallocated));
+                assert_eq!((held.flows, held.nat_ports), (actual.flows, actual.nat_ports));
+                assert!(short.is_some_and(|short| short.needed > 8 * buckets), "{short:?}");
+            });
         }
 
         // TestApplyKernelMapCapacitiesWithOccupancyAllowsSpecWithoutIPv6Maps.
@@ -724,6 +820,20 @@ mod tests {
         assert_eq!(kernel_flow_maintenance_family_budgets(4096, false, true), (0, 4096));
         assert_eq!(kernel_flow_maintenance_family_budgets(4096, false, false), (4096, 0));
         assert_eq!(kernel_flow_maintenance_family_budgets(1, true, true), (1, 0));
+    }
+
+    #[test]
+    fn maps_allocate_per_entry_from_linux_6_6_unless_preallocated() {
+        for (preallocate, release, want) in [
+            (false, "6.12.0-1-amd64", true),
+            (false, "6.6.58", true),
+            (false, "6.5.0-35-generic", false),
+            (false, "5.15.0-203-generic", false),
+            (false, "unknown-kernel", false),
+            (true, "6.12.0-1-amd64", false),
+        ] {
+            assert_eq!(kernel_maps_on_demand(preallocate, release), want, "preallocate {preallocate}, {release}");
+        }
     }
 
     #[test]

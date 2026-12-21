@@ -273,6 +273,7 @@ Authorization: Bearer <api_key>
   - `kernel_nat_ports_map_limit` 同时决定端口记录表和共享映射表的容量，共享映射每条连接占一项；运行时视图的 `nat_map_entries` 统计映射数（独占端口加共享映射），见 API 文档
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
 - `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.zh-CN.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取
+- `kernel_maps_preallocate`：内核 flow 和 NAT map 是否在创建时就占好全部表项的内存，默认 `false`。关闭时，Linux 6.6 及以上的这些 map 只在连接加入一项时才为它取内存，并且一创建就是该内存档位的最大容量，见下文“map 自适应容量”；更早的内核始终预先占好。设为 `true` 保持旧版本的做法。启动时读取
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
 - `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.zh-CN.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.zh-CN.md)。启动时读取，改动后重启（热重启即可）生效
@@ -441,7 +442,7 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 
 ### map 自适应容量
 
-`kernel_flows_map_limit` 和 `kernel_nat_ports_map_limit` 为 `0` 时，TC、XDP 引擎各自按主机内存决定 flow map 和 NAT map 的大小。起始容量较小；引擎重建时如果规则或活动连接很多，就按需成倍扩大，最多扩到该内存档位的上限：
+`kernel_flows_map_limit` 和 `kernel_nat_ports_map_limit` 为 `0` 时，TC、XDP 引擎各自按主机内存决定 flow map 和 NAT map 的大小。起始容量较小（Linux 6.6 及以上默认一开始就是能扩到的容量，按连接取内存，见下文；设置了 `kernel_maps_preallocate` 时除外）；引擎重建时如果规则或活动连接很多，就按需成倍扩大，最多扩到该内存档位的上限：
 
 | 主机内存 | flow map 起始容量 | flow map 最多扩到 | 此时能容纳的 NAT 连接 | 此时占用的内核内存：仅 IPv4 / 含 IPv6 |
 | --- | ---: | ---: | ---: | ---: |
@@ -451,12 +452,13 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 | 2 GiB 到不足 8 GiB | 131072 | 524288 | 约 26.2 万 | 146 / 344 MiB |
 | 8 GiB 及以上，或内存未知 | 262144 | 1048576 | 约 52.4 万 | 292 / 688 MiB |
 
-- map 在创建时就占满它的内存，而不是随表项增加才占用，所以上限要按内存定：2026-12 之前所有主机的上限都是 1048576 项，大量连接涌入时可能把小内存设备的内存耗尽。表中是一个引擎的 flow map 和 NAT map 合计（内核 6.12 实测）。扩容重建期间，旧 map 要等其中的连接迁走或结束才释放，这段时间两份内存同时占用。
+- Linux 6.6 及以上，flow 和 NAT map 只在连接加入一项时才为这一项取内存（`BPF_F_NO_PREALLOC`），设置了 `kernel_maps_preallocate` 时除外。这时引擎一创建就按“最多扩到”那一列的容量建 map；连接填进来之前只占哈希桶，每项 16 字节：从最小一档的 1 MiB 到最大一档的 32 MiB（仅 IPv4；在 2 到 8 GiB 这一档实测 16 MiB，预先分配的 map 起始是 36.5 MiB）。map 永远不需要靠重建扩容，也就没有新旧两份 map 同时占内存的时段。每条连接占的内存与装满的预先分配 map 相近：6.12 实测，带出口 NAT 的 IPv4 连接（两个 flow 项加一条 NAT 映射，按内核的分配尺寸向上取整）每条约 530 字节，预先分配是 584 字节；IPv6 flow 项从 272 字节取整到 512 字节，所以 IPv6 map 装满时比预先分配多占约一半。每个新表项的内存都要向内核的分配器取，所以连接的第一个包会慢一些：测试机上的 A/B，在新建的 map 上 3 万条新连接的突发，内核里每个包 7.0 µs，预先分配时是 5.0 µs（+41%），整个突发用时相同（0.14 秒）；已建立连接的包与预先分配时一样快（相差 3% 以内）；没有一项分不到内存。新建连接比内存更要紧时，可以设置 `kernel_maps_preallocate` 保留更快的第一个包。内核分不出某一项的内存时，这条连接的第一个包像 map 满时一样被丢弃，并计入 `diag_map_alloc_fail`（见 [API.zh-CN.md](API.zh-CN.md)）。运行视图里有 `kernel_maps_on_demand`；`kernel_map_profile` 仍是内存档位
+- 预先分配的 map（Linux 6.6 以前，或设置了 `kernel_maps_preallocate`）在创建时就占满它的内存，而不是随表项增加才占用，所以上限要按内存定：2026-12 之前所有主机的上限都是 1048576 项，大量连接涌入时可能把小内存设备的内存耗尽。表中是一个引擎的 flow map 和 NAT map 合计（内核 6.12 实测）。扩容重建期间，旧 map 要等其中的连接迁走或结束才释放，这段时间两份内存同时占用。
 - 这里的内存是内核扣除自身保留之后报告的数值：标称 256 MB 的设备约 230 MiB，512 MB 的约 480 MiB。最小的两档里规则 map 的起始容量也更小，为 2048 和 4096 项，而不是 16384：16384 项时，一个引擎的规则 map、IPv6 规则 map 和统计 map 在 4 核上合计约 9 MiB。规则变多时它们照常扩大，与其他主机相同。
 - map 扩大之前，引擎会检查内核当前可用的内存（`MemAvailable`，所有内核版本都检查）：更大的 flow map 和 NAT map 放进去之后，还要剩下主机内存的 1/16（至少 32 MiB，最多 512 MiB）。放不下时 map 保持原大小，引擎显示为降级，带上 `map_growth_memory_pressure`，并说明差了多少内存（见 [API.zh-CN.md](API.zh-CN.md)），等内存够了再扩大。
 - 填了具体容量就按所填的建，可以超过这些上限。主机内存够用、需要容纳更多连接时可以填大；想少占内存时，只填 `kernel_flows_map_limit` 就能让两种 map 一起变小。
 - 这里的内存是内核报告的整机内存，识别不到容器或 cgroup 的更低限制，这类环境请直接填容量。
-- 热重启按原有大小接管 map。旧版本已经扩到超过上限的 map 会保持原大小，直到引擎下次重建 map；最迟在冷重启时变小。
+- 热重启按原有大小和原有的分配方式接管 map：旧版本预先分配的 map 会保留到引擎重新创建 map 时，即引擎下一次重建时或 map 空闲时（在此之前运行视图显示它们低于期望容量）。旧版本已经扩到超过上限的 map 会保持原大小，直到引擎下次重建 map；最迟在冷重启时变小。热重启回 v0.7.0 或更早的版本时，旧版本认为按连接取内存的 map 不兼容，会改用新建的 map（数据面冷启动），内核里的连接随之中断；那个版本的 `hot-restart check` 会给出 `cold`。
 
 ## 托管网络
 

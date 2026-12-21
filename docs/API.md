@@ -1063,6 +1063,8 @@ The monitoring loop checks for this every 30 seconds: when an engine is degraded
 
 When the larger maps would not fit into the memory the kernel has available (`MemAvailable`, with a 16th of the host's memory to stay free, at least 32 MiB and at most 512 MiB), the engine keeps its maps: `map_growth_memory_pressure` of the engine is `true`, `degraded_reason` ends with how much memory the larger maps need and how much is available, and the monitoring loop asks for no rebuild until the memory is there. Rebuilds caused by changed rules keep the size as well (log: `flow/nat maps stay at`). The field is left out otherwise.
 
+`kernel_maps_on_demand` being `true` means that the flow and NAT maps of the engines take memory for an entry only when a connection adds it (`BPF_F_NO_PREALLOC`) and start at the largest size the host's memory tier allows; `kernel_flows_map_base_limit`, `kernel_nat_map_base_limit` and `kernel_egress_nat_auto_floor` are then those sizes. It is the default on Linux 6.6 and later, unless `kernel_maps_preallocate` is set; the field is left out otherwise. See [README.md](README.md#adaptive-map-capacity).
+
 `diag_map_alloc_fail` of an engine counts flow records and NAT port reservations of connections that failed because the kernel had no memory for the element (`-ENOMEM`). Only maps without preallocated elements allocate memory on an update; a full map is not counted here. The field is left out while it is zero.
 
 ## Endpoints in detail

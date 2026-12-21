@@ -1063,6 +1063,8 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 更大的 map 放不进内核当前可用的内存时（`MemAvailable`，还要留出主机内存的 1/16，至少 32 MiB、最多 512 MiB），引擎保留原有的 map：引擎的 `map_growth_memory_pressure` 为 `true`，`degraded_reason` 末尾说明更大的 map 需要多少内存、当前可用多少，监控循环在内存足够之前不再要求重建。规则变化引起的重建同样保持原大小（日志 `flow/nat maps stay at`）。其他时候该字段省略。
 
+`kernel_maps_on_demand` 为 `true` 表示各引擎的 flow 和 NAT map 只在连接加入一项时才为它取内存（`BPF_F_NO_PREALLOC`），并且一开始就是主机内存档位允许的最大容量；这时 `kernel_flows_map_base_limit`、`kernel_nat_map_base_limit` 和 `kernel_egress_nat_auto_floor` 就是这些容量。Linux 6.6 及以上默认如此，设置了 `kernel_maps_preallocate` 时除外；其他情况下字段省略。见 [README.md](README.zh-CN.md#map-自适应容量)。
+
 引擎的 `diag_map_alloc_fail` 统计因为内核分不出元素内存（`-ENOMEM`）而失败的连接 flow 记录和 NAT 端口预留。只有不预分配元素的 map 在更新时才分配内存；map 已满不计入这里。为零时该字段省略。
 
 ## 详细接口

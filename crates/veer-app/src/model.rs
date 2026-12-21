@@ -290,6 +290,12 @@ veer_gocompat::go_json_struct! {
         /// until an engine has an IPv6 rule (docs/KERNEL.md). Read at
         /// start. Not in Go.
         pub kernel_ipv6_maps: bool => "kernel_ipv6_maps" [omitempty],
+        /// The flow and NAT maps reserve every entry when they are created,
+        /// as before 2026-12. Off (the default), on Linux 6.6 and later they
+        /// take memory per entry and start at the largest size the host's
+        /// memory allows (docs/README.md "Adaptive map capacity"). Read at
+        /// start. Not in Go.
+        pub kernel_maps_preallocate: bool => "kernel_maps_preallocate" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -1000,6 +1006,11 @@ veer_gocompat::go_json_struct! {
         /// (each engine's `ipv6_maps` says which). Not in Go.
         pub ipv6_maps: bool => "ipv6_maps" [omitempty],
         pub kernel_map_profile: String => "kernel_map_profile" [omitempty],
+        /// The flow and NAT maps allocate an entry when a connection adds
+        /// it (BPF_F_NO_PREALLOC) and start at the largest size of the
+        /// profile, which the base limits then are (config
+        /// `kernel_maps_preallocate`, Linux 6.6 and later). Not in Go.
+        pub kernel_maps_on_demand: bool => "kernel_maps_on_demand" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",
         pub kernel_flows_map_base_limit: i64 => "kernel_flows_map_base_limit" [omitempty] as "int",

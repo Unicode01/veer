@@ -4,7 +4,9 @@
 //! maps) and hold nothing rebuilds with maps of the wanted size at the next
 //! reconcile, the one the monitor asks for; it keeps its maps while a flow
 //! is in them; a growth that fails is not tried again at once; and a growth
-//! the available memory would not hold waits for it.
+//! the available memory would not hold waits for it. With maps that
+//! allocate per entry, a runtime starts at the largest sizes, and one over
+//! preallocated maps grows into such maps.
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
@@ -16,8 +18,8 @@ use veer_gocompat::time::GoTime;
 
 use crate::core_dataplane_test_support::start_tc_rule_mutation_steady_client_with_duration;
 use crate::dataplane_perf_test_support::*;
-use crate::kernel_capacity::with_kernel_available_memory_for_test;
-use crate::kernel_dualstack_maps_linux::{KERNEL_FLOWS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V4};
+use crate::kernel_capacity::{with_kernel_adaptive_map_profile_for_test, with_kernel_available_memory_for_test, KernelAdaptiveMapProfile};
+use crate::kernel_dualstack_maps_linux::{KERNEL_FLOWS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V4};
 use crate::kernel_ipv6_maps_root_tests::{ipv4_probe, ipv4_rule, reconcile, topology};
 use crate::kernel_runtime_degraded_linux::kernel_runtime_idle_degraded_rebuild_reason;
 use crate::model::{Config, KernelEngineRuntimeView, Rule};
@@ -198,5 +200,79 @@ fn root_tc_runtime_map_growth_waits_for_memory() {
         let grown = view(&rt);
         assert!(!grown.degraded && !grown.map_growth_memory_pressure, "view = {grown:?}");
         ipv4_probe(&t, "after the growth");
+    });
+}
+
+/// Whether each active IPv4 flow and NAT map allocates per entry
+/// (BPF_F_NO_PREALLOC).
+fn per_entry(rt: &Tc) -> Vec<(&'static str, bool)> {
+    let coll = rt.coll();
+    [KERNEL_FLOWS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V4]
+        .into_iter()
+        .map(|name| (name, coll.maps[name].flags() & veer_sys::kernelcap::capacity::BPF_F_NO_PREALLOC != 0))
+        .collect()
+}
+
+// Maps that allocate per entry (Linux 6.6 and later): a runtime over
+// preallocated maps at the tier's base, as a successor that adopted a
+// predecessor's, grows into maps at the tier's largest sizes that allocate
+// per entry at the next reconcile while idle, and forwards over them; a new
+// runtime starts with such maps at once and is steady. Not in Go.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_tc_runtime_with_on_demand_maps_starts_at_the_largest_size() {
+    let t = topology();
+    let rules = [ipv4_rule(&t)];
+    let tier = KernelAdaptiveMapProfile {
+        flows_base_limit: SMALL,
+        nat_base_limit: SMALL / 2,
+        egress_nat_auto_floor: SMALL,
+        flows_adaptive_max_limit: LARGE,
+        nat_adaptive_max_limit: LARGE,
+        ..Default::default()
+    };
+    let on_demand = KernelAdaptiveMapProfile { on_demand: true, ..tier };
+    let rt = with_kernel_adaptive_map_profile_for_test(tier, || {
+        let rt = Tc::new(&Config::default());
+        reconcile(&rt, &rules, "preallocated maps");
+        assert_eq!(capacities(&rt), (SMALL, SMALL / 2), "the tier's bases");
+        assert!(per_entry(&rt).iter().all(|(_, on)| !on), "preallocated: {:?}", per_entry(&rt));
+        rt
+    });
+    with_kernel_adaptive_map_profile_for_test(on_demand, || {
+        let degraded = view(&rt);
+        let reason = kernel_runtime_idle_degraded_rebuild_reason(&degraded);
+        assert!(reason.contains("idle and eligible for fresh map growth"), "the monitor's reason = {reason:?}; view = {degraded:?}");
+        reconcile(&rt, &rules, "on demand, same entries");
+        let grown = view(&rt);
+        assert_eq!(grown.last_reconcile_mode, "rebuild", "view = {grown:?}");
+        assert_eq!(capacities(&rt), (LARGE, LARGE / 2), "the largest sizes");
+        assert!(per_entry(&rt).iter().all(|(_, on)| *on), "per entry: {:?}", per_entry(&rt));
+        assert!(!grown.degraded, "view = {grown:?}");
+        ipv4_probe(&t, "over maps that allocate per entry");
+        // A connection's flows take entries while it is open (a closed
+        // one's are gone).
+        let target = format!("{DATAPLANE_PERF_FRONT_ADDR}:{DATAPLANE_PERF_FRONT_PORT}");
+        let backend = start_dataplane_perf_backend(&t);
+        let client = start_tc_rule_mutation_steady_client_with_duration(&t.client_ns, &target, Duration::from_secs(4));
+        client.wait_ready();
+        std::thread::sleep(Duration::from_secs(1));
+        let busy = view(&rt);
+        assert!(busy.flows_map_entries > 0 && busy.diag_map_alloc_fail == 0, "the open connection's flows are in the map: {busy:?}");
+        if let Err(err) = client.wait() {
+            panic!("the connection over maps that allocate per entry failed: {err}");
+        }
+        drop(backend);
+        drop(rt);
+
+        let fresh = Tc::new(&Config::default());
+        reconcile(&fresh, &rules, "a new runtime on demand");
+        assert_eq!(capacities(&fresh), (LARGE, LARGE / 2), "the largest sizes at once");
+        assert!(per_entry(&fresh).iter().all(|(_, on)| *on), "per entry: {:?}", per_entry(&fresh));
+        reconcile(&fresh, &rules, "a new runtime on demand, again");
+        let steady = view(&fresh);
+        assert!(steady.last_reconcile_mode == "steady" && !steady.degraded, "view = {steady:?}");
+        assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&steady), "");
+        ipv4_probe(&t, "a new runtime on demand");
     });
 }

@@ -855,6 +855,9 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         // startup.
         log::printf!("plugin network recovery incomplete; affected resources remain fenced: {err:#}");
     }
+    // Before the engines size their maps; for the life of the process.
+    #[cfg(target_os = "linux")]
+    crate::kernel_capacity::configure_kernel_map_allocation(cfg.kernel_maps_preallocate, &crate::kernel_runtime_linux::kernel_release());
 
     let pm = Arc::new(ProcessManager {
         db: Some(db.clone()),

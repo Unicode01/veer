@@ -91,6 +91,13 @@ pub struct AdaptiveMapProfile {
     /// The size the rule maps start at; 0 is RULES_MAP_BASE_LIMIT. They grow
     /// with the rules up to RULES_MAP_ADAPTIVE_MAX_LIMIT on every host.
     pub rules_base_limit: i64,
+    /// The flow and NAT maps take memory for an entry when it is added
+    /// (BPF_F_NO_PREALLOC, [`apply_map_allocation`]), so a size costs only
+    /// its buckets until entries fill it: they start at the sizes they may
+    /// grow to and are never rebuilt larger, which for a while holds the
+    /// old maps and the new ones. The bases above stay the tier's; the
+    /// capacities use the adaptive maximums in their place. Not in Go.
+    pub on_demand: bool,
 }
 
 pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
@@ -102,6 +109,7 @@ pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
         flows_adaptive_max_limit: FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
         nat_adaptive_max_limit: NAT_MAP_ADAPTIVE_MAX_LIMIT,
         rules_base_limit: RULES_MAP_BASE_LIMIT,
+        on_demand: false,
     }
 }
 
@@ -189,15 +197,32 @@ pub fn format_adaptive_map_total_memory(total: u64) -> String {
     format!("{}{}", veer_gocompat::fmt::f_float(value, 1), UNITS[unit])
 }
 
+/// Where the flow and NAT maps of this profile start, and the egress NAT
+/// floor: its bases, or with [`AdaptiveMapProfile::on_demand`] the sizes
+/// they may grow to. Not in Go.
+pub fn adaptive_map_profile_starting_limits(profile: &AdaptiveMapProfile) -> (i64, i64, i64) {
+    if !profile.on_demand {
+        return (profile.flows_base_limit, profile.nat_base_limit, profile.egress_nat_auto_floor);
+    }
+    let normalized = normalize_adaptive_map_profile(*profile);
+    (normalized.flows_base_limit, normalized.nat_base_limit, normalized.egress_nat_auto_floor)
+}
+
+/// The profile for the start log line; " maps=on_demand" ends it when the
+/// flow and NAT maps allocate per entry, and then the bases are the sizes
+/// the maps start at.
 pub fn adaptive_map_profile_log_fields(profile: &AdaptiveMapProfile) -> String {
+    let normalized = normalize_adaptive_map_profile(*profile);
+    let (flows_base, nat_base, floor) = adaptive_map_profile_starting_limits(profile);
     format!(
-        "map_profile={} mem={} flows_base={} nat_base={} egress_nat_floor={} rules_base={}",
+        "map_profile={} mem={} flows_base={} nat_base={} egress_nat_floor={} rules_base={}{}",
         adaptive_map_profile_name(profile),
         format_adaptive_map_total_memory(profile.total_memory_bytes),
-        profile.flows_base_limit,
-        profile.nat_base_limit,
-        profile.egress_nat_auto_floor,
-        normalize_adaptive_map_profile(*profile).rules_base_limit
+        flows_base,
+        nat_base,
+        floor,
+        normalized.rules_base_limit,
+        if profile.on_demand { " maps=on_demand" } else { "" }
     )
 }
 
@@ -385,7 +410,25 @@ fn normalize_adaptive_map_profile(mut profile: AdaptiveMapProfile) -> AdaptiveMa
     // A map never starts above what it may grow to.
     profile.flows_adaptive_max_limit = profile.flows_adaptive_max_limit.max(profile.flows_base_limit);
     profile.nat_adaptive_max_limit = profile.nat_adaptive_max_limit.max(profile.nat_base_limit);
+    if profile.on_demand {
+        profile.flows_base_limit = profile.flows_adaptive_max_limit;
+        profile.egress_nat_auto_floor = profile.flows_adaptive_max_limit;
+        profile.nat_base_limit = nat_map_limit_for_flows(profile.flows_adaptive_max_limit).min(profile.nat_adaptive_max_limit);
+    }
     profile
+}
+
+/// The first kernel release whose flow and NAT maps are made to allocate
+/// per entry ([`AdaptiveMapProfile::on_demand`]): hash maps take such
+/// entries from per-CPU caches since 6.1 (bpf_mem_alloc), and map memory
+/// shows what the entries take since 6.4. 6.6 is the first long-term
+/// release with both that the maps were measured on.
+pub const ON_DEMAND_MAPS_MIN_KERNEL: (u32, u32) = (6, 6);
+
+/// Whether a kernel of this release (major, minor) gets per-entry flow and
+/// NAT maps; not when the release is unknown.
+pub fn on_demand_maps_supported(release: Option<(u32, u32)>) -> bool {
+    release.is_some_and(|release| release >= ON_DEMAND_MAPS_MIN_KERNEL)
 }
 
 // ---- capacity_linux.go ----
@@ -440,6 +483,11 @@ pub const OLD_BANK_PLACEHOLDER_ENTRIES: i64 = 1;
 /// loaded (Go's `*ebpf.CollectionSpec`): the max_entries of a map by name.
 pub trait MapSpecs {
     fn max_entries_mut(&mut self, name: &str) -> Option<&mut u32>;
+    /// The map flags of a hash map by name ([`apply_map_allocation`]); None
+    /// for a map of another type or none. Not in Go.
+    fn hash_map_flags_mut(&mut self, _name: &str) -> Option<&mut u32> {
+        None
+    }
 }
 
 impl MapSpecs for std::collections::HashMap<String, u32> {
@@ -513,6 +561,7 @@ pub fn apply_map_capacities_with_occupancy(
         profile,
     );
     apply_map_capacities(spec, &c, include_nat, names)?;
+    apply_map_allocation(spec, profile.on_demand, names);
     Ok(c)
 }
 
@@ -589,6 +638,24 @@ pub fn apply_map_capacities(spec: &mut dyn MapSpecs, c: &MapCapacities, include_
     Ok(())
 }
 
+/// Makes the active flow and NAT maps of `spec` allocate an entry when it
+/// is added (BPF_F_NO_PREALLOC), or reserve every entry when they are
+/// created ([`AdaptiveMapProfile::on_demand`]). The old banks keep the
+/// object's flags: placeholders, or the maps they take over, which come
+/// with their own (veer_ebpf::hotrestart::spec_with_replacement_capacities).
+/// Not in Go.
+pub fn apply_map_allocation(spec: &mut dyn MapSpecs, on_demand: bool, names: &MapNames) {
+    for name in [&names.flows, &names.flows_v6, &names.nat_ports, &names.nat_ports_v6, &names.nat_peers, &names.nat_peers_v6] {
+        if let Some(flags) = spec.hash_map_flags_mut(name) {
+            if on_demand {
+                *flags |= BPF_F_NO_PREALLOC;
+            } else {
+                *flags &= !BPF_F_NO_PREALLOC;
+            }
+        }
+    }
+}
+
 // ---- the memory a growth of the flow and NAT maps takes (not in Go) ----
 
 /// What of a map decides the memory it takes.
@@ -600,7 +667,7 @@ pub struct MapLayout {
 }
 
 /// The kernel's `BPF_F_NO_PREALLOC`.
-const BPF_F_NO_PREALLOC: u32 = 1;
+pub const BPF_F_NO_PREALLOC: u32 = 1;
 
 /// The bytes a hash map of `max_entries` takes when it is created: its
 /// buckets (16 bytes each, a power of two of them), and unless it has
@@ -1107,5 +1174,92 @@ mod tests {
         let b = desired_map_capacities_with_occupancy(0, 0, 0, 10, counts, true, true, true, true, profile);
         assert_eq!((a.rules, a.flows, a.nat_ports), (b.rules, b.flows, b.nat_ports));
         assert!(!a.ipv6 && b.ipv6);
+    }
+
+    #[test]
+    fn on_demand_maps_start_at_the_size_they_may_grow_to() {
+        let none = CountSnapshot::default();
+        for (memory, flows, nat, name) in [(230u64 << 20, 32768, 16384, "tiny"), (1 << 30, 262144, 131072, "small"), (16 << 30, 1048576, 524288, "large")] {
+            let tier = adaptive_map_profile_for_total_memory(memory);
+            let on = AdaptiveMapProfile { on_demand: true, ..tier };
+            let idle = desired_map_capacities_with_occupancy(0, 0, 0, 3, none, true, true, true, false, on);
+            assert_eq!((idle.flows, idle.nat_ports), (flows, nat), "{name}");
+            // The egress NAT floors and the sizes for many rules or flows
+            // are the same: no growth is ever due.
+            assert_eq!(egress_nat_auto_map_floors(0, 0, true, on), (flows, nat), "{name}");
+            let busy = desired_map_capacities_with_occupancy(0, 0, 0, 1 << 20, CountSnapshot { flows_entries: 1 << 30, nat_entries: 1 << 30 }, true, true, true, false, on);
+            assert_eq!((busy.flows, busy.nat_ports), (flows, nat), "{name}");
+            // The tier keeps its name; the log line tells the starting sizes.
+            assert_eq!(adaptive_map_profile_name(&on), name);
+            assert_eq!(on.flows_base_limit, tier.flows_base_limit, "the profile itself keeps the tier's bases");
+            let fields = adaptive_map_profile_log_fields(&on);
+            assert!(fields.contains(&format!(" flows_base={flows} nat_base={nat} egress_nat_floor={flows} ")) && fields.ends_with(" maps=on_demand"), "{fields}");
+            assert!(!adaptive_map_profile_log_fields(&tier).contains("maps="));
+        }
+        // Configured limits are used as given.
+        let on = AdaptiveMapProfile { on_demand: true, ..adaptive_map_profile_for_total_memory(1 << 30) };
+        let fixed = desired_map_capacities_with_occupancy(0, 50000, 20000, 3, none, true, false, false, false, on);
+        assert_eq!((fixed.flows, fixed.nat_ports), (50000, 20000));
+        assert_eq!(egress_nat_auto_map_floors(50000, 0, true, on), (50000, 25000));
+        // The kernels that get them.
+        for (release, want) in [(None, false), (Some((5, 15)), false), (Some((6, 1)), false), (Some((6, 5)), false), (Some((6, 6)), true), (Some((6, 12)), true), (Some((7, 0)), true)] {
+            assert_eq!(on_demand_maps_supported(release), want, "{release:?}");
+        }
+    }
+
+    /// The flags of every map, for apply_map_allocation; "rules_v4" stands
+    /// for a map of another type.
+    struct Flags(std::collections::HashMap<String, u32>);
+
+    impl MapSpecs for Flags {
+        fn max_entries_mut(&mut self, _name: &str) -> Option<&mut u32> {
+            None
+        }
+        fn hash_map_flags_mut(&mut self, name: &str) -> Option<&mut u32> {
+            if name == "rules_v4" {
+                return None;
+            }
+            self.0.get_mut(name)
+        }
+    }
+
+    #[test]
+    fn map_allocation_changes_the_active_flow_and_nat_maps_only() {
+        let names = MapNames { tc_flows_old_v4: "flows_old_v4".into(), tc_nat_ports_old_v4: "nat_ports_old_v4".into(), ..dual_stack_names() };
+        // Bit 3 (BPF_F_RDONLY) stands for flags the allocation leaves.
+        let mut spec = Flags(dual_stack_spec().into_keys().chain(["flows_old_v4".to_string(), "nat_ports_old_v4".to_string()]).map(|n| (n, 8)).collect());
+        apply_map_allocation(&mut spec, true, &names);
+        let on: Vec<&str> = ["flows_v4", "flows_v6", "nat_ports_v4", "nat_ports_v6", "nat_peers_v4", "nat_peers_v6"].to_vec();
+        for (name, flags) in &spec.0 {
+            let want = if on.contains(&name.as_str()) { 8 | BPF_F_NO_PREALLOC } else { 8 };
+            assert_eq!(*flags, want, "{name}");
+        }
+        apply_map_allocation(&mut spec, false, &names);
+        assert!(spec.0.values().all(|flags| *flags == 8), "{:?}", spec.0);
+        // apply_map_capacities_with_occupancy applies the profile's.
+        let mut sized = dual_stack_spec();
+        let on_demand = AdaptiveMapProfile { on_demand: true, ..default_adaptive_map_profile() };
+        let c = apply_map_capacities_with_occupancy(&mut sized, 0, 0, 0, 3, CountSnapshot::default(), true, true, true, true, on_demand, &names).unwrap();
+        assert_eq!((c.flows, c.nat_ports, sized["flows_v4"], sized["nat_peers_v6"]), (1048576, 524288, 1048576, 524288));
+    }
+
+    #[test]
+    fn on_demand_maps_need_their_buckets_to_grow() {
+        let names = dual_stack_names();
+        let actual = MapCapacities { rules: 16384, flows: 65536, nat_ports: 32768, ipv6: false };
+        let desired = MapCapacities { flows: 262144, nat_ports: 131072, ..actual };
+        let layout = |flags: u32| move |name: &str| Some(MapLayout { key_size: if name.starts_with("flows") { 20 } else { 12 }, value_size: if name.starts_with("flows") { 104 } else { 16 }, flags });
+        // flows_v4 262144 buckets and nat_ports_v4 + nat_peers_v4 131072
+        // each, 16 bytes a bucket; the IPv6 placeholders one bucket each.
+        let buckets = (262144 + 2 * 131072) * 16 + 3 * 16;
+        let on_demand = flow_bank_creation_bytes(&desired, true, &names, &layout(BPF_F_NO_PREALLOC));
+        assert_eq!(on_demand, buckets);
+        assert!(flow_bank_creation_bytes(&desired, true, &names, &layout(0)) > 4 * on_demand);
+        // Enough memory for the buckets and the reserve, and one byte less.
+        let reserve = map_growth_memory_reserve(1 << 30);
+        let (held, short) = hold_map_growth_to_memory(&actual, desired, true, &names, &layout(BPF_F_NO_PREALLOC), &|| reserve + buckets, 1 << 30);
+        assert_eq!((held, short), (desired, None));
+        let (held, short) = hold_map_growth_to_memory(&actual, desired, true, &names, &layout(BPF_F_NO_PREALLOC), &|| reserve + buckets - 1, 1 << 30);
+        assert_eq!((held, short.map(|m| m.needed)), (actual, Some(buckets)));
     }
 }

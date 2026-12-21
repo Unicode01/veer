@@ -1611,6 +1611,7 @@ hardcoded_defaults = OrderedDict([
     ("xdp_generic", True),
     ("device_table", False),
     ("kernel_ipv6_maps", False),
+    ("kernel_maps_preallocate", False),
     ("experimental_features", OrderedDict([
         ("bridge_xdp", False),
         ("kernel_traffic_stats", False),

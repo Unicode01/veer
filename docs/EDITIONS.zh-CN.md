@@ -78,7 +78,7 @@ eBPF 对象要先编好（`scripts/build-ebpf.sh`、`plugins/<id>/build.sh`）�
 | 其中私有内存 | 4.2 MB | 2.9 MB | 3.0 MB |
 | 空闲 CPU | 0.00% | 0.00% | 0.00% |
 
-嵌入式版加上约 160 条端口转发后是 21.9 MB。PSS 的大部分是可执行文件自身被读进内存的页，内存紧张时内核可以回收；eBPF map 的内核内存不在表里，三个版本一样：内存不到 2 GiB 的主机上，一个引擎的 flow map 和 NAT map 起始占 18 MiB（有 IPv6 规则后 43 MiB），自动扩容最多到 73 MiB（172 MiB）。512 MiB 或更小的设备可以在 `config.json` 里用 `kernel_flows_map_limit` 固定成更小的容量，例如填 `65536` 保持起始大小，见 [map 自适应容量](README.zh-CN.md#map-自适应容量)。最后一列没有算转发进程和站点代理：有规则退回用户态、或者启用了站点时，它们是另外的进程，内存另计。
+嵌入式版加上约 160 条端口转发后是 21.9 MB。PSS 的大部分是可执行文件自身被读进内存的页，内存紧张时内核可以回收；eBPF map 的内核内存不在表里，三个版本一样：内存不到 2 GiB 的主机上，一个引擎的 flow map 和 NAT map 起始占 18 MiB（有 IPv6 规则后 43 MiB），自动扩容最多到 73 MiB（172 MiB）。Linux 6.6 及以上，这些 map 起始只占 8 MiB（有 IPv6 规则后 16 MiB），之后按连接取内存，见 [map 自适应容量](README.zh-CN.md#map-自适应容量)。512 MiB 或更小的设备可以在 `config.json` 里用 `kernel_flows_map_limit` 固定成更小的容量，例如填 `65536` 保持起始大小，见 [map 自适应容量](README.zh-CN.md#map-自适应容量)。最后一列没有算转发进程和站点代理：有规则退回用户态、或者启用了站点时，它们是另外的进程，内存另计。
 
 ## 编入的插件
 
