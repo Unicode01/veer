@@ -364,6 +364,8 @@ struct kernel_diag_value_v4 {
 	__u64 fragment_forwarded;
 	/* Packets sent from a flow entry's fast-path record (the flow cache). */
 	__u64 flow_cache_hit;
+	/* New flow records and NAT reservations that failed for lack of memory (count_map_alloc_fail). */
+	__u64 map_alloc_fail;
 };
 
 struct kernel_occupancy_value_v4 {
@@ -1734,6 +1736,7 @@ static __always_inline int handle_reply_ingress_v4_fullnat(struct __sk_buff *skb
 
 #define FORWARD_NAT_OLD_BANK_ENABLED_V4() tc_flow_old_bank_enabled_v4()
 #define FORWARD_NAT_OLD_BANK_ENABLED_V6() tc_flow_old_bank_enabled_v6()
+#define FORWARD_DIAG_V4() lookup_tc_diag_v4()
 #include "include/forward_common.h"
 
 static __always_inline struct flow_value_v4 *lookup_scratch_flow_v4(void)
@@ -2422,15 +2425,15 @@ static __always_inline struct flow_value_v6 *lookup_flow_v6_copy_active_or_old(c
 static __always_inline int update_flow_v4_in_bank(__u8 bank, const struct flow_key_v4 *key, const struct flow_value_v4 *value, __u64 flags)
 {
 	if (bank == FORWARD_TC_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v4, key, value, flags);
-	return bpf_map_update_elem(&flows_v4, key, value, flags);
+		return update_flow_entry(&flows_old_v4, key, value, flags);
+	return update_flow_entry(&flows_v4, key, value, flags);
 }
 
 static __always_inline int update_flow_v6_in_bank(__u8 bank, const struct flow_key_v6 *key, const struct flow_value_v6 *value, __u64 flags)
 {
 	if (bank == FORWARD_TC_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v6, key, value, flags);
-	return bpf_map_update_elem(&flows_v6, key, value, flags);
+		return update_flow_entry(&flows_old_v6, key, value, flags);
+	return update_flow_entry(&flows_v6, key, value, flags);
 }
 
 static __always_inline int update_nat_port_v4_in_bank(__u8 bank, const struct nat_port_key_v4 *key, const struct nat_port_value_v4 *value, __u64 flags)
@@ -4263,30 +4266,36 @@ static __always_inline __u32 load_kernel_nat_config_flags(void)
 
 #include "include/forward_nat_probe.h"
 
+/* Returns 0, or the error of the insert. */
 static __always_inline int try_reserve_nat_port(__u32 candidate, struct nat_port_key_v4 *nat_key, const struct nat_port_value_v4 *nat_value, __u16 *nat_port)
 {
+	int err;
+
 	nat_key->nat_port = (__u16)candidate;
-	if (update_nat_port_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST) == 0) {
+	err = update_nat_port_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST);
+	if (err == 0) {
 		*nat_port = (__u16)candidate;
 		bump_kernel_nat_occupancy();
-		return 0;
 	}
-	return -1;
+	return err;
 }
 
+/* Returns 0, or the error of the last port probed. */
 static __always_inline int reserve_nat_port_window(const struct nat_probe_window_v4 *window, struct nat_port_key_v4 *nat_key, const struct nat_port_value_v4 *nat_value, __u16 *nat_port)
 {
+	int err = -1;
 	int i;
 
 #pragma clang loop unroll(full)
 	for (i = 0; i < FORWARD_NAT_PORT_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + ((__u32)i * window->stride)) % window->port_range);
 
-		if (try_reserve_nat_port(candidate, nat_key, nat_value, nat_port) == 0)
+		err = try_reserve_nat_port(candidate, nat_key, nat_value, nat_port);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, struct nat_port_key_v4 *nat_key, __u16 *nat_port, __u64 session_id)
@@ -4300,6 +4309,7 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 	__u32 port_min = 0;
 	__u32 port_range = 0;
 	struct nat_probe_window_v4 window = {};
+	int err;
 
 	nat_key->ifindex = rule->out_ifindex;
 	nat_key->nat_addr = rule->nat_addr;
@@ -4321,40 +4331,51 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 	window.port_range = port_range;
 	window.start = round_seed % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0x9e3779b9U, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 	round_seed = mix_nat_probe_seed(round_seed ^ 0x9e3779b9U);
 
 	if (FORWARD_NAT_PORT_PROBE_ROUNDS <= 1)
-		return -1;
+		goto failed;
 	window.start = (round_seed + ((__u32)ctx->src_port << 1)) % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0x85ebca6bU, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 	round_seed = mix_nat_probe_seed(round_seed ^ 0x23c2a438U);
 
 	if (FORWARD_NAT_PORT_PROBE_ROUNDS <= 2)
-		return -1;
+		goto failed;
 	window.start = (round_seed + ((__u32)ctx->dst_port << 1)) % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0xc2b2ae35U, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 
+failed:
+	count_map_alloc_fail(err);
 	return -1;
 }
 
-/* Probes upwards from window->start: shared reservations take ports in turn. */
+/*
+ * Probes upwards from window->start: shared reservations take ports in
+ * turn. Returns 0, or the error of the last port probed.
+ */
 static __always_inline int reserve_nat_peer_window(const struct nat_probe_window_v4 *window, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
+	int err = -1;
+
 #pragma clang loop unroll(full)
 	for (int i = 0; i < FORWARD_NAT_PEER_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + (__u32)i) % window->port_range);
 
-		if (try_reserve_nat_peer(candidate, peer_key, peer_value, shared, old_bank) == 0)
+		err = try_reserve_nat_peer(candidate, peer_key, peer_value, shared, old_bank);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 /*
@@ -4387,6 +4408,7 @@ static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct 
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V4();
+	int err;
 
 	build_nat_port_key(rule->out_ifindex, rule->nat_addr, 0, ctx->proto, &peer_key->port);
 	peer_key->peer_addr = peer_addr;
@@ -4418,20 +4440,24 @@ static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct 
 	window.port_range = port_range;
 	start = nat_port_cursor_start(cursor, port_range);
 	window.start = start;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 1
 	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 2
 	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 	if (reserve_nat_peer_outside(skb, (__u32)ctx->src_port, mix_nat_probe_seed(retry_key ^ ((__u32)ctx->src_port << 16)), port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:
@@ -4445,15 +4471,18 @@ reserved:
 
 static __always_inline int reserve_nat_peer_window_v6(const struct nat_probe_window_v4 *window, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)
 {
+	int err = -1;
+
 #pragma clang loop unroll(full)
 	for (int i = 0; i < FORWARD_NAT_PORT_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + (__u32)i) % window->port_range);
 
-		if (try_reserve_nat_peer_v6(candidate, peer_key, peer_value, shared, old_bank) == 0)
+		err = try_reserve_nat_peer_v6(candidate, peer_key, peer_value, shared, old_bank);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 /* reserve_nat_peer for an IPv6 port forward, whose peer is the rule's backend. */
@@ -4476,6 +4505,7 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V6();
+	int err;
 
 	build_nat_port_key_v6(rule->out_ifindex, rule->nat_addr, 0, ctx->proto, &peer_key->port);
 	copy_ipv6_addr(peer_key->peer_addr, rule->backend_addr);
@@ -4507,18 +4537,22 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	window.port_range = port_range;
 	start = nat_port_cursor_start(cursor, port_range);
 	window.start = start;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 1
 	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 2
 	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:

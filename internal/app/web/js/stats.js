@@ -1165,7 +1165,8 @@
       ['drop', engine.diag_redirect_drop],
       ['nat_fail', engine.diag_nat_reserve_fail],
       ['recreate', engine.diag_reply_flow_recreated],
-      ['oversize', engine.diag_oversize_drop]
+      ['oversize', engine.diag_oversize_drop],
+      ['alloc_fail', engine.diag_map_alloc_fail]
     ].forEach(([label, value]) => {
       if (!value) return;
       diagParts.push(label + '=' + String(value));
@@ -1809,7 +1810,8 @@
       ['drop', engine.diag_redirect_drop],
       ['nat_fail', engine.diag_nat_reserve_fail],
       ['recreate', engine.diag_reply_flow_recreated],
-      ['oversize', engine.diag_oversize_drop]
+      ['oversize', engine.diag_oversize_drop],
+      ['alloc_fail', engine.diag_map_alloc_fail]
     ].concat(engine.diagnostics_verbose ? [
       ['neigh', engine.diag_redirect_neigh_used],
       ['self_heal', engine.diag_nat_self_heal_insert],

@@ -12,6 +12,39 @@
 #define FORWARD_TCP_CLOSE_UPDATE 1
 #define FORWARD_TCP_CLOSE_DELETE 2
 
+/*
+ * Flow records and NAT reservations that failed because the kernel had no
+ * memory for the element (-ENOMEM) count in diag_v4's map_alloc_fail. Only
+ * maps without preallocated elements (BPF_F_NO_PREALLOC) allocate on an
+ * update, an update of an existing entry included; a full map fails with
+ * -E2BIG instead and is not counted. A NAT reservation counts once, when it
+ * fails as a whole, by the error of the last port it probed: a branch on
+ * every probe would have the verifier walk the code after it once more for
+ * each. The counter lives in diag_v4 because the programs already use that
+ * map: a program may use at most 64 maps, and the largest ones are at 63.
+ * FORWARD_DIAG_V4() is the including file's diag lookup.
+ */
+#define FORWARD_ENOMEM 12
+
+static __always_inline void count_map_alloc_fail(long err)
+{
+	if (err == -FORWARD_ENOMEM) {
+		struct kernel_diag_value_v4 *diag = FORWARD_DIAG_V4();
+
+		if (diag)
+			diag->map_alloc_fail += 1;
+	}
+}
+
+/* Updates a flow record, counting an update without memory. */
+static __always_inline long update_flow_entry(void *map, const void *key, const void *value, __u64 flags)
+{
+	long ret = bpf_map_update_elem(map, key, value, flags);
+
+	count_map_alloc_fail(ret);
+	return ret;
+}
+
 static __always_inline __u64 new_flow_session_id(void)
 {
 	__u64 session_id = ((__u64)bpf_get_prandom_u32() << 32) | (__u64)bpf_get_prandom_u32();
@@ -672,10 +705,14 @@ static __always_inline void build_nat_peer_key_from_reply_v6(const struct flow_k
  * unless the port is still shared. Only these BPF_NOEXIST inserts order
  * mappings against each other: the objects are built for BPF v1, which 5.10
  * requires, and has no compare-and-swap.
+ *
+ * Returns 0, or the error of the insert that failed (-1 when the port is
+ * not to be shared).
  */
 static __always_inline int try_reserve_nat_peer(__u32 candidate, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
 	struct nat_port_value_v4 *port_class;
+	int err;
 
 	peer_key->port.nat_port = (__u16)candidate;
 	port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
@@ -685,19 +722,21 @@ static __always_inline int try_reserve_nat_peer(__u32 candidate, struct nat_peer
 			if (port_class && port_class->mode != FORWARD_NAT_PORT_SHARED)
 				return -1;
 		}
-		if (bpf_map_update_elem(&nat_ports_v4, &peer_key->port, shared, BPF_NOEXIST) < 0) {
+		err = bpf_map_update_elem(&nat_ports_v4, &peer_key->port, shared, BPF_NOEXIST);
+		if (err < 0) {
 			/* Another mapping inserted the class first; it may be shared. */
 			port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 			if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED)
-				return -1;
+				return err;
 		}
 	} else if (port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		return -1;
 	}
 	if (old_bank && lookup_nat_peer_v4_in_bank(FORWARD_NAT_BANK_OLD, peer_key))
 		return -1;
-	if (bpf_map_update_elem(&nat_peers_v4, peer_key, peer_value, BPF_NOEXIST) < 0)
-		return -1;
+	err = bpf_map_update_elem(&nat_peers_v4, peer_key, peer_value, BPF_NOEXIST);
+	if (err < 0)
+		return err;
 	port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 	if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		/* The entry is this flow's: no other mapping could insert the same key. */
@@ -829,6 +868,7 @@ check:
 static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)
 {
 	struct nat_port_value_v6 *port_class;
+	int err;
 
 	peer_key->port.nat_port = (__u16)candidate;
 	port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
@@ -838,18 +878,20 @@ static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_p
 			if (port_class && port_class->mode != FORWARD_NAT_PORT_SHARED)
 				return -1;
 		}
-		if (bpf_map_update_elem(&nat_ports_v6, &peer_key->port, shared, BPF_NOEXIST) < 0) {
+		err = bpf_map_update_elem(&nat_ports_v6, &peer_key->port, shared, BPF_NOEXIST);
+		if (err < 0) {
 			port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 			if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED)
-				return -1;
+				return err;
 		}
 	} else if (port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		return -1;
 	}
 	if (old_bank && lookup_nat_peer_v6_in_bank(FORWARD_NAT_BANK_OLD, peer_key))
 		return -1;
-	if (bpf_map_update_elem(&nat_peers_v6, peer_key, peer_value, BPF_NOEXIST) < 0)
-		return -1;
+	err = bpf_map_update_elem(&nat_peers_v6, peer_key, peer_value, BPF_NOEXIST);
+	if (err < 0)
+		return err;
 	port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 	if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		bpf_map_delete_elem(&nat_peers_v6, peer_key);

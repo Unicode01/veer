@@ -357,7 +357,7 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `local_macs` | 1295 | HASH | 4096 | u32 ifindex / `local_mac_value`(8) | Go -> BPF | no |
 | `nat_config_v4` | 1302 | ARRAY | 1 | u32 / `kernel_nat_config_value_v4`(16) | Go -> BPF | no |
 | `stats_v4` | 1309 | PERCPU_HASH | 16384 -> rules cap | u32 rule_id / `rule_stats_value_v4`(48) | BPF -> Go | yes (unless skip-stats) |
-| `diag_v4` | 1316 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(192) | BPF -> Go | no |
+| `diag_v4` | 1316 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(200) | BPF -> Go | no |
 | `occupancy_v4` | 1323 | ARRAY | 1 | u32 / `kernel_occupancy_value_v4`(32) | both (BPF atomic +-1; Go writes exact counts/capacities) | no |
 | `tc_flow_migration_state` | 1330 | ARRAY | 1 | u32 / u32 flags | Go -> BPF | no |
 | `.rodata` | - | ARRAY (frozen) | 1 | `forward_load_traffic_stats` u32 | Go at load | no |
@@ -441,7 +441,7 @@ struct nat_port_value_v6 { u32 rule_id; u32 mode; u64 session_id; };            
 struct nat_peer_key_v6 { struct nat_port_key_v6 port[0]; u8 peer_addr[16][24]; u16 peer_port[40]; u8 pad[2][42]; }; /* 44; tcNATPeerKeyV6 (:292) */
 
 struct rule_stats_value_v4 { u64 total_conns, tcp_active_conns, udp_nat_entries, icmp_nat_entries, bytes_in, bytes_out; }; /* 48; kernelStatsValueV4 (kernel_runtime_stats_linux.go:105) */
-struct kernel_diag_value_v4 { u64 x24; };    /* 192; field order forward-tc-bpf.c:316-345; kernelDiagValueV4 (kernel_runtime_diag_linux.go:12) */
+struct kernel_diag_value_v4 { u64 x25; };    /* 200 (map_alloc_fail added after Go); field order forward-tc-bpf.c:316-345; kernelDiagValueV4 (kernel_runtime_diag_linux.go:12) */
 struct kernel_occupancy_value_v4 { s64 flow_entries[0]; s64 nat_entries[8]; u32 flow_capacity[16]; u32 nat_capacity[20]; u32 pad[24]; }; /* 32 (tail pad 28..31); kernelOccupancyValueV4 (kernel_runtime_occupancy_linux.go:12) */
 struct kernel_nat_config_value_v4 { u32 port_min[0]; u32 port_max[4]; u32 pad0[8] /* = flags! */; u32 pad1[12]; }; /* 16; tcNATConfigValueV4 (:313) */
 struct local_mac_value { u8 mac[6]; u8 pad[2]; };                       /* 8; kernelLocalMACValue (:226) */

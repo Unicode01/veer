@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::err;
 use crate::error::{Error, Result};
-use crate::spec::{CollectionSpec, MapDescriptor};
+use crate::spec::{CollectionSpec, MapDescriptor, BPF_F_NO_PREALLOC};
 use crate::types::MapType;
 
 pub const ENGINE_TC: &str = "tc";
@@ -410,6 +410,18 @@ pub fn tc_layout_rule(name: &str) -> Option<LayoutRule> {
     }
 }
 
+/// The map flags that only choose how the kernel allocates a hash map's
+/// elements: up front, or as they are inserted (BPF_F_NO_PREALLOC). The
+/// programs use both alike, so a successor adopts a preserved map either
+/// way and loads it with the flag it has
+/// ([`spec_with_replacement_capacities`]). Not in Go.
+pub const ALLOCATION_FLAGS: u32 = BPF_F_NO_PREALLOC;
+
+/// A map's flags without [`ALLOCATION_FLAGS`].
+pub fn layout_flags(flags: u32) -> u32 {
+    flags & !ALLOCATION_FLAGS
+}
+
 impl LayoutRule {
     /// rule.copies: a preserved map with the actual layout may be copied,
     /// zero-extended, into a map of the desired layout.
@@ -420,11 +432,12 @@ impl LayoutRule {
         if actual.map_type.has_per_cpu_value() {
             return false;
         }
-        actual.map_type == desired.map_type && actual.key_size == desired.key_size && actual.flags == desired.flags
+        actual.map_type == desired.map_type && actual.key_size == desired.key_size && layout_flags(actual.flags) == layout_flags(desired.flags)
     }
 }
 
-/// validateKernelHotRestartMapCompatibility.
+/// validateKernelHotRestartMapCompatibility. The flags compare without
+/// [`ALLOCATION_FLAGS`] (not in Go).
 pub fn validate_map_compatibility(actual: &MapDescriptor, desired: &MapDescriptor, allow_smaller_capacity: bool) -> Result<()> {
     if actual.map_type != desired.map_type {
         return Err(incompatible(format!("type={} but current object expects {}", actual.map_type, desired.map_type)));
@@ -435,7 +448,7 @@ pub fn validate_map_compatibility(actual: &MapDescriptor, desired: &MapDescripto
     if actual.value_size != desired.value_size {
         return Err(incompatible(format!("value_size={} but current object expects {}", actual.value_size, desired.value_size)));
     }
-    if actual.flags != desired.flags {
+    if layout_flags(actual.flags) != layout_flags(desired.flags) {
         return Err(incompatible(format!("flags={:#x} but current object expects {:#x}", actual.flags, desired.flags)));
     }
     if actual.max_entries < desired.max_entries && !allow_smaller_capacity {
@@ -503,7 +516,9 @@ pub fn compare_replacements(
 }
 
 /// kernelCollectionSpecWithReplacementMapCapacities: every adopted (or
-/// copied) map's max_entries becomes the preserved one.
+/// copied) map's max_entries becomes the preserved one, and so do its
+/// [`ALLOCATION_FLAGS`] (not in Go): the loader takes a replacement only
+/// for a spec with its flags.
 pub fn spec_with_replacement_capacities(spec: &CollectionSpec, preserved: &BTreeMap<String, MapDescriptor>) -> Result<CollectionSpec> {
     let mut load_spec = spec.clone();
     for (name, actual) in preserved {
@@ -512,6 +527,7 @@ pub fn spec_with_replacement_capacities(spec: &CollectionSpec, preserved: &BTree
             .get_mut(name)
             .ok_or_else(|| incompatible(format!("map {name:?} is preserved but missing from current object")))?;
         current.max_entries = actual.max_entries;
+        current.flags = layout_flags(current.flags) | (actual.flags & ALLOCATION_FLAGS);
     }
     Ok(load_spec)
 }
@@ -1067,8 +1083,52 @@ mod tests {
         let err = validate_map_compatibility(&d(104, 10), &d(104, 20), false).unwrap_err();
         assert_eq!(err.to_string(), "max_entries=10 but current object expects at least 20");
         assert!(validate_map_compatibility(&d(104, 10), &d(104, 20), true).is_ok());
-        let err = validate_map_compatibility(&MapDescriptor { flags: 1, ..d(104, 1) }, &d(104, 1), true).unwrap_err();
-        assert_eq!(err.to_string(), "flags=0x1 but current object expects 0x0");
+        let err = validate_map_compatibility(&MapDescriptor { flags: 2, ..d(104, 1) }, &d(104, 1), true).unwrap_err();
+        assert_eq!(err.to_string(), "flags=0x2 but current object expects 0x0");
+        // Preallocated or not, the same map to the programs: adopted, and
+        // copied into a grown layout, both ways.
+        let no_prealloc = |value_size, max_entries| MapDescriptor { flags: ALLOCATION_FLAGS, ..d(value_size, max_entries) };
+        assert!(validate_map_compatibility(&no_prealloc(104, 10), &d(104, 10), false).is_ok());
+        assert!(validate_map_compatibility(&d(104, 10), &no_prealloc(104, 10), false).is_ok());
+        assert!(validate_map_compatibility(&MapDescriptor { flags: 3, ..d(104, 1) }, &d(104, 1), true).is_err());
+        assert!(rule.copies(&d(64, 10), &no_prealloc(104, 20)) && rule.copies(&no_prealloc(64, 10), &d(104, 20)));
+    }
+
+    #[test]
+    fn replacement_specs_take_the_preserved_size_and_allocation() {
+        let mut spec = CollectionSpec {
+            maps: BTreeMap::new(),
+            programs: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            btf: None,
+            refs: Default::default(),
+            localized_functions: Vec::new(),
+        };
+        let map = |name: &str, flags| crate::spec::MapSpec {
+            name: name.into(),
+            map_type: MapType::HASH,
+            key_size: 20,
+            value_size: 104,
+            max_entries: 4096,
+            flags,
+            pinning: crate::types::PinType::NONE,
+            contents: None,
+            section: crate::spec::MapSection::Maps,
+        };
+        spec.maps.insert("flows_v4".into(), map("flows_v4", ALLOCATION_FLAGS));
+        spec.maps.insert("nat_ports_v4".into(), map("nat_ports_v4", 0));
+        let preserved: BTreeMap<String, MapDescriptor> = [
+            ("flows_v4".to_string(), MapDescriptor { map_type: MapType::HASH, key_size: 20, value_size: 104, max_entries: 65536, flags: 0 }),
+            ("nat_ports_v4".to_string(), MapDescriptor { map_type: MapType::HASH, key_size: 20, value_size: 104, max_entries: 8, flags: ALLOCATION_FLAGS }),
+        ]
+        .into();
+        let load = spec_with_replacement_capacities(&spec, &preserved).unwrap();
+        for (name, actual) in &preserved {
+            let m = &load.maps[name];
+            assert_eq!((m.max_entries, m.flags), (actual.max_entries, actual.flags), "{name}");
+            assert!(m.compatible(actual).is_ok(), "{name}: the loader takes the preserved map");
+        }
+        assert_eq!(spec.maps["flows_v4"].flags, ALLOCATION_FLAGS, "the spec itself is left as it is");
     }
 
     #[test]

@@ -948,6 +948,11 @@ veer_gocompat::go_json_struct! {
         pub diag_oversize_drop: u64 => "diag_oversize_drop" [omitempty] as "uint64",
         pub diag_fragment_forwarded: u64 => "diag_fragment_forwarded" [omitempty] as "uint64",
         pub diag_flow_cache_hit: u64 => "diag_flow_cache_hit" [omitempty] as "uint64",
+        /// Flow records and NAT port reservations that failed because the
+        /// kernel had no memory for the element (-ENOMEM, diag_v4's
+        /// map_alloc_fail); only maps created without preallocation allocate
+        /// on an update. Full maps are not counted here. Not in Go.
+        pub diag_map_alloc_fail: u64 => "diag_map_alloc_fail" [omitempty] as "uint64",
         pub diag_snapshot_error: String => "diag_snapshot_error" [omitempty],
         pub last_reconcile_at: GoTime => "last_reconcile_at" [omitzero],
         pub last_reconcile_ms: i64 => "last_reconcile_ms" [omitempty] as "int64",
