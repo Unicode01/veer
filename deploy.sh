@@ -1566,7 +1566,6 @@ hardcoded_defaults = OrderedDict([
     ("plugins_dataplane_enabled", False),
     ("plugins_min_sandbox_level", "full"),
     ("plugins_require_signed_packages", True),
-    ("plugins_remote_install_enabled", False),
     ("plugins_dir", "plugins"),
     ("plugins_max_installed", 128),
     ("plugins_max_staged", 32),
@@ -1737,10 +1736,11 @@ if bind_exposes_remote_clients(result["web_bind"]):
 
 # A hashed key takes the place of the plaintext member. The plugin
 # administrator token and the former names of the key go: the API key does
-# what they did. plugins_isolation does nothing any more (plugins always run
-# in their own processes), but earlier versions of this script wrote it into
-# every config.
-dropped_keys = {"plugins_isolation", *RETIRED_TOKEN_FIELDS, *(old for old, _ in LEGACY_KEY_NAMES), *API_KEY_FIELDS}
+# what they did. plugins_isolation (plugins always run in their own
+# processes) and plugins_remote_install_enabled (plugins are installed on the
+# host only) do nothing any more, but earlier versions of this script wrote
+# them into every config.
+dropped_keys = {"plugins_isolation", "plugins_remote_install_enabled", *RETIRED_TOKEN_FIELDS, *(old for old, _ in LEGACY_KEY_NAMES), *API_KEY_FIELDS}
 if key_hashed:
     digest = kept_key_hash or key_hash(result["api_key"])
     result = OrderedDict(("api_key_sha256", digest) if key == "api_key" else (key, value) for key, value in result.items())

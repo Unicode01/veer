@@ -1568,10 +1568,13 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await expect(frame.locator('.vpn-inbound')).toContainText('服务器名（SNI）');
 });
 
-test('plugin installation controls follow the host policy while plugin pages remain accessible', async ({ page }, testInfo) => {
+// Plugins are installed on the host (veer plugin); the panel has no
+// installation controls, even for a catalog that says remote installs are on.
+test('the panel has no plugin installation controls and plugin pages stay accessible', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugins');
-  await expect(page.locator('#addPluginBtn')).toBeHidden();
+  await expect(page.locator('#addPluginBtn')).toHaveCount(0);
+  await expect(page.locator('#applyPluginUpdateBtn')).toHaveCount(0);
   await expect(page.locator('#managePluginsAdvancedBtn')).toBeVisible();
   await page.locator('#managePluginsAdvancedBtn').click();
   await expect(page.locator('#pluginManagerNav')).not.toContainText(/Add Plugin|添加插件/);
@@ -1588,17 +1591,13 @@ test('plugin installation controls follow the host policy while plugin pages rem
   });
   await page.evaluate(() => window.VeerApp.loadPlugins());
   await navigatePage(page, 'plugins');
-  await expect(page.locator('#addPluginBtn')).toBeVisible();
-  await page.locator('#addPluginBtn').click();
+  await page.locator('#managePluginsAdvancedBtn').click();
   await expect(page.locator('#pluginManagerModal')).toBeVisible();
-  await expect(page.locator('#pluginManagerBody input[type="file"]')).toBeVisible();
-
-  await page.route('**/api/plugins', async (route) => {
-    await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(pluginCatalog)});
-  });
-  await page.evaluate(() => window.VeerApp.loadPlugins());
-  await expect(page.locator('#pluginManagerModal')).toBeHidden();
-  await expect(page.locator('#addPluginBtn')).toBeHidden();
+  await expect(page.locator('#pluginManagerBody input[type="file"]')).toHaveCount(0);
+  await expect(page.locator('#pluginManagerNav')).not.toContainText(/Add Plugin|添加插件/);
+  await expect(page.locator('#pluginManagerBody')).not.toContainText(/Publishers|发布者|Repositories|插件源/);
+  await page.locator('#closePluginManagerBtn').click();
+  await page.unroute('**/api/plugins');
 });
 
 test('Patchbay resource lists, drawers, filtering and hash navigation work without losing edits', async ({ page }, testInfo) => {
@@ -3807,7 +3806,7 @@ test('background polling keeps menus, the palette, modals and fields open on hos
   });
   await page.evaluate(() => window.VeerApp.loadPlugins());
   await navigatePage(page, 'plugins');
-  await page.locator('#addPluginBtn').click();
+  await page.locator('#managePluginsAdvancedBtn').click();
   const manager = page.locator('#pluginManagerModal');
   await expect(manager).toBeVisible();
   await page.evaluate(() => document.activeElement && document.activeElement.blur());

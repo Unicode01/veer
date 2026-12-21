@@ -374,8 +374,9 @@ fn capabilities_follow_the_config() {
         plugins_min_sandbox_level: "Partial".into(),
         ..Default::default()
     };
+    // The retired switch: plugins are installed on the host only, and may exec.
     let caps = plugin_runtime_capabilities(Some(&cfg));
-    assert!(caps.external_dataplane_attach && caps.remote_install_enabled && !caps.exec_enabled);
+    assert!(caps.external_dataplane_attach && !caps.remote_install_enabled && caps.exec_enabled);
     assert_eq!(caps.minimum_sandbox_level, PLUGIN_SANDBOX_LEVEL_PARTIAL);
     assert_eq!(caps.features.len(), crate::plugin_compatibility::PLUGIN_RUNTIME_FEATURES.len());
     assert_eq!(caps.limitations.len(), PLUGIN_RUNTIME_LIMITATIONS.len());

@@ -284,13 +284,13 @@ fn the_local_socket_serves_root_and_is_never_read_only() {
 }
 
 #[test]
-fn the_local_socket_passes_the_remote_install_gate() {
+fn the_local_socket_passes_the_install_gate() {
     let f = Fixture::new();
-    // Remote plugin installation is off: over TCP the package routes are
-    // closed, on the socket they are root's.
+    // Over TCP the package routes are closed, on the socket they are root's
+    // (veer plugin install).
     let tcp = f.tcp("GET", "/api/plugin-trust", "");
     let local = serve(&f.handlers.local, local_request("GET", "/api/plugin-trust", "", 0));
-    assert!(tcp.code() == 403 && tcp.body_string().contains("remote plugin installation is disabled"), "{} {}", tcp.code(), tcp.body_string());
+    assert!(tcp.code() == 403 && tcp.body_string().contains("veer plugin install"), "{} {}", tcp.code(), tcp.body_string());
     assert!(local.code() < 400, "{} {}", local.code(), local.body_string());
 }
 

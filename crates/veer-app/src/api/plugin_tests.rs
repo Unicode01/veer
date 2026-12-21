@@ -67,6 +67,11 @@ fn handler(cfg: Config, db: Option<&Db>, pm: Option<Arc<ProcessManager>>) -> Box
     build_api_handler(Arc::new(cfg), db.cloned(), pm)
 }
 
+/// The local socket as root: where plugins are installed.
+fn local_handler(cfg: Config, db: Option<&Db>, pm: Option<Arc<ProcessManager>>) -> BoxHandler {
+    crate::api::local_api_handler_for_test(Arc::new(cfg), db.cloned(), pm)
+}
+
 // ---- api_plugin_audit_test.go ----
 
 #[test]
@@ -264,9 +269,7 @@ fn plugin_prometheus_identifiers_and_values_follow_go() {
 const PACKAGE_TOKEN: &str = "package-token";
 
 fn package_config(dir: &TempDir) -> Config {
-    let mut cfg = plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
-    cfg.plugins_remote_install_enabled = true;
-    cfg
+    plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() })
 }
 
 /// Go `performPluginPackageAPIRequest`.
@@ -282,6 +285,7 @@ fn to_json<T: json::Marshal + ?Sized>(value: &T) -> Vec<u8> {
 fn plugin_package_apis_require_authentication() {
     let dir = TempDir::new();
     let db = open_test_db();
+    // The retired switch opens nothing; the network asks for credentials first.
     let mut cfg = Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() };
     cfg.plugins_remote_install_enabled = true;
     let handler = handler(cfg, Some(&db.db), None);
@@ -322,29 +326,33 @@ fn plugin_package_apis_require_authentication() {
     }
 }
 
-/// The API key is all a package change takes: there is no second token.
+/// Over the network not even the API key installs a package; root on the
+/// host does, through the local socket.
 #[test]
-fn plugin_package_mutations_take_only_the_api_key() {
+fn plugin_packages_install_only_from_the_host() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let network = handler(package_config(&dir), Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("admin_gate", "1.0.0"));
-    let stage = |headers: &[(&str, &str)]| serve(&handler, request("POST", "/api/plugin-packages/stage", &archive, headers));
+    let stage = |headers: &[(&str, &str)]| serve(&network, request("POST", "/api/plugin-packages/stage", &archive, headers));
     assert_eq!(stage(&[]).code(), 401);
     assert_eq!(stage(&[("Authorization", "Bearer wrong")]).code(), 401);
     // A header of the old plugin administrator token neither helps nor hurts.
     let rec = stage(&[("Authorization", "Bearer package-token"), ("X-Veer-Plugin-Admin", "whatever")]);
-    assert_eq!(rec.code(), 201, "{}", rec.body_string());
-    let rec = serve(&handler, request("GET", "/api/plugin-admin/status", b"", &[("Authorization", "Bearer package-token")]));
+    assert!(rec.code() == 403 && body_has(&rec, "veer plugin install"), "{} {}", rec.code(), rec.body_string());
+    let rec = serve(&network, request("GET", "/api/plugin-admin/status", b"", &[("Authorization", "Bearer package-token")]));
     assert_eq!(rec.code(), 200, "{}", rec.body_string());
-    assert_eq!(rec.body_string().trim(), r#"{"exec_enabled":false,"remote_install_enabled":true}"#);
+    assert_eq!(rec.body_string().trim(), r#"{"exec_enabled":true,"remote_install_enabled":false}"#);
+    let host = local_handler(package_config(&dir), Some(&db.db), None);
+    let rec = serve(&host, request("POST", "/api/plugin-packages/stage", &archive, &[]));
+    assert_eq!(rec.code(), 201, "{}", rec.body_string());
 }
 
 #[test]
 fn plugin_package_apply_api_rejects_legacy_approval_field() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let rec = package_request(&handler, "POST", "/api/plugin-packages/apply", b"{\n  \"stage_id\": \"0123456789abcdef0123456789abcdef\",\n  \"allow_unsigned\": true\n}");
     assert!(rec.code() == 400 && body_has(&rec, "invalid request body"), "{}", rec.body_string());
 }
@@ -355,7 +363,7 @@ fn plugin_package_api_stages_first_seen_signed_publisher_without_pretrust() {
     let db = open_test_db();
     let mut cfg = package_config(&dir);
     cfg.plugins_require_signed = Some(Box::new(true));
-    let handler = handler(cfg, Some(&db.db), None);
+    let handler = local_handler(cfg, Some(&db.db), None);
     let signer = TestSigner::generate();
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("api_first_seen", "1.0.0"));
     let signature = sign_plugin_package_for_test(&signer, &archive);
@@ -378,7 +386,7 @@ fn plugin_package_api_stages_first_seen_signed_publisher_without_pretrust() {
 fn plugin_package_api_rejects_detached_signature_headers() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("detached_signature", "1.0.0"));
     let rec = serve(
         &handler,
@@ -396,7 +404,7 @@ fn plugin_package_api_rejects_detached_signature_headers() {
 fn plugin_package_batch_api_end_to_end() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let mut requests = Vec::new();
     for plugin_id in ["api_batch_a", "api_batch_b"] {
         let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new(plugin_id, "1.0.0"));
@@ -426,7 +434,6 @@ fn plugin_package_provenance_api_reports_installed_trust_state() {
         let provenance = plugin_package_provenance_for_test("api_origin", "1.0.0", "c");
         manager.apply_plugin_package_provenance("api_origin", Some(&provenance), &veer_gocompat::time::GoTime::now().utc().format(veer_gocompat::time::RFC3339_NANO)).unwrap();
     }
-    cfg.plugins_remote_install_enabled = true;
     let handler = handler(cfg, Some(&db.db), None);
     let rec = package_request(&handler, "GET", "/api/plugin-packages/provenance?plugin_id=api_origin", b"");
     assert_eq!(rec.code(), 200, "{}", rec.body_string());
@@ -439,7 +446,7 @@ fn plugin_package_provenance_api_reports_installed_trust_state() {
 fn plugin_package_api_end_to_end() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let signer = TestSigner::generate();
     let trust_body = to_json(&PluginTrustKeyRequest {
         name: "API Publisher".into(),
@@ -523,15 +530,20 @@ fn plugin_repository_api_manages_pinned_repository_configuration() {
     server.publish(1, &[]);
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config { api_key: "repository-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() });
-    cfg.plugins_remote_install_enabled = true;
-    let handler = handler(cfg, Some(&db.db), None);
+    let cfg = plugins_enabled_test_config(Config { api_key: "repository-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() });
+    let network = handler(cfg.clone(), Some(&db.db), None);
+    let handler = local_handler(cfg, Some(&db.db), None);
     let body = to_json(&server.request("official", "stable"));
-    let perform = |method: &str, target: &str, body: &[u8], key: bool| {
+    // Repositories are kept on the host: the network is refused even with the key.
+    let remote = |method: &str, target: &str, key: bool| {
         let headers: &[(&str, &str)] = if key { &[("Authorization", "Bearer repository-token")] } else { &[] };
-        serve(&handler, request(method, target, body, headers))
+        serve(&network, request(method, target, &body, headers)).code()
     };
-    assert_eq!(perform("POST", "/api/plugin-repositories", &body, false).code(), 401);
+    assert_eq!(remote("POST", "/api/plugin-repositories", false), 401);
+    assert_eq!(remote("POST", "/api/plugin-repositories", true), 403);
+    assert_eq!(remote("GET", "/api/plugin-repositories/updates", true), 403);
+    assert_eq!(remote("PUT", "/api/plugin-repository-policies", true), 403);
+    let perform = |method: &str, target: &str, body: &[u8], _root: bool| serve(&handler, request(method, target, body, &[]));
     let added = perform("POST", "/api/plugin-repositories", &body, true);
     assert!(added.code() == 201 && body_has(&added, r#""root_sha256""#) && !body_has(&added, r#""root":"#), "{}", added.body_string());
     let listed = perform("GET", "/api/plugin-repositories", b"", true);
@@ -539,7 +551,6 @@ fn plugin_repository_api_manages_pinned_repository_configuration() {
     let catalog = perform("GET", "/api/plugin-repositories/catalog?repository_id=official", b"", true);
     assert!(catalog.code() == 404 && body_has(&catalog, "has not been refreshed"), "{}", catalog.body_string());
     let policy_body = br#"{"plugin_id":"demo_plugin","repository_id":"official","channel":"stable","pinned_version":"1.0.0","hold":true}"#;
-    assert_eq!(perform("PUT", "/api/plugin-repository-policies", policy_body, false).code(), 401);
     let policy = perform("PUT", "/api/plugin-repository-policies", policy_body, true);
     assert!(policy.code() == 200 && body_has(&policy, r#""pinned_version":"1.0.0""#) && body_has(&policy, r#""hold":true"#), "{}", policy.body_string());
     let policies = perform("GET", "/api/plugin-repository-policies", b"", true);
@@ -562,9 +573,7 @@ fn repository_fetch_from_a_handler_on_the_blocking_pool_works() {
     server.publish(1, &[]);
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() });
-    cfg.plugins_remote_install_enabled = true;
-    let cfg = Arc::new(cfg);
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() }));
     {
         let manager = crate::plugin_package_trust::new_plugin_package_manager(Some(Arc::clone(&cfg)), Some(db.db.clone()), None).unwrap();
         manager.add_repository(&server.request("official", "stable")).unwrap();
@@ -607,11 +616,15 @@ fn plugin_sdk_contract_api_requires_auth_and_matches_runtime() {
 
 // ---- api_plugin_install_policy_test.go ----
 
+/// Go's switch opened these routes to the network; nothing does now, the
+/// switch least of all. Reading what was installed stays.
 #[test]
 fn plugin_remote_install_policy() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let cfg = Config { api_key: "web-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() };
+    let mut cfg = Config { api_key: "web-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() };
+    cfg.plugins_remote_install_enabled = true;
+    cfg.plugins_require_signed = Some(Box::new(false));
     let disabled = handler(cfg.clone(), Some(&db.db), None);
     let admin = [("Authorization", "Bearer web-token")];
     for path in [
@@ -628,21 +641,22 @@ fn plugin_remote_install_policy() {
         "/api/plugin-repositories/plan",
         "/api/plugin-repository-policies",
     ] {
-        let rec = serve(&disabled, request("POST", path, b"{}", &admin));
-        assert!(rec.code() == 403 && body_has(&rec, "plugins_remote_install_enabled"), "{path}: {} {}", rec.code(), rec.body_string());
+        // Reading the package routes stays (their own method check answers).
+        let methods: &[&str] = if path.starts_with("/api/plugin-packages/") { &["POST", "PUT", "DELETE"] } else { &["GET", "POST", "PUT", "DELETE"] };
+        for &method in methods {
+            let rec = serve(&disabled, request(method, path, b"{}", &admin));
+            assert!(rec.code() == 403 && body_has(&rec, "veer plugin install"), "{method} {path}: {} {}", rec.code(), rec.body_string());
+        }
     }
     for path in ["/api/plugins", "/api/plugin-admin/status", "/api/plugin-packages/history?plugin_id=demo", "/api/plugin-audit"] {
         let rec = serve(&disabled, request("GET", path, b"", &[("Authorization", "Bearer web-token")]));
         assert_eq!(rec.code(), 200, "{path}: {}", rec.body_string());
     }
-    assert!(!cfg.plugin_remote_install_enabled() && cfg.plugin_exec_enabled(), "default must allow local exec and disable remote installation");
-    let mut enabled_cfg = cfg;
-    enabled_cfg.plugins_remote_install_enabled = true;
-    assert!(!enabled_cfg.plugin_exec_enabled(), "remote installation must disable exec");
-    enabled_cfg.plugins_require_signed = Some(Box::new(false));
-    let enabled = handler(enabled_cfg, Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("policy_plugin", "1.0.0"));
-    let rec = serve(&enabled, request("POST", "/api/plugin-packages/stage", &archive, &admin));
+    let rec = serve(&disabled, request("POST", "/api/plugin-packages/stage", &archive, &admin));
+    assert_eq!(rec.code(), 403, "{}", rec.body_string());
+    let host = local_handler(cfg, Some(&db.db), None);
+    let rec = serve(&host, request("POST", "/api/plugin-packages/stage", &archive, &[]));
     assert_eq!(rec.code(), 201, "{}", rec.body_string());
 }
 

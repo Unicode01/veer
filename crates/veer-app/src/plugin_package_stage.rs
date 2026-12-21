@@ -312,11 +312,6 @@ impl PluginPackageManager<'_> {
         if candidate.status != PLUGIN_STATUS_ACTIVE {
             return Err(anyhow!("plugin candidate is invalid: {}", candidate.error));
         }
-        if self.cfg().plugin_remote_install_enabled() && crate::plugin_control::plugin_control_has_permission(&candidate, "exec") {
-            return Err(anyhow!(
-                "remote plugin packages cannot request exec permission; deploy this plugin locally with remote installation disabled"
-            ));
-        }
         let validation_cfg = plugin_package_validation_config(self.cfg.as_deref(), &self.plugins_root);
         candidate = register_plugin_package_candidate(candidate, Some(&validation_cfg))?;
         crate::plugin_host_preflight::check_plugin_host_prerequisites(&candidate).map_err(|err| anyhow!("plugin candidate host preflight failed: {err:#}"))?;

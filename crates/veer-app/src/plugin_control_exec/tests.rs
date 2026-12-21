@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use veer_gocompat::json::GoValue;
 
 use super::*;
-use crate::model::{LoadedPlugin, PluginControl};
+use crate::model::{Config, LoadedPlugin, PluginControl};
 
 #[cfg(unix)]
 fn sh(script: &str, args: &[&str]) -> PluginExecRequest {
@@ -134,10 +134,12 @@ fn broker_authorization() {
         .into_iter()
         .collect(),
     );
-    for mode in ["local", "remote", "permission", "registration", "upgrade", "migration", "deadline"] {
+    // The retired remote installation switch refuses nothing: plugins come
+    // from root on the host only.
+    for mode in ["local", "retired_switch", "permission", "registration", "upgrade", "migration", "deadline"] {
         let host = exec_host(if mode == "permission" { &[] } else { &["exec"] });
         match mode {
-            "remote" => host.set_cfg(Some(Arc::new(Config { plugins_remote_install_enabled: true, ..Default::default() }))),
+            "retired_switch" => host.set_cfg(Some(Arc::new(Config { plugins_remote_install_enabled: true, ..Default::default() }))),
             "registration" => host.state.lock().registration_phase = true,
             "upgrade" => host.state.lock().upgrade_phase = true,
             "migration" => host.state.lock().migration_phase = true,
@@ -145,8 +147,8 @@ fn broker_authorization() {
             _ => {}
         }
         let result = host.call_plugin_host_method("process.exec", vec![argument.clone()]);
-        if mode == "local" {
-            let (value, _) = result.unwrap_or_else(|err| panic!("local broker error = {err:#}"));
+        if mode == "local" || mode == "retired_switch" {
+            let (value, _) = result.unwrap_or_else(|err| panic!("{mode} broker error = {err:#}"));
             let text = String::from_utf8(veer_gocompat::json::marshal(&value).unwrap()).unwrap();
             assert!(text.contains(r#""exit_code":7"#), "local broker result = {text}");
         } else {

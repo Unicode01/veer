@@ -1206,10 +1206,6 @@ impl PluginControlHost {
     /// of the process methods.
     pub fn managed_process_registry(&self, api: &str) -> HostResult<Arc<PluginProcessRegistry>> {
         self.require_permission("exec")?;
-        let cfg = self.cfg();
-        if !cfg.as_deref().map(Config::plugin_exec_enabled).unwrap_or_else(|| Config::default().plugin_exec_enabled()) {
-            throwf!("{api} is disabled while remote plugin installation is enabled");
-        }
         if !cfg!(target_os = "linux") {
             throwf!("{api} requires Linux");
         }

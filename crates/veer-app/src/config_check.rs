@@ -97,6 +97,14 @@ pub fn check_config(data: &[u8], cfg: &Config) -> ConfigFindings {
                     ));
                 }
             }
+            // deploy.sh wrote it into every config; on, it once opened
+            // installing over the network, which nothing does now.
+            Some("plugins_remote_install_enabled") => match value.as_bool() {
+                Some(true) => found.warnings.push(
+                    "plugins_remote_install_enabled no longer lets the panel or the API install plugins: install them on the host with veer plugin install".to_string(),
+                ),
+                _ => found.retired.push("plugins_remote_install_enabled no longer does anything: plugins are installed on the host with veer plugin install".to_string()),
+            },
             Some(name) => check_value(name, value, loaded.get(name), &mut found),
             None => {}
         }
@@ -289,6 +297,11 @@ mod tests {
         }
         let old = findings(r#""plugins_isolation": true, "experimental_features": {"xdp_generic": false}, "plugin_admin_token_sha256": "00""#);
         assert!(old.warnings.is_empty() && old.retired.len() == 3, "{old:?}");
+        // Off, as deploy.sh wrote it: can go. On: a warning the daemon logs.
+        let off = findings(r#""plugins_remote_install_enabled": false"#);
+        assert!(off.warnings.is_empty() && off.retired.len() == 1, "{off:?}");
+        let on = findings(r#""plugins_remote_install_enabled": true"#);
+        assert!(on.retired.is_empty() && on.warnings.len() == 1 && on.warnings[0].contains("veer plugin install"), "{on:?}");
     }
 
     #[test]

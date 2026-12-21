@@ -610,12 +610,9 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
             method_not_allowed(w);
             return;
         }
-        // The API key does what a plugin administrator token once did: what
-        // is left to tell is the installation policy.
-        let status: BTreeMap<String, bool> = [
-            ("remote_install_enabled", d.cfg.plugin_remote_install_enabled()),
-            ("exec_enabled", d.cfg.plugin_exec_enabled()),
-        ]
+        // Kept for clients that read it. Nothing installs plugins over the
+        // network, so locally installed plugins may run programs.
+        let status: BTreeMap<String, bool> = [("remote_install_enabled", false), ("exec_enabled", true)]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
@@ -927,6 +924,18 @@ pub type RuleFilter = veer_store::RuleFilter;
 
 #[cfg(test)]
 mod tests;
+
+/// The local socket's chain for tests: every request comes from root on
+/// this host, as `veer plugin install` and the other daemon commands do.
+#[cfg(test)]
+pub(crate) fn local_api_handler_for_test(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager>>) -> BoxHandler {
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), None, WebAuthOptions::default()));
+    let local = build_api_handlers(cfg, db, pm, auth, None, None).local;
+    Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
+        r.ctx = r.ctx.with_value(Arc::new(crate::gohttp::server::UnixPeer { uid: 0, gid: 0, pid: Some(1) }));
+        local.serve_http(w, r);
+    })
+}
 
 #[cfg(test)]
 mod fixture_tests;

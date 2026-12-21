@@ -85,16 +85,12 @@
     pluginUIMeta: app.$('pluginUIMeta'),
     pluginUIFrame: app.$('pluginUIFrame'),
     closePluginUIBtn: app.$('closePluginUIBtn'),
-    pluginUpdateSelectionBar: app.$('pluginUpdateSelectionBar'),
-    pluginUpdateSelectionMeta: app.$('pluginUpdateSelectionMeta'),
-    applyPluginUpdateBtn: app.$('applyPluginUpdateBtn'),
     pluginManagerModal: app.$('pluginManagerModal'),
     pluginManagerTitle: app.$('pluginManagerTitle'),
     pluginManagerMeta: app.$('pluginManagerMeta'),
     pluginManagerNav: app.$('pluginManagerNav'),
     pluginManagerBody: app.$('pluginManagerBody'),
     closePluginManagerBtn: app.$('closePluginManagerBtn'),
-    addPluginBtn: app.$('addPluginBtn'),
     managePluginsAdvancedBtn: app.$('managePluginsAdvancedBtn'),
     refreshPluginsBtn: app.$('refreshPluginsBtn'),
     pluginsPagination: app.$('pluginsPagination'),
@@ -1152,7 +1148,7 @@
 
     app.setText(app.el.overviewRunningValue, runningTotal);
     const busy = app.state.activeRequests > 0;
-    [app.el.refreshNowBtn, app.el.refreshWorkersBtn, app.el.emptyRefreshWorkersBtn, app.el.applyPluginUpdateBtn, app.el.refreshPluginsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
+    [app.el.refreshNowBtn, app.el.refreshWorkersBtn, app.el.emptyRefreshWorkersBtn, app.el.refreshPluginsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
       if (!button) return;
       button.disabled = busy;
       button.classList.toggle('is-busy', busy);

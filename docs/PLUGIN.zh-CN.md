@@ -168,7 +168,7 @@ systemd 部署保留文件系统只读保护和私有临时目录。命名 netwo
 
 资源事务、插件包安装和实例热升级提供宿主可控制范围内的原子提交与失败回滚。普通 handler 内的 netlink 修改、eBPF map 写入、socket 写入、L2/UDP 发送和跨插件动作不能形成跨内核与外部对端的全局事务；插件必须使用幂等 reconcile、明确的 ownership 和补偿清理。handler 返回错误时仍会提交它已登记的 timer 变更；超时或实例退出则丢弃该未完成事件的 timer journal。插件在 handler 中写入自己 `runtime_apply` 资源并要求立即应用时，对应的 `onResourceApply` 在当前 handler 返回后执行。一轮 reconcile 中插件写过的资源会记入可回滚日志，这一轮提交或回滚之前，其他写入方写这些资源会得到 `plugin resource migration is pending`。宿主自己发起的 reconcile（失败后的重试、数据面自愈）与经 API 执行的动作、资源写入和启停互斥：后者等这一轮结束再执行，执行期间宿主推迟自己的 reconcile。插件包安装、批量安装和观察期回滚也先等正在进行的 reconcile 结束，再开启自己的资源迁移事务。
 
-Veer 用 inotify 监视插件源目录，目录有变化时最迟约 2 秒后在独立后台任务中检查（无法监视时每 2 秒检查一次），重叠扫描会合并。文件身份、大小、mtime 和权限未变时复用内容 hash，每 30 秒重新计算完整内容指纹，因此保留大小和 mtime 的内容修改也会被发现。插件增删或 `plugin.json`、插件库、UI、eBPF object 变化只会设置 `update_available`，不会自动加载候选代码或重建数据面；显式开启 `plugins_remote_install_enabled` 后，WebUI 的“应用更新”或 `POST /api/plugins/reload` 会复制一份稳定候选快照，不使用扫描缓存，完成 manifest、库、UI 和 object 校验后再 reconcile。默认关闭远程安装时，请在本机更新文件并重启服务。校验或运行时切换失败会保留上一份已应用快照。
+Veer 用 inotify 监视插件源目录，目录有变化时最迟约 2 秒后在独立后台任务中检查（无法监视时每 2 秒检查一次），重叠扫描会合并。文件身份、大小、mtime 和权限未变时复用内容 hash，每 30 秒重新计算完整内容指纹，因此保留大小和 mtime 的内容修改也会被发现。插件增删或 `plugin.json`、插件库、UI、eBPF object 变化只会设置 `update_available`，不会自动加载候选代码或重建数据面；在主机上运行 `veer plugin reload [ID...]` 会复制一份稳定候选快照，不使用扫描缓存，完成 manifest、库、UI 和 object 校验后再 reconcile。重启服务也会加载。校验或运行时切换失败会保留上一份已应用快照。
 
 启动时同样先创建私有已应用快照；快照失败会保持外部控制面和数据面插件关闭，并在 catalog 中报告错误，绝不退回可变源目录直接执行。
 
@@ -1651,9 +1651,9 @@ veer plugin restore --archive ./plugin-state.tar.gz --database ./forward.db --pl
 
 `pack` 会执行 manifest、库摘要、注册、路径、文件类型、条目数和大小校验，并生成确定性 `tar.gz`。`sign` 使用 Ed25519 对带 Veer v2 domain 的 archive SHA256 签名，默认输出同名 `.veerpkg`；该单文件容器只包含不可变的 `package.tar.gz` 和 `signature.json`，可直接发布或上传，不再生成独立 `.sig`。安装端会限制容器成员、数量、压缩方式和大小，再校验 payload 摘要、签名及发布者密钥指纹；外置签名和旧 sidecar 请求头不再接受。`verify` 要求显式提供预期公钥，用于确认包内公钥就是操作者信任的那一把；签名有效本身不等于已建立长期信任。未签名的本地 `.tar.gz` 仍可预检，但受 `plugins_require_signed_packages` 策略约束。
 
-`plugins_remote_install_enabled=false` 是默认值。此时宿主拒绝远程包上传、应用、批量应用、回滚、卸载、仓库、发布者信任管理及代码 reload，WebUI 隐藏相应入口；已安装插件的页面、资源、动作、启停、日志和审计继续可用。请由本机管理员将插件部署到 `plugins_dir` 并重启服务。需要远程安装时，必须在本机配置中显式开启该项并重启，原有双令牌、签名和权限审核仍然有效；该模式禁止 `process.exec`，远程包也不能声明 `exec` 权限。两种模式互斥。
+插件只在主机上安装。经 TCP 时，宿主拒绝插件包上传、应用、批量应用、回滚、卸载、仓库、发布者信任管理及代码 reload，与配置无关，WebUI 也没有这些入口；已安装插件的页面、资源、动作、启停、日志、包历史和审计继续可用。主机上的 root 用 `veer plugin install 文件` 或 `veer plugin install --repository 仓库 插件` 安装，用 `veer plugin update` 升级，用 `veer plugin rollback` 和 `uninstall` 回滚和卸载；签名和权限审核照旧。由于只有主机上的 root 能安装插件代码，插件可以声明 `exec` 权限。旧版本的 `plugins_remote_install_enabled` 已退役。
 
-`plugins_require_signed_packages=true` 是默认包准入策略。此时 `approve_unsigned` 不能覆盖签名要求，但签名有效的首次发布者不需要预先进入 trust store：远程安装开启时 WebUI 会显示密钥指纹、权限和风险，管理员确认后即可只安装当前候选。需要调试本地未签名包时必须显式关闭该策略；未签名确认和权限扩张摘要仍分别生效。
+`plugins_require_signed_packages=true` 是默认包准入策略。此时 `approve_unsigned` 不能覆盖签名要求，但签名有效的首次发布者不需要预先进入 trust store：`veer plugin install` 会显示密钥、权限和风险，管理员确认后即可只安装当前候选。需要调试本地未签名包时必须显式关闭该策略；未签名确认和权限扩张摘要仍分别生效。
 
 本地受信任插件可在 `control.permissions` 中声明 `"exec"`，并在运行阶段调用：
 
@@ -1672,7 +1672,7 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 命令需要读插件文件区里的文件时（例如用核心自己的 `check` 检查引用了本地规则集的配置），请求加 `work_dir: true`（feature `control.exec.work_dir.v1`，SDK 契约 37）：宿主为这一次调用新建私有目录（0700，Linux 上位于托管进程的私有根目录下，Veer 中途被强杀时下次启动清理），把 `files: [{name, file}]` 复制进去（规则与 `process.start` 的 `files` 相同：`file` 为 `<area>/<name>`，`name` 一到两段，最多 32 个，0600，复制时校验 SHA-256），命令的当前目录改为它，argv 中的 `{work_dir}` 替换为它的路径，例如 sing-box `["check", "-c", "stdin", "-D", "{work_dir}"]`、Mihomo `["-t", "-d", "{work_dir}", "-f", "/dev/stdin"]`。命令结束（包括超时、取消和输出超限）后宿主删除整个目录，命令在里面新建的文件和符号链接一并删除，链接不跟随。复制在命令计时之前完成，但计入 handler 期限；复制失败时不运行命令并抛异常。没有 `work_dir` 时 argv 不能含 `{work_dir}`，也不能带 `files`；不带这两项的请求与之前完全相同。审计记录多一个 `files`（文件个数），不记录文件名。
 
-常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求本地 `exec` 权限及关闭远程安装。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；按文件扩展名判断格式的程序（如 Xray）改用 `{config.json}`，文件名为 `config.json`（feature `control.process.config_json.v1`，SDK 契约 23；同一请求只能用其中一种）；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
+常驻外部程序使用 Linux 上插件主实例的 `process.start({id, command, args, stdin, config, restart, max_restarts, stop_timeout_ms})`，对应 feature 为 `control.process.v1`，同样要求 `exec` 权限。config 最多 1 MiB，写入私有目录的 0600 文件，argv 中的 `{config}` 替换为文件路径；按文件扩展名判断格式的程序（如 Xray）改用 `{config.json}`，文件名为 `config.json`（feature `control.process.config_json.v1`，SDK 契约 23；同一请求只能用其中一种）；目录随最终退出清理；Veer 被强杀时遗留的私有目录按进程所有者区分，后续启动自动清理已退出所有者的目录，保留活跃目录和符号链接。持久配置另存加密 Secret（每条上限 2 MiB，计入数据库配额）。
 
 需要跨重启保留文件的程序（Mihomo 的 rule-providers、sing-box 的 rule_set 与 cache_file）在请求里加 `work_dir: true`（feature `control.process.work_dir.v1`，SDK 契约 30）：程序的当前目录改为持久工作目录 `<plugins_dir>.veer-state/processes/<plugin>/<id>/`，argv 中的 `{work_dir}` 替换为它的路径，例如 `["-d", "{work_dir}", "-f", "{config}"]`（Mihomo）或 `["run", "-c", "{config.json}", "-D", "{work_dir}"]`（sing-box）。目录权限 0700，按插件和进程 ID 隔离；进程重启、插件停用和升级、Veer 热重启和机器重启都保留它，只有清除数据的卸载才删除；备份不包含它，应只放可重建的缓存。配置文件仍写在私有临时目录，不进工作目录。每次启动和重启前宿主检查该插件所有工作目录合计不超过 1 GiB，超过时启动失败，重启失败的原因写进该进程的 stderr（`process.logs` 可读）；运行期间不限制写入。`process.clearWorkDir(id)` 删除这个目录并返回 `{id, bytes}`（删除前的字节数），进程运行、退避重启或等待认领时拒绝。没有 `work_dir` 时 argv 不能含 `{work_dir}`；不带该字段的请求与之前完全相同，热重启时照常认领。
 
@@ -1684,7 +1684,7 @@ if result["exit_code"] != 0 || result["timed_out"] == true || result["cancelled"
 
 热重启时运行中的进程交给新 Veer，不重启：旧进程为每个 keeper 启用一次性抽象 socket 和随机令牌，写入运行状态目录下的私有交接文件，把进程移到不带控制器的 `veer-handoff/` cgroup 叶子，并关闭委托 cgroup 根上的控制器，使 systemd 能把新主进程放进根 cgroup；做不到时改为停止这些进程。没有托管进程、只有用户态 worker 留下时也会关闭控制器，做不到则停止 worker。新 Veer 只接受同用户、持有令牌的连接，接管后恢复资源限额，保留 PID、启动时间、启动次数和日志尾部。新 Veer 中的插件用完全相同的规格调用 `start` 即认领该进程，不会重启；规格不同则停止旧进程后重新启动；2 分钟内未被认领的进程会被停止。keeper 等待接管最多 90 秒，超时自行停止程序。`process.restart` 在认领前不可用。服务私有 `/tmp` 在旧实例退出后会被删除，运行中的程序不再能在原私有目录创建文件，认领时新建的私有目录供之后的重启使用。
 
-需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求本地 `exec` 权限和关闭远程插件安装。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
+需要管理外部可执行文件时，Linux 上插件的主实例可使用 feature `control.process_binaries.v1`：`process.binaryInstall(request)` 后台下载，`binaryStatus(id)` 查询版本与进度，`binarySelect({id, version})` 切换默认版本，`binaryRemove({id, version})` 删除未使用版本。均要求 `exec` 权限。该下载属于受信任宿主执行能力，使用宿主网络，不经过插件的 `net_access`。
 
 安装请求提供 `id`、`executable`、`format`（`raw/gzip/tar.gz`；宿主声明 feature `control.process_binaries.zip.v1` 时还可用 `zip`），直接来源需提供 `version/url/sha256`；GitHub 发布来源提供 `release_url`（官方 API 的 latest 或 tags 路径）与 `asset`，摘要读取资产的 SHA256，缺失时需显式提供。`asset` 和 `archive_path` 支持 `{tag}` 与去掉 v 前缀的 `{version}`。tar.gz 与 zip 必须指定 `archive_path`，只读取该常规文件；不解压链接或其他目录。zip 只接受 stored / deflate 成员，不支持 zip64 和加密，按中央目录的大小与 CRC-32 校验。可用 `check_args` 执行最多 10 秒的版本检查，失败不切换默认版本。只接受 HTTPS，验证压缩包摘要、ELF 架构与文件大小，不运行 shell。
 
@@ -1715,13 +1715,13 @@ veer plugin repository status --directory ./private-repository
 
 私有仓库的 target 已由 TUF 元数据签名，因此 `repository add` 继续接收 `pack` 生成的原始 `.tar.gz`；`.veerpkg` 用于不经过 TUF 仓库的单文件签名分发。
 
-客户端为每个已安装插件提供独立仓库策略：仓库 ID、`stable/preview` channel、可选精确 SemVer pin 和 hold。pin 会同时约束直接安装和依赖求解；hold 会保留当前已安装版本，即使它只是其他插件的依赖也不能被替换。策略不会自动执行升级，WebUI 只生成经过完整依赖求解和权限复核的候选 stage。`plugins_enabled=true` 且 `plugins_remote_install_enabled=true` 时，宿主按 `plugins_repository_refresh_minutes`（默认 360 分钟）在独立后台循环刷新 TUF 元数据和撤销状态；任一开关关闭时不刷新，刷新永远不会下载或运行 target。
+客户端为每个已安装插件提供独立仓库策略：仓库 ID、`stable/preview` channel、可选精确 SemVer pin 和 hold。pin 会同时约束直接安装和依赖求解；hold 会保留当前已安装版本，即使它只是其他插件的依赖也不能被替换。策略不会自动执行升级，`veer plugin update ID` 只生成经过完整依赖求解和权限复核的候选 stage，确认后才应用。`plugins_enabled=true` 时，宿主按 `plugins_repository_refresh_minutes`（默认 360 分钟）在独立后台循环刷新 TUF 元数据和撤销状态；插件关闭时不刷新，刷新永远不会下载或运行 target。
 
 workspace 是 `0700` 私有发布目录，包含 Ed25519 私钥、不可变包缓存、版本状态和恢复 journal；只有其中的 `public/` 是静态 TUF 输出。不同用户运行的 nginx 无法穿透该私有父目录，生产部署应在持有 workspace 的发布进程完成 `publish` 后，把完整 `public/` 原子同步到独立 Web 根目录，不能放宽私钥目录权限或逐文件覆盖在线仓库。`add/revoke/publish/rotate-key/status` 使用跨进程独占锁；publish 和 key rotation 在进程中断后会按持久 journal 幂等恢复。
 
 同一插件、版本和 channel 的 archive digest 不可替换，撤销也不可取消。root 轮换由旧、新 root 双签；targets/snapshot/timestamp 轮换通过新 root 授权。客户端必须以 `public/metadata/root.json` 的原始 JSON 作为初始 trust root，并分别配置以 `/metadata/`、`/targets/` 结尾的 HTTPS URL。仓库撤销只阻止后续 stage/apply 并显示来源告警，不会自动卸载正在承担网络功能的插件。
 
-插件包安装、应用、回滚、卸载、信任密钥变更、Secret keyring 轮换、插件启停和代码热加载，和其他写操作一样只需要 API Key（`Authorization: Bearer <api_key>`）或已登录的网页会话，没有第二个令牌。远程安装默认关闭，只能在主机上设置 `plugins_remote_install_enabled` 开启。
+插件包安装、应用、回滚、卸载，仓库、信任密钥变更和代码热加载只能由主机上的 root 经本机 API socket 完成（`veer plugin install|update|rollback|uninstall|repos|reload`，其余用 `veer api`）；经 TCP 时这些路由带 API Key 也返回 `403`。Secret keyring 轮换和插件启停和其他写操作一样只需要 API Key（`Authorization: Bearer <api_key>`）或已登录的网页会话，没有第二个令牌。
 
 trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，该密钥签署的新包会在审核中显示高风险且不能从安装流程重新建立长期信任，但管理员仍可明确批准当前候选；添加新公钥时可设置 `replaces`，持久 rotation journal 会先确保新键存在，再把旧键写成 `revoked/replaced_by`，断电后启动恢复会幂等完成。
 
@@ -1733,7 +1733,7 @@ trust store 不物理删除发布者记录。撤销后状态变为 `revoked`，�
 
 批量应用会创建持久原子观察组。任一成员触发内部致命故障时，更新成员从受校验 history 恢复，新安装成员从 catalog 移除，所有目录、resource schema migration 和 runtime 只提交一次；中途失败会恢复完整候选组并按 1、2、4、8 分钟退避。组通过或恢复前不能单独替换、回滚或卸载成员，以保证恢复依据不会被覆盖。组成员和恢复状态可通过 `GET /api/plugin-packages/probation-groups` 查看。
 
-需要同时升级依赖者与被依赖者时，在 WebUI 一次选择最多 16 个包，或分别用 `POST /api/plugin-packages/stage?defer_relationships=true` 预检后提交 `/api/plugin-packages/apply-batch`。延迟关系校验不会跳过签名、权限、代码 surface 或宿主能力校验；最终版本图在目录切换前统一解析。批量 journal、候选和备份位于 `plugins.veer-state/batches`，整批只触发一次 runtime reconcile，失败或重启不会保留部分新版本。
+需要同时升级依赖者与被依赖者时，用 `veer plugin install --repository 仓库 插件` 从仓库安装（依赖一并带上，最多 16 个包），或分别用 `POST /api/plugin-packages/stage?defer_relationships=true` 预检后提交 `/api/plugin-packages/apply-batch`。延迟关系校验不会跳过签名、权限、代码 surface 或宿主能力校验；最终版本图在目录切换前统一解析。批量 journal、候选和备份位于 `plugins.veer-state/batches`，整批只触发一次 runtime reconcile，失败或重启不会保留部分新版本。
 
 ## 验收边界
 

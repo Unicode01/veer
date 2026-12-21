@@ -99,7 +99,7 @@ TC 适配器要求显式动态接口绑定，只在已应用出口的自有隧�
 下游 → Veer TC 分流/NAT → veervpnN ↔ veervpnpN → TC ↔ vtun<标识> ↔ 代理核心 → 原有上游
 ```
 
-按下方安装步骤安装插件和 `wan_core`，保持远程插件安装关闭。在 VPN 页面的“核心管理”中选择 Mihomo 或 sing-box，点击“安装 / 更新”；版本留空时获取官方最新稳定版，也可指定发布版本。后台下载显示进度，不占用插件控制 VM；从 GitHub 官方 release 元数据读取资产 SHA256，校验压缩包、ELF 架构及版本命令后才原子切换默认版本。旧发布缺少摘要时需在“指定校验值”中填写核实过的 SHA256。amd64 使用兼容指令集构建，ARM 使用保守构建，缺少对应架构资产时明确失败。
+按下方安装步骤在主机上安装插件和 `wan_core`。在 VPN 页面的“核心管理”中选择 Mihomo 或 sing-box，点击“安装 / 更新”；版本留空时获取官方最新稳定版，也可指定发布版本。后台下载显示进度，不占用插件控制 VM；从 GitHub 官方 release 元数据读取资产 SHA256，校验压缩包、ELF 架构及版本命令后才原子切换默认版本。旧发布缺少摘要时需在“指定校验值”中填写核实过的 SHA256。amd64 使用兼容指令集构建，ARM 使用保守构建，缺少对应架构资产时明确失败。
 
 核心统一持久保存到 `<plugins_dir>.veer-state/cores/vpn_core/<driver>/<os>-<arch>/<version>/`，与插件代码包和临时运行配置分开。每种核心最多保留 4 个版本，每插件核心文件合计上限 1 GiB；压缩包和解压出的可执行文件各最多 256 MiB。安装失败保留原默认版本并清理临时文件；Veer 崩溃遗留的下载目录在后续启动核心管理时按进程所有者清理。备份包含已安装核心及默认版本，不包含下载临时目录。
 
@@ -266,7 +266,7 @@ sudo env "PATH=$PATH" sh scripts/verify-vpn-cores.sh
 
 1. Linux 内核需支持 WireGuard，安装 `wireguard-tools iproute2 ethtool`，确认 `/usr/bin/wg`、`/usr/sbin/ip` 可用。主机原有路由和防火墙需允许对端 UDP。
 2. 在 Linux 源码目录运行 `sh plugins/vpn_core/build.sh`，生成基础、helper 与 direct 三份适配对象。将整个插件目录复制到实际 `plugins_dir`，同时安装 `wan_core >=1.5.6 <2.0.0`。
-3. 开启 `plugins_enabled=true` 和 `plugins_dataplane_enabled=true`；保持默认 `plugins_remote_install_enabled=false` 以允许插件 exec。插件需要 Veer 的网络管理权限，不执行 shell 或用户提供的脚本。
+3. 开启 `plugins_enabled=true` 和 `plugins_dataplane_enabled=true`。插件需要 Veer 的网络管理权限，不执行 shell 或用户提供的脚本。
 4. 打开 VPN 页面，保存私钥，再保存并应用 profile。空插件和仅保存的草稿不更改网络。
 5. 在 LAN 配置中选择此 WAN，或在出向 NAT 中设置出口接口和源 IPv4。出口边界不做 ARP，核心自动按 `prepared_l2` 用边界自己的 MAC 发送，出向 NAT 页面无需（也无法）另设重定向模式。不要填写内核 `vwg*` 接口作为核心 NAT 出口。
 

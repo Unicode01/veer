@@ -1,8 +1,10 @@
 //! Port of internal/app/plugin_repository_refresh.go: the background
 //! refresh of every repository, `plugins_repository_refresh_minutes`
 //! apart (the first one 30 s after start, or sooner with a shorter
-//! interval), only while plugins and remote installation are enabled.
-//! Refreshing never downloads targets.
+//! interval), while plugins are enabled (Go: and remote installation; the
+//! repositories are added on the host now, `veer plugin repos add`).
+//! Refreshing never downloads targets: it brings revocations and the
+//! updates `veer plugin updates` lists.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +29,7 @@ impl ProcessManager {
             }
         }
         let _done = Done(self.clone());
-        if !self.cfg.as_deref().is_some_and(|cfg| cfg.plugin_remote_install_enabled()) {
+        if !self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled()) {
             return;
         }
         let mut interval = Duration::from_secs(360 * 60);
@@ -53,7 +55,7 @@ impl ProcessManager {
     /// repository refreshed; failures logged.
     pub fn refresh_plugin_repositories(&self) {
         let Some(cfg) = self.cfg.clone() else { return };
-        if !cfg.plugins_enabled() || !cfg.plugin_remote_install_enabled() {
+        if !cfg.plugins_enabled() {
             return;
         }
         let _guard = self.plugin_package_mu.lock();

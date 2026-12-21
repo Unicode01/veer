@@ -49,7 +49,7 @@ API Key 来自 `config.json`：
 - 程序会拒绝使用示例占位值 `change-me-to-a-secure-api-key` 和 `change-me-to-a-secure-token`
 - `api_key` 不能包含空白或控制字符
 - 以前版本的配置把它叫 `web_token` / `web_token_sha256`：照常读取（同一个密钥，客户端不用改），两个名字填了不同的密钥会被拒绝。留下的 `plugin_admin_token` / `plugin_admin_token_sha256` 不再起作用；`veer token hash`、`veer token reset` 和下次部署会把密钥写成现在的名字，并删掉它们
-- `plugins_remote_install_enabled` 默认 `false`，只能通过本机配置修改并重启生效。关闭时拒绝远程包安装、应用、回滚、卸载、仓库、信任管理和代码 reload；插件页面、资源、动作、启停及诊断访问保留。开启后仍需签名审核，同时禁止插件 `process.exec`，拒绝声明 `exec` 权限的远程包。
+- 插件只在主机上安装。经 TCP 时，插件包的安装、应用、回滚、卸载，仓库、受信任发布者和代码 reload 一律返回 `403`，与配置无关，带 API Key 也一样；插件页面、资源、动作、启停、包历史和诊断照常可用。主机上的 root 通过本机 socket 使用 `veer plugin install` 等下列命令。旧版本的 `plugins_remote_install_enabled` 已退役：它不再开放任何东西，设置着时 `veer config check` 会给出警告。
 - 部署脚本在新建远程监听、首次从回环监听改为远程监听，或在远程监听下显式轮换密钥时，要求 API Key 至少 24 个字符
 - 升级已有远程部署时，较短的旧密钥会为兼容继续生效并产生安全告警，不会仅因升级被强制替换
 - `config.json` 可以只保存密钥的 SHA-256：用 `api_key_sha256`（64 位十六进制）代替 `api_key`，二者只能用其一。客户端照样发送密钥本身，服务端对收到的密钥算 SHA-256 再比较；存的哈希值本身不能当密钥用。`deploy.sh` 新安装就这样写，已有安装保持原样
@@ -79,7 +79,7 @@ X-Veer-CSRF: <登录时下发的 csrf，用会话 Cookie 写入时需要>
 - `200 OK`: 成功
 - `400 Bad Request`: 参数错误或请求体非法
 - `401 Unauthorized`: Token 错误或缺失，或会话已失效（响应头 `X-Veer-Auth-Reason` 说明原因）
-- `403 Forbidden`: 主机策略不允许该操作（例如远程插件安装关闭）；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
+- `403 Forbidden`: 主机策略不允许该操作（例如经网络安装插件）；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
 - `404 Not Found`: 资源不存在
 - `405 Method Not Allowed`: 请求方法不支持
 - `423 Locked`: 只读模式下的写操作（`code` 为 `read_only`），见[只读模式](#只读模式)
@@ -244,7 +244,7 @@ veer readonly                 # 查看状态
 
 ## 本机 API socket 与命令行
 
-daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式和 `plugins_remote_install_enabled` 限制。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
+daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式限制，也是安装插件的唯一途径：经 TCP 时插件包、仓库、受信任发布者和 `/api/plugins/reload` 的路由一律返回 `403`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
 
 `veer` 命令通过它调用 API（需要 root；`--install-dir`、`--socket` 可指定位置，`--json` 输出原始 JSON）：
 
@@ -258,12 +258,17 @@ veer network repair                              # network status / reload / per
 veer plugin list                                 # show、enable、disable、logs
 veer plugin action wan_core refresh --data '{}'
 veer plugin records wan_core profiles            # record-set、record-delete
+veer plugin install vpn_core-0.23.0.veerpkg      # 列出插件包信息后询问；--yes 不再询问
+veer plugin updates                              # update ID、history ID、rollback ID HISTORY_ID、uninstall ID
+veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
 veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
 
 `--set 字段=值` 对文本字段按原样取值，其他字段按 JSON 解析（`true`、`false`、数字）；`veer <命令> help` 列出每类对象的字段。错误信息和状态码来自服务端，与 API 一致。
+
+插件只能在这里安装、升级、回滚和卸载。`veer plugin install` 先暂存插件包，列出签名、权限（新增的会标出）和依赖，回答 `y`（或带 `--yes`）后应用；`--remember-publisher` 让首次见到的发布者在以后的升级中受信任。`veer plugin reload [ID...]` 应用插件源目录里的改动。受信任发布者和仓库策略没有专门命令：`veer api GET /api/plugin-trust`、`veer api PUT /api/plugin-repository-policies --data '{...}'`。
 
 ## 接口总览
 
@@ -351,7 +356,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugin-event-dead-letters/retry`
 - `POST /api/plugin-event-dead-letters/discard`
 
-[裁剪掉插件宿主](EDITIONS.zh-CN.md)的 veer 不能安装插件：`/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`，只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
+[裁剪掉插件宿主](EDITIONS.zh-CN.md)的 veer 不能安装插件：在本机 socket 上 `/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`（经 TCP 与所有构建一样返回 `403`），只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
 
 [裁剪掉站点](EDITIONS.zh-CN.md)的 veer 对所有 `/api/sites…` 请求返回 `501`，正文是 `{"error":"this build of veer has no sites: …"}`；凭据不对仍然是 `401`。
 
@@ -622,7 +627,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 插件控制面数据接口：
 
-- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
+- `POST /api/plugins/reload`（只在本机 socket 上，即 `veer plugin reload [ID...]`）：手动应用插件源目录的当前候选版本。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
 - `GET /api/plugins/<id>/state`：读取外部插件的持久启用状态和当前 catalog 中的插件视图。内置 `veer_core` 不支持该接口
 - `POST|PUT /api/plugins/<id>/state`：设置外部插件启用状态，两个方法语义相同。请求体为 `{"enabled":true}` 或 `{"enabled":false}`。禁用会热卸载该插件 runtime surface，停止插件实例和 timer，移除 TC pipeline hook，并停止该插件贡献的 `forward_rule_plans`、`egress_nat_plans`、`dhcpv4_plans` 和 `ipv6_assignment_plans` synthetic runtime；插件自身资源记录会保留，重新启用后继续使用
 - `GET|HEAD /api/plugins/<id>/assets/<path>`：读取已启用插件注册的静态资源；两个方法都只要求普通 Bearer Token
@@ -645,7 +650,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 插件包和运维接口：
 
-- `GET /api/plugin-admin/status`：返回 `exec_enabled` 和 `remote_install_enabled`，即主机的插件策略。以前版本的 `configured`、`authorized` 随插件管理员令牌一起去掉了
+- `GET /api/plugin-admin/status`：返回 `exec_enabled`（恒为 `true`）和 `remote_install_enabled`（恒为 `false`）：插件只在主机上安装。以前版本的 `configured`、`authorized` 随插件管理员令牌一起去掉了
 - 以下固定运维路由只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
 - 其余路由读写混合：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state`；读和写都用同一个 API Key 或会话
 - 包 history/provenance/probation、仓库 catalog/updates、audit、dead-letter 列表和插件 logs 也只要求普通 Bearer Token
@@ -671,8 +676,8 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugin-repositories/plan`：用 `{"repository_id":"...","plugin_id":"...","version":"optional"}` 回溯求解完整必需依赖闭包并创建最多 16 个 stage。满足全部约束的已安装版本会列入 `reused`；最终仍需把返回 stages 的权限摘要交给 `/api/plugin-packages/apply-batch` 原子应用
 - `GET /api/plugin-repository-policies`：列出每插件仓库策略；`PUT` 用 `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}` 创建或替换，`DELETE` 用 `{"plugin_id":"..."}` 清除。pin 和 hold 同时约束根插件与依赖求解。有策略引用时对应仓库不能删除
 - `GET /api/plugin-repositories/updates`：基于已验证的缓存 catalog 返回已安装插件的 `current_version/available_version/status/policy/provenance` 和 `execution_tier`。`status` 包括 `current/update_available/held/pinned/revoked/unavailable/metadata_unavailable`；该接口不联网、不下载且不自动应用
-- `plugins_enabled=true` 且 `plugins_remote_install_enabled=true` 时宿主每 `plugins_repository_refresh_minutes` 分钟在独立后台循环刷新所有 TUF 仓库，默认 360、范围 15 至 10080。刷新只更新 metadata/catalog/撤销状态，不创建 stage；任一开关关闭时不刷新
-- 包管理全局数量和磁盘配额由 `plugins_max_installed`、`plugins_max_staged`、`plugins_storage_limit_mb` 控制。超限前会清理最旧且未被 probation 引用的历史；仍不足时写接口返回冲突/参数错误，不影响运行中的插件
+- `plugins_enabled=true` 时宿主每 `plugins_repository_refresh_minutes` 分钟在独立后台循环刷新所有 TUF 仓库，默认 360、范围 15 至 10080。刷新只更新 metadata/catalog/撤销状态，不创建 stage；插件关闭时不刷新
+- 包管理全局数量和磁盘配额由主机配置中的 `plugins_max_installed`、`plugins_max_staged`、`plugins_storage_limit_mb` 控制。超限前会清理最旧且未被 probation 引用的历史；仍不足时写接口返回冲突/参数错误，不影响运行中的插件
 
 资源和动作都必须先由插件注册。资源数据以 canonical JSON 存储在 SQLite，`max_record_bytes` 按 canonical 后的存储大小计算，`secret_fields` 会在 API 返回时脱敏，并在 HTTP update 时支持“保留脱敏旧值”的表单语义；`runtime_update=manual` 只标记 pending，`plugin_reconcile` 触发插件运行时重算，`runtime_apply` 调用宿主数据面实现的运行时更新接口。动作还可声明 `runtime_query`，用于不落 action runtime status 的瞬时结果，返回 JSON 上限为 64 KiB；它不会额外限制插件原有权限，插件仍应自行保证查询动作无副作用。运行时更新失败会写入 `runtime_status.status=error` 和 `last_error`，不会让插件 UI 直接拿到 Web Token。资源写接口会先提交 SQLite；如果随后的运行时应用失败，响应会使用 `5xx` 并返回已落库记录、`error`、`runtime_error` 和 `runtime_status`，调用方应按“配置已保存但运行时未生效”处理，避免盲目重试创建导致 key 冲突。动作执行失败同样返回 `5xx`、`error`、`runtime_error` 和 `runtime_status`，用于插件 UI 展示具体失败状态。
 
@@ -1203,10 +1208,10 @@ perf report
 - `plugins_enabled = false` 是默认值，只关闭外部插件扫描和运行，不隐藏内置 `veer_core`；必须手动设为 `true` 才会启动外部插件控制面
 - `plugins_dataplane_enabled = false` 是默认值；同时将 `plugins_enabled` 和该项设为 `true` 后，才允许外部 TC/XDP 插件进入接口 pipeline，或由宿主加载 Netfilter 原生 Hook link
 - `plugins_min_sandbox_level = "full"` 是默认值；插件托管进程（`process.start`）无法建立 cgroup 资源限制时拒绝启动。旧内核调试可显式降低该值
-- `plugins_require_signed_packages = true` 是默认值；包管理器不会接受 `approve_unsigned` 覆盖，但任何携带自包含公钥且签名有效的 v2 包都可在审核发布者状态后应用，不要求预先写入 trust store；受校验历史和 TUF target 同样可应用
-- `plugins_remote_install_enabled = false` 是默认值；WebUI 隐藏添加插件、代码更新、回滚、卸载、仓库和发布者管理入口。`runtime.remote_install_enabled`、`runtime.exec_enabled` 以及 `GET /api/plugin-admin/status` 中的同名字段用于发现当前策略。远程安装开启时 `exec_enabled=false`；不提供切换模式的 WebUI 或插件 API
+- `plugins_require_signed_packages = true` 是默认值（在主机配置里）；包管理器不会接受 `approve_unsigned` 覆盖，但任何携带自包含公钥且签名有效的 v2 包都可在审核发布者状态后应用，不要求预先写入 trust store；受校验历史和 TUF target 同样可应用
+- 插件只能由主机上的 root 安装、升级、回滚和卸载（`veer plugin`，经本机 socket）；WebUI 没有这些入口，也没有仓库和发布者管理。`runtime.remote_install_enabled` 恒为 `false`，`runtime.exec_enabled` 恒为 `true`，与 `GET /api/plugin-admin/status` 的同名字段一致：声明 `exec` 的插件可以运行程序。旧版本的 `plugins_remote_install_enabled` 已退役，不再起任何作用
 - 外部插件可通过 `POST|PUT /api/plugins/<id>/state` 热启用/禁用；禁用状态会持久化，重启后仍生效。禁用不会删除插件资源记录，但会停止插件实例、timer、UI/assets/API surface、TC/XDP/Netfilter Hook，以及插件生成的 synthetic forward、Egress NAT、DHCPv4 和 IPv6 assignment plan
-- 插件源目录有变化时最迟约 2 秒扫描一次（无法监视目录时每 2 秒扫描），变化只标记待更新；远程安装开启时可通过 `POST /api/plugins/reload` 校验并应用候选快照。关闭时请在本机部署并重启服务加载更新。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
+- 插件源目录有变化时最迟约 2 秒扫描一次（无法监视目录时每 2 秒扫描），变化只标记待更新；在主机上运行 `veer plugin reload [ID...]` 校验并应用候选快照（重启服务也会加载）。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
 - 通过 `ebpf.loadObject()` 注册对象的外部插件会校验对象存在性、路径边界、可选 sha256、program section/type 和 hook 引用；校验失败时该插件返回 `status=error`
 - 插件静态资源路径为 `/api/plugins/<id>/assets/`，同样需要 Bearer Token
 - `runtime.external_dataplane_attach=false` 表示外部插件不会被加载进数据面；`true` 表示允许可信 TC/XDP/Netfilter object 按各自 placement 契约加载。TC ABI v2 对象必须声明共享 `tc_prog_chain_v4`，Netfilter object 则直接挂原生 `bpf_link`，不使用 TC prog-array。不会自动挂载未声明的接口、Hook 或 namespace，生产环境应只对可信对象启用

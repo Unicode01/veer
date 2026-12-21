@@ -299,17 +299,6 @@ impl Config {
         self.plugins_require_signed.as_deref().copied().unwrap_or(true)
     }
 
-    /// This policy is read from the local configuration at startup. Remote
-    /// package management and arbitrary host execution must never be
-    /// enabled together.
-    pub fn plugin_remote_install_enabled(&self) -> bool {
-        edition::PLUGIN_HOST && self.plugins_remote_install_enabled
-    }
-
-    pub fn plugin_exec_enabled(&self) -> bool {
-        !self.plugin_remote_install_enabled()
-    }
-
     /// The SHA-256 of the API key, from api_key_sha256 or api_key (after
     /// load_config_data; before it, from their former names too).
     pub fn api_key_digest(&self) -> Option<TokenDigest> {

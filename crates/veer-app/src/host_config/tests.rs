@@ -102,7 +102,18 @@ fn values_are_checked_before_anything_is_written() {
     assert_eq!(refused(plan(&m, &[("web_auth_realms", words(&["pam"]))])).1, "invalid_value");
     assert_eq!(refused(plan(&m, &[("web_trusted_proxies", words(&["10.0.0.0/33"]))])).1, "invalid_value");
     assert_eq!(refused(plan(&m, &[("tags", words(&["two words"]))])).1, "invalid_value");
-    assert_eq!(refused(plan(&m, &[("plugins_min_sandbox_level", GoValue::from("most"))])).1, "invalid_value");
+    // The network does not change how plugins are installed or sandboxed.
+    for key in [
+        "plugins_min_sandbox_level",
+        "plugins_require_signed_packages",
+        "plugins_remote_install_enabled",
+        "plugins_max_installed",
+        "plugins_max_staged",
+        "plugins_storage_limit_mb",
+        "plugins_repository_refresh_minutes",
+    ] {
+        assert_eq!(refused(plan(&m, &[(key, GoValue::Bool(false))])), (400, "unknown_field", key.into()), "{key}");
+    }
     assert_eq!(refused(plan(&m, &[("device_table", GoValue::from("yes"))])).1, "invalid_value");
     // Automatic is 0; other values keep to the range.
     assert_eq!(plan(&m, &[("kernel_flows_map_limit", GoValue::Int(0))]).unwrap().1.kernel_flows_map_limit, 0);

@@ -364,18 +364,6 @@ th.sortable.tag-filtered {
     animation: spin 0.7s linear infinite;
 }
 
-.plugin-update-btn {
-    border-color: var(--primary);
-    background: var(--primary-soft);
-    color: var(--primary);
-}
-
-.plugin-update-btn:hover,
-.plugin-update-btn:focus {
-    background: var(--primary);
-    color: var(--on-accent);
-}
-
 .mini-btn-danger {
     border-color: var(--danger-border);
     background: var(--danger-bg);

@@ -121,9 +121,6 @@ function createHarness() {
     pluginUITitle: makeNode('h3'),
     pluginUIMeta: makeNode('p'),
     pluginUIFrame: makeNode('iframe'),
-    pluginUpdateSelectionBar: makeNode('div'),
-    pluginUpdateSelectionMeta: makeNode('span'),
-    applyPluginUpdateBtn: makeNode('button'),
     pluginsPagination: makeNode('div')
   };
   const translations = {
@@ -203,18 +200,7 @@ function createHarness() {
     'plugins.catalog.fingerprint': 'Fingerprint',
     'plugins.catalog.appliedFingerprint': 'Applied',
     'plugins.catalog.detectedFingerprint': 'Pending',
-    'plugins.update.apply': 'Apply Update',
-    'plugins.update.applySelected': 'Apply Updates ({{count}})',
-    'plugins.update.applying': 'Applying',
-    'plugins.update.applied': 'Plugin update applied',
-    'plugins.update.appliedSelected': 'Applied {{count}} plugin updates',
-    'plugins.update.failed': 'Plugin update failed: {{message}}',
-    'plugins.update.detail': 'Applied {{applied}}; pending {{detected}}',
-    'plugins.update.selected': '{{count}} selected',
-    'plugins.update.selectModified': 'Update',
-    'plugins.update.selectAdded': 'Add',
-    'plugins.update.selectRemoved': 'Remove',
-    'plugins.update.rowDetail': 'Current {{applied}}; pending {{detected}}',
+    'plugins.update.rowDetail': 'Current {{applied}}, on disk {{detected}}: apply it on the host with veer plugin reload {{id}}',
     'plugins.runtime.attachable': 'Attachable',
     'plugins.runtime.attached': 'Attached',
     'plugins.runtime.attachments': 'Attachments',
@@ -665,12 +651,14 @@ test('renderPluginsTable renders builtin and external plugin details', () => {
   assert.deepEqual(app.lastTableVisibility, { tableId: 'pluginsTable', visible: true });
 });
 
+// A change on disk is applied on the host (veer plugin reload): the panel
+// shows it and offers nothing to apply it with.
 test('plugin catalog exposes a pending update without applying it', () => {
   const app = createHarness();
   app.state.plugins.catalog = {
     external_plugins_enabled: true,
     directory: 'plugins',
-    runtime: { remote_install_enabled: true },
+    runtime: { remote_install_enabled: false },
     hot_reload: {
       enabled: true,
       update_available: true,
@@ -693,37 +681,22 @@ test('plugin catalog exposes a pending update without applying it', () => {
 
   app.renderPluginsTable();
 
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  const checkboxes = findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox'));
-  assert.equal(checkboxes.length, 1);
-  assert.equal(checkboxes[0].dataset.pluginId, 'packet_observer');
-  const updateChoices = findNodes(app.el.pluginsBody, (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice'));
-  assert.equal(updateChoices.length, 1);
-  assert.equal(String(updateChoices[0].className).includes('is-selected'), false);
-  assert.equal(findNodes(updateChoices[0], (node) => String(node.className || '').split(/\s+/).includes('plugin-update-check')).length, 1);
-  assert.equal(findNodes(updateChoices[0], (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice-label')).length, 1);
-  app.togglePluginUpdateSelection('packet_observer', true);
-  const selectedChoices = findNodes(app.el.pluginsBody, (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice'));
-  assert.equal(selectedChoices.length, 1);
-  assert.equal(String(selectedChoices[0].className).includes('is-selected'), true);
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, false);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, false);
-  assert.equal(app.el.applyPluginUpdateBtn.disabled, false);
-  assert.equal(app.el.applyPluginUpdateBtn.textContent, 'Apply Updates (1)');
-  assert.equal(app.el.applyPluginUpdateBtn.title, 'packet_observer');
-  assert.equal(app.el.pluginUpdateSelectionMeta.textContent, '1 selected');
+  assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update')).length, 0);
+  assert.equal(app.applyPluginUpdate, undefined);
+  const version = findNodes(app.el.pluginsBody, (node) => node.textContent === '1.0.0 -> 1.1.0');
+  assert.equal(version.length, 1);
+  assert.equal(version[0].title, 'Current 1.0.0, on disk 1.1.0: apply it on the host with veer plugin reload packet_observer');
   assert.match(collectText(app.el.pluginsCatalogMeta), /Update monitor Update available/);
   assert.match(collectText(app.el.pluginsCatalogMeta), /Applied aaaaaaaaaaaa/);
   assert.match(collectText(app.el.pluginsCatalogMeta), /Pending bbbbbbbbbbbb/);
 });
 
-test('plugin catalog renders a pending addition as a selectable table row', () => {
+test('plugin catalog renders a pending addition as a table row', () => {
   const app = createHarness();
   app.state.plugins.catalog = {
     external_plugins_enabled: true,
     directory: 'plugins',
-    runtime: { remote_install_enabled: true },
+    runtime: { remote_install_enabled: false },
     hot_reload: {
       enabled: true,
       update_available: true,
@@ -742,11 +715,7 @@ test('plugin catalog renders a pending addition as a selectable table row', () =
 
   assert.match(collectText(app.el.pluginsBody), /new_plugin/);
   assert.match(collectText(app.el.pluginsBody), /Pending add/);
-  assert.match(collectText(app.el.pluginsBody), /Add/);
-  const checkboxes = findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox'));
-  assert.equal(checkboxes.length, 1);
-  assert.equal(checkboxes[0].dataset.pluginId, 'new_plugin');
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
+  assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox')).length, 0);
 });
 
 test('plugin page panel creates its refresh control without row state dependencies', () => {
@@ -806,42 +775,6 @@ test('plugin page ignores a duplicate load while its first request is pending', 
   completeFetch();
   await first;
   assert.equal(panel.dataset.loaded, '1');
-});
-
-test('applyPluginUpdate posts the pending catalog and reports completion', async () => {
-  const app = createHarness();
-  const calls = [];
-  app.state.plugins.catalog = {
-    external_plugins_enabled: true,
-    directory: 'plugins',
-    runtime: { remote_install_enabled: true },
-    hot_reload: {
-      enabled: true,
-      update_available: true,
-      updates: [{ plugin_id: 'packet_observer', change: 'modified', applied_version: '1.0.0', detected_version: '1.1.0' }]
-    }
-  };
-  app.state.plugins.data = [{ id: 'packet_observer', name: 'Packet Observer', version: '1.0.0', status: 'active' }];
-  app.apiCall = async (method, path, body) => {
-    calls.push({ method, path, body });
-    return {
-      external_plugins_enabled: true,
-      directory: 'plugins',
-      runtime: { remote_install_enabled: true },
-      hot_reload: { enabled: true, update_available: false, last_reload_result: 'success' },
-      plugins: []
-    };
-  };
-
-  app.renderPluginsTable();
-  app.togglePluginUpdateSelection('packet_observer', true);
-  await app.applyPluginUpdate();
-
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ method: 'POST', path: '/api/plugins/reload', body: { plugin_ids: ['packet_observer'] } }]);
-  assert.equal(app.state.plugins.applyingUpdate, false);
-  assert.equal(app.state.plugins.catalog.hot_reload.update_available, false);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  assert.deepEqual(app.__notifications, [{ type: 'success', message: 'Applied 1 plugin updates' }]);
 });
 
 test('togglePluginEnabled updates persisted plugin state and refreshes catalog', async () => {
@@ -2046,9 +1979,7 @@ test('local plugin mode hides reload selection and keeps plugin controls', async
   app.renderPluginsTable();
   assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox')).length, 0);
   assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('btn-toggle-plugin')).length, 1);
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  await app.applyPluginUpdate();
+  assert.equal(app.applyPluginUpdate, undefined);
   assert.deepEqual(calls, []);
 });
 

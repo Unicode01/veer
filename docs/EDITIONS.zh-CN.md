@@ -28,7 +28,7 @@ scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态�
 | feature | 默认 | 去掉以后 |
 |---|---|---|
 | `webui` | 开 | 不含面板文件，`/` 返回 404。管理 API、登录、HTTPS 和 `veer` 命令照常。编入的插件也不带页面 |
-| `plugin-host` | 开 | 不能安装、更新、加载外部插件：不读 `plugins_dir`，没有插件 worker 程序，安装类接口返回 501，`veer plugin` 只剩管理命令（`list`、`enable`、`action` 等） |
+| `plugin-host` | 开 | 不能安装、更新、加载外部插件：不读 `plugins_dir`，没有插件 worker 程序，安装类接口在本机 socket 上返回 501（经 TCP 与所有构建一样返回 403），`veer plugin` 只剩管理命令（`list`、`enable`、`action` 等） |
 | `userspace-forward` | 开 | 没有用户态转发进程，规则和端口范围只由内核转发，见[只由内核转发](#只由内核转发) |
 | `sites` | 开 | 没有站点的 HTTP、TLS、QUIC 代理，见[没有站点](#没有站点) |
 | `store-sqlite` | 开 | 不含 SQLite。必须改用 `store-fs` |

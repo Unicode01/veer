@@ -2,7 +2,7 @@
   'use strict';
 
   // The Settings page, one sub-tab at a time: config.json (General & access,
-  // Dataplane & kernel, Plugins & sandbox), the panel's certificate, full
+  // Dataplane & kernel, Plugins), the panel's certificate, full
   // backups and restores, and the version with its maintenance commands.
   // Diagnostics only looks; what changes the installation itself is here.
   // Settings are drafted on the page and saved together; those that need a
@@ -807,8 +807,8 @@
       { id: 'experimental', fold: 'experimental', grid: true, prefix: 'experimental_features.' }
     ],
     plugins: [
-      { id: 'pluginsMain', keys: ['plugins_enabled', 'plugins_dataplane_enabled', 'plugins_min_sandbox_level', 'plugins_require_signed_packages', 'plugins_remote_install_enabled'] },
-      { id: 'pluginsMore', fold: 'advanced', grid: true, keys: ['plugins_max_installed', 'plugins_max_staged', 'plugins_storage_limit_mb', 'plugins_repository_refresh_minutes'] },
+      // Installing plugins and its policies stay on the host (veer plugin).
+      { id: 'pluginsMain', keys: ['plugins_enabled', 'plugins_dataplane_enabled'] },
       { id: 'limits', fold: 'limits', grid: true, prefix: 'plugins_resource_limits.', parts: {
         counts: ['objects_per_plugin', 'capabilities_per_plugin', 'programs_per_plugin', 'maps_per_plugin', 'hooks_per_plugin', 'resources_per_plugin', 'actions_per_plugin', 'services_per_plugin', 'virtual_interfaces_per_plugin'],
         instructions: ['instructions_per_program', 'instructions_per_plugin'],
@@ -820,7 +820,6 @@
   };
   const BINDS = [['127.0.0.1', 'local'], ['0.0.0.0', 'ipv4'], ['::', 'all']];
   const ENGINE_ORDERS = ['tc', 'xdp,tc', 'tc,xdp', 'xdp'];
-  const SANDBOX_LEVELS = ['none', 'minimal', 'partial', 'full'];
   const PANEL_KEYS = ['web_bind', 'web_port', 'web_tls'];
 
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -1094,11 +1093,6 @@
     const out = [];
     if (next('plugins_enabled') === false) out.push(t('risk.pluginsOff'));
     if (next('plugins_dataplane_enabled') === false) out.push(t('risk.pluginDataplaneOff'));
-    if (next('plugins_remote_install_enabled') === true) out.push(t('risk.remoteInstall'));
-    if (next('plugins_require_signed_packages') === false) out.push(t('risk.unsigned'));
-    const level = next('plugins_min_sandbox_level');
-    const before = fieldOf('plugins_min_sandbox_level');
-    if (level && before && SANDBOX_LEVELS.indexOf(level) < SANDBOX_LEVELS.indexOf(before.value)) out.push(t('risk.sandbox'));
     if ((own(changes, 'web_bind') || own(changes, 'web_tls')) && !['127.0.0.1', '::1'].includes(current('web_bind')) && current('web_tls') === false) out.push(t('risk.plainHttp'));
     return out;
   }

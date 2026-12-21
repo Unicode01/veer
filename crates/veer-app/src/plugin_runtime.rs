@@ -325,8 +325,9 @@ pub fn plugin_runtime_capabilities(cfg: Option<&Config>) -> PluginRuntimeCapabil
         protected_assets: true,
         minimum_sandbox_level: cfg.map(|cfg| cfg.plugin_minimum_sandbox_level()).unwrap_or_else(|| PLUGIN_SANDBOX_LEVEL_FULL.to_string()),
         require_signed_packages: cfg.map(|cfg| cfg.plugins_require_signed_packages()).unwrap_or(true),
-        remote_install_enabled: cfg.is_some_and(|cfg| cfg.plugin_remote_install_enabled()),
-        exec_enabled: cfg.is_some_and(|cfg| cfg.plugin_exec_enabled()),
+        // Kept for clients: nothing installs plugins over the network.
+        remote_install_enabled: false,
+        exec_enabled: cfg.is_some(),
         stability_levels: strings(&[PLUGIN_STABILITY_LAB, PLUGIN_STABILITY_PREVIEW, PLUGIN_STABILITY_STABLE, PLUGIN_STABILITY_DEPRECATED]),
         external_dataplane_attach,
         external_dataplane_engines: strings(&[KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP, PLUGIN_ENGINE_NETFILTER]),

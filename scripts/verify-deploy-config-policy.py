@@ -360,11 +360,11 @@ def main() -> None:
             others = {k: v for k, v in current["experimental_features"].items() if k != "xdp_generic"}
             assert result["experimental_features"] == others, f"{name}: {result['experimental_features']!r}"
 
-        # plugins_isolation does nothing any more and goes; a setting this
-        # version does not know stays.
-        current = {"web_token": STRONG_KEY, "plugin_admin_token": OTHER_KEY, "plugins_isolation": True, "from_a_newer_version": 1}
+        # plugins_isolation and plugins_remote_install_enabled do nothing any
+        # more and go; a setting this version does not know stays.
+        current = {"web_token": STRONG_KEY, "plugin_admin_token": OTHER_KEY, "plugins_isolation": True, "plugins_remote_install_enabled": True, "from_a_newer_version": 1}
         result = run_scenario(script, root, "retired-setting", current)
-        assert result is not None and "plugins_isolation" not in result and result["from_a_newer_version"] == 1, result
+        assert result is not None and "plugins_isolation" not in result and "plugins_remote_install_enabled" not in result and result["from_a_newer_version"] == 1, result
         assert "plugin_admin_token" not in result and result["api_key"] == STRONG_KEY, result
 
     print("deploy config compatibility policy: ok")

@@ -103,13 +103,6 @@ function configFields(values) {
     ...EXPERIMENTAL.map((name) => bool('experimental_features.' + name, 'dataplane', false)),
     bool('plugins_enabled', 'plugins', true),
     bool('plugins_dataplane_enabled', 'plugins', true),
-    { key: 'plugins_min_sandbox_level', section: 'plugins', type: 'choice', default: 'full', choices: ['none', 'minimal', 'partial', 'full'], apply: 'restart' },
-    bool('plugins_require_signed_packages', 'plugins', true),
-    bool('plugins_remote_install_enabled', 'plugins', false),
-    int('plugins_max_installed', 'plugins', 128, 1, 1024),
-    int('plugins_max_staged', 'plugins', 32, 1, 256),
-    int('plugins_storage_limit_mb', 'plugins', 2048, 256, 65536),
-    int('plugins_repository_refresh_minutes', 'plugins', 360, 15, 10080),
     ...LIMITS.map(([name, def, min, max]) => int('plugins_resource_limits.' + name, 'plugins', def, min, max))
   ];
   return fields.map((field) => {
@@ -719,13 +712,16 @@ test('folded settings show what is not default and go back to the defaults', asy
 
 test('risky changes are confirmed and refusals are shown at the setting', async ({ page }, testInfo) => {
   const server = await openSettings(page, testInfo, {}, 'plugins');
-  await page.locator('#cfg-plugins-remote-install-enabled').check();
+  // Installing plugins is not a setting here: the host's veer plugin does it.
+  await expect(page.locator('#tab-settings')).toContainText('veer plugin');
+  await expect(page.locator('#cfg-plugins-remote-install-enabled')).toHaveCount(0);
+  await page.locator('#cfg-plugins-enabled').uncheck();
   await page.locator('#settingsSave').click();
-  await expect(page.locator('#confirmMessage')).toContainText('任何能登录面板的人都可以安装插件');
+  await expect(page.locator('#confirmMessage')).toContainText('所有插件都会停止，包括拨号、局域网和 DNS。');
   await page.locator('#confirmCancelBtn').click();
   expect(asked(server, 'PUT config')).toHaveLength(0);
   await page.locator('#settingsDiscard').click();
-  await expect(page.locator('#cfg-plugins-remote-install-enabled')).not.toBeChecked();
+  await expect(page.locator('#cfg-plugins-enabled')).toBeChecked();
 
   // The daemon refuses what would lock this session out.
   await showSection(page, 'general');

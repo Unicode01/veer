@@ -54,14 +54,13 @@ test('every config.json setting has a name in both languages', () => {
     keys.push('experimental_features.' + value[1]);
   }
   const limits = [...between(read('crates/veer-app/src/plugin_resource_limits.rs'), 'PLUGIN_RESOURCE_LIMIT_BOUNDS', '];').matchAll(/\("([a-z0-9_]+)",/g)].map((match) => match[1]);
-  assert.ok(keys.length > 40 && limits.length > 20, `${keys.length} settings, ${limits.length} limits`);
+  assert.ok(keys.length > 30 && limits.length > 20, `${keys.length} settings, ${limits.length} limits`);
   for (const name of limits) keys.push('plugins_resource_limits.' + name);
   translated('cfg', keys);
   // The browser tests draw the same settings.
   const spec = read('internal/app/web_e2e/settings.spec.js');
   for (const name of limits) assert.ok(spec.includes(`['${name}',`), `${name} in settings.spec.js`);
   translated('cfg.choice.default_engine', ['auto', 'kernel', 'userspace']);
-  translated('cfg.choice.plugins_min_sandbox_level', ['none', 'minimal', 'partial', 'full']);
   translated('cfg.realm', ['system', 'token']);
   translated('error', ['changed', 'lockout', 'invalid_value', 'invalid_config', 'locked', 'unavailable', 'unknown_field', 'no_change', 'no_service_manager']);
   translated('lockout', ['web_auth_realms', 'web_bind', 'web_root_login', 'web_admin_groups', 'web_trusted_proxies', 'web_tls']);

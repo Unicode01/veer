@@ -28,7 +28,7 @@ They are Cargo features of `crates/veer`. The full edition is the default, `webu
 | feature | Default | Without it |
 |---|---|---|
 | `webui` | on | No panel files; `/` returns 404. The management API, sign-in, HTTPS and the `veer` commands work as usual. Linked plugins have no pages either |
-| `plugin-host` | on | External plugins cannot be installed, updated or loaded: `plugins_dir` is not read, there is no plugin worker program, the installation APIs return 501, and `veer plugin` has only the management commands (`list`, `enable`, `action` and so on) |
+| `plugin-host` | on | External plugins cannot be installed, updated or loaded: `plugins_dir` is not read, there is no plugin worker program, the installation APIs return 501 on the local socket (over TCP 403, as in every build), and `veer plugin` has only the management commands (`list`, `enable`, `action` and so on) |
 | `userspace-forward` | on | No userspace forwarding processes; rules and port ranges are forwarded by the kernel only, see [Forwarding in the kernel only](#forwarding-in-the-kernel-only) |
 | `sites` | on | No HTTP, TLS and QUIC proxy for sites, see [Without sites](#without-sites) |
 | `store-sqlite` | on | No SQLite. `store-fs` must be used instead |

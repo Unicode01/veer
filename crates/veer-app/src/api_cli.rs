@@ -40,8 +40,14 @@ const VALUE_FLAGS: &[&str] = &[
     "egress-id",
     "in-interface",
     "in-ifindex",
+    "repository",
+    "name",
+    "metadata-url",
+    "targets-url",
+    "channel",
+    "root",
 ];
-const SWITCH_FLAGS: &[&str] = &["json", "help", "disabled"];
+const SWITCH_FLAGS: &[&str] = &["json", "help", "disabled", "yes", "remember-publisher", "purge-data", "force"];
 
 /// Flags anywhere among the arguments: `--name value`, `--name=value`,
 /// `-name`, `-d` (`--data`) and `-f` (`--file`); `--` ends them.
@@ -77,6 +83,7 @@ impl CliArgs {
                 "d" => "data",
                 "f" => "file",
                 "h" => "help",
+                "y" => "yes",
                 other => other,
             };
             if SWITCH_FLAGS.contains(&name) {
@@ -1177,8 +1184,12 @@ pub fn run_api_command_with(command: &str, args: &CliArgs, transport: &dyn ApiTr
     }
 }
 
-/// `veer plugin <PLUGIN_API_COMMANDS>` with an injected transport (tests).
+/// `veer plugin <PLUGIN_API_COMMANDS or PLUGIN_INSTALL_COMMANDS>` with an
+/// injected transport (tests).
 pub fn run_plugin_api_command_with(sub: &str, args: &CliArgs, transport: &dyn ApiTransport, stdin: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
+    if PLUGIN_INSTALL_COMMANDS.contains(&sub) {
+        return plugin_install::run_plugin_install(sub, args, &Client { transport }, stdin, out);
+    }
     run_plugin(sub, args, &Client { transport }, stdin, out)
 }
 
@@ -1325,6 +1336,9 @@ pub const PLUGIN_API_USAGE: &str = "  veer plugin list                         i
   veer plugin record-set ID RESOURCE KEY (--data JSON|--file FILE) [--disabled]
   veer plugin record-delete ID RESOURCE KEY
 ";
+
+mod plugin_install;
+pub use plugin_install::{PLUGIN_INSTALL_COMMANDS, PLUGIN_INSTALL_USAGE};
 
 #[cfg(test)]
 mod tests;

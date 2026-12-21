@@ -219,6 +219,114 @@ fn plugin_commands_call_the_plugin_routes() {
     assert_eq!(err(run_on(&scripted(&[]), &["plugin", "show", "../x"])), "invalid plugin id \"../x\"");
 }
 
+fn run_with_input(transport: &dyn ApiTransport, words: &[&str], input: &[u8]) -> (String, Result<()>) {
+    let mut out = Vec::new();
+    let result = CliArgs::parse(&strings(&words[2..])).and_then(|args| run_plugin_api_command_with(words[1], &args, transport, &mut &input[..], &mut out));
+    (String::from_utf8(out).unwrap(), result)
+}
+
+/// Installing, updating, rolling back and removing a plugin through the
+/// local chain as root: the review, the confirmation, the result.
+#[test]
+fn plugins_are_installed_updated_rolled_back_and_removed_from_the_cli() {
+    use crate::plugin_package_trust::test_support::{build_plugin_package_for_test, PluginPackageTestSpec};
+    let dir = TempDir::new();
+    let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() }));
+    let db = open_test_db();
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
+    let t = InProcess { handler: build_api_handlers(cfg, Some(db.db.clone()), None, auth, None, None).local };
+    let package = |version: &'static str| {
+        let spec = PluginPackageTestSpec {
+            permissions: vec!["plugin.register"],
+            control: "exports.onReconcile = function () {};".into(),
+            ..PluginPackageTestSpec::new("cli_managed", version)
+        };
+        let path = dir.join(&format!("cli_managed-{version}.tar.gz"));
+        std::fs::write(&path, build_plugin_package_for_test(&spec)).unwrap();
+        path
+    };
+    let v1 = package("1.0.0");
+    // Anything but y: the review, and nothing changes.
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"n\n");
+    assert_eq!(format!("{:#}", result.unwrap_err()), "not confirmed: nothing was changed (answer y, or pass --yes)");
+    assert!(out.starts_with("plugin cli_managed 1.0.0 (new)\n") && out.contains("UNSIGNED") && out.contains("plugin.register"), "{out}");
+    assert!(out.ends_with("Apply cli_managed 1.0.0? [y/N] "), "{out}");
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"");
+    assert!(result.is_err() && out.ends_with("[y/N] \n"), "{out}");
+    assert!(run_on(&t, &["plugin", "list"]).unwrap().lines().all(|line| !line.starts_with("cli_managed")));
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"y\n");
+    result.unwrap();
+    assert!(out.contains("? [y/N] install cli_managed 1.0.0\n"), "{out}");
+    let out = run_on(&t, &["plugin", "install", &package("2.0.0"), "--yes"]).unwrap();
+    assert!(out.starts_with("plugin cli_managed 1.0.0 -> 2.0.0\n") && out.contains("update cli_managed 2.0.0\n  watched for 10 minutes"), "{out}");
+    let history: Value = serde_json::from_str(&run_on(&t, &["plugin", "history", "cli_managed", "--json"]).unwrap()).unwrap();
+    let history_id = history[0]["id"].as_str().unwrap().to_string();
+    assert!(run_on(&t, &["plugin", "history", "cli_managed"]).unwrap().contains(&history_id));
+    let out = run_on(&t, &["plugin", "rollback", "cli_managed", &history_id, "-y"]).unwrap();
+    assert!(out.contains("2.0.0 -> 1.0.0") && out.contains("verified copy from this host's history") && out.contains("rollback cli_managed 1.0.0\n"), "{out}");
+    let (out, result) = run_with_input(&t, &["plugin", "uninstall", "cli_managed", "--purge-data"], b"yes\n");
+    result.unwrap();
+    assert!(out.starts_with("Uninstall plugin cli_managed and delete its data (records, files, secrets)? [y/N] ") && out.contains("uninstall cli_managed"), "{out}");
+    assert_eq!(err(run_on(&t, &["plugin", "install", "-"])), "give the package as a file: standard input answers the confirmation");
+    assert!(err(run_on(&t, &["plugin", "update", "cli_managed"])).contains("follows no repository"));
+    assert!(run_on(&t, &["plugin", "repos"]).unwrap().starts_with("ID"));
+}
+
+/// A repository installation applies its stages together; the approvals
+/// follow what the review showed.
+#[test]
+fn repository_installs_apply_their_stages_together() {
+    let signed = r#"{"id":"s1","plugin_id":"demo","version":"1.2.0","signed":true,"trusted":false,"publisher_status":"unknown","signer_name":"Acme","signer_id":"k1","privilege_digest":"d1","privilege_additions":["net.http"],"permissions":["net.http"],"dependencies":[{"id":"dep","version":">=2.0.0"}]}"#;
+    let tuf = r#"{"id":"s2","plugin_id":"dep","version":"2.0.0","existing_version":"1.0.0","signed":true,"trusted":true,"trust_source":"tuf","repository_id":"official","privilege_digest":"d2"}"#;
+    let plan: &'static str = Box::leak(format!(r#"{{"stages":[{signed},{tuf}],"reused":[{{"plugin_id":"base","version":"1.0.0"}}]}}"#).into_boxed_str());
+    let t = scripted(&[(200, plan), (200, r#"{"operation":"batch_apply","plugins":[{"plugin_id":"demo","version":"1.2.0","operation":"install"},{"plugin_id":"dep","version":"2.0.0","operation":"update"}]}"#)]);
+    let out = run_on(&t, &["plugin", "install", "--repository", "official", "demo@1.2.0", "--yes", "--remember-publisher"]).unwrap();
+    assert!(out.starts_with("already installed: base 1.0.0\nplugin demo 1.2.0 (new)\n"), "{out}");
+    let row = |label: &str, value: &str| format!("  {label:<17}{value}\n");
+    assert!(out.contains("Acme (k1), a publisher seen for the first time") && out.contains(&row("NEW permissions", "net.http")) && out.contains(&row("needs", "dep >=2.0.0")), "{out}");
+    assert!(out.contains(&format!("plugin dep 1.0.0 -> 2.0.0\n{}", row("signature", "verified by repository official"))), "{out}");
+    assert!(out.ends_with("install demo 1.2.0\nupdate dep 2.0.0\n"), "{out}");
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], ("POST".into(), "/api/plugin-repositories/plan".into(), r#"{"plugin_id":"demo","repository_id":"official","version":"1.2.0"}"#.into()));
+    assert_eq!(calls[1].1, "/api/plugin-packages/apply-batch");
+    assert_eq!(
+        calls[1].2,
+        r#"{"stages":[{"approve_publisher":true,"approve_unsigned":false,"approved_privilege_digest":"d1","remember_publisher":true,"stage_id":"s1"},{"approve_publisher":false,"approve_unsigned":false,"approved_privilege_digest":"","remember_publisher":false,"stage_id":"s2"}]}"#
+    );
+
+    // update: the plugin's repository and the version it offers.
+    let t = scripted(&[
+        (200, r#"[{"plugin_id":"demo","current_version":"1.0.0","available_version":"1.2.0","repository_id":"official","status":"update_available","hold":false,"target":{"plugin_id":"demo","version":"1.2.0"}}]"#),
+        (200, r#"{"stages":[]}"#),
+    ]);
+    assert_eq!(run_on(&t, &["plugin", "update", "demo"]).unwrap(), "nothing to install\n");
+    assert_eq!(t.calls.lock().unwrap()[1].2, r#"{"plugin_id":"demo","repository_id":"official","version":"1.2.0"}"#);
+    let t = scripted(&[(200, r#"[{"plugin_id":"demo","current_version":"1.0.0","status":"held","hold":true,"reason":"held by policy"}]"#)]);
+    assert_eq!(run_on(&t, &["plugin", "update", "demo"]).unwrap(), "plugin demo: held (held by policy)\n");
+
+    // repos add reads the root from a file.
+    let dir = TempDir::new();
+    let root = dir.join("root.json");
+    std::fs::write(&root, br#"{"signed":{"_type":"root"}}"#).unwrap();
+    let t = scripted(&[(201, r#"{"id":"official"}"#)]);
+    let out = run_on(&t, &["plugin", "repos", "add", "official", "--metadata-url", "https://r.example/metadata/", "--targets-url", "https://r.example/targets/", "--root", &root]).unwrap();
+    assert_eq!(out, "added repository official; veer plugin repos refresh official reads its plugins\n");
+    assert_eq!(
+        t.calls.lock().unwrap()[0].2,
+        r#"{"channel":"stable","id":"official","metadata_url":"https://r.example/metadata/","name":"official","root":{"signed":{"_type":"root"}},"targets_url":"https://r.example/targets/"}"#
+    );
+    assert_eq!(err(run_on(&scripted(&[]), &["plugin", "repos", "add", "official"])), "--metadata-url is required");
+
+    // reload: the changes in the plugins directory, all or some.
+    let t = scripted(&[(200, r#"{"hot_reload":{"updates":[]}}"#), (200, r#"{"hot_reload":{"updates":[{"plugin_id":"b"}]}}"#)]);
+    assert_eq!(run_on(&t, &["plugin", "reload"]).unwrap(), "applied the changes in the plugins directory\n");
+    assert_eq!(run_on(&t, &["plugin", "reload", "a"]).unwrap(), "applied the changes of a\nstill waiting: b\n");
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("/api/plugins/reload", ""));
+    assert_eq!(calls[1].2, r#"{"plugin_ids":["a"]}"#);
+    assert_eq!(err(run_on(&scripted(&[]), &["plugin", "uninstall", "x", "--channel", "a"])), "flag --channel does not apply here");
+}
+
 #[test]
 fn flows_evict_sends_the_selectors() {
     let t = scripted(&[(200, r#"{"flows":3}"#)]);

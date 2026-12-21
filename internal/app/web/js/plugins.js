@@ -2,11 +2,6 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.pluginRemoteInstallEnabled = function pluginRemoteInstallEnabled() {
-    const runtime = app.state.plugins && app.state.plugins.catalog && app.state.plugins.catalog.runtime;
-    return !!(runtime && runtime.remote_install_enabled === true);
-  };
-
   const pluginUIRPCMaxInflight = 32;
   const pluginUIRPCMaxPayloadBytes = 2 * 1024 * 1024;
   const pluginUIRPCMaxPendingBytes = 4 * 1024 * 1024;
@@ -1200,56 +1195,11 @@
     return rows;
   }
 
-  function selectedPluginUpdateIDs() {
-    const selected = app.state.plugins.selectedUpdateIDs || {};
-    return Object.keys(selected).filter((id) => selected[id]).sort();
-  }
-
-  function pluginUpdateChoiceText(update) {
-    const change = String(update && update.change || '').toLowerCase();
-    if (change === 'added') return app.t('plugins.update.selectAdded');
-    if (change === 'removed') return app.t('plugins.update.selectRemoved');
-    return app.t('plugins.update.selectModified');
-  }
-
+  // A change on disk waits for root on the host: veer plugin reload.
   function pluginUpdateChoiceTitle(update) {
     const applied = update && update.applied_version || app.t('common.dash');
     const detected = update && update.detected_version || app.t('common.dash');
-    return app.t('plugins.update.rowDetail', { applied, detected });
-  }
-
-  function pluginUpdateSelectorNode(update) {
-    if (!app.pluginRemoteInstallEnabled()) return null;
-    if (!update || !update.plugin_id) return null;
-    const id = String(update.plugin_id);
-    const applying = app.state.plugins.applyingUpdate === true;
-    const selected = !!(app.state.plugins.selectedUpdateIDs && app.state.plugins.selectedUpdateIDs[id]);
-    const input = app.createNode('input', {
-      className: 'plugin-update-checkbox',
-      attrs: {
-        type: 'checkbox',
-        checked: selected ? 'checked' : null,
-        disabled: applying ? 'disabled' : null,
-        'aria-label': pluginUpdateChoiceText(update)
-      },
-      dataset: { pluginId: id }
-    });
-    input.checked = selected;
-    return app.createNode('label', {
-      className: 'plugin-update-choice' + (selected ? ' is-selected' : '') + (applying ? ' is-disabled' : ''),
-      title: pluginUpdateChoiceTitle(update),
-      children: [
-        input,
-        app.createNode('span', {
-          className: 'plugin-update-check',
-          attrs: { 'aria-hidden': 'true' }
-        }),
-        app.createNode('span', {
-          className: 'plugin-update-choice-label',
-          text: pluginUpdateChoiceText(update)
-        })
-      ]
-    });
+    return app.t('plugins.update.rowDetail', { applied, detected, id: update && update.plugin_id || '' });
   }
 
   function pluginActionsNode(plugin) {
@@ -1275,7 +1225,7 @@
   }
 
   function pluginControlsNode(plugin) {
-    const controls = [pluginUpdateSelectorNode(plugin && plugin._pendingUpdate), pluginUINode(plugin), pluginActionsNode(plugin)].filter(Boolean);
+    const controls = [pluginUINode(plugin), pluginActionsNode(plugin)].filter(Boolean);
     if (!controls.length) return app.emptyCellNode('stat-muted');
     if (controls.length === 1) return controls[0];
     return app.createNode('div', {
@@ -4186,7 +4136,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const catalog = app.state.plugins.catalog || {};
     const runtime = catalog.runtime || {};
     const hotReload = catalog.hot_reload || null;
-    syncPluginUpdateButton(hotReload);
     if (!el) return;
     const hotReloadInfo = pluginHotReloadInfo(hotReload);
     const enabled = catalog.external_plugins_enabled !== false;
@@ -4300,40 +4249,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       tone: 'muted',
       detail: app.t('plugins.catalog.hotReloadIdle')
     };
-  }
-
-  function syncPluginUpdateButton(status) {
-    const button = app.el.applyPluginUpdateBtn;
-    const remoteInstall = app.pluginRemoteInstallEnabled();
-    if (app.el.addPluginBtn) app.el.addPluginBtn.hidden = !remoteInstall;
-    if (!remoteInstall) {
-      app.state.plugins.selectedUpdateIDs = {};
-      if (app.el.pluginUpdateSelectionBar) app.el.pluginUpdateSelectionBar.hidden = true;
-      if (button) { button.hidden = true; button.disabled = true; }
-      return;
-    }
-    const item = status && typeof status === 'object' ? status : {};
-    const updates = pendingPluginUpdates(item);
-    const available = new Set(updates.map((update) => String(update.plugin_id)));
-    const selected = app.state.plugins.selectedUpdateIDs || {};
-    Object.keys(selected).forEach((id) => {
-      if (!available.has(id)) delete selected[id];
-    });
-    app.state.plugins.selectedUpdateIDs = selected;
-    const selectedIDs = selectedPluginUpdateIDs();
-    const applying = app.state.plugins.applyingUpdate === true;
-    const visible = selectedIDs.length > 0 || applying;
-    if (app.el.pluginUpdateSelectionBar) app.el.pluginUpdateSelectionBar.hidden = !visible;
-    if (app.el.pluginUpdateSelectionMeta) {
-      app.el.pluginUpdateSelectionMeta.textContent = app.t('plugins.update.selected', { count: selectedIDs.length });
-    }
-    if (!button) return;
-    button.hidden = !visible;
-    button.disabled = applying || selectedIDs.length === 0 || app.state.activeRequests > 0;
-    button.classList.toggle('is-busy', applying);
-    button.setAttribute('aria-busy', applying ? 'true' : 'false');
-    button.textContent = app.t(applying ? 'plugins.update.applying' : 'plugins.update.applySelected', { count: selectedIDs.length });
-    button.title = selectedIDs.join(', ');
   }
 
   function formatPluginHotReloadTimestamp(value) {
@@ -4491,7 +4406,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   }
 
   app.renderPluginsTable = function renderPluginsTable() {
-    if (typeof app.syncPluginManagerPolicy === 'function') app.syncPluginManagerPolicy();
     const el = app.el;
     const st = app.state.plugins;
     const appliedData = Array.isArray(st.data) ? st.data : [];
@@ -4611,42 +4525,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         }));
       }
       return false;
-    }
-  };
-
-  app.togglePluginUpdateSelection = function togglePluginUpdateSelection(pluginId, selected) {
-    const id = String(pluginId || '').trim();
-    if (!id || app.state.plugins.applyingUpdate) return;
-    const updates = pluginUpdateMap(app.state.plugins.catalog && app.state.plugins.catalog.hot_reload);
-    if (!updates.has(id)) return;
-    app.state.plugins.selectedUpdateIDs = app.state.plugins.selectedUpdateIDs || {};
-    if (selected) app.state.plugins.selectedUpdateIDs[id] = true;
-    else delete app.state.plugins.selectedUpdateIDs[id];
-    app.renderPluginsTable();
-  };
-
-  app.applyPluginUpdate = async function applyPluginUpdate() {
-    if (!app.pluginRemoteInstallEnabled()) return;
-    const hotReload = app.state.plugins.catalog && app.state.plugins.catalog.hot_reload;
-    const pluginIDs = selectedPluginUpdateIDs();
-    if (app.state.plugins.applyingUpdate || !hotReload || pluginIDs.length === 0) return;
-    app.state.plugins.applyingUpdate = true;
-    app.renderPluginsTable();
-    try {
-      const resp = await app.apiCall('POST', '/api/plugins/reload', { plugin_ids: pluginIDs });
-      app.state.plugins.catalog = resp || {};
-      app.state.plugins.data = Array.isArray(resp && resp.plugins) ? resp.plugins : [];
-      app.state.plugins.selectedUpdateIDs = {};
-      renderPluginPageTabs();
-      app.renderPluginsTable();
-      app.notify('success', app.t('plugins.update.appliedSelected', { count: pluginIDs.length }));
-    } catch (e) {
-      await app.loadPlugins();
-      const message = e && e.message ? e.message : String(e);
-      app.notify('error', app.t('plugins.update.failed', { message }));
-    } finally {
-      app.state.plugins.applyingUpdate = false;
-      app.renderPluginsTable();
     }
   };
 
@@ -4820,11 +4698,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         e.stopPropagation();
         togglePluginPopover(trigger);
       }
-    });
-    document.addEventListener('change', (e) => {
-      const checkbox = e.target.closest && e.target.closest('.plugin-update-checkbox[data-plugin-id]');
-      if (!checkbox) return;
-      app.togglePluginUpdateSelection(checkbox.dataset.pluginId, checkbox.checked);
     });
   }
   if (window && typeof window.addEventListener === 'function') {

@@ -261,6 +261,9 @@ veer_gocompat::go_json_struct! {
         pub plugins_dataplane_setting: Option<Box<bool>> => "plugins_dataplane_enabled" [omitempty],
         pub plugins_min_sandbox_level: String => "plugins_min_sandbox_level" [omitempty],
         pub plugins_require_signed: Option<Box<bool>> => "plugins_require_signed_packages" [omitempty],
+        /// Retired: read so that older files load, used by nothing.
+        /// Plugins are installed on the host (`veer plugin install`), never
+        /// over the network (api_plugin_install_policy.rs).
         pub plugins_remote_install_enabled: bool => "plugins_remote_install_enabled",
         pub plugins_dir: String => "plugins_dir",
         pub plugins_max_installed: i64 => "plugins_max_installed" as "int",

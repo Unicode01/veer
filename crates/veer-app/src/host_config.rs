@@ -15,7 +15,6 @@ use veer_gocompat::json::{self, GoValue};
 use crate::config::*;
 use crate::config_web_auth::{WEB_AUTH_REALM_SYSTEM, WEB_AUTH_REALM_TOKEN};
 use crate::dataplane::RULE_ENGINE_AUTO;
-use crate::plugin_runtime::PLUGIN_SANDBOX_LEVEL_FULL;
 use crate::config_document::ConfigDocument;
 use crate::config_web_auth::{
     parse_trusted_proxy, DEFAULT_WEB_SESSION_IDLE_MINUTES, DEFAULT_WEB_SESSION_MAX_HOURS, MAX_WEB_SESSION_IDLE_MINUTES, MAX_WEB_SESSION_MAX_HOURS,
@@ -134,18 +133,13 @@ pub fn fields() -> Vec<Field> {
     for name in EXPERIMENTAL_SETTINGS {
         out.push(field(&format!("{EXPERIMENTAL_PARENT}.{name}"), SECTION_DATAPLANE, Kind::Bool(false), Restart));
     }
+    // Using and controlling the installed plugins. Installing them, and the
+    // policies and quotas of installing (signatures, sandbox level, package
+    // counts and storage, repository refreshes), stay with the host's
+    // configuration and `veer plugin`: the network never changes which
+    // plugin code runs here.
     let plugin = |key: &str, kind: Kind| Field { available: plugins, ..field(key, SECTION_PLUGINS, kind, Restart) };
-    out.extend([
-        plugin("plugins_enabled", Kind::Bool(edition::PLUGINS_DEFAULT)),
-        plugin("plugins_dataplane_enabled", Kind::Bool(edition::PLUGINS_DEFAULT)),
-        plugin("plugins_min_sandbox_level", Kind::Choice(&["none", "minimal", "partial", PLUGIN_SANDBOX_LEVEL_FULL], PLUGIN_SANDBOX_LEVEL_FULL)),
-        Field { available: edition::PLUGIN_HOST, ..plugin("plugins_require_signed_packages", Kind::Bool(true)) },
-        Field { available: edition::PLUGIN_HOST, ..plugin("plugins_remote_install_enabled", Kind::Bool(false)) },
-        Field { available: edition::PLUGIN_HOST, ..plugin("plugins_max_installed", int(1, 1024, 128)) },
-        Field { available: edition::PLUGIN_HOST, ..plugin("plugins_max_staged", int(1, 256, 32)) },
-        plugin("plugins_storage_limit_mb", int(256, 65536, 2048)),
-        Field { available: edition::PLUGIN_HOST, ..plugin("plugins_repository_refresh_minutes", int(15, 10080, 360)) },
-    ]);
+    out.extend([plugin("plugins_enabled", Kind::Bool(edition::PLUGINS_DEFAULT)), plugin("plugins_dataplane_enabled", Kind::Bool(edition::PLUGINS_DEFAULT))]);
     for (name, default, min, max) in PLUGIN_RESOURCE_LIMIT_BOUNDS {
         out.push(plugin(&format!("{RESOURCE_LIMITS_PARENT}.{name}"), int(*min, *max, *default)));
     }
@@ -266,13 +260,6 @@ pub fn effective(cfg: &Config, key: &str) -> GoValue {
         "kernel_tcp_established_idle_timeout_seconds" => int(cfg.kernel_tcp_established_idle_timeout_seconds),
         "plugins_enabled" => flag(cfg.plugins_enabled_setting.as_deref().copied().unwrap_or(edition::PLUGINS_DEFAULT)),
         "plugins_dataplane_enabled" => flag(cfg.plugins_dataplane_enabled()),
-        "plugins_min_sandbox_level" => GoValue::from(cfg.plugin_minimum_sandbox_level().as_str()),
-        "plugins_require_signed_packages" => flag(cfg.plugins_require_signed_packages()),
-        "plugins_remote_install_enabled" => flag(cfg.plugins_remote_install_enabled),
-        "plugins_max_installed" => int(cfg.plugins_max_installed),
-        "plugins_max_staged" => int(cfg.plugins_max_staged),
-        "plugins_storage_limit_mb" => int(cfg.plugins_storage_limit_mb),
-        "plugins_repository_refresh_minutes" => int(cfg.plugins_repository_refresh_minutes),
         _ => GoValue::Nil,
     }
 }

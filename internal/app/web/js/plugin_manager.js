@@ -2,69 +2,30 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  const packageArchivePath = '/api/plugin-packages/stage';
+  // Using and controlling installed plugins. Installing, updating, rolling
+  // back and removing them, their repositories and trusted publishers are
+  // the host's: veer plugin there (the network API refuses them).
   const auditPageSize = 50;
 	const deadLetterPageSize = 100;
-  const trustPageSize = 10;
-  const managerAdvancedViews = new Set(['advanced', 'repositories', 'trust', 'audit', 'dead-letters', 'secrets']);
+  const managerAdvancedViews = new Set(['advanced', 'audit', 'dead-letters', 'secrets']);
   let managerFocusReturn = null;
-
-  function managerRemoteInstallEnabled() {
-    const catalog = app.state.plugins && app.state.plugins.catalog;
-    return !!(catalog && catalog.runtime && catalog.runtime.remote_install_enabled === true);
-  }
-
-  app.syncPluginManagerPolicy = function syncPluginManagerPolicy() {
-    const state = managerState();
-    const enabled = managerRemoteInstallEnabled();
-    if (app.el.addPluginBtn) app.el.addPluginBtn.hidden = !enabled;
-    if (state.open && state.remoteInstallEnabled !== enabled) app.closePluginManager(true);
-    state.remoteInstallEnabled = enabled;
-  };
-
-  function managerRequireInstallAPI(method, path) {
-    const restricted = path === '/api/plugins/reload'
-      || /^\/api\/(plugin-trust|plugin-repositories|plugin-repository-policies)(\/|\?|$)/.test(path)
-      || (method !== 'GET' && path.startsWith('/api/plugin-packages/'));
-    if (restricted && !managerRemoteInstallEnabled()) throw new Error(app.t('plugins.remoteInstallDisabled'));
-  }
 
   function managerState() {
     app.state.plugins = app.state.plugins || {};
     app.state.plugins.manager = app.state.plugins.manager || {};
     const state = app.state.plugins.manager;
-    if (!Array.isArray(state.trustKeys)) state.trustKeys = [];
-    if (!Number.isInteger(state.trustActivePage) || state.trustActivePage < 1) state.trustActivePage = 1;
-    if (!Number.isInteger(state.trustRevokedPage) || state.trustRevokedPage < 1) state.trustRevokedPage = 1;
-    if (typeof state.trustRevokedOpen !== 'boolean') state.trustRevokedOpen = false;
     if (!Array.isArray(state.auditLogs)) state.auditLogs = [];
 	if (!Array.isArray(state.deadLetters)) state.deadLetters = [];
     if (!Array.isArray(state.history)) state.history = [];
-	if (!Array.isArray(state.repositories)) state.repositories = [];
-	if (!Array.isArray(state.provenance)) state.provenance = [];
-	if (!Array.isArray(state.repositoryPolicies)) state.repositoryPolicies = [];
-	if (!Array.isArray(state.repositoryUpdates)) state.repositoryUpdates = [];
-	if (!Array.isArray(state.stages)) state.stages = state.stage ? [state.stage] : [];
     if (!Object.prototype.hasOwnProperty.call(state, 'probation')) state.probation = null;
 	if (!Object.prototype.hasOwnProperty.call(state, 'probationGroup')) state.probationGroup = null;
     if (typeof state.requestID !== 'number') state.requestID = 0;
     return state;
   }
 
-	function managerActiveStages() {
-		const state = managerState();
-		if (Array.isArray(state.stages) && state.stages.length) return state.stages.filter(Boolean);
-		return state.stage ? [state.stage] : [];
-	}
-
   function managerPlugin(pluginID) {
     const id = String(pluginID || '').trim();
     return (app.state.plugins.data || []).find((plugin) => plugin && plugin.id === id) || null;
-  }
-
-  function managerRequiresSignedPackages() {
-    const catalog = app.state.plugins.catalog || {};
-    return !!(catalog.runtime && catalog.runtime.require_signed_packages);
   }
 
   function managerErrorText(error) {
@@ -228,17 +189,6 @@
     return list;
   }
 
-  function managerField(label, control, hint, wide) {
-    return app.createNode('div', {
-      className: 'plugin-manager-field' + (wide ? ' is-wide' : ''),
-      children: [
-        app.createNode('label', { text: label }),
-        control,
-        hint ? app.createNode('span', { className: 'plugin-manager-hint', text: hint }) : null
-      ].filter(Boolean)
-    });
-  }
-
   function managerTable(headers, rows) {
     const table = app.createNode('table', { className: 'plugin-manager-table' });
     const thead = app.createNode('thead');
@@ -283,10 +233,7 @@
   }
 
   function managerGlobalNav() {
-    return [
-	  managerRemoteInstallEnabled() ? { id: 'install', label: app.t('plugins.catalog.add') } : null,
-	  { id: 'advanced', label: app.t('plugins.manager.advanced') }
-    ].filter(Boolean);
+    return [{ id: 'advanced', label: app.t('plugins.manager.advanced') }];
   }
 
   function managerPluginNav() {
@@ -325,7 +272,6 @@
       className: 'plugin-manager-stack',
       children: [
         managerSection(app.t('plugins.manager.security'), [managerMenu([
-          ...(managerRemoteInstallEnabled() ? [{ label: app.t('plugins.trust.title'), open: () => app.openPluginManager('trust') }] : []),
           { label: app.t('plugins.secrets.title'), open: () => app.openPluginManager('secrets') }
         ])]),
         managerSection(app.t('plugins.manager.operationsAndAudit'), [managerMenu([
@@ -372,1110 +318,9 @@
     }));
   }
 
-  function managerRenderPackageInput() {
-    const state = managerState();
-    managerSetHeader(app.t('plugins.package.installTitle'), app.t('plugins.package.installMeta'));
-    const packageInput = app.createNode('input', {
-      className: 'plugin-manager-file',
-	  attrs: { type: 'file', accept: '.veerpkg,.tar.gz,.tgz,application/zip,application/gzip', required: true, multiple: 'multiple' }
-    });
-    const stageButton = managerButton(app.t('plugins.package.stage'), '', async () => {
-	  const packageFiles = Array.from(packageInput.files || []);
-	  if (!packageFiles.length) {
-        app.notify('error', app.t('plugins.package.archiveRequired'));
-        packageInput.focus();
-        return;
-      }
-	  if (packageFiles.length > 16) {
-		app.notify('error', app.t('plugins.package.batchLimit'));
-		return;
-	  }
-	  await app.stagePluginPackages(packageFiles, stageButton);
-    }, { disabled: !!state.busy });
-    const form = app.createNode('div', {
-      className: 'plugin-manager-form',
-      children: [
-        app.createNode('div', {
-          className: 'plugin-manager-form-grid',
-          children: [
-			managerField(app.t('plugins.package.archive'), packageInput, app.t('plugins.package.archiveHint'), true)
-          ]
-        }),
-        managerNotice(app.t('plugins.package.stageHint')),
-        app.createNode('div', { className: 'plugin-manager-actions', children: [stageButton] })
-      ]
-    });
-    managerRender(form);
-    managerFocusInitial();
-  }
-
-  async function managerRawRequest(method, path, body, headers) {
-    managerRequireInstallAPI(method, path);
-    const requestHeaders = Object.assign({}, headers || {});
-    app.state.activeRequests = Number(app.state.activeRequests || 0) + 1;
-    if (typeof app.renderOverview === 'function') app.renderOverview();
-    try {
-      const response = await app.authFetch(path, { method, headers: requestHeaders, body });
-      let payload = {};
-      try {
-        payload = await response.json();
-      } catch (_) {
-        payload = { error: response.statusText || app.t('plugins.manager.unknownError') };
-      }
-      if (!response.ok) {
-        const error = new Error(payload.error || response.statusText || app.t('plugins.manager.unknownError'));
-        error.payload = payload;
-        error.status = response.status;
-        throw error;
-      }
-      return payload;
-    } finally {
-      app.state.activeRequests = Math.max(0, Number(app.state.activeRequests || 0) - 1);
-      if (typeof app.renderOverview === 'function') app.renderOverview();
-    }
-  }
-
 	function managerAPIRequest(method, path, body) {
-		managerRequireInstallAPI(method, path);
 		return app.apiCall(method, path, body);
 	}
-
-  function managerStageOperation(stage) {
-    if (stage && stage.history_id) return app.t('plugins.package.operation.rollback');
-    if (stage && stage.existing_version) return app.t('plugins.package.operation.update');
-    return app.t('plugins.package.operation.install');
-  }
-
-  function managerDependencyText(item) {
-    return [item && item.id, item && item.version, item && item.optional ? app.t('plugins.package.optional') : ''].filter(Boolean).join(' ');
-  }
-
-  function managerConflictText(item) {
-    return [item && item.id, item && item.version].filter(Boolean).join(' ');
-  }
-
-  function managerCompatibilityText(value) {
-    if (!value || typeof value !== 'object') return '';
-    return [
-      value.runtime ? 'runtime ' + value.runtime : '',
-      value.tc_pipeline_abi ? 'TC ABI ' + value.tc_pipeline_abi : '',
-      Array.isArray(value.os) && value.os.length ? 'OS ' + value.os.join('/') : '',
-      Array.isArray(value.architectures) && value.architectures.length ? 'arch ' + value.architectures.join('/') : '',
-      value.kernel ? 'kernel ' + value.kernel : '',
-      Array.isArray(value.features) && value.features.length ? 'features ' + value.features.join('/') : ''
-    ].filter(Boolean).join(' | ');
-  }
-
-  function managerRuntimeSurfaceText(surface) {
-    const value = surface && typeof surface === 'object' ? surface : {};
-    return [
-      app.t('plugins.objects') + ' ' + (Array.isArray(value.objects) ? value.objects.length : 0),
-      app.t('plugins.hooks') + ' ' + (Array.isArray(value.hooks) ? value.hooks.length : 0),
-      app.t('plugins.manager.resources') + ' ' + (Array.isArray(value.resources) ? value.resources.length : 0),
-      app.t('common.actions') + ' ' + (Array.isArray(value.actions) ? value.actions.length : 0)
-    ].join(' / ');
-  }
-
-	function managerStageIsUnsigned(stage) {
-		return !!stage && !stage.signed && !stage.trusted;
-	}
-
-	function managerStageNeedsPublisherApproval(stage) {
-		return !!stage && !!stage.signed && !stage.trusted;
-	}
-
-	function managerStageCanRememberPublisher(stage) {
-		return managerStageNeedsPublisherApproval(stage) && stage.publisher_status === 'unknown';
-	}
-
-	function managerStageSignatureText(stage) {
-		if (stage && stage.history_id) return app.t('plugins.package.trustedHistory');
-		if (stage && stage.trust_source === 'tuf') return app.t('plugins.package.repositoryVerified');
-		if (!stage || !stage.signed) return app.t('plugins.package.unsigned');
-		if (stage.trusted) return app.t('plugins.package.trusted');
-		switch (String(stage.publisher_status || 'unknown')) {
-		case 'revoked': return app.t('plugins.package.publisherRevoked');
-		case 'scope_mismatch': return app.t('plugins.package.publisherScopeMismatch');
-		default: return app.t('plugins.package.publisherUnknown');
-		}
-	}
-
-	function managerPublisherWarningKey(stage) {
-		switch (String(stage && stage.publisher_status || 'unknown')) {
-		case 'revoked': return 'plugins.package.publisherRevokedWarning';
-		case 'scope_mismatch': return 'plugins.package.publisherScopeWarning';
-		default: return 'plugins.package.publisherUnknownWarning';
-		}
-	}
-
-  function managerRenderStageReview() {
-    const state = managerState();
-	const activeStages = managerActiveStages();
-	if (activeStages.length > 1) {
-	  managerRenderBatchStageReview(activeStages);
-	  return;
-	}
-	const stage = activeStages[0];
-    if (!stage) {
-      managerRenderPackageInput();
-      return;
-    }
-    managerSetHeader(app.t('plugins.package.reviewTitle'), app.t('plugins.package.reviewMeta', { id: stage.plugin_id, version: stage.version }));
-    const privilegeAdditions = Array.isArray(stage.privilege_additions) ? stage.privilege_additions : [];
-    const dependencies = Array.isArray(stage.dependencies) ? stage.dependencies.map(managerDependencyText).filter(Boolean) : [];
-    const conflicts = Array.isArray(stage.conflicts) ? stage.conflicts.map(managerConflictText).filter(Boolean) : [];
-    const permissions = Array.isArray(stage.permissions) ? stage.permissions : [];
-    const affected = Array.isArray(stage.affected_plugins) ? stage.affected_plugins : [];
-		const needsUnsigned = managerStageIsUnsigned(stage);
-		const needsPublisherApproval = managerStageNeedsPublisherApproval(stage);
-    const needsPrivileges = privilegeAdditions.length > 0;
-    const facts = managerFacts([
-      { label: app.t('plugins.manager.plugin'), value: [stage.name, stage.plugin_id].filter(Boolean).join(' / ') },
-      { label: app.t('plugins.package.operation'), value: managerStageOperation(stage) },
-      { label: app.t('plugins.version'), value: stage.version || app.t('common.dash') },
-      { label: app.t('plugins.package.currentVersion'), value: stage.existing_version || app.t('plugins.package.notInstalled') },
-			{ label: app.t('plugins.package.signatureState'), value: managerStageSignatureText(stage) },
-			{ label: app.t('plugins.package.executionTier'), value: app.t('plugins.package.executionTier.' + String(stage.execution_tier || 'control')) },
-			{ label: app.t('plugins.stability'), value: stage.stability || app.t('common.dash') },
-			{ label: app.t('plugins.package.signer'), value: stage.signer_id ? [stage.signer_name, stage.signer_id].filter(Boolean).join(' / ') : app.t('common.dash'), mono: !!stage.signer_id },
-			stage.signer_scope ? { label: app.t('plugins.trust.scope'), value: managerTrustScopeSummary(stage.signer_scope), title: managerTrustScopeDetail(stage.signer_scope) } : null,
-      { label: app.t('plugins.package.expires'), value: managerFormatDate(stage.expires_at) },
-      { label: 'SHA256', value: managerShortText(stage.archive_sha256, 28), title: stage.archive_sha256, mono: true },
-      { label: app.t('plugins.package.compatibility'), value: managerCompatibilityText(stage.compatibility) || app.t('common.dash') },
-      { label: app.t('plugins.package.surface'), value: managerRuntimeSurfaceText(stage.runtime_surface) }
-    ]);
-    const sections = [managerSection(app.t('plugins.package.summary'), [facts])];
-	const repositoryPlan = state.repositoryPlan || null;
-	if (repositoryPlan && Array.isArray(repositoryPlan.reused) && repositoryPlan.reused.length) {
-	  sections.push(managerSection(app.t('plugins.repository.reused'), [managerList(repositoryPlan.reused.map((item) => item.plugin_id + ' ' + item.version))]));
-	}
-    if (permissions.length) sections.push(managerSection(app.t('plugins.package.permissions'), [managerList(permissions)]));
-    if (dependencies.length) sections.push(managerSection(app.t('plugins.package.dependencies'), [managerList(dependencies)]));
-    if (conflicts.length) sections.push(managerSection(app.t('plugins.package.conflicts'), [managerList(conflicts)]));
-    if (affected.length) sections.push(managerSection(app.t('plugins.package.affected'), [managerList(affected)]));
-		if (needsUnsigned) sections.push(managerNotice(app.t(managerRequiresSignedPackages() ? 'plugins.package.unsignedBlocked' : 'plugins.package.unsignedWarning'), 'warning'));
-		if (needsPublisherApproval) sections.push(managerNotice(app.t(managerPublisherWarningKey(stage)), 'warning'));
-    if (needsPrivileges) {
-      sections.push(managerSection(app.t('plugins.package.privilegeAdditions'), [
-        managerList(privilegeAdditions),
-        managerNotice(app.t('plugins.package.privilegeWarning'), 'warning')
-      ]));
-    }
-
-    const approvals = [];
-		if (managerStageCanRememberPublisher(stage)) {
-			const input = app.createNode('input', { attrs: { type: 'checkbox' } });
-			input.checked = !!state.rememberPublishers;
-			input.addEventListener('change', () => {
-				state.rememberPublishers = !!input.checked;
-			});
-			approvals.push(app.createNode('label', {
-				className: 'plugin-manager-approval',
-				children: [input, app.createNode('span', { text: app.t('plugins.package.rememberPublisher') })]
-			}));
-    }
-    if (needsPrivileges) {
-      const input = app.createNode('input', { attrs: { type: 'checkbox' } });
-      input.checked = !!state.approvePrivileges;
-      input.addEventListener('change', () => {
-        state.approvePrivileges = !!input.checked;
-        applyButton.disabled = !managerStageApproved(stage, state) || state.busy;
-      });
-      approvals.push(app.createNode('label', {
-        className: 'plugin-manager-approval',
-        children: [input, app.createNode('span', { text: app.t('plugins.package.approvePrivileges') })]
-      }));
-    }
-    const applyButton = managerButton(app.t('plugins.package.apply'), '', () => app.applyStagedPluginPackage(applyButton), {
-      disabled: !managerStageApproved(stage, state) || state.busy
-    });
-    const resetButton = managerButton(app.t('plugins.package.chooseAnother'), 'btn-cancel', () => {
-	  managerResetInstallSelection();
-    }, { disabled: !!state.busy });
-    sections.push(app.createNode('div', {
-      className: 'plugin-manager-stack',
-      children: approvals.concat([
-        app.createNode('div', { className: 'plugin-manager-actions', children: [resetButton, applyButton] })
-      ])
-    }));
-    managerRender(app.createNode('div', { className: 'plugin-manager-stack', children: sections }));
-  }
-
-	function managerRenderBatchStageReview(stages) {
-		const state = managerState();
-		managerSetHeader(app.t('plugins.package.batchReviewTitle'), app.t('plugins.package.batchReviewMeta', { count: stages.length }));
-		const needsUnsigned = stages.some(managerStageIsUnsigned);
-		const needsPublisherApproval = stages.some(managerStageNeedsPublisherApproval);
-		const canRememberPublishers = stages.some(managerStageCanRememberPublisher);
-		const needsPrivileges = stages.some((stage) => Array.isArray(stage.privilege_additions) && stage.privilege_additions.length);
-		const rows = stages.map((stage) => [
-			app.createNode('code', { className: 'plugin-manager-mono', text: stage.plugin_id || '' }),
-			app.createNode('span', { text: managerStageOperation(stage) }),
-			app.createNode('span', { text: stage.version || app.t('common.dash') }),
-			app.createNode('span', { text: managerStageSignatureText(stage) }),
-			app.createNode('span', { text: String(Array.isArray(stage.privilege_additions) ? stage.privilege_additions.length : 0) }),
-			app.createNode('span', { text: String(Array.isArray(stage.dependencies) ? stage.dependencies.length : 0) })
-		]);
-		const sections = [managerSection(app.t('plugins.package.summary'), [managerTable([
-			app.t('plugins.manager.plugin'), app.t('plugins.package.operation'), app.t('plugins.version'),
-			app.t('plugins.package.signatureState'), app.t('plugins.package.privilegeAdditions'), app.t('plugins.package.dependencies')
-		], rows)])];
-		const repositoryPlan = state.repositoryPlan || null;
-		if (repositoryPlan && Array.isArray(repositoryPlan.reused) && repositoryPlan.reused.length) {
-			sections.push(managerSection(app.t('plugins.repository.reused'), [managerList(repositoryPlan.reused.map((item) => item.plugin_id + ' ' + item.version))]));
-		}
-		if (needsUnsigned) sections.push(managerNotice(app.t(managerRequiresSignedPackages() ? 'plugins.package.batchUnsignedBlocked' : 'plugins.package.batchUnsignedWarning'), 'warning'));
-		if (needsPublisherApproval) sections.push(managerNotice(app.t('plugins.package.batchPublisherWarning'), 'warning'));
-		if (needsPrivileges) sections.push(managerNotice(app.t('plugins.package.batchPrivilegeWarning'), 'warning'));
-
-		const approvals = [];
-		let applyButton;
-		if (canRememberPublishers) {
-			const input = app.createNode('input', { attrs: { type: 'checkbox' } });
-			input.checked = !!state.rememberPublishers;
-			input.addEventListener('change', () => {
-				state.rememberPublishers = !!input.checked;
-			});
-			approvals.push(app.createNode('label', {
-				className: 'plugin-manager-approval',
-				children: [input, app.createNode('span', { text: app.t('plugins.package.rememberPublishersBatch') })]
-			}));
-		}
-		if (needsPrivileges) {
-			const input = app.createNode('input', { attrs: { type: 'checkbox' } });
-			input.checked = !!state.approvePrivileges;
-			input.addEventListener('change', () => {
-				state.approvePrivileges = !!input.checked;
-				applyButton.disabled = !managerStagesApproved(stages, state) || state.busy;
-			});
-			approvals.push(app.createNode('label', {
-				className: 'plugin-manager-approval',
-				children: [input, app.createNode('span', { text: app.t('plugins.package.approvePrivilegesBatch') })]
-			}));
-		}
-		applyButton = managerButton(app.t('plugins.package.applyBatch'), '', () => app.applyStagedPluginPackages(applyButton), {
-			disabled: !managerStagesApproved(stages, state) || state.busy
-		});
-		const resetButton = managerButton(app.t('plugins.package.chooseAnother'), 'btn-cancel', () => {
-			managerResetInstallSelection();
-		}, { disabled: !!state.busy });
-		sections.push(app.createNode('div', {
-			className: 'plugin-manager-stack',
-			children: approvals.concat([app.createNode('div', { className: 'plugin-manager-actions', children: [resetButton, applyButton] })])
-		}));
-		managerRender(app.createNode('div', { className: 'plugin-manager-stack', children: sections }));
-	}
-
-  function managerStageApproved(stage, state) {
-    const additions = Array.isArray(stage && stage.privilege_additions) ? stage.privilege_additions : [];
-		if (managerStageIsUnsigned(stage) && managerRequiresSignedPackages()) return false;
-    if (additions.length && !state.approvePrivileges) return false;
-    return true;
-  }
-
-	function managerStagesApproved(stages, state) {
-		return Array.isArray(stages) && stages.length > 0 && stages.every((stage) => managerStageApproved(stage, state));
-	}
-
-	function managerResetInstallSelection() {
-		const state = managerState();
-		const returnToRepositories = state.installReturnView === 'repositories';
-		state.stage = null;
-		state.stages = [];
-		state.repositoryPlan = null;
-		state.installReturnView = '';
-		state.rememberPublishers = false;
-		state.approvePrivileges = false;
-		if (returnToRepositories) {
-			state.view = 'repositories';
-			managerRenderNav();
-			managerLoadRepositories();
-			return;
-		}
-		managerRenderPackageInput();
-	}
-
-  app.stagePluginPackage = async function stagePluginPackage(packageFile, button) {
-    const state = managerState();
-    if (state.busy || !packageFile) return null;
-    state.busy = true;
-    managerRenderNav();
-    managerSetButtonBusy(button, true, app.t('plugins.package.staging'), app.t('plugins.package.stage'));
-    try {
-	  const headers = { 'Content-Type': packageFile.type || 'application/octet-stream' };
-	  const stage = await managerRawRequest('POST', packageArchivePath, packageFile, headers);
-      state.stage = stage;
-	  state.stages = [stage];
-	  state.repositoryPlan = null;
-	  state.installReturnView = '';
-		state.rememberPublishers = false;
-      state.approvePrivileges = false;
-      managerRenderStageReview();
-      return stage;
-    } catch (error) {
-      if (managerState().open) app.notify('error', app.t('plugins.package.stageFailed', { message: managerErrorText(error) }));
-      return null;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      managerSetButtonBusy(button, false, app.t('plugins.package.staging'), app.t('plugins.package.stage'));
-	  if (state.open && state.view === 'install' && managerActiveStages().length) managerRenderStageReview();
-    }
-  };
-
-	app.stagePluginPackages = async function stagePluginPackages(packageFiles, button) {
-		const state = managerState();
-		const packages = Array.isArray(packageFiles) ? packageFiles.filter(Boolean) : [];
-		if (state.busy || !packages.length || packages.length > 16) return null;
-		state.busy = true;
-		managerRenderNav();
-		managerSetButtonBusy(button, true, app.t('plugins.package.stagingBatch', { count: packages.length }), app.t('plugins.package.stage'));
-		try {
-			const stages = [];
-			for (let index = 0; index < packages.length; index += 1) {
-				const packageFile = packages[index];
-				const headers = { 'Content-Type': packageFile.type || 'application/octet-stream' };
-				const path = packageArchivePath + (packages.length > 1 ? '?defer_relationships=true' : '');
-				stages.push(await managerRawRequest('POST', path, packageFile, headers));
-			}
-			state.stages = stages;
-			state.stage = stages.length === 1 ? stages[0] : null;
-			state.repositoryPlan = null;
-			state.installReturnView = '';
-			state.rememberPublishers = false;
-			state.approvePrivileges = false;
-			managerRenderStageReview();
-			return stages;
-		} catch (error) {
-			if (managerState().open) app.notify('error', app.t('plugins.package.stageFailed', { message: managerErrorText(error) }));
-			return null;
-		} finally {
-			state.busy = false;
-			managerRenderNav();
-			managerSetButtonBusy(button, false, app.t('plugins.package.stagingBatch', { count: packages.length }), app.t('plugins.package.stage'));
-			if (state.open && state.view === 'install' && managerActiveStages().length) managerRenderStageReview();
-		}
-	};
-
-  app.applyStagedPluginPackage = async function applyStagedPluginPackage(button) {
-    const state = managerState();
-    const stage = state.stage;
-    if (state.busy || !stage || !managerStageApproved(stage, state)) return null;
-    state.busy = true;
-    managerRenderNav();
-    managerSetButtonBusy(button, true, app.t('plugins.package.applying'), app.t('plugins.package.apply'));
-    try {
-      const result = await managerAPIRequest('POST', '/api/plugin-packages/apply', {
-        stage_id: stage.id,
-        approved_privilege_digest: Array.isArray(stage.privilege_additions) && stage.privilege_additions.length ? stage.privilege_digest : '',
-		approve_unsigned: managerStageIsUnsigned(stage),
-		approve_publisher: managerStageNeedsPublisherApproval(stage),
-		remember_publisher: managerStageCanRememberPublisher(stage) && !!state.rememberPublishers
-      });
-      if (result && result.catalog) {
-        app.state.plugins.catalog = result.catalog;
-        app.state.plugins.data = Array.isArray(result.catalog.plugins) ? result.catalog.plugins : [];
-        if (typeof app.renderPluginsTable === 'function') app.renderPluginsTable();
-      } else if (typeof app.loadPlugins === 'function') {
-        await app.loadPlugins();
-      }
-      app.notify('success', app.t('plugins.package.applied', { id: stage.plugin_id, version: stage.version }));
-      app.closePluginManager(true);
-      return result;
-    } catch (error) {
-      app.notify('error', app.t('plugins.package.applyFailed', { message: managerErrorText(error) }));
-      return null;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      managerSetButtonBusy(button, false, app.t('plugins.package.applying'), app.t('plugins.package.apply'));
-    }
-  };
-
-	app.applyStagedPluginPackages = async function applyStagedPluginPackages(button) {
-		const state = managerState();
-		const stages = managerActiveStages();
-		if (state.busy || stages.length < 2 || !managerStagesApproved(stages, state)) return null;
-		state.busy = true;
-		managerRenderNav();
-		managerSetButtonBusy(button, true, app.t('plugins.package.applyingBatch'), app.t('plugins.package.applyBatch'));
-		try {
-			const result = await managerAPIRequest('POST', '/api/plugin-packages/apply-batch', {
-				stages: stages.map((stage) => ({
-					stage_id: stage.id,
-					approved_privilege_digest: Array.isArray(stage.privilege_additions) && stage.privilege_additions.length ? stage.privilege_digest : '',
-					approve_unsigned: managerStageIsUnsigned(stage),
-					approve_publisher: managerStageNeedsPublisherApproval(stage),
-					remember_publisher: managerStageCanRememberPublisher(stage) && !!state.rememberPublishers
-				}))
-			});
-			if (result && result.catalog) {
-				app.state.plugins.catalog = result.catalog;
-				app.state.plugins.data = Array.isArray(result.catalog.plugins) ? result.catalog.plugins : [];
-				if (typeof app.renderPluginsTable === 'function') app.renderPluginsTable();
-			} else if (typeof app.loadPlugins === 'function') {
-				await app.loadPlugins();
-			}
-			app.notify('success', app.t('plugins.package.batchApplied', { count: stages.length }));
-			app.closePluginManager(true);
-			return result;
-		} catch (error) {
-			app.notify('error', app.t('plugins.package.applyFailed', { message: managerErrorText(error) }));
-			return null;
-		} finally {
-			state.busy = false;
-			managerRenderNav();
-			managerSetButtonBusy(button, false, app.t('plugins.package.applyingBatch'), app.t('plugins.package.applyBatch'));
-		}
-	};
-
-	function managerRepositoryByID(repositoryID) {
-		const id = String(repositoryID || '').trim();
-		return managerState().repositories.find((repository) => repository && repository.id === id) || null;
-	}
-
-	function managerRepositoryProvenanceStatus(pluginID) {
-		return managerState().provenance.find((item) => item && item.plugin_id === pluginID) || null;
-	}
-
-	function managerRepositoryPolicy(pluginID) {
-		return managerState().repositoryPolicies.find((item) => item && item.plugin_id === pluginID) || null;
-	}
-
-	function managerRepositoryUpdateStatusText(status) {
-		const key = 'plugins.repository.updateStatus.' + String(status || 'unavailable');
-		return app.t(key);
-	}
-
-	function managerRenderRepositoryPolicyForm(update) {
-		const state = managerState();
-		const pluginID = String(update && update.plugin_id || state.repositoryPolicyPluginID || '').trim();
-		const existing = managerRepositoryPolicy(pluginID);
-		const repositorySelect = app.createNode('select');
-		state.repositories.forEach((repository) => repositorySelect.appendChild(app.createNode('option', {
-			text: repository.name || repository.id,
-			attrs: { value: repository.id }
-		})));
-		repositorySelect.value = existing && existing.repository_id || update && update.repository_id || state.selectedRepositoryID || '';
-		const channelSelect = app.createNode('select', { children: [
-			app.createNode('option', { text: app.t('plugins.repository.channel.stable'), attrs: { value: 'stable' } }),
-			app.createNode('option', { text: app.t('plugins.repository.channel.preview'), attrs: { value: 'preview' } })
-		] });
-		channelSelect.value = existing && existing.channel || update && update.channel || 'stable';
-		const pinInput = app.createNode('input', { attrs: {
-			type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '64', placeholder: app.t('plugins.repository.policy.pinPlaceholder')
-		} });
-		pinInput.value = existing && existing.pinned_version || '';
-		const holdInput = app.createNode('input', { attrs: { type: 'checkbox' } });
-		holdInput.checked = !!(existing && existing.hold);
-		const holdControl = app.createNode('label', {
-			className: 'plugin-manager-approval',
-			children: [holdInput, app.createNode('span', { text: app.t('plugins.repository.policy.holdHint') })]
-		});
-		let saveButton;
-		saveButton = managerButton(app.t('common.save'), '', async () => {
-			if (state.busy || !pluginID || !repositorySelect.value) return;
-			state.busy = true;
-			managerRenderNav();
-			managerSetButtonBusy(saveButton, true, app.t('plugins.repository.policy.saving'), app.t('common.save'));
-			try {
-				await managerAPIRequest('PUT', '/api/plugin-repository-policies', {
-					plugin_id: pluginID,
-					repository_id: repositorySelect.value,
-					channel: channelSelect.value,
-					pinned_version: String(pinInput.value || '').trim(),
-					hold: !!holdInput.checked
-				});
-				state.repositoryPolicyPluginID = '';
-				app.notify('success', app.t('plugins.repository.policy.saved', { id: pluginID }));
-				await managerLoadRepositories();
-			} catch (error) {
-				app.notify('error', app.t('plugins.repository.policy.saveFailed', { message: managerErrorText(error) }));
-			} finally {
-				state.busy = false;
-				managerRenderNav();
-				managerSetButtonBusy(saveButton, false, app.t('plugins.repository.policy.saving'), app.t('common.save'));
-			}
-		}, { disabled: !!state.busy || !state.repositories.length });
-		const cancelButton = managerButton(app.t('common.cancel'), 'btn-cancel', () => {
-			state.repositoryPolicyPluginID = '';
-			managerRenderRepositories();
-		}, { disabled: !!state.busy });
-		const actions = [cancelButton, saveButton];
-		if (existing) {
-			actions.unshift(managerButton(app.t('plugins.repository.policy.remove'), 'plugin-manager-danger-btn', async () => {
-				if (state.busy) return;
-				const confirmed = await app.confirmAction({
-					title: app.t('plugins.repository.policy.removeTitle'),
-					message: app.t('plugins.repository.policy.removeConfirm', { id: pluginID }),
-					confirmText: app.t('plugins.repository.policy.remove'),
-					cancelText: app.t('common.cancel'),
-					danger: true
-				});
-				if (!confirmed) return;
-				state.busy = true;
-				managerRenderNav();
-				try {
-					await managerAPIRequest('DELETE', '/api/plugin-repository-policies', { plugin_id: pluginID });
-					state.repositoryPolicyPluginID = '';
-					app.notify('success', app.t('plugins.repository.policy.removed', { id: pluginID }));
-					await managerLoadRepositories();
-				} catch (error) {
-					app.notify('error', app.t('plugins.repository.policy.removeFailed', { message: managerErrorText(error) }));
-				} finally {
-					state.busy = false;
-					managerRenderNav();
-				}
-			}, { disabled: !!state.busy }));
-		}
-		return managerSection(app.t('plugins.repository.policy.editTitle', { id: pluginID }), [
-			app.createNode('div', { className: 'plugin-manager-form-grid', children: [
-				managerField(app.t('plugins.repository.selected'), repositorySelect),
-				managerField(app.t('plugins.repository.channel'), channelSelect),
-				managerField(app.t('plugins.repository.policy.pin'), pinInput, app.t('plugins.repository.policy.pinHint')),
-				managerField(app.t('plugins.repository.policy.hold'), holdControl)
-			] }),
-			app.createNode('div', { className: 'plugin-manager-inline-actions', children: actions })
-		]);
-	}
-
-	function managerRepositoryStatusText(target) {
-		if (target && target.revoked) return app.t('plugins.repository.status.revoked');
-		const provenance = managerRepositoryProvenanceStatus(target && target.plugin_id);
-		if (provenance && provenance.version === target.version) {
-			const key = 'plugins.repository.status.' + String(provenance.status || 'trusted');
-			return app.t(key);
-		}
-		const installed = managerPlugin(target && target.plugin_id);
-		if (installed && installed.version === target.version) return app.t('plugins.repository.status.installed');
-		if (installed && installed.version) return app.t('plugins.repository.status.installedVersion', { version: installed.version });
-		return app.t('plugins.repository.status.available');
-	}
-
-	function managerRenderRepositoryForm() {
-		const state = managerState();
-		const idInput = app.createNode('input', { attrs: { type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false' } });
-		const nameInput = app.createNode('input', { attrs: { type: 'text', maxlength: '128', autocomplete: 'off' } });
-		const metadataInput = app.createNode('input', { attrs: { type: 'url', autocomplete: 'off', spellcheck: 'false', placeholder: 'https://example.com/metadata/' } });
-		const targetsInput = app.createNode('input', { attrs: { type: 'url', autocomplete: 'off', spellcheck: 'false', placeholder: 'https://example.com/targets/' } });
-		const channelSelect = app.createNode('select', { children: [
-			app.createNode('option', { text: app.t('plugins.repository.channel.stable'), attrs: { value: 'stable' } }),
-			app.createNode('option', { text: app.t('plugins.repository.channel.preview'), attrs: { value: 'preview' } })
-		] });
-		const rootInput = app.createNode('textarea', { attrs: { rows: '5', autocomplete: 'off', spellcheck: 'false', placeholder: app.t('plugins.repository.rootPlaceholder') } });
-		const addButton = managerButton(app.t('plugins.repository.add'), '', async () => {
-			let root;
-			try {
-				root = JSON.parse(String(rootInput.value || '').trim());
-			} catch (_) {
-				app.notify('error', app.t('plugins.repository.rootInvalid'));
-				rootInput.focus();
-				return;
-			}
-			const request = {
-				id: String(idInput.value || '').trim(),
-				name: String(nameInput.value || '').trim(),
-				metadata_url: String(metadataInput.value || '').trim(),
-				targets_url: String(targetsInput.value || '').trim(),
-				channel: String(channelSelect.value || 'stable'),
-				root
-			};
-			if (!request.id || !request.name || !request.metadata_url || !request.targets_url) {
-				app.notify('error', app.t('plugins.repository.required'));
-				return;
-			}
-			state.busy = true;
-			managerRenderNav();
-			managerSetButtonBusy(addButton, true, app.t('plugins.repository.adding'), app.t('plugins.repository.add'));
-			try {
-				const repository = await managerAPIRequest('POST', '/api/plugin-repositories', request);
-				state.selectedRepositoryID = repository.id;
-				state.repositoryFormOpen = false;
-				app.notify('success', app.t('plugins.repository.added', { name: repository.name || repository.id }));
-				await managerLoadRepositories();
-			} catch (error) {
-				app.notify('error', app.t('plugins.repository.addFailed', { message: managerErrorText(error) }));
-			} finally {
-				state.busy = false;
-				managerRenderNav();
-				managerSetButtonBusy(addButton, false, app.t('plugins.repository.adding'), app.t('plugins.repository.add'));
-			}
-		});
-		return managerSection(app.t('plugins.repository.addTitle'), [
-			app.createNode('div', { className: 'plugin-manager-form-grid', children: [
-				managerField(app.t('plugins.repository.id'), idInput),
-				managerField(app.t('plugins.repository.name'), nameInput),
-				managerField(app.t('plugins.repository.metadataURL'), metadataInput, '', true),
-				managerField(app.t('plugins.repository.targetsURL'), targetsInput, '', true),
-				managerField(app.t('plugins.repository.channel'), channelSelect),
-				managerField(app.t('plugins.repository.root'), rootInput, app.t('plugins.repository.rootHint'), true)
-			] }),
-			app.createNode('div', { className: 'plugin-manager-inline-actions', children: [addButton] })
-		]);
-	}
-
-	function managerRenderRepositories() {
-		const state = managerState();
-		managerSetHeader(app.t('plugins.repository.title'), app.t('plugins.repository.meta'));
-		const sections = [];
-		const unhealthy = state.provenance.filter((item) => item && item.status && item.status !== 'trusted');
-		if (unhealthy.length) {
-			sections.push(managerNotice(app.t('plugins.repository.provenanceWarning', { count: unhealthy.length }), 'warning'));
-			sections.push(managerSection(app.t('plugins.repository.installedTrust'), [managerList(unhealthy.map((item) => {
-				const reason = item.revocation_reason ? ': ' + item.revocation_reason : '';
-				return item.plugin_id + ' ' + item.version + ' / ' + app.t('plugins.repository.status.' + item.status) + reason;
-			}))]));
-		}
-		const addToggle = managerButton(
-			state.repositoryFormOpen ? app.t('common.cancel') : app.t('plugins.repository.add'),
-			'mini-btn',
-			() => {
-				state.repositoryFormOpen = !state.repositoryFormOpen;
-				managerRenderRepositories();
-			},
-			{ disabled: !!state.busy }
-		);
-		if (!state.repositories.length) {
-			sections.push(managerSection(app.t('plugins.repository.configured'), [managerEmpty(app.t('plugins.repository.empty'))], addToggle));
-			if (state.repositoryFormOpen) sections.push(managerRenderRepositoryForm());
-			managerRender(app.createNode('div', { className: 'plugin-manager-stack', children: sections }));
-			return;
-		}
-		const selector = app.createNode('select');
-		state.repositories.forEach((repository) => selector.appendChild(app.createNode('option', {
-			text: (repository.name || repository.id) + ' / ' + repository.channel,
-			attrs: { value: repository.id }
-		})));
-		selector.value = state.selectedRepositoryID || state.repositories[0].id;
-		selector.addEventListener('change', () => {
-			state.selectedRepositoryID = selector.value;
-			managerLoadRepositories();
-		});
-		const repository = managerRepositoryByID(selector.value);
-		let refreshButton;
-		refreshButton = managerButton(app.t('plugins.repository.refresh'), 'mini-btn', () => managerRefreshRepository(refreshButton), { disabled: !!state.busy });
-		const deleteButton = managerButton(app.t('plugins.repository.delete'), 'mini-btn plugin-manager-danger-btn', () => managerDeleteRepository(repository), { disabled: !!state.busy });
-		sections.push(managerSection(app.t('plugins.repository.configured'), [
-			app.createNode('div', { className: 'plugin-manager-form-grid', children: [managerField(app.t('plugins.repository.selected'), selector, '', true)] }),
-			repository ? managerFacts([
-				{ label: app.t('plugins.repository.channel'), value: repository.channel },
-				{ label: app.t('plugins.repository.targets'), value: String(repository.target_count || 0) },
-				{ label: app.t('plugins.repository.lastRefresh'), value: managerFormatDate(repository.last_refresh_at) },
-				{ label: app.t('plugins.repository.metadataVersion'), value: String(repository.targets_version || 0) },
-				{ label: app.t('plugins.repository.metadataURL'), value: repository.metadata_url, title: repository.metadata_url },
-				{ label: app.t('plugins.repository.targetsURL'), value: repository.targets_url, title: repository.targets_url }
-			]) : null,
-			app.createNode('div', { className: 'plugin-manager-inline-actions', children: [refreshButton, deleteButton] })
-		], addToggle));
-		if (state.repositoryFormOpen) sections.push(managerRenderRepositoryForm());
-		if (state.repositoryUpdates.length) {
-			const updateRows = state.repositoryUpdates.map((update) => {
-				const policy = managerRepositoryPolicy(update.plugin_id);
-				const editButton = managerButton(app.t('plugins.repository.policy.edit'), 'mini-btn', () => {
-					state.repositoryPolicyPluginID = update.plugin_id;
-					managerRenderRepositories();
-				}, { disabled: !!state.busy });
-				let updateButton = null;
-				if (update.status === 'update_available' && update.target) {
-					updateButton = managerButton(app.t('plugins.repository.prepare'), 'mini-btn', () => managerPrepareRepositoryTarget(update.target, updateButton), { disabled: !!state.busy });
-				}
-				return [
-					app.createNode('code', { className: 'plugin-manager-mono', text: update.plugin_id || '' }),
-					app.createNode('span', { text: update.current_version || app.t('common.dash') }),
-					app.createNode('span', { text: update.available_version || app.t('common.dash') }),
-					app.createNode('span', { text: managerRepositoryUpdateStatusText(update.status), title: update.reason || '' }),
-					app.createNode('span', { text: policy && policy.pinned_version || app.t('common.dash') }),
-					app.createNode('span', { text: policy && policy.hold ? app.t('common.yes') : app.t('common.no') }),
-					app.createNode('div', { className: 'plugin-manager-inline-actions', children: [updateButton, editButton].filter(Boolean) })
-				];
-			});
-			sections.push(managerSection(app.t('plugins.repository.updates'), [managerTable([
-				app.t('plugins.manager.plugin'), app.t('plugins.package.currentVersion'), app.t('plugins.repository.availableVersion'),
-				app.t('common.status'), app.t('plugins.repository.policy.pin'), app.t('plugins.repository.policy.hold'), app.t('common.actions')
-			], updateRows)]));
-		}
-		if (state.repositoryPolicyPluginID) {
-			const update = state.repositoryUpdates.find((item) => item && item.plugin_id === state.repositoryPolicyPluginID) || { plugin_id: state.repositoryPolicyPluginID };
-			sections.push(managerRenderRepositoryPolicyForm(update));
-		}
-		if (state.repositoryCatalogError) sections.push(managerNotice(state.repositoryCatalogError, 'warning'));
-		const targets = state.repositoryCatalog && Array.isArray(state.repositoryCatalog.targets)
-			? state.repositoryCatalog.targets.filter((target) => !repository || target.channel === repository.channel)
-			: [];
-		if (!targets.length) {
-			sections.push(managerSection(app.t('plugins.repository.catalog'), [managerEmpty(app.t('plugins.repository.catalogEmpty'))]));
-		} else {
-			const rows = targets.map((target) => {
-				let installButton;
-				installButton = managerButton(
-					target.revoked ? app.t('plugins.repository.revoked') : app.t('plugins.repository.prepare'),
-					'mini-btn',
-					() => managerPrepareRepositoryTarget(target, installButton),
-					{ disabled: !!state.busy || !!target.revoked, title: target.revocation_reason || '' }
-				);
-				return [
-					app.createNode('span', { text: target.name || target.plugin_id, title: target.description || target.plugin_id }),
-					app.createNode('code', { className: 'plugin-manager-mono', text: target.version || '' }),
-					app.createNode('span', { text: target.stability || target.channel || '' }),
-					app.createNode('span', { text: String(Array.isArray(target.dependencies) ? target.dependencies.filter((item) => !item.optional).length : 0) }),
-					app.createNode('span', { text: managerRepositoryStatusText(target), title: target.revocation_reason || '' }),
-					installButton
-				];
-			});
-			sections.push(managerSection(app.t('plugins.repository.catalog'), [managerTable([
-				app.t('plugins.manager.plugin'), app.t('plugins.version'), app.t('plugins.stability'),
-				app.t('plugins.package.dependencies'), app.t('common.status'), app.t('common.actions')
-			], rows)]));
-		}
-		managerRender(app.createNode('div', { className: 'plugin-manager-stack', children: sections }));
-	}
-
-	async function managerLoadRepositories() {
-		const state = managerState();
-		const requestID = managerNextRequest();
-		managerSetHeader(app.t('plugins.repository.title'), app.t('plugins.repository.meta'));
-		managerRender(managerLoading());
-		try {
-			const values = await Promise.all([
-				managerAPIRequest('GET', '/api/plugin-repositories'),
-				managerAPIRequest('GET', '/api/plugin-packages/provenance'),
-				managerAPIRequest('GET', '/api/plugin-repository-policies'),
-				managerAPIRequest('GET', '/api/plugin-repositories/updates')
-			]);
-			if (!managerRequestCurrent(requestID, 'repositories')) return;
-			state.repositories = Array.isArray(values[0]) ? values[0] : [];
-			state.provenance = Array.isArray(values[1]) ? values[1] : [];
-			state.repositoryPolicies = Array.isArray(values[2]) ? values[2] : [];
-			state.repositoryUpdates = Array.isArray(values[3]) ? values[3] : [];
-			if (!managerRepositoryByID(state.selectedRepositoryID)) {
-				state.selectedRepositoryID = state.repositories.length ? state.repositories[0].id : '';
-			}
-			state.repositoryCatalog = null;
-			state.repositoryCatalogError = '';
-			if (state.selectedRepositoryID) {
-				try {
-					state.repositoryCatalog = await managerAPIRequest('GET', '/api/plugin-repositories/catalog?repository_id=' + encodeURIComponent(state.selectedRepositoryID));
-				} catch (error) {
-					state.repositoryCatalogError = managerErrorText(error);
-				}
-			}
-			if (managerRequestCurrent(requestID, 'repositories')) managerRenderRepositories();
-		} catch (error) {
-			if (managerRequestCurrent(requestID, 'repositories')) managerShowError(error, managerLoadRepositories);
-		}
-	}
-
-	async function managerRefreshRepository(button) {
-		const state = managerState();
-		if (state.busy || !state.selectedRepositoryID) return;
-		state.busy = true;
-		managerRenderNav();
-		managerSetButtonBusy(button, true, app.t('plugins.repository.refreshing'), app.t('plugins.repository.refresh'));
-		try {
-			await managerAPIRequest('POST', '/api/plugin-repositories/refresh', { repository_id: state.selectedRepositoryID });
-			app.notify('success', app.t('plugins.repository.refreshed'));
-			await managerLoadRepositories();
-		} catch (error) {
-			app.notify('error', app.t('plugins.repository.refreshFailed', { message: managerErrorText(error) }));
-		} finally {
-			state.busy = false;
-			managerRenderNav();
-			managerSetButtonBusy(button, false, app.t('plugins.repository.refreshing'), app.t('plugins.repository.refresh'));
-		}
-	}
-
-	async function managerDeleteRepository(repository) {
-		if (!repository) return;
-		const confirmed = await app.confirmAction({
-			title: app.t('plugins.repository.deleteTitle'),
-			message: app.t('plugins.repository.deleteConfirm', { name: repository.name || repository.id }),
-			confirmText: app.t('plugins.repository.delete'),
-			danger: true
-		});
-		if (!confirmed) return;
-		const state = managerState();
-		state.busy = true;
-		managerRenderNav();
-		try {
-			await managerAPIRequest('DELETE', '/api/plugin-repositories', { id: repository.id });
-			state.selectedRepositoryID = '';
-			app.notify('success', app.t('plugins.repository.deleted', { name: repository.name || repository.id }));
-			await managerLoadRepositories();
-		} catch (error) {
-			app.notify('error', app.t('plugins.repository.deleteFailed', { message: managerErrorText(error) }));
-		} finally {
-			state.busy = false;
-			managerRenderNav();
-		}
-	}
-
-	async function managerPrepareRepositoryTarget(target, button) {
-		const state = managerState();
-		if (state.busy || !state.selectedRepositoryID || !target || target.revoked) return;
-		state.busy = true;
-		managerRenderNav();
-		managerSetButtonBusy(button, true, app.t('plugins.repository.preparing'), app.t('plugins.repository.prepare'));
-		try {
-			const plan = await managerAPIRequest('POST', '/api/plugin-repositories/plan', {
-				repository_id: state.selectedRepositoryID,
-				plugin_id: target.plugin_id,
-				version: target.version
-			});
-			const stages = plan && Array.isArray(plan.stages) ? plan.stages : [];
-			if (!stages.length) {
-				app.notify('success', app.t('plugins.repository.noChanges'));
-				return;
-			}
-			state.repositoryPlan = plan;
-			state.stages = stages;
-			state.stage = stages.length === 1 ? stages[0] : null;
-			state.installReturnView = 'repositories';
-			state.rememberPublishers = false;
-			state.approvePrivileges = false;
-			state.view = 'install';
-		} catch (error) {
-			app.notify('error', app.t('plugins.repository.prepareFailed', { message: managerErrorText(error) }));
-		} finally {
-			state.busy = false;
-			managerRenderNav();
-			managerSetButtonBusy(button, false, app.t('plugins.repository.preparing'), app.t('plugins.repository.prepare'));
-			if (state.open && state.view === 'install' && managerActiveStages().length) managerRenderStageReview();
-			else if (state.open && state.view === 'repositories') managerRenderRepositories();
-		}
-	}
-
-  function managerTrustPage(state, key, items) {
-    const total = items.length;
-    const totalPages = Math.max(1, Math.ceil(total / trustPageSize));
-    const page = Math.min(Math.max(1, Number(state[key]) || 1), totalPages);
-    const offset = (page - 1) * trustPageSize;
-    state[key] = page;
-    return {
-      items: items.slice(offset, offset + trustPageSize),
-      page,
-      totalPages,
-      total,
-      start: total ? offset + 1 : 0,
-      end: Math.min(offset + trustPageSize, total)
-    };
-  }
-
-  function managerTrustPagination(state, key, pageInfo) {
-    if (!pageInfo || pageInfo.totalPages <= 1) return null;
-    const goToPage = (page) => {
-      state[key] = page;
-      managerRenderTrust(true);
-    };
-    return app.createNode('div', {
-      className: 'table-pagination plugin-manager-trust-pagination',
-      children: [
-        app.createNode('div', {
-          className: 'table-pagination-summary',
-          text: app.t('pagination.summary', { start: pageInfo.start, end: pageInfo.end, total: pageInfo.total })
-        }),
-        app.createNode('div', {
-          className: 'table-pagination-actions',
-          children: [
-            managerButton(app.t('pagination.previous'), 'pagination-btn', () => goToPage(pageInfo.page - 1), { disabled: pageInfo.page <= 1 }),
-            app.createNode('span', {
-              className: 'pagination-page-label',
-              text: app.t('pagination.page', { page: pageInfo.page, totalPages: pageInfo.totalPages })
-            }),
-            managerButton(app.t('pagination.next'), 'pagination-btn', () => goToPage(pageInfo.page + 1), { disabled: pageInfo.page >= pageInfo.totalPages })
-          ]
-        })
-      ]
-    });
-  }
-
-  function managerTrustActiveRow(state, key) {
-	const remove = managerButton(app.t('plugins.trust.revoke'), 'mini-btn plugin-manager-danger-btn', () => app.deletePluginTrustKey(key), { disabled: !!state.busy });
-    return [
-      app.createNode('span', { text: key.name || app.t('common.dash') }),
-      app.createNode('code', { className: 'plugin-manager-mono', text: key.id || '', title: key.id || '' }),
-      app.createNode('code', { className: 'plugin-manager-mono', text: managerShortText(key.public_key, 30), title: key.public_key || '' }),
-	  app.createNode('span', { text: managerTrustScopeSummary(key.scope), title: managerTrustScopeDetail(key.scope) }),
-      app.createNode('span', { text: managerFormatDate(key.created_at) }),
-      remove
-    ];
-  }
-
-  function managerTrustRevokedRow(key) {
-    return [
-      app.createNode('span', { text: key.name || app.t('common.dash') }),
-      app.createNode('code', { className: 'plugin-manager-mono', text: key.id || '', title: key.id || '' }),
-      app.createNode('code', { className: 'plugin-manager-mono', text: managerShortText(key.public_key, 30), title: key.public_key || '' }),
-	  app.createNode('span', { text: managerTrustScopeSummary(key.scope), title: managerTrustScopeDetail(key.scope) }),
-      app.createNode('span', { text: managerFormatDate(key.revoked_at) }),
-      app.createNode('code', {
-        className: 'plugin-manager-mono',
-        text: key.replaced_by || app.t('common.dash'),
-        title: key.replaced_by ? app.t('plugins.trust.replacedBy', { id: key.replaced_by }) : ''
-      })
-    ];
-  }
-
-  function managerRenderTrust(preserveScroll) {
-    const state = managerState();
-    managerSetHeader(app.t('plugins.trust.title'), app.t('plugins.trust.meta'));
-    const activeKeys = state.trustKeys.filter((key) => key && key.status !== 'revoked').sort((left, right) => {
-      return String(left.name || left.id || '').localeCompare(String(right.name || right.id || ''));
-    });
-    const revokedKeys = state.trustKeys.filter((key) => key && key.status === 'revoked').sort((left, right) => {
-      return String(right.revoked_at || '').localeCompare(String(left.revoked_at || '')) || String(left.id || '').localeCompare(String(right.id || ''));
-    });
-    const activePage = managerTrustPage(state, 'trustActivePage', activeKeys);
-    const revokedPage = managerTrustPage(state, 'trustRevokedPage', revokedKeys);
-    const sections = [];
-
-    if (!state.trustKeys.length) {
-      sections.push(managerSection(app.t('plugins.trust.activeList'), [managerEmpty(app.t('plugins.trust.empty'))]));
-    } else {
-      const activeList = activePage.total
-        ? managerTable([
-        app.t('plugins.trust.name'),
-        app.t('plugins.trust.keyID'),
-        app.t('plugins.trust.publicKey'),
-		  app.t('plugins.trust.scope'),
-        app.t('plugins.manager.createdAt'),
-        app.t('common.actions')
-          ], activePage.items.map((key) => managerTrustActiveRow(state, key)))
-        : managerEmpty(app.t('plugins.trust.activeEmpty'));
-      sections.push(managerSection(app.t('plugins.trust.activeList'), [
-        activeList,
-        managerTrustPagination(state, 'trustActivePage', activePage)
-      ]));
-    }
-
-    if (revokedPage.total) {
-      const history = managerDisclosure(app.t('plugins.trust.revokedHistory', { count: revokedPage.total }), [
-        managerTable([
-          app.t('plugins.trust.name'),
-          app.t('plugins.trust.keyID'),
-          app.t('plugins.trust.publicKey'),
-		  app.t('plugins.trust.scope'),
-          app.t('plugins.trust.revokedAt'),
-          app.t('plugins.trust.replacement')
-        ], revokedPage.items.map(managerTrustRevokedRow)),
-        managerTrustPagination(state, 'trustRevokedPage', revokedPage)
-      ]);
-      history.classList.add('plugin-manager-trust-history');
-      history.open = state.trustRevokedOpen;
-      history.addEventListener('toggle', () => {
-        state.trustRevokedOpen = !!history.open;
-      });
-      sections.push(history);
-    }
-    const scrollTop = preserveScroll && app.el.pluginManagerBody ? app.el.pluginManagerBody.scrollTop : 0;
-    managerRender(app.createNode('div', {
-      className: 'plugin-manager-stack',
-	  children: sections
-    }));
-    if (preserveScroll && app.el.pluginManagerBody) app.el.pluginManagerBody.scrollTop = scrollTop;
-    managerFocusInitial();
-  }
-
-  function managerTrustScopeDetail(scope) {
-	if (!scope || typeof scope !== 'object') return app.t('plugins.trust.scopeGlobalDetail');
-	const permissions = Array.isArray(scope.permissions) ? scope.permissions : [];
-	const permissionsRestricted = !!scope.permissions_restricted || permissions.length > 0;
-	return [
-	  Array.isArray(scope.plugin_ids) && scope.plugin_ids.length ? app.t('plugins.trust.scopePlugins') + ': ' + scope.plugin_ids.join(', ') : '',
-	  permissionsRestricted ? app.t('plugins.trust.scopePermissions') + ': ' + (permissions.length ? permissions.join(', ') : app.t('plugins.trust.scopeNoPermissions')) : '',
-	  Array.isArray(scope.execution_tiers) && scope.execution_tiers.length ? app.t('plugins.trust.scopeTier') + ': ' + scope.execution_tiers.join(', ') : '',
-	  Array.isArray(scope.stabilities) && scope.stabilities.length ? app.t('plugins.trust.scopeStabilities') + ': ' + scope.stabilities.join(', ') : ''
-	].filter(Boolean).join('\n') || app.t('plugins.trust.scopeGlobalDetail');
-  }
-
-  function managerTrustScopeSummary(scope) {
-	if (!scope || typeof scope !== 'object') return app.t('plugins.trust.scopeGlobal');
-	let count = ['plugin_ids', 'permissions', 'execution_tiers', 'stabilities'].reduce((total, key) => {
-	  return total + (Array.isArray(scope[key]) ? scope[key].length : 0);
-	}, 0);
-	if (scope.permissions_restricted && (!Array.isArray(scope.permissions) || !scope.permissions.length)) count += 1;
-	return count ? app.t('plugins.trust.scopeRestricted', { count }) : app.t('plugins.trust.scopeGlobal');
-  }
-
-  async function managerLoadTrust() {
-    const requestID = managerNextRequest();
-    managerSetHeader(app.t('plugins.trust.title'), app.t('plugins.trust.meta'));
-    managerRender(managerLoading());
-    try {
-      const keys = await managerAPIRequest('GET', '/api/plugin-trust');
-      if (!managerRequestCurrent(requestID, 'trust')) return;
-      managerState().trustKeys = Array.isArray(keys) ? keys : [];
-      managerRenderTrust();
-    } catch (error) {
-      if (managerRequestCurrent(requestID, 'trust')) managerShowError(error, managerLoadTrust);
-    }
-  }
-
-  app.addPluginTrustKey = async function addPluginTrustKey(name, publicKey, replaces, scope, button) {
-	if (button === undefined && scope && typeof scope === 'object' && (scope.tagName || scope.classList)) {
-	  button = scope;
-	  scope = null;
-	}
-	if (button === undefined && replaces && typeof replaces === 'object') {
-	  button = replaces;
-	  replaces = '';
-	  scope = null;
-	}
-    const state = managerState();
-    const normalizedName = String(name || '').trim();
-    const normalizedKey = String(publicKey || '').trim();
-    if (state.busy) return null;
-    if (!normalizedName || !normalizedKey) {
-      app.notify('error', app.t('plugins.trust.required'));
-      return null;
-    }
-    state.busy = true;
-    managerRenderNav();
-    managerSetButtonBusy(button, true, app.t('plugins.trust.adding'), app.t('plugins.trust.add'));
-    try {
-	  const body = { name: normalizedName, public_key: normalizedKey };
-	  if (String(replaces || '').trim()) body.replaces = String(replaces).trim();
-	  if (scope && typeof scope === 'object') body.scope = scope;
-	  const key = await managerAPIRequest('POST', '/api/plugin-trust', body);
-      app.notify('success', app.t('plugins.trust.added', { name: key.name || normalizedName }));
-      await managerLoadTrust();
-      return key;
-    } catch (error) {
-      app.notify('error', app.t('plugins.trust.addFailed', { message: managerErrorText(error) }));
-      return null;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      managerSetButtonBusy(button, false, app.t('plugins.trust.adding'), app.t('plugins.trust.add'));
-      if (state.open && state.view === 'trust') managerRenderTrust();
-    }
-  };
-
-  app.deletePluginTrustKey = async function deletePluginTrustKey(key) {
-    const state = managerState();
-    if (state.busy || !key || !key.id) return false;
-    const confirmed = await app.confirmAction({
-      title: app.t('plugins.trust.deleteTitle'),
-      message: app.t('plugins.trust.deleteConfirm', { name: key.name || key.id }),
-	  confirmText: app.t('plugins.trust.revoke'),
-      danger: true
-    });
-    if (!confirmed) return false;
-    state.busy = true;
-    managerRenderNav();
-    try {
-      await managerAPIRequest('DELETE', '/api/plugin-trust', { id: key.id });
-      app.notify('success', app.t('plugins.trust.deleted', { name: key.name || key.id }));
-      await managerLoadTrust();
-      return true;
-    } catch (error) {
-      app.notify('error', app.t('plugins.trust.deleteFailed', { message: managerErrorText(error) }));
-      return false;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      if (state.open && state.view === 'trust') managerRenderTrust();
-    }
-  };
 
   function managerAuditDetails(value) {
     try {
@@ -1833,37 +678,12 @@
       isolation ? { label: app.t('plugins.manager.hostProcesses'), value: String(Number(isolation.process_count || 0)) + ' / ' + app.t('plugins.manager.restarts') + ' ' + String(Number(isolation.restart_count || 0)), title: isolationDetail } : null,
       isolation ? { label: app.t('plugins.manager.hostMemory'), value: app.formatBytes(Number(isolation.rss_bytes || 0)), title: isolationDetail } : null
     ]);
-    const purge = app.createNode('input', { attrs: { type: 'checkbox' } });
-    const force = app.createNode('input', { attrs: { type: 'checkbox' } });
-    const uninstall = managerButton(app.t('plugins.uninstall.action'), 'plugin-manager-danger-btn', () => {
-      app.uninstallPluginPackage(plugin.id, { purgeData: !!purge.checked, force: !!force.checked }, uninstall);
-    }, { disabled: !!state.busy });
-    const danger = app.createNode('div', {
-      className: 'plugin-manager-danger-zone',
-      children: [
-        app.createNode('div', {
-          children: [
-            app.createNode('h3', { text: app.t('plugins.uninstall.title') }),
-            app.createNode('p', { text: app.t('plugins.uninstall.meta') })
-          ]
-        }),
-        app.createNode('div', {
-          className: 'plugin-manager-danger-controls',
-          children: [
-            app.createNode('label', { className: 'plugin-manager-approval', children: [purge, app.createNode('span', { text: app.t('plugins.uninstall.purgeData') })] }),
-            app.createNode('label', { className: 'plugin-manager-approval', children: [force, app.createNode('span', { text: app.t('plugins.uninstall.force') })] }),
-            uninstall
-          ]
-        })
-      ]
-    });
     managerRender(app.createNode('div', {
       className: 'plugin-manager-stack',
 	  children: [
         managerSection(app.t('plugins.manager.overview'), [summaryFacts]),
         managerRenderProbation(state.probation, state.probationGroup),
-        managerDisclosure(app.t('plugins.manager.technicalDetails'), [technicalFacts]),
-        managerRemoteInstallEnabled() ? managerDisclosure(app.t('plugins.manager.maintenance'), [danger], 'danger') : null
+        managerDisclosure(app.t('plugins.manager.technicalDetails'), [technicalFacts])
       ].filter(Boolean)
     }));
   }
@@ -1897,22 +717,17 @@
       managerRender(managerEmpty(app.t('plugins.history.empty')));
       return;
     }
-    const rows = state.history.map((entry) => {
-      const rollback = managerRemoteInstallEnabled() ? managerButton(app.t('plugins.history.rollback'), 'mini-btn', () => app.preparePluginRollback(state.pluginID, entry.id, rollback), { disabled: !!state.busy }) : null;
-      return [
-        app.createNode('span', { text: entry.version || app.t('common.dash') }),
-        app.createNode('span', { text: entry.reason || app.t('common.dash') }),
-        app.createNode('span', { text: managerFormatDate(entry.created_at) }),
-        app.createNode('code', { className: 'plugin-manager-mono', text: managerShortText(entry.archive_sha256 || entry.source_fingerprint, 24), title: entry.archive_sha256 || entry.source_fingerprint || '' }),
-        ...(rollback ? [rollback] : [])
-      ];
-    });
+    const rows = state.history.map((entry) => [
+      app.createNode('span', { text: entry.version || app.t('common.dash') }),
+      app.createNode('span', { text: entry.reason || app.t('common.dash') }),
+      app.createNode('span', { text: managerFormatDate(entry.created_at) }),
+      app.createNode('code', { className: 'plugin-manager-mono', text: managerShortText(entry.archive_sha256 || entry.source_fingerprint, 24), title: entry.archive_sha256 || entry.source_fingerprint || '' })
+    ]);
     managerRender(managerTable([
       app.t('plugins.version'),
       app.t('plugins.history.reason'),
       app.t('plugins.manager.createdAt'),
-      app.t('plugins.history.fingerprint'),
-      ...(managerRemoteInstallEnabled() ? [app.t('common.actions')] : [])
+      app.t('plugins.history.fingerprint')
     ], rows));
   }
 
@@ -1994,117 +809,16 @@
     }
   }
 
-  app.preparePluginRollback = async function preparePluginRollback(pluginID, historyID, button) {
-    const state = managerState();
-    if (state.busy) return null;
-    state.busy = true;
-    managerRenderNav();
-    managerSetButtonBusy(button, true, app.t('plugins.history.preparing'), app.t('plugins.history.rollback'));
-    try {
-      const stage = await managerAPIRequest('POST', '/api/plugin-packages/rollback', {
-        plugin_id: pluginID,
-        history_id: historyID
-      });
-      state.view = 'install';
-      state.pluginID = '';
-      state.tab = '';
-      state.stage = stage;
-	  state.stages = [stage];
-		state.rememberPublishers = false;
-      state.approvePrivileges = false;
-      managerRenderNav();
-      managerRenderStageReview();
-      return stage;
-    } catch (error) {
-      app.notify('error', app.t('plugins.history.prepareFailed', { message: managerErrorText(error) }));
-      return null;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      managerSetButtonBusy(button, false, app.t('plugins.history.preparing'), app.t('plugins.history.rollback'));
-	  if (state.open && state.view === 'install' && managerActiveStages().length) managerRenderStageReview();
-    }
-  };
-
-  app.uninstallPluginPackage = async function uninstallPluginPackage(pluginID, options, button) {
-    const state = managerState();
-    if (state.busy) return null;
-    const opts = options || {};
-    const details = [
-      app.t('plugins.uninstall.confirm', { id: pluginID }),
-      opts.purgeData ? app.t('plugins.uninstall.confirmPurge') : '',
-      opts.force ? app.t('plugins.uninstall.confirmForce') : ''
-    ].filter(Boolean).join(' ');
-    const confirmed = await app.confirmAction({
-      title: app.t('plugins.uninstall.title'),
-      message: details,
-      confirmText: app.t('plugins.uninstall.action'),
-      danger: true
-    });
-    if (!confirmed) return null;
-    state.busy = true;
-    managerRenderNav();
-    managerSetButtonBusy(button, true, app.t('plugins.uninstall.removing'), app.t('plugins.uninstall.action'));
-    try {
-      const result = await managerAPIRequest('POST', '/api/plugin-packages/uninstall', {
-        plugin_id: pluginID,
-        force: !!opts.force,
-        purge_data: !!opts.purgeData
-      });
-      if (typeof app.loadPlugins === 'function') await app.loadPlugins();
-      app.notify('success', app.t('plugins.uninstall.removed', { id: pluginID }));
-      app.closePluginManager(true);
-      return result;
-    } catch (error) {
-      app.notify('error', app.t('plugins.uninstall.failed', { message: managerErrorText(error) }));
-      return null;
-    } finally {
-      state.busy = false;
-      managerRenderNav();
-      managerSetButtonBusy(button, false, app.t('plugins.uninstall.removing'), app.t('plugins.uninstall.action'));
-    }
-  };
-
   app.openPluginManager = function openPluginManager(view, options) {
     const state = managerState();
-    state.remoteInstallEnabled = managerRemoteInstallEnabled();
     const opts = options || {};
     managerNextRequest();
     managerOpenShell();
-    state.view = String(view || 'install');
-    if (!managerRemoteInstallEnabled() && ['install', 'repositories', 'trust'].includes(state.view)) state.view = 'advanced';
+    state.view = String(view || 'advanced');
     state.pluginID = state.view === 'plugin' ? String(opts.pluginID || state.pluginID || '').trim() : '';
     state.tab = state.view === 'plugin' ? String(opts.tab || 'overview') : '';
     state.busy = false;
-    if (state.view !== 'install') {
-      state.stage = null;
-	  state.stages = [];
-	  state.repositoryPlan = null;
-	  state.installReturnView = '';
-		state.rememberPublishers = false;
-      state.approvePrivileges = false;
-    }
     managerRenderNav();
-	if (state.view === 'repositories') {
-	  managerLoadRepositories();
-	  return;
-	}
-    if (state.view === 'advanced') {
-      managerRenderAdvanced();
-      return;
-    }
-    if (state.view === 'install') {
-	  if (managerActiveStages().length) managerRenderStageReview();
-      else managerRenderPackageInput();
-      return;
-    }
-    if (state.view === 'trust') {
-      state.trustActivePage = 1;
-      state.trustRevokedPage = 1;
-      state.trustRevokedOpen = false;
-      managerLoadTrust();
-      return;
-    }
     if (state.view === 'audit') {
       state.auditLogs = [];
       state.auditHasMore = false;
@@ -2137,10 +851,9 @@
       managerLoadPluginOverview(state.pluginID);
       return;
     }
-    state.view = managerRemoteInstallEnabled() ? 'install' : 'advanced';
+    state.view = 'advanced';
     managerRenderNav();
-    if (managerRemoteInstallEnabled()) managerRenderPackageInput();
-    else managerRenderAdvanced();
+    managerRenderAdvanced();
   };
 
   app.closePluginManager = function closePluginManager(force) {
@@ -2187,8 +900,6 @@
     }
   }
 
-  if (app.el.addPluginBtn) app.el.addPluginBtn.addEventListener('click', () => app.openPluginManager('install'));
-  if (app.el.addPluginBtn) app.el.addPluginBtn.hidden = !managerRemoteInstallEnabled();
   if (app.el.managePluginsAdvancedBtn) app.el.managePluginsAdvancedBtn.addEventListener('click', () => app.openPluginManager('advanced'));
   if (app.el.closePluginManagerBtn) app.el.closePluginManagerBtn.addEventListener('click', () => app.closePluginManager());
   if (app.el.pluginManagerModal) {
@@ -2211,10 +922,7 @@
       const state = managerState();
       if (!state.open) return;
       managerRenderNav();
-	  if (state.view === 'repositories') managerRenderRepositories();
-	  else if (state.view === 'advanced') managerRenderAdvanced();
-	  else if (state.view === 'install') managerActiveStages().length ? managerRenderStageReview() : managerRenderPackageInput();
-      else if (state.view === 'trust') managerRenderTrust();
+      if (state.view === 'advanced') managerRenderAdvanced();
       else if (state.view === 'audit') managerRenderAudit();
 	  else if (state.view === 'dead-letters') managerRenderDeadLetters();
       else if (state.view === 'secrets') managerRenderSecrets();
@@ -2225,14 +933,9 @@
   })(app.refreshLocalizedUI);
 
   if (app.__enablePluginTests) {
-    app.__pluginManagerStageApprovedForTest = managerStageApproved;
-	app.__pluginManagerStagesApprovedForTest = managerStagesApproved;
-    app.__pluginManagerRenderStageForTest = managerRenderStageReview;
     app.__pluginManagerLoadAuditForTest = managerLoadAudit;
 	app.__pluginManagerLoadDeadLettersForTest = managerLoadDeadLetters;
-    app.__pluginManagerLoadTrustForTest = managerLoadTrust;
     app.__pluginManagerLoadSecretsForTest = managerLoadSecrets;
-	app.__pluginManagerLoadRepositoriesForTest = managerLoadRepositories;
     app.__pluginManagerLoadHistoryForTest = managerLoadPluginHistory;
     app.__pluginManagerLoadLogsForTest = managerLoadPluginLogs;
     app.__pluginManagerLoadOverviewForTest = managerLoadPluginOverview;

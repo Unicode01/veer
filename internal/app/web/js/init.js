@@ -324,10 +324,6 @@
     app.el.refreshPluginsBtn.addEventListener('click', () => app.loadPlugins({ notify: true }));
   }
 
-  if (app.el.applyPluginUpdateBtn) {
-    app.el.applyPluginUpdateBtn.addEventListener('click', () => app.applyPluginUpdate());
-  }
-
   if (app.el.closePluginUIBtn) {
     app.el.closePluginUIBtn.addEventListener('click', () => {
       if (typeof app.closePluginUI === 'function') app.closePluginUI();

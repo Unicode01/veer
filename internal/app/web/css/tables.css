@@ -62,41 +62,6 @@ td {
     gap: 8px;
 }
 
-/* The selected updates and their button: the page's own ground, a dot for
-   "pending"; it goes away with the selection. */
-.plugin-update-selection {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 40px;
-    padding: 5px 6px 5px 10px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-}
-
-.plugin-update-selection[hidden] {
-    display: none;
-}
-
-.plugin-update-selection-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--ink-2);
-    font-size: var(--fs-sm);
-    font-weight: 600;
-    white-space: nowrap;
-}
-
-.plugin-update-selection-meta::before {
-    content: "";
-    flex: none;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--r-pill);
-    background: var(--warn);
-}
 
 .table-meta-row {
     display: flex;
@@ -619,95 +584,6 @@ td {
     min-width: 0;
 }
 
-.plugin-update-choice {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 30px;
-    padding: 0 8px 0 7px;
-    border: 1px solid var(--warning-border);
-    border-radius: var(--r-md);
-    background: var(--warning-bg);
-    color: var(--warning-text);
-    cursor: pointer;
-    font-size: var(--fs-sm);
-    font-weight: 600;
-    white-space: nowrap;
-    transition: box-shadow 140ms ease;
-}
-
-.plugin-update-choice:not(.is-disabled):hover {
-    border-color: var(--warning-text);
-}
-
-.plugin-update-checkbox {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    clip-path: inset(50%);
-    white-space: nowrap;
-}
-
-.plugin-update-checkbox:focus-visible {
-    outline: none;
-}
-
-.plugin-update-check {
-    position: relative;
-    flex: 0 0 14px;
-    width: 14px;
-    height: 14px;
-    border: 1.5px solid currentColor;
-    border-radius: var(--r-sm);
-    background: var(--surface-solid);
-    transition: box-shadow 140ms ease;
-}
-
-.plugin-update-check::after {
-    content: "";
-    position: absolute;
-    left: 3px;
-    top: 3px;
-    width: 6px;
-    height: 3px;
-    border-left: 2px solid var(--on-accent);
-    border-bottom: 2px solid var(--on-accent);
-    opacity: 0;
-    transform: rotate(-45deg);
-}
-
-.plugin-update-choice.is-selected {
-    border-color: var(--primary);
-    background: var(--primary-soft);
-    color: var(--primary);
-}
-
-.plugin-update-choice.is-selected .plugin-update-check {
-    border-color: var(--primary);
-    background: var(--primary);
-}
-
-.plugin-update-choice.is-selected .plugin-update-check::after {
-    opacity: 1;
-}
-
-.plugin-update-checkbox:focus-visible + .plugin-update-check {
-    box-shadow: 0 0 0 3px var(--focus-ring);
-}
-
-.plugin-update-choice-label {
-    line-height: 1;
-}
-
-.plugin-update-choice.is-disabled {
-    cursor: not-allowed;
-    opacity: 0.68;
-}
-
 .plugin-table-actions .mini-btn {
     min-width: 0;
     flex: 0 0 auto;
@@ -963,38 +839,11 @@ td {
     animation: spin 0.7s linear infinite;
 }
 
-.plugin-manager-form,
 .plugin-manager-stack {
     display: grid;
     gap: 10px;
 }
 
-.plugin-manager-form-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-}
-
-.plugin-manager-field {
-    min-width: 0;
-    display: grid;
-    gap: 5px;
-}
-
-.plugin-manager-field.is-wide {
-    grid-column: 1 / -1;
-}
-
-.plugin-manager-field > label,
-.plugin-manager-label {
-    color: var(--text-muted);
-    font-size: var(--fs-sm);
-    font-weight: 600;
-}
-
-.plugin-manager-dialog .plugin-manager-field input,
-.plugin-manager-dialog .plugin-manager-field select,
-.plugin-manager-dialog .plugin-manager-field textarea,
 .plugin-manager-filter {
     box-sizing: border-box;
     width: 100%;
@@ -1010,35 +859,13 @@ td {
     outline: none;
 }
 
-.plugin-manager-dialog .plugin-manager-field textarea {
-    min-height: 72px;
-    resize: vertical;
-    line-height: 1.45;
-}
-
-.plugin-manager-dialog .plugin-manager-field input:hover,
-.plugin-manager-dialog .plugin-manager-field select:hover,
-.plugin-manager-dialog .plugin-manager-field textarea:hover,
 .plugin-manager-filter:hover {
     border-color: var(--border-strong);
 }
 
-.plugin-manager-dialog .plugin-manager-field input:focus,
-.plugin-manager-dialog .plugin-manager-field select:focus,
-.plugin-manager-dialog .plugin-manager-field textarea:focus,
 .plugin-manager-filter:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 3px var(--focus-ring);
-}
-
-.plugin-manager-file {
-    padding: 5px 7px !important;
-}
-
-.plugin-manager-hint {
-    color: var(--text-soft);
-    font-size: var(--fs-sm);
-    line-height: 1.45;
 }
 
 .plugin-manager-actions,
@@ -1215,34 +1042,6 @@ td {
     overflow-wrap: anywhere;
 }
 
-.plugin-manager-approval {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 7px 9px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    color: var(--text);
-    font-size: var(--fs-sm);
-    line-height: 1.45;
-    cursor: pointer;
-}
-
-.plugin-manager-approval:hover,
-.plugin-manager-approval:focus-within {
-    border-color: var(--primary);
-    background: var(--primary-soft);
-}
-
-.plugin-manager-approval input {
-    flex: 0 0 auto;
-    width: 15px !important;
-    height: 15px;
-    min-height: 0 !important;
-    margin: 1px 0 0 !important;
-    accent-color: var(--primary);
-}
-
 .plugin-manager-table-wrap {
     max-width: 100%;
     overflow: auto;
@@ -1287,37 +1086,6 @@ td {
 
 .plugin-manager-log-level.is-debug {
     color: var(--text-muted);
-}
-
-.plugin-manager-danger-zone {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    padding-top: 10px;
-    border-top: 1px solid var(--danger-border);
-}
-
-.plugin-manager-danger-zone h3 {
-    margin: 0 0 3px;
-    color: var(--danger-text);
-    font-size: var(--fs-md);
-}
-
-.plugin-manager-danger-zone p {
-    color: var(--text-muted);
-    font-size: var(--fs-sm);
-    line-height: 1.45;
-}
-
-.plugin-manager-danger-controls {
-    display: grid;
-    justify-items: end;
-    gap: 7px;
-}
-
-.plugin-manager-danger-controls .plugin-manager-approval {
-    white-space: nowrap;
 }
 
 .plugin-manager-danger-btn {
@@ -2252,7 +2020,6 @@ tr.row-pending td {
         max-height: calc(100vh - 16px);
     }
 
-    .plugin-manager-form-grid,
     .plugin-manager-facts {
         grid-template-columns: 1fr;
     }
@@ -2275,19 +2042,6 @@ tr.row-pending td {
         border-right: 0;
     }
 
-    .plugin-manager-danger-zone {
-        display: grid;
-    }
-
-    .plugin-manager-danger-controls {
-        justify-items: stretch;
-    }
-
-    .plugin-manager-danger-controls .plugin-manager-approval,
-    .plugin-manager-danger-controls .plugin-manager-danger-btn {
-        width: 100% !important;
-    }
-
     #pluginsTable {
         min-width: 760px;
     }
@@ -2299,15 +2053,6 @@ tr.row-pending td {
     .table-toolbar-actions,
     .table-toolbar .mini-btn {
         width: 100%;
-    }
-
-    .plugin-update-selection {
-        width: 100%;
-        justify-content: space-between;
-    }
-
-    .plugin-update-selection .mini-btn {
-        width: auto;
     }
 
     .table-search {

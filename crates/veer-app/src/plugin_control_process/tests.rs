@@ -366,11 +366,12 @@ fn group_running_ignores_zombies() {
     assert!(!crate::plugin_process_keeper::plugin_process_group_running(pgid), "reaped group reported as running");
 }
 
-/// Go TestPluginManagedProcessBrokerPolicy.
+/// Go TestPluginManagedProcessBrokerPolicy. Go also refused while remote
+/// installation was on; plugins come from root on the host only now.
 #[test]
 fn broker_policy() {
     use crate::plugin_control_runtime::test_support::*;
-    for mode in ["remote", "permission", "registration", "worker", "upgrade"] {
+    for mode in ["permission", "registration", "worker", "upgrade"] {
         let db = open_test_db();
         let dir = TempDir::new();
         let cfg = test_config(&dir.0);
@@ -381,7 +382,6 @@ fn broker_policy() {
         plugin.plugin_manifest__control = Some(Box::new(crate::model::PluginControl { permissions: permissions.into(), ..Default::default() }));
         let host = runtime_test_host(&rt, &plugin, mode == "worker");
         match mode {
-            "remote" => host.set_cfg(Some(Arc::new(Config { plugins_remote_install_enabled: true, ..(*cfg).clone() }))),
             "registration" => host.state.lock().registration_phase = true,
             "upgrade" => host.state.lock().upgrade_phase = true,
             _ => {}

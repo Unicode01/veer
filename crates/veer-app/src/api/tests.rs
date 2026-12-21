@@ -378,7 +378,7 @@ fn route_table_auth_and_method_order() {
     // The install gate answers before the handler.
     let rec = call("POST", "/api/plugin-packages/stage", &[bearer]);
     assert_eq!(rec.code(), 403, "{}", rec.body_string());
-    assert_eq!(rec.body_string(), "{\"error\":\"remote plugin installation is disabled; configure plugins_remote_install_enabled locally and restart Veer\"}\n");
+    assert_eq!(rec.body_string(), format!("{{\"error\":\"{}\"}}\n", crate::api_plugin_install_policy::PLUGIN_INSTALL_ON_HOST));
     // The API key is all plugin administration takes: the handler's own
     // method check answers.
     let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer]);

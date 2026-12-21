@@ -257,9 +257,9 @@ Authorization: Bearer <api_key>
 - `plugins_enabled`：是否扫描并运行外部插件；默认关闭，必须手动设为 `true` 才会启动外部插件控制面；内置 `veer_core` 始终可见
 - `plugins_dataplane_enabled`：是否允许外部插件进入数据面；默认关闭。开启后可使用按 priority 围绕 `Veer Core` 排序的 forward/reply TC 链、XDP Dispatcher 和原生 Netfilter Hook
 - `plugins_min_sandbox_level`：插件托管进程（`process.start`）的资源限制要求，允许 `none`、`minimal`、`partial`、`full`；默认 `full`，无法建立 cgroup 限制时拒绝启动进程
-- `plugins_remote_install_enabled`：是否开放远程插件安装、更新、回滚、卸载、仓库/信任管理和代码重载；默认关闭，WebUI 同步隐藏入口。关闭时可向本地受信任插件授予 `exec` 权限；开启后禁止 exec。只能在本机修改配置并重启生效，插件页面和资源/动作访问不受该开关影响
-- `plugins_require_signed_packages`：是否要求插件包带可独立验证的 Ed25519 签名；默认开启。首次出现的发布者可直接在安装审核中确认，无需预先维护信任列表；开发环境可显式关闭后审批未签名包
-- `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`：插件安装数、暂存数和插件持久状态总量上限；`plugins_repository_refresh_minutes` 控制同时启用插件和远程安装后 TUF 元数据的后台刷新周期
+- `plugins_remote_install_enabled`：已退役。无论它怎么设，插件都只能在主机上用 `veer plugin` 安装、升级、回滚和卸载；设置了它的旧配置照常加载，值为 `true` 时 `veer config check` 会警告
+- `plugins_require_signed_packages`：是否要求插件包带可独立验证的 Ed25519 签名；默认开启。首次出现的发布者可直接在 `veer plugin install` 的审核中确认，无需预先维护信任列表；开发环境可显式关闭后审批未签名包
+- `plugins_max_installed` / `plugins_max_staged` / `plugins_storage_limit_mb`：插件安装数、暂存数和插件持久状态总量上限；`plugins_repository_refresh_minutes` 控制启用插件时 TUF 元数据的后台刷新周期
 - `plugins_enabled=true` 时，`lab` / `preview` / `stable` 插件可执行控制脚本；进入外部数据面（TC/XDP/Netfilter）仍需同时开启 `plugins_dataplane_enabled`；`deprecated` 插件始终禁用
 - `plugins_dir`：运行时插件目录，默认 `plugins`
 - `kernel_rules_map_limit`：内核规则 map 容量，`0` 表示自适应
@@ -727,7 +727,7 @@ modules/addons/forward/
 
 ### 信任模型
 
-Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/XDP、nftables 与网络命名空间。获得 API Key 的主体，以及能用系统账户登录的主机管理员，都等同于网络管理员，也可以安装、信任、启停和更新插件（从外部安装需要开启 `plugins_remote_install_enabled`）。宿主机 root 始终在信任边界内，Veer 不试图防御 root。
+Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/XDP、nftables 与网络命名空间。获得 API Key 的主体，以及能用系统账户登录的主机管理员，都等同于网络管理员，也可以启停和配置插件；安装、信任和更新插件留给主机上的 root（`veer plugin`）。宿主机 root 始终在信任边界内，Veer 不试图防御 root。
 
 默认回环监听是安全基线。远程管理必须置于受信管理网、VPN、堡垒机或启用 TLS 和访问控制的反向代理之后；能从外部访问的管理面应开启 `web_tls`。`/healthz` 与 `/readyz` 故意匿名开放，只返回最小存活状态；其余 `/api/*`、`/metrics` 与 `/debug/pprof/` 均需要 Bearer Token 或网页会话（`/api/auth/*` 登录接口除外）。
 
@@ -751,7 +751,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 - 不要把 `config.json`、`forward.db*`、`*.veer-secrets.key` 或部署输出上传到工单、日志平台和制品仓库。
 - 非回环管理监听不得直接暴露在公网明文链路上。反向代理应自行限制来源并校验证书。
 - 只安装来源可信的插件。签名证明发布来源与完整性，不等同于代码安全审计；外部 dataplane 插件会执行受信 eBPF 对象。
-- 远程插件安装默认关闭（`plugins_remote_install_enabled=false`）。本地受信任插件可显式声明 `exec`，命令通过父进程以服务权限运行，不受插件沙箱、`net_access` 和单插件 cgroup 限制；须保护本地代码和可执行文件并校验远程动作参数。开启远程安装会禁止 exec，并拒绝声明该权限的网络插件包。
+- 插件只能由主机上的 root 安装（`veer plugin install`）；面板和经网络的 API 只使用和控制已安装插件，从不改变运行哪份插件代码。插件可显式声明 `exec`，命令通过父进程以服务权限运行，不受插件沙箱、`net_access` 和单插件 cgroup 限制；须保护本地代码和可执行文件并校验远程动作参数。
 - 共享站点启用 QUIC 前，应确认 UDP `443` 已放行且后端同一 HTTPS 端口确实提供 QUIC。ECH 隐藏实际 SNI、连接迁移、复用客户端端点时的未知 CID 轮换和后端 TLS 身份校验不由当前共享代理处理。
 - WHMCS 的共享站点功能目前校验客户后端 IP 归属，但不证明客户拥有所填写的域名。多租户环境应在开放该功能前增加业务侧域名验证，或仅向可信客户开放。
 

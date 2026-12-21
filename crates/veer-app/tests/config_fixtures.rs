@@ -77,8 +77,10 @@ fn derived(cfg: &Config) -> Derived {
         dataplane: cfg.plugins_dataplane_enabled(),
         sandbox: cfg.plugin_minimum_sandbox_level(),
         signed: cfg.plugins_require_signed_packages(),
-        remote_install: cfg.plugin_remote_install_enabled(),
-        exec: cfg.plugin_exec_enabled(),
+        // Go's policy switch is gone: the network never installs, local
+        // plugins may run programs.
+        remote_install: false,
+        exec: true,
         enabled_experimental: cfg.enabled_experimental_features(),
         listen_addr: api_listen_addr(Some(cfg)),
         exposes_remote: api_bind_exposes_remote_clients(Some(cfg)),
@@ -135,10 +137,10 @@ fn linked_plugins_are_on_by_default() {
     let load = |extra: &str| {
         std::fs::write(&path, format!(r#"{{"web_port":8080,"web_token":"0123456789abcdef0123456789abcdef"{extra}}}"#)).unwrap();
         let cfg = load_config(path.to_str().unwrap()).unwrap();
-        (cfg.plugins_enabled(), cfg.plugins_dataplane_enabled(), cfg.plugin_remote_install_enabled())
+        (cfg.plugins_enabled(), cfg.plugins_dataplane_enabled())
     };
-    assert_eq!(load(""), (true, true, false));
-    assert_eq!(load(r#","plugins_enabled":false"#), (false, true, false));
-    assert_eq!(load(r#","plugins_dataplane_enabled":false,"plugins_remote_install_enabled":true"#), (true, false, false));
+    assert_eq!(load(""), (true, true));
+    assert_eq!(load(r#","plugins_enabled":false"#), (false, true));
+    assert_eq!(load(r#","plugins_dataplane_enabled":false,"plugins_remote_install_enabled":true"#), (true, false));
     std::fs::remove_file(&path).ok();
 }

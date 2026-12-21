@@ -301,7 +301,7 @@ def main():
         page = api("GET", "/api/plugins/lan_core/assets/index.html")
         check("the page of lan_core" if panel else "no page of lan_core", (page[0], "<html" in page[1]), (200, True) if panel else (404, False))
         check("a wrong token", api("GET", "/api/rules", token="wrong")[0], 401)
-        check("installs are refused", [api("POST", path, {})[0] for path in ("/api/plugin-packages/stage", "/api/plugins/reload", "/api/plugin-repositories/plan")], [501] * 3)
+        check("installs are refused over TCP", [api("POST", path, {})[0] for path in ("/api/plugin-packages/stage", "/api/plugins/reload", "/api/plugin-repositories/plan")], [403] * 3)
         check("the database is not SQLite", open(veer.dir + "/forward.db", "rb").read(6) != b"SQLite", True)
         check("only root reads it", oct(os.stat(veer.dir + "/forward.db").st_mode & 0o777), "0o600")
         code, text = veer.cli("plugin", "list")

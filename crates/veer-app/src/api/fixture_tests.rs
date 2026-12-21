@@ -5,7 +5,12 @@
 //! serves the fixture plugins of tests/fixtures/api/plugins.json, which
 //! both harnesses write into the profile's plugins directory (one fixed
 //! modification time); its process manager has the profile's database and
-//! configuration and is shutting down (no reconcile runs).
+//! configuration and is shutting down (no reconcile runs). Go opened the
+//! package, trust and repository routes to it with
+//! plugins_remote_install_enabled; Rust serves them to root on the host
+//! only (the local socket, `veer plugin install`), so the profile has a
+//! second listener with the local chain as root behind the same security
+//! headers, and its cases on those routes go there.
 //!
 //! Normalized on both sides (and only there): the Date header, the random
 //! session id and signature inside session cookies (the ticket's JSON is
@@ -82,16 +87,14 @@ fn profile_config(name: &str) -> Config {
     };
     match name {
         "proxy" => cfg.web_trusted_proxies = vec!["127.0.0.1".to_string()].into_iter().collect(),
+        // The retired switch: it opens nothing now.
         "gate_open" => cfg.plugins_remote_install_enabled = true,
         "noui" => {
             cfg.web_ui_enabled_setting = Some(Box::new(false));
         }
         "tokenonly" => cfg.web_auth_realms_setting = Default::default(),
         "tls" => cfg.web_tls_setting = Some(Box::new(true)),
-        "plugins" => {
-            cfg = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(cfg);
-            cfg.plugins_remote_install_enabled = true;
-        }
+        "plugins" => cfg = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(cfg),
         _ => {}
     }
     cfg
@@ -119,6 +122,8 @@ struct Profile {
     now: Arc<Mutex<GoTime>>,
     logs: Arc<Mutex<Vec<String>>>,
     server: crate::api_listener::ApiServer,
+    /// The local chain as root (the plugins profile): the install routes.
+    host: Option<(SocketAddr, crate::api_listener::ApiServer)>,
     _db: TestDb,
     _dir: TempDir,
 }
@@ -157,7 +162,41 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = serve_api_listener(listener, handler, panel, Some(panel_relay), api_server_params()).unwrap();
-    Profile { addr, dir_json, pm, auth, now, logs, server, _db: db, _dir: dir }
+    let host = (name == "plugins").then(|| {
+        let local = build_api_handlers(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)), Arc::clone(&auth), None, None).local;
+        let root: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
+            r.ctx = r.ctx.with_value(Arc::new(crate::gohttp::server::UnixPeer { uid: 0, gid: 0, pid: None }));
+            local.serve_http(w, r);
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = security_headers_middleware(crate::gohttp::gzip::gzip_middleware(root));
+        (addr, serve_api_listener(listener, handler, None, None, api_server_params()).unwrap())
+    });
+    Profile { addr, dir_json, pm, auth, now, logs, server, host, _db: db, _dir: dir }
+}
+
+/// Where the case goes: the install routes of a profile with the local
+/// chain to the host's listener.
+fn case_addr(p: &Profile, c: &Value) -> SocketAddr {
+    // The request line of a raw case.
+    let raw = s(c, "raw");
+    let mut line = raw.split("\r\n").next().unwrap_or_default().split(' ');
+    let (method, target) = match s(c, "method").as_str() {
+        "" => (line.next().unwrap_or_default().to_string(), line.next().unwrap_or_default().to_string()),
+        method => (method.to_string(), s(c, "target")),
+    };
+    match &p.host {
+        Some((host, _)) if !method.is_empty() && s(c, "conn").is_empty() => {
+            let request = Request::new(&method, target.split('?').next().unwrap_or_default(), Vec::new());
+            if crate::api_plugin_install_policy::plugin_remote_install_api_request(&request) {
+                *host
+            } else {
+                p.addr
+            }
+        }
+        _ => p.addr,
+    }
 }
 
 impl Drop for Profile {
@@ -460,7 +499,7 @@ fn exchange(rt: &tokio::runtime::Runtime, p: &Profile, c: &Value, saved: &BTreeM
     if conn == "tls" {
         return testclient::raw_tls_exchange(p.addr, &request, head, &[b"http/1.1"]).ok().map(|x| x.response);
     }
-    testclient::raw_exchange(p.addr, &request, head).ok()
+    testclient::raw_exchange(case_addr(p, c), &request, head).ok()
 }
 
 // The corpus asks for the panel's files and counts the plugins.
@@ -599,6 +638,9 @@ fn api_fixture_corpus_matches_go() {
     veer_gocompat::log::set_output(None);
     for p in profiles.values() {
         p.server.close();
+        if let Some((_, host)) = &p.host {
+            host.close();
+        }
     }
     if let Ok(path) = std::env::var("RIIR_API_RUST_RESULTS") {
         std::fs::write(path, got_lines.join("\n") + "\n").unwrap();
