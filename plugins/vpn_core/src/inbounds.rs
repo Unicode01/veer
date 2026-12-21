@@ -18,6 +18,14 @@ pub const MAX_INBOUNDS: usize = 16;
 const MAX_USERS: usize = 32;
 /// Loopback ports the cores' control APIs use (see coreconf).
 pub const CONTROLLER_PORTS: std::ops::RangeInclusive<u16> = 39090..=39121;
+/// Where the core of an exit with `kernel_tcp` takes the LAN's connections,
+/// a port for each slot (1..8).
+pub const TCP_PORTS: std::ops::RangeInclusive<u16> = 39122..=39129;
+
+/// The port of an exit's slot.
+pub fn tcp_port(slot: u16) -> u16 {
+    TCP_PORTS.start() + slot.saturating_sub(1).min(7)
+}
 
 pub const TYPES: [&str; 11] = ["socks", "http", "mixed", "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "wireguard"];
 const SS_METHODS: [&str; 7] = [
@@ -295,8 +303,8 @@ pub fn normalize(raw: &Value, old: &Value, driver: &str) -> Result<Vec<Value>> {
             return Err(invalid("Listener port must be 1-65535"));
         }
         let port = port as u16;
-        if CONTROLLER_PORTS.contains(&port) {
-            return Err(invalid("Ports 39090-39121 are reserved for the cores' control APIs"));
+        if CONTROLLER_PORTS.contains(&port) || TCP_PORTS.contains(&port) {
+            return Err(invalid("Ports 39090-39129 are reserved for the cores' control APIs and exits"));
         }
         let udp_ports = matches!(ty.as_str(), "hysteria2" | "tuic" | "wireguard");
         if !ports.insert((port, udp_ports)) {

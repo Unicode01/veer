@@ -41,6 +41,7 @@ WireGuard 地址须来自实际连接配置，页面不虚构默认地址。代�
 - **入站监听**：socks、http、mixed、shadowsocks、vmess、vless、trojan、anytls、hysteria2、tuic、wireguard，按核心支持情况校验；入站凭据只存加密 Secret，不回填。没有用户的 socks / http / mixed 只能监听私网或环回地址。
 - **完整核心配置**：表单（分享链接 + 叠加配置）或原生模式（sing-box / Xray 为 JSON，Mihomo 为 JSON 或 YAML），dns、rules、providers、route 等原样生效，只有 TUN、出站接口和控制 API 由 Veer 覆盖。“检查配置”用已安装的核心执行它自己的检查。
 - **控制 API**：Mihomo / sing-box 的控制 API 只监听 127.0.0.1（39090..39121），secret 每次应用轮换、只存 Secret；页面经 vpn_core 的鉴权动作访问白名单路径，只读模式下只允许读取和测速。Xray 第一期不开放控制 API。
+- **由内核处理 TCP**（0.23.0）：Mihomo 和 sing-box 出口的选项，默认关闭。LAN 的 IPv4 TCP 连接由内核的协议栈接收后交给核心在 127.0.0.1（39122..39129）上的 TPROXY 监听，不再逐包经过 TUN，下载更快、更省 CPU；UDP、IPv6 和 DNS 仍走 TUN。需要 Linux 5.7，并且本机防火墙要放行这些连接，见[设计文档 4.14](DESIGN-V2.zh-CN.md)。
 - **WireGuard 服务端**：接口 `vwg<标识>`，多 Peer，插件生成客户端密钥并分配地址，客户端配置可复制或在页面生成二维码（本地生成，不经网络）；可选 masquerade 由插件自己的 nftables 表 `inet veer_vpn_<标识>` 完成。宿主防火墙需放行监听的 UDP 端口。
 - **Xray**：官方 Release（zip，需要 Veer 声明 `control.process_binaries.zip.v1`；启动需要 `control.process.config_json.v1`，同属 SDK 契约 23）安装、校验、切换与回滚，支持出口、服务和入站；分享链接支持 vless / vmess / trojan / shadowsocks（tcp / ws / grpc，tls / reality）。Xray 出口需要带 TUN 入站的版本（v26 起）。包内的 geoip / geosite 数据不安装。经 Xray 的 VLESS / VMess / Trojan / Shadowsocks / WireGuard 入站进来的连接，Xray 默认不允许访问私网和保留地址（它自己的安全策略）；需要远程访问局域网时，在原生配置里为 direct 出站加允许规则。
 

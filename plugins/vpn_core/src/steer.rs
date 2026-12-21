@@ -259,7 +259,7 @@ fn routes_ipv6(plan: &Value, ipv6_route: bool) -> bool {
 /// IPv6 route mode (`dataplane.egress_targets.ipv6_route.v1`), TUN/proxy exits
 /// (and dual-stack WireGuard exits) declare `"ipv6": {"mode": "route"}` so
 /// rules with `ipv6: "route"` can steer native IPv6 through the VPN exit.
-pub(crate) fn target_record(key: &str, lease: &Value, ipv6_route: bool) -> Value {
+pub(crate) fn target_record(key: &str, lease: &Value, ipv6_route: bool, tcp_listener: bool) -> Value {
     let plan = g(lease, "plan");
     let addrs = js::array(g(plan, "addresses"));
     let source = addrs
@@ -276,6 +276,10 @@ pub(crate) fn target_record(key: &str, lease: &Value, ipv6_route: bool) -> Value
     });
     if routes_ipv6(plan, ipv6_route) {
         rec["ipv6"] = json!({"mode": "route"});
+    }
+    // Without an answer there, TCP leaves by the TUN like the rest.
+    if let Some(port) = g(plan, "tcp_port").as_u64().filter(|_| tcp_listener) {
+        rec["tcp_listener_port"] = json!(port);
     }
     rec
 }
@@ -517,7 +521,7 @@ impl<'a> Ctx<'a> {
         let mut want = BTreeMap::new();
         for (key, lease) in leases {
             if flag(lease, "active") && !is_legacy(lease) && js::number(g(g(lease, "plan"), "slot")) >= 1.0 {
-                want.insert(key.clone(), target_record(key, lease, self.ipv6_route));
+                want.insert(key.clone(), target_record(key, lease, self.ipv6_route, self.tcp_listener));
             }
         }
         let mut ops = Vec::new();

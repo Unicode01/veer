@@ -59,6 +59,14 @@ test('Xray is a core driver with exit and service roles but no control API',()=>
     assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0'},{},[],'home').controller,true);
     assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',controller:false},{},[],'home').controller,false);
   }
+  // The kernel's TCP is an option of exits on these two cores, absent while off.
+  const tcp=(driver,extra)=>M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',tun_interface:'tun0',tun_alias:'mine',...extra},{kernel_tcp:true},[],'home');
+  for(const driver of ['mihomo','sing_box']) {
+    assert.equal(tcp(driver,{kernel_tcp:true}).kernel_tcp,true);
+    assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:false}),'kernel_tcp'),false);
+    assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:true,role:'service'}),'kernel_tcp'),false);
+  }
+  for(const driver of ['xray','tun']) assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:true}),'kernel_tcp'),false);
   assert.throws(()=>M.profile({driver:'tun',role:'service'},{},[],'home'),/角色/);
   assert.throws(()=>M.profile({driver:'wireguard',role:'service'},{},[],'home'),/角色/);
 });

@@ -75,6 +75,8 @@ const LARGE_HTTP_FEATURE: &str = "control.http_large_response.v1";
 const WORK_DIR_FEATURE: &str = "control.process.work_dir.v1";
 const LOGS_CURSOR_FEATURE: &str = "control.process.logs_cursor.v1";
 const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
+/// `tcp_listener_port` of egress targets.
+const TCP_LISTENER_FEATURE: &str = "dataplane.egress_targets.tcp_listener.v1";
 const BINARY_INTERFACE_FEATURE: &str = "control.process_binaries.interface.v1";
 /// `resolvers` lists of net.http.request and process.binaryInstall.
 const DNS_RESOLVERS_FEATURE: &str = "control.dns_resolvers.v1";
@@ -89,6 +91,7 @@ struct HostFeatures {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    tcp_listener: bool,
     files: bool,
     dns_resolvers: bool,
     /// The host downloads through HTTP and SOCKS5 proxies.
@@ -184,6 +187,7 @@ impl Plugin for VpnCore {
                 work_dir: has(WORK_DIR_FEATURE),
                 logs_cursor: has(LOGS_CURSOR_FEATURE),
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
+                tcp_listener: has(TCP_LISTENER_FEATURE),
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
                 http_proxy: has(webproxy::FEATURE),
@@ -201,6 +205,7 @@ impl Plugin for VpnCore {
             work_dir: f.work_dir,
             logs_cursor: f.logs_cursor,
             ipv6_route: f.ipv6_route,
+            tcp_listener: f.tcp_listener,
             files: f.files,
             dns_resolvers: f.dns_resolvers,
             http_proxy: f.http_proxy,
@@ -259,6 +264,7 @@ pub struct Ctx<'a> {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    tcp_listener: bool,
     files: bool,
     dns_resolvers: bool,
     /// The host downloads through HTTP and SOCKS5 proxies.
@@ -1570,6 +1576,15 @@ impl<'a> Ctx<'a> {
         if !controller && !external && driver != "xray" {
             settings["controller"] = json!(false);
         }
+        // The kernel's TCP takes the LAN's connections for the core, which
+        // listens for them instead of reading them from its TUN.
+        let kernel_tcp = js::is_true(g(raw, "kernel_tcp"));
+        if kernel_tcp && !matches!(driver.as_str(), "mihomo" | "sing_box") {
+            return Err(fail("kernel_tcp_driver", "Only Mihomo and sing-box take connections from the kernel"));
+        }
+        if kernel_tcp {
+            settings["kernel_tcp"] = json!(true);
+        }
         if external {
             settings["tun_interface"] = json!(interface);
             settings["tun_alias"] = json!(owner);
@@ -1579,7 +1594,9 @@ impl<'a> Ctx<'a> {
             "handoff_mode": if self.direct { "direct" } else { "segmented_veth" },
             "addresses": addresses, "remote_routes": [], "upstream_interface": upstream, "upstream_ip": upstream_ip,
             "core_path": core_path, "config_secret": config_secret, "max_restarts": max_restarts,
-            "startup_timeout_seconds": startup_timeout, "controller": controller, "settings": settings}))
+            "startup_timeout_seconds": startup_timeout, "controller": controller, "settings": settings,
+            // An older host would leave the listener without connections.
+            "tcp_port": if kernel_tcp && self.tcp_listener { json!(inbounds::tcp_port(slot as u16)) } else { Value::Null }}))
     }
 
     /// An outbound source address already owned by the selected uplink;

@@ -471,7 +471,8 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   let connections = [{id:'c1', upload:100, download:200, chains:['hk-1','PROXY'], metadata:{network:'tcp', sourceIP:'192.168.1.20', sourcePort:'50000', host:'example.com', destinationPort:'443'}},
     {id:'c2', upload:300, download:400, chains:['hk-2','PROXY'], metadata:{network:'udp', sourceIP:'192.168.1.21', sourcePort:'50001', destinationIP:'1.1.1.1', destinationPort:'53'}}];
   let plan = {interfaces:[], bypass:[], rules:[]};
-  const target = {egress_id:64001, record_key:'hk', out_interface:'veervpn1', status:'running', bytes_in:2048, bytes_out:4096, active_flows:3};
+  const target = {egress_id:64001, record_key:'hk', out_interface:'veervpn1', status:'running', bytes_in:2048, bytes_out:4096, active_flows:3,
+    tcp_listener:{port:39122, status:'running', active_connections:2}};
   const steeringView = () => ({plan, exits:[{key:'hk', egress_id:64001, interface:'veervpn1'}], targets:[target], interfaces:[{name:'br-lan', kind:'bridge', up:true}, {name:'eth1', kind:'ether', up:false}],
     missing:[], active:plan.rules.length>0, steer_interfaces:plan.interfaces});
   const clientKey = key(9), clientConfig = '[Interface]\nPrivateKey = ' + key(8) + '\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = ' + key(7) + '\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:51820\n';
@@ -560,7 +561,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   const card = (name) => frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading', {name, exact:true})});
   await expect(frame.locator('.vpn-outlet')).toHaveCount(3);
   // An applied exit shows the dataplane's egress target; a service and a server show their own facts.
-  await expect(card('hk').locator('.vpn-state-target')).toHaveText('出口目标运行中3 个活动连接');
+  await expect(card('hk').locator('.vpn-state-target')).toHaveText('出口目标运行中3 个活动连接 · 其中内核处理 TCP 2 个');
   await expect(card('svc')).toContainText('sing-box · 仅服务');
   await expect(card('svc')).toContainText('按本机路由');
   await expect(card('svc').locator('.vpn-state-target')).toHaveCount(0);
@@ -577,6 +578,8 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(frame.getByRole('button', {name:'Xray', exact:true})).toBeVisible();
   await expect(frame.getByRole('button', {name:'仅服务', exact:true})).toHaveAttribute('aria-pressed', 'false');
   await expect(frame.getByLabel('控制 API', {exact:true})).toBeChecked();
+  await expect(frame.getByLabel('TCP 由内核处理', {exact:true})).not.toBeChecked();
+  await frame.getByLabel('TCP 由内核处理', {exact:true}).check();
   const listeners = frame.locator('.vpn-inbound');
   await expect(listeners).toHaveCount(1);
   await expect(listeners.first().getByLabel('用户名', {exact:true})).toHaveValue('alice');
@@ -606,6 +609,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
     inbounds:[{type:'socks', listen:'192.168.1.1', port:1080, tag:'socks-in-1', users:[{name:'alice'}], udp:true},
       {type:'vless', listen:'', port:8443, users:[{name:'user1', uuid}], tls:{mode:'reality', server_name:'www.example.com', handshake:'', short_ids:[], private_key:realityKey}}]});
   await expect.poll(() => records.hk.data.controller).toBe(true);
+  expect(records.hk.data.kernel_tcp).toBe(true);
   // The saved form comes back redacted: the new credentials are kept too.
   await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue('');
   await expect(vless.getByLabel('UUID', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');

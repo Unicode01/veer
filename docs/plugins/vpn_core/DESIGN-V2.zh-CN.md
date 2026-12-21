@@ -197,7 +197,7 @@ profile 新增 `role`：
 - Mihomo：`external-controller: 127.0.0.1:<port>`、`secret: <随机>`；sing-box：`experimental.clash_api {external_controller: "127.0.0.1:<port>", secret}`。端口从 39090..39121（32 个）分配并记在租约，secret 每次应用随机生成（`crypto.randomBytes`），存 Secret `ctl_<key>`，不出现在任何资源和状态里。
 - xray 的 API 是 gRPC，第一期不开放：配置里的 `api` 段被删除，xray 档案没有控制面板（第二期再接）。
 - 插件 `net_access` 增加 `{"interfaces": ["lo"], "operations": ["http"], "remote_cidrs": ["127.0.0.1/32"], "remote_ports": [39090..39121]}`。
-- 恢复（重启、修复）沿用租约里的端口和存档的生效配置与 secret；显式应用在同一端口上换新 secret。入站监听端口不能落在 39090..39121。
+- 恢复（重启、修复）沿用租约里的端口和存档的生效配置与 secret；显式应用在同一端口上换新 secret。入站监听端口不能落在 39090..39121，从 `0.23.0` 起也不能落在 39122..39129（4.14）。
 - 动作 `core_api`（runtime_query，只放行 GET）与 `core_api_call`（runtime_apply，`read_only: "plugin"`）：按白名单转发 `{key, method, path, query, body}`。白名单：`/version`、`/configs`（GET）、`/proxies`、`/proxies/<name>`（GET/PUT）、`/proxies/<name>/delay`、`/group/<name>/delay`、`/providers/proxies[/<name>[/healthcheck]]`、`/rules`、`/connections`（GET/DELETE）、`/connections/<id>`（DELETE）。只读模式下只放行 GET 和测速（测速不改配置），切换节点、断开连接被插件拒绝。响应截到 60 KiB。宿主不回传 runtime_apply 动作的结果，所以 `core_api_call` 把核心的 HTTP ≥ 400 回答变成错误（`core_api_failed`，带核心给的 `message`），界面据此提示；GET 走 `core_api`，状态码照常在结果里。同理，`wg_peer_add`、`steering_apply`、`set_core_config` 之后界面重新读取记录、`steering_get` 或 `core_form`，不依赖动作结果。
 - 面板永远只和 vpn_core 说话，控制端口不对外，WebUI 拿不到 secret。
 
@@ -463,6 +463,18 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **本机上的代理**会被拒绝（`proxy_local`）。`net_access` 在 `lo` 上只允许核心的控制端口，这一点不变：本机的代理通常就是本插件的核心，用 `via_exit` 可以直接走它，不必绕路。
 - 旧宿主会忽略 `net.http.request` 的这些字段并直接连接，所以插件先查 `control.http_proxy.v1` 和 `control.process_binaries.proxy.v1`，没有时以 `proxy_unsupported` 拒绝代理。
 - 还没试过：别人运行的代理，以及经真实出口到代理的下载。
+
+### 4.14 由内核处理 TCP（`0.23.0`，SDK contract 45）
+
+Mihomo 和 sing-box 用自带的 TCP 协议栈（gVisor）处理从 TUN 读到的包，下载时出口的开销大部分花在这里。在出口的配置里写 `kernel_tcp: true`（默认关闭，页面上是“TCP 由内核处理”），这部分工作就交给内核的 TCP：LAN 的连接直接在核心的透明监听上建立。
+
+- **做法**：核心在 TUN 之外多一个入站 `veer-tcp`，是 `127.0.0.1` 上只收 TCP 的 TPROXY 监听，端口为 39121 + 槽位（39122..39129，其他监听不能占用）。出口的出口目标用 `tcp_listener_port` 写明这个端口，由宿主把连接交过去（见 [PLUGIN.zh-CN.md](../../PLUGIN.zh-CN.md) 的“TCP 交给本机监听端口”）。核心看到的是终端的真实地址，而不是出口的地址，所以按源地址写的规则可以生效，连接面板也能看出是哪台设备。
+- **仍走 TUN 的流量**：UDP、IPv6、ICMP，以及发往 53 端口的 TCP，因为核心是在 TUN 上代答 LAN 的 DNS 的。健康检查和本机的其他流量也走 TUN。
+- **做不到时**，TCP 和原来一样走 TUN：Linux 低于 5.7、宿主没有 `dataplane.egress_targets.tcp_listener.v1`、核心还没开始监听的那几秒。出口卡片上会说明。连接不会退回默认 WAN。
+- **本机防火墙**：这些包会经过本机的 `INPUT` 链。如果那里只放行已知端口，就要先放行带标记 `0x76670000/0xffff0000` 的包，否则经此出口的 TCP 连不上；插件无法把这种情况和终端自己放弃连接区分开，所以默认关闭。
+- **原生配置**：JSON 配置自己的监听会和 `veer-tcp` 一起保留。Mihomo 的 YAML 文档如果已有 `listeners`，会以 `kernel_tcp_listeners` 拒绝，因为插件不改写其中的列表。写明入站 `veer-vpn` 或类型 TUN 的规则匹配不到这些连接，需要把 `veer-tcp` 也写上。
+- Xray 和外部 TUN 会以 `kernel_tcp_driver` 拒绝。
+- 测试：`src/tests/core.rs` 的 `kernel_tcp_adds_a_listener_next_to_the_tun_and_names_it_in_the_target` 及其后两项；生成的配置在 CI 里经过真实核心的检查；`scripts/vpn-box/run.sh tcp` 使用真实 sing-box：经 Shadowsocks 节点的单条连接，走 TUN 时下行 497、上行 1593 Mbit/s，打开此选项后为 2801 和 4084 Mbit/s（测试机，4 核，不经过物理网卡）；还包括设备的限速和断流、带着已有连接的热重启，以及杀掉核心。
 
 ## 5. 风险
 

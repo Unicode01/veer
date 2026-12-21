@@ -24,7 +24,7 @@
   const shapes = {
     wireguard: ['slot', 'mtu', 'listen_port', 'addresses', 'remote_routes', 'peers'],
     tun: ['slot', 'mtu', 'addresses', 'tun_interface', 'tun_alias'],
-    core: ['slot', 'mtu', 'addresses', ...core],
+    core: ['slot', 'mtu', 'addresses', 'kernel_tcp', ...core],
     service: ['role', ...core],
     server: ['role', 'listen_port', 'mtu', 'addresses', 'peers', 'endpoint_host', 'client_dns', 'client_allowed_ips', 'masquerade']
   };
@@ -86,6 +86,7 @@
     delete value.upstream_ip;
     if (driver === 'sing_box') upstreamIP(value, fields);
     controller(value, fields);
+    kernelTCP(value, fields);
     if (driver === 'wireguard') {
       value.listen_port=integer(fields.listen_port || '0',0,65535,t('field.listenPort'));
       value.remote_routes=list(fields.remote_routes);
@@ -124,6 +125,11 @@
   function controller(value, fields) {
     if (controllers.includes(value.driver)) value.controller=fields.controller !== false;
     else delete value.controller;
+  }
+  // The kernel hands TCP to the core of an exit; off unless turned on.
+  function kernelTCP(value, fields) {
+    if (controllers.includes(value.driver) && fields.kernel_tcp) value.kernel_tcp=true;
+    else delete value.kernel_tcp;
   }
   // A core with listeners only: no slot, WAN or TUN; the uplink is optional.
   function service(value, fields) {

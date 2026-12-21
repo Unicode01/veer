@@ -513,6 +513,20 @@ pub fn mihomo_yaml(text: &str, remove: &[&str], set: &Map<String, Value>) -> Res
     Ok((out, hijack))
 }
 
+/// The inbound of an exit with `kernel_tcp`, next to its TUN.
+pub const TCP_INBOUND: &str = "veer-tcp";
+
+/// The Mihomo listener of an exit with `kernel_tcp`.
+pub fn mihomo_tcp_listener(p: &Value) -> Option<Value> {
+    let port = g(p, "tcp_port").as_u64()?;
+    Some(json!({"name": TCP_INBOUND, "type": "tproxy", "listen": "127.0.0.1", "port": port, "udp": false}))
+}
+
+/// Whether a native Mihomo document has this top-level key.
+pub fn has_top_key(text: &str, key: &str) -> bool {
+    text.lines().any(|line| top_key(line).is_some_and(|found| found == key))
+}
+
 /// What Veer writes into a Mihomo configuration for this role.
 pub fn mihomo_owned(p: &Value, hijack: &Value, controller: Option<(u16, &str)>) -> Map<String, Value> {
     let mut set = Map::new();

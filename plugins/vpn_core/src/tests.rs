@@ -3198,8 +3198,11 @@ fn generated_configurations_pass_the_real_core_check() {
             }
             for opts in all {
                 let v = create(driver, &link, json!(selected), opts, via.clone());
-                let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
+                // `kernel_tcp`, with some of them.
+                let tcp = if v["options"]["block_quic"] == true { json!(crate::inbounds::tcp_port(1)) } else { Value::Null };
+                let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo", "tcp_port": tcp});
                 let config = js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"]);
+                assert_eq!(config.contains("veer-tcp"), !tcp.is_null());
                 let file = dir.join("config.json");
                 std::fs::write(&file, config).unwrap();
                 let args: Vec<String> = if driver == "mihomo" {

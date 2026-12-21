@@ -150,7 +150,7 @@
   upstream.setAttribute('list','vpn-upstreams');upstreamIP.setAttribute('list','vpn-upstream-ips');
   upstream.classList.add(F.classes.mono);upstreamIP.classList.add(F.classes.mono);
   // A core with a control API (Mihomo, sing-box) and the fields of a WireGuard server.
-  const controllerBox=checkbox(L('field.controller'),true);
+  const controllerBox=checkbox(L('field.controller'),true), kernelTCPBox=checkbox(L('field.kernelTCP'),false);
   const serverPort=input(L('field.serverPort'),51820,'number'), serverAddresses=input(L('field.serverAddresses'),''), endpointHost=input(L('field.endpointHost'),'');
   const clientDNS=input(L('field.clientDNS'),''), clientAllowed=input(L('field.clientAllowed'),''), masquerade=checkbox(L('field.masquerade'),true);
   bind(serverAddresses,'placeholder',L('field.serverAddresses.placeholder'));bind(endpointHost,'placeholder',L('field.endpointHost.placeholder'));
@@ -627,7 +627,7 @@
     const server=currentRole==='server';
     return {driver:currentDriver,role:currentRole,slot:slotInput.value,mtu:mtuInput.value,
       addresses:server?serverAddresses.value:currentDriver==='wireguard'?addressInput.value:wanAddressInput.value,upstream_interface:upstream.value,upstream_ip:upstreamIP.value,
-      listen_port:server?serverPort.value:listenPort.value,remote_routes:routes.value,tun_interface:tunName.value,tun_alias:tunAlias.value,controller:controllerBox.checked,
+      listen_port:server?serverPort.value:listenPort.value,remote_routes:routes.value,tun_interface:tunName.value,tun_alias:tunAlias.value,controller:controllerBox.checked,kernel_tcp:kernelTCPBox.checked,
       endpoint_host:endpointHost.value,client_dns:clientDNS.value,client_allowed_ips:clientAllowed.value,masquerade:masquerade.checked,
       peers:peers.map(p => ({original:p.original,public_key:p.public_key.value,endpoint:p.endpoint.value,allowed_ips:p.allowed_ips.value,keepalive:p.keepalive.value,psk:p.psk.value}))};
   }
@@ -644,7 +644,7 @@
     addressInput.value=driver==='wireguard' && !server?(value.addresses || []).join(', '):'';
     wanAddressInput.value=driver==='wireguard'?'':(value.addresses || []).join(', ');slotInput.value=value.slot || freeSlot();mtuInput.value=value.mtu || 1420;
     upstream.value=value.upstream_interface || '';listenPort.value=!server && value.listen_port || 0;routes.value=(value.remote_routes || []).join(', ');
-    upstreamIP.value=value.upstream_ip || '';controllerBox.checked=value.controller!==false;
+    upstreamIP.value=value.upstream_ip || '';controllerBox.checked=value.controller!==false;kernelTCPBox.checked=value.kernel_tcp===true;
     serverPort.value=server && value.listen_port || 51820;serverAddresses.value=server?(value.addresses || []).join(', '):'';
     endpointHost.value=value.endpoint_host || '';clientDNS.value=(value.client_dns || []).join(', ');clientAllowed.value=(value.client_allowed_ips || []).join(', ');
     masquerade.checked=server?!!value.masquerade:true;
@@ -705,7 +705,8 @@
         h('div',{className:'vpn-fields'},[
           field(T(service?'field.upstream.optional':'field.upstream'),upstream,T(service?'field.upstream.serviceHelp':'field.upstream.help'),currentDriver!=='sing_box'),upstreamList,upstreamIPList,
           currentDriver==='sing_box'?field(T('field.upstreamIP.optional'),upstreamIP,T('field.upstreamIP.help')):null,
-          M.controllers.includes(currentDriver)?checkField(T('field.controller'),controllerBox,T('field.controller.help')):null
+          M.controllers.includes(currentDriver)?checkField(T('field.controller'),controllerBox,T('field.controller.help')):null,
+          M.controllers.includes(currentDriver) && !service?checkField(T('field.kernelTCP'),kernelTCPBox,T('field.kernelTCP.help')):null
         ]),
         linksPanel,inboundPanel,
         h('details',{className:'vpn-advanced vpn-proxy-advanced'},[
@@ -988,7 +989,13 @@
     if (!shown) return;
     const show=(cell,phase,detail,error)=>redraw(cell.lastChild,phase?pill(T(phase[0]),phase[1]):node('span','','—'),
       detail?node('span','vpn-state-detail',detail):null,error?node('span','vpn-state-error',error):null);
-    if (t) show(slot.target,targetPhases[t.status] || ['target.unknown','off'],t.active_flows!=null?T('target.flows',{count:t.active_flows}):'',t.error);
+    if (t) {
+      // While the kernel cannot hand TCP to the core, it goes through the TUN.
+      const tcp=t.status==='running' && t.tcp_listener, parts=[t.active_flows!=null?T('target.flows',{count:t.active_flows}):''];
+      if (tcp && tcp.status==='running') parts.push(T('target.kernelTCP',{count:tcp.active_connections || 0}));
+      show(slot.target,targetPhases[t.status] || ['target.unknown','off'],parts.filter(Boolean).join(' · '),
+        t.error || (tcp && tcp.status==='down'?T('target.kernelTCP.down',{error:tcp.error || ''}):''));
+    }
     else show(slot.target);
     if (!health) {show(slot.health);return;}
     const result=health.result;
