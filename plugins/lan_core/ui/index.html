@@ -1163,83 +1163,97 @@
         ]);
       }
 
+      // Builds a part into a detached box and hands its nodes to F.patch, which
+      // changes the part on the page in place: text selected in it and a click
+      // under way outlive a refresh. Handlers go on on… properties (F.button
+      // does). An older host rebuilds the part.
+      function redrawWith(parent, build) {
+        const box = document.createElement(parent.tagName);
+        build(box);
+        const nodes = Array.prototype.slice.call(box.childNodes);
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderStatus() {
-        stateBody.replaceChildren();
-        syncOverviewBridge();
-        if (!lastStatusData) {
-          stateBody.appendChild(F.h('p', {
-            className: F.classes.description,
-            text: T('empty.status')
-          }));
-          syncActionButtons();
-          return;
-        }
-        const data = lastStatusData;
-        const bridgeMembers = Array.isArray(data.bridge_members) ? data.bridge_members : (Array.isArray(data.ports) ? data.ports : []);
-        const configuredPorts = Array.isArray(data.configured_ports) ? data.configured_ports : (Array.isArray(data.ports) ? data.ports : []);
-        const memberGRO = data.member_gro || null;
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), data.phase || '—'),
-          F.stat(T('stat.statusBridge'), data.bridge || '—'),
-          F.stat(T('stat.statusPorts'), bridgeMembers.length),
-          F.stat(T('stat.configuredPorts'), configuredPorts.length),
-          F.stat(T('stat.addresses'), Array.isArray(data.bridge_addresses) ? data.bridge_addresses.length : 0),
-          F.stat(T('stat.managedPorts'), Array.isArray(data.managed_ports) ? data.managed_ports.length : 0),
-          F.stat(T('stat.groCompat'), memberGRO ? (memberGRO.required ? T('value.groMembers', { count: Array.isArray(memberGRO.members) ? memberGRO.members.length : 0 }) : T('value.notRequired')) : '—'),
-          F.stat(T('stat.wanRef'), data.wan_ref || '—'),
-          F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns && data.dns.mode)),
-          F.stat(T('stat.dnsServers'), data.dns && Array.isArray(data.dns.servers) ? data.dns.servers.length : 0),
-          data.dns && data.dns.mode === 'local' && data.dns.local ? dnsLocalStat(data.dns.local.state) : null,
-          F.stat(T('stat.statusMtu'), data.bridge_mtu || data.mtu || '—'),
-          timeStat(T('stat.updated'), data.updated_at)
-        ].filter(Boolean)));
-        const addressesList = Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
-        appendEffectiveRow(stateBody, 'status.members', bridgeMembers, memberBadge);
-        appendEffectiveRow(stateBody, 'status.addresses', addressesList);
-        const effectiveDNS = data.dns && Array.isArray(data.dns.servers) ? data.dns.servers : [];
-        appendEffectiveRow(stateBody, 'status.dns', effectiveDNS);
-        renderDNSLocalStatus(data);
-        if (data.bridge_members_error) stateBody.appendChild(runtimeNote(data.bridge_members_error));
-        if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
-          stateBody.appendChild(runtimeNote(T('note.missingPorts', { ports: data.missing_ports.join(', ') })));
-        }
-        if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
-          stateBody.appendChild(runtimeNote(data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ')));
-        }
-        if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
-          stateBody.appendChild(runtimeNote(data.cleanup_errors.join('; ')));
-        }
-        if (data.bridge_delete_skip_reason) {
-          stateBody.appendChild(runtimeNote(data.bridge_delete_skip_reason));
-        }
-        if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
-          stateBody.appendChild(runtimeNote(memberGRO.errors.join('; ')));
-        }
-        if (data.last_error) stateBody.appendChild(runtimeNote(data.last_error));
+        redrawWith(stateBody, function (box) {
+          syncOverviewBridge();
+          if (!lastStatusData) {
+            box.appendChild(F.h('p', {
+              className: F.classes.description,
+              text: T('empty.status')
+            }));
+            return;
+          }
+          const data = lastStatusData;
+          const bridgeMembers = Array.isArray(data.bridge_members) ? data.bridge_members : (Array.isArray(data.ports) ? data.ports : []);
+          const configuredPorts = Array.isArray(data.configured_ports) ? data.configured_ports : (Array.isArray(data.ports) ? data.ports : []);
+          const memberGRO = data.member_gro || null;
+          box.appendChild(F.h('div', { className: F.classes.grid }, [
+            F.stat(T('stat.phase'), data.phase || '—'),
+            F.stat(T('stat.statusBridge'), data.bridge || '—'),
+            F.stat(T('stat.statusPorts'), bridgeMembers.length),
+            F.stat(T('stat.configuredPorts'), configuredPorts.length),
+            F.stat(T('stat.addresses'), Array.isArray(data.bridge_addresses) ? data.bridge_addresses.length : 0),
+            F.stat(T('stat.managedPorts'), Array.isArray(data.managed_ports) ? data.managed_ports.length : 0),
+            F.stat(T('stat.groCompat'), memberGRO ? (memberGRO.required ? T('value.groMembers', { count: Array.isArray(memberGRO.members) ? memberGRO.members.length : 0 }) : T('value.notRequired')) : '—'),
+            F.stat(T('stat.wanRef'), data.wan_ref || '—'),
+            F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns && data.dns.mode)),
+            F.stat(T('stat.dnsServers'), data.dns && Array.isArray(data.dns.servers) ? data.dns.servers.length : 0),
+            data.dns && data.dns.mode === 'local' && data.dns.local ? dnsLocalStat(data.dns.local.state) : null,
+            F.stat(T('stat.statusMtu'), data.bridge_mtu || data.mtu || '—'),
+            timeStat(T('stat.updated'), data.updated_at)
+          ].filter(Boolean)));
+          const addressesList = Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
+          appendEffectiveRow(box, 'status.members', bridgeMembers, memberBadge);
+          appendEffectiveRow(box, 'status.addresses', addressesList);
+          const effectiveDNS = data.dns && Array.isArray(data.dns.servers) ? data.dns.servers : [];
+          appendEffectiveRow(box, 'status.dns', effectiveDNS);
+          renderDNSLocalStatus(data, box);
+          if (data.bridge_members_error) box.appendChild(runtimeNote(data.bridge_members_error));
+          if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
+            box.appendChild(runtimeNote(T('note.missingPorts', { ports: data.missing_ports.join(', ') })));
+          }
+          if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
+            box.appendChild(runtimeNote(data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ')));
+          }
+          if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
+            box.appendChild(runtimeNote(data.cleanup_errors.join('; ')));
+          }
+          if (data.bridge_delete_skip_reason) {
+            box.appendChild(runtimeNote(data.bridge_delete_skip_reason));
+          }
+          if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
+            box.appendChild(runtimeNote(memberGRO.errors.join('; ')));
+          }
+          if (data.last_error) box.appendChild(runtimeNote(data.last_error));
+        });
+        // The button on the page (kept by the patch, or new).
+        dnsLocalButton = stateBody.querySelector('.lan-dns-local-button');
         syncActionButtons();
       }
 
       // The status card's local DNS part: in local mode what is handed out
       // and why; otherwise the button that switches this LAN to it.
-      function renderDNSLocalStatus(data) {
+      // The button is built with the rest of the card; renderStatus keeps the
+      // one on the page in dnsLocalButton.
+      function renderDNSLocalStatus(data, parent) {
         const dns = data.dns || {};
         if (dns.mode === 'local') {
           const local = dns.local || {};
-          appendEffectiveRow(stateBody, 'status.dnsLocalAddresses', [].concat(local.ipv4 || [], local.ipv6 || []));
+          appendEffectiveRow(parent, 'status.dnsLocalAddresses', [].concat(local.ipv4 || [], local.ipv6 || []));
           if (local.state === 'pending' || local.state === 'fallback') {
             const text = dnsLocalStateLabel(local.state) + ': ' + dnsLocalHint({ code: local.code || '', reason: local.reason || '' }, data.bridge);
-            stateBody.appendChild(runtimeNote(text, 'lan-dns-local-state'));
+            parent.appendChild(runtimeNote(text, 'lan-dns-local-state'));
           }
           return;
         }
         if (!dns.mode) return;
-        if (!dnsLocalButton) {
-          dnsLocalButton = F.button(T('action.useLocalDNS'), useLocalDNS, true);
-          dnsLocalButton.classList.add('lan-dns-local-button');
-        }
+        const button = F.button(T('action.useLocalDNS'), useLocalDNS, true);
+        button.classList.add('lan-dns-local-button');
         const problem = dnsLocalProblem(data.bridge);
-        stateBody.appendChild(F.h('div', { className: 'lan-dns-local-row' }, [
-          dnsLocalButton,
+        parent.appendChild(F.h('div', { className: 'lan-dns-local-row' }, [
+          button,
           problem ? F.h('span', { className: 'lan-dns-info', text: dnsLocalHint(problem, data.bridge) }) : null
         ].filter(Boolean)));
       }
@@ -1323,7 +1337,7 @@
         if (local) {
           children.push(F.h('p', { className: 'lan-dns-info', text: T('hint.dnsLocal') + (dnsLocalBackup.checked ? ' ' + T('hint.dnsLocalBackup') : '') }));
         }
-        dnsLocalNote.replaceChildren.apply(dnsLocalNote, children);
+        redraw(dnsLocalNote, children);
         dnsLocalNote.hidden = !children.length;
         syncActionButtons();
         F.requestResize();
@@ -1370,55 +1384,56 @@
       }
 
       function renderPlan() {
-        planBody.replaceChildren();
-        if (!lastPlanData && !lastIPv6PlanData && !lastDHCPv4PlanData) {
-          planBody.appendChild(F.h('p', {
-            className: F.classes.description,
-            text: T('empty.plan')
-          }));
-          return;
-        }
-        if (lastDHCPv4PlanData) {
-          const data = lastDHCPv4PlanData;
-          const pool = [data.pool_start, data.pool_end].filter(Boolean).join(' - ') || T('value.auto');
-          const dns = Array.isArray(data.dns_servers) && data.dns_servers.length ? data.dns_servers.join(', ') : '—';
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.dhcpv4'), data.enabled ? T('value.yes') : T('value.no')),
-            F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns_mode)),
-            F.stat(T('stat.dnsServers'), dns),
-            F.stat(T('stat.pool'), pool)
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+        redrawWith(planBody, function (box) {
+          if (!lastPlanData && !lastIPv6PlanData && !lastDHCPv4PlanData) {
+            box.appendChild(F.h('p', {
+              className: F.classes.description,
+              text: T('empty.plan')
+            }));
+            return;
           }
-        }
-        if (lastPlanData) {
-          const data = lastPlanData;
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no')),
-            F.stat(T('stat.parent'), data.parent_interface || '—'),
-            F.stat(T('stat.out'), data.out_interface || '—'),
-            F.stat(T('stat.source'), data.out_source_ip || '—'),
-            F.stat(T('stat.protocol'), data.protocol || '—'),
-            F.stat(T('stat.natType'), data.nat_type || '—'),
-            F.stat(T('stat.redirect'), data.redirect_mode || '—')
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+          if (lastDHCPv4PlanData) {
+            const data = lastDHCPv4PlanData;
+            const pool = [data.pool_start, data.pool_end].filter(Boolean).join(' - ') || T('value.auto');
+            const dns = Array.isArray(data.dns_servers) && data.dns_servers.length ? data.dns_servers.join(', ') : '—';
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.dhcpv4'), data.enabled ? T('value.yes') : T('value.no')),
+              F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns_mode)),
+              F.stat(T('stat.dnsServers'), dns),
+              F.stat(T('stat.pool'), pool)
+            ]));
+            if (data.note || data.last_error) {
+              box.appendChild(runtimeNote(data.last_error || data.note));
+            }
           }
-        }
-        if (lastIPv6PlanData) {
-          const data = lastIPv6PlanData;
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.pdParent'), data.parent_prefix || '—'),
-            F.stat(T('stat.pdAssigned'), data.assigned_prefix || '—'),
-            F.stat(T('stat.pdGateway'), data.target_interface || '—'),
-            F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no'))
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+          if (lastPlanData) {
+            const data = lastPlanData;
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no')),
+              F.stat(T('stat.parent'), data.parent_interface || '—'),
+              F.stat(T('stat.out'), data.out_interface || '—'),
+              F.stat(T('stat.source'), data.out_source_ip || '—'),
+              F.stat(T('stat.protocol'), data.protocol || '—'),
+              F.stat(T('stat.natType'), data.nat_type || '—'),
+              F.stat(T('stat.redirect'), data.redirect_mode || '—')
+            ]));
+            if (data.note || data.last_error) {
+              box.appendChild(runtimeNote(data.last_error || data.note));
+            }
           }
-        }
+          if (lastIPv6PlanData) {
+            const data = lastIPv6PlanData;
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.pdParent'), data.parent_prefix || '—'),
+              F.stat(T('stat.pdAssigned'), data.assigned_prefix || '—'),
+              F.stat(T('stat.pdGateway'), data.target_interface || '—'),
+              F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no'))
+            ]));
+            if (data.note || data.last_error) {
+              box.appendChild(runtimeNote(data.last_error || data.note));
+            }
+          }
+        });
       }
 
       function updateTraffic(data) {
@@ -1637,41 +1652,45 @@
         if (!reservationsCard) return;
         // A LAN that is not saved yet has nothing to keep them with.
         reservationsCard.hidden = lanPicker.isNew() || !recordData('profiles', lanPicker.value());
-        reservationsBody.replaceChildren();
-        const items = reservationItems();
-        const serving = !!(lastDHCPv4PlanData && lastDHCPv4PlanData.enabled === true);
-        if (items.length && !serving) reservationsBody.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.dhcpOff') }));
-        if (!items.length) {
-          reservationsBody.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.empty') }));
+        redrawWith(reservationsBody, function (box) {
+          const items = reservationItems();
+          const serving = !!(lastDHCPv4PlanData && lastDHCPv4PlanData.enabled === true);
+          if (items.length && !serving) box.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.dhcpOff') }));
+          if (!items.length) {
+            box.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.empty') }));
+            F.requestResize();
+            return;
+          }
+          // What the DHCPv4 plan carries is handed out.
+          const planned = new Set((serving && Array.isArray(lastDHCPv4PlanData.reservations) ? lastDHCPv4PlanData.reservations : []).map(function (item) { return item.mac_address; }));
+          const headers = [T('reservations.col.address'), T('reservations.col.remark'), T('reservations.col.mac'), T('reservations.col.state'), ''];
+          const roles = [F.classes.mono, F.classes.cellWrap || 'veer-cell-wrap', F.classes.mono, F.classes.cellStatus, F.classes.cellActions];
+          box.appendChild(F.h('div', { className: 'lan-reservation-table' }, [F.h('table', { className: F.classes.table }, [
+            F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+            F.h('tbody', null, items.map(function (item) {
+              const active = planned.has(item.mac_address);
+              const key = active ? 'reservations.active' : (serving ? 'reservations.outside' : 'reservations.inactive');
+              const state = F.h('span', {
+                className: F.classes.status, text: T(key), title: active || !serving ? '' : T('reservations.outside.hint'),
+                attrs: { 'data-tone': active ? 'live' : (serving ? 'warn' : 'off') }
+              });
+              const cells = [item.ipv4_address, item.remark || '—', item.mac_address, state, F.h('div', { className: 'lan-row-actions' }, [
+                reservationButton('action.edit', function () { openReservationEditor(item); }),
+                reservationButton('action.delete', function () { deleteReservation(item); }, true)
+              ])];
+              const row = F.h('tr');
+              row.patchKey = 'reservation:' + item.mac_address;
+              cells.forEach(function (value, index) {
+                const cell = F.h('td', null, [value instanceof Node ? value : String(value)]);
+                if (headers[index]) cell.setAttribute('data-label', headers[index]);
+                if (roles[index]) cell.className = roles[index];
+                row.appendChild(cell);
+              });
+              return row;
+            }))
+          ])]));
           F.requestResize();
-          return;
-        }
-        // What the DHCPv4 plan carries is handed out.
-        const planned = new Set((serving && Array.isArray(lastDHCPv4PlanData.reservations) ? lastDHCPv4PlanData.reservations : []).map(function (item) { return item.mac_address; }));
-        const headers = [T('reservations.col.address'), T('reservations.col.remark'), T('reservations.col.mac'), T('reservations.col.state'), ''];
-        const roles = [F.classes.mono, F.classes.cellWrap || 'veer-cell-wrap', F.classes.mono, F.classes.cellStatus, F.classes.cellActions];
-        reservationsBody.appendChild(F.h('div', { className: 'lan-reservation-table' }, [F.h('table', { className: F.classes.table }, [
-          F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, items.map(function (item) {
-            const active = planned.has(item.mac_address);
-            const key = active ? 'reservations.active' : (serving ? 'reservations.outside' : 'reservations.inactive');
-            const state = F.h('span', {
-              className: F.classes.status, text: T(key), title: active || !serving ? '' : T('reservations.outside.hint'),
-              attrs: { 'data-tone': active ? 'live' : (serving ? 'warn' : 'off') }
-            });
-            const cells = [item.ipv4_address, item.remark || '—', item.mac_address, state, F.h('div', { className: 'lan-row-actions' }, [
-              reservationButton('action.edit', function () { openReservationEditor(item); }),
-              reservationButton('action.delete', function () { deleteReservation(item); }, true)
-            ])];
-            return F.h('tr', null, cells.map(function (value, index) {
-              const cell = F.h('td', null, [value instanceof Node ? value : String(value)]);
-              if (headers[index]) cell.setAttribute('data-label', headers[index]);
-              if (roles[index]) cell.className = roles[index];
-              return cell;
-            }));
-          }))
-        ])]));
-        F.requestResize();
+        });
       }
 
       function reservationButton(labelKey, handler, danger) {
@@ -1702,9 +1721,8 @@
         if (!reservationEditor) return;
         reservationEditor.hidden = !reservationEditing;
         reservationTitle.textContent = !reservationEditing ? '' : (reservationEditing.mac ? T('reservations.edit', { mac: reservationEditing.mac }) : T('reservations.new'));
-        reservationErrorBody.replaceChildren();
+        redraw(reservationErrorBody, reservationError ? [runtimeNote(reservationError)] : []);
         reservationErrorBody.hidden = !reservationError;
-        if (reservationError) reservationErrorBody.appendChild(runtimeNote(reservationError));
         F.requestResize();
       }
 

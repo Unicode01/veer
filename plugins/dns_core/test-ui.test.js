@@ -72,9 +72,14 @@ test('DNS page reads the status every 5 s only while it is visible', () => {
 
 test('DNS page turns off its write buttons in read-only mode and keeps the queries', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ rulesShape = ''; syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); renderLog\(\); \}\)/);
-  // A poll rewrites the rule rows in place only while records, language and read-only mode are unchanged.
-  assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ syncButtons\(\); renderHosts\(\); renderGroups\(\); renderRules\(\); renderLog\(\); \}\)/);
+  // A refresh changes the rows on the page in place (F.patch), matched by
+  // record key or log sequence: selected text and a click under way outlive it.
+  assert.match(source, /if \(keys && keys\[rowIndex\] != null\) tr\.patchKey = 'row:' \+ keys\[rowIndex\];/);
+  for (const body of ['hostsBody', 'groupsBody', 'rulesBody', 'lookupBody', 'logBody']) {
+    assert.ok(!new RegExp(body + '\\.replaceChildren\\(').test(source), body);
+    assert.match(source, new RegExp('redraw\\(' + body + ', '), body);
+  }
   assert.match(source, /disabled: \(writes && readOnly\(\)\) \|\| /);
   for (const key of ['saveSettings', 'saveUpstreams', 'addHost', 'flush', 'addGroup', 'addRule', 'refreshLists', 'save', 'upload', 'deleteFile', 'logClear']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', true\\);"), key);

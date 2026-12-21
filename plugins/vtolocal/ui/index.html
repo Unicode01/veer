@@ -559,33 +559,45 @@
         return F.h('div', { className: 'local-effective local-errors' }, [F.h('h3', { className: 'local-section-title', text: T('effective.errors') }), list]);
       }
 
+      // Builds a part into a detached box and hands its nodes to F.patch, which
+      // changes the part on the page in place: text selected in it and a click
+      // under way outlive a refresh. Handlers go on on… properties (F.button
+      // does). An older host rebuilds the part.
+      function redrawWith(parent, build) {
+        const box = document.createElement(parent.tagName);
+        build(box);
+        const nodes = Array.prototype.slice.call(box.childNodes);
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderStatus() {
-        stateBody.replaceChildren();
-        const data = lastStatusData;
-        if (!data) {
-          stateBody.appendChild(F.h('p', { className: F.classes.description, text: T('empty.status') }));
-          syncActionButtons();
-          return;
-        }
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), data.phase || '—'),
-          F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
-          F.stat(T('stat.mtu'), data.mtu || '—'),
-          F.stat(T('stat.addresses'), Array.isArray(data.addresses) ? data.addresses.length : 0),
-          F.stat(T('stat.routes'), Array.isArray(data.routes) ? data.routes.length : (data.route_count == null ? '—' : data.route_count)),
-          F.stat(T('stat.managed'), data.managed_link === true ? T('value.yes') : T('value.no')),
-          timeStat(T('stat.updated'), data.updated_at)
-        ]));
-        const errorBlock = renderErrors(data);
-        if (errorBlock) stateBody.appendChild(errorBlock);
-        if (Array.isArray(data.addresses) && data.addresses.length) {
-          stateBody.appendChild(F.h('div', { className: 'local-effective' }, [
-            F.h('h3', { className: 'local-section-title', text: T('effective.addresses') }),
-            F.h('div', { className: 'local-addresses' }, data.addresses.map(function (value) { return F.badge(value); }))
+        redrawWith(stateBody, function (box) {
+          const data = lastStatusData;
+          if (!data) {
+            box.appendChild(F.h('p', { className: F.classes.description, text: T('empty.status') }));
+            return;
+          }
+          box.appendChild(F.h('div', { className: F.classes.grid }, [
+            F.stat(T('stat.phase'), data.phase || '—'),
+            F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
+            F.stat(T('stat.mtu'), data.mtu || '—'),
+            F.stat(T('stat.addresses'), Array.isArray(data.addresses) ? data.addresses.length : 0),
+            F.stat(T('stat.routes'), Array.isArray(data.routes) ? data.routes.length : (data.route_count == null ? '—' : data.route_count)),
+            F.stat(T('stat.managed'), data.managed_link === true ? T('value.yes') : T('value.no')),
+            timeStat(T('stat.updated'), data.updated_at)
           ]));
-        }
-        const routes = renderRoutes(data.routes);
-        if (routes) stateBody.appendChild(routes);
+          const errorBlock = renderErrors(data);
+          if (errorBlock) box.appendChild(errorBlock);
+          if (Array.isArray(data.addresses) && data.addresses.length) {
+            box.appendChild(F.h('div', { className: 'local-effective' }, [
+              F.h('h3', { className: 'local-section-title', text: T('effective.addresses') }),
+              F.h('div', { className: 'local-addresses' }, data.addresses.map(function (value) { return F.badge(value); }))
+            ]));
+          }
+          const routes = renderRoutes(data.routes);
+          if (routes) box.appendChild(routes);
+        });
         syncActionButtons();
       }
 

@@ -289,22 +289,32 @@
         ]);
       }
 
+      // Changes the list on the page in place (F.patch), the cards matched by
+      // record key: text selected in them and a click under way outlive a
+      // reload. Handlers take their button from the event, because the one
+      // built here is dropped when an equal one is on the page. An older host
+      // rebuilds the list.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderRecords(records) {
         recordsCache = Array.isArray(records) ? records : [];
         rowWriteButtons.forEach(function (button) { writeButtons.delete(button); });
         rowWriteButtons = [];
-        recordsBody.replaceChildren();
         if (!recordsCache.length) {
-          recordsBody.appendChild(F.h('p', {
+          redraw(recordsBody, [F.h('p', {
             className: F.classes.description,
             text: T('records.empty')
-          }));
+          })]);
           F.requestResize();
           return;
         }
-        recordsCache.forEach(function (record) {
+        redraw(recordsBody, recordsCache.map(function (record) {
           const data = record.data || {};
-          const removeButton = writeButton(F.button(T('action.delete'), async function () {
+          const deleteButton = F.button(T('action.delete'), async function (event) {
+            const removeButton = event && event.currentTarget || deleteButton;
             if (readOnly()) return;
             try {
               const confirmed = await F.confirm({
@@ -329,9 +339,9 @@
             } finally {
               setBusy(removeButton, false, T('action.delete'));
             }
-          }, true));
-          rowWriteButtons.push(removeButton);
-          recordsBody.appendChild(F.card([
+          }, true);
+          deleteButton.dataset.poRowWrite = '1';
+          const card = F.card([
             F.h('div', { className: F.classes.toolbar }, [
               F.h('div', { className: 'po-record-name' }, [
                 F.h('strong', { text: data.name || record.key }),
@@ -342,10 +352,18 @@
               ]),
               F.h('div', { className: F.classes.toolbar }, [
                 F.badge(T('records.revision', { revision: record.revision })),
-                removeButton
+                deleteButton
               ])
             ])
-          ]));
+          ]);
+          card.patchKey = 'binding:' + record.key;
+          return card;
+        }));
+        // The buttons on the page, kept or new, follow read-only mode.
+        recordsBody.querySelectorAll('[data-po-row-write]').forEach(function (button) {
+          rowWriteButtons.push(button);
+          writeButtons.add(button);
+          if (button.dataset.state !== 'busy') setBusy(button, false);
         });
         F.requestResize();
       }

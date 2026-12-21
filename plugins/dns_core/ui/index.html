@@ -752,8 +752,6 @@
       let ruleError = '';
       let view = null;
       let viewError = '';
-      let rulesShape = '';
-      const ruleLive = new Map();
       let statusInFlight = false;
       let updatingTimer = 0;
       let interfaceChoices = [];
@@ -1475,7 +1473,7 @@
         return parts.join(' · ');
       }
       function renderInterfaceChoices() {
-        interfaceList.replaceChildren.apply(interfaceList, interfaceChoices.map(function (choice) {
+        redraw(interfaceList, interfaceChoices.map(function (choice) {
           return F.h('option', { text: interfaceLabel(choice), attrs: { value: String(choice.name), label: interfaceLabel(choice) } });
         }));
       }
@@ -1483,7 +1481,7 @@
       function renderProxyChoices() {
         const records = ruleRecords.concat(groupRecords, upstreamRecord || []);
         const used = Array.from(new Set(records.map(function (record) { return String(record.data && record.data.proxy || ''); }).filter(Boolean))).sort();
-        proxyList.replaceChildren.apply(proxyList, used.map(function (proxy) { return F.h('option', { attrs: { value: proxy } }); }));
+        redraw(proxyList, used.map(function (proxy) { return F.h('option', { attrs: { value: proxy } }); }));
       }
       function fileArea() {
         const areas = F.files && Array.isArray(F.files.areas) ? F.files.areas : [];
@@ -1629,7 +1627,7 @@
       function renderEditor() {
         editor.hidden = !editing;
         editorTitle.textContent = editing ? (editing.key ? T('hosts.edit', { name: editing.name }) : T('hosts.new')) : '';
-        if (editorError) editorErrorBody.replaceChildren(note(editorError, true, function () { editorError = ''; })); else editorErrorBody.replaceChildren();
+        redraw(editorErrorBody, editorError ? [note(editorError, true, function () { editorError = ''; })] : []);
         F.requestResize();
       }
       async function saveHost() {
@@ -1701,12 +1699,16 @@
       // layout, 'mono', or 'wrap' for long values that wrap in their cell;
       // several roles are separated by spaces.
       const ROLE_CLASSES = { status: F.classes.cellStatus, actions: F.classes.cellActions, mono: F.classes.mono, wrap: F.classes.cellWrap || 'veer-cell-wrap' };
-      function nodeTable(headers, rows, roles) {
+      // `keys` names each row by what it shows: a redraw (redraw()) keeps the
+      // row of the same key, with its text selection and buttons.
+      function nodeTable(headers, rows, roles, keys) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
           F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, rows.map(function (row) {
-            return F.h('tr', null, row.map(function (value, index) {
+          F.h('tbody', null, rows.map(function (row, rowIndex) {
+            const tr = F.h('tr');
+            if (keys && keys[rowIndex] != null) tr.patchKey = 'row:' + keys[rowIndex];
+            return fillRow(tr, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index]) cell.className = roles[index].split(' ').map(function (role) { return ROLE_CLASSES[role]; }).filter(Boolean).join(' ');
@@ -1714,6 +1716,10 @@
             }));
           }))
         ])]);
+      }
+      function fillRow(tr, cells) {
+        cells.forEach(function (cell) { tr.appendChild(cell); });
+        return tr;
       }
       function rowButton(labelKey, handler, danger) {
         const button = F.button(T(labelKey), function () {
@@ -1729,14 +1735,13 @@
         return button;
       }
       function renderHosts() {
-        hostsBody.replaceChildren();
         if (!hostRecords.length) {
-          hostsBody.appendChild(empty(T('empty.hosts')));
+          redraw(hostsBody, [empty(T('empty.hosts'))]);
           F.requestResize();
           return;
         }
         const sorted = hostRecords.slice().sort(function (a, b) { return hostName(a).localeCompare(hostName(b)); });
-        hostsBody.appendChild(nodeTable(
+        redraw(hostsBody, [nodeTable(
           [T('col.name'), T('col.addresses'), T('col.enabled'), ''],
           sorted.map(function (record) {
             const data = record.data || {};
@@ -1751,8 +1756,9 @@
               ])
             ];
           }),
-          ['wrap', 'wrap', 'status', 'actions']
-        ));
+          ['wrap', 'wrap', 'status', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
@@ -1791,7 +1797,7 @@
       function renderGroupEditor() {
         groupEditor.hidden = !groupEditing;
         groupEditorTitle.textContent = groupEditing ? (groupEditing.key ? T('groups.edit', { name: groupEditing.key }) : T('groups.new')) : '';
-        if (groupError) groupErrorBody.replaceChildren(note(groupError, true, function () { groupError = ''; })); else groupErrorBody.replaceChildren();
+        redraw(groupErrorBody, groupError ? [note(groupError, true, function () { groupError = ''; })] : []);
         F.requestResize();
       }
       async function saveGroup() {
@@ -1879,14 +1885,13 @@
         renderLog();
       }
       function renderGroups() {
-        groupsBody.replaceChildren();
         if (!groupRecords.length) {
-          groupsBody.appendChild(empty(T('empty.groups')));
+          redraw(groupsBody, [empty(T('empty.groups'))]);
           F.requestResize();
           return;
         }
         const sorted = groupRecords.slice().sort(function (a, b) { return a.key.localeCompare(b.key); });
-        groupsBody.appendChild(nodeTable(
+        redraw(groupsBody, [nodeTable(
           [T('col.group'), T('col.servers'), T('col.strategy'), T('col.interface'), ''],
           sorted.map(function (record) {
             const data = groupData(record);
@@ -1905,8 +1910,9 @@
               ])
             ];
           }),
-          ['mono wrap', 'mono wrap', null, 'mono wrap', 'actions']
-        ));
+          ['mono wrap', 'mono wrap', null, 'mono wrap', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
@@ -1918,12 +1924,12 @@
       function syncRuleForm() {
         const keys = groupRecords.map(function (record) { return record.key; }).sort();
         const current = ruleGroupSelect.value;
-        ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
+        redraw(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
         if (keys.includes(current)) ruleGroupSelect.value = current;
         groupField.hidden = ruleActionSelect.value !== 'forward';
         actionField.classList.toggle('dns-wide', groupField.hidden);
         const noGroups = ruleActionSelect.value === 'forward' && keys.length === 0;
-        noGroupsNote.replaceChildren.apply(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
+        redraw(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
         noGroupsNote.hidden = !noGroups;
         F.requestResize();
       }
@@ -1990,7 +1996,7 @@
       function renderRuleEditor() {
         ruleEditor.hidden = !ruleEditing;
         ruleEditorTitle.textContent = ruleEditing ? (ruleEditing.key ? T('rules.edit', { name: ruleEditing.name }) : T('rules.new')) : '';
-        if (ruleError) ruleErrorBody.replaceChildren(note(ruleError, true, function () { ruleError = ''; })); else ruleErrorBody.replaceChildren();
+        redraw(ruleErrorBody, ruleError ? [note(ruleError, true, function () { ruleError = ''; })] : []);
         F.requestResize();
       }
       async function saveRule() {
@@ -2129,16 +2135,13 @@
         const found = rules.find(function (rule) { return rule.key === key; });
         return found ? count(found.hits) : '—';
       }
-      // For what the poll draws: changes the nodes on the page in place, so a
-      // click under way, the focus and selected text outlive the tick. An
-      // older host has no F.patch: there the part is rebuilt.
+      // For what a poll or a reload draws: changes the nodes on the page in
+      // place, so a click under way, the focus and selected text outlive it.
+      // An older host has no F.patch: there the part is rebuilt.
       function redraw(parent, nodes) {
         if (F.patch) F.patch(parent, nodes);
         else parent.replaceChildren.apply(parent, nodes);
       }
-      // A status poll keeps the rule rows (their Update/Edit/Delete buttons,
-      // focus and a click in progress) and rewrites only entries, list state
-      // and hits; changed records, read-only mode or language rebuild them.
       function setLive(holder, value) {
         redraw(holder, [value instanceof Node ? value : document.createTextNode(value == null || value === '' ? '—' : String(value))]);
       }
@@ -2153,30 +2156,23 @@
         setLive(live.list, listCell(record));
         setLive(live.hits, ruleHits(record.key));
       }
+      // The rows keep their nodes across status polls (buttons, focus, a click
+      // under way, selected text): only entries, list state and hits change.
       function renderRules() {
         renderProxyChoices();
-        const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
-        if (shape === rulesShape) {
-          ruleRecords.forEach(function (record) { const live = ruleLive.get(record.key); if (live) fillRuleLive(live, record); });
-          return;
-        }
-        rulesShape = shape;
-        ruleLive.clear();
-        rulesBody.replaceChildren();
         if (!ruleRecords.length) {
-          rulesBody.appendChild(empty(T('empty.rules')));
+          redraw(rulesBody, [empty(T('empty.rules'))]);
           F.requestResize();
           return;
         }
         const sorted = ruleRecords.slice().sort(function (a, b) { return ruleName(a).localeCompare(ruleName(b)); });
-        rulesBody.appendChild(nodeTable(
+        redraw(rulesBody, [nodeTable(
           [T('col.name'), T('col.action'), T('col.entries'), T('col.list'), T('col.hits'), T('col.enabled'), ''],
           sorted.map(function (record) {
             const data = ruleData(record);
             const enabled = ruleEnabled(record);
             const action = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
             const live = { entries: F.h('span'), list: F.h('div'), hits: F.h('span') };
-            ruleLive.set(record.key, live);
             fillRuleLive(live, record);
             const buttons = [];
             if (enabled && (data.url || data.file)) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
@@ -2192,8 +2188,9 @@
               F.h('div', { className: 'dns-row-actions' }, buttons)
             ];
           }),
-          ['wrap', 'wrap', null, 'wrap', null, 'status', 'actions']
-        ));
+          ['wrap', 'wrap', null, 'wrap', null, 'status', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
@@ -2406,10 +2403,11 @@
         }
       }
       function renderLookup() {
-        lookupBody.replaceChildren();
-        if (lookupError) lookupBody.appendChild(note(lookupError, true, function () { lookupError = ''; }));
+        const parts = [];
+        if (lookupError) parts.push(note(lookupError, true, function () { lookupError = ''; }));
         const result = lookupResult;
         if (!result) {
+          redraw(lookupBody, parts);
           F.requestResize();
           return;
         }
@@ -2418,7 +2416,7 @@
         if (result.server) source += ' · ' + result.server;
         if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + T('stats.group', { name: result.upstream });
         const exit = result.through_exit && typeof result.through_exit === 'object' ? exitResult(result.through_exit) : null;
-        lookupBody.appendChild(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
+        parts.push(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
           F.stat(T('lookup.source'), source),
           F.stat(T('lookup.rcode'), result.rcode || '—'),
           F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms)),
@@ -2427,11 +2425,11 @@
             F.h('span', { className: F.classes.statValue }, [pill(exit.text, exit.tone)])
           ]) : null
         ]));
-        if (exit && exit.hint) lookupBody.appendChild(empty(exit.hint));
-        if (exit && exit.error) lookupBody.appendChild(note(exit.error, true));
+        if (exit && exit.hint) parts.push(empty(exit.hint));
+        if (exit && exit.error) parts.push(note(exit.error, true));
         const answers = Array.isArray(result.answers) ? result.answers : [];
         if (answers.length) {
-          lookupBody.appendChild(nodeTable(
+          parts.push(nodeTable(
             [T('col.type'), T('col.ttl'), T('col.data')],
             answers.map(function (answer) {
               return [answer.type, answer.ttl, mono(F.h('span', { text: String(answer.data == null ? '' : answer.data) }))];
@@ -2439,8 +2437,9 @@
             [null, null, 'wrap']
           ));
         } else {
-          lookupBody.appendChild(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
+          parts.push(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
         }
+        redraw(lookupBody, parts);
         F.requestResize();
       }
 
@@ -2619,19 +2618,23 @@
         const on = logOn();
         logControls.hidden = !on;
         logClear.hidden = logRefresh.hidden = !on;
-        logBody.replaceChildren();
-        if (logError && on) logBody.appendChild(note(logError, true, function () { logError = ''; }));
+        const parts = [];
+        if (logError && on) parts.push(note(logError, true, function () { logError = ''; }));
         const entries = on && logPage ? logPage.entries : [];
-        if (!on) logBody.appendChild(empty(T('log.off')));
-        else if (logPage && !logPage.enabled) logBody.appendChild(empty(T('empty.notRunning')));
-        else if (logPage && !entries.length) logBody.appendChild(empty(T(logPage.filtered ? 'log.noMatch' : 'log.none')));
+        if (!on) parts.push(empty(T('log.off')));
+        else if (logPage && !logPage.enabled) parts.push(empty(T('empty.notRunning')));
+        else if (logPage && !entries.length) parts.push(empty(T(logPage.filtered ? 'log.noMatch' : 'log.none')));
         if (entries.length) {
-          logBody.appendChild(nodeTable(
+          // A refresh keeps the rows already shown (and text selected in
+          // them); new queries come in above.
+          parts.push(nodeTable(
             [T('col.time'), T('col.client'), T('col.query'), T('col.result'), T('col.upstream'), T('col.elapsed'), ''],
             entries.map(logRow),
-            [null, 'mono wrap', 'wrap', 'wrap', 'wrap', null, 'actions']
+            [null, 'mono wrap', 'wrap', 'wrap', 'wrap', null, 'actions'],
+            entries.map(function (entry) { return entry.sequence; })
           ));
         }
+        redraw(logBody, parts);
         logFoot.hidden = !entries.length;
         logMore.hidden = !(logPage && logPage.next);
         logTotal.textContent = entries.length ? T('log.total', { total: count(logPage.total), capacity: count(logPage.capacity) }) : '';
@@ -2669,8 +2672,8 @@
         upstreamEncrypted.sync();
         groupEncrypted.sync();
       }
-      F.onLocaleChange(function () { rulesShape = ''; refreshI18n(); syncRuleForm(); });
-      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { rulesShape = ''; syncButtons(); renderHosts(); renderGroups(); renderRules(); renderLog(); });
+      F.onLocaleChange(function () { refreshI18n(); syncRuleForm(); });
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); renderGroups(); renderRules(); renderLog(); });
       lookupNameInput.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') lookup();
       });

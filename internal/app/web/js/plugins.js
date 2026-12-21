@@ -3041,7 +3041,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (actions) actions.replaceChildren();
     updatePluginPageNotice(iframe, null);
     securePluginFrame(iframe);
-    iframe.style.height = '';
+    // The frame keeps the height of the page it had until the new one
+    // measures: emptied, it would shorten the dashboard and pull its scroll
+    // position up.
     if (iframe.dataset) {
       iframe.dataset.interacting = '';
       iframe.dataset.pluginFrame = '1';
@@ -3064,12 +3066,41 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   // A frame grows with its page up to this height (a guard against pages that grow with
   // their frame); a longer page scrolls inside it. The frame helper knows it too.
   const PLUGIN_FRAME_MAX_HEIGHT = 20000;
+  // A page loaded again into a frame that shows one: the frame keeps the old
+  // height (and the dashboard where it was scrolled) until the new page is as
+  // tall, or for PLUGIN_FRAME_HOLD_MS after it was loaded. A new page measures
+  // before its data comes: shrunk to that, the frame would pull the dashboard
+  // up to the top.
+  const PLUGIN_FRAME_HOLD_MS = 2000;
+  const pluginFrameHolds = new WeakMap();
+  function holdPluginFrame(iframe) {
+    const height = parseFloat(iframe.style.height) || 0;
+    if (height > 0) pluginFrameHolds.set(iframe, { height, scrollY: window.scrollY || 0, report: 0 });
+  }
+  function releasePluginFrame(iframe) {
+    const hold = pluginFrameHolds.get(iframe);
+    if (!hold) return;
+    pluginFrameHolds.delete(iframe);
+    if (hold.report > 0) setPluginFrameHeight(iframe, hold.report);
+  }
+  function pluginFrameHeight(value) {
+    return Math.min(Math.max(value + 2, 180), PLUGIN_FRAME_MAX_HEIGHT);
+  }
   function setPluginFrameHeight(iframe, height) {
     const value = Math.ceil(Number(height) || 0);
     if (!iframe || value <= 0) return;
     // The first height report means the page has rendered; the host placeholder can step aside.
     if (iframe.dataset) iframe.dataset.ready = '1';
-    iframe.style.height = Math.min(Math.max(value + 2, 180), PLUGIN_FRAME_MAX_HEIGHT) + 'px';
+    const hold = pluginFrameHolds.get(iframe);
+    if (hold) {
+      if (pluginFrameHeight(value) < hold.height) {
+        hold.report = value;
+        return;
+      }
+      pluginFrameHolds.delete(iframe);
+    }
+    iframe.style.height = pluginFrameHeight(value) + 'px';
+    if (hold && typeof window.scrollTo === 'function' && window.scrollY < hold.scrollY) window.scrollTo(window.scrollX, hold.scrollY);
   }
 
   // VeerPluginHost.scrollIntoView: scrolls the dashboard by the least amount that shows the
@@ -4691,7 +4722,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       return;
     }
     panel.dataset.loaded = 'loading';
-    if (iframe.dataset) iframe.dataset.ready = '';
+    // A page shown already is replaced in place: no placeholder, the frame
+    // keeps its height and the dashboard its scroll position.
+    const again = !!(iframe.dataset && iframe.dataset.ready === '1' && iframe.style.height);
+    if (again) holdPluginFrame(iframe);
+    else if (iframe.dataset) iframe.dataset.ready = '';
     setPluginPageLoadingState(page.tabID, true);
     try {
       const html = await fetchDecoratedPluginHTML(page.plugin, page.entry);
@@ -4699,9 +4734,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       preparePluginFrame(iframe, page.plugin, page.entry);
       iframe.src = 'about:blank';
       iframe.srcdoc = html;
+      if (again && typeof setTimeout === 'function') setTimeout(() => releasePluginFrame(iframe), PLUGIN_FRAME_HOLD_MS);
       // A page that never reports its height still appears.
       if (typeof setTimeout === 'function') setTimeout(() => { if (iframe.dataset && iframe.dataset.ready === '') iframe.dataset.ready = '1'; }, 4000);
     } catch (e) {
+      pluginFrameHolds.delete(iframe);
       panel.dataset.loaded = '';
       if (iframe.dataset) iframe.dataset.ready = '1';
       if (e.message !== 'unauthorized') {

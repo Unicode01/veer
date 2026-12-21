@@ -618,3 +618,80 @@ test('VPN control API: a connection can be closed and its text selected while th
   await page.locator('#confirmCancelBtn').click();
   expect(closed).toEqual(['connections/c3']);
 });
+
+test('DNS: the query log and the rule sets keep their rows, selected text and the scroll position across refreshes and a reload', async ({ page }, testInfo) => {
+  const zh = localeOf(testInfo) === 'zh-CN', text = (a, b) => zh ? a : b;
+  const now = Date.now();
+  const entry = (sequence) => ({ sequence, time: now - (100 - sequence) * 1000, client: '192.168.1.' + sequence, name: 'host-' + sequence + '.example', type: 'A', rcode: 'NOERROR', source: 'upstream', rule: null, upstream: 'default', server: '223.5.5.5:53', elapsed_ms: 8, exit: null });
+  const log = Array.from({ length: 30 }, (_, i) => entry(30 - i));
+  const records = {
+    settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'], port: 53, query_log: true } }],
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } }],
+    rules: ['ads', 'trackers', 'work'].map((key) => ({ key, enabled: true, data: { name: key, action: 'block', domains: [key + '.example'] } })),
+    hosts: []
+  };
+  let hits = 1;
+  const stats = () => ({ queries: hits, cache_hits: 0, cache_misses: hits, forwarded: hits, coalesced: 0, failed: 0, timeouts: 0, blocked: 0, stale: 0, refreshes: 0, connections: 0, cache: { entries: 1, capacity: 10000 },
+    rules: records.rules.map((record) => ({ key: record.key, entries: 1, hits })), groups: [] });
+  const { frame: shown, panel, calls } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (kind === 'files') return { area: 'rulesets', files: [] };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: [], restarts: 0 }, stats: stats(), exits: { state: 'active', error: '' }, updating: {}, lists: {} } };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
+    if (name === 'query_log') return { result: { enabled: true, capacity: 1000, total: log.length, entries: log.slice(0, payload.limit), next: null } };
+    return undefined;
+  });
+  const frame = await pluginFrame(page, 'dns_core', 'dns');
+  const card = (zhName, enName) => shown.locator('section').filter({ has: shown.getByRole('heading', { name: text(zhName, enName), exact: true }) });
+  const logRows = card('查询日志', 'Query Log').locator('tbody tr');
+  const ruleRows = card('规则集', 'Rule Sets').locator('tbody tr');
+  await expect(logRows).toHaveCount(30);
+  await expect(ruleRows).toHaveCount(3);
+  await holdPolling(page);
+
+  // The dashboard scrolled to the middle of the log, a query name selected.
+  await logRows.nth(20).scrollIntoViewIfNeeded();
+  const scrolled = await page.evaluate(() => window.scrollY);
+  expect(scrolled).toBeGreaterThan(300);
+  await page.evaluate(() => {
+    window.__lowestScroll = window.scrollY;
+    window.addEventListener('scroll', () => { window.__lowestScroll = Math.min(window.__lowestScroll, window.scrollY); });
+  });
+  expect(await keep(frame, 'main tbody tr, main tbody button')).toBeGreaterThan(33);
+  await logRows.nth(20).locator('td').nth(2).evaluate((el) => getSelection().selectAllChildren(el));
+  const selected = await frame.evaluate(() => getSelection().toString());
+  expect(selected).toContain('host-10.example');
+
+  // New queries come in above; the rows shown stay, and so does what is selected.
+  log.unshift(entry(33), entry(32), entry(31));
+  await card('查询日志', 'Query Log').getByRole('button', { name: text('刷新日志', 'Refresh Log'), exact: true }).dispatchEvent('click');
+  await expect(logRows).toHaveCount(33);
+  await expect(logRows.first()).toContainText('host-33.example');
+  expect(await gone(frame)).toEqual([]);
+  expect(await frame.evaluate(() => getSelection().toString())).toBe(selected);
+
+  // The hits of the rule sets change with the status; the rows stay.
+  hits = 7;
+  await tick(frame, calls, 'status');
+  await expect(ruleRows.first().locator('td').nth(4)).toHaveText('7');
+  expect(await gone(frame)).toEqual([]);
+  expect(await frame.evaluate(() => getSelection().toString())).toBe(selected);
+  expect(await page.evaluate(() => [window.scrollY, window.__lowestScroll])).toEqual([scrolled, scrolled]);
+
+  // The page loaded again: the frame keeps its height until the new page is
+  // drawn, so the dashboard stays where it was scrolled.
+  const before = await panel.locator('iframe').evaluate((el) => el.getBoundingClientRect().height);
+  const asked = calls.filter((call) => call.name === 'query_log').length;
+  await page.evaluate(() => {
+    const iframe = document.querySelector('#tab-plugin-dns iframe');
+    window.__lowestFrame = iframe.getBoundingClientRect().height;
+    new MutationObserver(() => { window.__lowestFrame = Math.min(window.__lowestFrame, iframe.getBoundingClientRect().height); }).observe(iframe, { attributes: true });
+  });
+  await panel.locator('.plugin-page-toolbar .btn-reload-plugin-page').dispatchEvent('click');
+  await expect.poll(() => calls.filter((call) => call.name === 'query_log').length).toBeGreaterThan(asked);
+  await expect(logRows).toHaveCount(33);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.__lowestFrame)).toBeGreaterThanOrEqual(before - 1);
+  expect(await page.evaluate(() => window.__lowestScroll)).toBe(scrolled);
+  expect(await page.evaluate(() => window.scrollY)).toBe(scrolled);
+});

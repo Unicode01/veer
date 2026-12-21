@@ -714,35 +714,47 @@
         return F.h('div', { className: 'wan-effective wan-errors' }, [F.h('h3', { className: 'wan-effective-title', text: T('effective.errors') }), list]);
       }
 
+      // Builds a part into a detached box and hands its nodes to F.patch, which
+      // changes the part on the page in place: text selected in it and a click
+      // under way outlive a refresh. Handlers go on on… properties (F.button
+      // does). An older host rebuilds the part.
+      function redrawWith(parent, build) {
+        const box = document.createElement(parent.tagName);
+        build(box);
+        const nodes = Array.prototype.slice.call(box.childNodes);
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderStatus() {
-        stateBody.replaceChildren();
-        const data = lastStatusData || lastSessionData;
-        if (!data) {
-          stateBody.appendChild(F.h('p', { className: F.classes.description, text: T('empty.status') }));
-          syncActionButtons();
-          return;
-        }
-        const veerCore = data.veer_core || {};
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), data.phase || data.state || '—'),
-          F.stat(T('stat.driver'), data.driver || '—'),
-          F.stat(T('stat.handoffMode'), data.handoff_mode || veerCore.mode || '—'),
-          F.stat(T('stat.usable'), data.usable === true ? T('value.yes') : T('value.no')),
-          F.stat(T('stat.physical'), data.real_interface || data.physical_interface || '—'),
-          F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
-          F.stat(T('stat.parent'), veerCore.parent_interface || data.veer_parent_interface || '—'),
-          F.stat(T('stat.ipv4'), data.ipv4 || '—'),
-          F.stat(T('stat.ipv6'), data.ipv6 || data.ipv6_link_local || '—', [data.ipv6_link_local, data.ipv6_gateway].filter(Boolean).join(' / ')),
-          F.stat(T('stat.pd'), data.pd_prefix || '—'),
-          F.stat(T('stat.routes'), Array.isArray(data.routes) ? data.routes.length : (data.route_count == null ? '—' : data.route_count)),
-          timeStat(T('stat.updated'), data.updated_at)
-        ]));
-        const errorBlock = renderErrors(data);
-        const addressBlock = renderEffectiveList('effective.addresses', data.addresses || [data.ipv4, data.ipv6, data.ipv6_link_local]);
-        const routeBlock = renderRoutes(data.routes);
-        if (errorBlock) stateBody.appendChild(errorBlock);
-        if (addressBlock) stateBody.appendChild(addressBlock);
-        if (routeBlock) stateBody.appendChild(routeBlock);
+        redrawWith(stateBody, function (box) {
+          const data = lastStatusData || lastSessionData;
+          if (!data) {
+            box.appendChild(F.h('p', { className: F.classes.description, text: T('empty.status') }));
+            return;
+          }
+          const veerCore = data.veer_core || {};
+          box.appendChild(F.h('div', { className: F.classes.grid }, [
+            F.stat(T('stat.phase'), data.phase || data.state || '—'),
+            F.stat(T('stat.driver'), data.driver || '—'),
+            F.stat(T('stat.handoffMode'), data.handoff_mode || veerCore.mode || '—'),
+            F.stat(T('stat.usable'), data.usable === true ? T('value.yes') : T('value.no')),
+            F.stat(T('stat.physical'), data.real_interface || data.physical_interface || '—'),
+            F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
+            F.stat(T('stat.parent'), veerCore.parent_interface || data.veer_parent_interface || '—'),
+            F.stat(T('stat.ipv4'), data.ipv4 || '—'),
+            F.stat(T('stat.ipv6'), data.ipv6 || data.ipv6_link_local || '—', [data.ipv6_link_local, data.ipv6_gateway].filter(Boolean).join(' / ')),
+            F.stat(T('stat.pd'), data.pd_prefix || '—'),
+            F.stat(T('stat.routes'), Array.isArray(data.routes) ? data.routes.length : (data.route_count == null ? '—' : data.route_count)),
+            timeStat(T('stat.updated'), data.updated_at)
+          ]));
+          const errorBlock = renderErrors(data);
+          const addressBlock = renderEffectiveList('effective.addresses', data.addresses || [data.ipv4, data.ipv6, data.ipv6_link_local]);
+          const routeBlock = renderRoutes(data.routes);
+          if (errorBlock) box.appendChild(errorBlock);
+          if (addressBlock) box.appendChild(addressBlock);
+          if (routeBlock) box.appendChild(routeBlock);
+        });
         syncActionButtons();
       }
 

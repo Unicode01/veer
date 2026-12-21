@@ -428,7 +428,7 @@
       let dirtyEpoch = 0;
       const dirtyNote = F.h('div', { attrs: { hidden: true } });
       function renderDirtyNote() {
-        dirtyNote.replaceChildren.apply(dirtyNote, dirty ? [note(T('status.unsaved'), 'warn', 'unsaved:' + dirtyEpoch)] : []);
+        redraw(dirtyNote, dirty ? [note(T('status.unsaved'), 'warn', 'unsaved:' + dirtyEpoch)] : []);
         dirtyNote.hidden = !dirty;
       }
       function setDirty(value) {

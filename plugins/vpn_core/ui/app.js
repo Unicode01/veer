@@ -26,9 +26,10 @@
   const controlNodes=() => document.querySelectorAll('.vpn-page button,.vpn-page input,.vpn-page select,.vpn-page textarea');
   // Native replaceChildren would print a skipped (null) child as text.
   function refill(el,...list) { el.replaceChildren(...list.filter(x=>x!=null));return el; }
-  // For what a poll draws: changes the nodes on the page in place (the host's
-  // F.patch), so a click under way, the focus and a selection outlive the tick.
-  // An older host has no F.patch: there the part is rebuilt.
+  // For what a poll or a reload draws: changes the nodes on the page in place
+  // (the host's F.patch), so a click under way, the focus and a selection
+  // outlive it. Handlers go on on… properties (F.button does). An older host
+  // has no F.patch: there the part is rebuilt.
   function redraw(el,...list) { if(F.patch)F.patch(el,list);else refill(el,...list);return el; }
   function setText(el,text) { if(el.textContent!==text)el.textContent=text; }
   function node(tag, className, text) { return bind(h(tag,{className}),'text',text); }
@@ -1498,7 +1499,7 @@
   }
   function renderApiVersion() {
     const s=apiState, version=s.version.value && s.version.value.data;
-    refill(apiView.version,detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']]),s.version.error?apiFailed(s.version.error):null);
+    redraw(apiView.version,detailRows([[T('api.version'),s.version.error?node('span','',T('api.unavailable')):version && version.version || '—']]),s.version.error?apiFailed(s.version.error):null);
   }
   function renderApiGroups() {
     if (!apiView) return;
@@ -1535,15 +1536,15 @@
   function renderApiRules() {
     if (!apiView) return;
     const s=apiState;
-    if (s.rules && s.rules.error) {refill(apiView.rules,apiFailed(s.rules.error));F.requestResize();return;}
+    if (s.rules && s.rules.error) {redraw(apiView.rules,apiFailed(s.rules.error));F.requestResize();return;}
     const r=s.rules && s.rules.value || {}, data=r.data || {}, rules=Array.isArray(data.rules)?data.rules:[];
-    if (r.truncated) {refill(apiView.rules,node('p','vpn-subtle',T('api.tooLarge')));F.requestResize();return;}
+    if (r.truncated) {redraw(apiView.rules,node('p','vpn-subtle',T('api.tooLarge')));F.requestResize();return;}
     const total=Number(data.total!=null?data.total:rules.length), matched=Number(data.matched!=null?data.matched:rules.length);
     const parts=[node('p','vpn-subtle',total?T('api.ruleCount',{count:total}):T('api.noRules'))];
     if (apiFilter.trim() && total) parts.push(node('p','vpn-subtle',T('api.rulesMatched',{matched})));
     if (rules.length<matched) parts.push(node('p','vpn-subtle',T('api.rulesShown',{shown:rules.length,matched})));
     if (rules.length) parts.push(monoColumns(F.table([T('api.rules.type'),T('api.rules.payload'),T('api.rules.proxy')],rules.map(x=>[x.type || '',x.payload || '',x.proxy || ''])),[1]));
-    refill(apiView.rules,...parts);F.requestResize();
+    redraw(apiView.rules,...parts);F.requestResize();
   }
   function renderApiPollNote() {
     if (!apiView) return;
@@ -1871,7 +1872,7 @@
       bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));
     else parts.push(node('p','vpn-subtle',T('steer.noTargets')));
     if (s.at) parts.push(node('p','vpn-field-help',T('steer.at',{time:new Date(s.at).toLocaleTimeString(I.locale())})));
-    statsBody.replaceChildren(...parts);F.requestResize();
+    redraw(statsBody,...parts);F.requestResize();
   }
 
   // The HTTP or SOCKS5 proxy of a download (control.http_proxy.v1). The login
@@ -1954,7 +1955,7 @@
   function renderCoreOption(id) {
     const el=coreOptions[id];if(!el)return;
     const status=coreStatuses[id], state=coreState(status);
-    refill(el.stateLine,
+    redraw(el.stateLine,
       h('span',{className:F.classes.status,attrs:{'data-tone':state[1]},text:status?T(state[0]):T('core.state.loading')}),
       status && status.version?h('span',{className:F.classes.mono+' vpn-core-option-version',text:status.version}):null);
   }
@@ -2129,11 +2130,10 @@
     subApplyBox.hidden=false;F.requestResize();
   }
   function renderSubs() {
-    subBody.replaceChildren();
     if (!subsList.length) {
-      subBody.appendChild(node('p','vpn-subtle',T('sub.empty')));F.requestResize();return;
+      redraw(subBody,node('p','vpn-subtle',T('sub.empty')));F.requestResize();return;
     }
-    subsList.forEach(item=>{
+    redraw(subBody,...subsList.map(item=>{
       const parts=[
         h('div',{className:'vpn-heading'},[
           h('div',null,[node('strong','',item.name || item.key),node('span','vpn-caption',' · '+item.key+' · '+T('sub.meta',{count:item.node_count || 0,format:item.format || '—'})+proxyNote(item))]),
@@ -2171,8 +2171,10 @@
         ])),[2]));
         if ((item.node_count || 0)>item.nodes.length) parts.push(node('p','vpn-caption',T('sub.nodesFirst',{shown:item.nodes.length,total:item.node_count})));
       }
-      subBody.appendChild(h('div',{className:'vpn-sub-card'},parts));
-    });
+      const card=h('div',{className:'vpn-sub-card'},parts);
+      card.patchKey='sub:'+item.key;
+      return card;
+    }));
     lockWrites();F.requestResize();
   }
   // What a refresh did to the outlets bound to the subscription.
@@ -2241,17 +2243,17 @@
   const geoKinds={'GeoSite.dat':'ruleset.kind.geosite','GeoIP.dat':'ruleset.kind.geoip','Country.mmdb':'ruleset.kind.mmdb','GeoLite2-ASN.mmdb':'ruleset.kind.asn'};
   function ruleKindText(name) { const k=M.ruleFile(name);return !k?'—':T(k.kind==='geo'?geoKinds[k.name]:'ruleset.kind.'+k.format); }
   function renderRuleSets() {
-    if (!fileArea('rulesets')) {ruleUsage.hidden=true;refill(ruleBody,node('p','vpn-subtle',T('ruleset.unsupported')));F.requestResize();return;}
+    if (!fileArea('rulesets')) {ruleUsage.hidden=true;redraw(ruleBody,node('p','vpn-subtle',T('ruleset.unsupported')));F.requestResize();return;}
     const files=ruleFiles(), byName=new Map(files.map(f=>[f.name,f]));
     ruleUsage.hidden=false;setMessage(ruleUsage,'ruleset.usage',{count:files.length,max:(ruleArea && ruleArea.max_files) || 0,size:bytes((ruleArea && ruleArea.bytes) || 0)});
     // A remote rule set shows before its first download too.
     const names=[...new Set([...files.map(f=>f.name),...Object.keys(ruleSources)])].sort((a,b)=>a.localeCompare(b));
-    if (!names.length) {refill(ruleBody,node('p','vpn-subtle',T('ruleset.empty')));F.requestResize();return;}
-    refill(ruleBody,...names.map(name=>{
+    if (!names.length) {redraw(ruleBody,node('p','vpn-subtle',T('ruleset.empty')));F.requestResize();return;}
+    redraw(ruleBody,...names.map(name=>{
       const f=byName.get(name), s=ruleSources[name], kind=M.ruleFile(name);
       // A downloaded file is replaced by the next download: no editor for it.
       const editable=!!(f && !s && kind && kind.text && f.bytes<=4*1048576);
-      return h('div',{className:'vpn-sub-card vpn-ruleset-item'},[h('div',{className:'vpn-heading'},[
+      const item=h('div',{className:'vpn-sub-card vpn-ruleset-item'},[h('div',{className:'vpn-heading'},[
         h('div',{className:'vpn-ruleset-name'},[h('strong',{className:F.classes.mono,text:name}),
           f?node('span','vpn-caption',' · '+ruleKindText(name)+' · '+bytes(f.bytes)+' · '):node('span','vpn-caption',' · '+ruleKindText(name)+' · '+T('ruleset.source.notYet')),
           f?when(Date.parse(f.updated_at) || 0):null]),
@@ -2269,6 +2271,8 @@
           },true))
         ].filter(Boolean))
       ]),s?sourceView(s):null]);
+      item.patchKey='ruleset:'+name;
+      return item;
     }));
     lockWrites();F.requestResize();
   }

@@ -899,11 +899,22 @@
           F.requestResize();
         }
       }
+      // Hands the new nodes of a part to F.patch, which changes the part on the
+      // page in place: text selected in it and a click under way outlive a
+      // refresh. Handlers go on on… properties (F.button does). An older host
+      // rebuilds the part.
+      function redraw(parent, nodes) {
+        nodes = nodes.filter(Boolean);
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderTopology() {
-        topologyBody.replaceChildren();
-        topologyBody.appendChild(topologyNode(T('topology.wan'), wanMode.value === 'pppoe' ? T('value.pppoe') : (wanEgress.value.trim() || T('value.existing'))));
-        topologyBody.appendChild(topologyNode(T('topology.forward'), 'Egress NAT'));
-        topologyBody.appendChild(topologyNode(T('topology.lan'), lanBridge.value.trim() || 'br-lan'));
+        redraw(topologyBody, [
+          topologyNode(T('topology.wan'), wanMode.value === 'pppoe' ? T('value.pppoe') : (wanEgress.value.trim() || T('value.existing'))),
+          topologyNode(T('topology.forward'), 'Egress NAT'),
+          topologyNode(T('topology.lan'), lanBridge.value.trim() || 'br-lan')
+        ]);
       }
       function topologyNode(label, value) {
         return F.h('span', { className: 'veer-port router-port' }, [
@@ -912,16 +923,16 @@
         ]);
       }
       function renderStatus() {
-        statusBody.replaceChildren();
-        stepsBody.replaceChildren();
-        downstreamBody.replaceChildren();
         if (!lastStatus) {
-          statusBody.appendChild(F.h('p', { className: F.classes.description, text: T('empty.status') }));
-          stepsBody.appendChild(F.h('p', { className: F.classes.description, text: T('empty.steps') }));
+          redraw(statusBody, [F.h('p', { className: F.classes.description, text: T('empty.status') })]);
+          redraw(stepsBody, [F.h('p', { className: F.classes.description, text: T('empty.steps') })]);
+          redraw(downstreamBody, []);
           syncActionButtons();
           return;
         }
-        statusBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        const status = [];
+        const steps = [];
+        status.push(F.h('div', { className: F.classes.grid }, [
           F.stat(T('stat.phase'), lastStatus.phase || '—'),
           F.stat(T('stat.mode'), lastStatus.wan_mode || '—'),
           F.stat(T('stat.lan'), [lastStatus.lan_id, lastStatus.lan_bridge].filter(Boolean).join(' / ') || '—'),
@@ -932,7 +943,7 @@
           // A notice (F.notice) that closes with its own button and stays closed while the
           // error is the same; an older host shows the text.
           const errorText = T('error.lastError') + ': ' + lastStatus.last_error;
-          statusBody.appendChild(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
+          status.push(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
         }
         const stepGroups = [
           ['steps.apply', lastStatus.steps],
@@ -942,16 +953,20 @@
         ];
         let hasSteps = false;
         stepGroups.forEach(function (group) {
-          if (appendStepGroup(group[0], group[1])) hasSteps = true;
+          if (appendStepGroup(steps, group[0], group[1])) hasSteps = true;
         });
         if (!hasSteps) {
-          stepsBody.appendChild(F.h('p', { className: F.classes.description, text: T('empty.steps') }));
+          steps.push(F.h('p', { className: F.classes.description, text: T('empty.steps') }));
         }
         const downstream = lastStatus.downstream || {};
-        downstreamBody.appendChild(pluginRow(T('plugin.wan'), downstream.wan_core));
-        downstreamBody.appendChild(pluginRow(T('plugin.lan'), downstream.lan_core));
-        downstreamBody.appendChild(pluginRow(T('plugin.egress'), downstream.egress_nat));
-        downstreamBody.appendChild(pluginRow(T('plugin.pppoe'), downstream.pppoe_link || downstream.pppoe_last));
+        redraw(statusBody, status);
+        redraw(stepsBody, steps);
+        redraw(downstreamBody, [
+          pluginRow(T('plugin.wan'), downstream.wan_core),
+          pluginRow(T('plugin.lan'), downstream.lan_core),
+          pluginRow(T('plugin.egress'), downstream.egress_nat),
+          pluginRow(T('plugin.pppoe'), downstream.pppoe_link || downstream.pppoe_last)
+        ]);
         syncActionButtons();
       }
       function pluginRow(label, item) {
@@ -970,7 +985,7 @@
           phasePill(phase)
         ]);
       }
-      function appendStepGroup(labelKey, values) {
+      function appendStepGroup(into, labelKey, values) {
         const steps = Array.isArray(values) ? values : [];
         if (!steps.length) return false;
         const rows = steps.map(function (step) {
@@ -981,7 +996,7 @@
             phasePill(step.ok === false ? 'error' : 'ok')
           ]);
         });
-        stepsBody.appendChild(F.h('section', { className: 'router-step-group' }, [
+        into.push(F.h('section', { className: 'router-step-group' }, [
           F.h('h3', { className: 'router-step-group-title', text: T(labelKey) }),
           F.h('div', { className: 'router-step-group-list' }, rows)
         ]));

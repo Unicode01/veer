@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-firewall"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "veer-plugin",
 ]
@@ -2822,7 +2822,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-packet-observer"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "veer-plugin",
 ]
@@ -2844,14 +2844,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-router-wizard"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-upnp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mio",
  "serde_json",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "miniz_oxide",
  "serde_json",
@@ -2870,14 +2870,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vtolocal"
-version = "1.3.4"
+version = "1.3.5"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-wan-core"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "veer-plugin",
 ]

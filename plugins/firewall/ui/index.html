@@ -576,7 +576,9 @@
     var holder = cards.status.querySelector('.fw-stats');
     if (holder && st) {
       var stats = statsGrid(st);
-      holder.replaceChildren.apply(holder, stats ? [stats] : []);
+      // In place (F.patch): a figure selected in the grid stays selected.
+      if (F.patch) F.patch(holder, stats ? [stats] : []);
+      else holder.replaceChildren.apply(holder, stats ? [stats] : []);
       holder.hidden = !stats;
     }
     cards.policies.querySelectorAll('.fw-counter[data-fw-key]').forEach(function (el) {
