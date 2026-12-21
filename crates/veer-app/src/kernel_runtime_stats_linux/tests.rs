@@ -277,6 +277,27 @@ fn delete_reasons_cover_invalid_entries_and_the_configured_tcp_timeout() {
 }
 
 #[test]
+fn a_half_open_flow_goes_after_a_minute() {
+    let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
+    let open = TcFlowValueV4 { rule_id: 1, flags: KERNEL_FLOW_FLAG_REPLY_SEEN, last_seen_ns: 10, ..Default::default() };
+    let half = TcFlowValueV4 { flags: open.flags | KERNEL_FLOW_FLAG_HALF_OPEN, ..open };
+    let end = 10 + KERNEL_TCP_HALF_OPEN_TIMEOUT;
+    assert_eq!(kernel_flow_delete_reason(&key, &half, end, true), "");
+    assert_eq!(kernel_flow_delete_reason(&key, &half, end + 1, true), "tcp_half_open_timeout");
+    assert_eq!(kernel_flow_delete_reason(&key, &open, end + 1, true), "", "the client has answered");
+    assert_eq!(kernel_flow_delete_reason_with_tcp_idle_timeout(&key, &half, 10 + 31, true, 30), "tcp_idle_timeout", "a shorter idle timeout still counts");
+    let udp = TcFlowKeyV4 { proto: IPPROTO_UDP, ..key };
+    assert_eq!(kernel_flow_delete_reason(&udp, &half, end + 1, true), "");
+
+    let key6 = TcFlowKeyV6 { proto: IPPROTO_TCP, ..Default::default() };
+    let open6 = TcFlowValueV6 { rule_id: 1, flags: KERNEL_FLOW_FLAG_REPLY_SEEN, last_seen_ns: 10, ..Default::default() };
+    let half6 = TcFlowValueV6 { flags: open6.flags | KERNEL_FLOW_FLAG_HALF_OPEN, ..open6 };
+    assert!(!kernel_flow_should_delete_v6(&key6, &half6, end, true));
+    assert!(kernel_flow_should_delete_v6(&key6, &half6, end + 1, true));
+    assert!(!kernel_flow_should_delete_v6(&key6, &open6, end + 1, true));
+}
+
+#[test]
 fn orphan_front_candidates_follow_go() {
     let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
     let front = TcFlowValueV4 {

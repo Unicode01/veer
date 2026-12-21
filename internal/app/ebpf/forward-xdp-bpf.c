@@ -380,6 +380,8 @@ struct xdp_dispatch_ctx_v6 {
 #define FORWARD_FLOW_FLAG_REPLY_CLOSING 0x100
 /* The flow holds its NAT port shared; see forward-tc-bpf.c. */
 #define FORWARD_FLOW_FLAG_NAT_PEER 0x200
+/* The reply's SYN-ACK has passed and the client has not answered it. */
+#define FORWARD_FLOW_FLAG_HALF_OPEN 0x400
 #define FORWARD_RULE_FLAG_FULL_NAT 0x1
 #define FORWARD_RULE_FLAG_BRIDGE_L2 0x2
 #define FORWARD_RULE_FLAG_BRIDGE_INGRESS_L2 0x4
@@ -2660,7 +2662,7 @@ static __always_inline int handle_transparent_reply(struct xdp_md *xdp, const st
 		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 			close_complete = 1;
 		} else if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			flow_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			flow_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			flow_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			flow_value->last_seen_ns = now;
 			count_tcp_now = 1;
@@ -2832,8 +2834,11 @@ static __always_inline int handle_transparent_forward(struct xdp_md *xdp, __u32 
 			close_rule_id = existing->rule_id;
 			close_flags = existing->flags;
 			close_complete = 1;
-		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
+		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
+			tcp_flow_answered(existing->flags, ctx->tcp_flags)) {
 			*flow_value = *existing;
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_ACK) != 0)
+				flow_value->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		}
@@ -2941,14 +2946,14 @@ static __always_inline int handle_fullnat_reply(struct xdp_md *xdp, const struct
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}
@@ -3529,14 +3534,14 @@ static __always_inline int handle_fullnat_reply_v6(struct xdp_md *xdp, const str
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}

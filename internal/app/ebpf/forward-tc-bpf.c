@@ -743,6 +743,8 @@ struct tc_plugin_metric_value {
  * before ports were shared.
  */
 #define FORWARD_FLOW_FLAG_NAT_PEER 0x200
+/* The reply's SYN-ACK has passed and the client has not answered it. */
+#define FORWARD_FLOW_FLAG_HALF_OPEN 0x400
 #define FORWARD_RULE_FLAG_FULL_NAT 0x1
 #define FORWARD_RULE_FLAG_BRIDGE_L2 0x2
 #define FORWARD_RULE_FLAG_EGRESS_NAT 0x8
@@ -4940,8 +4942,11 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 			close_rule_id = existing->rule_id;
 			close_flags = existing->flags;
 			close_complete = 1;
-		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
+		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
+			tcp_flow_answered(existing->flags, ctx->tcp_flags)) {
 			*flow_value = *existing;
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_ACK) != 0)
+				flow_value->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		}
@@ -5631,12 +5636,15 @@ static __always_inline int flow_fast_current_v6(const struct flow_value_v6 *flow
 /* No rule of the interface takes the packet: the core has nothing to do. */
 #define FORWARD_TC_NO_RULE (-3)
 
-/* Whether a flow entry was fully processed recently enough to trust its partner. */
+/*
+ * Whether a flow entry was fully processed recently enough to trust its
+ * partner. Packets of a half-open or closing flow all take the full path.
+ */
 static __always_inline int flow_within_fast_path_window(const struct flow_value_v4 *flow, __u64 now)
 {
 	__u64 seen = flow->last_seen_ns;
 
-	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) != 0)
+	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING | FORWARD_FLOW_FLAG_HALF_OPEN)) != 0)
 		return 0;
 	return seen != 0 && now >= seen && now - seen < FORWARD_TC_FAST_PATH_WINDOW_NS;
 }
@@ -5657,7 +5665,7 @@ static __always_inline int flow_within_fast_path_window_v6(const struct flow_val
 {
 	__u64 seen = flow->last_seen_ns;
 
-	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) != 0)
+	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING | FORWARD_FLOW_FLAG_HALF_OPEN)) != 0)
 		return 0;
 	return seen != 0 && now >= seen && now - seen < FORWARD_TC_FAST_PATH_WINDOW_NS;
 }
@@ -6510,7 +6518,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 			close_complete = 1;
 		} else if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			flow_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			flow_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			flow_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			flow_value->last_seen_ns = now;
 			count_tcp_now = 1;
@@ -6746,14 +6754,14 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}
@@ -7126,14 +7134,14 @@ static __always_inline int handle_fullnat_reply_v6(struct __sk_buff *skb, const 
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}

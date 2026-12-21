@@ -37,11 +37,11 @@ use crate::kernel_runtime::{empty_kernel_rule_stats_snapshot, KernelRuleStats, K
 use crate::kernel_runtime_linux::{
     kernel_monotonic_now_ns, TcFlowKeyV4, TcFlowValueV4, TcNATPeerKeyV4, TcNATPeerKeyV6, TcNATPeerValue, TcNATPortKeyV4, TcNATPortValue,
     TcRuleKeyV4, TcRuleValueV4, XdpFlowValueV4, KERNEL_FLOW_FLAG_COUNTED, KERNEL_FLOW_FLAG_FRONT_CLOSING, KERNEL_FLOW_FLAG_FRONT_ENTRY,
-    KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_NAT_PEER, KERNEL_FLOW_FLAG_REPLY_CLOSING,
+    KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_HALF_OPEN, KERNEL_FLOW_FLAG_NAT_PEER, KERNEL_FLOW_FLAG_REPLY_CLOSING,
     KERNEL_FLOW_FLAG_REPLY_SEEN, KERNEL_ICMP_FLOW_IDLE_TIMEOUT, KERNEL_NAT_PORT_DRAINING, KERNEL_NAT_PORT_EXCLUSIVE,
     KERNEL_NAT_PORT_SHARED, KERNEL_RULE_FLAG_BRIDGE_L2, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_CONE,
     KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PREPARED_L2, KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TCP_CLOSING_GRACE_NS,
-    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
+    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_HALF_OPEN_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
 };
 use crate::kernel_runtime_observability_linux::KernelFlowPruneMetrics;
 use crate::kernel_runtime_occupancy_linux::{
@@ -2147,6 +2147,9 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return "";
     }
     let tcp_idle_timeout_ns = if tcp_idle_timeout_ns == 0 { KERNEL_TCP_FLOW_IDLE_TIMEOUT } else { tcp_idle_timeout_ns };
+    if flags & KERNEL_FLOW_FLAG_HALF_OPEN != 0 && age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT {
+        return "tcp_half_open_timeout";
+    }
     if age_ns > tcp_idle_timeout_ns {
         return "tcp_idle_timeout";
     }
@@ -2196,7 +2199,7 @@ pub fn kernel_flow_should_delete_v6_with_tcp_idle_timeout(
         return now_ns >= close_seen_ns && now_ns - close_seen_ns > KERNEL_TCP_CLOSING_GRACE_NS;
     }
     let tcp_idle_timeout_ns = if tcp_idle_timeout_ns == 0 { KERNEL_TCP_FLOW_IDLE_TIMEOUT } else { tcp_idle_timeout_ns };
-    age_ns > tcp_idle_timeout_ns
+    age_ns > tcp_idle_timeout_ns || flags & KERNEL_FLOW_FLAG_HALF_OPEN != 0 && age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT
 }
 
 // ---- deleting a flow session ----

@@ -260,6 +260,24 @@ static __always_inline int tcp_flow_close_complete(__u16 flow_flags, __u8 proto,
 			(FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING);
 }
 
+/*
+ * The flags the first packet of a flow's reply direction sets. A SYN-ACK
+ * leaves the flow half-open until the client's next packet: whoever sent
+ * SYNs from addresses that are not its own never sends one, and user space
+ * removes such a flow after a minute instead of keeping it as an established
+ * connection for up to a day.
+ */
+static __always_inline __u16 tcp_reply_seen_flags(__u8 tcp_flags)
+{
+	return FORWARD_FLOW_FLAG_REPLY_SEEN | ((tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 ? FORWARD_FLOW_FLAG_HALF_OPEN : 0);
+}
+
+/* Whether a packet from the client answers the SYN-ACK of a half-open flow. */
+static __always_inline int tcp_flow_answered(__u16 flow_flags, __u8 tcp_flags)
+{
+	return (flow_flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0 && (tcp_flags & FORWARD_TCP_FLAG_ACK) != 0;
+}
+
 static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow, __u16 direction, __u64 now)
 {
 	__u16 old_flags;
@@ -268,6 +286,9 @@ static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
+	/* The client's FIN answers the SYN-ACK. */
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
+		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -284,6 +305,9 @@ static __always_inline void mark_tcp_flow_closing_v6(struct flow_value_v6 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
+	/* The client's FIN answers the SYN-ACK. */
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
+		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -301,6 +325,13 @@ static __always_inline int update_tcp_flow_pair_close_v4(struct flow_value_v4 *f
 		mark_tcp_flow_closing_v4(reply, direction, now);
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
+		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
 	if (reply && tcp_flow_close_complete(reply->flags, proto, tcp_flags))
 		return FORWARD_TCP_CLOSE_DELETE;
 	return FORWARD_TCP_CLOSE_NONE;
@@ -313,6 +344,13 @@ static __always_inline int update_tcp_flow_pair_close_v6(struct flow_value_v6 *f
 	if (tcp_packet_has_fin(proto, tcp_flags)) {
 		mark_tcp_flow_closing_v6(front, direction, now);
 		mark_tcp_flow_closing_v6(reply, direction, now);
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
+		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
 	if (reply && tcp_flow_close_complete(reply->flags, proto, tcp_flags))

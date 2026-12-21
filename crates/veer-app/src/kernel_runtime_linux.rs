@@ -157,6 +157,9 @@ pub const KERNEL_REPLY_FILTER_HANDLE_V6: u16 = 21;
 pub const KERNEL_VERIFIER_LOG_SIZE: u32 = veer_ebpf::collection::KERNEL_VERIFIER_LOG_SIZE;
 pub const KERNEL_TCP_CLOSING_GRACE_NS: u64 = 15 * 1_000_000_000;
 pub const KERNEL_TCP_UNREPLIED_TIMEOUT: u64 = 30 * 1_000_000_000;
+/// How long a connection whose client has not answered the SYN-ACK stays: a
+/// server gives up on it after about as long (nf_conntrack's syn_recv).
+pub const KERNEL_TCP_HALF_OPEN_TIMEOUT: u64 = 60 * 1_000_000_000;
 pub const KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT: u64 = 10 * 60 * 1_000_000_000;
 pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = 24 * 60 * 60 * 1_000_000_000;
 pub const KERNEL_ICMP_FLOW_IDLE_TIMEOUT: u64 = 30 * 1_000_000_000;
@@ -211,6 +214,9 @@ pub const KERNEL_FLOW_FLAG_REPLY_CLOSING: u16 = 0x100;
 /// Marks a flow that holds its NAT port shared, through an entry in
 /// nat_peers_v4/v6; any other NAT flow holds an exclusive nat_ports entry.
 pub const KERNEL_FLOW_FLAG_NAT_PEER: u16 = 0x200;
+/// The reply's SYN-ACK has passed and the client has not answered it. A
+/// flow an older dataplane made never has it and counts as established.
+pub const KERNEL_FLOW_FLAG_HALF_OPEN: u16 = 0x400;
 
 /// `tcNATPortValue.Mode`: how a nat_ports entry holds its port. An exclusive
 /// port serves one mapping, the entry's session (full cone, and every entry

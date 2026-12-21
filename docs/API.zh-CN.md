@@ -1035,6 +1035,7 @@ TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配�
 - 顶层 `kernel_tcp_established_idle_timeout_seconds` 是配置值；`0` 表示 `auto`，正数表示固定的空闲秒数
 - engine 内的 `tcp_established_idle_timeout_seconds` 是该引擎当前实际生效值；auto 模式下它会随 flow map 占用档位变化
 - auto 的 `low/moderate/high/critical` 档位分别使用 24 小时、6 小时、1 小时和 10 分钟
+- 以上只针对客户端完成了握手的连接；服务端已应答、客户端始终没有确认的连接（伪造源地址的 SYN、端口扫描）空闲 60 秒后删除
 - 占用率达到 50%、70%、85% 时依次进入 `moderate/high/critical`；回落到 45%、65%、80% 以下才退出对应档位，避免阈值附近抖动
 
 `kernel_helper_module` 描述可选的 `veer_kfuncs` 模块：`compiled`、`loaded`、`available`、`reason`，以及安装状态 `kernel_release`（运行中内核）、`module_path`（该内核的模块路径）、`module_installed`、`other_module_releases`（已有模块但未运行的内核，通常是升级前的版本）。二进制带模块支持、模块未加载且当前内核没有模块文件时：若已为其他内核安装过模块（通常是内核升级后），`reason` 说明缺少哪个版本，`rebuild_command` 给出主机上的 `veer kfuncs build` 命令，WebUI 内核运行时页显示可关闭的提示；从未安装过模块时 `reason` 为 `not installed`，不给重建命令也不提示。两种情况数据面都使用基础路径。模块已加载且当前内核有模块文件时，`loaded_srcversion` 与 `installed_srcversion` 是两者的 srcversion，`loaded_matches_installed` 表示是否同一份源码（任一方缺少 srcversion 时省略）；不一致时 `reload_hint` 说明热更新会保留已加载模块，需要完整重启才加载新文件。用 `veer kfuncs dkms install` 登记过 DKMS 时 `dkms_version` 是登记的包版本（这也算安装过模块，缺少当前内核的模块时同样给出 `reason` 和 `rebuild_command`）；`auto_build` 是当前内核最近一次自动构建的记录：`origin` 为 `boot`（daemon 开机后在后台构建）或 `dkms`（装内核时），`state` 为 `queued`、`building`、`built`、`checked`（DKMS 在内核启动前只能不带 BTF 地编译检查）或 `failed`，另有 `reason`、`source`（模块源码 SHA-256 前 8 位）、`headers_missing`、`started_at`、`finished_at` 和失败时构建输出的末尾 `output`。开机构建进行中或失败时 `reason` 末尾会注明（见 [KERNEL.md](KERNEL.zh-CN.md)“内核升级后自动重编”）。
