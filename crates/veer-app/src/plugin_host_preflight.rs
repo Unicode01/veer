@@ -62,6 +62,7 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "control.netns_scoped.v1",
     "control.net_policy.v1",
     "control.net_qdisc.veer_nat.v1",
+    "control.net_qdisc.fq.v1",
     "control.net_transactions.v1",
     "control.raw_l2",
     "control.socket_events.v1",

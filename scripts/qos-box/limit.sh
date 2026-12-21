@@ -20,8 +20,9 @@
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/: plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are
 # kept), QOS_PARTS (list counters down up info block delete restart pace
-# off; default all, about 6 minutes), QOS_LIMIT_SECS (15): how long each
-# limited transfer runs. pace needs Linux 5.18 and sch_fq.
+# paceplugin off; default all, about 8 minutes), QOS_LIMIT_SECS (15): how
+# long each limited transfer runs. pace and paceplugin need Linux 5.18 and
+# sch_fq, paceplugin also the qos plugin (qos/) and sch_cake.
 # Every check prints PASS or FAIL, informational lines INFO; the last line
 # is "RESULT pass=N fail=N".
 set -u
@@ -31,7 +32,7 @@ WAN=${QOS_WAN:-ipoe}
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-limit}
-PARTS=${QOS_PARTS:-list counters down up info block delete restart pace off}
+PARTS=${QOS_PARTS:-list counters down up info block delete restart pace paceplugin off}
 SECS=${QOS_LIMIT_SECS:-15}
 W=${TMPDIR:-/dev/shm}/qoslimit
 PORT=18156
@@ -467,45 +468,47 @@ if has restart; then
 	check "DELETE after the restart" "$(unpolicy "$A_MAC")" 200
 fi
 
-if has pace; then
-	echo "--- pace: with fq on the interfaces, traffic over a limit waits instead of being dropped (docs/DEVICES.md 3.6)"
-	pacing() { api GET /api/devices | py "'%s/%s/%s' % (d['pacing']['available'], d['pacing']['upload'], d['pacing']['download'])"; }
-	wait_pacing() { # want: waits up to 5 s for GET /api/devices to report it
-		i=0
-		until [ "$(pacing)" = "$1" ] || [ $i -ge 50 ]; do
-			i=$((i + 1))
-			sleep 0.1
-		done
-		pacing
-	}
-	# A limited run of A (4 flows) next to B's fixed rate, with A pinging the
-	# server meanwhile. Sets P_A, P_B (kbit/s), P_RTT (median, tenths of a
-	# ms), P_RTT90 (90th percentile), P_RETR (the retransmits of A's
-	# senders) and P_DROP (A's dropped packets in that direction).
-	pace_run() { # up|down name
-		pr_drop0=$(dev "$A_MAC" "${1}load_dropped")
-		ip netns exec cli ping -i 0.2 -w $((SECS - 2)) 8.8.8.8 >"$OUT/$2.ping.txt" 2>&1 &
-		pr_ping=$!
-		BG_PIDS=$pr_ping
-		limited_pair "$1" "$2"
-		wait $pr_ping
-		BG_PIDS=
-		P_A=$L_A
-		P_B=$L_B
-		pr_rtt=$(python3 - "$OUT/$2.ping.txt" <<'PY'
+# Which directions wait: available/upload/download of GET /api/devices.
+pacing() { api GET /api/devices | py "'%s/%s/%s' % (d['pacing']['available'], d['pacing']['upload'], d['pacing']['download'])"; }
+wait_pacing() { # want: waits up to 5 s for GET /api/devices to report it
+	i=0
+	until [ "$(pacing)" = "$1" ] || [ $i -ge 50 ]; do
+		i=$((i + 1))
+		sleep 0.1
+	done
+	pacing
+}
+# A limited run of A (4 flows) next to B's fixed rate, with A pinging the
+# server meanwhile. Sets P_A, P_B (kbit/s), P_RTT (median, tenths of a
+# ms), P_RTT90 (90th percentile), P_RETR (the retransmits of A's
+# senders) and P_DROP (A's dropped packets in that direction).
+pace_run() { # up|down name
+	pr_drop0=$(dev "$A_MAC" "${1}load_dropped")
+	ip netns exec cli ping -i 0.2 -w $((SECS - 2)) 8.8.8.8 >"$OUT/$2.ping.txt" 2>&1 &
+	pr_ping=$!
+	BG_PIDS=$pr_ping
+	limited_pair "$1" "$2"
+	wait $pr_ping
+	BG_PIDS=
+	P_A=$L_A
+	P_B=$L_B
+	pr_rtt=$(python3 - "$OUT/$2.ping.txt" <<'PY'
 import re, sys
 rtt = sorted(float(m.group(1)) for m in re.finditer(r"time=([0-9.]+) ms", open(sys.argv[1]).read()))
 print("%d %d %d" % (round(rtt[len(rtt) // 2] * 10), round(rtt[len(rtt) * 9 // 10] * 10), len(rtt)) if rtt else "x x 0")
 PY
 )
-		P_RTT=${pr_rtt%% *}
-		pr_rest=${pr_rtt#* }
-		P_RTT90=${pr_rest%% *}
-		pr_n=${pr_rest#* }
-		P_RETR=$(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/$2-a.iperf.json")
-		P_DROP=$(($(dev "$A_MAC" "${1}load_dropped") - pr_drop0))
-		echo "  $2: ping median $P_RTT, p90 $P_RTT90 (tenths of a ms, $pr_n replies); A's senders retransmitted $P_RETR, A dropped $P_DROP"
-	}
+	P_RTT=${pr_rtt%% *}
+	pr_rest=${pr_rtt#* }
+	P_RTT90=${pr_rest%% *}
+	pr_n=${pr_rest#* }
+	P_RETR=$(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/$2-a.iperf.json")
+	P_DROP=$(($(dev "$A_MAC" "${1}load_dropped") - pr_drop0))
+	echo "  $2: ping median $P_RTT, p90 $P_RTT90 (tenths of a ms, $pr_n replies); A's senders retransmitted $P_RETR, A dropped $P_DROP"
+}
+
+if has pace; then
+	echo "--- pace: with fq on the interfaces, traffic over a limit waits instead of being dropped (docs/DEVICES.md 3.6)"
 	check "pacing is available (Linux 5.18 and later)" "$(api GET /api/devices | py "d['pacing']['available']")" True
 	check "no fq anywhere: nothing is paced" "$(pacing)" True/False/False
 	check "PUT download_kbps 10000 and upload_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000,"upload_kbps":10000}')" 200
@@ -543,6 +546,50 @@ PY
 	between "dropped again: the limit holds (kbit/s)" "$g" 8500 10800
 	for qdev in lan1 wan0; do tc qdisc del dev $qdev root; done
 	check "fq gone: nothing is paced" "$(wait_pacing True/False/False)" True/False/False
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
+fi
+
+if has paceplugin; then
+	echo "--- paceplugin: the qos plugin sets the queues (its design, section 6)"
+	cp -R "$PLUGINS/qos" "$W/veer/plugins/" || exit 1
+	stop_daemon
+	start_daemon
+	wait_api
+	wait_path
+	plugin_state qos true
+	qos_settings() { # the record's data: prints the HTTP status
+		api PUT /api/plugins/qos/resources/settings/default "{\"data\":$1,\"enabled\":true}" >/dev/null
+		[ "$(cat "$W/code")" = 200 ] || api POST /api/plugins/qos/resources/settings "{\"key\":\"default\",\"data\":$1,\"enabled\":true}" >/dev/null
+		cat "$W/code"
+	}
+	# WAN Core names the PPPoE line's port; without it the settings do.
+	lines='{"interface":"wan0","upload_kbps":0,"download_kbps":0}'
+	[ "$WAN" != pppoe ] || lines=
+	roots() { for q in wan0 lan0 lan1 br-lan; do printf '%s=%s ' $q "$(tc qdisc show dev $q root | awk '{print $2; exit}')"; done; }
+	check "nothing is paced before" "$(wait_pacing True/False/False)" True/False/False
+	check "settings: queue packets over a limit" "$(qos_settings "{\"pace_limits\":true,\"lines\":[$lines]}")" 201
+	check "both directions are paced" "$(wait_pacing True/True/True)" True/True/True
+	check "fq on the ports" "$(roots)" "wan0=fq lan0=fq lan1=fq br-lan=noqueue "
+	check "with room for 50 ms of one connection, and 16 bits to tell forwarded ones apart" "$(tc qdisc show dev wan0 root | grep -c 'flow_limit 1000p.*orphan_mask 65535')" 1
+	check "PUT download_kbps 10000 and upload_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000,"upload_kbps":10000}')" 200
+	pace_run down plugin-down
+	between "paced: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: hardly any retransmits" "$P_RETR" 0 800
+	pace_run up plugin-up
+	between "paced: A uploads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: hardly any retransmits" "$P_RETR" 0 800
+	# With the line shaped too: cake on wan0 drops, the bridge's ports pace.
+	shaped='{"interface":"wan0","upload_kbps":200000,"download_kbps":300000}'
+	[ "$WAN" != pppoe ] || shaped='{"wan":"rb","upload_kbps":200000,"download_kbps":300000}'
+	check "settings: the line is shaped as well" "$(qos_settings "{\"enabled\":true,\"pace_limits\":true,\"lines\":[$shaped]}")" 200
+	check "only downloads are paced" "$(wait_pacing True/False/True)" True/False/True
+	check "cake where the line and the LAN are shaped, fq on the ports" "$(roots)" "wan0=cake lan0=fq lan1=fq br-lan=cake "
+	pace_run down plugin-shaped-down
+	between "paced behind the download shaper: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced behind the download shaper: hardly any retransmits" "$P_RETR" 0 800
+	check "settings off" "$(qos_settings '{}')" 200
+	check "nothing is paced" "$(wait_pacing True/False/False)" True/False/False
+	check "the queues are the kernel's again" "$(roots)" "wan0=noqueue lan0=noqueue lan1=noqueue br-lan=noqueue "
 	check "DELETE" "$(unpolicy "$A_MAC")" 200
 fi
 

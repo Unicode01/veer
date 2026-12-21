@@ -171,7 +171,7 @@ The load-time setting `forward_load_terminal_pacing` is on when the device table
 
 `GET /api/devices` reports it as `pacing`: `available` (the setting), `upload` and `download` (the direction is paced now).
 
-To pace a direction, give its interfaces fq, for example `tc qdisc replace dev eth0 root fq`; `sysctl -w net.core.default_qdisc=fq` makes it the default of interfaces created later.
+To pace a direction, give its interfaces fq: the `qos` plugin does it with "Queue packets over a device limit instead of dropping them" ([section 6 of its design](plugins/qos/DESIGN.md)), or by hand, for example `tc qdisc replace dev eth0 root fq`; `sysctl -w net.core.default_qdisc=fq` makes it the default of interfaces created later.
 
 ## 4. API
 

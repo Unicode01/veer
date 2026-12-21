@@ -650,6 +650,14 @@ impl Handle {
         Ok(())
     }
 
+    /// The qdisc of the class `parent`, see
+    /// [`qdisc::qdisc_replace_at_request`].
+    pub fn qdisc_replace_at(&self, ifindex: i32, parent: u32, kind: &str, options: Option<RtAttr>) -> Result<()> {
+        let mut req = qdisc::qdisc_replace_at_request(ifindex, parent, kind, options);
+        self.execute(&mut req, nl::NETLINK_ROUTE, 0)?;
+        Ok(())
+    }
+
     /// `tc qdisc del dev <ifindex> root handle <handle>`, see
     /// [`qdisc::qdisc_delete_request`].
     pub fn qdisc_delete_root(&self, ifindex: i32, handle: u32) -> Result<()> {
@@ -791,6 +799,8 @@ pkg_fns! {
     fn qdisc_root(ifindex: i32) -> Result<Option<qdisc::Qdisc>>;
     /// [`Handle::qdisc_replace_root`].
     fn qdisc_replace_root(ifindex: i32, kind: &str, options: Option<RtAttr>) -> Result<()>;
+    /// [`Handle::qdisc_replace_at`].
+    fn qdisc_replace_at(ifindex: i32, parent: u32, kind: &str, options: Option<RtAttr>) -> Result<()>;
     /// [`Handle::qdisc_delete_root`].
     fn qdisc_delete_root(ifindex: i32, handle: u32) -> Result<()>;
 }

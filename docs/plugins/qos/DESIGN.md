@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-Status: 2a (the host's `net.qdisc`) is implemented and accepted (section 2 has been revised to match the implementation). The design of the `qos` plugin (2b) is section 3, implemented and accepted. The design of the limit per device (2c) is in [DEVICES.md](../../DEVICES.md) (section 4). Equal upload shares per device (2d) is section 5, implemented.
+Status: 2a (the host's `net.qdisc`) is implemented and accepted (section 2 has been revised to match the implementation). The design of the `qos` plugin (2b) is section 3, implemented and accepted. The design of the limit per device (2c) is in [DEVICES.md](../../DEVICES.md) (section 4). Equal upload shares per device (2d) is section 5, implemented. Queueing for the limit per device (2e) is section 6, implemented.
 
 ## 1. Goals and division of work
 
@@ -11,14 +11,15 @@ Status: 2a (the host's `net.qdisc`) is implemented and accepted (section 2 has b
 - **2c**: the limit per device, with token buckets in the device table of the core dataplane, not through a qdisc.
 
 - **2d**: uploads are shared equally by device even though they are behind NAT: the forwarding program puts a mark for the device on the packet before it rewrites the source address, and the classifier on cake reads it.
+- **2e**: the packets over a limit of 2c wait instead of being dropped: `fq` on the ports they leave by.
 
-Section 2 of this document is 2a, section 3 is 2b, section 4 points to the design of 2c, and section 5 is 2d.
+Section 2 of this document is 2a, section 3 is 2b, section 4 points to the design of 2c, section 5 is 2d, and section 6 is 2e.
 
 ## 2. The host interface `net.qdisc` (2a)
 
 ### 2.1 Scope
 
-It manages only the **root qdisc of an interface** and supports only the kinds on an allowlist, in the first version only `cake`. It offers no classes, filters or ingress qdiscs, and plugins cannot pass arbitrary netlink attributes: the options that can be set are listed one by one below, each with its range of values. Adding a kind later (`fq_codel`, `fq`) means an entry in the allowlist with its table of options; the shape of the interface does not change.
+It manages only the **root qdisc of an interface** and supports only the kinds on an allowlist: `cake`, and since SDK contract 44 `fq` (section 6). It offers no classes, filters or ingress qdiscs, and plugins cannot pass arbitrary netlink attributes: the options that can be set are listed one by one below, each with its range of values. Adding a kind later (`fq_codel`) means an entry in the allowlist with its table of options; the shape of the interface does not change.
 
 Veer's own TC programs are attached to `clsact` and have nothing to do with the root qdisc. The egress fast path gives way when it meets a bridge with a qdisc (b0b82f3), so once cake is attached to the bridge, download packets really pass it.
 
@@ -174,7 +175,8 @@ The resource `settings` with the single record `default`:
       "ack_filter": "auto"
     }
   ],
-  "lan_shares": {"lan": 100}
+  "lan_shares": {"lan": 100},
+  "pace_limits": false
 }
 ```
 
@@ -349,3 +351,26 @@ Measured (2026-12-18, test machine, kernel 6.12, line 20 / 100 Mbit/s, uploads s
 | PPPoE, without the filter | 1,965 | 15,833 |
 
 The TC program time per upload packet went from 577 ns to 668 ns (the median of 6 runs each; the additional 90 ns or so include one run of the filter itself). When uploads are not shaped, or are shaped with a cake without the filter, no marks are written and this cost does not exist. Latency under load, throughput and idle wake-ups are the same as the results in 3.7.
+
+## 6. Queueing for the limit per device (2e)
+
+A limit per device (2c) can hold a packet over the rate back until its time instead of dropping it (section 3.6 of [DEVICES.md](../../DEVICES.md), Linux 5.18 or later), but only where the port it leaves by has `fq`. Few distributions have `fq` as their default, so the plugin can set it: `pace_limits` in `settings` (off by default), "Queue packets over a device limit instead of dropping them" on the page. It is independent of `enabled`: a router can pace its limits without shaping its lines.
+
+Which ports (`pacers` in `plan.rs`):
+
+- Uploads: the `real_interface` of every **usable** line in WAN Core's state, whether it has an entry in `lines` or not, and the interfaces `lines` gives directly. For PPPoE that is the physical port under the session, where the daemon looks for it (`output_interface`).
+- Downloads: every port of every LAN bridge. The bridge itself has no queue, or has the cake of section 3, and both may stay: the departure time survives them, the shaper on the bridge decides who goes next, and the port holds the packet until its time.
+- A VLAN without a queue of its own counts by its parent.
+- A port with an upload shaper keeps it. cake sends a packet without waiting for its departure time, so that direction goes on dropping; the state is `shaped`.
+
+What it does there: nothing when the root is `fq` already, or `mq` with `fq` on every queue, also when that is the default of the machine (`net.core.default_qdisc`). Otherwise `net.qdisc.replace` with `fq` and these options:
+
+| Option | Value | Why |
+|---|---|---|
+| `limit` | 10000 | The kernel's default |
+| `flow_limit` | 1000 | One connection may have 50 ms waiting (the horizon of a limit). At the default of 100 packets a connection limited to more than about 24 Mbit/s would lose packets here |
+| `orphan_mask` | 65535 | Forwarded packets have no socket, so fq tells them apart by some bits of their hash, 10 by default. A connection that falls together with a paced one waits behind it, although it belongs to a device without a limit; with 16 bits that is rare |
+
+The rows of `status` have `role: "pace"`, the interface of the line or the bridge, `line` or `lan`, `ports` and `state`: the states of 3.4, and `shaped`. The rules of 3.3 hold: the same values are not sent again, a refused port is tried again every 30 seconds, ports no longer wanted are given back, and there is no timer when everything is as wanted. A port that joins a paced bridge is a reason to look again (`master_index` in the link event). A Veer without `control.net_qdisc.fq.v1` gives `unsupported`.
+
+`stats` leaves these ports out: their traffic is not shaped, and the ports of a bridge would count it twice.

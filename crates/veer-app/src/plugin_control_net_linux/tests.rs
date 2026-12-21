@@ -894,14 +894,17 @@ fn tc_installed() -> bool {
     veer_sys::cmdexec::look_path("tc").is_some()
 }
 
-/// The root qdisc of `dev` as `tc -j qdisc show` prints it.
-fn tc_root(dev: &str) -> serde_json::Value {
+/// The qdiscs of `dev` as `tc -j qdisc show` prints them.
+fn tc_json(dev: &str) -> Vec<serde_json::Value> {
     let out = Command::new("tc").args(["-j", "qdisc", "show", "dev", dev]).output().expect("run tc");
     assert!(out.status.success(), "tc qdisc show dev {dev}: {}", String::from_utf8_lossy(&out.stderr));
-    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("tc -j output {:?}: {err}", String::from_utf8_lossy(&out.stdout)));
-    all.as_array()
-        .and_then(|items| items.iter().find(|item| item["root"] == serde_json::Value::Bool(true)).cloned())
-        .unwrap_or_else(|| panic!("no root qdisc on {dev} in {all}"))
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("tc -j output {:?}: {err}", String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The root qdisc of `dev` as `tc -j qdisc show` prints it.
+fn tc_root(dev: &str) -> serde_json::Value {
+    let all = tc_json(dev);
+    all.iter().find(|item| item["root"] == serde_json::Value::Bool(true)).cloned().unwrap_or_else(|| panic!("no root qdisc on {dev} in {all:?}"))
 }
 
 fn tc(args: &[&str]) {
@@ -1027,6 +1030,47 @@ fn root_qdisc_cake_create_change_delete_matches_tc() {
         assert_eq!(tc_root("qda0")["kind"], "noqueue");
         assert!(!admin.qdisc_delete("qda0", listed.handle).unwrap());
         assert!(qdisc_root_of(&admin, "qda0").is_default());
+    });
+}
+
+/// fq: the root of a link with one transmit queue, on every queue under an
+/// mq of its own where there are several; changed in place, and gone with
+/// one delete.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_fq_goes_on_every_queue() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qfa0", "qfa1");
+        let run = |args: &[&str]| assert!(std::process::Command::new("ip").args(args).status().unwrap().success(), "ip {args:?}");
+        run(&["link", "add", "qfb0", "numtxqueues", "4", "numrxqueues", "4", "type", "veth", "peer", "name", "qfb1", "numtxqueues", "4", "numrxqueues", "4"]);
+        for dev in ["qfb0", "qfb1"] {
+            run(&["link", "set", dev, "up"]);
+        }
+        let admin = LinuxPluginControlNetAdmin::default();
+        let options = tcq::FqOptions { limit: 20_000, flow_limit: 1_000, orphan_mask: 65_535 };
+        for (dev, queues) in [("qfa0", 1usize), ("qfb0", 4)] {
+            let request = |fq| crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest { interface: dev.into(), kind: "fq".into(), fq, ..Default::default() };
+            admin.qdisc_replace(&request(options)).unwrap();
+            let shown = tc_json(dev);
+            let fq: Vec<_> = shown.iter().filter(|q| q["kind"] == "fq").collect();
+            assert_eq!(fq.len(), queues, "{shown:?}");
+            assert!(fq.iter().all(|q| q["options"]["limit"] == 20_000 && q["options"]["flow_limit"] == 1_000 && q["options"]["orphan_mask"] == 65_535), "{shown:?}");
+            let listed = qdisc_root_of(&admin, dev);
+            assert_eq!((listed.fq, listed.is_managed_kind()), (Some(options), true), "{listed:?}");
+            assert_eq!((listed.kind.as_str(), listed.leaf.as_str()), if queues > 1 { ("mq", "fq") } else { ("fq", "") });
+            // Again, with the defaults: in place.
+            admin.qdisc_replace(&request(tcq::FqOptions::default())).unwrap();
+            let again = qdisc_root_of(&admin, dev);
+            assert_eq!((again.handle, again.fq), (listed.handle, Some(tcq::FqOptions::default())), "{again:?}");
+            assert!(admin.qdisc_delete(dev, listed.handle).unwrap());
+            assert!(qdisc_root_of(&admin, dev).is_default());
+            assert!(tc_json(dev).iter().all(|q| q["kind"] != "fq"), "{:?}", tc_json(dev));
+        }
     });
 }
 

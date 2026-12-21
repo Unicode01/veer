@@ -239,7 +239,7 @@ fn methods_check_arguments_permission_and_access() {
         ("net.qdisc.replace", "[]", "request is required"),
         ("net.qdisc.replace", r#"[{"kind": "cake"}]"#, "net.qdisc.replace: interface is required"),
         ("net.qdisc.replace", r#"[{"interface": "eth0"}]"#, "net.qdisc.replace: kind is required"),
-        ("net.qdisc.replace", r#"[{"interface": "eth0", "kind": "fq_codel"}]"#, r#"net.qdisc.replace: unsupported qdisc kind "fq_codel" (supported: cake)"#),
+        ("net.qdisc.replace", r#"[{"interface": "eth0", "kind": "fq_codel"}]"#, r#"net.qdisc.replace: unsupported qdisc kind "fq_codel" (supported: cake, fq)"#),
         ("net.qdisc.replace", r#"[{"interface": "eth0", "kind": "cake", "options": [1]}]"#, "net.qdisc.replace: options must be an object"),
         ("net.qdisc.replace", r#"[{"interface": "eth0", "kind": "cake", "options": {"x": 1}}]"#, r#"net.qdisc.replace: unsupported cake option "x""#),
         ("net.qdisc.replace", r#"[{"interface": "wan0", "kind": "cake"}]"#, "net.qdisc.replace: net_access operation qdisc.write on interface wan0 is not declared"),
@@ -264,6 +264,42 @@ fn methods_check_arguments_permission_and_access() {
     let (host, _db) = host_with(reader.clone(), &["net.admin"], vec![access(&["eth*"], &["link.read"])]);
     assert_eq!(call(&host, "net.qdisc.list", "[]").unwrap_err(), "net.qdisc.list: net_access operation qdisc.read is not declared");
     assert!(qdisc_calls(&reader).is_empty());
+}
+
+/// fq: its own options, the lease as for cake; an `mq` of fqs counts as the
+/// plugin's and lists what its queues have.
+#[test]
+fn fq_has_its_own_options_and_may_sit_under_an_mq() {
+    let (admin, host, db) = writer();
+    let replace = |options: &str| call(&host, "net.qdisc.replace", &format!(r#"[{{"interface": "eth0", "kind": "fq", "options": {options}}}]"#));
+    let got = replace(r#"{"limit": 20000, "orphan_mask": 65535}"#).unwrap();
+    assert!(got.contains(r#""kind":"fq""#) && got.contains(r#""options":{"flow_limit":100,"limit":20000,"orphan_mask":65535}"#) && got.contains(r#""owned":true"#), "{got}");
+    assert_eq!(admin.qdisc_root("eth0").fq, Some(FqOptions { limit: 20000, orphan_mask: 65535, ..Default::default() }));
+    for (options, want) in [
+        (r#"{"bandwidth_bps": 1}"#, r#"net.qdisc.replace: unsupported fq option "bandwidth_bps""#),
+        (r#"{"flow_limit": 0}"#, "net.qdisc.replace: option flow_limit must be between 1 and 1000000, not 0"),
+        (r#"{"limit": "many"}"#, "net.qdisc.replace: option limit must be an integer"),
+    ] {
+        assert_eq!(replace(options).unwrap_err(), want);
+    }
+
+    // The kernel's own mq stays nobody's; the plugin's lists its queues.
+    let mq = |handle: u32, leaf: &str| {
+        let mut info = admin.qdisc_root("eth0");
+        (info.kind, info.handle, info.leaf) = ("mq".into(), handle, leaf.into());
+        admin.qdiscs.lock().unwrap().insert("eth0".into(), info);
+    };
+    mq(0x8002_0000, "fq");
+    let listed = call(&host, "net.qdisc.list", r#"[{"interface": "eth0"}]"#).unwrap();
+    assert!(listed.contains(r#""kind":"mq""#) && listed.contains(r#""leaf":"fq""#) && listed.contains(r#""limit":20000"#) && listed.contains(r#""owned":true"#), "{listed}");
+    assert_eq!(call(&host, "net.qdisc.delete", r#"[{"interface": "eth0"}]"#).unwrap(), "true");
+    assert!(probe_leases(&db).is_empty());
+    mq(0, "fq_codel");
+    let listed = call(&host, "net.qdisc.list", r#"[{"interface": "eth0"}]"#).unwrap();
+    assert!(listed.contains(r#""leaf":"fq_codel""#) && !listed.contains("options") && listed.contains(r#""owned":false"#), "{listed}");
+    // One somebody else made.
+    mq(0x0001_0000, "fq");
+    assert_eq!(replace("{}").unwrap_err(), "net.qdisc.replace: eth0 has a root qdisc mq 1: that this plugin did not set; refusing to replace it");
 }
 
 /// A default root is taken over: lease first, then the kernel; the result

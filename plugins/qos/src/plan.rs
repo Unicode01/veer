@@ -107,6 +107,100 @@ pub struct Plan {
     pub watched: BTreeSet<String>,
 }
 
+/// A link as `net.link.list` shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Port {
+    pub name: String,
+    pub ifindex: i64,
+    pub kind: String,
+    pub parent: String,
+    pub master: String,
+}
+
+/// One row of the status's `interfaces` for the device limits: a line's
+/// interface or a LAN's bridge, and the ports fq goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pacer {
+    pub interface: String,
+    pub line: String,
+    pub lan: String,
+    pub ports: Vec<String>,
+    pub state: &'static str,
+    pub message: String,
+}
+
+impl Pacer {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "interface": self.interface, "role": "pace", "line": self.line, "lan": self.lan, "ports": self.ports,
+            "state": self.state, "message": self.message,
+        })
+    }
+}
+
+/// The fq a device limit needs. The kernel's defaults, but for the flows of
+/// forwarded packets: they are told apart by 16 bits of their hash instead
+/// of 10, since a packet that shares a flow with one that waits waits too;
+/// and one connection may have the 50 ms of a fast limit queued.
+pub fn fq_options() -> Value {
+    json!({"limit": 10_000, "flow_limit": 1_000, "orphan_mask": 65_535})
+}
+
+/// The port that queues what `name` sends: a VLAN's frames wait at its
+/// parent.
+fn queueing_port(name: &str, ports: &[Port]) -> String {
+    let mut name = name;
+    for _ in 0..4 {
+        match ports.iter().find(|port| port.name == name) {
+            Some(port) if port.kind == "vlan" && !port.parent.is_empty() => name = &port.parent,
+            _ => break,
+        }
+    }
+    name.to_string()
+}
+
+/// Where the device limits' packets leave: the interfaces of the usable
+/// lines (name and interface) and the ports of the LAN bridges. An interface
+/// with an upload shaper (`shaped`) keeps it: cake does not hold packets
+/// for later, so the limit goes on dropping there.
+pub fn pacers(lines: &[(String, String)], lans: &[Lan], ports: &[Port], shaped: &BTreeSet<String>) -> Vec<Pacer> {
+    let mut out: Vec<Pacer> = Vec::new();
+    let exists = |name: &str| ports.iter().any(|port| port.name == name);
+    for (line, interface) in lines {
+        if out.iter().any(|row| row.interface == *interface) {
+            continue;
+        }
+        let port = queueing_port(interface, ports);
+        let (state, message) = if !exists(&port) {
+            ("waiting", format!("interface {port} does not exist"))
+        } else if shaped.contains(&port) {
+            ("shaped", "the upload shaper is here: device limits drop".to_string())
+        } else {
+            ("active", String::new())
+        };
+        out.push(Pacer { interface: interface.clone(), line: line.clone(), lan: String::new(), ports: vec![port], state, message });
+    }
+    for lan in lans {
+        if out.iter().any(|row| row.interface == lan.bridge) {
+            continue;
+        }
+        let mut members: Vec<String> = ports.iter().filter(|port| port.master == lan.bridge).map(|port| queueing_port(&port.name, ports)).collect();
+        members.sort();
+        members.dedup();
+        let (state, message) = if !exists(&lan.bridge) {
+            ("waiting", format!("bridge {} does not exist", lan.bridge))
+        } else if members.is_empty() {
+            ("waiting", format!("bridge {} has no ports", lan.bridge))
+        } else if members.iter().any(|port| shaped.contains(port)) {
+            ("shaped", "a port has an upload shaper: device limits drop".to_string())
+        } else {
+            ("active", String::new())
+        };
+        out.push(Pacer { interface: lan.bridge.clone(), line: String::new(), lan: lan.id.clone(), ports: members, state, message });
+    }
+    out
+}
+
 /// The line type a line resolves to.
 pub fn resolve_link(line: &Line, view: &LineView) -> Link {
     match line.link {

@@ -171,7 +171,7 @@ daemon 在每次数据面 reconcile 之后、根队列出现、消失或改变�
 
 `GET /api/devices` 用 `pacing` 报告它：`available`（这个设置），`upload` 和 `download`（这个方向现在是否排队）。
 
-要让一个方向排队，给它的网卡配 fq，例如 `tc qdisc replace dev eth0 root fq`；`sysctl -w net.core.default_qdisc=fq` 让之后新建的网卡默认用它。
+要让一个方向排队，给它的网卡配 fq：`qos` 插件打开“设备限速时让包排队，不丢包”就会配好（[它的设计](plugins/qos/DESIGN.zh-CN.md)第 6 节），也可以手工配，例如 `tc qdisc replace dev eth0 root fq`；`sysctl -w net.core.default_qdisc=fq` 让之后新建的网卡默认用它。
 
 ## 4. 接口
 

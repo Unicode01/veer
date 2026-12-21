@@ -28,6 +28,11 @@ struct World {
     /// The host knows cake's `veer_nat`; the kernel cannot do it.
     veer_nat: bool,
     no_classifier: bool,
+    /// The host's `net.qdisc` has fq; the kernel has none.
+    fq: bool,
+    no_fq: bool,
+    /// Links as `net.link.list` reports them.
+    links: Vec<Value>,
     engine_order: Vec<&'static str>,
 }
 
@@ -67,7 +72,14 @@ fn fixture() -> (Harness<Qos>, Shared) {
         let request = &args[0];
         let interface = js::text(g(request, "interface"));
         let mut world = w.lock().unwrap();
-        if world.no_cake {
+        let kind = js::text(g(request, "kind"));
+        if kind == "fq" && !world.fq {
+            return Err("net.qdisc.replace: unsupported qdisc kind \"fq\" (supported: cake)".into());
+        }
+        if kind == "fq" && world.no_fq {
+            return Err("net.qdisc.replace: the kernel has no fq qdisc (module sch_fq is not available)".into());
+        }
+        if kind == "cake" && world.no_cake {
             return Err("net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)".into());
         }
         match &request["options"]["veer_nat"] {
@@ -82,7 +94,7 @@ fn fixture() -> (Harness<Qos>, Shared) {
         if !js::is_true(g(item, "owned")) && js::text(g(item, "handle")) != "0:" {
             return Err(format!("net.qdisc.replace: {interface} has a root qdisc {} {} that this plugin did not set; refusing to replace it", js::text(g(item, "kind")), js::text(g(item, "handle"))));
         }
-        *item = json!({"namespace": "host", "interface": interface, "ifindex": 1, "kind": "cake", "handle": "8001:", "owned": true, "options": request["options"]});
+        *item = json!({"namespace": "host", "interface": interface, "ifindex": 1, "kind": kind, "handle": "8001:", "owned": true, "options": request["options"]});
         Ok(item.clone())
     });
     let w = world.clone();
@@ -114,13 +126,16 @@ fn fixture() -> (Harness<Qos>, Shared) {
     });
     let w = world.clone();
     fake.adapter("plugins.resources.list", move |args| {
-        assert_eq!((js::text(&args[0]), js::text(&args[1])), ("lan_core".to_string(), "status".to_string()));
-        Ok(Value::Array(w.lock().unwrap().lan.clone()))
+        assert_eq!(js::text(&args[1]), "status");
+        let world = w.lock().unwrap();
+        Ok(Value::Array(if js::text(&args[0]) == "wan_core" { world.wan.values().cloned().collect() } else { world.lan.clone() }))
     });
+    let w = world.clone();
+    fake.adapter("net.link.list", move |_| Ok(Value::Array(w.lock().unwrap().links.clone())));
     let w = world.clone();
     fake.adapter("plugin.host", move |_| {
         let world = w.lock().unwrap();
-        let features: &[&str] = if world.veer_nat { &[VEER_NAT_FEATURE] } else { &[] };
+        let features: Vec<&str> = [(world.veer_nat, VEER_NAT_FEATURE), (world.fq, FQ_FEATURE)].into_iter().filter(|(has, _)| *has).map(|(_, name)| name).collect();
         Ok(json!({"os": "linux", "kernel_engine_order": world.engine_order, "features": [], "available_features": features}))
     });
     let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
@@ -280,7 +295,7 @@ fn lans_split_the_download_by_their_shares() {
     // Nothing left: the smallest rate.
     assert_eq!(lan_bandwidths(&lans(&["a", "b"]), &shares(&[("a", 100)]), 100_000), [100_000, 100]);
 
-    let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], lan_shares: shares(&[("a", 100)]) };
+    let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], lan_shares: shares(&[("a", 100)]), ..Default::default() };
     let plan = build(&settings, &[up("eth0", "")], &lans(&["a", "b"]), &present(&["eth0", "br-a", "br-b"]), HostView::default());
     assert_eq!(plan.warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["lan_shares"]);
     assert_eq!(plan.shapers.iter().map(|s| s.options["bandwidth_bps"].clone()).collect::<Vec<_>>(), [json!(100_000_000), json!(100_000)]);
@@ -354,7 +369,7 @@ fn the_manifest_schema_matches_the_settings_fields_and_grants_what_the_plugin_ca
     let schema = &resources.iter().find(|r| r["id"] == "settings").unwrap()["schema"];
     let mut top: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
     top.sort();
-    assert_eq!(top, ["enabled", "lan_shares", "lines"]);
+    assert_eq!(top, ["enabled", "lan_shares", "lines", "pace_limits"]);
     let mut line_fields: Vec<&String> = schema["properties"]["lines"]["items"]["properties"].as_object().unwrap().keys().collect();
     line_fields.sort();
     assert_eq!(line_fields, ["ack_filter", "download_kbps", "interface", "link", "link_layer", "mpu", "overhead", "upload_kbps", "wan"]);
@@ -639,6 +654,118 @@ fn status_changes_of_other_plugins_and_link_events_on_named_interfaces_arm_one_r
 
     h.emit("net.link", json!({"operation": "resync", "reason": "overrun"})).unwrap();
     assert!(h.fake.timer(EVENT_TIMER).is_some());
+}
+
+// ---- pacing of the device limits ---------------------------------------
+
+/// `home` with its links: the bridge has two ports, one a VLAN of eth3.
+fn paced_home() -> (Harness<Qos>, Shared) {
+    let (h, world) = home();
+    {
+        let mut world = world.lock().unwrap();
+        world.fq = true;
+        for name in ["eth2", "eth3", "eth3.7", "eth4"] {
+            world.qdiscs.insert(name.into(), default_root(name));
+        }
+        world.links = vec![
+            json!({"name": "eth0", "ifindex": 2, "kind": "device", "parent": "", "master_name": ""}),
+            json!({"name": "br-lan", "ifindex": 9, "kind": "bridge", "parent": "", "master_name": ""}),
+            json!({"name": "eth2", "ifindex": 4, "kind": "device", "parent": "", "master_name": "br-lan"}),
+            json!({"name": "eth3", "ifindex": 5, "kind": "device", "parent": "", "master_name": ""}),
+            json!({"name": "eth3.7", "ifindex": 6, "kind": "vlan", "parent": "eth3", "master_name": "br-lan"}),
+            json!({"name": "eth4", "ifindex": 7, "kind": "device", "parent": "", "master_name": ""}),
+        ];
+    }
+    (h, world)
+}
+
+/// Interface -> (ports, state) of the status's rows for the device limits.
+fn paced(h: &Harness<Qos>) -> BTreeMap<String, (Vec<String>, String)> {
+    js::array(&status(h)["interfaces"])
+        .iter()
+        .filter(|row| row["role"] == "pace")
+        .map(|row| (js::text(&row["interface"]), (js::array(&row["ports"]).iter().map(js::text).collect(), js::text(&row["state"]))))
+        .collect()
+}
+
+#[test]
+fn pacing_puts_fq_on_every_port_the_limited_packets_leave_by() {
+    let (mut h, world) = paced_home();
+    write(&mut h, json!({"pace_limits": true})).unwrap();
+    assert_eq!(status(&h)["enabled"], false, "nothing is shaped");
+    let row = |ports: &[&str], state: &str| (ports.iter().map(|port| port.to_string()).collect::<Vec<_>>(), state.to_string());
+    assert_eq!(paced(&h), BTreeMap::from([("br-lan".to_string(), row(&["eth2", "eth3"], "active")), ("eth0".to_string(), row(&["eth0"], "active"))]));
+    for port in ["eth0", "eth2", "eth3"] {
+        let root = root(&world, port);
+        assert_eq!((&root["kind"], &root["options"]), (&json!("fq"), &plan::fq_options()), "{port}");
+    }
+    // Neither the bridge nor the VLAN queues anything itself.
+    for other in ["br-lan", "eth3.7", "eth4", "eth1"] {
+        assert_eq!(root(&world, other)["kind"], "noqueue", "{other}");
+    }
+
+    // Nothing changed: nothing is sent again.
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty() && h.fake.calls_to("net.qdisc.delete").is_empty());
+
+    // A port that joins the bridge gets its own.
+    h.emit("net.link", json!({"operation": "update", "name": "eth4", "master_index": 3})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none(), "a port of another bridge");
+    world.lock().unwrap().links[5]["master_name"] = json!("br-lan");
+    h.emit("net.link", json!({"operation": "update", "name": "eth4", "master_index": 9})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(root(&world, "eth4")["kind"], "fq");
+
+    // Off: everything goes back.
+    write(&mut h, json!({"pace_limits": false})).unwrap();
+    assert!(world.lock().unwrap().qdiscs.values().all(|item| item["kind"] == "noqueue"));
+    assert_eq!(status(&h), json!({"enabled": false, "interfaces": [], "warnings": []}));
+}
+
+#[test]
+fn pacing_and_shaping_share_the_interfaces() {
+    let (mut h, world) = paced_home();
+    write(&mut h, json!({"enabled": true, "pace_limits": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    // The upload shaper stays where it is; the download shaper sits on the
+    // bridge and its ports hold the paced packets.
+    assert_eq!((root(&world, "eth0")["kind"].clone(), root(&world, "br-lan")["kind"].clone(), root(&world, "eth2")["kind"].clone()), (json!("cake"), json!("cake"), json!("fq")));
+    let rows = paced(&h);
+    assert_eq!((rows["eth0"].1.as_str(), rows["br-lan"].1.as_str()), ("shaped", "active"));
+    // Without the upload shaper the port paces.
+    write(&mut h, json!({"enabled": true, "pace_limits": true, "lines": [line(0, 95_000)]})).unwrap();
+    assert_eq!(root(&world, "eth0")["kind"], "fq");
+    assert_eq!(paced(&h)["eth0"].1, "active");
+}
+
+#[test]
+fn an_fq_that_is_there_already_stays_and_what_cannot_be_set_is_said() {
+    let (mut h, world) = paced_home();
+    {
+        let mut world = world.lock().unwrap();
+        // The distribution's default is fq; a card with several queues has
+        // one on each; eth3 has something of the administrator's.
+        world.qdiscs.get_mut("eth0").unwrap()["kind"] = json!("fq");
+        let eth2 = world.qdiscs.get_mut("eth2").unwrap();
+        (eth2["kind"], eth2["leaf"], eth2["handle"]) = (json!("mq"), json!("fq"), json!("1:"));
+        let eth3 = world.qdiscs.get_mut("eth3").unwrap();
+        (eth3["kind"], eth3["handle"]) = (json!("htb"), json!("1:"));
+    }
+    write(&mut h, json!({"pace_limits": true})).unwrap();
+    let asked: Vec<Value> = h.fake.calls_to("net.qdisc.replace").iter().map(|args| args[0]["interface"].clone()).collect();
+    assert_eq!(asked, [json!("eth3")]);
+    assert_eq!((paced(&h)["eth0"].1.as_str(), paced(&h)["br-lan"].1.as_str()), ("active", "conflict"));
+    assert_eq!(timer_names(&h), [RETRY_TIMER], "until the administrator's is gone");
+
+    // A kernel without fq; a Veer without it, which no retry changes.
+    world.lock().unwrap().qdiscs.insert("eth0".into(), default_root("eth0"));
+    world.lock().unwrap().no_fq = true;
+    h.reconcile().unwrap();
+    assert_eq!(paced(&h)["eth0"].1, "unsupported");
+    world.lock().unwrap().fq = false;
+    h.reconcile().unwrap();
+    assert_eq!(paced(&h)["eth0"].1, "unsupported");
+    assert!(timer_names(&h).is_empty());
 }
 
 #[test]
