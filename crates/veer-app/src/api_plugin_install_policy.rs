@@ -32,10 +32,12 @@ pub const PLUGIN_INSTALL_ON_HOST: &str = "plugins are installed, updated, rolled
 
 /// Go `pluginInstallationPolicyMiddleware`, without its switch.
 pub fn plugin_installation_policy_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandler {
+    // A build without a plugin host has no install commands to point to.
+    let why = if crate::edition::PLUGIN_HOST { PLUGIN_INSTALL_ON_HOST } else { crate::edition::NO_PLUGIN_HOST };
     let deny = auth_middleware(
         cfg,
-        Arc::new(|w: &mut ResponseWriter, _r: &mut Request| {
-            write_json(w, 403, &string_map(&[("error", PLUGIN_INSTALL_ON_HOST)]));
+        Arc::new(move |w: &mut ResponseWriter, _r: &mut Request| {
+            write_json(w, 403, &string_map(&[("error", why)]));
         }),
     );
     Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {

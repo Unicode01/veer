@@ -387,8 +387,9 @@ pub fn build_api_handlers(
 ) -> ApiHandlers {
     let mux = build_api_mux(ApiDeps { cfg: Arc::clone(&cfg), db, pm, settings, auth: Some(Arc::clone(&auth)) }, &auth);
     let routes: BoxHandler = Arc::new(mux);
-    // Without a plugin host the routes themselves refuse.
-    let policy = if edition::PLUGIN_HOST { plugin_installation_policy_middleware(&cfg, Arc::clone(&routes)) } else { Arc::clone(&routes) };
+    // Over TCP every build refuses installs with 403; on the local socket a
+    // build without a plugin host has its routes refuse them (501).
+    let policy = plugin_installation_policy_middleware(&cfg, Arc::clone(&routes));
     let gated = match &read_only {
         Some(mode) => crate::api_read_only::read_only_gate_middleware(Arc::clone(mode), policy),
         None => policy,
