@@ -85,6 +85,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.egress_targets.v1",
     "dataplane.egress_targets.ipv6_route.v1",
     "dataplane.egress_targets.ipv6_nptv6.v1",
+    "dataplane.egress_targets.tcp_listener.v1",
     "dataplane.flow_evict.v1",
     "dataplane.accounting.v1",
     "dataplane.kfuncs.handoff.v1",

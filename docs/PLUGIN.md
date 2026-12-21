@@ -925,7 +925,7 @@ Rules:
 
 Reading the accounting (read only): a plugin uses `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])` (needs the permission `dataplane.accounting_read`; without `groups` it returns all groups that are not zero), and HTTP uses `GET /api/dataplane/accounting?groups=1,2`. The result is `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`.
 
-The corresponding features are `dataplane.policy.v1`, `dataplane.egress_targets.v1`, `dataplane.egress_targets.ipv6_route.v1` (IPv6 route mode), `dataplane.egress_targets.ipv6_nptv6.v1` (IPv6 prefix translation) and `dataplane.accounting.v1`.
+The corresponding features are `dataplane.policy.v1`, `dataplane.egress_targets.v1`, `dataplane.egress_targets.ipv6_route.v1` (IPv6 route mode), `dataplane.egress_targets.ipv6_nptv6.v1` (IPv6 prefix translation), `dataplane.egress_targets.tcp_listener.v1` (TCP for a listener on this host) and `dataplane.accounting.v1`.
 
 #### Exit targets: `egress_target_plans`
 
@@ -938,6 +938,7 @@ Plugins declare exit targets through the resource `egress_target_plans`, which h
 - `egress_id` is `1..65535` and unique on the whole machine. With duplicates, the order is by plugin ID and record key; the first one takes effect, and the others get an error and are skipped.
 - `out_interface` is required; `out_source_ip` is optional and must be a local IPv4 address on this interface, by default its primary address. `redirect_mode` is the same as for egress NAT.
 - `ipv6` is optional: `{"mode": "route"}` makes IPv6 packets that chose this target leave by the same exit (see "IPv6 route mode" below); `{"mode": "nptv6", "lan_prefix": …, "prefix": …}` also replaces the LAN prefix by that of the line (see "IPv6 prefix translation (NPTv6)" below); when left out, or with `{"mode": "off"}`, the target applies only to IPv4.
+- `tcp_listener_port` is optional: the port of a transparent listener on this host that takes the target's IPv4 TCP connections (see "TCP for a listener on this host" below); when left out, or with `0`, TCP leaves by `out_interface`.
 - The host prepares exit targets as it prepares the exit of an egress NAT: it attaches the reply program to the exit interface, resolves the SNAT address and uses `prepared_l2` for exits that do no ARP. A target that could not be prepared is written in the down state, and packets that choose it are dropped.
 - When a target is deleted, disabled or changes its contents (exit, address, L2), the host clears the flows and NAT ports that were established on the old one.
 - While a target is `down`, the flows established on it are kept and their packets dropped as usual; when the same exit comes back, they go on forwarding, so that a short interruption does not cut all connections. ICMP errors (port unreachable and so on) that the LAN hosts of these flows send are dropped as well and do not leave by the kernel's default route.
@@ -983,6 +984,23 @@ What such a tunnel has to do itself, or cannot do:
 
 A tunnel with a device (a TUN, or a kernel tunnel, which needs only one device in external mode for any number of tunnels) has none of these limits: it is an exit target with that device as `out_interface`. The root test `root_policy_egress_targets_tunnel_without_a_device` in `crates/veer-app/src/kernel_policy_linux/root_tests.rs` has a complete IP-in-IP example. For why targets keep naming an interface see [PLUGIN-EXTENSIBILITY-EVAL.md](PLUGIN-EXTENSIBILITY-EVAL.md).
 
+#### TCP for a listener on this host
+
+A proxy core that reads packets from a TUN interface runs a TCP stack of its own for them. With `tcp_listener_port` the kernel's TCP does that work: the LAN's connections that chose the target open directly on a socket of the proxy core.
+
+```json
+{"egress_id": 2, "out_interface": "tun-exit", "tcp_listener_port": 7893}
+```
+
+- The listener is a transparent inbound (`tproxy` in sing-box and Mihomo) that listens on `127.0.0.1` with the option `IP_TRANSPARENT`, which needs `CAP_NET_ADMIN`. The connection keeps its addresses: the peer address of the accepted socket is the client, its local address is the destination the client asked for. `127.0.0.1` keeps the port closed to other hosts.
+- It takes IPv4 TCP only, except connections to port 53: proxy cores that answer the DNS of the LAN do it on the TUN. These, UDP, ICMP and IPv6 go on to `out_interface`, so the target needs a working exit there as well.
+- A connection leaves by `out_interface` as before when nobody listens on the port, or when the client uses a port again whose last connection has not run out yet. The same goes for all connections when the kernel cannot do it (it needs Linux 5.7).
+- A connection stays with its listener until it ends, also when the client's packets choose another exit later. `VEER_POLICY_F_REBIND` has no effect on it; `dataplane.flows.evict` ends it with a reset to the client.
+- It creates no flow. The statistics of the target count its bytes and connections, and the device table counts, limits and blocks its device as usual. An accounting group counts the packets from the client but not the replies.
+- The core gives its packets the firewall mark `0x76670000`, and two IPv4 policy rules (priorities 5202 and 5203) with the routing table `0x76670000` deliver them to the local stack. The host adds these with the first target that has a listener and removes them with the last one. They go through the `INPUT` chain of the host's firewall: a firewall that accepts only known ports there has to accept packets with this mark (`iptables -I INPUT -m mark --mark 0x76670000/0xffff0000 -j ACCEPT`).
+- State: such targets have an additional `tcp_listener` object in `GET /api/egress-targets` and `dataplane.egressTargets.list()`: `{"port", "status", "active_connections", "error"}`. `status` is `running`, `down` (with the reason in `error`; TCP then leaves by `out_interface`) or `pending`. It says that the kernel hands connections over, not that somebody listens.
+- Feature: `dataplane.egress_targets.tcp_listener.v1` (Linux, SDK contract 45).
+
 #### IPv6 route mode
 
 Veer has no IPv6 egress NAT; IPv6 packets from the LAN to the Internet are routed by the kernel. By default exit targets do not affect them. When a record has `"ipv6": {"mode": "route"}`, IPv6 packets that chose this target leave by its exit, with their addresses unchanged:
@@ -993,7 +1011,7 @@ Veer has no IPv6 egress NAT; IPv6 packets from the LAN to the Internet are route
 
 It suits the TUN exits of proxy cores, and ISP lines where the LAN uses the prefix of that line. When several ISP lines share one LAN prefix, packets sent by another line are dropped by the ISP's source address filter and need address rewriting (see [EGRESS-IPV6.md](EGRESS-IPV6.md)).
 
-- The kernel does the forwarding: the core only gives IPv6 packets that chose a target the firewall mark `0x76650000 | egress_id`, and the kernel forwards them by the target's own routing table (number `0x76650000 + egress_id`). Next hop, neighbour resolution, MTU and Packet Too Big are the same as with ordinary routing. The host manages two groups of IPv6 policy rules: one shared rule at priority 5200 lets marked packets first use routes of the main table that are more specific than the default route (`suppress_prefixlength 0`), so packets to the host, the LAN, connected networks and specific routes of the main table are not affected; at priority 5201 one rule per target points to its routing table. All these rules come before the IPv6 rules of wan_core. The upper 16 bits of the mark, `0x7665`, and this range of table numbers belong to the host, and plugins must not use them (`0x7666` is reserved as well, see `veer_nat` of `net.qdisc`).
+- The kernel does the forwarding: the core only gives IPv6 packets that chose a target the firewall mark `0x76650000 | egress_id`, and the kernel forwards them by the target's own routing table (number `0x76650000 + egress_id`). Next hop, neighbour resolution, MTU and Packet Too Big are the same as with ordinary routing. The host manages two groups of IPv6 policy rules: one shared rule at priority 5200 lets marked packets first use routes of the main table that are more specific than the default route (`suppress_prefixlength 0`), so packets to the host, the LAN, connected networks and specific routes of the main table are not affected; at priority 5201 one rule per target points to its routing table. All these rules come before the IPv6 rules of wan_core. The upper 16 bits of the mark, `0x7665`, and this range of table numbers belong to the host, and plugins must not use them (`0x7666`, see `veer_nat` of `net.qdisc`, and `0x7667`, see "TCP for a listener on this host", are reserved as well).
 - Next hop: the default route in the target's table copies the existing IPv6 default route on the exit interface (looked for in all routing tables, including the session tables of wan_core's segmented mode; the smallest metric wins, and with equal metrics the main table). An exit without neighbours (TUN, PPP, an interface with ARP off) gets `default dev <exit>` when it has no default route.
 - Fail-closed: the target's table always has an `unreachable` default route. When the exit interface does not exist, is not up or has no link, or when there is no IPv6 default route on the exit, the kernel refuses packets that chose this target with an ICMPv6 unreachable, and they do not fall back to the default line. When the exit loses its link, the kernel deletes the route from the table at once, without waiting for a refresh by the host.
 - It applies only to targets that declare route mode: IPv4 targets (without `ipv6`, or with `"mode": "off"`) and an `egress_id` that is not declared do not affect IPv6, and these packets go by the main table as before, the same as before SDK contract 33. Plugins that need to block IPv6 still have to drop packets themselves (for example `ipv6: "block"` of vpn_core).

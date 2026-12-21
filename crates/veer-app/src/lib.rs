@@ -102,6 +102,8 @@ pub mod kernel_memory_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_idle_reply_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_local_listener_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nptv6_linux;

@@ -236,6 +236,9 @@ pub const KERNEL_RULE_FLAG_PASSTHROUGH: u16 = 0x10;
 pub const KERNEL_RULE_FLAG_FULL_CONE: u16 = 0x20;
 pub const KERNEL_RULE_FLAG_PREPARED_L2: u16 = 0x40;
 pub const KERNEL_RULE_FLAG_DROP: u16 = 0x80;
+/// An egress target whose IPv4 TCP goes to a listener on this host, at
+/// `backend_port` (crate::kernel_local_listener_linux).
+pub const KERNEL_RULE_FLAG_LOCAL_TCP: u16 = 0x100;
 
 pub const TC_FLOW_MIGRATION_FLAG_V4_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_V4_OLD;
 pub const TC_FLOW_MIGRATION_FLAG_V6_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_V6_OLD;
@@ -981,6 +984,8 @@ pub struct TcRuntimeState {
     /// The exits where the last reconcile could not attach the NPTv6
     /// programs, with the error; the next reconcile tries again.
     pub nptv6_attach_failures: BTreeMap<i64, String>,
+    /// The programs that hand egress targets' TCP to listeners here.
+    pub local_listeners: crate::kernel_local_listener_linux::LocalListeners,
     /// Called with each new collection before its programs attach
     /// (crate::device_table); set only while the terminal table is on.
     pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
@@ -1470,9 +1475,14 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         let st = self.state.lock();
         let stats_map = clone_kernel_runtime_map(snapshot_collection_map(st.coll.as_deref(), KERNEL_STATS_MAP_NAME), KERNEL_STATS_MAP_NAME);
         let corrections = st.stats_correction.clone();
+        let local = st.local_listeners.connections();
         drop(st);
         let stats_map = stats_map?;
-        snapshot_kernel_stats_from_map(stats_map.as_ref(), &corrections)
+        let mut snapshot = snapshot_kernel_stats_from_map(stats_map.as_ref(), &corrections)?;
+        for (rule_id, active) in local.count_by_rule_id() {
+            snapshot.by_rule_id.entry(rule_id).or_default().tcp_active_conns += active;
+        }
+        Ok(snapshot)
     }
 
     fn maintain(&self) -> Result<()> {
@@ -1502,9 +1512,13 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.lan_sender_marks.refresh();
     }
 
-    /// Both IPv4 flow banks; the IPv6 flows carry no terminal.
+    /// Both IPv4 flow banks and the connections of listeners on this host;
+    /// the IPv6 flows carry no terminal.
     fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
-        let source = self.state.lock().coll.clone();
+        let (source, local) = {
+            let st = self.state.lock();
+            (st.coll.clone(), st.local_listeners.connections())
+        };
         let Some(source) = source else { return Ok(None) };
         let snapshot = snapshot_kernel_runtime_maps(Some(source.as_ref()), false, false)?;
         let refs = snapshot.refs();
@@ -1512,6 +1526,7 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         for flows in [refs.flows_v4, refs.flows_old_v4].into_iter().flatten() {
             crate::kernel_runtime_view_linux::count_tc_flows_by_terminal(flows, &mut out)?;
         }
+        local.add_by_terminal(&mut out);
         Ok(Some(out))
     }
 
@@ -2514,6 +2529,7 @@ impl TcRuntimeState {
             log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
         }
         self.sync_egress_routes_v6_with_maps_locked(pieces.egress_targets_v6, coll_map(coll, crate::kernel_nptv6_linux::KERNEL_NPTV6_MAP_NAME), None);
+        self.local_listeners.sync(coll, self.conf.load_settings(), &self.egress_target_prepared, prepared);
         // Before the programs attach as well: the terminal table's devices,
         // so a blocked or limited device finds its policy from the first
         // packet (and the flows kept across a restart their device).
@@ -3280,6 +3296,7 @@ impl TcRuntimeState {
             delete_kernel_attachment(att);
         }
         self.remove_egress_routes_v6_locked();
+        self.local_listeners.remove(self.coll.as_deref());
         self.cleanup_plugin_pipeline_locked();
         clear_kernel_runtime_metadata(KERNEL_ENGINE_TC);
         self.reset_runtime_bookkeeping_locked();
@@ -4343,8 +4360,16 @@ pub fn load_embedded_kernel_collection_spec(enable_traffic_stats: bool) -> Resul
     load_embedded_kernel_collection_spec_with_settings(KernelLoadSettings::traffic_stats(enable_traffic_stats))
 }
 
-/// The embedded object with the given load-time settings.
+/// The embedded object with the given load-time settings, without what
+/// crate::kernel_local_listener_linux loads when it is needed.
 pub fn load_embedded_kernel_collection_spec_with_settings(settings: KernelLoadSettings) -> Result<CollectionSpec> {
+    let mut spec = load_embedded_kernel_object_spec(settings)?;
+    crate::kernel_local_listener_linux::strip_local_listener_objects(&mut spec);
+    Ok(spec)
+}
+
+/// All of the embedded object with the given load-time settings.
+pub fn load_embedded_kernel_object_spec(settings: KernelLoadSettings) -> Result<CollectionSpec> {
     load_kernel_collection_spec_from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get(), settings)
 }
 
@@ -6588,6 +6613,19 @@ mod tests {
             let Some(_) = embedded_spec() else { return };
             let spec = load_embedded_kernel_collection_spec(enable_traffic_stats).unwrap();
             validate_kernel_collection_spec(Some(&spec)).unwrap();
+        }
+    }
+
+    /// The kernel refuses a program that uses more than 64 maps
+    /// (MAX_USED_MAPS), and the largest use all of them.
+    #[test]
+    fn no_program_uses_more_maps_than_the_kernel_takes() {
+        let Some(_) = embedded_spec() else { return };
+        let settings = KernelLoadSettings { traffic_stats: true, terminals: true, terminal_pacing: true, ..Default::default() };
+        let spec = load_embedded_kernel_object_spec(settings).unwrap();
+        for (name, program) in &spec.programs {
+            let maps: BTreeSet<String> = program.map_references().into_iter().collect();
+            assert!(maps.len() <= 64, "{name} uses {} maps", maps.len());
         }
     }
 

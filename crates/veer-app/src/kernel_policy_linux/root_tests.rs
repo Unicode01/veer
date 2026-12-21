@@ -11,7 +11,8 @@
 //! own, a plugin encapsulating after the core by egress target. One more runs
 //! the process manager's netlink monitor over a target whose exit no
 //! rule uses: the target follows that exit's address changes, loss and
-//! re-creation by itself.
+//! re-creation by itself. Another gives a target's TCP to a transparent
+//! listener on this host (crate::kernel_local_listener_linux).
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`),
@@ -36,6 +37,7 @@ use crate::dataplane_policy::{
 use crate::db::test_support::TempDir;
 use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_SYMMETRIC, WORKER_KIND_EGRESS_NAT};
 use crate::kernel_dualstack_maps_linux::KERNEL_FLOWS_MAP_NAME_V4;
+use crate::kernel_local_listener_linux::{LocalConnKeyV4, LocalConnValueV4, LocalListeners};
 use crate::kernel_policy_linux::NetlinkFlowEvictResolver;
 use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KERNEL_ENGINE_TC};
 use crate::kernel_runtime_linux::{KernelTCAttachmentProgramMode, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_FRONT_ENTRY};
@@ -1228,4 +1230,209 @@ fn root_policy_egress_target_follows_its_exit_through_netlink() {
     pm.stop_kernel_netlink_monitor();
     drop(pm);
     tokio_rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// The port of the transparent listener.
+const LISTENER_PORT: u16 = 24190;
+
+/// A listener as a proxy core's transparent inbound opens it.
+fn transparent_listener() -> TcpListener {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.set_ip_transparent_v4(true).unwrap_or_else(|err| panic!("IP_TRANSPARENT: {err}"));
+    let addr: SocketAddr = format!("127.0.0.1:{LISTENER_PORT}").parse().unwrap();
+    socket.bind(&addr.into()).unwrap();
+    socket.listen(128).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    socket.into()
+}
+
+fn listener_target(egress_id: u32, out_interface: &str) -> EgressTarget {
+    EgressTarget { tcp_listener_port: LISTENER_PORT, ..target(egress_id, out_interface) }
+}
+
+/// The status of the target's listener side: state, error, connections.
+fn listener_side(rt: &Tc, egress_id: u32) -> (String, String, i64) {
+    let side = status_of(rt, egress_id).and_then(|status| status.tcp_listener).unwrap_or_default();
+    (side.status, side.error, side.active_connections)
+}
+
+/// The policy rules of the listeners' mark, as `ip rule` prints them.
+fn listener_rules() -> Vec<String> {
+    let output = std::process::Command::new("ip").args(["-4", "rule", "show"]).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.contains("0x7667")).map(str::to_string).collect()
+}
+
+fn reply_filters(interface: &str) -> usize {
+    let output = std::process::Command::new("tc").args(["filter", "show", "dev", interface, "egress"]).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.contains("local_listener_reply_v4")).count()
+}
+
+fn local_conns<T>(rt: &Tc, use_map: impl FnOnce(&veer_ebpf::Map) -> T) -> T {
+    let st = rt.0.state.lock();
+    let table = st.local_listeners.connections();
+    use_map(table.map().expect("the table of the listeners' connections"))
+}
+
+fn set_sysctl(name: &str, value: &str) {
+    std::fs::write(format!("/proc/sys/net/ipv4/{name}"), value).unwrap_or_else(|err| panic!("set {name}: {err}"));
+}
+
+// A target with a listener: its new TCP connections open on the listener
+// with the addresses the client used, whatever the bridge does with them,
+// and strict reverse path checks do not drop them. A connection keeps its
+// listener when the choice changes and when the table loses it; a closed
+// listener leaves new connections to the target's interface; an eviction
+// resets a connection. Without a listener nothing of it stays in the
+// kernel.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_egress_target_gives_tcp_to_a_local_listener() {
+    if !require_commands(&["ip", "tc"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+    // The strictest reverse path check there is, with the packet's mark.
+    for interface in ["all", &t.bridge_if, &t.child_host_if] {
+        set_sysctl(&format!("conf/{interface}/rp_filter"), "1");
+    }
+    set_sysctl("conf/all/src_valid_mark", "1");
+
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, false) {
+        return;
+    }
+    let cfg = pipeline_cfg(&plugins_root.0);
+    let rt = Tc::new(&cfg);
+    // The Egress NAT on the bridge port and, as a managed network has it, on
+    // the bridge itself, where the plugin's hook does not run.
+    let port_rule = egress_nat_rule(t);
+    let bridge_rule = Rule { id: 2, in_interface: t.bridge_if.clone(), ..port_rule.clone() };
+    let apply = |targets: Vec<EgressTarget>, context: &str| {
+        rt.set_egress_targets(targets);
+        let results: KernelRuleApplyResults = rt.reconcile(&[port_rule.clone(), bridge_rule.clone()]).unwrap_or_else(|err| panic!("{context}: {err:#}"));
+        for id in [1, 2] {
+            let result = results.get(&id).cloned().unwrap_or_default();
+            assert!(result.running && result.error.is_empty(), "{context}: rule {id} = {result:?}");
+        }
+    };
+    // 2: the second uplink with a listener; 3: the first uplink without.
+    let targets = vec![listener_target(2, &wan2.host_if), target(3, &t.uplink_host_if)];
+    apply(targets.clone(), "initial");
+    assert_eq!(listener_side(&rt, 2), (EGRESS_TARGET_STATUS_RUNNING.to_string(), String::new(), 0));
+    assert_eq!(listener_rules().len(), 2, "{:?}", listener_rules());
+    assert_eq!((reply_filters(&t.bridge_if), reply_filters(&t.child_host_if)), (1, 0), "the reply program is on the bridge");
+
+    let ports: Vec<u16> = (0..4).map(|slot| STEER_PORT_BASE + slot).collect();
+    let backends: Vec<TcpListener> = ports.iter().map(|&port| backend_listen(t, port)).collect();
+    for &port in &ports {
+        steer(&rt, port, 2, 0, 5, 6);
+    }
+    let proxy = transparent_listener();
+    let open = |port: u16| {
+        let conn = Conn::open(t, &proxy, port);
+        assert_eq!(conn.server.local_addr().unwrap().to_string(), format!("{EGRESS_NAT_BACKEND_ADDR}:{port}"), "the address the client connected to");
+        assert_eq!(conn.seen, conn.client.local_addr().unwrap(), "the client's own address");
+        conn
+    };
+
+    let mut first = open(ports[0]);
+    for _ in 0..3 {
+        first.echo(Duration::from_secs(3)).unwrap();
+    }
+    assert_eq!(target_flows(&rt, 2), 0, "a listener's connection has no flow");
+    assert_eq!(listener_side(&rt, 2).2, 1);
+    let stats = KernelRuleRuntime::snapshot_stats(&rt.0).unwrap().by_rule_id.get(&egress_target_rule_id(2)).copied().unwrap_or_default();
+    assert_eq!((stats.total_conns, stats.tcp_active_conns), (1, 1), "{stats:?}");
+    let groups = rt.read_policy_accounting(Some(&[5, 6])).expect("read accounting");
+    assert!(groups.iter().any(|group| group.group == 5 && group.forward_packets >= 5), "the client's packets: {groups:?}");
+    assert!(groups.iter().all(|group| group.reply_packets == 0), "replies come from this host: {groups:?}");
+    // A download as large as the segments get.
+    let sent = vec![7u8; 4 << 20];
+    let mut server = first.server.try_clone().unwrap();
+    let mut client = first.client.try_clone().unwrap();
+    let received = std::thread::scope(|scope| {
+        scope.spawn(|| server.write_all(&sent).unwrap());
+        let mut buf = vec![0u8; sent.len()];
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client.read_exact(&mut buf).unwrap_or_else(|err| panic!("download through the listener: {err}"));
+        buf
+    });
+    assert!(received == sent, "the download was changed");
+
+    // The choice changes: the connection stays, the next one leaves by the
+    // new target.
+    steer(&rt, ports[0], 3, 0, 0, 0);
+    first.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("after the choice changed: {err}"));
+    let other = Conn::open(t, &backends[0], ports[0]);
+    assert_eq!(other.seen.ip().to_string(), EGRESS_NAT_UPLINK_ADDR);
+    drop(other);
+    steer(&rt, ports[0], 0, 0, 0, 0);
+    first.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("without a choice: {err}"));
+    steer(&rt, ports[0], 2, 0, 0, 0);
+
+    // The table loses the connection (a restart of the daemon).
+    local_conns(&rt, |map| {
+        let mut iter = map.iterate();
+        let mut keys = Vec::new();
+        while let Some((key, _)) = iter.next::<LocalConnKeyV4, LocalConnValueV4>() {
+            keys.push(key);
+        }
+        for key in keys {
+            map.delete(&key).unwrap();
+        }
+    });
+    assert_eq!(listener_side(&rt, 2).2, 0);
+    first.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("after the table lost the connection: {err}"));
+    assert_eq!(listener_side(&rt, 2).2, 1, "the connection came back into the table");
+    // As a new collection has it: loaded again, the connection goes on.
+    rt.0.state.lock().local_listeners = LocalListeners::default();
+    apply(targets.clone(), "loaded again");
+    first.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("after a reload: {err}"));
+    assert_eq!((listener_rules().len(), reply_filters(&t.bridge_if)), (2, 1), "nothing twice");
+
+    // An eviction ends the connection with a reset at the client's next
+    // packet; the next connection opens as usual.
+    let mut evicted = open(ports[1]);
+    evicted.echo(Duration::from_secs(3)).unwrap();
+    let filter = parse_flow_evict_request(&json!({"egress_id": 2, "client_ip": EGRESS_NAT_CLIENT_ADDR}), &NetlinkFlowEvictResolver).unwrap();
+    assert_eq!(rt.evict_flows(&filter).unwrap().flows, 2, "both connections of the client");
+    assert_eq!(listener_side(&rt, 2).2, 0);
+    evicted.client.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    evicted.client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let ended = evicted.client.read(&mut buf);
+    assert!(matches!(&ended, Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset), "after an eviction the client read {ended:?}");
+    drop((first, evicted));
+    let mut after = open(ports[1]);
+    after.echo(Duration::from_secs(3)).unwrap();
+    drop(after);
+
+    // Nobody listens: new connections leave by the target's interface, and
+    // go to the listener again when it is back.
+    drop(proxy);
+    let mut conn = Conn::open(t, &backends[2], ports[2]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR, "without a listener the target's exit");
+    conn.echo(Duration::from_secs(3)).unwrap();
+    let proxy = transparent_listener();
+    conn.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("a flow while the listener is back: {err}"));
+    drop(conn);
+    let mut conn = Conn::open(t, &proxy, ports[3]);
+    conn.echo(Duration::from_secs(3)).unwrap();
+    drop(conn);
+
+    // No target has a listener any more.
+    apply(vec![target(2, &wan2.host_if), target(3, &t.uplink_host_if)], "no listener");
+    assert_eq!((listener_rules().len(), reply_filters(&t.bridge_if)), (0, 0), "left behind: {:?}", listener_rules());
+    assert!(status_of(&rt, 2).unwrap().tcp_listener.is_none());
+    let conn = Conn::open(t, &backends[3], ports[3]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR);
+    drop(conn);
+    for interface in ["all", &t.bridge_if, &t.child_host_if] {
+        set_sysctl(&format!("conf/{interface}/rp_filter"), "0");
+    }
+    set_sysctl("conf/all/src_valid_mark", "0");
 }

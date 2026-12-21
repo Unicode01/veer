@@ -752,6 +752,8 @@ struct tc_plugin_metric_value {
 #define FORWARD_RULE_FLAG_FULL_CONE 0x20
 #define FORWARD_RULE_FLAG_PREPARED_L2 0x40
 #define FORWARD_RULE_FLAG_DROP 0x80
+/* An egress target whose TCP goes to a listener on this host (forward_local_listener_v4). */
+#define FORWARD_RULE_FLAG_LOCAL_TCP 0x100
 #define FORWARD_TCP_FLOW_REFRESH_NS (30ULL * 1000000000ULL)
 /*
  * An established flow whose own direction was fully processed within this
@@ -806,6 +808,13 @@ struct tc_plugin_metric_value {
  * this, plus 1 to 1024 for the sender (mark_lan_sender_v4).
  */
 #define FORWARD_LAN_SENDER_MARK 0x76660000U
+/*
+ * skb->mark of a packet for a TCP connection a listener on this host took
+ * (forward_local_listener_v4): a policy rule routes it to the local stack,
+ * whatever its destination address.
+ */
+#define FORWARD_LOCAL_LISTENER_MARK 0x76670000U
+#define FORWARD_LOCAL_LISTENER_MARK_MASK 0xffff0000U
 #define FORWARD_TC_FLOW_BANK_MASK 0x1
 #define FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT 0x80
 #define FORWARD_TC_FLOW_MIGRATION_V4_OLD 0x1
@@ -862,7 +871,7 @@ static __always_inline int transparent_flow_matches_rule_v4(const struct flow_va
 #define FORWARD_EGRESS_TARGET_RULE_ID_BASE 0xffff0000U
 #define FORWARD_EGRESS_TARGET_ID_MASK 0xffffU
 /* The rule flags an egress target replaces in the Egress NAT it overrides. */
-#define FORWARD_EGRESS_TARGET_EXIT_FLAGS (FORWARD_RULE_FLAG_PREPARED_L2 | FORWARD_RULE_FLAG_DROP | FORWARD_RULE_FLAG_TRAFFIC_STATS)
+#define FORWARD_EGRESS_TARGET_EXIT_FLAGS (FORWARD_RULE_FLAG_PREPARED_L2 | FORWARD_RULE_FLAG_DROP | FORWARD_RULE_FLAG_TRAFFIC_STATS | FORWARD_RULE_FLAG_LOCAL_TCP)
 
 struct bpf_map_def SEC("maps") rules_v4 = {
 	.type = BPF_MAP_TYPE_HASH,
@@ -1284,14 +1293,19 @@ struct bpf_map_def SEC("maps") tc_icmp_error_chain_v4 = {
 /*
  * Opening an egress NAT flow, in a program of its own (see
  * handle_forward_ingress_v4_egress_nat_new), which gets a chain of its own
- * for the same reason as the ICMP error translators.
+ * for the same reason as the ICMP error translators. Its second place is for
+ * TCP a listener on this host takes instead (forward_local_listener_v4):
+ * user space loads that program, and puts it here, only while an egress
+ * target has a listener; without it the tail call falls through. (A chain of
+ * its own would be the 65th map of the largest program; the kernel takes 64.)
  */
 #define FORWARD_TC_EGRESS_NAT_NEW_V4 0
+#define FORWARD_TC_LOCAL_LISTENER_V4 1
 struct bpf_map_def SEC("maps") tc_egress_nat_new_chain_v4 = {
 	.type = BPF_MAP_TYPE_PROG_ARRAY,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(__u32),
-	.max_entries = 1,
+	.max_entries = 2,
 };
 
 /*
@@ -7609,8 +7623,11 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
 		}
 		if (egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr))
 			return finish_forward_pipeline_v4(skb, TC_ACT_OK);
-		if (!front_flow)
+		if (!front_flow) {
+			if ((rule->flags & FORWARD_RULE_FLAG_LOCAL_TCP) != 0 && dispatch->ctx.proto == IPPROTO_TCP)
+				bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_LOCAL_LISTENER_V4);
 			bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_EGRESS_NAT_NEW_V4);
+		}
 		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_EGRESS_NAT_FORWARD);
 		return finish_forward_pipeline_v4(skb, TC_ACT_UNSPEC);
 	}
@@ -9124,8 +9141,17 @@ static __always_inline int handle_forward_ingress_v4_egress_nat_new(struct __sk_
 		return TC_ACT_OK;
 	if (egress_nat_dst_mac_mismatch(skb, &dispatch->rule_value))
 		return TC_ACT_OK;
-	if (egress_nat_reply_to_host_socket_v4(skb, &dispatch->ctx))
+	/* A listener on this host took it at the bridge port it came in by; this
+	 * is the bridge. */
+	if ((skb->mark & FORWARD_LOCAL_LISTENER_MARK_MASK) == FORWARD_LOCAL_LISTENER_MARK)
 		return TC_ACT_OK;
+	if (egress_nat_reply_to_host_socket_v4(skb, &dispatch->ctx)) {
+		/* Perhaps a connection a listener on this host took before the
+		 * client's choice of exit changed, which stays with it. */
+		if (dispatch->ctx.proto == IPPROTO_TCP && (dispatch->ctx.ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) == 0)
+			bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_LOCAL_LISTENER_V4);
+		return TC_ACT_OK;
+	}
 	if (is_full_cone_egress_nat_rule(&dispatch->rule_value)) {
 		build_full_cone_front_flow_key(skb, &dispatch->ctx, &front_key);
 		return handle_egress_nat_forward_full_cone_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key);
@@ -10053,6 +10079,241 @@ SEC("classifier/nptv6_ingress_l3")
 int nptv6_ingress_l3(struct __sk_buff *skb)
 {
 	return nptv6_translate(skb, NPTV6_DIR_INGRESS, 0);
+}
+
+/*
+ * TCP of an egress target for a listener on this host (tcp_listener_port of
+ * egress_target_plans): a proxy core then takes the client's connections as
+ * sockets of the kernel's own TCP, with the addresses the client used,
+ * instead of packets from a tunnel interface that it runs a TCP stack for.
+ * The core tail calls forward_local_listener_v4 for TCP that chose such a
+ * target and has no flow, and the new-flow program for TCP whose connection
+ * has a socket here. It gives a new connection to the listener
+ * (bpf_sk_assign, so the destination needs no rewrite) and marks every
+ * packet, and a policy rule of user space routes the mark to the local
+ * stack, which finds the connection's socket by itself. A connection it
+ * cannot give away (DNS, no listener, or the client reuses a port whose last
+ * connection still waits in TIME_WAIT) leaves by the target's interface.
+ *
+ * These connections have no flow. local_conns_v4 holds what a flow would for
+ * the counters, the terminal table and evictions; an entry that is gone (a
+ * restart of the daemon, a full table) comes back with the next packet, by
+ * the socket. The programs and the table are loaded only while a target has
+ * a listener.
+ */
+struct local_conn_key_v4 {
+	__u32 client_addr;
+	__u32 dst_addr;
+	__u16 client_port;
+	__u16 dst_port;
+};
+
+struct local_conn_value_v4 {
+	__u64 last_seen_ns;
+	__u32 rule_id;
+	__u32 in_ifindex;
+	/* The index in terminals of the device behind the connection. */
+	__u32 terminal;
+	__u32 flags;
+};
+
+/* User space ended the connection: its client gets a reset. */
+#define FORWARD_LOCAL_CONN_EVICTED 0x1U
+#define FORWARD_LOCAL_CONN_CLIENT_CLOSING 0x2U
+#define FORWARD_LOCAL_CONN_LISTENER_CLOSING 0x4U
+
+struct bpf_map_def SEC("maps") local_conns_v4 = {
+	.type = BPF_MAP_TYPE_LRU_HASH,
+	.key_size = sizeof(struct local_conn_key_v4),
+	.value_size = sizeof(struct local_conn_value_v4),
+	.max_entries = 32768,
+};
+
+/* bpf_skc_lookup_tcp (Linux 5.2) and bpf_sk_assign (5.7) by number, as UAPI
+ * headers older than the kernel lack them. */
+static struct bpf_sock *(*const forward_skc_lookup_tcp)(void *ctx, struct bpf_sock_tuple *tuple, __u32 tuple_size, __u64 netns, __u64 flags) = (void *)99;
+static long (*const forward_sk_assign)(struct __sk_buff *skb, void *sk, __u64 flags) = (void *)124;
+
+#define FORWARD_TCP_STATE_TIME_WAIT 6
+#define FORWARD_TCP_STATE_LISTEN 10
+
+/*
+ * Gives the packet to the target's listener: 1 when it took it. The listener
+ * is on 127.0.0.1, which no other host reaches.
+ */
+static __always_inline int local_listener_take_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 rule_id)
+{
+	struct bpf_sock_tuple tuple = {};
+	struct rule_value_v4 *target;
+	__u32 egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
+	struct bpf_sock *sk;
+	long err = -1;
+
+	target = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
+	if (!target || (target->flags & FORWARD_RULE_FLAG_LOCAL_TCP) == 0)
+		return 0;
+	tuple.ipv4.saddr = ctx->src_addr;
+	tuple.ipv4.daddr = bpf_htonl(0x7f000001U);
+	tuple.ipv4.sport = bpf_htons(ctx->src_port);
+	tuple.ipv4.dport = bpf_htons(target->backend_port);
+	sk = forward_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+	if (!sk)
+		return 0;
+	if (sk->state == FORWARD_TCP_STATE_LISTEN)
+		err = forward_sk_assign(skb, sk, 0);
+	bpf_sk_release(sk);
+	return err == 0;
+}
+
+/*
+ * The state of the socket of exactly this connection, 0 for none (a listener
+ * on a wildcard address does not count).
+ */
+static __always_inline __u32 local_listener_socket_state_v4(struct __sk_buff *skb, const struct packet_ctx *ctx)
+{
+	struct bpf_sock_tuple tuple = {};
+	struct bpf_sock *sk;
+	__u32 state = 0;
+
+	tuple.ipv4.saddr = ctx->src_addr;
+	tuple.ipv4.daddr = ctx->dst_addr;
+	tuple.ipv4.sport = bpf_htons(ctx->src_port);
+	tuple.ipv4.dport = bpf_htons(ctx->dst_port);
+	sk = forward_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+	if (!sk)
+		return 0;
+	if (sk->state != FORWARD_TCP_STATE_LISTEN && sk->src_ip4 == ctx->dst_addr && sk->dst_ip4 == ctx->src_addr)
+		state = sk->state;
+	bpf_sk_release(sk);
+	return state;
+}
+
+static __always_inline int handle_local_listener_v4(struct __sk_buff *skb)
+{
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct local_conn_value_v4 *conn;
+	struct local_conn_value_v4 value = {};
+	struct local_conn_key_v4 key = {};
+	const struct packet_ctx *ctx;
+	__u32 state;
+	__u64 now;
+	int opening;
+
+	if (!dispatch || !dispatch->have_rule)
+		return TC_ACT_UNSPEC;
+	ctx = &dispatch->ctx;
+	/* Taken at the bridge port it came in by. */
+	if ((skb->mark & FORWARD_LOCAL_LISTENER_MARK_MASK) == FORWARD_LOCAL_LISTENER_MARK)
+		return TC_ACT_OK;
+	if ((ctx->ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) != 0)
+		goto leave;
+	opening = is_initial_tcp_syn(ctx);
+	now = bpf_ktime_get_ns();
+	key.client_addr = bpf_ntohl(ctx->src_addr);
+	key.dst_addr = bpf_ntohl(ctx->dst_addr);
+	key.client_port = ctx->src_port;
+	key.dst_port = ctx->dst_port;
+	conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+	if (conn && !opening) {
+		if ((conn->flags & FORWARD_LOCAL_CONN_EVICTED) != 0) {
+			/* The listener answers a packet of no connection of its
+			 * own with a reset. The client's own reset goes to the
+			 * proxy's socket, which ends there too. */
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_RST) == 0 && !local_listener_take_v4(skb, ctx, conn->rule_id))
+				return TC_ACT_SHOT;
+			skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+			return TC_ACT_OK;
+		}
+		goto count;
+	}
+
+	state = local_listener_socket_state_v4(skb, ctx);
+	if (state == FORWARD_TCP_STATE_TIME_WAIT) {
+		if (opening)
+			goto leave;
+		skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+		return TC_ACT_OK;
+	}
+	if (state == 0) {
+		/* DNS goes to the interface: proxy cores answer it there. */
+		if (!opening || ctx->dst_port == 53 || !local_listener_take_v4(skb, ctx, dispatch->rule_value.rule_id))
+			goto leave;
+	} else if (!conn && (dispatch->rule_value.flags & FORWARD_RULE_FLAG_LOCAL_TCP) == 0) {
+		/* A socket that did not come from here (a transparent site's
+		 * connection to its backend). */
+		skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+		return TC_ACT_OK;
+	}
+	if (!conn || state == 0) {
+		value.last_seen_ns = now;
+		value.rule_id = dispatch->rule_value.rule_id;
+		value.in_ifindex = skb->ifindex;
+		value.terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+		bpf_map_update_elem(&local_conns_v4, &key, &value, BPF_ANY);
+		if (state == 0)
+			bump_rule_total_conns(value.rule_id);
+		conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+		if (!conn) {
+			skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+			return TC_ACT_OK;
+		}
+	}
+count:
+	if (!terminal_admit(skb, ctx, &conn->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
+	add_rule_traffic_bytes(conn->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
+	conn->last_seen_ns = now;
+	if (ctx->closing)
+		conn->flags |= FORWARD_LOCAL_CONN_CLIENT_CLOSING;
+	skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+	return TC_ACT_OK;
+leave:
+	/* As the core goes on without this program. */
+	bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_EGRESS_NAT_NEW_V4);
+	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_EGRESS_NAT_FORWARD);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("classifier/forward_local_listener_v4")
+int forward_local_listener_v4(struct __sk_buff *skb)
+{
+	return finish_forward_pipeline_v4(skb, handle_local_listener_v4(skb));
+}
+
+/*
+ * What a listener on this host sends to a LAN client, on the egress hook of
+ * the LAN interface: the download side of the counters and the terminal
+ * table. A packet without a socket is forwarded traffic.
+ */
+SEC("classifier/local_listener_reply_v4")
+int local_listener_reply_v4(struct __sk_buff *skb)
+{
+	struct local_conn_value_v4 *conn;
+	struct local_conn_key_v4 key = {};
+	struct packet_ctx *ctx;
+
+	if (!skb->sk || skb->protocol != bpf_htons(ETH_P_IP))
+		return TC_ACT_UNSPEC;
+	ctx = lookup_scratch_ctx_v4();
+	if (!ctx)
+		return TC_ACT_UNSPEC;
+	__builtin_memset(ctx, 0, sizeof(*ctx));
+	if (parse_ipv4_l4(skb, ctx) < 0 || ctx->proto != IPPROTO_TCP)
+		return TC_ACT_UNSPEC;
+	key.client_addr = bpf_ntohl(ctx->dst_addr);
+	key.dst_addr = bpf_ntohl(ctx->src_addr);
+	key.client_port = ctx->dst_port;
+	key.dst_port = ctx->src_port;
+	conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+	if (!conn)
+		return TC_ACT_UNSPEC;
+	if (!terminal_admit(skb, ctx, &conn->terminal, FORWARD_TERMINAL_DOWN))
+		return TC_ACT_SHOT;
+	add_rule_traffic_bytes(conn->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
+	conn->last_seen_ns = bpf_ktime_get_ns();
+	if (ctx->closing)
+		conn->flags |= FORWARD_LOCAL_CONN_LISTENER_CLOSING;
+	return TC_ACT_UNSPEC;
 }
 
 char _license[] SEC("license") = "GPL";

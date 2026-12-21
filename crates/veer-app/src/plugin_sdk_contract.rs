@@ -71,8 +71,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `hook_bindings` records: where the hook sends the frames it takes
 /// (`dataplane.hook_output.v1`). 44: the kind `fq` of `net.qdisc`, which
 /// holds the packets of a paced device limit, and `leaf` in
-/// `net.qdisc.list` (`control.net_qdisc.fq.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 44;
+/// `net.qdisc.list` (`control.net_qdisc.fq.v1`). 45: `tcp_listener_port` of
+/// `egress_target_plans` records, a listener on this host that takes the
+/// target's TCP (`dataplane.egress_targets.tcp_listener.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 45;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

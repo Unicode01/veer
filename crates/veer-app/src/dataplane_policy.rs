@@ -48,6 +48,10 @@ pub struct EgressTarget {
     /// and the line's prefix it translates them into ("addr/len").
     pub ipv6_lan_prefix: String,
     pub ipv6_prefix: String,
+    /// The port of a transparent listener on this host's 127.0.0.1 that
+    /// takes the target's IPv4 TCP connections; 0 for none
+    /// (crate::kernel_local_listener_linux).
+    pub tcp_listener_port: u16,
 }
 
 impl EgressTarget {
@@ -199,6 +203,10 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
     let mut remark = string_field(&data, "remark")?;
     remark.truncate(remark.char_indices().nth(128).map_or(remark.len(), |(index, _)| index));
     let (ipv6_mode, ipv6_lan_prefix, ipv6_prefix) = parse_egress_target_ipv6(data.get("ipv6"))?;
+    let tcp_listener_port = match data.get("tcp_listener_port") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_u64().and_then(|port| u16::try_from(port).ok()).ok_or_else(|| anyhow!("tcp_listener_port must be an integer between 0 and 65535"))?,
+    };
     Ok(Some(EgressTarget {
         egress_id,
         plugin_id: go_trim_space(&record.plugin_id).to_string(),
@@ -210,6 +218,7 @@ pub fn parse_egress_target_plan_record(record: &PluginRecord) -> Result<Option<E
         ipv6_mode,
         ipv6_lan_prefix,
         ipv6_prefix,
+        tcp_listener_port,
     }))
 }
 
@@ -306,6 +315,19 @@ pub struct EgressTargetStatus {
     /// The IPv6 side of a target with `ipv6.mode` "route"; None while it
     /// is pending or off.
     pub ipv6: Option<EgressTargetIpv6Status>,
+    /// Whether the target's TCP goes to its listener; None while it is
+    /// pending or the target has none.
+    pub tcp_listener: Option<EgressTargetTcpListenerStatus>,
+}
+
+/// The listener side of an egress target with `tcp_listener_port`. While it
+/// is down, TCP leaves by the target's interface like everything else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressTargetTcpListenerStatus {
+    pub status: String,
+    pub error: String,
+    /// The connections the listener has now.
+    pub active_connections: i64,
 }
 
 /// The IPv6 side of an egress target in route mode.
@@ -365,6 +387,19 @@ impl EgressTargetStatus {
                 side["mapped_prefix"] = json!(mapped.to_string());
             }
             item["ipv6"] = side;
+        }
+        if self.target.tcp_listener_port != 0 {
+            let pending = EgressTargetTcpListenerStatus { status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() };
+            let listener = self.tcp_listener.as_ref().unwrap_or(&pending);
+            let mut side = json!({
+                "port": self.target.tcp_listener_port,
+                "status": listener.status,
+                "active_connections": listener.active_connections,
+            });
+            if !listener.error.is_empty() {
+                side["error"] = json!(listener.error);
+            }
+            item["tcp_listener"] = side;
         }
         if let Some((bytes_in, bytes_out, active)) = stats {
             item["bytes_in"] = json!(bytes_in);
@@ -873,6 +908,28 @@ mod tests {
         assert!(item["ipv6"].get("error").is_none());
         let plain = EgressTargetStatus { target: target(Value::Null).unwrap().unwrap(), ..Default::default() };
         assert!(plain.to_json(None).get("ipv6").is_none());
+    }
+
+    #[test]
+    fn egress_target_tcp_listener() {
+        let target = |port: Value| parse_egress_target_plan_record(&record("p", "k", json!({"egress_id": 2, "out_interface": "tun0", "tcp_listener_port": port})));
+        assert_eq!(target(Value::Null).unwrap().unwrap().tcp_listener_port, 0);
+        assert_eq!(target(json!(0)).unwrap().unwrap().tcp_listener_port, 0);
+        let listening = target(json!(7893)).unwrap().unwrap();
+        assert_eq!(listening.tcp_listener_port, 7893);
+        for bad in [json!(65536), json!(-1), json!("7893"), json!(1.5)] {
+            assert!(target(bad.clone()).unwrap_err().to_string().contains("tcp_listener_port"), "{bad}");
+        }
+
+        // The status carries the listener side only for a target with one,
+        // pending until the dataplane prepared it.
+        let mut status = EgressTargetStatus { target: listening, status: EGRESS_TARGET_STATUS_PENDING.into(), ..Default::default() };
+        assert_eq!(status.to_json(None)["tcp_listener"], json!({"port": 7893, "status": "pending", "active_connections": 0}));
+        status.tcp_listener =
+            Some(EgressTargetTcpListenerStatus { status: EGRESS_TARGET_STATUS_DOWN.into(), error: "needs Linux 5.7".into(), active_connections: 0 });
+        assert_eq!(status.to_json(None)["tcp_listener"], json!({"port": 7893, "status": "down", "active_connections": 0, "error": "needs Linux 5.7"}));
+        status.target.tcp_listener_port = 0;
+        assert!(status.to_json(None).get("tcp_listener").is_none());
     }
 
     #[test]

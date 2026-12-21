@@ -925,7 +925,7 @@ int tc_steer(struct __sk_buff *skb)
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
-对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.egress_targets.ipv6_nptv6.v1`（IPv6 前缀转换）、`dataplane.accounting.v1`。
+对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.egress_targets.ipv6_nptv6.v1`（IPv6 前缀转换）、`dataplane.egress_targets.tcp_listener.v1`（TCP 交给本机监听端口）、`dataplane.accounting.v1`。
 
 #### 出口目标：`egress_target_plans`
 
@@ -938,6 +938,7 @@ int tc_steer(struct __sk_buff *skb)
 - `egress_id` 取 `1..65535`，全机唯一。重复时按插件 ID、记录 key 排序，先出现的生效，其余记录报错并跳过。
 - `out_interface` 必填；`out_source_ip` 可选，必须是该接口上的本地 IPv4，省略时取接口主地址。`redirect_mode` 与 Egress NAT 相同。
 - `ipv6` 可选：`{"mode": "route"}` 让选中该目标的 IPv6 包也从这个出口离开（见下文“IPv6 路由模式”）；`{"mode": "nptv6", "lan_prefix": …, "prefix": …}` 在此基础上把 LAN 前缀换成线路的前缀（见下文“IPv6 前缀转换（NPTv6）”）；省略或 `{"mode": "off"}` 时目标只作用于 IPv4。
+- `tcp_listener_port` 可选：本机透明监听的端口，由它接收该目标的 IPv4 TCP 连接（见下文“TCP 交给本机监听端口”）；省略或为 `0` 时 TCP 从 `out_interface` 离开。
 - 宿主像准备 Egress NAT 出口一样准备出口目标：在出口接口挂回包程序、解析 SNAT 地址、对不做 ARP 的出口使用 `prepared_l2`。准备失败的目标写成失效状态，选中它的包会被丢弃。
 - 目标被删除、禁用或内容变化（出口、地址、L2）时，宿主清理建立在旧目标上的 flow 和 NAT 端口。
 - 目标失效（`down`）时保留建立在它上面的 flow，这些 flow 的包照常丢弃；同一出口恢复后它们继续转发，避免短暂断线打断所有连接。这些 flow 的 LAN 主机发出的 ICMP 差错（端口不可达等）同样丢弃，不会经内核默认路由发出。
@@ -983,6 +984,23 @@ int tc_encap(struct __sk_buff *skb)
 
 带设备的隧道（TUN，或内核隧道；后者用 external 模式时一个设备就能承载任意多条隧道）没有这些限制：把该设备写成出口目标的 `out_interface` 即可。完整的 IP-in-IP 示例见 `crates/veer-app/src/kernel_policy_linux/root_tests.rs` 里的 root 测试 `root_policy_egress_targets_tunnel_without_a_device`。出口目标为什么必须写接口，见 [PLUGIN-EXTENSIBILITY-EVAL.md](PLUGIN-EXTENSIBILITY-EVAL.zh-CN.md)。
 
+#### TCP 交给本机监听端口
+
+从 TUN 接口读包的代理核心要为这些包自己跑一套 TCP 协议栈。设置 `tcp_listener_port` 后由内核的 TCP 完成这项工作：选中该目标的 LAN 连接直接在代理核心的套接字上建立。
+
+```json
+{"egress_id": 2, "out_interface": "tun-exit", "tcp_listener_port": 7893}
+```
+
+- 监听端是透明入站（sing-box 和 Mihomo 的 `tproxy`），监听 `127.0.0.1`，并带 `IP_TRANSPARENT` 选项（需要 `CAP_NET_ADMIN`）。连接保留原来的地址：接受到的套接字的对端地址是客户端，本端地址是客户端要访问的目的地址。监听 `127.0.0.1` 使其他主机连不上这个端口。
+- 只接收 IPv4 TCP，但不包括发往 53 端口的连接：代答 LAN DNS 的代理核心是在 TUN 上代答的。这些连接、UDP、ICMP 和 IPv6 仍然走 `out_interface`，所以目标在那里也要有可用的出口。
+- 端口上没有监听者，或者客户端复用了上一条连接尚未完全结束的端口时，这条连接照旧从 `out_interface` 离开。内核不支持时（需要 Linux 5.7）所有连接都是如此。
+- 连接在结束之前一直留在它的监听者上，客户端的包之后选了别的出口也不变。`VEER_POLICY_F_REBIND` 对它不起作用；`dataplane.flows.evict` 会结束它，客户端收到复位。
+- 它不建立 flow。目标的统计计入它的字节数和连接数，终端表照常对它所属的终端计数、限速和断流。记账分组只计客户端发来的包，不计回包。
+- core 给它的包打防火墙标记 `0x76670000`，两条 IPv4 策略路由规则（优先级 5202 和 5203）和路由表 `0x76670000` 把它们交给本机协议栈。宿主在第一个带监听端口的目标出现时添加这些规则，最后一个消失时删除。这些包会经过本机防火墙的 `INPUT` 链：只放行已知端口的防火墙要放行带这个标记的包（`iptables -I INPUT -m mark --mark 0x76670000/0xffff0000 -j ACCEPT`）。
+- 状态：这类目标在 `GET /api/egress-targets` 和 `dataplane.egressTargets.list()` 中多一个 `tcp_listener` 对象：`{"port", "status", "active_connections", "error"}`。`status` 为 `running`、`down`（原因在 `error`；此时 TCP 从 `out_interface` 离开）或 `pending`。它表示内核会移交连接，不表示有人在监听。
+- 特性：`dataplane.egress_targets.tcp_listener.v1`（Linux，SDK contract 45）。
+
 #### IPv6 路由模式
 
 Veer 没有 IPv6 Egress NAT，LAN 发往公网的 IPv6 包由内核路由。出口目标默认不影响它们。记录带 `"ipv6": {"mode": "route"}` 时，选中该目标的 IPv6 包从目标的出口离开，地址不变：
@@ -993,7 +1011,7 @@ Veer 没有 IPv6 Egress NAT，LAN 发往公网的 IPv6 包由内核路由。出�
 
 适合代理核心的 TUN 出口，以及 LAN 使用该线路自己前缀的运营商线路。多条运营商线路共用一个 LAN 前缀时，从非本线路发出的包会被运营商的源地址过滤丢弃，需要地址改写（见 [EGRESS-IPV6.md](EGRESS-IPV6.zh-CN.md)）。
 
-- 转发由内核完成：core 只给选中目标的 IPv6 包打防火墙标记 `0x76650000 | egress_id`，内核按目标自己的路由表（编号 `0x76650000 + egress_id`）转发。下一跳、邻居解析、MTU 和 Packet Too Big 都与普通路由相同。宿主管理两组 IPv6 策略规则：优先级 5200 的一条共用规则让带标记的包先用 main 表中比默认路由更具体的路由（`suppress_prefixlength 0`），所以发往本机、LAN、直连网段和 main 表里具体路由的包不受影响；优先级 5201 每个目标一条，指向它的路由表。这些规则都排在 wan_core 的 IPv6 规则之前。标记的高 16 位 `0x7665` 和这段表号归宿主所有，插件不要使用（同样保留的还有 `0x7666`，见 `net.qdisc` 的 `veer_nat`）。
+- 转发由内核完成：core 只给选中目标的 IPv6 包打防火墙标记 `0x76650000 | egress_id`，内核按目标自己的路由表（编号 `0x76650000 + egress_id`）转发。下一跳、邻居解析、MTU 和 Packet Too Big 都与普通路由相同。宿主管理两组 IPv6 策略规则：优先级 5200 的一条共用规则让带标记的包先用 main 表中比默认路由更具体的路由（`suppress_prefixlength 0`），所以发往本机、LAN、直连网段和 main 表里具体路由的包不受影响；优先级 5201 每个目标一条，指向它的路由表。这些规则都排在 wan_core 的 IPv6 规则之前。标记的高 16 位 `0x7665` 和这段表号归宿主所有，插件不要使用（同样保留的还有 `0x7666`，见 `net.qdisc` 的 `veer_nat`；`0x7667`，见“TCP 交给本机监听端口”）。
 - 下一跳：目标表里的默认路由照搬出口网卡上现有的 IPv6 默认路由（在所有路由表里找，包括 wan_core 分段模式的会话表；metric 最小的优先，相同时 main 表优先）。没有邻居的出口（TUN、PPP、关闭 ARP 的网卡）没有默认路由时直接走 `default dev <出口>`。
 - fail-closed：目标表始终有一条 `unreachable` 默认路由。出口网卡不存在、未启用、断开，或出口上找不到 IPv6 默认路由时，选中这个目标的包被内核以 ICMPv6 不可达拒绝，不会回落到默认线路。出口断开时内核立即删掉表里的路由，不用等宿主刷新。
 - 只对声明了路由模式的目标生效：IPv4 目标（没有 `ipv6` 或 `"mode": "off"`）和未声明的 `egress_id` 不影响 IPv6，这些包照旧按 main 表转发，与 SDK contract 33 之前相同。需要阻断 IPv6 的插件仍要自己丢包（例如 vpn_core 的 `ipv6: "block"`）。

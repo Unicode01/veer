@@ -763,6 +763,10 @@ pub fn kernel_attachment_program_label(handle: u32, priority: u16) -> String {
         "flow_cache".to_string()
     } else if handle == h(crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_HANDLE) && priority == crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_PRIO {
         "nptv6".to_string()
+    } else if handle == h(crate::kernel_local_listener_linux::KERNEL_LOCAL_LISTENER_FILTER_HANDLE)
+        && priority == crate::kernel_local_listener_linux::KERNEL_LOCAL_LISTENER_FILTER_PRIO
+    {
+        "local_listener_reply".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE) || priority == KERNEL_FORWARD_FILTER_PRIO {
         "forward".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE_V6) || priority == KERNEL_FORWARD_FILTER_PRIO_V6 {

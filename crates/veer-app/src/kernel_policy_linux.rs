@@ -30,8 +30,8 @@ use crate::kernel_runtime::KernelRuleStats;
 use crate::kernel_runtime_linux::{
     iterate_flows_v4, iterate_flows_v6, new_kernel_prepare_context, order_kernel_flow_purge_candidates, KernelIfParentMapping, KernelPrepareContext,
     LinuxKernelRuleRuntime, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4, TcRuleKeyV4, TcRuleValueV4, TcRuntimeState, KERNEL_FLOW_FLAG_FRONT_ENTRY,
-    KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_RULE_FLAG_DROP, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PREPARED_L2,
-    KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4, KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME,
+    KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_RULE_FLAG_DROP, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_LOCAL_TCP,
+    KERNEL_RULE_FLAG_PREPARED_L2, KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4, KERNEL_TC_POLICY_ACCOUNTING_MAP_NAME,
 };
 use crate::kernel_runtime_occupancy_linux::sync_kernel_occupancy_map_from_collection_exact;
 use crate::kernel_runtime_stats_linux::{
@@ -273,6 +273,7 @@ impl PreparedEgressTarget {
             status: if self.up() { EGRESS_TARGET_STATUS_RUNNING } else { EGRESS_TARGET_STATUS_DOWN }.to_string(),
             error: self.error.clone(),
             ipv6: self.ipv6.as_ref().map(PreparedEgressRouteV6::status),
+            tcp_listener: None,
         }
     }
 }
@@ -416,6 +417,8 @@ fn prepare_kernel_egress_target_v4(ctx: &mut KernelPrepareContext, target: &Egre
         }
     }
     let rule_id = target.rule_id();
+    // Not in the revision: the listener takes over new connections only.
+    let listener_flag = if target.tcp_listener_port != 0 { KERNEL_RULE_FLAG_LOCAL_TCP } else { 0 };
     // The contract of the target alone: no inbound key, so every Egress NAT
     // selector that picks the target shares its flows' revision.
     let revision = match kernel_rule_flow_revision_v4(&TcRuleKeyV4::default(), 0, 0, flags, out_index as u32, nat_addr) {
@@ -424,7 +427,8 @@ fn prepare_kernel_egress_target_v4(ctx: &mut KernelPrepareContext, target: &Egre
     };
     let value = TcRuleValueV4 {
         rule_id,
-        flags,
+        flags: flags | listener_flag,
+        backend_port: target.tcp_listener_port,
         out_if_index: out_index as u32,
         nat_addr,
         egress_src_mac,
@@ -835,6 +839,7 @@ impl TcRuntimeState {
     pub fn finish_egress_targets_locked(&mut self) -> bool {
         let Some(coll) = self.coll.clone() else { return false };
         let awaiting = self.sync_egress_routes_v6_locked();
+        self.sync_local_listeners_locked(&coll);
         let map = coll.maps.get(KERNEL_TC_EGRESS_TARGETS_MAP_NAME_V4);
         if let Err(err) = sync_kernel_egress_targets_map(map, &self.egress_target_prepared) {
             log::printf!("kernel dataplane reconcile: sync egress targets failed: {err:#}");
@@ -886,7 +891,8 @@ impl TcRuntimeState {
             }
             self.invalidate_runtime_map_count_cache_locked();
         }
-        result.map(|()| FlowEvictResult { flows: deleted })
+        result?;
+        Ok(FlowEvictResult { flows: deleted + self.local_listeners.evict(filter)? })
     }
 }
 
@@ -923,6 +929,7 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
 
     fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
         let st = self.state.lock();
+        let connections = st.local_listeners.connections().count_by_rule_id();
         let prepared: BTreeMap<u32, &PreparedEgressTarget> = st.egress_target_prepared.iter().map(|item| (item.target.egress_id, item)).collect();
         st.egress_targets
             .iter()
@@ -932,6 +939,7 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
                     if let (Some(error), Some(_)) = (st.egress_target_nptv6_errors.get(&target.egress_id), status.ipv6.as_ref()) {
                         status.ipv6 = Some(EgressTargetIpv6Status::down(error.clone()));
                     }
+                    status.tcp_listener = st.local_listeners.status(item, connections.get(&target.rule_id()).copied().unwrap_or(0));
                     status
                 }
                 _ => EgressTargetStatus { target: target.clone(), status: EGRESS_TARGET_STATUS_PENDING.to_string(), ..Default::default() },

@@ -747,13 +747,13 @@ mod tests {
     const TC_BRIDGE_KFUNC_READS: usize = 170;
     /// Reads of the terminal table's pacing setting: one in each place its
     /// limiter is inlined (terminal_admit).
-    const TC_TERMINAL_PACING_READS: usize = 37;
+    const TC_TERMINAL_PACING_READS: usize = 39;
 
     #[test]
     fn tc_object_folds_and_switches_like_go() {
         let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
         let spec = CollectionSpec::from_bytes(&data).unwrap();
-        assert_eq!(counts(&spec), (38, 71));
+        assert_eq!(counts(&spec), (40, 72));
         let rodata = &spec.maps[".rodata"];
         assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
@@ -782,15 +782,18 @@ mod tests {
             // and the three forward dispatchers, adds 11 reads and 4 clock
             // calls, and the time of the next hops they confirm
             // (TC_REDIRECT_CONFIRM) 20 calls: 279. Clang 14, 18 and 21
-            // agree. The bridge path kfunc adds TC_BRIDGE_KFUNC_READS reads
-            // of its setting: 428 + those.
+            // agree. The two programs of local listeners
+            // (forward_local_listener_v4, local_listener_reply_v4) add 5
+            // reads of the traffic statistics, 3 of the terminal table and 4
+            // clock calls: 283. The bridge path kfunc adds
+            // TC_BRIDGE_KFUNC_READS reads of its setting: 436 + those.
             let settings = fold::LoadSettings { traffic_stats: stats, terminals, terminal_pacing, bridge_kfunc };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 428 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS);
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 436 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINAL_PACING_VARIABLE).unwrap(), &(terminal_pacing as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 279);
+            assert_eq!(spec.use_coarse_clock(), 283);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // any setting is left.
             for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
@@ -817,10 +820,10 @@ mod tests {
         crate::capacity::apply_terminal_capacities(&mut sized, false).unwrap();
         assert_eq!(sizes(&sized), [1, 1, 1]);
         // Each setting folds on its own: the terminal table's reads are its
-        // 61, and folding the traffic statistics leaves them in place.
+        // 64, and folding the traffic statistics leaves them in place.
         let mut only_terminals = spec.clone();
-        assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 367);
-        assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 61);
+        assert_eq!(only_terminals.fold_variable(fold::TRAFFIC_STATS_VARIABLE, 0).unwrap(), 372);
+        assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 64);
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
         assert_eq!(only_terminals.fold_variable(fold::BRIDGE_KFUNC_VARIABLE, 1).unwrap(), TC_BRIDGE_KFUNC_READS);
         assert_eq!(only_terminals.fold_variable(fold::TERMINAL_PACING_VARIABLE, 1).unwrap(), TC_TERMINAL_PACING_READS);
