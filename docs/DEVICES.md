@@ -152,6 +152,27 @@ When a policy changes, `tat_ns` is set to zero and the limiter starts from idle.
 
 The XDP engine has its own connection table and programs, without the device table. While `device_table` is on, egress NAT items are not given to the XDP engine and fall back to TC, with the reason stated. The XDP engine is not enabled by default anyway.
 
+### 3.6 Pacing
+
+A limit that drops sends what it lets through at line speed, and a TCP sender over it loses whole batches. On Linux 5.18 and later the limit of a direction can pace instead: a packet that is ahead of the clock gets `tat_ns` as its departure time (`bpf_skb_set_tstamp`, a delivery time on the monotonic clock, which a redirect keeps), and fq on the interface it leaves by holds it until then (Earliest Departure Time). Only a packet more than the horizon ahead is dropped, so the device's traffic waits in a short queue at the rate of the limit instead of being dropped.
+
+A direction is paced when fq is the root qdisc of every interface it leaves by, or mq is and every queue of it has fq. A VLAN without a queue of its own (noqueue, the default) counts by the interface below it:
+
+- Download leaves by the LAN interfaces. A bridge's packets leave by its ports, so every port needs fq.
+- Upload leaves by the `out_interface` of the egress NAT items of these LAN interfaces and of the egress targets. An item without `out_interface` leaves by the route, and then upload is not paced.
+
+Other qdiscs ignore the departure time and send the packet at once, so such a direction keeps the dropping limit of section 3.4. With PPPoE through `pppoe_client` the egress NAT sends to the plugin's own interface, whose egress hook hands the frames to the physical port before any qdisc: there upload is not paced.
+
+The daemon looks again after each dataplane reconcile, when a root qdisc comes, goes or changes, and on link events (a port joins or leaves a bridge). When the paced directions change, it logs them and writes every device with a limit again, which also starts its limiter from idle.
+
+A paced limit writes the horizon as `burst_ns`: `DEVICE_PACE_HORIZON_MS` (50) milliseconds at the rate, but no less than the time of `DEVICE_PACE_HORIZON_BYTES` (16384) bytes. That is the longest the device's packets wait in fq; fq keeps departure times per flow, so other devices' flows do not wait for them. The device's own flows share its queue: while it is loaded, its other traffic waits about as long as the horizon (section 5.5).
+
+The load-time setting `forward_load_terminal_pacing` is on when the device table is on and the kernel lets TC programs call `bpf_skb_set_tstamp`; it is part of the object hash. Off, the call is never verified and the programs work as in section 2.6.
+
+`GET /api/devices` reports it as `pacing`: `available` (the setting), `upload` and `download` (the direction is paced now).
+
+To pace a direction, give its interfaces fq, for example `tc qdisc replace dev eth0 root fq`; `sysctl -w net.core.default_qdisc=fq` makes it the default of interfaces created later.
+
 ## 4. API
 
 Reads work in read-only mode, writes return 423.
@@ -179,7 +200,8 @@ Reads work in read-only mode, writes return 423.
       "first_seen": "2026-12-13T02:10:00Z",
       "last_seen": "2026-12-13T03:41:07Z"
     }
-  ]
+  ],
+  "pacing": { "available": true, "upload": true, "download": false }
 }
 ```
 
@@ -283,6 +305,31 @@ What was tried:
 - Compiling the fast path function twice (with and without the device table) and choosing by the switch: no change, because both are still in the same program and the register allocation affects both.
 
 To have exactly the baseline's instructions when it is off, the code with the device table could not be compiled into the same programs as the original code. The entry program of the flow cache contains not only the fast path but, inlined, the functions for existing connections, which also check the device table, so a whole second object without the device table would be needed, chosen by the switch when loading: about 8 MB more in the binary, and the opposite of "one object per engine, with settings folded at load time". This step was not taken.
+
+### 5.5 Acceptance of pacing
+
+The `pace` part of `scripts/qos-box/run.sh limit` (Linux 6.12): A is limited to 10 Mbit/s in both directions and runs 4 TCP flows next to B's 100 Mbit/s, first without fq (the limit drops), then with fq at the root of the bridge's two ports and of the WAN interface. A pings the server meanwhile. Then fq is taken away again, one interface at a time, and the limit drops again. All 70 checks of `run.sh limit` pass. The main numbers (download and upload):
+
+| | Dropped over the limit | Paced |
+|---|---|---|
+| A's rate (TCP payload) | 9863 and 9889 kbit/s | 9654 and 9656 kbit/s |
+| Retransmissions of A's senders in 15 seconds | 3880 and 3524 | 122 and 131 |
+| Packets of A dropped by the limit | 3920 and 3706 | 149 and 177 |
+| A's ping while loaded (median) | 0.1 and 0.1 ms | 40.8 and 43.2 ms |
+| B's rate | 100,033 kbit/s | 100,033 kbit/s |
+
+Paced, the rate is exactly the setting: 9654 kbit/s of TCP payload are 10 Mbit/s of IPv4 bytes on the wire. The limit that drops goes about 2.5% above it, because its burst lets bytes through at line speed after each pause of the sender. At 1 Mbit/s the paced download got 968 kbit/s.
+
+The price is the device's own queue: its TCP flows fill fq up to the horizon, so its other traffic waits there too, about 40 ms with a horizon of 50 ms. Other devices do not wait (fq keeps departure times per flow). Before 50 ms was chosen, 20 ms was tried, on the rig's path and with 20 ms more round trip (download, 15 seconds):
+
+| Horizon | Round trip | A's ping while loaded (median) | Retransmissions, paced against dropped |
+|---|---|---|---|
+| 50 ms | 0.1 ms | 39.8 ms | 109 against 3625 |
+| 50 ms | 20 ms | 61.6 ms | 202 against 1580 |
+| 20 ms | 0.1 ms | 15.0 ms | 1067 against 3862 |
+| 20 ms | 20 ms | 33.7 ms | 392 against 1414 |
+
+The rate was the same with both, 9648 to 9654 kbit/s. A horizon of 20 ms takes 25 ms off the queue, but TCP loses 3 to 10 times as many packets as with 50 ms.
 
 ## 6. The device list (4a)
 

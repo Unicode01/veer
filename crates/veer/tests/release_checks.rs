@@ -46,7 +46,7 @@ mod linux {
             }
             // The tc object with the terminal table (device_table) and the
             // bridge path kfunc as well.
-            let settings = KernelLoadSettings { traffic_stats: enable_traffic_stats, terminals: true, bridge_kfunc: true };
+            let settings = KernelLoadSettings { traffic_stats: enable_traffic_stats, terminals: true, terminal_pacing: true, bridge_kfunc: true };
             let spec = load_embedded_kernel_collection_spec_with_settings(settings)
                 .unwrap_or_else(|err| panic!("tc-{name}-devices: load embedded object: {err:#}"));
             if let Err(err) = validate_kernel_map_abi_contracts(Some(&spec), "tc", &tc_kernel_map_abi_contracts()) {

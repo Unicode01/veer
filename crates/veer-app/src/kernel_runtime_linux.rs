@@ -846,12 +846,21 @@ pub struct TcRuntimeConf {
     /// and VLAN tag of next hops behind VLAN filtering and spanning tree
     /// bridges (kernel_tc_bridge_ports_linux.rs, docs/KERNEL.md).
     pub enable_bridge_kfunc: bool,
+    /// The terminal table is on and the kernel lets the programs give a
+    /// packet its departure time: they can pace the rate limits
+    /// (docs/DEVICES.md 3.6).
+    pub enable_terminal_pacing: bool,
 }
 
 impl TcRuntimeConf {
     /// The load-time settings of the TC object.
     pub fn load_settings(&self) -> KernelLoadSettings {
-        KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table, bridge_kfunc: self.enable_bridge_kfunc }
+        KernelLoadSettings {
+            traffic_stats: self.enable_traffic_stats,
+            terminals: self.enable_device_table,
+            terminal_pacing: self.enable_terminal_pacing,
+            bridge_kfunc: self.enable_bridge_kfunc,
+        }
     }
 
     /// The embedded object as this configuration loads it: its load-time
@@ -1043,6 +1052,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
     conf.tcx_allowed = !force_legacy_attach;
     conf.enable_flow_cache = enable_flow_cache && conf.flow_cache_disabled_by.is_empty();
     conf.enable_bridge_kfunc = kernel_bridge_kfunc_available();
+    conf.enable_terminal_pacing = conf.enable_device_table && kernel_terminal_pacing_available();
     let bridge_ports = crate::kernel_tc_bridge_ports_linux::BridgePortMirror::default();
     bridge_ports.set_bridge_kfunc(conf.enable_bridge_kfunc);
     let conf = Arc::new(conf);
@@ -1074,6 +1084,13 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
 /// the next start or hot restart.
 pub fn kernel_bridge_kfunc_available() -> bool {
     crate::kernel_module_status::optional_kernel_module_bridge_feature_status().available
+}
+
+/// Whether TC programs may set a packet's departure time
+/// (bpf_skb_set_tstamp, Linux 5.18), which pacing the terminal table's
+/// rate limits needs.
+pub fn kernel_terminal_pacing_available() -> bool {
+    veer_ebpf::features::have_skb_set_tstamp().is_ok()
 }
 
 /// Go `newKernelRuleRuntime` (kernel_runtime_linux.go): the engines of the
@@ -6570,7 +6587,7 @@ mod tests {
     fn the_device_table_setting_folds_and_sizes_its_maps() {
         let Some(_) = embedded_spec() else { return };
         for terminals in [false, true] {
-            let settings = KernelLoadSettings { traffic_stats: false, terminals, bridge_kfunc: false };
+            let settings = KernelLoadSettings { terminals, ..Default::default() };
             let spec = load_embedded_kernel_collection_spec_with_settings(settings).unwrap();
             validate_kernel_collection_spec(Some(&spec)).unwrap();
             let value = spec.variable_value(veer_ebpf::fold::TERMINALS_VARIABLE).expect("the load-time setting");

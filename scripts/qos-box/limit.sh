@@ -16,9 +16,9 @@
 # usage: limit.sh
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/: plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are
-# kept), QOS_PARTS (list counters down up info block delete restart off;
-# default all, about 4 minutes), QOS_LIMIT_SECS (15): how long each limited
-# transfer runs.
+# kept), QOS_PARTS (list counters down up info block delete restart pace
+# off; default all, about 6 minutes), QOS_LIMIT_SECS (15): how long each
+# limited transfer runs. pace needs Linux 5.18 and sch_fq.
 # Every check prints PASS or FAIL, informational lines INFO; the last line
 # is "RESULT pass=N fail=N".
 set -u
@@ -26,7 +26,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-limit}
-PARTS=${QOS_PARTS:-list counters down up info block delete restart off}
+PARTS=${QOS_PARTS:-list counters down up info block delete restart pace off}
 SECS=${QOS_LIMIT_SECS:-15}
 W=${TMPDIR:-/dev/shm}/qoslimit
 PORT=18156
@@ -445,6 +445,85 @@ if has restart; then
 	between "the limit holds after the restart (kbit/s)" "$g" 8500 10500
 	check "A keeps its index" "$(stored_index "$A_MAC")" "$idx0"
 	check "DELETE after the restart" "$(unpolicy "$A_MAC")" 200
+fi
+
+if has pace; then
+	echo "--- pace: with fq on the interfaces, traffic over a limit waits instead of being dropped (docs/DEVICES.md 3.6)"
+	pacing() { api GET /api/devices | py "'%s/%s/%s' % (d['pacing']['available'], d['pacing']['upload'], d['pacing']['download'])"; }
+	wait_pacing() { # want: waits up to 5 s for GET /api/devices to report it
+		i=0
+		until [ "$(pacing)" = "$1" ] || [ $i -ge 50 ]; do
+			i=$((i + 1))
+			sleep 0.1
+		done
+		pacing
+	}
+	# A limited run of A (4 flows) next to B's fixed rate, with A pinging the
+	# server meanwhile. Sets P_A, P_B (kbit/s), P_RTT (median, tenths of a
+	# ms), P_RTT90 (90th percentile), P_RETR (the retransmits of A's
+	# senders) and P_DROP (A's dropped packets in that direction).
+	pace_run() { # up|down name
+		pr_drop0=$(dev "$A_MAC" "${1}load_dropped")
+		ip netns exec cli ping -i 0.2 -w $((SECS - 2)) 8.8.8.8 >"$OUT/$2.ping.txt" 2>&1 &
+		pr_ping=$!
+		BG_PIDS=$pr_ping
+		limited_pair "$1" "$2"
+		wait $pr_ping
+		BG_PIDS=
+		P_A=$L_A
+		P_B=$L_B
+		pr_rtt=$(python3 - "$OUT/$2.ping.txt" <<'PY'
+import re, sys
+rtt = sorted(float(m.group(1)) for m in re.finditer(r"time=([0-9.]+) ms", open(sys.argv[1]).read()))
+print("%d %d %d" % (round(rtt[len(rtt) // 2] * 10), round(rtt[len(rtt) * 9 // 10] * 10), len(rtt)) if rtt else "x x 0")
+PY
+)
+		P_RTT=${pr_rtt%% *}
+		pr_rest=${pr_rtt#* }
+		P_RTT90=${pr_rest%% *}
+		pr_n=${pr_rest#* }
+		P_RETR=$(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/$2-a.iperf.json")
+		P_DROP=$(($(dev "$A_MAC" "${1}load_dropped") - pr_drop0))
+		echo "  $2: ping median $P_RTT, p90 $P_RTT90 (tenths of a ms, $pr_n replies); A's senders retransmitted $P_RETR, A dropped $P_DROP"
+	}
+	check "pacing is available (Linux 5.18 and later)" "$(api GET /api/devices | py "d['pacing']['available']")" True
+	check "no fq anywhere: nothing is paced" "$(pacing)" True/False/False
+	check "PUT download_kbps 10000 and upload_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000,"upload_kbps":10000}')" 200
+	pace_run down pace-drop-down
+	drop_retr=$P_RETR
+	drop_drop=$P_DROP
+	drop_b=$P_B
+	info "download, dropped over the limit: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR, drops $P_DROP"
+	pace_run up pace-drop-up
+	drop_retr_up=$P_RETR
+	drop_drop_up=$P_DROP
+	drop_b_up=$P_B
+	info "upload, dropped over the limit: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR, drops $P_DROP"
+	for qdev in lan0 lan1 wan0; do tc qdisc replace dev $qdev root fq || bad "tc qdisc replace dev $qdev root fq"; done
+	check "fq on the bridge's ports and on wan0: both directions are paced" "$(wait_pacing True/True/True)" True/True/True
+	check "the daemon logged it" "$(grep -c 'over a rate limit is paced on upload, paced on download' "$OUT/veer.log")" 1
+	pace_run down pace-down
+	between "paced: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: B is not affected (kbit/s, within 15% of $drop_b)" "$P_B" $((drop_b * 85 / 100)) $((drop_b * 115 / 100))
+	between "paced: the download's senders retransmit at most a fifth as often as when dropped ($drop_retr)" "$P_RETR" 0 $((drop_retr / 5))
+	between "paced: A's pings wait at most the horizon, 50 ms, and a little (median, x0.1 ms)" "$P_RTT" 0 600
+	info "download, paced: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR (dropped: $drop_retr), drops $P_DROP (dropped: $drop_drop)"
+	pace_run up pace-up
+	between "paced: A uploads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: B is not affected (kbit/s, within 15% of $drop_b_up)" "$P_B" $((drop_b_up * 85 / 100)) $((drop_b_up * 115 / 100))
+	between "paced: the upload's senders retransmit at most a fifth as often as when dropped ($drop_retr_up)" "$P_RETR" 0 $((drop_retr_up / 5))
+	info "upload, paced: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR (dropped: $drop_retr_up), drops $P_DROP (dropped: $drop_drop_up)"
+	policy "$A_MAC" '{"download_kbps":1000}' >/dev/null
+	g=$(transfer cli 5201 down "$SECS" "-P 4" pace-1000)
+	info "paced download limit 1000 kbit/s: A got $g kbit/s ($g per mille), retransmits $(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/pace-1000.iperf.json")"
+	tc qdisc del dev lan0 root
+	check "fq gone from one port of the bridge: downloads are dropped again" "$(wait_pacing True/True/False)" True/True/False
+	policy "$A_MAC" '{"download_kbps":10000}' >/dev/null
+	g=$(transfer cli 5201 down 8 "-P 4" pace-dropped-again)
+	between "dropped again: the limit holds (kbit/s)" "$g" 8500 10800
+	for qdev in lan1 wan0; do tc qdisc del dev $qdev root; done
+	check "fq gone: nothing is paced" "$(wait_pacing True/False/False)" True/False/False
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
 fi
 
 if has off; then

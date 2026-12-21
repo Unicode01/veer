@@ -7,7 +7,8 @@ use veer_sys::netlink::{AF_INET, AF_INET6};
 use veer_sys::nlretry;
 
 use crate::device_table::{
-    neighbour_device_mac, DeviceCounters, DeviceNeighbour, DeviceNetwork, TerminalIdKey, TerminalMaps, TerminalStateValue, TerminalStatsValue,
+    interface_paces, neighbour_device_mac, DeviceCounters, DeviceNeighbour, DeviceNetwork, PaceLink, PaceQdisc, TerminalIdKey, TerminalMaps,
+    TerminalStateValue, TerminalStatsValue,
 };
 
 const TERMINAL_MAP_NAMES: [&str; 3] = [names::TERMINAL_IDS, names::TERMINALS, names::TERMINAL_STATS];
@@ -76,7 +77,36 @@ impl TerminalMaps for CollectionTerminalMaps {
 /// Links and neighbour tables through netlink.
 pub struct NetlinkDeviceNetwork;
 
+impl NetlinkDeviceNetwork {
+    /// The links and qdiscs [`crate::device_table::interface_paces`] looks
+    /// at; None when either dump fails.
+    fn pace_view() -> Option<(Vec<PaceLink>, Vec<PaceQdisc>)> {
+        let links = nlretry::link_list().ok()?;
+        let qdiscs = nlretry::do_retry(veer_sys::netlink::qdisc_list).ok()?;
+        let links = links
+            .iter()
+            .map(|link| PaceLink {
+                name: link.attrs.name.clone(),
+                ifindex: link.attrs.index,
+                master: link.attrs.master_index,
+                bridge: matches!(link.kind, veer_sys::netlink::LinkKind::Bridge(_)),
+                lower: if matches!(link.kind, veer_sys::netlink::LinkKind::Vlan(_)) { link.attrs.parent_index } else { 0 },
+            })
+            .collect();
+        let qdiscs = qdiscs.into_iter().map(|q| PaceQdisc { ifindex: q.ifindex, handle: q.handle, parent: q.parent, kind: q.kind }).collect();
+        Some((links, qdiscs))
+    }
+}
+
 impl DeviceNetwork for NetlinkDeviceNetwork {
+    fn paces(&self, names: &[String]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        let Some((links, qdiscs)) = NetlinkDeviceNetwork::pace_view() else { return false };
+        names.iter().all(|name| interface_paces(name, &links, &qdiscs))
+    }
+
     fn link_index(&self, name: &str) -> Option<i32> {
         nlretry::link_by_name(name).ok().map(|link| link.attrs.index).filter(|index| *index > 0)
     }

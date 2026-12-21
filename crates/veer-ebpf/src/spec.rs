@@ -551,6 +551,9 @@ impl CollectionSpec {
         if self.variables.contains_key(fold::TERMINALS_VARIABLE) || settings.terminals {
             folded += self.set_load_setting(fold::TERMINALS_VARIABLE, settings.terminals)?;
         }
+        if self.variables.contains_key(fold::TERMINAL_PACING_VARIABLE) || settings.terminal_pacing {
+            folded += self.set_load_setting(fold::TERMINAL_PACING_VARIABLE, settings.terminal_pacing)?;
+        }
         if self.variables.contains_key(fold::BRIDGE_KFUNC_VARIABLE) || settings.bridge_kfunc {
             folded += self.set_load_setting(fold::BRIDGE_KFUNC_VARIABLE, settings.bridge_kfunc)?;
         }
@@ -742,6 +745,9 @@ mod tests {
     /// next hop lookup) and reads of its setting. Clang 14, 18 and 21 agree.
     const TC_BRIDGE_KFUNC_CALLS: usize = 66;
     const TC_BRIDGE_KFUNC_READS: usize = 170;
+    /// Reads of the terminal table's pacing setting: one in each place its
+    /// limiter is inlined (terminal_admit).
+    const TC_TERMINAL_PACING_READS: usize = 37;
 
     #[test]
     fn tc_object_folds_and_switches_like_go() {
@@ -753,6 +759,7 @@ mod tests {
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
         assert!(spec.variable(fold::TERMINALS_VARIABLE).unwrap().constant());
         assert!(spec.variable(fold::BRIDGE_KFUNC_VARIABLE).unwrap().constant());
+        assert!(spec.variable(fold::TERMINAL_PACING_VARIABLE).unwrap().constant());
         let kfunc_calls = |spec: &CollectionSpec| -> usize {
             spec.programs
                 .values()
@@ -760,7 +767,7 @@ mod tests {
                 .sum()
         };
         assert_eq!(kfunc_calls(&spec), TC_BRIDGE_KFUNC_CALLS);
-        for (stats, terminals, bridge_kfunc) in [(false, false, false), (true, false, true), (false, true, false), (true, true, true)] {
+        for (stats, terminals, terminal_pacing, bridge_kfunc) in [(false, false, false, false), (true, false, false, true), (false, true, true, false), (true, true, true, true)] {
             let mut spec = spec.clone();
             // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
             // 212 switched clock calls over the TC object; the shared NAT
@@ -777,15 +784,16 @@ mod tests {
             // (TC_REDIRECT_CONFIRM) 20 calls: 279. Clang 14, 18 and 21
             // agree. The bridge path kfunc adds TC_BRIDGE_KFUNC_READS reads
             // of its setting: 428 + those.
-            let settings = fold::LoadSettings { traffic_stats: stats, terminals, bridge_kfunc };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 428 + TC_BRIDGE_KFUNC_READS);
+            let settings = fold::LoadSettings { traffic_stats: stats, terminals, terminal_pacing, bridge_kfunc };
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 428 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
+            assert_eq!(spec.variable_value(fold::TERMINAL_PACING_VARIABLE).unwrap(), &(terminal_pacing as u32).to_ne_bytes());
             assert_eq!(spec.use_coarse_clock(), 279);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // any setting is left.
-            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
+            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
                 assert_no_unfolded_read(&spec, setting);
             }
             // Off, the kfunc's calls are poison helper calls: the programs
@@ -815,6 +823,14 @@ mod tests {
         assert_eq!(only_terminals.fold_variable(fold::TERMINALS_VARIABLE, 1).unwrap(), 61);
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
         assert_eq!(only_terminals.fold_variable(fold::BRIDGE_KFUNC_VARIABLE, 1).unwrap(), TC_BRIDGE_KFUNC_READS);
+        assert_eq!(only_terminals.fold_variable(fold::TERMINAL_PACING_VARIABLE, 1).unwrap(), TC_TERMINAL_PACING_READS);
+        // The helper the pacing calls: once in each of those places.
+        let set_tstamp_calls: usize = spec
+            .programs
+            .values()
+            .map(|prog| prog.instructions.iter().filter(|ins| ins.is_builtin_call() && ins.imm == fold::FN_SKB_SET_TSTAMP).count())
+            .sum();
+        assert_eq!(set_tstamp_calls, TC_TERMINAL_PACING_READS);
         // The phase 1 table's raw instruction counts (forward_ingress 2569,
         // forward_egress_pipeline 20951) depend on the clang that built the
         // object (CI's differs by a few); the folds and switches above are
@@ -834,7 +850,7 @@ mod tests {
             let mut spec = CollectionSpec::from_bytes(&data).unwrap();
             assert_eq!(counts(&spec), (8, 38));
             assert!(spec.variable(fold::TERMINALS_VARIABLE).is_none(), "the xdp object has no terminal table");
-            let err = spec.clone().set_kernel_load_settings(fold::LoadSettings { traffic_stats: true, terminals: true, bridge_kfunc: false }).unwrap_err();
+            let err = spec.clone().set_kernel_load_settings(fold::LoadSettings { traffic_stats: true, terminals: true, ..Default::default() }).unwrap_err();
             assert_eq!(err.to_string(), "eBPF object has no forward_load_terminals setting");
             assert_eq!(spec.set_kernel_load_settings(fold::LoadSettings::traffic_stats(true)).unwrap(), 24);
             // The XDP runtime never switches the clock (its object has 10

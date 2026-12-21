@@ -191,7 +191,7 @@ mod linux {
     fn print_features() {
         let f = features::features();
         println!(
-            "FEATURES kernel={} btf_func={} func_global={} datasec={} float={} decl_tag={} type_tag={} enum64={} mmapable={} ktime_coarse={}",
+            "FEATURES kernel={} btf_func={} func_global={} datasec={} float={} decl_tag={} type_tag={} enum64={} mmapable={} ktime_coarse={} skb_set_tstamp={}",
             kernel_release(),
             f.btf_func,
             f.btf_func_global,
@@ -201,7 +201,8 @@ mod linux {
             f.btf_type_tag,
             f.btf_enum64,
             f.mmapable_maps,
-            f.ktime_get_coarse_ns
+            f.ktime_get_coarse_ns,
+            features::have_skb_set_tstamp().is_ok()
         );
     }
 
@@ -282,10 +283,11 @@ mod linux {
         // The terminal table is one of the loader's own settings, which
         // also sizes its maps.
         let terminals = settings.iter().any(|(name, value)| name == fold::TERMINALS_VARIABLE && *value != 0);
+        let terminal_pacing = settings.iter().any(|(name, value)| name == fold::TERMINAL_PACING_VARIABLE && *value != 0);
         // So is the bridge path kfunc, whose call the loader poisons while
         // it is off.
         let bridge_kfunc = settings.iter().any(|(name, value)| name == fold::BRIDGE_KFUNC_VARIABLE && *value != 0);
-        settings.retain(|(name, _)| name != fold::TERMINALS_VARIABLE && name != fold::BRIDGE_KFUNC_VARIABLE);
+        settings.retain(|(name, _)| name != fold::TERMINALS_VARIABLE && name != fold::TERMINAL_PACING_VARIABLE && name != fold::BRIDGE_KFUNC_VARIABLE);
         let mut ok = true;
         if let Some(path) = args.one("tc") {
             let bytes = read(path)?;
@@ -293,7 +295,7 @@ mod linux {
                 let case = format!("tc-s{}{suffix}", stats as u8);
                 ok &= run_case(&case, || {
                     let started = Instant::now();
-                    let load_settings = LoadSettings { traffic_stats: stats, terminals, bridge_kfunc };
+                    let load_settings = LoadSettings { traffic_stats: stats, terminals, terminal_pacing, bridge_kfunc };
                     let (mut spec, folded, switched) = prepare(&bytes, Some(load_settings), true, Some(capacities))?;
                     let folded = folded + apply_settings(&mut spec, &settings)?;
                     let coll = Collection::new_with_options(&spec, &stats_opts())?;

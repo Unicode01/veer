@@ -63,13 +63,18 @@ impl TerminalMaps for FakeMaps {
     }
 }
 
-/// One LAN interface `br-lan` (ifindex 7) with the given neighbours.
+/// One LAN interface `br-lan` (ifindex 7) with the given neighbours, and
+/// the interfaces that pace.
 #[derive(Default)]
 struct FakeNetwork {
     neighbours: Vec<DeviceNeighbour>,
+    fq: Vec<&'static str>,
 }
 
 impl DeviceNetwork for FakeNetwork {
+    fn paces(&self, names: &[String]) -> bool {
+        !names.is_empty() && names.iter().all(|name| self.fq.contains(&name.as_str()))
+    }
     fn link_index(&self, name: &str) -> Option<i32> {
         (name == "br-lan").then_some(7)
     }
@@ -107,13 +112,143 @@ fn limit_maths() {
     // 1 Mbit/s: 64 KiB takes 524.288 ms, more than 400 ms.
     assert_eq!(limit_burst_ns(1_000), 524_288_000);
     assert_eq!(limit_burst_ns(1), 524_288_000_000);
-    let state = DevicePolicy { upload_kbps: 0, download_kbps: 10_000, blocked: true }.state();
+    let state = DevicePolicy { upload_kbps: 0, download_kbps: 10_000, blocked: true }.state(&DevicePacing::default());
     assert_eq!(state.flags, TERMINAL_FLAG_BLOCKED);
     assert_eq!(state.limit[TERMINAL_UP], TerminalLimit::default());
     assert_eq!(state.limit[TERMINAL_DOWN], TerminalLimit { cost_q16: 52_428_800, burst_ns: 400_000_000, tat_ns: 0 });
+    // Paced: 50 ms at 10 Mbit/s (more than 16 KiB, 13.1 ms), 16 KiB at
+    // 1 Mbit/s (131.072 ms).
+    assert_eq!(pace_horizon_ns(0), 0);
+    assert_eq!(pace_horizon_ns(10_000), 50_000_000);
+    assert_eq!(pace_horizon_ns(1_000), 131_072_000);
     assert_eq!(std::mem::size_of::<TerminalIdKey>(), 8);
     assert_eq!(std::mem::size_of::<TerminalStateValue>(), 56);
     assert_eq!(std::mem::size_of::<TerminalStatsValue>(), 48);
+}
+
+#[test]
+fn paced_directions_flag_their_limits_and_wait_instead_of_bursting() {
+    let both = DevicePacing { available: true, fq: [true, true] };
+    let policy = DevicePolicy { upload_kbps: 10_000, download_kbps: 1_000, blocked: false };
+    let state = policy.state(&both);
+    assert_eq!(state.flags, TERMINAL_FLAG_PACE_UP | TERMINAL_FLAG_PACE_UP << TERMINAL_DOWN);
+    assert_eq!(TERMINAL_FLAG_PACE_UP << TERMINAL_DOWN, 0x4);
+    assert_eq!(state.limit[TERMINAL_UP], TerminalLimit { cost_q16: 52_428_800, burst_ns: 50_000_000, tat_ns: 0 });
+    assert_eq!(state.limit[TERMINAL_DOWN].burst_ns, 131_072_000);
+    // Only the paced direction, only with a limit, only when available.
+    let down = DevicePacing { available: true, fq: [false, true] };
+    let state = DevicePolicy { upload_kbps: 10_000, download_kbps: 10_000, blocked: true }.state(&down);
+    assert_eq!(state.flags, TERMINAL_FLAG_BLOCKED | TERMINAL_FLAG_PACE_UP << TERMINAL_DOWN);
+    assert_eq!((state.limit[TERMINAL_UP].burst_ns, state.limit[TERMINAL_DOWN].burst_ns), (400_000_000, 50_000_000));
+    assert_eq!(DevicePolicy { download_kbps: 10_000, ..Default::default() }.state(&DevicePacing { available: true, fq: [true, false] }).flags, 0);
+    assert_eq!(policy.state(&DevicePacing { available: false, fq: [true, true] }), policy.state(&DevicePacing::default()));
+    assert_eq!(both.to_json(), serde_json::json!({"available": true, "upload": true, "download": true}));
+    assert_eq!(DevicePacing { available: false, fq: [true, true] }.to_json(), serde_json::json!({"available": false, "upload": false, "download": false}));
+}
+
+#[test]
+fn fq_at_the_root_or_on_every_queue_of_mq_paces() {
+    let link = |name: &str, ifindex: i32, master: i32, bridge: bool| PaceLink { name: name.into(), ifindex, master, bridge, lower: 0 };
+    let vlan = |name: &str, ifindex: i32, lower: i32| PaceLink { name: name.into(), ifindex, lower, ..Default::default() };
+    let qdisc = |ifindex: i32, handle: u32, parent: u32, kind: &str| PaceQdisc { ifindex, handle, parent, kind: kind.into() };
+    let links = [
+        link("wan0", 2, 0, false),
+        link("eth1", 3, 0, false),
+        link("eth2", 4, 0, false),
+        link("br-lan", 10, 0, true),
+        link("lan0", 11, 10, false),
+        link("lan1", 12, 10, false),
+        link("br-empty", 20, 0, true),
+        link("br-mixed", 30, 0, true),
+        link("lan2", 31, 30, false),
+        link("lan3", 32, 30, false),
+        vlan("wan0.100", 40, 2),
+        vlan("wan0.100.7", 41, 40),
+        vlan("eth2.5", 42, 4),
+        vlan("wan0.200", 43, 2),
+        vlan("gone0.9", 44, 99),
+    ];
+    let root = 0xffff_ffff;
+    let qdiscs = [
+        qdisc(2, 0x8001_0000, root, "fq"),
+        qdisc(2, 0xffff_0000, 0xffff_fff1, "clsact"),
+        // mq: every queue has fq.
+        qdisc(3, 0x8002_0000, root, "mq"),
+        qdisc(3, 0x8003_0000, 0x8002_0001, "fq"),
+        qdisc(3, 0x8004_0000, 0x8002_0002, "fq"),
+        qdisc(3, 0xffff_0000, 0xffff_fff1, "clsact"),
+        // mq: one queue has fq_codel.
+        qdisc(4, 0x8005_0000, root, "mq"),
+        qdisc(4, 0x8006_0000, 0x8005_0001, "fq"),
+        qdisc(4, 0x8007_0000, 0x8005_0002, "fq_codel"),
+        qdisc(10, 0, root, "noqueue"),
+        qdisc(11, 0x10_0000, root, "fq"),
+        qdisc(12, 0x11_0000, root, "fq"),
+        qdisc(31, 0x12_0000, root, "fq"),
+        qdisc(32, 0x13_0000, root, "fq_codel"),
+        qdisc(40, 0, root, "noqueue"),
+        qdisc(43, 0x14_0000, root, "pfifo_fast"),
+    ];
+    let paces = |name: &str| interface_paces(name, &links, &qdiscs);
+    assert!(paces("wan0"));
+    assert!(paces("eth1"), "mq with fq on every queue");
+    assert!(!paces("eth2"), "mq with one queue without fq");
+    assert!(paces("br-lan"), "a bridge whose ports all have fq");
+    assert!(!paces("br-empty"), "a bridge without ports");
+    assert!(!paces("br-mixed"), "a bridge with a port without fq");
+    assert!(!paces("lan3"));
+    assert!(!paces("gone0"));
+    assert!(!paces(""), "an egress NAT without an interface leaves by the route");
+    assert!(paces("wan0.100"), "a VLAN (noqueue) on a link with fq");
+    assert!(paces("wan0.100.7"), "a VLAN on that VLAN (no root listed)");
+    assert!(!paces("eth2.5"), "a VLAN on a link without fq on every queue");
+    assert!(!paces("wan0.200"), "a VLAN with a queue of its own that is not fq");
+    assert!(!paces("gone0.9"), "a VLAN whose link is gone");
+    // An mq without queues listed does not pace.
+    assert!(!interface_paces("eth1", &links, &qdiscs[2..3]));
+}
+
+#[test]
+fn a_pacing_change_rewrites_the_devices_with_a_limit() {
+    let (table, maps) = table(8, 2);
+    let net = FakeNetwork { fq: vec!["wan0"], ..Default::default() };
+    table.put_policy(&net, "02:00:00:00:00:01", DevicePolicy { upload_kbps: 10_000, download_kbps: 10_000, blocked: false }, 2).unwrap();
+    table.put_policy(&net, "02:00:00:00:00:02", DevicePolicy { blocked: true, ..Default::default() }, 2).unwrap();
+    table.note_neighbour(7, mac(3), 2);
+    maps.ops();
+    let names = || [vec!["wan0".to_string()], vec!["br-lan".to_string()]];
+    // Not available: nothing paces, nothing is written.
+    table.set_pacing_interfaces(false, names(), &net);
+    assert_eq!(table.pacing(), DevicePacing { available: false, fq: [false, false] });
+    assert_eq!(maps.ops(), vec![]);
+    // Upload leaves by wan0, which has fq: the limited device's state is
+    // written again with the upload flag and the horizon.
+    table.set_pacing_interfaces(true, names(), &net);
+    assert_eq!(table.pacing(), DevicePacing { available: true, fq: [true, false] });
+    assert_eq!(maps.ops(), vec![Op::State(1, TERMINAL_FLAG_PACE_UP, 52_428_800)]);
+    assert_eq!(maps.state(1).limit[TERMINAL_UP].burst_ns, 50_000_000);
+    assert_eq!(maps.state(1).limit[TERMINAL_DOWN].burst_ns, 400_000_000);
+    // The same again writes nothing; a new device gets the flag at once.
+    table.set_pacing_interfaces(true, names(), &net);
+    assert_eq!(maps.ops(), vec![]);
+    table.put_policy(&net, "02:00:00:00:00:04", DevicePolicy { upload_kbps: 1_000, ..Default::default() }, 3).unwrap();
+    assert!(maps.ops().contains(&Op::State(4, TERMINAL_FLAG_PACE_UP, 0)));
+    // br-lan gets fq on its ports: a refresh paces downloads too.
+    let net = FakeNetwork { fq: vec!["wan0", "br-lan"], ..Default::default() };
+    table.refresh_pacing(&net);
+    assert_eq!(table.pacing().fq, [true, true]);
+    let down = TERMINAL_FLAG_PACE_UP << TERMINAL_DOWN;
+    assert_eq!(maps.ops(), vec![Op::State(1, TERMINAL_FLAG_PACE_UP | down, 52_428_800), Op::State(4, TERMINAL_FLAG_PACE_UP, 0)]);
+    // A blocked device without a limit keeps its state; fq gone from wan0.
+    table.refresh_pacing(&FakeNetwork { fq: vec!["br-lan"], ..Default::default() });
+    assert_eq!(maps.ops(), vec![Op::State(1, down, 52_428_800), Op::State(4, 0, 0)]);
+    assert_eq!(maps.state(2).flags, TERMINAL_FLAG_BLOCKED);
+    let list = table.list(&net, 4).unwrap();
+    assert_eq!(list.to_json()["pacing"], serde_json::json!({"available": true, "upload": false, "download": true}));
+    // A table that is off neither paces nor writes.
+    let off = DeviceTable::with_capacity(false, None, 8, 2);
+    off.set_pacing_interfaces(true, names(), &net);
+    assert_eq!(off.pacing(), DevicePacing::default());
 }
 
 #[test]
@@ -250,7 +385,7 @@ fn a_policy_write_says_when_it_blocked_a_device() {
 #[test]
 fn policies_resolve_ips_write_state_and_reset_the_limit() {
     let (table, maps) = table(8, 1);
-    let net = FakeNetwork { neighbours: vec![DeviceNeighbour { mac: mac(9), ip: Some("192.168.1.50".parse().unwrap()) }] };
+    let net = FakeNetwork { neighbours: vec![DeviceNeighbour { mac: mac(9), ip: Some("192.168.1.50".parse().unwrap()) }], ..Default::default() };
     let view = table.put_policy(&net, "192.168.1.50", DevicePolicy { download_kbps: 10_000, ..Default::default() }, 5).unwrap();
     assert_eq!(view.mac, mac(9));
     assert_eq!((view.interface.as_str(), view.addresses.clone()), ("br-lan", vec!["192.168.1.50".to_string()]));

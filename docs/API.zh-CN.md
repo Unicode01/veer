@@ -2137,7 +2137,8 @@ perf report
       "removable": false
     }
   ],
-  "cleanup": { "auto_cleanup_days": 30, "removable": 12 }
+  "cleanup": { "auto_cleanup_days": 30, "removable": 12 },
+  "pacing": { "available": true, "upload": true, "download": false }
 }
 ```
 
@@ -2155,6 +2156,7 @@ perf report
 - 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
 - `sampled_at_ms` 是读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。算速率时用两次列表的计数差除以两次 `sampled_at_ms` 的差，不要用客户端收到响应的时间。
 - `removable` 表示这台终端的记录能不能删（11.4）：有记录、离线、没有限速和断流、没有固定 IP。列表顶层的 `cleanup` 是 `{"auto_cleanup_days": 30, "removable": 12}`：自动清理的天数设置和现在能删的终端数。
+- `pacing`（只在终端表开启时有）：`available` 表示数据面能不能让限速排队（Linux 5.18 及以上），`upload` 和 `download` 表示这个方向现在是否排队：超过限速的包在它出去的网卡的 fq 里等，而不是被丢掉。一个方向出去的网卡全都是 fq 时才排队（[DEVICES.zh-CN.md](DEVICES.zh-CN.md) 第 3.6 节）。
 - 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
 
 ### 11.2 设置终端策略

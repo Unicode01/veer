@@ -328,7 +328,7 @@ pub fn collect_inventory(sources: &InventorySources<'_>, host: &dyn InventoryHos
             view
         })
         .collect();
-    Ok(DeviceList { enabled: list.enabled, devices, sampled_at_ms: list.sampled_at_ms, ..Default::default() })
+    Ok(DeviceList { enabled: list.enabled, devices, sampled_at_ms: list.sampled_at_ms, pacing: list.pacing, ..Default::default() })
 }
 
 /// The process's inventory state: the egress NAT parents the last

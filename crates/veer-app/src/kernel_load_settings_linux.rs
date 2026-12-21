@@ -45,19 +45,23 @@ mod tests {
     fn load_settings_tag_names_the_settings() {
         assert_eq!(
             kernel_load_settings_tag(KernelLoadSettings::traffic_stats(false)),
-            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_bridge_kfunc=0"
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
         );
         assert_eq!(
             kernel_load_settings_tag(KernelLoadSettings::traffic_stats(true)),
-            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_bridge_kfunc=0"
+            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
         );
         assert_eq!(
-            kernel_load_settings_tag(KernelLoadSettings { traffic_stats: false, terminals: true, bridge_kfunc: false }),
-            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_bridge_kfunc=0"
+            kernel_load_settings_tag(KernelLoadSettings { terminals: true, ..Default::default() }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
         );
         assert_eq!(
-            kernel_load_settings_tag(KernelLoadSettings { traffic_stats: false, terminals: false, bridge_kfunc: true }),
-            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_bridge_kfunc=1"
+            kernel_load_settings_tag(KernelLoadSettings { terminals: true, terminal_pacing: true, ..Default::default() }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=1,forward_load_bridge_kfunc=0"
+        );
+        assert_eq!(
+            kernel_load_settings_tag(KernelLoadSettings { bridge_kfunc: true, ..Default::default() }),
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=1"
         );
     }
 
@@ -72,10 +76,12 @@ mod tests {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return;
         }
-        for (traffic_stats, terminals, bridge_kfunc) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
-            let settings = KernelLoadSettings { traffic_stats, terminals, bridge_kfunc };
+        for (traffic_stats, terminals, terminal_pacing, bridge_kfunc) in
+            [(false, false, false, false), (true, false, false, false), (false, true, false, false), (false, true, true, false), (true, true, true, true)]
+        {
+            let settings = KernelLoadSettings { traffic_stats, terminals, terminal_pacing, bridge_kfunc };
             let mut spec = CollectionSpec::from_bytes(object).unwrap();
-            for name in [KERNEL_LOAD_TRAFFIC_STATS_VARIABLE, KERNEL_LOAD_TERMINALS_VARIABLE, veer_ebpf::fold::BRIDGE_KFUNC_VARIABLE] {
+            for name in [KERNEL_LOAD_TRAFFIC_STATS_VARIABLE, KERNEL_LOAD_TERMINALS_VARIABLE, veer_ebpf::fold::TERMINAL_PACING_VARIABLE, veer_ebpf::fold::BRIDGE_KFUNC_VARIABLE] {
                 assert!(spec.variable(name).expect("the setting").constant(), "{name} is not read-only");
             }
             let folded = spec.set_kernel_load_settings(settings).unwrap();
@@ -83,6 +89,7 @@ mod tests {
             assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 0, "a second fold found reads left");
             assert_eq!(spec.variable_value(KERNEL_LOAD_TRAFFIC_STATS_VARIABLE).unwrap(), &(traffic_stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(KERNEL_LOAD_TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
+            assert_eq!(spec.variable_value(veer_ebpf::fold::TERMINAL_PACING_VARIABLE).unwrap(), &(terminal_pacing as u32).to_ne_bytes());
         }
     }
 

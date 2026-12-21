@@ -361,9 +361,10 @@ impl ProcessManager {
                         ended!("qdisc");
                     }
                     Some(update) => {
-                        // Only a root qdisc or a filter on a qdisc can
-                        // matter; the check reads no kernel state.
-                        if update.is_root() || update.is_filter() {
+                        // Only a root qdisc, a filter on a qdisc or fq (the
+                        // queues of mq) can matter; the check reads no
+                        // kernel state.
+                        if update.is_root() || update.is_filter() || update.qdisc.kind == "fq" {
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || pm.handle_kernel_netlink_qdisc_event(update)).await;
                         }
@@ -386,6 +387,9 @@ impl ProcessManager {
             let bridge_or_vlan = matches!(update.link.kind, netlink::LinkKind::Bridge(_) | netlink::LinkKind::Vlan(_));
             runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, bridge_or_vlan);
         }
+        // A port that joined or left a LAN bridge, or an interface that came
+        // or went, can change which rate limits are paced.
+        self.refresh_device_pacing();
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;
         }
@@ -395,15 +399,20 @@ impl ProcessManager {
 
     /// A qdisc event, not in Go: the bridge port mirror makes a whole pass
     /// when a root qdisc came or went on a bridge it knows (3.5 of
-    /// docs/plugins/qos/DESIGN.md), and the LAN sender marks follow the
-    /// shapers that read them (5.2 there). It blocks for that, never for a
+    /// docs/plugins/qos/DESIGN.md), the LAN sender marks follow the shapers
+    /// that read them (5.2 there), and the device table's rate limits
+    /// follow fq (3.6 of docs/DEVICES.md). It blocks for that, never for a
     /// reconcile.
     fn handle_kernel_netlink_qdisc_event(&self, update: QdiscUpdate) {
-        if let Some(runtime) = self.kernel_runtime.as_deref() {
+        if let Some(runtime) = self.kernel_runtime.as_deref().filter(|_| update.is_root() || update.is_filter()) {
             if update.is_root() {
                 runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
             }
             runtime.note_shaper_classifiers();
+        }
+        // fq coming or going decides which rate limits are paced.
+        if update.is_root() || update.qdisc.kind == "fq" {
+            self.refresh_device_pacing();
         }
     }
 

@@ -431,6 +431,12 @@ volatile const __u32 forward_load_traffic_stats = 0;
 volatile const __u32 forward_load_terminals = 0;
 #define FORWARD_TERMINALS_ON (forward_load_terminals != 0)
 /*
+ * Pacing of the terminal table's rate limits (Linux 5.18, bpf_skb_set_tstamp;
+ * only with the table on): see struct terminal_limit.
+ */
+volatile const __u32 forward_load_terminal_pacing = 0;
+#define FORWARD_TERMINAL_PACING_ON (forward_load_terminal_pacing != 0)
+/*
  * The bridge path kfunc of the optional kernel module (tc_bridge_links). Off,
  * the loader also turns its call into the poison helper call, so the
  * programs hold no reference to the module.
@@ -1136,6 +1142,18 @@ struct bpf_map_def SEC("maps") terminal_ids = {
 #define FORWARD_TERMINAL_UP 0
 #define FORWARD_TERMINAL_DOWN 1
 #define FORWARD_TERMINAL_FLAG_BLOCKED 0x1U
+/* FORWARD_TERMINAL_FLAG_PACE_UP << direction: the direction is paced. */
+#define FORWARD_TERMINAL_FLAG_PACE_UP 0x2U
+#define FORWARD_TERMINAL_FLAG_PACE_DOWN 0x4U
+
+/*
+ * bpf_skb_set_tstamp (Linux 5.18) by number, as UAPI headers older than the
+ * kernel lack it, and its BPF_SKB_TSTAMP_DELIVERY_MONO (since 6.11 named
+ * BPF_SKB_CLOCK_MONOTONIC): a delivery time on the monotonic clock, which a
+ * redirect keeps.
+ */
+static long (*const forward_skb_set_tstamp)(struct __sk_buff *skb, __u64 tstamp, __u32 tstamp_type) = (void *)192;
+#define FORWARD_SKB_TSTAMP_DELIVERY_MONO 1
 
 /*
  * A rate limit without a lock: tat_ns is when the bytes let through so far
@@ -1144,6 +1162,11 @@ struct bpf_map_def SEC("maps") terminal_ids = {
  * more than burst_ns ahead of the clock, and then moves it by its own cost.
  * Two CPUs that pass a packet at once both add theirs (an atomic add); the
  * store that restarts an idle limit may lose one packet's cost to a race.
+ * In a paced direction (FORWARD_TERMINAL_PACING_ON and the direction's flag,
+ * which user space sets when fq is the root qdisc of the interfaces the
+ * direction leaves by) a packet that passes ahead of the clock gets tat_ns
+ * as its delivery time: fq holds it until it is paid for (Earliest Departure
+ * Time), and burst_ns is how long it may wait there.
  */
 struct terminal_limit {
 	__u64 cost_q16;
@@ -5761,12 +5784,15 @@ static __always_inline int terminal_admit(struct __sk_buff *skb, const struct pa
 		now = bpf_ktime_get_ns();
 		cost = (cost * bytes) >> 16;
 		tat = limit->tat_ns;
-		if (tat <= now)
+		if (tat <= now) {
 			limit->tat_ns = now + cost;
-		else if (tat - now > limit->burst_ns)
+		} else if (tat - now > limit->burst_ns) {
 			goto drop;
-		else
+		} else {
 			__sync_fetch_and_add(&limit->tat_ns, cost);
+			if (FORWARD_TERMINAL_PACING_ON && (state->flags & (FORWARD_TERMINAL_FLAG_PACE_UP << direction)) != 0)
+				forward_skb_set_tstamp(skb, tat, FORWARD_SKB_TSTAMP_DELIVERY_MONO);
+		}
 	}
 	stats->bytes[direction] += bytes;
 	stats->packets[direction] += segs;

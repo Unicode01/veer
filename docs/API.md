@@ -2137,7 +2137,8 @@ The device table records the devices on the LAN by MAC address, and counts, limi
       "removable": false
     }
   ],
-  "cleanup": { "auto_cleanup_days": 30, "removable": 12 }
+  "cleanup": { "auto_cleanup_days": 30, "removable": 12 },
+  "pacing": { "available": true, "upload": true, "download": false }
 }
 ```
 
@@ -2155,6 +2156,7 @@ The device table records the devices on the LAN by MAC address, and counts, limi
 - With the device table off, `enabled` is `false` and `devices` still lists all devices after merging: those stored in the database have the counters and policy saved last, and the others have counters of 0. Earlier versions listed only the devices stored in the database here.
 - `sampled_at_ms` is the time these counters were read, in Unix milliseconds (0 when the device table is off). To compute a rate, divide the difference of the counters of two lists by the difference of their `sampled_at_ms`; do not use the time the client received the response.
 - `removable` says whether the record of this device can be deleted (11.4): it has a record, is offline, and has no speed limit, block or fixed IP. `cleanup` at the top level of the list is `{"auto_cleanup_days": 30, "removable": 12}`: the number of days set for the automatic cleanup and the number of devices that can be deleted now.
+- `pacing` (only with the device table on): `available` says whether the dataplane can pace the speed limits (Linux 5.18 or later), `upload` and `download` whether that direction is paced now: a packet over the limit then waits in fq on the interface it leaves by instead of being dropped. A direction is paced when every interface it leaves by has fq (section 3.6 of [DEVICES.md](DEVICES.md)).
 - With `connections=1` (or `true`), every device in the device table has `connections`: the active connections that belong to it in the IPv4 flow table of the TC engine, counted like the current connections of egress NAT (a TCP connection, a UDP 5-tuple and an ICMP echo identifier each count 1). Devices that are not in the device table do not have the field. `connections_sampled_at_ms` is when these connections were counted: the result is reused for 5 seconds, and requests that come at the same time share one scan. Both fields are left out when the device table is off or the dataplane has no TC engine. Without this parameter the flow table is not scanned. Connections of the XDP engine are not counted.
 
 ### 11.2 Set the policy of a device

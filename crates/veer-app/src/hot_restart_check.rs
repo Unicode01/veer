@@ -138,8 +138,8 @@ mod linux {
     }
 
     /// Every load-time setting the next daemon loads the TC object with
-    /// (traffic statistics, the terminal table, the bridge path kfunc), and
-    /// whether the config exists.
+    /// (traffic statistics, the terminal table and its pacing, the bridge
+    /// path kfunc), and whether the config exists.
     pub fn hot_restart_check_settings(path: &str) -> Result<(KernelLoadSettings, bool)> {
         let data = match std::fs::read(path) {
             Ok(data) => data,
@@ -151,6 +151,7 @@ mod linux {
         let settings = KernelLoadSettings {
             traffic_stats: cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC),
             terminals: cfg.device_table,
+            terminal_pacing: cfg.device_table && crate::kernel_runtime_linux::kernel_terminal_pacing_available(),
             // The module the running daemon loaded stays for the next one.
             bridge_kfunc: crate::kernel_runtime_linux::kernel_bridge_kfunc_available(),
         };

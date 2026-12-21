@@ -405,6 +405,19 @@ impl ProcessManager {
                 .collect();
             names.into_iter().collect()
         };
+        // Where their uploads leave: the interfaces those entries and the
+        // egress targets send to. An entry without one leaves by the route,
+        // which no single interface stands for: its name stays empty and
+        // no interface of that name paces.
+        let device_wan: Vec<String> = {
+            let names: std::collections::BTreeSet<String> = egress_nats
+                .iter()
+                .filter(|item| kernel_applied_egress_nats.contains_key(&item.id))
+                .map(|item| crate::config::go_trim_space(&item.out_interface).to_string())
+                .chain(egress_targets.iter().map(|target| crate::config::go_trim_space(&target.out_interface).to_string()))
+                .collect();
+            names.into_iter().collect()
+        };
         {
             let mut st = self.state.lock();
             if generation != st.reconcile.desired_generation || st.shutting_down {
@@ -447,7 +460,7 @@ impl ProcessManager {
         }
 
         self.device_inventory.set_egress_lan(&device_lan);
-        self.sync_device_table(&device_lan);
+        self.sync_device_table(&device_lan, &device_wan);
 
         let (enabled_rules, enabled_ranges, mut rule_assignments, mut range_assignments) =
             build_userspace_assignments(&rules, &ranges, &rule_plans, &range_plans, cfg.max_workers);

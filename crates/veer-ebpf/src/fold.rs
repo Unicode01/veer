@@ -17,6 +17,15 @@ pub const TRAFFIC_STATS_VARIABLE: &str = "forward_load_traffic_stats";
 /// per-device counters, rate limits and blocking (docs/DEVICES.md).
 pub const TERMINALS_VARIABLE: &str = "forward_load_terminals";
 
+/// The setting that paces the terminal table's rate limits (forward-tc-bpf.c
+/// only, docs/DEVICES.md): a packet over a paced direction's rate gets its
+/// departure time (bpf_skb_set_tstamp, Linux 5.18) instead of being dropped.
+/// It takes effect only with [`TERMINALS_VARIABLE`] on.
+pub const TERMINAL_PACING_VARIABLE: &str = "forward_load_terminal_pacing";
+
+/// bpf_skb_set_tstamp, the helper [`TERMINAL_PACING_VARIABLE`] calls.
+pub const FN_SKB_SET_TSTAMP: i32 = 192;
+
 /// The setting that lets the TC programs ask the optional kernel module for
 /// the member port and VLAN tag of next hops behind bridges (forward-tc-bpf.c
 /// only, docs/KERNEL.md). Off, the kfunc call is never verified and is
@@ -33,12 +42,13 @@ pub const BRIDGE_KFUNC: &str = "veer_bridge_path_v1";
 pub const KFUNC_CALL_POISON: i32 = 0xdedc0de;
 
 /// The load-time settings of the TC and XDP objects. The XDP object has no
-/// terminal table and no bridge path kfunc, so `terminals` and
-/// `bridge_kfunc` must stay off for it.
+/// terminal table and no bridge path kfunc, so `terminals`,
+/// `terminal_pacing` and `bridge_kfunc` must stay off for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoadSettings {
     pub traffic_stats: bool,
     pub terminals: bool,
+    pub terminal_pacing: bool,
     pub bridge_kfunc: bool,
 }
 
@@ -53,8 +63,8 @@ impl LoadSettings {
 /// object hash, so a change of any of them reloads the programs.
 pub fn load_settings_tag(settings: LoadSettings) -> String {
     format!(
-        "{TRAFFIC_STATS_VARIABLE}={},{TERMINALS_VARIABLE}={},{BRIDGE_KFUNC_VARIABLE}={}",
-        settings.traffic_stats as u8, settings.terminals as u8, settings.bridge_kfunc as u8
+        "{TRAFFIC_STATS_VARIABLE}={},{TERMINALS_VARIABLE}={},{TERMINAL_PACING_VARIABLE}={},{BRIDGE_KFUNC_VARIABLE}={}",
+        settings.traffic_stats as u8, settings.terminals as u8, settings.terminal_pacing as u8, settings.bridge_kfunc as u8
     )
 }
 
@@ -175,12 +185,19 @@ mod tests {
     fn settings_tag() {
         assert_eq!(
             load_settings_tag(LoadSettings::traffic_stats(true)),
-            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_bridge_kfunc=0"
+            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
         );
-        assert_eq!(load_settings_tag(LoadSettings::default()), "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_bridge_kfunc=0");
         assert_eq!(
-            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, bridge_kfunc: true }),
-            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_bridge_kfunc=1"
+            load_settings_tag(LoadSettings::default()),
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
+        );
+        assert_eq!(
+            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: false, bridge_kfunc: true }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=1"
+        );
+        assert_eq!(
+            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: true, bridge_kfunc: false }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=1,forward_load_bridge_kfunc=0"
         );
     }
 }
