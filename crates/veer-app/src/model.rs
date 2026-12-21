@@ -875,6 +875,12 @@ veer_gocompat::go_json_struct! {
         /// capacity left them short, and the next one waits (10 minutes).
         /// Not in Go.
         pub map_growth_backoff: bool => "map_growth_backoff" [omitempty],
+        /// The flow and NAT maps are to grow, but the memory the kernel has
+        /// available would not hold the larger ones with enough left over:
+        /// they keep their size, degraded_reason says how much was short,
+        /// and no rebuild is asked for until the memory is there. Not in
+        /// Go.
+        pub map_growth_memory_pressure: bool => "map_growth_memory_pressure" [omitempty],
         pub active_entries: i64 => "active_entries" as "int",
         pub attachments: i64 => "attachments" as "int",
         pub attachments_healthy: bool => "attachments_healthy",

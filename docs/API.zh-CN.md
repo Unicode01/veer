@@ -1061,6 +1061,8 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 自愈由监控循环每 30 秒检查一次：引擎处于降级、flow 和 NAT map（含 old bank）里都没有条目时，规则没有变化也会重建一次，换上期望容量的新 map（日志 `degraded runtime is idle and eligible for fresh map growth`，随后引擎的 `last_reconcile_mode` 为 `rebuild`、`degraded` 消失）。这样的重建之后容量仍然不足时（例如内核拒绝了更大的 map，原有程序和 map 继续运行），引擎的 `map_growth_backoff` 为 `true`，10 分钟内不再为扩容而重建，规则变化引起的重建不受影响；其他时候该字段省略。
 
+更大的 map 放不进内核当前可用的内存时（`MemAvailable`，还要留出主机内存的 1/16，至少 32 MiB、最多 512 MiB），引擎保留原有的 map：引擎的 `map_growth_memory_pressure` 为 `true`，`degraded_reason` 末尾说明更大的 map 需要多少内存、当前可用多少，监控循环在内存足够之前不再要求重建。规则变化引起的重建同样保持原大小（日志 `flow/nat maps stay at`）。其他时候该字段省略。
+
 ## 详细接口
 
 ## 1. 基础发现

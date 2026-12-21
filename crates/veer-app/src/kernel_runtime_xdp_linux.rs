@@ -47,9 +47,9 @@ use crate::gosync::Mutex;
 use crate::ip_family::{canonical_ip_literal, ip_literal_family, IP_FAMILY_IPV4, IP_FAMILY_IPV6};
 use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
 use crate::kernel_capacity::{
-    apply_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets, kernel_flows_map_capacity_mode, kernel_ipv6_maps_wanted,
+    apply_kernel_map_capacities, kernel_flow_maintenance_family_budgets, kernel_flows_map_capacity_mode, kernel_ipv6_maps_wanted,
     kernel_map_is_placeholder, kernel_map_reusable_with_capacity, kernel_nat_map_capacity_mode, kernel_rules_map_capacity_mode,
-    normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities,
+    KernelMapCapacities,
 };
 use crate::kernel_dualstack_maps_linux::{
     assign_prepared_xdp_kernel_rule_revision, compare_kernel_prepared_addr, normalized_kernel_prepared_rule_family,
@@ -741,6 +741,7 @@ impl XdpKernelRuleRuntime {
             ipv6_wanted,
             &st.degraded_source,
         );
+        let memory_hold = kernel_runtime_degraded_memory_hold(coll.as_deref(), &actual, &degraded, use_nat_maps);
         st.observability.update_degraded(degraded.active, &now);
         let obs = st.observability.snapshot();
 
@@ -749,7 +750,8 @@ impl XdpKernelRuleRuntime {
             available,
             available_reason: reason,
             degraded: degraded.active,
-            degraded_reason: degraded.reason,
+            degraded_reason: kernel_runtime_degraded_reason_with_memory(degraded.reason, memory_hold.as_ref()),
+            map_growth_memory_pressure: memory_hold.is_some(),
             loaded: coll.is_some(),
             ipv6_maps: coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(coll.as_deref(), &actual, ipv6_wanted),
@@ -1115,18 +1117,16 @@ impl XdpRuntimeState {
         }
         let (current_counts, use_nat_maps) = self.rebuild_counts_locked(&prepared);
         let current_nat_entries = current_counts.nat_entries;
-        let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
-            &mut spec,
-            conf.rules_map_limit,
-            conf.flows_map_limit,
-            conf.nat_map_limit,
-            prepared.len() as i64,
-            to_kernel_cap_count_snapshot(&current_counts),
+        // A growth the memory does not give waits (not in Go).
+        let desired_capacities = kernel_runtime_rebuild_map_capacities(
+            "xdp dataplane reconcile",
+            self.coll.as_deref(),
+            &self.current_map_capacities_locked(),
+            self.unheld_map_capacities_locked(&prepared, &current_counts, use_nat_maps),
             use_nat_maps,
-            normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
-            use_nat_maps && normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
-            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(&prepared)),
-        ) {
+            &spec,
+        );
+        let desired_capacities = match apply_kernel_map_capacities(&mut spec, &desired_capacities, use_nat_maps).map(|()| desired_capacities) {
             Ok(capacities) => capacities,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -3558,7 +3558,8 @@ pub mod pending {
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, xdp_kernel_runtime_degraded_state,
+        kernel_map_growth_waits, kernel_runtime_degraded_memory_hold, kernel_runtime_degraded_reason_with_memory, kernel_runtime_ipv6_maps_growth_ready,
+        kernel_runtime_rebuild_map_capacities, xdp_kernel_runtime_degraded_state,
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,

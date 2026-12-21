@@ -4,13 +4,14 @@
 //! reason it reports, and when an idle engine may rebuild with fresh,
 //! larger maps.
 
-use veer_ebpf::Collection;
+use veer_ebpf::{Collection, CollectionSpec};
 use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::kernel_capacity::{
-    desired_kernel_map_capacities_with_occupancy, kernel_egress_nat_auto_map_floors, kernel_ipv6_maps_wanted, normalize_kernel_flows_map_limit,
-    normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities, KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES,
+    desired_kernel_map_capacities_with_occupancy, hold_kernel_map_growth_to_memory, kernel_collection_map_layout, kernel_egress_nat_auto_map_floors,
+    kernel_ipv6_maps_wanted, kernel_spec_map_layout, normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot,
+    KernelMapCapacities, KernelMapGrowthMemory, KERNEL_OLD_BANK_PLACEHOLDER_ENTRIES,
 };
 use crate::kernel_runtime_linux::{
     is_kernel_egress_nat_passthrough_rule, is_kernel_egress_nat_rule, kernel_prepared_rules_include_ipv6, PreparedKernelRule, TcRuntimeState,
@@ -32,6 +33,8 @@ use crate::model::KernelEngineRuntimeView;
 pub struct KernelRuntimeDegradedState {
     pub active: bool,
     pub reason: String,
+    /// The capacities the engine wants, while it is degraded. Not in Go.
+    pub desired: KernelMapCapacities,
 }
 
 /// Go `kernelRuntimeDegradedSourceNone`.
@@ -50,6 +53,70 @@ pub const KERNEL_MAP_GROWTH_RETRY_DELAY: GoDuration = GoDuration::from_secs(600)
 /// short.
 pub fn kernel_map_growth_waits(retry_at: Option<&GoTime>, now: &GoTime) -> bool {
     retry_at.is_some_and(|at| now.before(at))
+}
+
+/// `desired` held to the memory there is (hold_kernel_map_growth_to_memory)
+/// for an engine whose maps are loaded: `actual` are their capacities. The
+/// first load grows nothing. `spec`: the maps a rebuild creates, else the
+/// layouts of the loaded ones count. Not in Go.
+pub fn kernel_runtime_hold_map_growth(
+    coll: Option<&Collection>,
+    actual: &KernelMapCapacities,
+    desired: KernelMapCapacities,
+    include_nat: bool,
+    spec: Option<&CollectionSpec>,
+) -> (KernelMapCapacities, Option<KernelMapGrowthMemory>) {
+    let Some(coll) = coll else { return (desired, None) };
+    match spec {
+        Some(spec) => hold_kernel_map_growth_to_memory(actual, desired, include_nat, &kernel_spec_map_layout(spec)),
+        None => hold_kernel_map_growth_to_memory(actual, desired, include_nat, &kernel_collection_map_layout(coll)),
+    }
+}
+
+/// The capacities a rebuild gives its maps: `desired`, held to the memory
+/// there is, with a log line when it holds them. Not in Go.
+pub fn kernel_runtime_rebuild_map_capacities(
+    context: &str,
+    coll: Option<&Collection>,
+    actual: &KernelMapCapacities,
+    desired: KernelMapCapacities,
+    include_nat: bool,
+    spec: &CollectionSpec,
+) -> KernelMapCapacities {
+    let (held, memory) = kernel_runtime_hold_map_growth(coll, actual, desired, include_nat, Some(spec));
+    if let Some(memory) = memory {
+        log::printf!(
+            "{context}: flow/nat maps stay at {}/{} instead of growing to {}/{}: {}",
+            held.flows,
+            held.nat_ports,
+            desired.flows,
+            desired.nat_ports,
+            memory.describe()
+        );
+    }
+    held
+}
+
+/// The memory that keeps a degraded engine's maps from growing, if that is
+/// what does: the engine view reports it. Not in Go.
+pub fn kernel_runtime_degraded_memory_hold(
+    coll: Option<&Collection>,
+    actual: &KernelMapCapacities,
+    degraded: &KernelRuntimeDegradedState,
+    include_nat: bool,
+) -> Option<KernelMapGrowthMemory> {
+    if !degraded.active {
+        return None;
+    }
+    kernel_runtime_hold_map_growth(coll, actual, degraded.desired, include_nat, None).1
+}
+
+/// The degraded reason with the memory that held the growth back.
+pub fn kernel_runtime_degraded_reason_with_memory(reason: String, memory: Option<&KernelMapGrowthMemory>) -> String {
+    match memory {
+        Some(memory) => format!("{reason}; growth waits for memory: {}", memory.describe()),
+        None => reason,
+    }
 }
 
 impl XdpRuntimeState {
@@ -111,6 +178,17 @@ impl XdpRuntimeState {
 
     /// The capacities the engine wants for these entries at this occupancy.
     pub fn desired_map_capacities_locked(
+        &self,
+        prepared: &[PreparedXDPKernelRule],
+        counts: &KernelRuntimeMapCountSnapshot,
+        use_nat_maps: bool,
+    ) -> KernelMapCapacities {
+        let desired = self.unheld_map_capacities_locked(prepared, counts, use_nat_maps);
+        kernel_runtime_hold_map_growth(self.coll.as_deref(), &self.current_map_capacities_locked(), desired, use_nat_maps, None).0
+    }
+
+    /// desired_map_capacities_locked before the memory holds the growth.
+    pub fn unheld_map_capacities_locked(
         &self,
         prepared: &[PreparedXDPKernelRule],
         counts: &KernelRuntimeMapCountSnapshot,
@@ -201,8 +279,15 @@ impl TcRuntimeState {
     }
 
     /// The capacities the engine wants for these entries at this occupancy:
-    /// the configured limits with the egress NAT floors.
+    /// the configured limits with the egress NAT floors, and no growth the
+    /// memory does not give (not in Go).
     pub fn desired_map_capacities_locked(&self, prepared: &[PreparedKernelRule], counts: &KernelRuntimeMapCountSnapshot) -> KernelMapCapacities {
+        let desired = self.unheld_map_capacities_locked(prepared, counts);
+        kernel_runtime_hold_map_growth(self.coll.as_deref(), &self.current_map_capacities_locked(), desired, true, None).0
+    }
+
+    /// desired_map_capacities_locked before the memory holds the growth.
+    pub fn unheld_map_capacities_locked(&self, prepared: &[PreparedKernelRule], counts: &KernelRuntimeMapCountSnapshot) -> KernelMapCapacities {
         let conf = &self.conf;
         let (rules_map_limit, flows_map_limit, nat_map_limit) = tc_kernel_runtime_configured_map_limits(
             conf.rules_map_limit,
@@ -379,7 +464,7 @@ pub fn build_kernel_runtime_degraded_state(
         }
         _ => "restart is required to apply larger preserved maps without breaking active sessions",
     };
-    KernelRuntimeDegradedState { active: true, reason: format!("degraded: {}; {suffix}", parts.join(", ")) }
+    KernelRuntimeDegradedState { active: true, reason: format!("degraded: {}; {suffix}", parts.join(", ")), desired: *desired }
 }
 
 /// Go `kernelRuntimeMapGrowthDetails`, and the IPv6 maps that are still
@@ -480,7 +565,8 @@ pub fn kernel_runtime_idle_degraded_rebuild_reason(view: &KernelEngineRuntimeVie
     if view.ipv6_maps_growth_ready {
         return format!("{} degraded runtime's old IPv6 bank is empty and its IPv6 maps can be sized", view.name);
     }
-    if view.flows_map_entries > 0 || view.nat_map_entries > 0 {
+    // Larger maps wait for the memory to hold them (not in Go).
+    if view.map_growth_memory_pressure || view.flows_map_entries > 0 || view.nat_map_entries > 0 {
         return String::new();
     }
     format!("{} degraded runtime is idle and eligible for fresh map growth", view.name)

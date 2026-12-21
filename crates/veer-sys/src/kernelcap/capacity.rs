@@ -15,12 +15,19 @@ pub const RULES_MAP_ADAPTIVE_MAX_LIMIT: i64 = 262144;
 pub const FLOWS_MAP_BASE_LIMIT: i64 = 262144;
 /// How far a flow map without a configured limit grows on a host with
 /// [`ADAPTIVE_MAP_MEMORY_TIER_LARGE`] of memory or more, or of unknown size.
-/// Below that the two limits after it apply. All three are four times the
-/// tier's base. The maps are preallocated hash maps, so a size costs its
-/// memory at once: an engine's flow and NAT maps take 292 bytes per flow
-/// entry for IPv4 and 396 for IPv6 (measured on 6.12). At this limit that
-/// is 292 MiB, or 688 MiB with both, more than a small host can give.
+/// Below that the limits after it apply; this one and the small and medium
+/// ones are four times the tier's base. The maps are preallocated hash
+/// maps, so a size costs its memory at once: an engine's flow and NAT maps
+/// take 292 bytes per flow entry for IPv4 and 396 for IPv6 (measured on
+/// 6.12). At this limit that is 292 MiB, or 688 MiB with both, more than a
+/// small host can give.
 pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+/// Below [`ADAPTIVE_MAP_MEMORY_TIER_TINY`] (hosts sold with 256 MB): 9 MiB,
+/// or 22 MiB with IPv6; twice the tier's base, as is the next one.
+pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT_TINY: i64 = 32768;
+/// Below [`ADAPTIVE_MAP_MEMORY_TIER_LOW`] (512 MB): 18 MiB, or 43 MiB with
+/// IPv6.
+pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT_LOW: i64 = 65536;
 /// Below [`ADAPTIVE_MAP_MEMORY_TIER_SMALL`]: 73 MiB, or 172 MiB with IPv6.
 pub const FLOWS_MAP_ADAPTIVE_MAX_LIMIT_SMALL: i64 = 262144;
 /// Below [`ADAPTIVE_MAP_MEMORY_TIER_LARGE`]: 146 MiB, or 344 MiB with IPv6.
@@ -37,15 +44,32 @@ pub const NAT_MAP_BASE_LIMIT: i64 = FLOWS_MAP_BASE_LIMIT / FLOW_ENTRIES_PER_NAT_
 /// entries. An adaptive flow map keeps them at half its own limit, so these
 /// decide only under a configured flow limit above the host's adaptive one.
 pub const NAT_MAP_ADAPTIVE_MAX_LIMIT: i64 = 1048576;
+pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_TINY: i64 = 32768;
+pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_LOW: i64 = 65536;
 pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_SMALL: i64 = 262144;
 pub const NAT_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM: i64 = 524288;
 pub const EGRESS_NAT_AUTO_MAP_FLOOR: i64 = 262144;
 pub const ADAPTIVE_MAP_TARGET_USAGE_PCT: i64 = 75;
 
+/// The memory the kernel reports is what is left after its own reservations:
+/// about 230 MiB on a host sold with 256 MB, 480 MiB with 512 MB and 960 MiB
+/// with 1 GB. The two low tiers sit between those.
+pub const ADAPTIVE_MAP_MEMORY_TIER_TINY: u64 = 384 << 20;
+pub const ADAPTIVE_MAP_MEMORY_TIER_LOW: u64 = 768 << 20;
 pub const ADAPTIVE_MAP_MEMORY_TIER_SMALL: u64 = 2 << 30;
 pub const ADAPTIVE_MAP_MEMORY_TIER_LARGE: u64 = 8 << 30;
 
+/// The rule maps' starting size in the two low tiers. The rule, IPv6 rule
+/// and per-CPU statistics maps take about 9 MiB at RULES_MAP_BASE_LIMIT on
+/// four CPUs, more than the flow maps of such a host; a home router has a
+/// few dozen rules. The maps still grow with the rules up to
+/// RULES_MAP_ADAPTIVE_MAX_LIMIT.
+pub const RULES_MAP_BASE_LIMIT_TINY: i64 = 2048;
+pub const RULES_MAP_BASE_LIMIT_LOW: i64 = 4096;
+
 pub const ADAPTIVE_MAP_PROFILE_DEFAULT: &str = "default";
+pub const ADAPTIVE_MAP_PROFILE_TINY: &str = "tiny";
+pub const ADAPTIVE_MAP_PROFILE_LOW: &str = "low";
 pub const ADAPTIVE_MAP_PROFILE_SMALL: &str = "small";
 pub const ADAPTIVE_MAP_PROFILE_MEDIUM: &str = "medium";
 pub const ADAPTIVE_MAP_PROFILE_LARGE: &str = "large";
@@ -64,6 +88,9 @@ pub struct AdaptiveMapProfile {
     pub flows_adaptive_max_limit: i64,
     /// The same for the NAT maps (NAT_MAP_ADAPTIVE_MAX_LIMIT).
     pub nat_adaptive_max_limit: i64,
+    /// The size the rule maps start at; 0 is RULES_MAP_BASE_LIMIT. They grow
+    /// with the rules up to RULES_MAP_ADAPTIVE_MAX_LIMIT on every host.
+    pub rules_base_limit: i64,
 }
 
 pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
@@ -74,33 +101,47 @@ pub fn default_adaptive_map_profile() -> AdaptiveMapProfile {
         egress_nat_auto_floor: EGRESS_NAT_AUTO_MAP_FLOOR,
         flows_adaptive_max_limit: FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
         nat_adaptive_max_limit: NAT_MAP_ADAPTIVE_MAX_LIMIT,
+        rules_base_limit: RULES_MAP_BASE_LIMIT,
     }
 }
 
 /// Go `AdaptiveMapProfileForTotalMemory`: smaller bases, and smaller sizes
-/// to grow to, below 2 GiB and 8 GiB of memory.
+/// to grow to, below 2 GiB and 8 GiB of memory. Not in Go: the two tiers
+/// below 768 MiB, which also start the rule maps smaller.
 pub fn adaptive_map_profile_for_total_memory(total_memory_bytes: u64) -> AdaptiveMapProfile {
     let mut profile = default_adaptive_map_profile();
     profile.total_memory_bytes = total_memory_bytes;
-    let tier = if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
-        Some((65536, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_SMALL, NAT_MAP_ADAPTIVE_MAX_LIMIT_SMALL))
-    } else if total_memory_bytes > 0 && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_LARGE {
-        Some((131072, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM, NAT_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM))
+    let known = total_memory_bytes > 0;
+    let tier = if known && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_TINY {
+        Some((16384, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_TINY, NAT_MAP_ADAPTIVE_MAX_LIMIT_TINY, RULES_MAP_BASE_LIMIT_TINY))
+    } else if known && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_LOW {
+        Some((32768, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_LOW, NAT_MAP_ADAPTIVE_MAX_LIMIT_LOW, RULES_MAP_BASE_LIMIT_LOW))
+    } else if known && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
+        Some((65536, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_SMALL, NAT_MAP_ADAPTIVE_MAX_LIMIT_SMALL, RULES_MAP_BASE_LIMIT))
+    } else if known && total_memory_bytes < ADAPTIVE_MAP_MEMORY_TIER_LARGE {
+        Some((131072, FLOWS_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM, NAT_MAP_ADAPTIVE_MAX_LIMIT_MEDIUM, RULES_MAP_BASE_LIMIT))
     } else {
         None
     };
-    if let Some((base, flows_max, nat_max)) = tier {
+    if let Some((base, flows_max, nat_max, rules_base)) = tier {
         profile.flows_base_limit = base;
         profile.nat_base_limit = base / FLOW_ENTRIES_PER_NAT_MAPPING;
         profile.egress_nat_auto_floor = base;
         profile.flows_adaptive_max_limit = flows_max;
         profile.nat_adaptive_max_limit = nat_max;
+        profile.rules_base_limit = rules_base;
     }
     profile
 }
 
 pub fn adaptive_map_profile_name(profile: &AdaptiveMapProfile) -> &'static str {
     let mem = profile.total_memory_bytes;
+    if mem > 0 && mem < ADAPTIVE_MAP_MEMORY_TIER_TINY {
+        return ADAPTIVE_MAP_PROFILE_TINY;
+    }
+    if mem > 0 && mem < ADAPTIVE_MAP_MEMORY_TIER_LOW {
+        return ADAPTIVE_MAP_PROFILE_LOW;
+    }
     if mem > 0 && mem < ADAPTIVE_MAP_MEMORY_TIER_SMALL {
         return ADAPTIVE_MAP_PROFILE_SMALL;
     }
@@ -111,6 +152,12 @@ pub fn adaptive_map_profile_name(profile: &AdaptiveMapProfile) -> &'static str {
         return ADAPTIVE_MAP_PROFILE_LARGE;
     }
     let all_at_most = |v: i64| profile.flows_base_limit <= v && profile.nat_base_limit <= v && profile.egress_nat_auto_floor <= v;
+    if all_at_most(16384) {
+        return ADAPTIVE_MAP_PROFILE_TINY;
+    }
+    if all_at_most(32768) {
+        return ADAPTIVE_MAP_PROFILE_LOW;
+    }
     if all_at_most(65536) {
         return ADAPTIVE_MAP_PROFILE_SMALL;
     }
@@ -144,12 +191,13 @@ pub fn format_adaptive_map_total_memory(total: u64) -> String {
 
 pub fn adaptive_map_profile_log_fields(profile: &AdaptiveMapProfile) -> String {
     format!(
-        "map_profile={} mem={} flows_base={} nat_base={} egress_nat_floor={}",
+        "map_profile={} mem={} flows_base={} nat_base={} egress_nat_floor={} rules_base={}",
         adaptive_map_profile_name(profile),
         format_adaptive_map_total_memory(profile.total_memory_bytes),
         profile.flows_base_limit,
         profile.nat_base_limit,
-        profile.egress_nat_auto_floor
+        profile.egress_nat_auto_floor,
+        normalize_adaptive_map_profile(*profile).rules_base_limit
     )
 }
 
@@ -191,12 +239,22 @@ pub fn nat_map_limit_for_flows(flows_limit: i64) -> i64 {
     (flows_limit / FLOW_ENTRIES_PER_NAT_MAPPING).max(OLD_BANK_PLACEHOLDER_ENTRIES + 1)
 }
 
+/// The size a rule map takes for `requested_entries`, as far as it can grow:
+/// what decides whether the rules fit. The maps start at the profile's
+/// base ([`effective_rules_map_limit_for_profile`]).
 pub fn effective_rules_map_limit(configured_limit: i64, requested_entries: i64) -> i64 {
+    effective_rules_map_limit_for_profile(configured_limit, requested_entries, default_adaptive_map_profile())
+}
+
+/// [`effective_rules_map_limit`] from the profile's starting size (not in
+/// Go).
+pub fn effective_rules_map_limit_for_profile(configured_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
     let configured_limit = normalize_rules_map_limit(configured_limit);
     if configured_limit > 0 {
         return configured_limit;
     }
-    adaptive_map_limit(requested_entries, RULES_MAP_BASE_LIMIT, RULES_MAP_ADAPTIVE_MAX_LIMIT)
+    let base = normalize_adaptive_map_profile(profile).rules_base_limit;
+    adaptive_map_limit(requested_entries, base, RULES_MAP_ADAPTIVE_MAX_LIMIT)
 }
 
 pub fn effective_flows_map_limit(configured_limit: i64, requested_entries: i64, profile: AdaptiveMapProfile) -> i64 {
@@ -321,6 +379,9 @@ fn normalize_adaptive_map_profile(mut profile: AdaptiveMapProfile) -> AdaptiveMa
     if profile.nat_adaptive_max_limit <= 0 {
         profile.nat_adaptive_max_limit = d.nat_adaptive_max_limit;
     }
+    if profile.rules_base_limit <= 0 {
+        profile.rules_base_limit = d.rules_base_limit;
+    }
     // A map never starts above what it may grow to.
     profile.flows_adaptive_max_limit = profile.flows_adaptive_max_limit.max(profile.flows_base_limit);
     profile.nat_adaptive_max_limit = profile.nat_adaptive_max_limit.max(profile.nat_base_limit);
@@ -402,7 +463,7 @@ pub fn desired_map_capacities_with_occupancy(
 ) -> MapCapacities {
     let profile = normalize_adaptive_map_profile(profile);
     let mut capacities = MapCapacities {
-        rules: effective_rules_map_limit(rules_configured_limit, requested_entries),
+        rules: effective_rules_map_limit_for_profile(rules_configured_limit, requested_entries, profile),
         flows: effective_flows_map_limit(flows_configured_limit, requested_entries, profile),
         nat_ports: 0,
         ipv6: ipv6_maps,
@@ -451,6 +512,13 @@ pub fn apply_map_capacities_with_occupancy(
         ipv6_maps,
         profile,
     );
+    apply_map_capacities(spec, &c, include_nat, names)?;
+    Ok(c)
+}
+
+/// The capacity of every map [`apply_map_capacities`] sizes: (name,
+/// capacity, required, label).
+fn map_capacity_plan<'a>(c: &MapCapacities, include_nat: bool, names: &'a MapNames) -> Vec<(&'a str, i64, bool, &'static str)> {
     const OLD: i64 = OLD_BANK_PLACEHOLDER_ENTRIES;
     let v6 = |capacity: i64| if c.ipv6 { capacity } else { OLD };
     let mut plan: Vec<(&str, i64, bool, &str)> = vec![
@@ -487,10 +555,7 @@ pub fn apply_map_capacities_with_occupancy(
             (&names.tc_nat_peers_old_v6, OLD, false, "tc old IPv6 nat peers"),
         ]);
     }
-    for (name, capacity, required, label) in plan {
-        set_collection_map_capacity(spec, name, capacity, required, label)?;
-    }
-    Ok(c)
+    plan
 }
 
 /// Go `SetCollectionMapCapacity`.
@@ -515,6 +580,154 @@ pub fn map_reusable_with_capacity(max_entries: Option<u32>, desired_limit: i64) 
     max_entries.is_some_and(|m| m as i64 >= desired_limit)
 }
 
+/// Writes the capacities `c` into the spec's maps, as
+/// [`apply_map_capacities_with_occupancy`] does with the ones it works out.
+pub fn apply_map_capacities(spec: &mut dyn MapSpecs, c: &MapCapacities, include_nat: bool, names: &MapNames) -> Result<()> {
+    for (name, capacity, required, label) in map_capacity_plan(c, include_nat, names) {
+        set_collection_map_capacity(spec, name, capacity, required, label)?;
+    }
+    Ok(())
+}
+
+// ---- the memory a growth of the flow and NAT maps takes (not in Go) ----
+
+/// What of a map decides the memory it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MapLayout {
+    pub key_size: u32,
+    pub value_size: u32,
+    pub flags: u32,
+}
+
+/// The kernel's `BPF_F_NO_PREALLOC`.
+const BPF_F_NO_PREALLOC: u32 = 1;
+
+/// The bytes a hash map of `max_entries` takes when it is created: its
+/// buckets (16 bytes each, a power of two of them), and unless it has
+/// BPF_F_NO_PREALLOC every element, a 48-byte header with the key and the
+/// value each rounded up to 8 bytes. For the flow and NAT maps this is the
+/// 292 bytes per flow entry measured on 6.12 (FLOWS_MAP_ADAPTIVE_MAX_LIMIT).
+pub fn hash_map_creation_bytes(layout: MapLayout, max_entries: i64) -> u64 {
+    if max_entries <= 0 {
+        return 0;
+    }
+    let entries = max_entries as u64;
+    let buckets = entries.next_power_of_two().saturating_mul(16);
+    if layout.flags & BPF_F_NO_PREALLOC != 0 {
+        return buckets;
+    }
+    let round8 = |size: u32| (size as u64).div_ceil(8) * 8;
+    let element = 48 + round8(layout.key_size) + round8(layout.value_size);
+    buckets.saturating_add(entries.saturating_mul(element))
+}
+
+/// The flow and NAT maps a rebuild creates anew, with the entries each gets
+/// at capacities `c`: the active bank. Its old bank holds the maps it
+/// replaces, or placeholders.
+fn flow_bank_plan<'a>(c: &MapCapacities, include_nat: bool, names: &'a MapNames) -> [(&'a str, i64); 6] {
+    let v6 = |capacity: i64| if c.ipv6 { capacity } else { OLD_BANK_PLACEHOLDER_ENTRIES };
+    let nat = |capacity: i64| if include_nat { capacity } else { OLD_BANK_PLACEHOLDER_ENTRIES };
+    [
+        (&names.flows, c.flows),
+        (&names.flows_v6, v6(c.flows)),
+        (&names.nat_ports, nat(c.nat_ports)),
+        (&names.nat_ports_v6, nat(v6(c.nat_ports))),
+        (&names.nat_peers, nat(c.nat_ports)),
+        (&names.nat_peers_v6, nat(v6(c.nat_ports))),
+    ]
+}
+
+/// The bytes of the flow and NAT maps a rebuild with capacities `c`
+/// creates. `layout` gives a map's layout by name; a map it does not know is
+/// not counted.
+pub fn flow_bank_creation_bytes(c: &MapCapacities, include_nat: bool, names: &MapNames, layout: &dyn Fn(&str) -> Option<MapLayout>) -> u64 {
+    flow_bank_plan(c, include_nat, names)
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .filter_map(|(name, entries)| layout(name).map(|layout| hash_map_creation_bytes(layout, *entries)))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Memory that is to stay available after a growth of the flow and NAT
+/// maps: a 16th of the host's memory, at least 32 MiB and at most 512 MiB.
+pub fn map_growth_memory_reserve(total_memory_bytes: u64) -> u64 {
+    (total_memory_bytes / 16).clamp(MAP_GROWTH_MEMORY_RESERVE_MIN, MAP_GROWTH_MEMORY_RESERVE_MAX)
+}
+
+pub const MAP_GROWTH_MEMORY_RESERVE_MIN: u64 = 32 << 20;
+pub const MAP_GROWTH_MEMORY_RESERVE_MAX: u64 = 512 << 20;
+
+/// A growth of the flow and NAT maps the memory did not give: what their
+/// new bank needed, what the kernel had available (MemAvailable) and what
+/// was to stay available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapGrowthMemory {
+    pub needed: u64,
+    pub available: u64,
+    pub reserve: u64,
+}
+
+impl MapGrowthMemory {
+    /// "the larger flow and NAT maps need 37MiB, 40MiB is available and
+    /// 32MiB is to stay free".
+    pub fn describe(&self) -> String {
+        format!(
+            "the larger flow and NAT maps need {}, {} is available and {} is to stay free",
+            format_adaptive_map_total_memory(self.needed),
+            format_adaptive_map_total_memory(self.available),
+            format_adaptive_map_total_memory(self.reserve)
+        )
+    }
+}
+
+/// Holds a growth of the flow and NAT maps to the memory there is. A
+/// rebuild creates the whole active bank anew while the maps it replaces
+/// still hold their memory, so the bank at `desired` has to fit into the
+/// memory `available` gives (MemAvailable, read only for a growth) with the
+/// reserve left over. When it does not, the flow and NAT capacities stay
+/// those of `actual`, and the memory that was short comes back with them.
+/// Nothing is held when no map grows, when the available memory is unknown
+/// (0), for maps that were placeholders
+/// (NAT maps of an engine that had no NAT: the first NAT rule needs them),
+/// or for sizing the IPv6 maps, which IPv6 rules need; they take the held
+/// capacities.
+#[allow(clippy::too_many_arguments)]
+pub fn hold_map_growth_to_memory(
+    actual: &MapCapacities,
+    desired: MapCapacities,
+    include_nat: bool,
+    names: &MapNames,
+    layout: &dyn Fn(&str) -> Option<MapLayout>,
+    available: &dyn Fn() -> u64,
+    total_memory_bytes: u64,
+) -> (MapCapacities, Option<MapGrowthMemory>) {
+    let flows_grow = actual.flows > OLD_BANK_PLACEHOLDER_ENTRIES && desired.flows > actual.flows;
+    let nat_grow = include_nat && actual.nat_ports > OLD_BANK_PLACEHOLDER_ENTRIES && desired.nat_ports > actual.nat_ports;
+    if !(flows_grow || nat_grow) {
+        return (desired, None);
+    }
+    let available = available();
+    if available == 0 {
+        return (desired, None);
+    }
+    let memory = MapGrowthMemory {
+        needed: flow_bank_creation_bytes(&desired, include_nat, names, layout),
+        available,
+        reserve: map_growth_memory_reserve(total_memory_bytes),
+    };
+    if memory.needed.saturating_add(memory.reserve) <= available {
+        return (desired, None);
+    }
+    let mut held = desired;
+    if flows_grow {
+        held.flows = actual.flows;
+    }
+    if nat_grow {
+        held.nat_ports = actual.nat_ports;
+    }
+    (held, Some(memory))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +747,12 @@ mod tests {
 
     #[test]
     fn profiles_follow_memory() {
+        for (memory, name) in [(230u64 << 20, "tiny"), (383 << 20, "tiny"), (384 << 20, "low"), (480 << 20, "low"), (767 << 20, "low"), (768 << 20, "small"), (967 << 20, "small")] {
+            let profile = adaptive_map_profile_for_total_memory(memory);
+            assert_eq!(adaptive_map_profile_name(&profile), name, "{memory}");
+            // Without the memory its bases still tell the tier.
+            assert_eq!(adaptive_map_profile_name(&AdaptiveMapProfile { total_memory_bytes: 0, ..profile }), name, "{memory}");
+        }
         let small = adaptive_map_profile_for_total_memory(1 << 30);
         assert_eq!((small.flows_base_limit, adaptive_map_profile_name(&small)), (65536, "small"));
         let medium = adaptive_map_profile_for_total_memory(4 << 30);
@@ -548,7 +767,11 @@ mod tests {
         assert_eq!(format_adaptive_map_total_memory(512), "512B");
         assert_eq!(
             adaptive_map_profile_log_fields(&small),
-            "map_profile=small mem=1.0GiB flows_base=65536 nat_base=32768 egress_nat_floor=65536"
+            "map_profile=small mem=1.0GiB flows_base=65536 nat_base=32768 egress_nat_floor=65536 rules_base=16384"
+        );
+        assert_eq!(
+            adaptive_map_profile_log_fields(&adaptive_map_profile_for_total_memory(230 << 20)),
+            "map_profile=tiny mem=230MiB flows_base=16384 nat_base=8192 egress_nat_floor=16384 rules_base=2048"
         );
     }
 
@@ -602,7 +825,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         for (memory, base, max) in [
-            (256 * MIB, 65536, 262144),
+            (230 * MIB, 16384, 32768),
+            (383 * MIB, 16384, 32768),
+            (384 * MIB, 32768, 65536),
+            (480 * MIB, 32768, 65536),
+            (767 * MIB, 32768, 65536),
+            (768 * MIB, 65536, 262144),
             (967 * MIB, 65536, 262144),
             (2 * GIB - 1, 65536, 262144),
             (2 * GIB, 131072, 524288),
@@ -652,6 +880,125 @@ mod tests {
                 assert_eq!(desired_on(memory, (8 << 20, 0), 10, 8 << 20, 4 << 20, egress_nat), (8 << 20, max));
             }
         }
+    }
+
+    /// The rule maps start smaller on the two low tiers and grow with the
+    /// rules as far as on any host.
+    #[test]
+    fn rule_maps_start_by_the_memory_tier() {
+        let rules = |memory: u64, requested: i64| desired_map_capacities_with_occupancy(0, 0, 0, requested, CountSnapshot::default(), true, true, true, false, adaptive_map_profile_for_total_memory(memory)).rules;
+        for (memory, base) in [(230u64 << 20, 2048), (480 << 20, 4096), (1 << 30, 16384), (16 << 30, 16384), (0, 16384)] {
+            assert_eq!(rules(memory, 10), base, "{memory}");
+            assert_eq!(rules(memory, base + 1), 2 * base, "{memory}");
+            assert_eq!(rules(memory, 300_000), RULES_MAP_ADAPTIVE_MAX_LIMIT, "{memory}");
+            // A configured size is used as it is.
+            assert_eq!(desired_map_capacities_with_occupancy(100, 0, 0, 10, CountSnapshot::default(), true, true, true, false, adaptive_map_profile_for_total_memory(memory)).rules, 100);
+        }
+        // What decides whether rules fit is the limit, not where it starts.
+        assert_eq!(effective_rules_map_limit(0, 300_000), RULES_MAP_ADAPTIVE_MAX_LIMIT);
+        assert_eq!(effective_rules_map_limit_for_profile(0, 10, AdaptiveMapProfile::default()), RULES_MAP_BASE_LIMIT, "an unset base");
+    }
+
+    #[test]
+    fn map_memory_follows_the_kernel_layout() {
+        let flows = MapLayout { key_size: 20, value_size: 104, flags: 0 };
+        let nat_ports = MapLayout { key_size: 12, value_size: 16, flags: 0 };
+        let nat_peers = MapLayout { key_size: 20, value_size: 16, flags: 0 };
+        // 292 bytes per flow entry with the NAT maps at half (measured on
+        // 6.12 with bpftool's bytes_memlock).
+        let bank = hash_map_creation_bytes(flows, 65536) + hash_map_creation_bytes(nat_ports, 32768) + hash_map_creation_bytes(nat_peers, 32768);
+        assert_eq!(bank, 292 * 65536);
+        // Without preallocation only the buckets, a power of two of them.
+        assert_eq!(hash_map_creation_bytes(MapLayout { flags: 1, ..flows }, 65536), 16 * 65536);
+        assert_eq!(hash_map_creation_bytes(MapLayout { flags: 1, ..flows }, 40000), 16 * 65536);
+        assert_eq!(hash_map_creation_bytes(flows, 0), 0);
+        assert_eq!(hash_map_creation_bytes(MapLayout { key_size: 1, value_size: 1, flags: 0 }, 1), 16 + 64);
+    }
+
+    fn tc_layout(name: &str) -> Option<MapLayout> {
+        let (key_size, value_size) = match name {
+            "flows_v4" => (20, 104),
+            "flows_v6" => (44, 168),
+            "nat_ports_v4" => (12, 16),
+            "nat_ports_v6" => (24, 16),
+            "nat_peers_v4" => (20, 16),
+            "nat_peers_v6" => (44, 16),
+            _ => return None,
+        };
+        Some(MapLayout { key_size, value_size, flags: 0 })
+    }
+
+    #[test]
+    fn the_new_bank_counts_what_the_rebuild_creates() {
+        let names = dual_stack_names();
+        let c = MapCapacities { rules: 16384, flows: 65536, nat_ports: 32768, ipv6: false };
+        // IPv6 placeholders cost next to nothing; with IPv6 the 396 bytes.
+        let v4 = flow_bank_creation_bytes(&c, true, &names, &tc_layout);
+        assert!((292 * 65536..292 * 65536 + 4096).contains(&v4), "{v4}");
+        let both = flow_bank_creation_bytes(&MapCapacities { ipv6: true, ..c }, true, &names, &tc_layout);
+        assert_eq!(both, (292 + 396) * 65536);
+        // Without NAT only the flow map.
+        let no_nat = flow_bank_creation_bytes(&c, false, &names, &tc_layout);
+        assert!((192 * 65536..192 * 65536 + 4096).contains(&no_nat), "{no_nat}");
+        // An unknown map is not counted.
+        assert_eq!(flow_bank_creation_bytes(&c, true, &MapNames::default(), &tc_layout), 0);
+    }
+
+    #[test]
+    fn map_growth_waits_for_memory() {
+        const MIB: u64 = 1 << 20;
+        let names = dual_stack_names();
+        let actual = MapCapacities { rules: 16384, flows: 65536, nat_ports: 32768, ipv6: false };
+        let desired = MapCapacities { rules: 16384, flows: 131072, nat_ports: 65536, ipv6: false };
+        let needed = flow_bank_creation_bytes(&desired, true, &names, &tc_layout);
+        let hold = |available: u64, total: u64| hold_map_growth_to_memory(&actual, desired, true, &names, &tc_layout, &|| available, total);
+        // 1 GiB: 64 MiB is to stay free.
+        assert_eq!(map_growth_memory_reserve(1 << 30), 64 * MIB);
+        assert_eq!(map_growth_memory_reserve(230 * MIB), 32 * MIB);
+        assert_eq!(map_growth_memory_reserve(64 << 30), 512 * MIB);
+        assert_eq!(hold(needed + 64 * MIB, 1 << 30), (desired, None), "just enough");
+        let (held, short) = hold(needed + 64 * MIB - 1, 1 << 30);
+        assert_eq!(held, actual, "flow and NAT maps keep their capacities");
+        assert_eq!(short, Some(MapGrowthMemory { needed, available: needed + 64 * MIB - 1, reserve: 64 * MIB }));
+        assert_eq!(
+            MapGrowthMemory { needed: 37 * MIB, available: 40 * MIB, reserve: 32 * MIB }.describe(),
+            "the larger flow and NAT maps need 37MiB, 40MiB is available and 32MiB is to stay free"
+        );
+        // Unknown available memory: as before.
+        assert_eq!(hold(0, 1 << 30), (desired, None));
+        // No growth, nothing to hold, whatever the memory.
+        assert_eq!(hold_map_growth_to_memory(&actual, actual, true, &names, &tc_layout, &|| 1, 1 << 30), (actual, None));
+        let smaller = MapCapacities { flows: 32768, nat_ports: 16384, ..actual };
+        assert_eq!(hold_map_growth_to_memory(&actual, smaller, true, &names, &tc_layout, &|| 1, 1 << 30), (smaller, None));
+        // Only one of them grows: only that one is held.
+        let flows_only = MapCapacities { nat_ports: 32768, ..desired };
+        assert_eq!(hold_map_growth_to_memory(&actual, flows_only, true, &names, &tc_layout, &|| 1, 1 << 30).0, actual);
+        // The first NAT rule sizes the NAT maps of an engine without NAT;
+        // IPv6 rules size the IPv6 maps; neither is held, and they take the
+        // held capacities.
+        let no_nat = MapCapacities { nat_ports: OLD_BANK_PLACEHOLDER_ENTRIES, ..actual };
+        let with_nat = MapCapacities { nat_ports: 32768, ..actual };
+        assert_eq!(hold_map_growth_to_memory(&no_nat, with_nat, true, &names, &tc_layout, &|| 1, 1 << 30), (with_nat, None));
+        let (held, short) = hold_map_growth_to_memory(&actual, MapCapacities { ipv6: true, ..desired }, true, &names, &tc_layout, &|| 1, 1 << 30);
+        assert_eq!(held, MapCapacities { ipv6: true, ..actual });
+        assert!(short.is_some());
+        // An engine without NAT does not count or hold NAT maps.
+        let (held, _) = hold_map_growth_to_memory(&actual, desired, false, &names, &tc_layout, &|| 1, 1 << 30);
+        assert_eq!(held.flows, actual.flows);
+        assert_eq!(held.nat_ports, desired.nat_ports, "include_nat off: the NAT capacity is not the engine's");
+        // A first load (no maps yet) is no growth.
+        let none = MapCapacities::default();
+        assert_eq!(hold_map_growth_to_memory(&none, desired, true, &names, &tc_layout, &|| 1, 1 << 30), (desired, None));
+    }
+
+    #[test]
+    fn capacities_apply_alone() {
+        let names = dual_stack_names();
+        let mut spec = dual_stack_spec();
+        let c = MapCapacities { rules: 2048, flows: 16384, nat_ports: 8192, ipv6: false };
+        apply_map_capacities(&mut spec, &c, true, &names).unwrap();
+        assert_eq!((spec["rules_v4"], spec["stats_v4"], spec["flows_v4"], spec["nat_ports_v4"], spec["nat_peers_v4"]), (2048, 2048, 16384, 8192, 8192));
+        assert_eq!((spec["rules_v6"], spec["flows_v6"], spec["nat_ports_v6"]), (1, 1, 1));
     }
 
     #[test]

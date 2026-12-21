@@ -413,6 +413,7 @@ impl LinuxKernelRuleRuntime {
             ipv6_wanted,
             &st.degraded_source,
         );
+        let memory_hold = kernel_runtime_degraded_memory_hold(st.coll.as_deref(), &actual, &degraded, true);
         st.observability.update_degraded(degraded.active, &now);
         let obs = st.observability.snapshot();
 
@@ -421,7 +422,8 @@ impl LinuxKernelRuleRuntime {
             available,
             available_reason: reason,
             degraded: degraded.active,
-            degraded_reason: degraded.reason,
+            degraded_reason: kernel_runtime_degraded_reason_with_memory(degraded.reason, memory_hold.as_ref()),
+            map_growth_memory_pressure: memory_hold.is_some(),
             loaded: st.coll.is_some(),
             ipv6_maps: st.coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(st.coll.as_deref(), &actual, ipv6_wanted),
@@ -1789,7 +1791,8 @@ pub mod pending {
     // ---- 3b-5: pressure, degraded state, diagnostics (ported; re-exported here) ----
 
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
+        kernel_map_growth_waits, kernel_runtime_degraded_memory_hold, kernel_runtime_degraded_reason_with_memory, kernel_runtime_ipv6_maps_growth_ready,
+        tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
     };
     pub use crate::kernel_runtime_diag_linux::{apply_kernel_runtime_diag_view, snapshot_kernel_runtime_diag_from_map, KernelRuntimeDiagSnapshot};
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;

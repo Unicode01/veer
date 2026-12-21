@@ -6,7 +6,9 @@
 //! both the same size. `go_result` leaves those out or halves them, and the
 //! unit tests of capacity.rs cover them. The profiles of the inputs carry no
 //! growth limits, so the maps grow to Go's here; the limits by memory are in
-//! the unit tests too.
+//! the unit tests too, as are the two tiers below 768 MiB that Go does not
+//! have (`go_result` leaves out the profiles they change) and the rule maps'
+//! starting size in the log fields.
 
 use veer_sys::kernelcap::*;
 
@@ -18,14 +20,19 @@ fn profile(v: &[i64]) -> AdaptiveMapProfile {
 /// no longer follows Go's formula.
 fn go_result(func: &str, i: &[i64], out: &str) -> Option<String> {
     let fields = || out.split(' ').collect::<Vec<_>>();
+    let low_memory = i[0] > 0 && (i[0] as u64) < ADAPTIVE_MAP_MEMORY_TIER_LOW;
     match func {
+        "profile_for_total_memory" | "profile_log_fields" if low_memory => None,
+        // Without the memory the bases tell the tier: two more of them.
+        "profile_name" if low_memory || (i[0] == 0 && i[1..4].iter().all(|base| *base <= 32768)) => None,
         "profile_for_total_memory" => {
             let f = fields();
             Some(format!("{} {} {} {}", f[0], f[1], f[2].parse::<i64>().unwrap() / 2, f[3]))
         }
         "profile_log_fields" => {
             let nat = fields().into_iter().find_map(|f| f.strip_prefix("nat_base=")).unwrap();
-            Some(out.replace(&format!("nat_base={nat}"), &format!("nat_base={}", nat.parse::<i64>().unwrap() / 2)))
+            let out = out.replace(&format!("nat_base={nat}"), &format!("nat_base={}", nat.parse::<i64>().unwrap() / 2));
+            Some(format!("{out} rules_base={RULES_MAP_BASE_LIMIT}"))
         }
         // The default profile's NAT base is half of Go's.
         "profile_name" if out == "default" => None,

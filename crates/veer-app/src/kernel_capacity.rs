@@ -14,7 +14,8 @@ use veer_sys::kernelcap::capacity as kernelcap;
 pub use kernelcap::{
     ADAPTIVE_MAP_PROFILE_CUSTOM as KERNEL_ADAPTIVE_MAP_PROFILE_CUSTOM, ADAPTIVE_MAP_PROFILE_DEFAULT as KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT,
     ADAPTIVE_MAP_PROFILE_LARGE as KERNEL_ADAPTIVE_MAP_PROFILE_LARGE, ADAPTIVE_MAP_PROFILE_MEDIUM as KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM,
-    ADAPTIVE_MAP_PROFILE_SMALL as KERNEL_ADAPTIVE_MAP_PROFILE_SMALL, ADAPTIVE_MAP_TARGET_USAGE_PCT as KERNEL_ADAPTIVE_MAP_TARGET_USAGE_PCT,
+    ADAPTIVE_MAP_PROFILE_LOW as KERNEL_ADAPTIVE_MAP_PROFILE_LOW, ADAPTIVE_MAP_PROFILE_SMALL as KERNEL_ADAPTIVE_MAP_PROFILE_SMALL,
+    ADAPTIVE_MAP_PROFILE_TINY as KERNEL_ADAPTIVE_MAP_PROFILE_TINY, ADAPTIVE_MAP_TARGET_USAGE_PCT as KERNEL_ADAPTIVE_MAP_TARGET_USAGE_PCT,
     EGRESS_NAT_AUTO_MAP_FLOOR as KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR, FLOWS_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_FLOWS_MAP_ADAPTIVE_MAX_LIMIT,
     FLOWS_MAP_BASE_LIMIT as KERNEL_FLOWS_MAP_BASE_LIMIT, FLOWS_MAP_PER_ENTRY_FACTOR as KERNEL_FLOWS_MAP_PER_ENTRY_FACTOR,
     NAT_MAP_ADAPTIVE_MAX_LIMIT as KERNEL_NAT_MAP_ADAPTIVE_MAX_LIMIT, NAT_MAP_BASE_LIMIT as KERNEL_NAT_MAP_BASE_LIMIT,
@@ -48,6 +49,34 @@ pub fn current_kernel_adaptive_map_profile() -> KernelAdaptiveMapProfile {
     }
     *KERNEL_ADAPTIVE_MAP_PROFILE_CACHED
         .get_or_init(|| kernel_adaptive_map_profile_for_total_memory(detect_kernel_adaptive_map_total_memory()))
+}
+
+/// MemAvailable for the growth of the flow and NAT maps (0: unknown); tests
+/// set it with [`with_kernel_available_memory_for_test`]. Not in Go.
+pub fn kernel_available_memory() -> u64 {
+    if let Some(available) = *KERNEL_AVAILABLE_MEMORY_OVERRIDE.read() {
+        return available;
+    }
+    veer_sys::kernelcap::detect_available_memory()
+}
+
+static KERNEL_AVAILABLE_MEMORY_OVERRIDE: RwLock<Option<u64>> = RwLock::new(None);
+
+/// Runs `f` with MemAvailable at `available` bytes. Tests that grow maps
+/// serialize on the returned lock.
+#[cfg(test)]
+pub fn with_kernel_available_memory_for_test<R>(available: u64, f: impl FnOnce() -> R) -> R {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::replace(&mut *KERNEL_AVAILABLE_MEMORY_OVERRIDE.write(), Some(available));
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *KERNEL_AVAILABLE_MEMORY_OVERRIDE.write() = self.0;
+        }
+    }
+    let _restore = Restore(previous);
+    f()
 }
 
 /// Go `kernelAdaptiveMapProfileName`.
@@ -296,6 +325,40 @@ mod linux {
             current_kernel_adaptive_map_profile(),
             &kernel_cap_map_names(),
         )
+    }
+
+    /// Writes capacities worked out before into the spec's maps (not in Go).
+    pub fn apply_kernel_map_capacities(spec: &mut CollectionSpec, c: &KernelMapCapacities, include_nat: bool) -> Result<()> {
+        kernelcap::apply_map_capacities(&mut SpecMaps(spec), c, include_nat, &kernel_cap_map_names())
+    }
+
+    /// A growth of the flow and NAT maps the memory did not give
+    /// (kernelcap::MapGrowthMemory). Not in Go.
+    pub type KernelMapGrowthMemory = kernelcap::MapGrowthMemory;
+
+    /// kernelcap::hold_map_growth_to_memory with this host's MemAvailable and
+    /// memory: `desired`, or the flow and NAT capacities of `actual` when the
+    /// maps of `desired` would not leave enough memory available. `layout`
+    /// gives the layouts of the maps to create (from the spec, or the loaded
+    /// collection). Not in Go.
+    pub fn hold_kernel_map_growth_to_memory(
+        actual: &KernelMapCapacities,
+        desired: KernelMapCapacities,
+        include_nat: bool,
+        layout: &dyn Fn(&str) -> Option<kernelcap::MapLayout>,
+    ) -> (KernelMapCapacities, Option<KernelMapGrowthMemory>) {
+        let total = current_kernel_adaptive_map_profile().total_memory_bytes;
+        kernelcap::hold_map_growth_to_memory(actual, desired, include_nat, &kernel_cap_map_names(), layout, &super::kernel_available_memory, total)
+    }
+
+    /// The layouts of a spec's maps, for [`hold_kernel_map_growth_to_memory`].
+    pub fn kernel_spec_map_layout(spec: &CollectionSpec) -> impl Fn(&str) -> Option<kernelcap::MapLayout> + '_ {
+        |name| spec.map(name).map(|m| kernelcap::MapLayout { key_size: m.key_size, value_size: m.value_size, flags: m.flags })
+    }
+
+    /// The layouts of a loaded collection's maps.
+    pub fn kernel_collection_map_layout(coll: &veer_ebpf::Collection) -> impl Fn(&str) -> Option<kernelcap::MapLayout> + '_ {
+        |name| coll.maps.get(name).map(|m| kernelcap::MapLayout { key_size: m.key_size(), value_size: m.value_size(), flags: m.flags() })
     }
 
     /// Whether the engine's IPv6 rule, flow and NAT maps are sized: config
@@ -585,6 +648,8 @@ mod tests {
     fn kernel_adaptive_map_profile_for_total_memory_tiers() {
         for (name, total, flows, nat, floor, max) in [
             ("unknown defaults", 0u64, 262144, 131072, 262144, 1048576),
+            ("tiny memory", 230 << 20, 16384, 8192, 16384, 32768),
+            ("low memory", 480 << 20, 32768, 16384, 32768, 65536),
             ("small memory", (1 << 30) + (512 << 20), 65536, 32768, 65536, 262144),
             ("mid memory", 4 << 30, 131072, 65536, 131072, 524288),
             ("large memory", 8 << 30, 262144, 131072, 262144, 1048576),
@@ -606,6 +671,8 @@ mod tests {
         };
         for (name, profile, want) in [
             ("default", profile(0, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_DEFAULT),
+            ("tiny", profile(230 << 20, 16384, 8192, 16384), KERNEL_ADAPTIVE_MAP_PROFILE_TINY),
+            ("low", profile(480 << 20, 32768, 16384, 32768), KERNEL_ADAPTIVE_MAP_PROFILE_LOW),
             ("small", profile(1 << 30, 65536, 32768, 65536), KERNEL_ADAPTIVE_MAP_PROFILE_SMALL),
             ("medium", profile(4 << 30, 131072, 65536, 131072), KERNEL_ADAPTIVE_MAP_PROFILE_MEDIUM),
             ("large", profile(16 << 30, KERNEL_FLOWS_MAP_BASE_LIMIT, KERNEL_NAT_MAP_BASE_LIMIT, KERNEL_EGRESS_NAT_AUTO_MAP_FLOOR), KERNEL_ADAPTIVE_MAP_PROFILE_LARGE),

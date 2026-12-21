@@ -1061,6 +1061,8 @@ A hot restart or a live update keeps active connections first and may therefore 
 
 The monitoring loop checks for this every 30 seconds: when an engine is degraded and there are no entries in the flow and NAT maps (including the old bank), it is rebuilt once even without a change of rules and gets new maps with the expected capacity (log: `degraded runtime is idle and eligible for fresh map growth`; afterwards `last_reconcile_mode` of the engine is `rebuild` and `degraded` is gone). When the capacity is still too small after such a rebuild (the kernel refused the larger map, for example, and the existing programs and maps keep running), `map_growth_backoff` of the engine is `true` and no rebuild is made for more capacity for 10 minutes; rebuilds caused by changed rules are not affected. The field is left out otherwise.
 
+When the larger maps would not fit into the memory the kernel has available (`MemAvailable`, with a 16th of the host's memory to stay free, at least 32 MiB and at most 512 MiB), the engine keeps its maps: `map_growth_memory_pressure` of the engine is `true`, `degraded_reason` ends with how much memory the larger maps need and how much is available, and the monitoring loop asks for no rebuild until the memory is there. Rebuilds caused by changed rules keep the size as well (log: `flow/nat maps stay at`). The field is left out otherwise.
+
 ## Endpoints in detail
 
 ## 1. Discovery

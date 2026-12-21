@@ -3,7 +3,8 @@
 //! configuration wants (as after a hot restart that kept a predecessor's
 //! maps) and hold nothing rebuilds with maps of the wanted size at the next
 //! reconcile, the one the monitor asks for; it keeps its maps while a flow
-//! is in them; and a growth that fails is not tried again at once.
+//! is in them; a growth that fails is not tried again at once; and a growth
+//! the available memory would not hold waits for it.
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
@@ -15,6 +16,7 @@ use veer_gocompat::time::GoTime;
 
 use crate::core_dataplane_test_support::start_tc_rule_mutation_steady_client_with_duration;
 use crate::dataplane_perf_test_support::*;
+use crate::kernel_capacity::with_kernel_available_memory_for_test;
 use crate::kernel_dualstack_maps_linux::{KERNEL_FLOWS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V4};
 use crate::kernel_ipv6_maps_root_tests::{ipv4_probe, ipv4_rule, reconcile, topology};
 use crate::kernel_runtime_degraded_linux::kernel_runtime_idle_degraded_rebuild_reason;
@@ -118,34 +120,83 @@ fn root_tc_runtime_with_a_flow_keeps_its_maps_with_an_unchanged_entry_set() {
 #[test]
 #[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
 fn root_tc_runtime_waits_after_a_map_growth_that_failed() {
+    // As if the memory held the larger maps: the growth gets to the
+    // kernel, which refuses it.
+    with_kernel_available_memory_for_test(1 << 50, || {
+        let t = topology();
+        let rt = Tc::new(&small_maps());
+        let rules = [ipv4_rule(&t)];
+        reconcile(&rt, &rules, "small maps");
+
+        set_limits(&rt, REFUSED);
+        reconcile(&rt, &rules, "limits the kernel refuses");
+        let waiting = view(&rt);
+        assert_eq!(capacities(&rt), (SMALL, SMALL), "the maps of the collection that keeps running");
+        assert!(waiting.degraded && waiting.map_growth_backoff, "view = {waiting:?}, want degraded and waiting");
+        assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&waiting), "", "no reason for the monitor while the runtime waits");
+        let retry_at = rt.0.state.lock().map_growth_retry_at.clone().expect("a retry time");
+        assert!(GoTime::now().before(&retry_at), "the retry time is ahead");
+
+        // Limits the kernel takes, but the wait is not over.
+        set_limits(&rt, LARGE);
+        reconcile(&rt, &rules, "sane limits while waiting");
+        assert_eq!(view(&rt).last_reconcile_mode, "steady");
+        assert_eq!(capacities(&rt), (SMALL, SMALL), "no rebuild while waiting");
+        assert_eq!(rt.0.state.lock().map_growth_retry_at.clone().map(|at| at.unix_nano()), Some(retry_at.unix_nano()), "the wait is not extended");
+
+        // A changed entry set rebuilds as always, and with nothing in the maps
+        // it takes fresh ones of the wanted size.
+        let other = Rule { id: 3, in_port: DATAPLANE_PERF_FRONT_PORT + 1, ..ipv4_rule(&t) };
+        let both = [rules[0].clone(), other];
+        reconcile(&rt, &both, "a second rule while waiting");
+        let after = view(&rt);
+        assert!(!after.degraded && !after.map_growth_backoff, "view = {after:?}, want not degraded and no wait");
+        assert_eq!(capacities(&rt), (LARGE, LARGE), "flow and NAT maps after the changed entry set");
+        ipv4_probe(&t, "after the changed entry set");
+    });
+}
+
+// Too little memory available for the larger maps: the unchanged entry set
+// stays steady on the maps it has, the view says why and the monitor is
+// given no reason; a changed entry set keeps the size too. Once the memory
+// is there, the monitor's reason is back and the maps grow.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_tc_runtime_map_growth_waits_for_memory() {
     let t = topology();
     let rt = Tc::new(&small_maps());
     let rules = [ipv4_rule(&t)];
     reconcile(&rt, &rules, "small maps");
-
-    set_limits(&rt, REFUSED);
-    reconcile(&rt, &rules, "limits the kernel refuses");
-    let waiting = view(&rt);
-    assert_eq!(capacities(&rt), (SMALL, SMALL), "the maps of the collection that keeps running");
-    assert!(waiting.degraded && waiting.map_growth_backoff, "view = {waiting:?}, want degraded and waiting");
-    assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&waiting), "", "no reason for the monitor while the runtime waits");
-    let retry_at = rt.0.state.lock().map_growth_retry_at.clone().expect("a retry time");
-    assert!(GoTime::now().before(&retry_at), "the retry time is ahead");
-
-    // Limits the kernel takes, but the wait is not over.
     set_limits(&rt, LARGE);
-    reconcile(&rt, &rules, "sane limits while waiting");
-    assert_eq!(view(&rt).last_reconcile_mode, "steady");
-    assert_eq!(capacities(&rt), (SMALL, SMALL), "no rebuild while waiting");
-    assert_eq!(rt.0.state.lock().map_growth_retry_at.clone().map(|at| at.unix_nano()), Some(retry_at.unix_nano()), "the wait is not extended");
 
-    // A changed entry set rebuilds as always, and with nothing in the maps
-    // it takes fresh ones of the wanted size.
     let other = Rule { id: 3, in_port: DATAPLANE_PERF_FRONT_PORT + 1, ..ipv4_rule(&t) };
     let both = [rules[0].clone(), other];
-    reconcile(&rt, &both, "a second rule while waiting");
-    let after = view(&rt);
-    assert!(!after.degraded && !after.map_growth_backoff, "view = {after:?}, want not degraded and no wait");
-    assert_eq!(capacities(&rt), (LARGE, LARGE), "flow and NAT maps after the changed entry set");
-    ipv4_probe(&t, "after the changed entry set");
+    with_kernel_available_memory_for_test(16 << 20, || {
+        reconcile(&rt, &rules, "larger limits, little memory");
+        let short = view(&rt);
+        assert_eq!(short.last_reconcile_mode, "steady", "view = {short:?}");
+        assert_eq!(capacities(&rt), (SMALL, SMALL), "the maps keep their size");
+        assert!(short.degraded && short.map_growth_memory_pressure && !short.map_growth_backoff, "view = {short:?}");
+        assert!(short.degraded_reason.contains("growth waits for memory: the larger flow and NAT maps need"), "reason = {:?}", short.degraded_reason);
+        assert_eq!(kernel_runtime_idle_degraded_rebuild_reason(&short), "", "no reason for the monitor");
+
+        // A changed entry set keeps the size too. (No probe here: its flow
+        // would keep the maps from growing below.)
+        reconcile(&rt, &both, "a second rule, little memory");
+        let changed = view(&rt);
+        assert_eq!(capacities(&rt), (SMALL, SMALL), "the maps keep their size");
+        assert!(changed.map_growth_memory_pressure && changed.active_entries == 2, "view = {changed:?}");
+    });
+
+    with_kernel_available_memory_for_test(64 << 30, || {
+        let ready = view(&rt);
+        assert!(ready.degraded && !ready.map_growth_memory_pressure, "view = {ready:?}");
+        let reason = kernel_runtime_idle_degraded_rebuild_reason(&ready);
+        assert!(reason.contains("idle and eligible for fresh map growth"), "the monitor's reason = {reason:?}");
+        reconcile(&rt, &both, "the memory is there");
+        assert_eq!(capacities(&rt), (LARGE, LARGE), "flow and NAT maps after the growth");
+        let grown = view(&rt);
+        assert!(!grown.degraded && !grown.map_growth_memory_pressure, "view = {grown:?}");
+        ipv4_probe(&t, "after the growth");
+    });
 }

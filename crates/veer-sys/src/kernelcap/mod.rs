@@ -126,6 +126,30 @@ pub fn detect_adaptive_map_total_memory() -> u64 {
     }
 }
 
+/// MemAvailable of /proc/meminfo in bytes: what the kernel can give
+/// without swapping (3.14+). 0 when it cannot be read (not in Go).
+pub fn detect_available_memory() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| parse_meminfo_available(&text)).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// The MemAvailable line of /proc/meminfo in bytes ("MemAvailable:  123 kB").
+pub fn parse_meminfo_available(text: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let mut fields = rest.split_whitespace();
+    let value: u64 = fields.next()?.parse().ok()?;
+    match fields.next() {
+        Some("kB") => value.checked_mul(1024),
+        _ => None,
+    }
+}
+
 /// Go `combineCapability`: available when every check is, else one reason
 /// listing what is missing.
 pub fn combine_capability(label: &str, checks: &[&CapabilityCheck]) -> CapabilityCheck {
@@ -211,6 +235,15 @@ pub fn kernel_capability_warnings(caps: &KernelCapabilities) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meminfo_available_in_bytes() {
+        let text = "MemTotal:        3922000 kB\nMemFree:          100000 kB\nMemAvailable:    2048000 kB\nBuffers: 1 kB\n";
+        assert_eq!(parse_meminfo_available(text), Some(2048000 * 1024));
+        assert_eq!(parse_meminfo_available("MemTotal: 1 kB\n"), None, "kernels before 3.14");
+        assert_eq!(parse_meminfo_available("MemAvailable: x kB\n"), None);
+        assert_eq!(parse_meminfo_available("MemAvailable: 12\n"), None, "no unit");
+    }
 
     #[test]
     fn combine_capability_reports_all_missing_reasons() {

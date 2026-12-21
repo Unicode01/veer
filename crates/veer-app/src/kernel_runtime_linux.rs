@@ -2045,8 +2045,7 @@ impl TcRuntimeState {
             return self.fail_reconcile_locked(results, rules, msg, format!("kernel dataplane reconcile: object validation failed: {msg}"));
         }
         let (rules_map_limit, flows_map_limit, nat_map_limit) = limits;
-        let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
-            &mut spec,
+        let desired_capacities = desired_kernel_map_capacities_with_occupancy(
             rules_map_limit,
             flows_map_limit,
             nat_map_limit,
@@ -2056,7 +2055,17 @@ impl TcRuntimeState {
             normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
             plan.desired_capacities.ipv6,
-        ) {
+        );
+        // A growth the memory does not give waits (not in Go).
+        let desired_capacities = kernel_runtime_rebuild_map_capacities(
+            "kernel dataplane reconcile",
+            self.coll.as_deref(),
+            &self.current_map_capacities_locked(),
+            desired_capacities,
+            true,
+            &spec,
+        );
+        let desired_capacities = match apply_kernel_map_capacities(&mut spec, &desired_capacities, true).map(|()| desired_capacities) {
             Ok(capacities) => capacities,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -5993,7 +6002,7 @@ pub mod pending {
 
     pub use crate::kernel_runtime_chain_linux::new_ordered_kernel_rule_runtime;
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_runtime_ipv6_maps_growth_ready, kernel_runtime_needs_map_growth, prepared_kernel_rules_need_egress_nat_auto_map_floors,
+        kernel_runtime_ipv6_maps_growth_ready, kernel_runtime_needs_map_growth, kernel_runtime_rebuild_map_capacities, prepared_kernel_rules_need_egress_nat_auto_map_floors,
         tc_kernel_runtime_configured_map_limits, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE, KERNEL_RUNTIME_DEGRADED_SOURCE_NONE,
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
@@ -6046,7 +6055,7 @@ pub mod pending {
     pub use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
     pub use crate::kernel_bridge_path_hold_linux::{log_kernel_path_holds, KernelBridgePathHold, KernelFlowRevisionSet};
     pub use crate::kernel_capacity::{
-        apply_kernel_map_capacities_with_occupancy, desired_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets,
+        apply_kernel_map_capacities, desired_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets,
         kernel_ipv6_maps_wanted, kernel_map_is_placeholder, to_kernel_cap_count_snapshot, KernelMapCapacities,
     };
     pub use crate::kernel_dualstack_maps_linux::{

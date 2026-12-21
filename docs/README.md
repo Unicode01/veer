@@ -445,11 +445,15 @@ With `kernel_flows_map_limit` and `kernel_nat_ports_map_limit` at `0`, the TC an
 
 | Host memory | Flow map at the start | Flow map grows to | NAT connections at that size | Kernel memory at that size: IPv4 only / with IPv6 |
 | --- | ---: | ---: | ---: | ---: |
-| below 2 GiB | 65536 | 262144 | about 131,000 | 73 / 172 MiB |
+| below 384 MiB (hosts sold with 256 MB) | 16384 | 32768 | about 16,000 | 9 / 22 MiB |
+| 384 MiB up to 768 MiB (512 MB) | 32768 | 65536 | about 33,000 | 18 / 43 MiB |
+| 768 MiB up to 2 GiB | 65536 | 262144 | about 131,000 | 73 / 172 MiB |
 | 2 GiB up to 8 GiB | 131072 | 524288 | about 262,000 | 146 / 344 MiB |
 | 8 GiB and more, or unknown | 262144 | 1048576 | about 524,000 | 292 / 688 MiB |
 
 - A map takes its memory when it is created, not when it fills up. That is why the limit follows the memory: until 2026-12 it was 1048576 entries on every host, and a flood of connections could use up the memory of a small one. The numbers are for the flow and NAT maps of one engine (measured on kernel 6.12). While a rebuild enlarges the maps, the old ones stay until their connections have moved or ended, and take their memory on top.
+- The memory is what the kernel reports, after its own reservations: about 230 MiB on a host sold with 256 MB, 480 MiB with 512 MB. On the two smallest tiers the rule maps also start smaller, at 2048 and 4096 entries instead of 16384: at 16384 the rule, IPv6 rule and statistics maps of one engine take about 9 MiB on four CPUs. They grow with the rules as on every host.
+- Before the maps grow, the engine checks the memory the kernel has available (`MemAvailable`, on every kernel version): the larger flow and NAT maps have to fit, with a 16th of the host's memory left over (at least 32 MiB, at most 512 MiB). If they do not, the maps keep their size, the engine shows as degraded with `map_growth_memory_pressure` and says how much memory was short (see [API.md](API.md)), and the growth waits until the memory is there.
 - A configured capacity is used as it is, also above these limits. Configure one when the host has the memory for more connections, or when it should use less: `kernel_flows_map_limit` alone is enough to make both maps smaller.
 - The memory counted is that of the whole machine as the kernel reports it. A lower memory limit of a container or cgroup is not seen; configure the capacity there.
 - A hot restart takes over the maps at the size they have. Maps that an earlier version let grow beyond the limit keep that size until the engine next creates them anew, at the latest with a cold restart.
