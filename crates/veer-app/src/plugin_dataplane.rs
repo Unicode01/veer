@@ -421,7 +421,9 @@ impl ProcessManager {
     pub fn reconcile_plugin_dataplane_for_catalog(&self, catalog: &PluginCatalog) -> (PluginRuntimeSnapshot, bool) {
         let mut snapshots = Vec::with_capacity(2);
         let mut redistributed = false;
-        self.sync_device_hook_outputs(catalog);
+        let outputs = crate::plugin_hook_bindings::plugin_hook_outputs(catalog);
+        self.sync_device_hook_outputs(outputs.clone());
+        *self.hook_outputs.lock() = outputs;
         let pipeline = kernel_plugin_pipeline(self);
         if let Some(runtime) = pipeline {
             if self.kernel_runtime.as_deref().is_some_and(|rt| rt.as_with_plugin_catalog().is_some()) {
@@ -436,6 +438,10 @@ impl ProcessManager {
             let independent =
                 if pipeline.is_some() { plugin_catalog_with_hook_engines(catalog, &[crate::plugin_runtime::PLUGIN_ENGINE_NETFILTER]) } else { catalog.clone() };
             snapshots.push(plugin_runtime.reconcile(&independent));
+        }
+        if !redistributed {
+            // A redistribution did it.
+            self.sync_receive_steering();
         }
         if snapshots.is_empty() {
             return (plugin_manifest_only_runtime_snapshot(catalog), redistributed);

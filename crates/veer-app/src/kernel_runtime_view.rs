@@ -74,6 +74,7 @@ impl ProcessManager {
             resp.traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
             resp.kernel_tc_flow_cache = cfg.kernel_tc_flow_cache_enabled();
             resp.device_table = cfg!(target_os = "linux") && cfg.device_table;
+            resp.kernel_receive_steering = cfg!(target_os = "linux") && cfg.kernel_receive_steering;
             resp.tc_diagnostics_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
             resp.tc_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG) || resp.tc_diagnostics_verbose;
             resp.kernel_rules_map_configured_limit = cfg.kernel_rules_map_limit;
@@ -93,6 +94,7 @@ impl ProcessManager {
         (resp.kernel_flows_map_base_limit, resp.kernel_nat_map_base_limit, resp.kernel_egress_nat_auto_floor) =
             veer_sys::kernelcap::capacity::adaptive_map_profile_starting_limits(&profile);
         resp.kernel_maps_on_demand = profile.on_demand;
+        resp.kernel_receive_steering_ports = self.receive_steering_report();
         if resp.kernel_rules_map_capacity_mode.is_empty() {
             resp.kernel_rules_map_capacity_mode = kernel_rules_map_capacity_mode(0).to_string();
         }

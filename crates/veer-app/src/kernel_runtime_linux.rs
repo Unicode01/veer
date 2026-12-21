@@ -1490,6 +1490,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         }
     }
 
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.attached_link_indexes()
+    }
+
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
     }

@@ -274,6 +274,7 @@ Authorization: Bearer <api_key>
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
 - `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.zh-CN.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取
 - `kernel_maps_preallocate`：内核 flow 和 NAT map 是否在创建时就占好全部表项的内存，默认 `false`。关闭时，Linux 6.6 及以上的这些 map 只在连接加入一项时才为它取内存，并且一创建就是该内存档位的最大容量，见下文“map 自适应容量”；更早的内核始终预先占好。设为 `true` 保持旧版本的做法。启动时读取
+- `kernel_receive_steering`：接收队列不够的端口收到的包是否分给各个 CPU 处理，默认 `false`，见下文“把收到的包分给多个 CPU”。启动时读取
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
 - `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.zh-CN.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.zh-CN.md)。启动时读取，改动后重启（热重启即可）生效
@@ -459,6 +460,21 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 - 填了具体容量就按所填的建，可以超过这些上限。主机内存够用、需要容纳更多连接时可以填大；想少占内存时，只填 `kernel_flows_map_limit` 就能让两种 map 一起变小。
 - 这里的内存是内核报告的整机内存，识别不到容器或 cgroup 的更低限制，这类环境请直接填容量。
 - 热重启按原有大小和原有的分配方式接管 map：旧版本预先分配的 map 会保留到引擎重新创建 map 时，即引擎下一次重建时或 map 空闲时（在此之前运行视图显示它们低于期望容量）。旧版本已经扩到超过上限的 map 会保持原大小，直到引擎下次重建 map；最迟在冷重启时变小。热重启回 v0.7.0 或更早的版本时，旧版本认为按连接取内存的 map 不兼容，会改用新建的 map（数据面冷启动），内核里的连接随之中断；那个版本的 `hot-restart check` 会给出 `cold`。
+
+### 把收到的包分给多个 CPU
+
+包在哪个 CPU 上收到，就在哪个 CPU 上转发。有多个接收队列的网卡会把连接分到各个队列，但只有一个队列的网卡（很多虚拟机和小主板都是）把所有的包交给一个 CPU；看不懂帧内容的网卡也一样：PPPoE 会话下面，多数网卡把所有的包放进一个队列。那个 CPU 跑满之后，别的 CPU 帮不上忙。
+
+打开 `kernel_receive_steering` 后，Veer 在这些端口上打开内核的收包分配（RPS，`/sys/class/net/<port>/queues/rx-<n>/rps_cpus`），内核在驱动之后、转发程序运行之前按连接分包。单条连接始终在一个 CPU 上，不会变快。
+
+- 哪些端口：有转发的接口下面的网卡，即网桥或 bond 的各端口、VLAN 的父接口，以及 `pppoe_client` 的 PPPoE 会话下面的物理口。一头通到别的网络命名空间的 veth 也算。每个 CPU 都有队列的端口保持原样，除非它在会话下面。
+- 哪些 CPU：所有在线的；网卡所在内存节点的 CPU 多于一个时只用这些。
+- 别人设过的掩码保留不动。Veer 自己设的，在端口不再使用时、正常停止时，以及关掉设置后的下一次启动时去掉；热重启保留。
+- 代价：把包交给另一个 CPU 本身要花 CPU 时间，还要唤醒那个 CPU，所以只有一个 CPU 成为瓶颈时才划算。这就是它默认关闭的原因。
+- 对驱动里的程序不起作用：native XDP 在它之前运行。TC 引擎和 generic XDP 在它之后。
+- 仍有丢包、而大部分包还是一个 CPU 在收时，看 `/proc/net/softnet_stat` 的第二列：CPU 之间的队列能放 `net.core.netdev_max_backlog` 个包，默认 1000。
+
+做了什么见 `GET /api/kernel/runtime` 的 `kernel_receive_steering_ports`（[API.md](API.zh-CN.md)）。
 
 ## 托管网络
 

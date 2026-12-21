@@ -274,6 +274,7 @@ Main settings:
   - When downgrading to an old version that does not know shared ports (a hot restart back to it), the old version's orphan cleanup deletes the records of shared ports and may then give a port that still has shared mappings to full cone. Until those shared connections have ended, replies to a full cone mapping that talks to the same peer may be handed to a shared connection. Established connections themselves are not affected
 - `kernel_ipv6_maps`: whether the kernel's IPv6 rule, flow and NAT maps (`rules_v6`, `flows_v6`, `nat_ports_v6`, `nat_peers_v6`) are created at full capacity from the start, `false` by default (on demand). When off, the TC and XDP engines each create these maps as one-entry placeholders while there are no IPv6 rules, which saves memory, and the periodic maintenance walks only the IPv4 maps. When the first IPv6 rule arrives the engine is rebuilt once with IPv6 maps of the normal capacity, without restarting the daemon, and established IPv4 connections are kept (see [KERNEL.md](KERNEL.md#ipv6-maps-on-demand) for the process). With `true` the IPv6 maps always have the full capacity (the old behaviour). Read at start
 - `kernel_maps_preallocate`: whether the kernel flow and NAT maps reserve the memory of all their entries when they are created, `false` by default. When off, on Linux 6.6 and later they take the memory of an entry only when a connection adds it and are created at once at the largest size of the host's memory tier, see "Adaptive map capacity" below; older kernels always reserve it. `true` keeps the way of earlier versions. Read at start
+- `kernel_receive_steering`: whether packets received on ports with too few receive queues are spread over the CPUs, `false` by default, see "Spreading received packets over the CPUs" below. Read at start
 - `kernel_tc_flow_cache`: the TC flow cache, on by default; `false` can make sense when almost all traffic is short connections, see the trade-offs in the Dataplane section below
 - `xdp_generic`: allows XDP programs (the XDP forwarding engine and XDP plugins) to attach in generic mode when the network driver has no native XDP, on by default; `false` allows native mode only. The entry of the same name in an old configuration's `experimental_features` no longer has any effect, and the deployment script deletes it
 - `device_table`: the device table, off by default. When on, the TC dataplane counts, limits and blocks traffic per LAN device (MAC address); the API is in [API.md](API.md#11-device-table), the design in [DEVICES.md](DEVICES.md). Read at start, so a change needs a restart (a hot restart is enough)
@@ -459,6 +460,21 @@ With `kernel_flows_map_limit` and `kernel_nat_ports_map_limit` at `0`, the TC an
 - A configured capacity is used as it is, also above these limits. Configure one when the host has the memory for more connections, or when it should use less: `kernel_flows_map_limit` alone is enough to make both maps smaller.
 - The memory counted is that of the whole machine as the kernel reports it. A lower memory limit of a container or cgroup is not seen; configure the capacity there.
 - A hot restart takes over the maps at the size they have, and as they allocate: the preallocated maps of an earlier version stay until the engine creates its maps anew, at its next rebuild or once they are idle (until then the runtime view shows them below the wanted size). Maps that an earlier version let grow beyond the limit keep that size until the engine next creates them anew, at the latest with a cold restart. A hot restart back to v0.7.0 or earlier finds maps that allocate per entry incompatible and falls back to fresh maps (a cold restart of the dataplane), which ends the connections in the kernel; that version's `hot-restart check` says `cold`.
+
+### Spreading received packets over the CPUs
+
+A packet is forwarded on the CPU it was received on. A card with several receive queues divides the connections among them, but a card with one queue, as many virtual machines and small boards have, hands every packet to one CPU, and so does a card that cannot see into the frames: under a PPPoE session most cards put everything into one queue. When that CPU is full, the others do not help.
+
+With `kernel_receive_steering` on, Veer turns on the kernel's receive packet steering (RPS, `/sys/class/net/<port>/queues/rx-<n>/rps_cpus`) on those ports, and the kernel divides the packets by connection right after the driver, before the forwarding programs run. A single connection stays on one CPU and does not get faster.
+
+- Which ports: the cards below the interfaces with forwarding, that is the ports of a bridge or bond and the parent of a VLAN, and the port under a PPPoE session of `pppoe_client`. The other end of a veth pair that leads into another network namespace counts too. A port with a queue for every CPU is left as it is, unless it is under a session.
+- Which CPUs: all that are online, or those of the card's own memory node when it has more than one.
+- A mask somebody else set is kept. Veer's own are taken away when the port is no longer used, at a normal stop, and at the next start with the setting off; a hot restart keeps them.
+- The cost: handing a packet to another CPU takes CPU time of its own and wakes that CPU, so it pays when one CPU is the limit and not otherwise. That is why it is off by default.
+- It does nothing for programs in the driver: native XDP runs before it. The TC engine and generic XDP run after it.
+- When packets are lost with one CPU still receiving most of them, look at the second column of `/proc/net/softnet_stat`: the queue between the CPUs holds `net.core.netdev_max_backlog` packets, 1000 by default.
+
+What it did is in `kernel_receive_steering_ports` of `GET /api/kernel/runtime` ([API.md](API.md)).
 
 ## Managed networks
 

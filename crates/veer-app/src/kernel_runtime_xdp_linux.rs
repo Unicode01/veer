@@ -827,6 +827,10 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
         st.current_availability_locked(&GoTime::now())
     }
 
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.attached_link_indexes()
+    }
+
     fn reconcile(&self, rules: &[Rule]) -> Result<KernelRuleApplyResults> {
         self.reconcile_rules(rules)
     }

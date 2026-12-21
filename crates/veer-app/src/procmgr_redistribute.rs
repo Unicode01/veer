@@ -461,6 +461,7 @@ impl ProcessManager {
 
         self.device_inventory.set_egress_lan(&device_lan);
         self.sync_device_table(&device_lan, &device_wan);
+        self.sync_receive_steering();
 
         let (enabled_rules, enabled_ranges, mut rule_assignments, mut range_assignments) =
             build_userspace_assignments(&rules, &ranges, &rule_plans, &range_plans, cfg.max_workers);

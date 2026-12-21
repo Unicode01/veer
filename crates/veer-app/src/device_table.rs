@@ -1474,9 +1474,9 @@ impl crate::procmgr::ProcessManager {
 
     /// The hooks of `catalog` that say where they send what they take (the
     /// PPPoE client's from its boundary to the physical port).
-    pub fn sync_device_hook_outputs(&self, catalog: &crate::model::PluginCatalog) {
+    pub fn sync_device_hook_outputs(&self, outputs: Vec<HookOutput>) {
         let Some(table) = self.enabled_device_table() else { return };
-        table.set_hook_outputs(crate::plugin_hook_bindings::plugin_hook_outputs(catalog), host_device_network().as_ref());
+        table.set_hook_outputs(outputs, host_device_network().as_ref());
     }
 
     /// A neighbour event from the netlink monitor.

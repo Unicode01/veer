@@ -722,6 +722,10 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.entries.iter().flat_map(|item| item.rt.forwarding_link_indexes()).collect()
+    }
+
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         for item in &self.entries {
             item.rt.note_bridge_qdisc(link_index, parent);

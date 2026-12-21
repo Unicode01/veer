@@ -34,6 +34,7 @@ pub mod device_inventory;
 #[cfg(target_os = "linux")]
 pub mod device_inventory_linux;
 pub mod device_table;
+pub mod receive_steering;
 #[cfg(target_os = "linux")]
 pub mod device_table_linux;
 pub mod effective_network_plan;

@@ -694,6 +694,12 @@ pub struct ProcessManager {
     pub plugin_mutation_gate: PluginMutationGate,
     /// The terminal table (crate::device_table); None in bare managers.
     pub device_table: Option<crate::device_table::DeviceTable>,
+    /// Receive packet steering (crate::receive_steering); None in bare
+    /// managers.
+    pub receive_steering: Option<crate::receive_steering::ReceiveSteering>,
+    /// Where the plugins' hooks send what they take, as of the last
+    /// reconcile of the plugin dataplane.
+    pub hook_outputs: Mutex<Vec<crate::device_table::HookOutput>>,
     /// The last kernel memory view (crate::kernel_memory); locks itself.
     pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
     /// The device inventory's LAN interfaces and probe pacing
@@ -769,6 +775,8 @@ impl ProcessManager {
             plugin_catalog_cache: PluginCatalogCache::default(),
             plugin_mutation_gate: PluginMutationGate::default(),
             device_table: None,
+            receive_steering: None,
+            hook_outputs: Mutex::new(Vec::new()),
             kernel_memory: Default::default(),
             device_inventory: Default::default(),
             state: Mutex::new(PmState::default()),
@@ -869,6 +877,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         ipv6_runtime: new_ipv6_assignment_runtime(),
         kernel_runtime: new_kernel_rule_runtime(&cfg),
         device_table: Some(crate::device_table::new_device_table(&cfg, Some(db.clone()))),
+        receive_steering: crate::receive_steering::new_receive_steering(&cfg),
         listener: Mutex::new(Some(ln)),
         ..ProcessManager::bare()
     });

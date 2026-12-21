@@ -296,6 +296,10 @@ veer_gocompat::go_json_struct! {
         /// memory allows (docs/README.md "Adaptive map capacity"). Read at
         /// start. Not in Go.
         pub kernel_maps_preallocate: bool => "kernel_maps_preallocate" [omitempty],
+        /// Receive packet steering on the ports the forwarding receives on
+        /// (crate::receive_steering, docs/README.md). Read at start. Not in
+        /// Go.
+        pub kernel_receive_steering: bool => "kernel_receive_steering" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -442,6 +446,21 @@ veer_gocompat::go_json_struct! {
         pub package: String => "package",
         pub version: String => "version",
         pub source_dir: String => "source_dir",
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A port of crate::receive_steering. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct ReceiveSteeringPort ["app.ReceiveSteeringPort"] {
+        pub interface: String => "interface",
+        /// Its receive queues, and the CPUs its packets may go to.
+        pub queues: i64 => "queues" as "int",
+        pub cpus: i64 => "cpus" as "int",
+        /// `on`, `queues` (it has a queue for every CPU), `kept` (somebody
+        /// else set the CPUs) or `failed`, with the error.
+        pub state: String => "state",
+        pub error: String => "error" [omitempty],
     }
 }
 
@@ -1011,6 +1030,10 @@ veer_gocompat::go_json_struct! {
         /// profile, which the base limits then are (config
         /// `kernel_maps_preallocate`, Linux 6.6 and later). Not in Go.
         pub kernel_maps_on_demand: bool => "kernel_maps_on_demand" [omitempty],
+        /// Config `kernel_receive_steering`, and what it did with each port
+        /// the forwarding receives on. Not in Go.
+        pub kernel_receive_steering: bool => "kernel_receive_steering" [omitempty],
+        pub kernel_receive_steering_ports: GoSlice<ReceiveSteeringPort> => "kernel_receive_steering_ports" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",
         pub kernel_flows_map_base_limit: i64 => "kernel_flows_map_base_limit" [omitempty] as "int",

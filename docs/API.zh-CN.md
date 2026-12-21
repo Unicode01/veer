@@ -1066,6 +1066,8 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 `kernel_maps_on_demand` 为 `true` 表示各引擎的 flow 和 NAT map 只在连接加入一项时才为它取内存（`BPF_F_NO_PREALLOC`），并且一开始就是主机内存档位允许的最大容量；这时 `kernel_flows_map_base_limit`、`kernel_nat_map_base_limit` 和 `kernel_egress_nat_auto_floor` 就是这些容量。Linux 6.6 及以上默认如此，设置了 `kernel_maps_preallocate` 时除外；其他情况下字段省略。见 [README.md](README.zh-CN.md#map-自适应容量)。
 
+`kernel_receive_steering` 为 `true` 表示 Veer 把接收队列不够的端口收到的包分给各个 CPU（`kernel_receive_steering`，见[手册](README.zh-CN.md)的“把收到的包分给多个 CPU”）。这时 `kernel_receive_steering_ports` 每个端口一项：`interface`、`queues`（它的接收队列数）、`cpus`（它的包可以去的 CPU 数）、`state` 和 `error`。`state` 是 `on`（由 Veer 分配）、`queues`（保持原样：每个 CPU 都有队列，或只有一个 CPU）、`kept`（别人设过 CPU）或 `failed`（原因在 `error`）。设置关闭时没有这两个字段。
+
 引擎的 `diag_map_alloc_fail` 统计因为内核分不出元素内存（`-ENOMEM`）而失败的连接 flow 记录和 NAT 端口预留。只有不预分配元素的 map 在更新时才分配内存；map 已满不计入这里。为零时该字段省略。
 
 ## 详细接口

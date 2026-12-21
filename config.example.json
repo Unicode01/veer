@@ -67,6 +67,7 @@
   "device_table": false,
   "kernel_ipv6_maps": false,
   "kernel_maps_preallocate": false,
+  "kernel_receive_steering": false,
   "experimental_features": {
     "bridge_xdp": false,
     "kernel_traffic_stats": false,

@@ -390,6 +390,7 @@ impl ProcessManager {
         // A port that joined or left a LAN bridge, or an interface that came
         // or went, can change which rate limits are paced.
         self.refresh_device_pacing();
+        self.note_receive_steering_link(update.ifinfomsg.index, update.link.attrs.master_index, update.header.ty == RTM_DELLINK);
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;
         }

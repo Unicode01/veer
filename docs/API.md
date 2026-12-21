@@ -1066,6 +1066,8 @@ When the larger maps would not fit into the memory the kernel has available (`Me
 
 `kernel_maps_on_demand` being `true` means that the flow and NAT maps of the engines take memory for an entry only when a connection adds it (`BPF_F_NO_PREALLOC`) and start at the largest size the host's memory tier allows; `kernel_flows_map_base_limit`, `kernel_nat_map_base_limit` and `kernel_egress_nat_auto_floor` are then those sizes. It is the default on Linux 6.6 and later, unless `kernel_maps_preallocate` is set; the field is left out otherwise. See [README.md](README.md#adaptive-map-capacity).
 
+`kernel_receive_steering` being `true` means that Veer spreads the packets received on ports with too few receive queues over the CPUs (`kernel_receive_steering`, "Spreading received packets over the CPUs" in [the manual](README.md)). `kernel_receive_steering_ports` then has an item per port: `interface`, `queues` (its receive queues), `cpus` (the CPUs its packets may go to), `state` and `error`. `state` is `on` (spread by Veer), `queues` (left alone, it has a queue for every CPU, or there is one CPU), `kept` (somebody else set the CPUs) or `failed`, with the reason in `error`. Both fields are missing when the setting is off.
+
 `diag_map_alloc_fail` of an engine counts flow records and NAT port reservations of connections that failed because the kernel had no memory for the element (`-ENOMEM`). Only maps without preallocated elements allocate memory on an update; a full map is not counted here. The field is left out while it is zero.
 
 ## Endpoints in detail

@@ -126,6 +126,11 @@ impl ProcessManager {
         if let Some(rt) = &self.kernel_runtime {
             log_shutdown_step("stop kernel runtime", || rt.close());
         }
+        // A hot restart keeps the ports as they are: the successor finds
+        // them in the record.
+        if let Some(steering) = self.receive_steering.as_ref().filter(|steering| steering.enabled() && !userspace_worker_preserve_on_close()) {
+            steering.release();
+        }
         self.cleanup_plugin_catalog_snapshot();
 
         let listener = self.listener.lock().take();
