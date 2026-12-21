@@ -214,7 +214,7 @@ fn plugin_map_handoff_metadata_encodes_like_go() {
 /// An empty collection spec (the embedded object with its maps and
 /// programs removed; the spec has no public constructor).
 fn empty_spec() -> CollectionSpec {
-    let mut spec = CollectionSpec::from_bytes(crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT).expect("parse the embedded tc object");
+    let mut spec = CollectionSpec::from_bytes(&crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get()).expect("parse the embedded tc object");
     spec.maps.clear();
     spec.programs.clear();
     spec

@@ -461,7 +461,7 @@ mod linux {
                 eprintln!("skipped: forward-tc-bpf.o was not embedded");
                 return None;
             }
-            let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).unwrap();
+            let mut spec = CollectionSpec::from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get()).unwrap();
             let template = spec.maps.values().next().unwrap().clone();
             spec.maps = names
                 .iter()
@@ -539,7 +539,7 @@ mod linux {
                 eprintln!("skipped: forward-tc-bpf.o was not embedded");
                 return;
             }
-            let object = CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).unwrap();
+            let object = CollectionSpec::from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get()).unwrap();
             let c = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
             let active = [
                 KERNEL_FLOWS_MAP_NAME,

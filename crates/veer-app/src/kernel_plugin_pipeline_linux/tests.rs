@@ -611,7 +611,8 @@ fn previous_kernel_plugin_pipeline_object_tracks_definition_changes() {
 /// A spec of only these maps (veer-ebpf builds specs from objects, so this
 /// empties a parsed one; None when the TC object was not embedded).
 fn spec_with_maps(maps: &[(&str, MapType, u32, u32, u32)]) -> Option<CollectionSpec> {
-    let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+    let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+    let object: &[u8] = &object;
     if object.is_empty() {
         eprintln!("skipped: forward-tc-bpf.o was not embedded");
         return None;

@@ -46,7 +46,7 @@ fn embedded_kernel_xdp_plugin_dispatcher_spec_validates() {
         eprintln!("skipped: plugin-xdp-dispatcher-bpf.o was not embedded");
         return;
     }
-    let spec = CollectionSpec::from_bytes(EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT).expect("parse the embedded dispatcher");
+    let spec = CollectionSpec::from_bytes(&EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT.get()).expect("parse the embedded dispatcher");
     validate_kernel_xdp_plugin_dispatcher_spec(Some(&spec)).expect("validate the embedded dispatcher");
     let mut broken = spec.clone();
     broken.maps.get_mut(KERNEL_XDP_PLUGIN_CONFIG_MAP_NAME).unwrap().value_size = 8;

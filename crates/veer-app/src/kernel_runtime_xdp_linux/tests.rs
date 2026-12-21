@@ -205,7 +205,7 @@ fn embedded_spec() -> Option<CollectionSpec> {
         eprintln!("skipped: forward-xdp-bpf.o was not embedded");
         return None;
     }
-    Some(CollectionSpec::from_bytes(EMBEDDED_FORWARD_XDP_OBJECT).expect("parse the embedded xdp object"))
+    Some(CollectionSpec::from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get()).expect("parse the embedded xdp object"))
 }
 
 /// A spec holding the named programs and maps only, like Go's
@@ -377,7 +377,7 @@ fn embedded_xdp_object_folds_the_setting_and_matches_the_map_abis() {
         return;
     }
     for enable in [false, true] {
-        let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_XDP_OBJECT).unwrap();
+        let mut spec = CollectionSpec::from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get()).unwrap();
         let settings = crate::kernel_load_settings_linux::KernelLoadSettings::traffic_stats(enable);
         let folded = spec.set_kernel_load_settings(settings).unwrap();
         assert!(folded > 0, "no read of the setting was folded");

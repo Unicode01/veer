@@ -93,6 +93,19 @@ cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
 
 测量脚本是 `scripts/edition-box/profile.py`（`run.sh profile`）。
 
+### 以 gzip 存放 eBPF 对象
+
+`--gzip-ebpf` 把三个 eBPF 对象以 gzip 形式存进可执行文件；每次构建引擎时解压，用完即释放。默认关闭。测试机实测（默认组合，`embedded` profile，`scripts/edition-box/run.sh`；解压开销用 `veer hot-restart check` 测，它把每个对象解压两次）：
+
+| | 对象原样存放 | `--gzip-ebpf` |
+|---|---|---|
+| 可执行文件 | 17.7 MB | 15.1 MB |
+| 用 xz 压缩后 | 5.0 MB | 5.3 MB |
+| 刚启动时的内存（PSS） | 17.1 MB | 14.8 MB |
+| 构建一次引擎 | | 多 12 ms，期间多占 3.3 MB 内存 |
+
+适合可执行文件原样存放、内存又紧张的设备。如果固件镜像本来就压缩（例如 xz 压缩的 squashfs），镜像反而大 0.3 MB，因为 xz 压缩对象比 gzip 更好。原样存放时的 PSS 包含引擎从文件读入的对象页面，内存紧张时内核可以回收。
+
 ## 体积和内存
 
 2026-12-19 在测试机上用 release profile 实测（x86_64，内核 6.12；即现在的 `--unwind`，`embedded` profile 更小，见[构建配置](#构建配置)），两边都运行 `wan_core`、`lan_core`、`pppoe_client`，刚启动、没有规则：

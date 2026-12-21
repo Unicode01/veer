@@ -58,6 +58,7 @@ use crate::config::{
     EXPERIMENTAL_FEATURE_KERNEL_TC_REDIRECT_NEIGH_FAST, EXPERIMENTAL_FEATURE_KERNEL_TC_REPLY_L2_CACHE,
     EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC,
 };
+use crate::embedded_object::{EmbeddedObject, EBPF_OBJECTS_GZIP};
 use crate::gosync::Mutex;
 use crate::ip_family::{
     ipv4_bytes_to_uint32, normalize_kernel_family_ip, normalize_kernel_nat_port_range, parse_kernel_explicit_ip,
@@ -272,7 +273,7 @@ static EMBEDDED_FORWARD_TC_OBJECT_ALIGNED: &AlignedObject<[u8]> =
 
 /// Go `embeddedForwardTCObject` (`//go:embed ebpf/forward-tc-bpf.o`); see
 /// build.rs. Empty when the object was missing at build time.
-pub static EMBEDDED_FORWARD_TC_OBJECT: &[u8] = &EMBEDDED_FORWARD_TC_OBJECT_ALIGNED.bytes;
+pub static EMBEDDED_FORWARD_TC_OBJECT: EmbeddedObject = EmbeddedObject::new(&EMBEDDED_FORWARD_TC_OBJECT_ALIGNED.bytes, EBPF_OBJECTS_GZIP);
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
 
@@ -4317,7 +4318,7 @@ pub fn load_embedded_kernel_collection_spec(enable_traffic_stats: bool) -> Resul
 
 /// The embedded object with the given load-time settings.
 pub fn load_embedded_kernel_collection_spec_with_settings(settings: KernelLoadSettings) -> Result<CollectionSpec> {
-    load_kernel_collection_spec_from_bytes(EMBEDDED_FORWARD_TC_OBJECT, settings)
+    load_kernel_collection_spec_from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get(), settings)
 }
 
 /// `loadEmbeddedKernelCollectionSpec` for the given object bytes (tests
@@ -6466,7 +6467,7 @@ mod tests {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return None;
         }
-        Some(CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).expect("parse the embedded tc object"))
+        Some(CollectionSpec::from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get()).expect("parse the embedded tc object"))
     }
 
     fn empty_map_spec(name: &str) -> MapSpec {

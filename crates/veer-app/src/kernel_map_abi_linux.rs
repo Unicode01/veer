@@ -255,7 +255,8 @@ mod tests {
     /// veer-ebpf builds specs from objects only, so this empties the
     /// embedded one (None when it was not embedded).
     fn empty_spec(maps: &[(&str, u32, u32)]) -> Option<CollectionSpec> {
-        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+        let object: &[u8] = &object;
         if object.is_empty() {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return None;

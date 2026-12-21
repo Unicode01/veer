@@ -301,7 +301,8 @@ static EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED: &crate::kernel_runtime_linux::Aligne
 
 /// Go `embeddedForwardXDPObject` (`//go:embed ebpf/forward-xdp-bpf.o`); see
 /// build.rs. Empty when the object was missing at build time.
-pub static EMBEDDED_FORWARD_XDP_OBJECT: &[u8] = &EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED.bytes;
+pub static EMBEDDED_FORWARD_XDP_OBJECT: crate::embedded_object::EmbeddedObject =
+    crate::embedded_object::EmbeddedObject::new(&EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED.bytes, crate::embedded_object::EBPF_OBJECTS_GZIP);
 
 /// Go `xdpAttachment`: the program attached to an interface in a mode
 /// (`XDP_FLAGS_DRV_MODE` or `XDP_FLAGS_SKB_MODE`).
@@ -2225,7 +2226,7 @@ pub fn xdp_generic_offload_guard_applies(link: &Link) -> bool {
 
 /// Go `loadEmbeddedXDPCollectionSpec`.
 pub fn load_embedded_xdp_collection_spec(enable_traffic_stats: bool) -> Result<CollectionSpec> {
-    load_xdp_collection_spec_from_bytes(EMBEDDED_FORWARD_XDP_OBJECT, enable_traffic_stats)
+    load_xdp_collection_spec_from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get(), enable_traffic_stats)
 }
 
 /// The body of [`load_embedded_xdp_collection_spec`] for given bytes.

@@ -66,7 +66,8 @@ mod tests {
     // either setting through a load right after its address any more.
     #[test]
     fn embedded_objects_fold_every_setting_read() {
-        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+        let object: &[u8] = &object;
         if object.is_empty() {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return;
@@ -89,7 +90,8 @@ mod tests {
     /// nothing else.
     #[test]
     fn an_object_without_line_info_loads_the_same_programs() {
-        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+        let object: &[u8] = &object;
         if object.is_empty() {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return;
@@ -112,7 +114,8 @@ mod tests {
 
     #[test]
     fn an_object_without_the_setting_is_refused() {
-        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+        let object: &[u8] = &object;
         if object.is_empty() {
             return;
         }

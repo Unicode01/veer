@@ -130,7 +130,7 @@ pub(crate) fn empty_spec() -> Option<CollectionSpec> {
         eprintln!("skipped: forward-tc-bpf.o was not embedded");
         return None;
     }
-    let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).expect("parse the embedded tc object");
+    let mut spec = CollectionSpec::from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get()).expect("parse the embedded tc object");
     spec.maps.clear();
     spec.programs.clear();
     Some(spec)

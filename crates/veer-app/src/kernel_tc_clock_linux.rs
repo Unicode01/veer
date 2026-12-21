@@ -58,7 +58,8 @@ mod tests {
     // TestEmbeddedTCObjectsReadTheClockThroughSwitchableCalls.
     #[test]
     fn embedded_tc_objects_read_the_clock_through_switchable_calls() {
-        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+        let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+        let object: &[u8] = &object;
         if object.is_empty() {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return;

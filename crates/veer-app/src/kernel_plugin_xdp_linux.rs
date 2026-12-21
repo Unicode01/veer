@@ -112,7 +112,8 @@ static EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT_ALIGNED: &AlignedObject<[u8]> =
 /// Go `embeddedPluginXDPDispatcherObject` (`//go:embed
 /// ebpf/plugin-xdp-dispatcher-bpf.o`); see build.rs. Empty when the object
 /// was missing at build time.
-pub static EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT: &[u8] = &EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT_ALIGNED.bytes;
+pub static EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT: crate::embedded_object::EmbeddedObject =
+    crate::embedded_object::EmbeddedObject::new(&EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT_ALIGNED.bytes, crate::embedded_object::EBPF_OBJECTS_GZIP);
 
 veer_ebpf::pod! {
     /// Go `kernelXDPPluginConfig` (16 bytes).
@@ -1511,7 +1512,7 @@ pub fn load_kernel_xdp_plugin_dispatcher() -> Result<Collection> {
     if let Some(err) = crate::kernel_runtime_linux::ensure_memlock() {
         log::printf!("xdp plugin pipeline: remove memlock limit: {err}");
     }
-    let spec = CollectionSpec::from_bytes(EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT).map_err(|err| anyhow!("load embedded xdp plugin dispatcher: {err}"))?;
+    let spec = CollectionSpec::from_bytes(&EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT.get()).map_err(|err| anyhow!("load embedded xdp plugin dispatcher: {err}"))?;
     validate_kernel_xdp_plugin_dispatcher_spec(Some(&spec))?;
     let coll = match Collection::new_with_options(&spec, &CollectionOptions::kernel(Default::default())) {
         Ok(coll) => coll,

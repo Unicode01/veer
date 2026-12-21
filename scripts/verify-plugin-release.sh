@@ -516,8 +516,10 @@ run_portable_rust() {
 	log "Rust tests of the file store"
 	(cd "$ROOT_DIR" && cargo test --locked -p veer-store --features store-fs &&
 		cargo test --locked -p veer-store --no-default-features --features store-fs)
-	log "Rust tests of the embedded edition"
-	(cd "$ROOT_DIR" && cargo test --locked -p veer-builtin-plugins -p veer-app --lib \
+	# Its eBPF objects are stored as gzip here (build-edition.sh
+	# --gzip-ebpf), so the tests that parse them go through the unpacking.
+	log "Rust tests of the embedded edition, eBPF objects as gzip"
+	(cd "$ROOT_DIR" && VEER_EBPF_GZIP=1 cargo test --locked -p veer-builtin-plugins -p veer-app --lib \
 		--test config_fixtures --test linked_keeper --no-default-features --features "$EMBEDDED_APP_FEATURES")
 	# With one of the two kinds of user-space processes; the workspace's
 	# tests above run with both.

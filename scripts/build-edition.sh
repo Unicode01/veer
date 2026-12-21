@@ -22,6 +22,10 @@
 #   --kfuncs                 with the optional kernel module's helper
 #   --line-info              keep the source lines in the eBPF objects, for
 #                            readable verifier errors (5 MB)
+#   --gzip-ebpf              store the eBPF objects as gzip, unpacked each
+#                            time an engine is built: 2.7 MB smaller (xz of
+#                            the binary 0.3 MB larger), about 12 ms and
+#                            3.3 MB of memory per engine build
 #   --unwind                 the release profile (unwind, opt-level s), as
 #                            the full edition: a panic in a request fails
 #                            that request instead of ending the process;
@@ -53,6 +57,7 @@ net_api=1
 store="store-fs"
 ebpf=1
 line_info=0
+gzip_ebpf=0
 profile=embedded
 output=""
 while [ "$#" -gt 0 ]; do
@@ -67,6 +72,7 @@ while [ "$#" -gt 0 ]; do
         --sites) features+=(sites) ;;
         --kfuncs) features+=(veer_kfuncs) ;;
         --line-info) line_info=1 ;;
+        --gzip-ebpf) gzip_ebpf=1 ;;
         --unwind) profile=release ;;
         --skip-ebpf) ebpf=0 ;;
         --output) output="${2:?--output needs a value}"; shift ;;
@@ -117,7 +123,7 @@ list="$(IFS=,; echo "${features[*]}")"
 echo "==> veer for $target with: $list (profile $profile)"
 nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
 flags="--remap-path-prefix=$ROOT=veer --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
-VEER_BUILD_NONCE="$nonce" VEER_EBPF_LINE_INFO="$line_info" RUSTFLAGS="$flags ${RUSTFLAGS:-}" \
+VEER_BUILD_NONCE="$nonce" VEER_EBPF_LINE_INFO="$line_info" VEER_EBPF_GZIP="$gzip_ebpf" RUSTFLAGS="$flags ${RUSTFLAGS:-}" \
     cargo zigbuild --locked --profile "$profile" --target "$target" -p veer --no-default-features --features "$list"
 
 target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"

@@ -503,12 +503,12 @@ pub fn kernel_hot_restart_object_hash(object_bytes: &[u8], object_name: &str, se
 /// (the terminal table included), while only traffic statistics enter the
 /// compat token: the terminal table leaves the flow layout as it is.
 pub fn kernel_tc_hot_restart_object_hash(settings: KernelLoadSettings) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_TC_OBJECT, KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(settings))
+    kernel_hot_restart_object_hash(&EMBEDDED_FORWARD_TC_OBJECT.get(), KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(settings))
 }
 
 /// Go `kernelXDPHotRestartObjectHash`.
 pub fn kernel_xdp_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_XDP_OBJECT, KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(KernelLoadSettings::traffic_stats(enable_traffic_stats)))
+    kernel_hot_restart_object_hash(&EMBEDDED_FORWARD_XDP_OBJECT.get(), KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(KernelLoadSettings::traffic_stats(enable_traffic_stats)))
 }
 
 /// The fields of the metadata veer-ebpf's validation reads.

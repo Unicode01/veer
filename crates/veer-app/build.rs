@@ -25,6 +25,12 @@
 //! the worker comes from VEER_PLUGIN_WORKER or a file next to the
 //! executable, as in Go.
 //!
+//! With `VEER_EBPF_GZIP=1` (build-edition.sh --gzip-ebpf) the three
+//! objects of OBJECTS are stored as gzip, after their line info is gone,
+//! and src/embedded_object.rs unpacks them on each use; the build sets
+//! VEER_EBPF_OBJECTS_GZIP for it either way. A missing object stays
+//! empty.
+//!
 //! The WebUI (Go api.go `//go:embed web`, 3d-2a): internal/app/web is
 //! listed into OUT_DIR/web_files.rs and `include_bytes!`d by api.rs, with
 //! the `webui` feature. A file that gets smaller is embedded as gzip
@@ -116,6 +122,9 @@ fn main() {
         .unwrap_or_else(|| manifest.join("..").join("..").join("internal").join("app").join("ebpf"));
     println!("cargo:rerun-if-env-changed=VEER_EBPF_LINE_INFO");
     let line_info = env::var("VEER_EBPF_LINE_INFO").map(|value| value != "0").unwrap_or(true);
+    println!("cargo:rerun-if-env-changed=VEER_EBPF_GZIP");
+    let gzip = env::var("VEER_EBPF_GZIP").is_ok_and(|value| value == "1");
+    println!("cargo:rustc-env=VEER_EBPF_OBJECTS_GZIP={}", u8::from(gzip));
     for name in OBJECTS {
         let copy = out.join(name);
         copy_or_empty(&dir.join(name), &copy, linux, "eBPF object");
@@ -123,6 +132,9 @@ fn main() {
             if let Some(object) = line_info::without_line_info(&fs::read(&copy).expect("read embedded file")) {
                 fs::write(&copy, object).expect("write embedded file");
             }
+        }
+        if gzip {
+            gzip_in_place(&copy);
         }
     }
     embed_plugin_workers(&manifest, &out, linux && feature("PLUGIN_HOST"));
@@ -138,6 +150,23 @@ fn main() {
             copy_or_empty(&source.join(name), &dest.join(name), linux, "veer_kfuncs source");
         }
     }
+}
+
+/// Replaces a non-empty file with its gzip, which must unpack to it again
+/// (the runtime trusts the trailer's size and expects no error).
+fn gzip_in_place(path: &Path) {
+    use std::io::Read as _;
+    let data = fs::read(path).expect("read embedded file");
+    if data.is_empty() {
+        return;
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&data).expect("compress an eBPF object");
+    let gzip = encoder.finish().expect("compress an eBPF object");
+    let mut back = Vec::new();
+    flate2::read::GzDecoder::new(&gzip[..]).read_to_end(&mut back).expect("unpack an eBPF object");
+    assert!(back == data && u32::from_le_bytes(gzip[gzip.len() - 4..].try_into().unwrap()) as usize == data.len(), "{} does not unpack to itself", path.display());
+    fs::write(path, gzip).expect("write embedded file");
 }
 
 /// The WebUI (Go internal/app/api.go `//go:embed web`): every file under

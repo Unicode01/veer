@@ -93,6 +93,19 @@ Changing from an edition with userspace forwarding and sites to one without lose
 
 The measurement is `scripts/edition-box/profile.py` (`run.sh profile`).
 
+### eBPF objects as gzip
+
+`--gzip-ebpf` stores the three eBPF objects in the executable as gzip; each engine build unpacks them and lets them go when it is done. It is off by default. Measured on the test machine (the default combination, `embedded` profile, `scripts/edition-box/run.sh`; the unpacking with `veer hot-restart check`, which unpacks each object twice):
+
+| | Objects as they are | `--gzip-ebpf` |
+|---|---|---|
+| Executable | 17.7 MB | 15.1 MB |
+| Compressed with xz | 5.0 MB | 5.3 MB |
+| Memory (PSS) right after start | 17.1 MB | 14.8 MB |
+| Building an engine | | 12 ms more, and 3.3 MB of memory while it runs |
+
+It helps where the executable is stored as it is and memory is short. In a firmware image that is compressed anyway, such as squashfs with xz, it makes the image 0.3 MB larger, because xz compresses the objects better than gzip. The plain build's PSS includes the pages of the objects that the engine read from the file; the kernel can drop those when memory runs short.
+
 ## Size and memory
 
 Measured on the test machine on 2026-12-19 with the release profile (x86_64, kernel 6.12; `--unwind` today, the `embedded` profile is smaller, see [Build profile](#build-profile)), both running `wan_core`, `lan_core` and `pppoe_client`, right after start and without rules:
