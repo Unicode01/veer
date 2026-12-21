@@ -491,7 +491,8 @@ prepare_portable() {
 # The embedded edition's features (scripts/build-edition.sh), as cargo takes
 # them for more than one package; without net-api, which build-edition.sh
 # adds unless --no-net-api, so these runs cover the build without the
-# network API and the workspace's cover the one with it.
+# network API and the workspace's cover the one with it. lan_core turns
+# managed-net on; xdp is off, as in build-edition.sh.
 EMBEDDED_APP_FEATURES="veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-lan-core,veer-app/plugin-pppoe-client"
 
 # The workspace's Rust tests.
@@ -528,6 +529,10 @@ run_portable_rust() {
 		(cd "$ROOT_DIR" && cargo test --locked -p veer-app --lib \
 			--no-default-features --features "$EMBEDDED_APP_FEATURES,veer-app/$part")
 	done
+	# Without lan_core nothing turns managed-net on.
+	log "Rust tests of a build without managed networks"
+	(cd "$ROOT_DIR" && cargo test --locked -p veer-app --lib \
+		--no-default-features --features "veer-app/store-fs,veer-app/plugin-wan-core,veer-app/plugin-pppoe-client")
 }
 
 # Lints one build of veer, its tests included: the edition's name, then
@@ -559,7 +564,7 @@ run_portable_checks() {
 	for parts in userspace-forward sites userspace-forward,veer-app/sites; do
 		clippy_edition "embedded with $parts" --no-default-features --features "$EMBEDDED_APP_FEATURES,veer-app/$parts"
 	done
-	clippy_edition "full without userspace-forward and sites" --no-default-features \
+	clippy_edition "full without userspace-forward, sites, xdp and managed-net" --no-default-features \
 		--features veer-app/webui,veer-app/plugin-host,veer-app/store-sqlite
 
 	log "Rust dependency advisories"

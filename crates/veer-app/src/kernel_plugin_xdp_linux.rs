@@ -1026,16 +1026,7 @@ impl XdpPluginState {
             self.orphan_checked = true;
         }
         let Some(handoff) = self.handoff.clone() else { return };
-        let mut failures: Vec<anyhow::Error> = Vec::new();
-        for item in handoff.xdp_attachments.iter() {
-            if let Err(err) = detach_owned_xdp_plugin_attachment(&XdpAttachment { ifindex: item.ifindex, flags: item.flags as u32 }, item.program_id) {
-                failures.push(anyhow!("ifindex {}: {err:#}", item.ifindex));
-            }
-        }
-        if let Err(err) = detach_kernel_xdp_plugin_tc_fallback_metadata(&handoff.tc_attachments) {
-            failures.push(err);
-        }
-        if let Err(err) = join_error_list(failures) {
+        if let Err(err) = detach_xdp_plugin_handoff(&handoff) {
             self.log_predecessor_once(format!("xdp plugin pipeline hot restart: detach predecessor dispatcher: {err:#}"));
             return;
         }
@@ -1431,6 +1422,11 @@ pub fn apply_kernel_xdp_plugin_ordering(
 /// Go `kernelXDPPluginCatalogHasRuntimeHooks`: some active plugin declares
 /// an XDP hook the dispatcher would run.
 pub fn kernel_xdp_plugin_catalog_has_runtime_hooks(catalog: &PluginCatalog, cfg: Option<&Config>) -> bool {
+    // Without the XDP plugin pipeline no hook runs at XDP (the plugins
+    // that have them are refused).
+    if !crate::edition::XDP {
+        return false;
+    }
     let Some(cfg) = cfg else { return false };
     if !cfg.plugins_enabled() || !cfg.plugins_dataplane_enabled() {
         return false;
@@ -2125,6 +2121,37 @@ pub fn write_xdp_plugin_runtime_metadata(attachments: &[XdpAttachment], fallback
         ..Default::default()
     };
     write_kernel_runtime_metadata(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE, &meta)
+}
+
+/// Detaches what a predecessor's dispatcher handed over: its XDP
+/// attachments (only while they still run its program) and its TC
+/// positions.
+fn detach_xdp_plugin_handoff(handoff: &KernelHotRestartMetadata) -> Result<()> {
+    let mut failures: Vec<anyhow::Error> = Vec::new();
+    for item in handoff.xdp_attachments.iter() {
+        if let Err(err) = detach_owned_xdp_plugin_attachment(&XdpAttachment { ifindex: item.ifindex, flags: item.flags as u32 }, item.program_id) {
+            failures.push(anyhow!("ifindex {}: {err:#}", item.ifindex));
+        }
+    }
+    if let Err(err) = detach_kernel_xdp_plugin_tc_fallback_metadata(&handoff.tc_attachments) {
+        failures.push(err);
+    }
+    join_error_list(failures)
+}
+
+/// For a process without the XDP plugin pipeline (a build without the
+/// `xdp` feature): detaches what a predecessor's dispatcher handed over,
+/// or what a crashed owner left, and drops its state, as the pipeline does
+/// once no XDP hook remains. Returns how many attachments were let go.
+pub fn release_xdp_plugin_leftovers() -> Result<usize> {
+    let Some(handoff) = read_xdp_plugin_hot_restart_handoff()? else {
+        cleanup_orphan_xdp_plugin_runtime_state()?;
+        return Ok(0);
+    };
+    clear_kernel_runtime_metadata(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE);
+    detach_xdp_plugin_handoff(&handoff)?;
+    clear_kernel_hot_restart_state(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE);
+    Ok(handoff.xdp_attachments.len() + handoff.tc_attachments.len())
 }
 
 /// Go `cleanupOrphanXDPPluginRuntimeState`: detaches what a crashed

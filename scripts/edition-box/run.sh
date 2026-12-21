@@ -10,6 +10,10 @@
 #                                with its default options
 #   veer-workers                 optional: the same with --userspace-forward
 #                                --sites, to upgrade from
+#   veer-xdp                     optional: the same with --xdp, to go from
+#                                its XDP engine to the build without
+#   veer-bare                    optional: --plugins "wan_core pppoe_client",
+#                                a build without managed networks and XDP
 #   veer-full                    optional: a full build (static musl) to
 #                                compare memory and stores with; without it
 #                                those checks are left out

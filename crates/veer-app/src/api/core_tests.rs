@@ -475,6 +475,7 @@ fn managed_network(db: &Db) -> (ManagedNetwork, i64) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_list_egress_nat_stats_includes_managed_network_auto_egress_nat_metadata() {
     let db = open_test_db();
     let (network, synthetic) = managed_network(&db.db);
@@ -492,6 +493,7 @@ fn handle_list_egress_nat_stats_includes_managed_network_auto_egress_nat_metadat
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_list_egress_nat_stats_sorts_synthetic_current_conns_correctly() {
     let db = open_test_db();
     let explicit = db_add_egress_nat(&db.db, &egress("vmbr2", "", "vmbr0", "198.51.100.40", "tcp", EGRESS_NAT_TYPE_SYMMETRIC)).unwrap();
@@ -1040,6 +1042,7 @@ fn handle_list_workers_includes_egress_nat_worker() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_list_workers_includes_managed_network_auto_egress_nat_worker() {
     let _guard = crate::egress_nat::egress_nat_test_hook_guard();
     crate::egress_nat::set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| {

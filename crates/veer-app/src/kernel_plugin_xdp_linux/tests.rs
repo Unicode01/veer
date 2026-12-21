@@ -297,6 +297,39 @@ fn root_sync_kernel_plugin_configs_write_bank_before_header() {
 // TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD: only the pin keeps
 // a user reference to the prog array once the predecessor's fds are gone,
 // and the kernel must not clear its slots.
+// A process without the XDP plugin pipeline drops a predecessor's handoff
+// with nothing attached any more and the runtime metadata of an owner that
+// is gone; a live owner's is left alone.
+#[test]
+fn xdp_plugin_leftovers_are_dropped_without_the_pipeline() {
+    use crate::kernel_runtime_hotrestart_linux::tests::{temp_dir, HotRestartTestEnv, ENV_LOCK};
+    use crate::kernel_runtime_hotrestart_linux::{
+        kernel_hot_restart_engine_dir, kernel_hot_restart_metadata_path, kernel_runtime_metadata_path, populate_kernel_metadata_owner,
+    };
+
+    let _lock = ENV_LOCK.lock();
+    let (bpf, state) = (temp_dir("xdp-plugin-leftovers-bpf"), temp_dir("xdp-plugin-leftovers-state"));
+    let _env = HotRestartTestEnv::new(&bpf, &state);
+    let write = |path: std::path::PathBuf, meta: &KernelHotRestartMetadata| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, veer_gocompat::json::marshal(meta).unwrap()).unwrap();
+    };
+    let dead =
+        KernelHotRestartMetadata { engine: KERNEL_XDP_PLUGIN_RUNTIME_ENGINE.into(), owner_pid: 0x3fff_fff0, owner_start_ticks: 1, ..Default::default() };
+    std::fs::create_dir_all(kernel_hot_restart_engine_dir(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE)).unwrap();
+    write(kernel_hot_restart_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &dead);
+    write(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &dead);
+    assert_eq!(release_xdp_plugin_leftovers().unwrap(), 0);
+    assert!(!kernel_hot_restart_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+    assert!(!kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+
+    let live = populate_kernel_metadata_owner(KernelHotRestartMetadata { engine: KERNEL_XDP_PLUGIN_RUNTIME_ENGINE.into(), ..Default::default() });
+    write(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &live);
+    let err = release_xdp_plugin_leftovers().unwrap_err();
+    assert!(format!("{err:#}").contains("still owns"), "{err:#}");
+    assert!(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+}
+
 #[test]
 #[ignore = "needs root and VEER_TEST_BPFFS"]
 fn root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd() {

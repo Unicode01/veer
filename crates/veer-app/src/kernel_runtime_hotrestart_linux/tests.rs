@@ -299,6 +299,34 @@ fn process_start_ticks_parse_like_go() {
     assert!(!kernel_metadata_owner_alive(&KernelHotRestartMetadata::default()));
 }
 
+// A process without an XDP engine lets go of what one left: a predecessor's
+// handoff (attached to an interface that is gone here) and the runtime
+// metadata of an owner that is gone.
+#[test]
+fn xdp_engine_leftovers_are_released_without_an_xdp_engine() {
+    let _lock = ENV_LOCK.lock();
+    let bpf = temp_dir("leftovers-bpf");
+    let state = temp_dir("leftovers-state");
+    let _env = HotRestartTestEnv::new(&bpf, &state);
+    let meta = kernel_hot_restart_xdp_metadata(&[XdpAttachment { ifindex: 999_999, flags: 2 }], "hash");
+    let pins = kernel_hot_restart_engine_dir(KERNEL_ENGINE_XDP);
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(pins.join("xdp_flows"), b"").unwrap();
+    write_kernel_hot_restart_metadata(KERNEL_ENGINE_XDP, &meta).unwrap();
+    let dead = KernelHotRestartMetadata { owner_pid: 0x3fff_fff0, owner_start_ticks: 1, ..meta };
+    let path = kernel_runtime_metadata_path(KERNEL_ENGINE_XDP);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, json::marshal(&dead).unwrap()).unwrap();
+    assert!(kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP));
+
+    release_xdp_engine_leftovers();
+    assert!(!kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP));
+    assert!(kernel_metadata_not_exist(&read_kernel_hot_restart_metadata(KERNEL_ENGINE_XDP).unwrap_err()));
+    assert!(kernel_metadata_not_exist(&read_kernel_runtime_metadata(KERNEL_ENGINE_XDP).unwrap_err()));
+    // Nothing left: nothing to do.
+    release_xdp_engine_leftovers();
+}
+
 // The metadata files: written like Go's (0644, owner filled in), read back,
 // and the not-exist case the cleanups test.
 #[test]

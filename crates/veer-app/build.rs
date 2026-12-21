@@ -49,6 +49,10 @@ mod line_info;
 /// later groups add theirs.
 const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o"];
 
+/// The objects of [`OBJECTS`] only the `xdp` feature uses; without it they
+/// are embedded empty.
+const XDP_OBJECTS: &[&str] = &["forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o"];
+
 /// The probes of the optional kernel module (kernel_module_linux.rs), with
 /// the `veer_kfuncs` feature.
 const KFUNCS_OBJECTS: &[&str] = &["veer-kfuncs-probe-bpf.o", "veer-kfuncs-ingress-probe-bpf.o", "veer-kfuncs-wan-probe-bpf.o", "veer-kfuncs-bridge-probe-bpf.o"];
@@ -127,7 +131,7 @@ fn main() {
     println!("cargo:rustc-env=VEER_EBPF_OBJECTS_GZIP={}", u8::from(gzip));
     for name in OBJECTS {
         let copy = out.join(name);
-        copy_or_empty(&dir.join(name), &copy, linux, "eBPF object");
+        copy_or_empty(&dir.join(name), &copy, linux && (feature("XDP") || !XDP_OBJECTS.contains(name)), "eBPF object");
         if !line_info {
             if let Some(object) = line_info::without_line_info(&fs::read(&copy).expect("read embedded file")) {
                 fs::write(&copy, object).expect("write embedded file");

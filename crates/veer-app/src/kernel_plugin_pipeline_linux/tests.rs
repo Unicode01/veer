@@ -985,7 +985,8 @@ fn kernel_plugin_pipeline_delegates_xdp_hooks_to_dispatcher() {
     assert!(!kernel_plugin_pipeline_catalog_has_runtime_hooks(&catalog, Some(&cfg)));
     let (desired, states) = build_kernel_plugin_pipeline_desired_with_config(&catalog, Some(&cfg), true);
     assert!(desired.is_empty() && !states.contains_key("xdp_probe"));
-    assert!(crate::kernel_plugin_xdp_linux::kernel_xdp_plugin_catalog_has_runtime_hooks(&catalog, Some(&cfg)));
+    // A build without XDP has no dispatcher to take them.
+    assert_eq!(crate::kernel_plugin_xdp_linux::kernel_xdp_plugin_catalog_has_runtime_hooks(&catalog, Some(&cfg)), crate::edition::XDP);
 }
 
 const KERNEL_ENGINE_XDP_NAME: &str = crate::kernel_runtime::KERNEL_ENGINE_XDP;

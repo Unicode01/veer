@@ -9,8 +9,11 @@ use crate::config::go_trim_space;
 use crate::kernel_runtime_hotrestart_linux::kernel_hot_restart_marker_path;
 use crate::managed_network_runtime::{new_managed_ipv4_network_runtime, ManagedNetworkRuntime};
 
-/// Go `newManagedNetworkRuntime`.
+/// Go `newManagedNetworkRuntime`; none without the `managed-net` feature.
 pub fn new_managed_network_runtime() -> Option<Arc<dyn ManagedNetworkRuntime>> {
+    if !crate::edition::MANAGED_NET {
+        return None;
+    }
     Some(Arc::new(new_managed_ipv4_network_runtime(Some(veer_managednet::new_linux_net_ops()))))
 }
 

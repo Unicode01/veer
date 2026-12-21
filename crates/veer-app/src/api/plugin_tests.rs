@@ -700,7 +700,9 @@ fn plugins_default_disabled_do_not_scan_and_core_api_stays_available() {
     let bearer = [("Authorization", "Bearer test-token")];
     for path in ["/api/plugins", "/api/rules", "/api/sites", "/api/ranges", "/api/egress-nats", "/api/managed-networks", "/api/ipv6-assignments", "/api/tags"] {
         let rec = serve(&handler, request("GET", path, b"", &bearer));
-        let want = if path == "/api/sites" && !crate::edition::SITES { 501 } else { 200 };
+        let managed = path.starts_with("/api/managed") || path == "/api/ipv6-assignments";
+        let missing = (path == "/api/sites" && !crate::edition::SITES) || (managed && !crate::edition::MANAGED_NET);
+        let want = if missing { 501 } else { 200 };
         assert_eq!(rec.code(), want, "{path}: {}", rec.body_string());
         if path == "/api/plugins" {
             let response: GoValue = decode(&rec);

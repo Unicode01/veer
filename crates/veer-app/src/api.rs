@@ -514,43 +514,58 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
 
     auth_route(&mut mux, "/api/host-network", &d, |w, r, d| ipv6::handle_host_network(w, r, d.db.as_ref()));
     auth_route(&mut mux, "/api/interfaces", &d, |w, r, d| workers::handle_interfaces(w, r, d.db.as_ref()));
-    auth_route(&mut mux, "/api/managed-networks", &d, |w, r, d| match r.method.as_str() {
-        "GET" => mn::handle_list_managed_networks(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => mn::handle_add_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => mn::handle_update_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => mn::handle_delete_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
-        _ => method_not_allowed(w),
-    });
-    auth_route(&mut mux, "/api/managed-networks/toggle", &d, |w, r, d| mn::handle_toggle_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()));
-    auth_route(&mut mux, "/api/managed-networks/persist-bridge", &d, |w, r, d| {
-        mn::handle_persist_managed_network_bridge(w, r, d.db.as_ref(), d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/managed-networks/reload-runtime", &d, |w, r, d| mn::handle_reload_managed_network_runtime(w, r, d.pm.as_ref()));
-    auth_route(&mut mux, "/api/managed-networks/repair", &d, |w, r, d| mn::handle_repair_managed_network_runtime(w, r, d.pm.as_ref()));
-    auth_route(&mut mux, "/api/managed-networks/runtime-status", &d, |w, r, d| {
-        mn::handle_managed_network_runtime_reload_status(w, r, d.pm.as_ref())
-    });
-    auth_route(&mut mux, "/api/managed-network-reservations", &d, |w, r, d| match r.method.as_str() {
-        "GET" => res::handle_list_managed_network_reservations(w, r, d.db.as_ref()),
-        "POST" => res::handle_add_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => res::handle_update_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => res::handle_delete_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
-        _ => method_not_allowed(w),
-    });
-    auth_route(&mut mux, "/api/managed-network-reservation-candidates", &d, |w, r, d| {
-        if r.method != "GET" {
-            method_not_allowed(w);
-            return;
-        }
-        res::handle_list_managed_network_reservation_candidates(w, r, d.db.as_ref())
-    });
-    auth_route(&mut mux, "/api/ipv6-assignments", &d, |w, r, d| match r.method.as_str() {
-        "GET" => ipv6::handle_list_ipv6_assignments(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "POST" => ipv6::handle_add_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "PUT" => ipv6::handle_update_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
-        "DELETE" => ipv6::handle_delete_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
-        _ => method_not_allowed(w),
-    });
+    if edition::MANAGED_NET {
+        auth_route(&mut mux, "/api/managed-networks", &d, |w, r, d| match r.method.as_str() {
+            "GET" => mn::handle_list_managed_networks(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "POST" => mn::handle_add_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "PUT" => mn::handle_update_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "DELETE" => mn::handle_delete_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()),
+            _ => method_not_allowed(w),
+        });
+        auth_route(&mut mux, "/api/managed-networks/toggle", &d, |w, r, d| mn::handle_toggle_managed_network(w, r, d.db.as_ref(), d.pm.as_ref()));
+        auth_route(&mut mux, "/api/managed-networks/persist-bridge", &d, |w, r, d| {
+            mn::handle_persist_managed_network_bridge(w, r, d.db.as_ref(), d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/managed-networks/reload-runtime", &d, |w, r, d| mn::handle_reload_managed_network_runtime(w, r, d.pm.as_ref()));
+        auth_route(&mut mux, "/api/managed-networks/repair", &d, |w, r, d| mn::handle_repair_managed_network_runtime(w, r, d.pm.as_ref()));
+        auth_route(&mut mux, "/api/managed-networks/runtime-status", &d, |w, r, d| {
+            mn::handle_managed_network_runtime_reload_status(w, r, d.pm.as_ref())
+        });
+        auth_route(&mut mux, "/api/managed-network-reservations", &d, |w, r, d| match r.method.as_str() {
+            "GET" => res::handle_list_managed_network_reservations(w, r, d.db.as_ref()),
+            "POST" => res::handle_add_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "PUT" => res::handle_update_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "DELETE" => res::handle_delete_managed_network_reservation(w, r, d.db.as_ref(), d.pm.as_ref()),
+            _ => method_not_allowed(w),
+        });
+        auth_route(&mut mux, "/api/managed-network-reservation-candidates", &d, |w, r, d| {
+            if r.method != "GET" {
+                method_not_allowed(w);
+                return;
+            }
+            res::handle_list_managed_network_reservation_candidates(w, r, d.db.as_ref())
+        });
+        auth_route(&mut mux, "/api/ipv6-assignments", &d, |w, r, d| match r.method.as_str() {
+            "GET" => ipv6::handle_list_ipv6_assignments(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "POST" => ipv6::handle_add_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "PUT" => ipv6::handle_update_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+            "DELETE" => ipv6::handle_delete_ipv6_assignment(w, r, d.db.as_ref(), d.pm.as_ref()),
+            _ => method_not_allowed(w),
+        });
+    } else {
+        let patterns = [
+            "/api/managed-networks",
+            "/api/managed-networks/toggle",
+            "/api/managed-networks/persist-bridge",
+            "/api/managed-networks/reload-runtime",
+            "/api/managed-networks/repair",
+            "/api/managed-networks/runtime-status",
+            "/api/managed-network-reservations",
+            "/api/managed-network-reservation-candidates",
+            "/api/ipv6-assignments",
+        ];
+        refuse_routes(&mut mux, &cfg, &patterns, edition::NO_MANAGED_NET);
+    }
     auth_route(&mut mux, "/api/tags", &d, |w, r, d| {
         if r.method != "GET" {
             method_not_allowed(w);

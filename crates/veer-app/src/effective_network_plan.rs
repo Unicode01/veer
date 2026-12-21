@@ -6,6 +6,9 @@
 //! protocol subsets.
 //!
 //! It blocks (store, netlink): call it on a blocking thread.
+//!
+//! A build without the `managed-net` feature plans no managed network,
+//! reservation or IPv6 assignment: what the store holds of them stays there.
 
 use anyhow::{anyhow, Result};
 
@@ -67,12 +70,18 @@ pub fn load_effective_network_plan(db: Option<&dyn SqlRuleStore>, cfg: Option<&C
     let Some(db) = db else {
         return Err(anyhow!("database access is required"));
     };
-    let managed_networks = db_get_managed_networks(db).map_err(|err| anyhow!("load managed networks: {err:#}"))?;
+    let managed = crate::edition::MANAGED_NET;
+    let managed_networks = if managed { db_get_managed_networks(db).map_err(|err| anyhow!("load managed networks: {err:#}"))? } else { Vec::new() };
     plan.managed_networks = managed_networks.clone();
-    plan.reservations = db_get_managed_network_reservations(db).map_err(|err| anyhow!("load managed network reservations: {err:#}"))?;
+    if managed {
+        plan.reservations = db_get_managed_network_reservations(db).map_err(|err| anyhow!("load managed network reservations: {err:#}"))?;
+    }
 
-    let dhcpv4_records =
-        load_active_plugin_dhcpv4_plan_records_with_catalog(db, cfg, options.plugin_catalog).map_err(|err| anyhow!("load plugin dhcpv4 plans: {err:#}"))?;
+    let dhcpv4_records = if managed {
+        load_active_plugin_dhcpv4_plan_records_with_catalog(db, cfg, options.plugin_catalog).map_err(|err| anyhow!("load plugin dhcpv4 plans: {err:#}"))?
+    } else {
+        Vec::new()
+    };
     let (plugin_networks, plugin_reservations, warnings) = compile_plugin_dhcpv4_plans_and_reservations_with_warnings(&dhcpv4_records, &managed_networks);
     plan.warnings.dhc_pv4 = warnings;
     plan.runtime_managed_networks = managed_networks.iter().cloned().chain(plugin_networks).collect();
@@ -81,10 +90,15 @@ pub fn load_effective_network_plan(db: Option<&dyn SqlRuleStore>, cfg: Option<&C
     let explicit_egress_nats = db_get_egress_nats(db).map_err(|err| anyhow!("load egress nats: {err:#}"))?;
     let egress_nat_records =
         load_active_plugin_egress_nat_plan_records_with_catalog(db, cfg, options.plugin_catalog).map_err(|err| anyhow!("load plugin egress nat plans: {err:#}"))?;
-    let ipv6_records = load_active_plugin_ipv6_assignment_plan_records_with_catalog(db, cfg, options.plugin_catalog)
-        .map_err(|err| anyhow!("load plugin ipv6 assignment plans: {err:#}"))?;
+    let ipv6_records = if managed {
+        load_active_plugin_ipv6_assignment_plan_records_with_catalog(db, cfg, options.plugin_catalog)
+            .map_err(|err| anyhow!("load plugin ipv6 assignment plans: {err:#}"))?
+    } else {
+        Vec::new()
+    };
 
     let loaded = match options.load_ipv6_assignments {
+        _ if !managed => Ok(Vec::new()),
         Some(load) => load(db),
         None => db_get_ipv6_assignments(db),
     };
@@ -104,8 +118,10 @@ pub fn load_effective_network_plan(db: Option<&dyn SqlRuleStore>, cfg: Option<&C
         };
     }
     plan.explicit_egress_nats = normalize_egress_nat_items_with_snapshot(explicit_egress_nats, &plan.stable_interface_snapshot);
-    plan.managed_compilation =
-        compile_managed_network_runtime(&managed_networks, &plan.explicit_ipv6_assignments, &plan.explicit_egress_nats, &plan.stable_interface_snapshot.infos);
+    if managed {
+        plan.managed_compilation =
+            compile_managed_network_runtime(&managed_networks, &plan.explicit_ipv6_assignments, &plan.explicit_egress_nats, &plan.stable_interface_snapshot.infos);
+    }
     plan.warnings.managed_network = plan.managed_compilation.warnings.clone();
 
     plan.ipv6_assignments = plan.explicit_ipv6_assignments.iter().cloned().chain(plan.managed_compilation.ipv6_assignments.iter().cloned()).collect();

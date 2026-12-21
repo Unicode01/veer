@@ -134,9 +134,8 @@
     const next = Array.isArray(parts) ? parts.map(String) : [];
     if ((app.state.missingParts || []).join() === next.join()) return;
     app.state.missingParts = next;
-    const sites = app.hasPart('sites');
-    document.querySelectorAll('[data-part="sites"]').forEach((item) => { item.hidden = !sites; });
-    if (!sites && app.state.activeTab === 'sites' && typeof app.activateTab === 'function') {
+    document.querySelectorAll('[data-part]').forEach((item) => { item.hidden = !app.hasPart(item.dataset.part); });
+    if (!app.hasPart(app.state.activeTab) && typeof app.activateTab === 'function') {
       app.activateTab('rules', { persist: false });
     }
   };

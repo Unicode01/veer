@@ -70,8 +70,12 @@ pub struct OrderedKernelRuleRuntime {
     pub cfg: Option<Arc<Config>>,
     /// Fixed at construction.
     pub entries: Vec<OrderedKernelRuntimeEntry>,
-    /// Fixed at construction.
+    /// Fixed at construction; `None` without the `xdp` feature.
     pub xdp_plugins: Option<Arc<KernelXDPPluginPipelineRuntime>>,
+    /// Set until the first reconcile has let go of the XDP programs a
+    /// predecessor left for an engine or a pipeline this runtime lacks
+    /// ([`Self::release_xdp_leftovers`]); the tests' runtimes start clear.
+    pub xdp_leftovers_pending: AtomicBool,
     /// Whether the last reconcile restricted the core to the TC engine
     /// because runtime plugin hooks were active. Read without the lock so
     /// plugin handlers can query it while a reconcile that runs their
@@ -90,6 +94,7 @@ impl OrderedKernelRuleRuntime {
             cfg: None,
             entries,
             xdp_plugins: None,
+            xdp_leftovers_pending: AtomicBool::new(false),
             core_pinned_to_tc: AtomicBool::new(false),
             reconciling: KernelReconcileGate::default(),
             state: Mutex::new(OrderedRuntimeState::default()),
@@ -111,7 +116,11 @@ pub fn new_ordered_kernel_rule_runtime(order: &[String], cfg: Option<&Config>) -
     let mut entries = Vec::with_capacity(normalized.len());
     for name in normalized.iter() {
         match name.as_str() {
-            KERNEL_ENGINE_XDP => entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_xdp_kernel_rule_runtime(cfg)) }),
+            // Normalizing drops xdp without the feature; the guard also
+            // leaves the XDP runtime out of such a build.
+            KERNEL_ENGINE_XDP if crate::edition::XDP => {
+                entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_xdp_kernel_rule_runtime(cfg)) })
+            }
             KERNEL_ENGINE_TC => entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_tc_kernel_rule_runtime(cfg)) }),
             _ => {}
         }
@@ -121,7 +130,8 @@ pub fn new_ordered_kernel_rule_runtime(order: &[String], cfg: Option<&Config>) -
     }
     let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
     Arc::new(OrderedKernelRuleRuntime {
-        xdp_plugins: Some(Arc::new(new_kernel_xdp_plugin_pipeline_runtime(cfg.clone()))),
+        xdp_plugins: crate::edition::XDP.then(|| Arc::new(new_kernel_xdp_plugin_pipeline_runtime(cfg.clone()))),
+        xdp_leftovers_pending: AtomicBool::new(true),
         cfg,
         entries,
         core_pinned_to_tc: AtomicBool::new(false),
@@ -257,9 +267,30 @@ impl OrderedKernelRuleRuntime {
         self.entries.iter().any(|entry| kernel_runtime_reconcile_in_progress(Some(entry.rt.as_ref())))
     }
 
+    /// Once, before the first reconcile: the XDP programs a predecessor
+    /// handed over (or a crashed owner left) to an engine or a plugin
+    /// pipeline this runtime does not have are detached, since nothing here
+    /// would take them over (the order changed, or this build has no XDP).
+    fn release_xdp_leftovers(&self) {
+        if !self.xdp_leftovers_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if !self.entries.iter().any(|entry| entry.name == KERNEL_ENGINE_XDP) {
+            crate::kernel_runtime_hotrestart_linux::release_xdp_engine_leftovers();
+        }
+        if self.xdp_plugins.is_none() {
+            match crate::kernel_plugin_xdp_linux::release_xdp_plugin_leftovers() {
+                Ok(0) => {}
+                Ok(count) => log::printf!("xdp plugin pipeline hot restart: {}; detached {count} predecessor attachment(s)", crate::edition::NO_XDP),
+                Err(err) => log::printf!("xdp plugin pipeline hot restart: {}; detach predecessor dispatcher: {err:#}", crate::edition::NO_XDP),
+            }
+        }
+    }
+
     /// The XDP plugin reconcile Go runs before the engines (detach) or
     /// defers after them (attach); returns the deferred catalog.
     fn start_xdp_plugin_reconcile(&self, st: &mut OrderedRuntimeState, catalog: Option<&PluginCatalog>) -> Option<PluginCatalog> {
+        self.release_xdp_leftovers();
         st.yield_xdp_to_plugins = match catalog {
             Some(catalog) => kernel_xdp_plugin_catalog_has_runtime_hooks(catalog, self.cfg.as_deref()),
             None => false,

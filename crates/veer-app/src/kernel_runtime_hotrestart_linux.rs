@@ -837,6 +837,22 @@ pub fn cleanup_stale_tc_kernel_hot_restart_state() -> Result<()> {
     Ok(())
 }
 
+/// For a process that runs no XDP engine (`kernel_engine_order` without
+/// xdp, or a build without the `xdp` feature): detaches the XDP programs a
+/// predecessor handed over or a crashed owner left, and drops their state,
+/// so no XDP program keeps forwarding with maps nobody updates.
+pub fn release_xdp_engine_leftovers() {
+    if kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP) {
+        match cleanup_stale_xdp_kernel_hot_restart_state() {
+            Ok(()) => log::printf!("xdp dataplane hot restart: this process runs no xdp engine; detached the predecessor's xdp programs"),
+            Err(err) => log::printf!("xdp dataplane hot restart: this process runs no xdp engine; detach the predecessor's xdp programs: {err:#}"),
+        }
+    }
+    if let Err(err) = cleanup_orphan_xdp_kernel_runtime_state() {
+        log::printf!("xdp dataplane startup cleanup: xdp orphan cleanup failed: {err:#}");
+    }
+}
+
 /// Go `cleanupStaleXDPKernelHotRestartState`.
 pub fn cleanup_stale_xdp_kernel_hot_restart_state() -> Result<()> {
     let meta = match read_kernel_hot_restart_metadata(KERNEL_ENGINE_XDP) {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds a veer with only the parts asked for (docs/EDITIONS.md). Without
 # options: the embedded edition, one static binary with no panel, no plugin
-# host, no SQLite, no userspace forwarding and no sites, with the router
-# plugins linked in, compiled with the embedded profile of Cargo.toml
+# host, no SQLite, no userspace forwarding, no sites and no XDP, with the
+# router plugins linked in, compiled with the embedded profile of Cargo.toml
 # (panic=abort, opt-level z).
 #
 # Usage: scripts/build-edition.sh [options]
@@ -19,6 +19,10 @@
 #   --userspace-forward      with the worker processes that forward what the
 #                            kernel dataplane does not carry
 #   --sites                  with the HTTP, TLS and QUIC proxy of the sites
+#   --xdp                    with the XDP engine and the plugin hooks at XDP
+#                            (a linked firewall turns it on)
+#   --managed-net            with managed networks, reservations and IPv6
+#                            assignments (a linked lan_core turns it on)
 #   --kfuncs                 with the optional kernel module's helper
 #   --line-info              keep the source lines in the eBPF objects, for
 #                            readable verifier errors (5 MB)
@@ -70,6 +74,8 @@ while [ "$#" -gt 0 ]; do
         --sqlite) store="store-sqlite" ;;
         --userspace-forward) features+=(userspace-forward) ;;
         --sites) features+=(sites) ;;
+        --xdp) features+=(xdp) ;;
+        --managed-net) features+=(managed-net) ;;
         --kfuncs) features+=(veer_kfuncs) ;;
         --line-info) line_info=1 ;;
         --gzip-ebpf) gzip_ebpf=1 ;;

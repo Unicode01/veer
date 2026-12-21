@@ -374,6 +374,7 @@ fn a_dropped_link_change_gives_the_retry_its_place_back() {
 
 // The same through the loop, with a runtime that goes on failing.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_takes_up_a_new_guest_during_the_backoff() {
     let _guards = loop_test_guards();
     let managed = Arc::new(FakeManagedRuntime { reconcile_err: Some("still failing".into()), ..Default::default() });
@@ -615,6 +616,7 @@ fn reload_loop_drops_a_reload_whose_interfaces_are_all_suppressed() {
 
 // TestManagedRuntimeReloadLoopAppliesQueuedReload.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_applies_queued_reload() {
     let _guards = loop_test_guards();
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
@@ -673,6 +675,7 @@ fn reload_loop_drops_queued_suppressed_link_change_reload() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenManagedRuntimeReconcileFails.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
     let _guards = loop_test_guards();
     let managed = Arc::new(FakeManagedRuntime { reconcile_err: Some("apply failed".into()), ..Default::default() });
@@ -691,6 +694,7 @@ fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenInterfaceInventoryUnavailable.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_marks_partial_when_interface_inventory_unavailable() {
     let _guards = loop_test_guards();
     set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| Err(anyhow!("inventory failed")))));
@@ -796,6 +800,7 @@ fn reload_loop_addr_change_skips_auto_repair() {
 
 // TestManagedRuntimeReloadLoopAddrChangeSkipsUnchangedEffectiveState.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_addr_change_skips_unchanged_effective_state() {
     let _guards = loop_test_guards();
     set_managed_network_addr_reload_skip_check(Some(Arc::new(|_: &[ManagedNetwork], _: &[ManagedNetworkReservation]| true)));
@@ -822,6 +827,7 @@ fn reload_loop_addr_change_skips_unchanged_effective_state() {
 
 // TestReloadManagedNetworkRuntimeOnlyPreservesIPv6RuntimeWhenHostInventoryFails.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_only_preserves_ipv6_runtime_when_host_inventory_fails() {
     let _guards = loop_test_guards();
     crate::ipv6_assignment::set_load_host_network_interfaces_for_ipv6_assignment_tests(Some(Arc::new(|| Err(anyhow!("inventory unavailable")))));
@@ -906,6 +912,7 @@ fn redistribute_seeds_managed_runtime_reload_fingerprint_for_addr_change_skip() 
 
 // TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipDynamicSourceEgressRefresh.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_addr_change_does_not_skip_dynamic_source_egress_refresh() {
     let _guards = loop_test_guards();
     let addrs = Arc::new(Mutex::new(vec!["198.51.100.10".to_string()]));
@@ -1024,6 +1031,7 @@ fn retained_on_tc(rt: &StubIncrementalKernelRuntime) -> Vec<Rule> {
 
 // TestReloadManagedNetworkRuntimeOnlyRetainsKernelRulesWhileRefreshingManagedAutoEgressNAT.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_managed_network_runtime_only_retains_kernel_rules_while_refreshing_managed_auto_egress_nat() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;
@@ -1252,6 +1260,7 @@ fn ipv6_rotation_pm(managed: Arc<FakeManagedRuntime>, ipv6: Arc<FakeIpv6Runtime>
 
 // TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipIPv6ParentPrefixRotation.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_managed_network_runtime_only_addr_change_does_not_skip_ipv6_parent_prefix_rotation() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;
@@ -1285,6 +1294,7 @@ fn reload_managed_network_runtime_only_addr_change_does_not_skip_ipv6_parent_pre
 
 // TestDetectManagedNetworkRuntimeDriftQueuesReloadWhenIPv6ParentPrefixRotates.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn detect_managed_network_runtime_drift_queues_reload_when_ipv6_parent_prefix_rotates() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;

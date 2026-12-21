@@ -167,7 +167,7 @@ boa_engine = { version = "0.22", default-features = false }
 
 [features]
 # What the binary contains (docs/EDITIONS.md; src/edition.rs).
-default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites"]
+default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites", "xdp", "managed-net"]
 # The panel's files, and the plugins' pages of the linked plugins. The
 # panel is served by the network API.
 webui = ["net-api", "veer-builtin-plugins/webui"]
@@ -184,6 +184,15 @@ userspace-forward = []
 # The sites: one HTTP, TLS and QUIC entry shared by many domains (the shared
 # proxy process).
 sites = ["dep:aes", "dep:idna", "dep:idna_adapter"]
+# The XDP engine of the kernel dataplane (kernel_engine_order "xdp") and the
+# plugin hooks at XDP. Without it the dataplane runs at TC only, and plugins
+# with XDP hooks are refused.
+xdp = []
+# Managed networks with their DHCPv4 reservations, and the IPv6 assignments:
+# the DHCPv4, DHCPv6 and router advertisement servers of the LANs
+# (veer-managednet, veer-netservice). lan_core's plans are carried out by
+# them.
+managed-net = []
 # The database: SQLite, or one file kept by veer-store itself. With both,
 # SQLite.
 store-sqlite = ["veer-store/store-sqlite"]
@@ -192,8 +201,8 @@ store-fs = ["veer-store/store-fs"]
 linked-plugins = []
 plugin-ddns = ["linked-plugins", "veer-builtin-plugins/plugin-ddns"]
 plugin-dns-core = ["linked-plugins", "veer-builtin-plugins/plugin-dns-core"]
-plugin-firewall = ["linked-plugins", "veer-builtin-plugins/plugin-firewall"]
-plugin-lan-core = ["linked-plugins", "veer-builtin-plugins/plugin-lan-core"]
+plugin-firewall = ["linked-plugins", "xdp", "veer-builtin-plugins/plugin-firewall"]
+plugin-lan-core = ["linked-plugins", "managed-net", "veer-builtin-plugins/plugin-lan-core"]
 plugin-multiwan = ["linked-plugins", "veer-builtin-plugins/plugin-multiwan"]
 plugin-packet-observer = ["linked-plugins", "veer-builtin-plugins/plugin-packet-observer"]
 plugin-pppoe-client = ["linked-plugins", "veer-builtin-plugins/plugin-pppoe-client"]

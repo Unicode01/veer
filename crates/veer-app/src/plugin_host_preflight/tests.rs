@@ -60,11 +60,33 @@ fn rejects_unavailable_inferred_xdp_feature() {
     {
         let _guard = Override::set(caps.clone());
         let text = err_text(&plugin);
-        assert!(text.contains("dataplane.xdp_pipeline.v1") && text.contains("test verifier rejected xdp"), "XDP preflight error = {text}");
+        // A build without XDP gives its own reason.
+        let reason = if crate::edition::XDP { "test verifier rejected xdp" } else { crate::edition::NO_XDP };
+        assert!(text.contains("dataplane.xdp_pipeline.v1") && text.contains(reason), "XDP preflight error = {text}");
     }
     caps.bpfxdp = ok();
     let _guard = Override::set(caps);
-    check_plugin_host_prerequisites(&plugin).unwrap();
+    assert_eq!(check_plugin_host_prerequisites(&plugin).is_ok(), crate::edition::XDP, "{}", err_text(&plugin));
+}
+
+// Plans the managed networks carry out need them in this build.
+#[test]
+fn plans_of_managed_networks_need_them() {
+    let mut caps = KernelCapabilities { os: "linux".into(), ..Default::default() };
+    caps.netlink.link_list = ok();
+    let _guard = Override::set(caps);
+    for resource in ["dhcpv4_plans", "ipv6_assignment_plans"] {
+        let mut plugin = plugin("lan");
+        plugin.resources = vec![crate::model::PluginResource { id: resource.into(), ..Default::default() }].into();
+        let text = err_text(&plugin);
+        assert_eq!(text.is_empty(), crate::edition::MANAGED_NET, "{resource}: {text}");
+        if !crate::edition::MANAGED_NET {
+            assert!(text.contains(&format!("{resource}: {}", crate::edition::NO_MANAGED_NET)), "{text}");
+        }
+    }
+    let mut other = plugin("other");
+    other.resources = vec![crate::model::PluginResource { id: "egress_nat_plans".into(), ..Default::default() }].into();
+    check_plugin_host_prerequisites(&other).unwrap();
 }
 
 /// Go TestPluginHostPreflightRejectsUnavailableInferredTCFeature.

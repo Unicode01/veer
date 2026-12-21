@@ -790,6 +790,7 @@
 
   app.loadManagedNetworkRuntimeStatus = async function loadManagedNetworkRuntimeStatus(options) {
     const opts = options || {};
+    if (!app.hasPart('managed-networks')) return;
     try {
       app.state.managedNetworkRuntimeReloadStatus = await app.apiCall('GET', '/api/managed-networks/runtime-status');
       app.renderManagedNetworkRuntimeStatusButton();
@@ -1093,6 +1094,7 @@
   };
 
   app.loadManagedNetworkReservationCandidates = async function loadManagedNetworkReservationCandidates() {
+    if (!app.hasPart('managed-networks')) return;
     try {
       app.state.managedNetworkReservationCandidates.data = await app.apiCall('GET', '/api/managed-network-reservation-candidates');
       app.noteListLoad(app.el.noManagedNetworkReservationCandidates);
@@ -1746,6 +1748,7 @@
   };
 
   app.loadManagedNetworks = async function loadManagedNetworks() {
+    if (!app.hasPart('managed-networks')) return;
     const runtimeStatusPromise = typeof app.loadManagedNetworkRuntimeStatus === 'function'
       ? app.loadManagedNetworkRuntimeStatus({ silent: true })
       : Promise.resolve();
@@ -2138,6 +2141,7 @@
   };
 
   app.loadManagedNetworkReservations = async function loadManagedNetworkReservations() {
+    if (!app.hasPart('managed-networks')) return;
     try {
       app.state.managedNetworkReservations.data = await app.apiCall('GET', '/api/managed-network-reservations');
       app.noteListLoad(app.el.noManagedNetworkReservations);

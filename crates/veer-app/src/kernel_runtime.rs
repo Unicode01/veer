@@ -28,6 +28,8 @@ pub fn default_kernel_engine_order() -> GoSlice<String> {
     GoSlice::from_vec(vec![KERNEL_ENGINE_TC.to_string()])
 }
 
+/// The configured engines in order, known ones once each; xdp only in a
+/// build with the `xdp` feature (config_check warns about the rest).
 pub fn normalize_kernel_engine_order(values: &[String]) -> GoSlice<String> {
     if values.is_empty() {
         return default_kernel_engine_order();
@@ -35,7 +37,7 @@ pub fn normalize_kernel_engine_order(values: &[String]) -> GoSlice<String> {
     let mut out: Vec<String> = Vec::with_capacity(values.len());
     for raw in values {
         let name = crate::config::go_trim_space(raw).to_lowercase();
-        if (name == KERNEL_ENGINE_XDP || name == KERNEL_ENGINE_TC) && !out.contains(&name) {
+        if (name == KERNEL_ENGINE_TC || (name == KERNEL_ENGINE_XDP && crate::edition::XDP)) && !out.contains(&name) {
             out.push(name);
         }
     }
@@ -578,7 +580,9 @@ mod tests {
             normalize_kernel_engine_order(&values.iter().map(|s| s.to_string()).collect::<Vec<_>>()).iter().cloned().collect()
         };
         assert_eq!(order(&[]), vec!["tc"]);
-        assert_eq!(order(&[" XDP ", "tc", "xdp", "bogus"]), vec!["xdp", "tc"]);
+        let xdp_tc: &[&str] = if crate::edition::XDP { &["xdp", "tc"] } else { &["tc"] };
+        assert_eq!(order(&[" XDP ", "tc", "xdp", "bogus"]), xdp_tc);
         assert_eq!(order(&["bogus"]), vec!["tc"]);
+        assert_eq!(order(&["xdp"]), if crate::edition::XDP { vec!["xdp"] } else { vec!["tc"] });
     }
 }

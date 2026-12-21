@@ -473,6 +473,8 @@ function createHarness() {
   const pendingRows = {};
   const app = {
     ...domStub,
+    // A full build: every part (auth.js).
+    hasPart: () => true,
     createNode(tagName, options) {
       return { tagName, className: (options && options.className) || '', textContent: (options && options.text) || '' };
     },

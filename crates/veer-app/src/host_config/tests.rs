@@ -122,17 +122,29 @@ fn values_are_checked_before_anything_is_written() {
     let (status, code, _) = refused(plan(&m, &[("kernel_nat_port_min", GoValue::Int(40000)), ("kernel_nat_port_max", GoValue::Int(30000))]));
     assert_eq!((status, code), (422, "invalid_config"));
     assert_eq!(refused(plan(&m, &[])).1, "no_change");
-    let (_, cfg) = plan(&m, &[("web_bind", GoValue::from("[::]")), ("default_engine", GoValue::from(" Kernel ")), ("kernel_engine_order", words(&["XDP", "tc"]))]).unwrap();
-    assert_eq!((cfg.web_bind.as_str(), cfg.default_engine.as_str(), cfg.kernel_engine_order.to_vec()), ("::", "kernel", vec!["xdp".to_string(), "tc".to_string()]));
+    let (_, cfg) = plan(&m, &[("web_bind", GoValue::from("[::]")), ("default_engine", GoValue::from(" Kernel "))]).unwrap();
+    assert_eq!((cfg.web_bind.as_str(), cfg.default_engine.as_str()), ("::", "kernel"));
+    // A build without XDP has no engine order to choose.
+    let order = plan(&m, &[("kernel_engine_order", words(&["XDP", "tc"]))]);
+    if crate::edition::XDP {
+        assert_eq!(order.unwrap().1.kernel_engine_order.to_vec(), vec!["xdp".to_string(), "tc".to_string()]);
+    } else {
+        assert_eq!(refused(order), (409, "unavailable", "kernel_engine_order".into()));
+    }
 }
 
 #[test]
 fn live_settings_follow_a_new_config() {
     let live = LiveConfig::new(&load_config_data(minimal().as_bytes()).unwrap());
     assert_eq!((live.session_idle_timeout().as_secs(), live.session_lifetime().as_secs(), live.managed_network_auto_repair()), (1800, 43200, true));
-    let (_, cfg) = plan(&minimal(), &[("web_session_idle_minutes", GoValue::Int(5)), ("managed_network_auto_repair", GoValue::Bool(false)), ("tags", words(&["a"]))]).unwrap();
+    // managed_network_auto_repair is not offered without managed networks.
+    let mut changes = vec![("web_session_idle_minutes", GoValue::Int(5)), ("tags", words(&["a"]))];
+    if crate::edition::MANAGED_NET {
+        changes.push(("managed_network_auto_repair", GoValue::Bool(false)));
+    }
+    let (_, cfg) = plan(&minimal(), &changes).unwrap();
     live.apply(&cfg);
-    assert_eq!((live.session_idle_timeout().as_secs(), live.managed_network_auto_repair(), live.tags()), (300, false, vec!["a".to_string()]));
+    assert_eq!((live.session_idle_timeout().as_secs(), live.managed_network_auto_repair(), live.tags()), (300, !crate::edition::MANAGED_NET, vec!["a".to_string()]));
 }
 
 #[test]

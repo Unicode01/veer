@@ -6,9 +6,10 @@ inside netns_wrap.sh; run.sh starts it.
 
   c0 (DHCP) -- lan0 [router: br-lan, NAT] wan0 (203.0.113.2) -- up
 
-environment: EDITION_VEER, EDITION_WORKERS, EDITION_FULL, EDITION_PLUGINS
-(defaults: veer, veer-workers, veer-full and plugins next to this file). Every check prints PASS or FAIL;
-the last line is "RESULT pass=N fail=N".
+environment: EDITION_VEER, EDITION_WORKERS, EDITION_XDP, EDITION_BARE, EDITION_FULL, EDITION_PLUGINS
+(defaults: veer, veer-workers, veer-xdp, veer-bare, veer-full and plugins next to this file);
+EDITION_KEEP=<directory> gets each daemon's log, <name>.log. Every check prints PASS or FAIL; the
+last line is "RESULT pass=N fail=N".
 """
 import glob
 import json
@@ -29,6 +30,8 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 VEER = os.environ.get("EDITION_VEER", HERE + "/veer")
 WORKERS = os.environ.get("EDITION_WORKERS", HERE + "/veer-workers")
+XDP = os.environ.get("EDITION_XDP", HERE + "/veer-xdp")
+BARE = os.environ.get("EDITION_BARE", HERE + "/veer-bare")
 FULL = os.environ.get("EDITION_FULL", HERE + "/veer-full")
 PLUGINS = os.environ.get("EDITION_PLUGINS", HERE + "/plugins")
 W = os.environ.get("TMPDIR", "/dev/shm") + "/edition"
@@ -47,9 +50,21 @@ def check(what, got, want):
     if got == want:
         passed += 1
         print(f"PASS {what}: {got}", flush=True)
-    else:
-        failed += 1
-        print(f"FAIL {what}: got {got}, want {want}", flush=True)
+        return True
+    failed += 1
+    print(f"FAIL {what}: got {got}, want {want}", flush=True)
+    return False
+
+
+def diagnose():
+    """What the LAN looks like: for a check that failed."""
+    for words in (["ip", "-br", "link"], ["ip", "-br", "addr"], ["ip", "-n", "c0", "neigh"], ["ip", "-n", "c0", "route"], ["bridge", "link"],
+                  ["tc", "filter", "show", "dev", "wan0", "ingress"], ["tc", "filter", "show", "dev", "br-lan", "ingress"], ["tc", "filter", "show", "dev", "lan0", "ingress"]):
+        run = subprocess.run(words, capture_output=True, text=True)
+        print(f"     $ {' '.join(words)}")
+        for line in (run.stdout + run.stderr).strip().splitlines()[:12]:
+            print("     | " + line[:200])
+    print(f"     reaches_up: {reaches_up()!r}; forwarded: {forwarded()!r}")
 
 
 def wait(what, seconds=20):
@@ -143,8 +158,8 @@ def c0(*words):
     return subprocess.run(["ip", "netns", "exec", "c0", *words], capture_output=True, text=True).stdout.strip()
 
 
-def lease():
-    for _ in range(25):
+def lease(tries=25):
+    for _ in range(tries):
         try:
             found = json.loads(c0(sys.executable, HERE + "/dhcpclient.py", "lease", "eth0", "--timeout", "2", "--hostname", "c0")).get("address")
             if found:
@@ -218,6 +233,12 @@ def rule_status(port):
     return rule.get("status"), rule.get("effective_engine"), rule.get("runtime_error", "")
 
 
+def kernel_engine(port):
+    """Status and kernel engine (tc or xdp) of the rule on a port."""
+    rule = next((rule for rule in get("/api/rules") if rule["in_port"] == port), {})
+    return rule.get("status"), rule.get("effective_kernel_engine")
+
+
 def hot_restart(old, new):
     """Replaces a running daemon as an upgrade does: the kernel's state stays."""
     open(old.dir + "/.hot-restart-kernel", "w").close()
@@ -265,6 +286,83 @@ def from_workers(address):
     back = hot_restart(new, Daemon(WORKERS, "upgrade"))
     check("the build with workers takes it all back", wait(lambda: all("c0 sees" in forwarded(port) for port in ("2222", "2223")) and site("other.example.com").startswith("HTTP/1.1 "), 30), True)
     back.stop()
+
+
+def xdp_links():
+    """The interfaces with an XDP program."""
+    return sorted(link["ifname"] for link in json.loads(sh("ip", "-j", "-d", "link", "show")) if link.get("xdp"))
+
+
+def plain_rule(port, address):
+    """A port forward to c0 on lan0 itself, without the bridge."""
+    return api("POST", "/api/rules", {"in_interface": "wan0", "in_ip": "203.0.113.2", "in_port": port, "out_interface": "lan0", "out_ip": address,
+                                      "out_port": 7777, "protocol": "tcp"})[0]
+
+
+def from_xdp(address):
+    """A build with the XDP engine forwards at XDP and is replaced by one
+    without: its programs leave the interfaces and TC carries the rule."""
+    order = {"kernel_engine_order": ["xdp", "tc"]}
+    old = Daemon(XDP, "xdp", **order).start()
+    check("a port forward", plain_rule(2222, address), 200)
+    check("it forwards at XDP", (wait(lambda: "c0 sees" in forwarded(), 20), wait(lambda: kernel_engine(2222) == ("running", "xdp"), 20)), (True, True))
+    print(f"     XDP programs on {xdp_links()}")
+    check("on wan0", "wan0" in xdp_links(), True)
+    new = hot_restart(old, Daemon(VEER, "xdp", **order))
+    check("the build without XDP takes them off", (wait(lambda: not xdp_links(), 20), xdp_links()), (True, []))
+    check("TC forwards the rule", (wait(lambda: "c0 sees" in forwarded(), 20), kernel_engine(2222)), (True, ("running", "tc")))
+    check("the log says so", "detached the predecessor's xdp programs" in new.log(), True)
+    code, text = new.cli("config", "check")
+    print("     " + " | ".join(line.strip() for line in text.splitlines() if "kernel_engine_order" in line))
+    check("veer config check names the engine it skips", "kernel_engine_order: this build of veer has no XDP dataplane" in text, True)
+    revision = get("/api/settings/config")["revision"]
+    check("the setting is not offered", api("PUT", "/api/settings/config", {"revision": revision, "changes": {"kernel_engine_order": ["xdp", "tc"]}})[0], 409)
+    back = hot_restart(new, Daemon(XDP, "xdp", **order))
+    check("the XDP build takes it back", (wait(lambda: "wan0" in xdp_links() and "c0 sees" in forwarded(), 30), kernel_engine(2222)), (True, ("running", "xdp")))
+    os.remove(back.dir + "/.hot-restart-kernel")
+    back.stop()
+    check("no XDP program is left after a stop", wait(lambda: not xdp_links(), 20), True)
+
+
+def bare(address):
+    """A build without XDP and managed networks (no lan_core): no DHCP or
+    router advertisement server, the API says why, port forwards work."""
+    veer = Daemon(BARE, "bare").start()
+    try:
+        version = sh(BARE, "version")
+        check("version names what is missing", all(word in version for word in ("no XDP", "no managed networks")), True)
+        paths = ["/api/managed-networks", "/api/managed-networks/runtime-status", "/api/managed-network-reservations", "/api/managed-network-reservation-candidates", "/api/ipv6-assignments"]
+        replies = [api("GET", path) for path in paths]
+        check("their API says why", [(code, "no managed networks" in body) for code, body in replies], [(501, True)] * len(paths))
+        check("the panel is told", json.loads(api("GET", "/api/auth/session")[1]).get("missing_parts", []), ["userspace-forward", "sites", "managed-networks", "ipv6-assignments"])
+        code, text = veer.cli("network", "list")
+        print("     " + text.strip().splitlines()[-1][:200] if text.strip() else "     (no output)")
+        check("veer network list says why", (code != 0, "no managed networks" in text), (True, True))
+        settings = {field["key"]: field.get("available", True) for field in get("/api/settings/config").get("fields", [])}
+        check("their settings are not offered", [settings.get(key) for key in ("managed_network_auto_repair", "kernel_engine_order", "xdp_generic")], [False] * 3)
+        check("a port forward", plain_rule(2222, address), 200)
+        check("it forwards", (wait(lambda: "c0 sees" in forwarded(), 20), rule_status(2222)[:2]), (True, ("running", "kernel")))
+        check("no DHCP server answers", lease(2), "none")
+        print(f"     {veer.memory()} MB, file {os.path.getsize(BARE) / 1e6:.1f} MB")
+    finally:
+        veer.stop()
+
+
+def without_parts(address, version):
+    """The builds without managed networks and XDP, with c0 on lan0
+    itself: XDP does not forward into a bridge by default."""
+    if os.path.exists("/sys/class/net/br-lan"):
+        sh("ip", "link", "del", "br-lan")
+    sh("ip", "addr", "add", "192.168.1.1/24", "dev", "lan0")
+    try:
+        if os.path.exists(BARE):
+            print("--- a build without XDP and managed networks")
+            bare(address)
+        if "no XDP" in version and os.path.exists(XDP):
+            print("--- from a build with XDP to one without")
+            from_xdp(address)
+    finally:
+        sh("ip", "addr", "flush", "dev", "lan0")
 
 
 def rules():
@@ -413,6 +511,16 @@ def main():
             veer.stop()
             from_workers(address)
             veer.start()
+        if os.path.exists(BARE) or os.path.exists(XDP):
+            veer.stop()
+            without_parts(address, version)
+            veer.start()
+            # c0's gateway was lan0 and is br-lan again, with another MAC; c0
+            # would ask again once its entry goes stale, up to about a minute
+            # later, and egress NAT takes only frames to br-lan's MAC.
+            sh("ip", "-n", "c0", "neigh", "flush", "all")
+            if not check("the LAN comes back", wait(lambda: "up sees" in reaches_up() and "c0 sees" in forwarded(), 30), True):
+                diagnose()
 
         print("--- what it takes")
         time.sleep(15)
@@ -461,6 +569,11 @@ def main():
         for line in text.splitlines()[-400:]:
             if " error" in line.lower() or "fail" in line.lower():
                 print("     | " + line[:220])
+        keep = os.environ.get("EDITION_KEEP")
+        if keep:
+            os.makedirs(keep, exist_ok=True)
+            for log in glob.glob(W + "/*/veer.log"):
+                shutil.copy(log, f"{keep}/{os.path.basename(os.path.dirname(log))}.log")
         shutil.rmtree(W, ignore_errors=True)
     print(f"RESULT pass={passed} fail={failed}")
     sys.exit(failed > 0)

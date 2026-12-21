@@ -410,6 +410,7 @@
   }
 
   async function loadManagedReservationNetworks() {
+    if (!app.hasPart('managed-networks')) return [];
     return app.managedReservationNetworks(await app.apiCall('GET', '/api/managed-networks'));
   }
 

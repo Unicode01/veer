@@ -172,7 +172,7 @@ No credentials needed. Returns the current identity (if any), the ways to sign i
 - When `methods.system.available` is `false`, `reason` is `disabled` (not enabled in `web_auth_realms`), `insecure_channel` (HTTPS or access from the host is needed) or `accounts_unreadable` (the account files cannot be read). `default_user` is empty when root may not sign in.
 - When called with a Bearer token, `identity.via` is `bearer` and there is no `csrf_token`.
 - When signed in and in [read-only mode](#read-only-mode), there is also `"read_only": true`; it is not returned when not signed in.
-- When signed in and this veer is [trimmed](EDITIONS.md), `missing_parts` lists what is missing of `userspace-forward` and `sites`, and the panel hides the pages concerned; when both are there the field is left out.
+- When signed in and this veer is [trimmed](EDITIONS.md), `missing_parts` lists what is missing of `userspace-forward`, `sites`, `managed-networks` and `ipv6-assignments` (the last two together, without managed networks), and the panel hides the pages concerned; when none is missing the field is left out.
 
 ### `POST /api/auth/login`
 
@@ -358,7 +358,7 @@ Plugins are installed, updated, rolled back and removed only here. `veer plugin 
 
 A veer built [without the plugin host](EDITIONS.md) cannot install plugins: on the local socket `/api/plugins/reload`, `/api/plugin-packages/…`, `/api/plugin-trust` and `/api/plugin-repositories…` return `501` (over TCP `403`, as in every build), and only the four queries `history`, `provenance`, `probations` and `probation-groups` still return empty lists. `runtime.manifest_discovery=false` in `GET /api/plugins` marks such a build.
 
-A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…` request, with the body `{"error":"this build of veer has no sites: …"}`; wrong credentials still give `401`.
+A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…` request, with the body `{"error":"this build of veer has no sites: …"}`; wrong credentials still give `401`. One built [without managed networks](EDITIONS.md#without-managed-networks) does the same for `/api/managed-networks…`, `/api/managed-network-reservations…`, `/api/managed-network-reservation-candidates` and `/api/ipv6-assignments`.
 
 ### Rules
 

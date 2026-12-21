@@ -32,8 +32,11 @@ const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const EADDRNOTAVAIL: i32 = 99;
 
-/// Go `newIPv6AssignmentRuntime`.
+/// Go `newIPv6AssignmentRuntime`; none without the `managed-net` feature.
 pub fn new_ipv6_assignment_runtime() -> Option<Arc<dyn Ipv6AssignmentRuntime>> {
+    if !crate::edition::MANAGED_NET {
+        return None;
+    }
     Some(Arc::new(new_managed_ipv6_assignment_runtime(Arc::new(new_linux_ipv6_assignment_net_ops()))))
 }
 

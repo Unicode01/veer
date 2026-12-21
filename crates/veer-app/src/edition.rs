@@ -36,6 +36,18 @@ pub const USERSPACE_FORWARD: bool = cfg!(feature = "userspace-forward");
 /// Without it the sites of the database stay there and are not looked at.
 pub const SITES: bool = cfg!(feature = "sites");
 
+/// The `xdp` feature: the XDP engine of the kernel dataplane and the plugin
+/// hooks at XDP, with their eBPF objects. Without it `kernel_engine_order`
+/// is TC alone, and a plugin with XDP hooks is refused.
+pub const XDP: bool = cfg!(feature = "xdp");
+
+/// The `managed-net` feature: managed networks, their reservations and the
+/// IPv6 assignments, with the DHCPv4, DHCPv6 and router advertisement
+/// servers behind them. Without it what the database holds of them stays
+/// there and is not looked at, and a plugin with DHCPv4 or IPv6 assignment
+/// plans is refused.
+pub const MANAGED_NET: bool = cfg!(feature = "managed-net");
+
 /// Plugins are linked into this binary (the `plugin-<id>` features).
 pub const LINKED_PLUGINS: bool = cfg!(feature = "linked-plugins");
 
@@ -57,10 +69,20 @@ pub const NO_NET_API: &str = "this build of veer has no network API: it is manag
 /// The answer where a request or a process needs `SITES`.
 pub const NO_SITES: &str = "this build of veer has no sites: the HTTP and TLS proxy behind them was left out";
 
+/// Why the XDP engine or an XDP hook is not used without `XDP`.
+pub const NO_XDP: &str = "this build of veer has no XDP dataplane: the kernel dataplane runs at TC";
+
+/// The answer where a request or a plugin needs `MANAGED_NET`.
+pub const NO_MANAGED_NET: &str = "this build of veer has no managed networks: the DHCP and router advertisement servers of the LANs were left out";
+
 /// The parts the panel has pages or choices for and this build lacks; its
 /// session view names them, and the panel does not offer them.
 pub fn missing_panel_parts() -> Vec<String> {
-    [(USERSPACE_FORWARD, "userspace-forward"), (SITES, "sites")].iter().filter(|(built, _)| !built).map(|(_, part)| part.to_string()).collect()
+    [(USERSPACE_FORWARD, "userspace-forward"), (SITES, "sites"), (MANAGED_NET, "managed-networks"), (MANAGED_NET, "ipv6-assignments")]
+        .iter()
+        .filter(|(built, _)| !built)
+        .map(|(_, part)| part.to_string())
+        .collect()
 }
 
 /// How this build differs from the full edition; empty for that one
@@ -81,6 +103,12 @@ pub fn summary() -> String {
     }
     if !SITES {
         parts.push("no sites".to_string());
+    }
+    if !XDP {
+        parts.push("no XDP".to_string());
+    }
+    if !MANAGED_NET {
+        parts.push("no managed networks".to_string());
     }
     if !cfg!(feature = "store-sqlite") {
         parts.push("file store".to_string());

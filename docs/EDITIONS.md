@@ -4,7 +4,7 @@ English | [简体中文](EDITIONS.zh-CN.md)
 
 The same code can be compiled into different veers. The default is the full edition, the binary in the releases. Devices short of space and memory (small routers, industrial boxes) can leave out what they do not use and keep only the forwarding core and the plugins they need.
 
-The default combination of the embedded edition has no web panel, no plugin host, no SQLite, no userspace forwarding and no site proxy; only the kernel forwards. The plugins `wan_core`, `lan_core` and `pppoe_client` are linked straight into the main program, which gives a single statically linked executable.
+The default combination of the embedded edition has no web panel, no plugin host, no SQLite, no userspace forwarding, no site proxy and no XDP; only the kernel forwards, at TC. The plugins `wan_core`, `lan_core` and `pppoe_client` are linked straight into the main program, which gives a single statically linked executable.
 
 ```bash
 scripts/build-edition.sh                                  # the default combination, for this host's architecture
@@ -18,12 +18,12 @@ scripts/build-edition.sh --userspace-forward --sites      # with userspace forwa
 `veer version` states how the binary differs from the full edition; the full edition does not print this line:
 
 ```text
-  edition:        no webui, no plugin host, no userspace forwarding, no sites, file store, plugins lan_core pppoe_client wan_core
+  edition:        no webui, no plugin host, no userspace forwarding, no sites, no XDP, file store, plugins lan_core pppoe_client wan_core
 ```
 
 ## Switches
 
-They are Cargo features of `crates/veer`. The full edition is the default, `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites`.
+They are Cargo features of `crates/veer`. The full edition is the default, `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites,xdp,managed-net`.
 
 | feature | Default | Without it |
 |---|---|---|
@@ -32,6 +32,8 @@ They are Cargo features of `crates/veer`. The full edition is the default, `webu
 | `plugin-host` | on | External plugins cannot be installed, updated or loaded: `plugins_dir` is not read, there is no plugin worker program, the installation APIs return 501 on the local socket (over TCP 403, as in every build), and `veer plugin` has only the management commands (`list`, `enable`, `action` and so on) |
 | `userspace-forward` | on | No userspace forwarding processes; rules and port ranges are forwarded by the kernel only, see [Forwarding in the kernel only](#forwarding-in-the-kernel-only) |
 | `sites` | on | No HTTP, TLS and QUIC proxy for sites, see [Without sites](#without-sites) |
+| `xdp` | on | No XDP engine and no plugin hooks at XDP; the kernel dataplane runs at TC, see [Without XDP](#without-xdp). `plugin-firewall` turns it on |
+| `managed-net` | on | No managed networks, reservations or IPv6 assignments, and so no DHCPv4, DHCPv6 or router advertisement server of Veer's own, see [Without managed networks](#without-managed-networks). `plugin-lan-core` turns it on |
 | `store-sqlite` | on | No SQLite. `store-fs` must be used instead |
 | `store-fs` | off | A file store in place of SQLite; with both on, SQLite is used |
 | `plugin-<id>` | off | Links this plugin into the main program, for example `plugin-wan-core`. Each of the 13 plugins under `plugins/` has its switch, independent of the others |
@@ -70,9 +72,30 @@ Without `sites`, `/api/sites` and everything under it return `501`, the panel hi
 
 The site proxy forwards by the Host of HTTP and the SNI of TLS and QUIC; it does not decrypt TLS or request certificates, so there is no TLS or ACME dependency of its own to remove. Its direct dependencies `aes` and `idna` are now optional with the switch, but the encryption of plugin secrets and the manifest checks use them too, so they are still in the binary. What is saved is the proxy's own code.
 
+## Without XDP
+
+Without `xdp` (`build-edition.sh` leaves it out unless `--xdp` is given) the binary has no XDP engine, no XDP plugin dispatcher and none of their eBPF objects. TC is the default engine of every edition, so the default configuration forwards the same way.
+
+- `kernel_engine_order` is TC alone: an `xdp` in it is skipped, and `veer config check` says so. The settings page does not offer `kernel_engine_order` and `xdp_generic`, and the API refuses to change them (`409`).
+- A plugin with an XDP hook is refused when it is installed or loaded: `dataplane.xdp_pipeline.v1`, `dataplane.xdp_tc_fallback.v1` and `dataplane.xdp_tc_egress.v1` are unavailable, with the reason. The firewall has XDP hooks, so linking it turns `xdp` on.
+- `veer hot-restart check` looks at the TC engine only.
+- XDP programs that a predecessor left attached (another build, or an order with `xdp`) are detached at the first reconcile, and their pinned state is dropped; their rules move to TC. A full build with an order without `xdp` does the same, so no XDP program is left forwarding with maps nobody updates.
+
+Without it the default embedded edition is 0.46 MB smaller (17.27 MB, against 17.73 MB with `--xdp`).
+
+## Without managed networks
+
+Without `managed-net` there are no managed networks, reservations or IPv6 assignments, and the DHCPv4, DHCPv6 and router advertisement servers behind them (`veer-managednet`, `veer-netservice`) are not in the binary. Such a build suits a forwarder behind another router.
+
+- `/api/managed-networks…`, `/api/managed-network-reservations…`, `/api/managed-network-reservation-candidates` and `/api/ipv6-assignments` return `501`, and so do `veer network`, `veer reservation` and `veer ipv6`. The panel hides both pages, and the devices page offers no fixed lease. `managed_network_auto_repair` is not offered either.
+- A plugin with `dhcpv4_plans` or `ipv6_assignment_plans` is refused when it is installed or loaded. `lan_core` has them, so linking it turns `managed-net` on; the default embedded edition has it for that reason.
+- Outbound NAT, port forwards, the devices list (from the neighbour table) and the plugins' egress targets are not affected.
+
+Managed networks and assignments in the database stay there and are not looked at; they come back with a build that has the switch.
+
 ## Changing editions
 
-Changing from an edition with userspace forwarding and sites to one without loses no data: stored rules and sites stay in the database. Rules forwarded by the kernel are not interrupted during a hot restart. Rules that were forwarded in userspace become errors and can be disabled or deleted; sites no longer work, and the start-up log says how many there are. Everything comes back when you return to the original edition. Both editions must use the same store, see [File storage](#file-storage).
+Changing from an edition with userspace forwarding, sites or managed networks to one without loses no data: stored rules, sites, managed networks and assignments stay in the database. Rules forwarded by the kernel are not interrupted during a hot restart. Rules that were forwarded in userspace become errors and can be disabled or deleted; sites no longer work, and the start-up log says how many there are. Everything comes back when you return to the original edition. Both editions must use the same store, see [File storage](#file-storage).
 
 ## Build profile
 

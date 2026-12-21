@@ -15,10 +15,23 @@ fn the_summary_names_a_build_without_the_network_api() {
 #[test]
 fn the_summary_and_the_panel_name_the_same_missing_parts() {
     let (summary, missing) = (summary(), missing_panel_parts());
-    for (built, part, words) in [(USERSPACE_FORWARD, "userspace-forward", "no userspace forwarding"), (SITES, "sites", "no sites")] {
+    for (built, part, words) in [
+        (USERSPACE_FORWARD, "userspace-forward", "no userspace forwarding"),
+        (SITES, "sites", "no sites"),
+        (MANAGED_NET, "managed-networks", "no managed networks"),
+        (MANAGED_NET, "ipv6-assignments", "no managed networks"),
+    ] {
         assert_eq!(summary.contains(words), !built, "{summary}");
         assert_eq!(missing.iter().any(|name| name == part), !built, "{missing:?}");
     }
+}
+
+#[test]
+fn the_summary_names_a_build_without_xdp() {
+    assert_eq!(summary().contains("no XDP"), !XDP, "{}", summary());
+    // A linked plugin that needs a part turns it on (Cargo.toml).
+    assert!(XDP || !veer_builtin_plugins::PLUGINS.iter().any(|plugin| plugin.id == "firewall"));
+    assert!(MANAGED_NET || !veer_builtin_plugins::PLUGINS.iter().any(|plugin| plugin.id == "lan_core"));
 }
 
 // A process an older daemon or a script asks for: a clean error, not a

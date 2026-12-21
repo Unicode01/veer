@@ -462,9 +462,13 @@ impl ProcessManager {
             Ok(records) => records,
             Err(err) => return fail(result, format!("load plugin egress nat plans: {err:#}")),
         };
-        let managed_networks = match crate::db::db_get_managed_networks(&db) {
-            Ok(items) => items,
-            Err(err) => return fail(result, format!("load managed networks: {err:#}")),
+        let managed_networks = if !crate::edition::MANAGED_NET {
+            Vec::new()
+        } else {
+            match crate::db::db_get_managed_networks(&db) {
+                Ok(items) => items,
+                Err(err) => return fail(result, format!("load managed networks: {err:#}")),
+            }
         };
 
         let (default_engine, max_workers, configured_kernel_rules_map_limit) = match cfg.as_deref() {

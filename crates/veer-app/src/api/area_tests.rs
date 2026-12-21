@@ -888,6 +888,7 @@ fn lab_egress_infos() -> Vec<InterfaceInfo> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_runs_targeted_reload_when_context_available() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     let (_db, managed, ipv6, pm) = reload_harness(None);
@@ -903,6 +904,7 @@ fn handle_reload_managed_network_runtime_runs_targeted_reload_when_context_avail
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_records_partial_result_on_runtime_error() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     let (_db, _managed, _ipv6, pm) = reload_harness(Some("apply failed"));
@@ -915,6 +917,7 @@ fn handle_reload_managed_network_runtime_records_partial_result_on_runtime_error
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_records_partial_result_on_ipv6_assignment_load_error() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     crate::procmgr_managed_network_reload::set_load_ipv6_assignments_for_managed_network_reload(Some(Arc::new(|_| Err(anyhow!("load failed")))));

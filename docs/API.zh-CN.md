@@ -172,7 +172,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 - `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
 - 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。
 - 已登录且处于[只读模式](#只读模式)时多一项 `"read_only": true`；未登录时不返回。
-- 已登录且这个 veer 是[裁剪过的](EDITIONS.zh-CN.md)时，`missing_parts` 列出缺少的 `userspace-forward`、`sites`，面板据此隐藏对应的页面；两者都有时没有这一项。
+- 已登录且这个 veer 是[裁剪过的](EDITIONS.zh-CN.md)时，`missing_parts` 列出缺少的 `userspace-forward`、`sites`、`managed-networks`、`ipv6-assignments`（后两项在没有托管网络时一起出现），面板据此隐藏对应的页面；什么都不缺时没有这一项。
 
 ### `POST /api/auth/login`
 
@@ -358,7 +358,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 [裁剪掉插件宿主](EDITIONS.zh-CN.md)的 veer 不能安装插件：在本机 socket 上 `/api/plugins/reload`、`/api/plugin-packages/…`、`/api/plugin-trust` 和 `/api/plugin-repositories…` 返回 `501`（经 TCP 与所有构建一样返回 `403`），只有 `history`、`provenance`、`probations`、`probation-groups` 四个查询照常返回空列表。`GET /api/plugins` 的 `runtime.manifest_discovery=false` 表示这种构建。
 
-[裁剪掉站点](EDITIONS.zh-CN.md)的 veer 对所有 `/api/sites…` 请求返回 `501`，正文是 `{"error":"this build of veer has no sites: …"}`；凭据不对仍然是 `401`。
+[裁剪掉站点](EDITIONS.zh-CN.md)的 veer 对所有 `/api/sites…` 请求返回 `501`，正文是 `{"error":"this build of veer has no sites: …"}`；凭据不对仍然是 `401`。[裁剪掉托管网络](EDITIONS.zh-CN.md#没有托管网络)的 veer 对 `/api/managed-networks…`、`/api/managed-network-reservations…`、`/api/managed-network-reservation-candidates` 和 `/api/ipv6-assignments` 也是这样。
 
 ### 规则
 

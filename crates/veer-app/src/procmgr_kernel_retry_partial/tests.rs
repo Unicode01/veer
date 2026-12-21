@@ -1497,6 +1497,7 @@ fn retry_netlink_triggered_kernel_fallback_owners_refreshes_dynamic_egress_nat_o
 
 // TestRetryNetlinkTriggeredKernelFallbackOwnersDefersManagedAutoEgressNATRemovalWhileChildrenAreMissing.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn retry_netlink_triggered_kernel_fallback_owners_defers_managed_auto_egress_nat_removal_while_children_are_missing() {
     let _hook = InventoryHook::set(vec![iface("vmbr1", "", "bridge"), iface("eno1", "", "device")]);
     let db = crate::db::test_support::open_test_db();

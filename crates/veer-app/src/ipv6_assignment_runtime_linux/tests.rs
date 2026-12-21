@@ -214,10 +214,15 @@ fn root_ipv6_assignment_with_destroyed_target_waits() {
     rt.close(false).unwrap();
 }
 
-/// The runtime entry point gives the managed runtime with the Linux ops.
+/// The runtime entry point gives the managed runtime with the Linux ops;
+/// a build without managed networks has none.
 #[test]
 fn new_ipv6_assignment_runtime_is_managed() {
-    let rt = new_ipv6_assignment_runtime().expect("a runtime");
+    let Some(rt) = new_ipv6_assignment_runtime() else {
+        assert!(!crate::edition::MANAGED_NET, "a runtime");
+        assert!(crate::managed_network_runtime_linux::new_managed_network_runtime().is_none());
+        return;
+    };
     assert!(rt.as_stale_route_sweeper().is_some() && rt.as_dormant_target_reporter().is_some());
 }
 

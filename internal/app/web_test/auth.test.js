@@ -109,9 +109,9 @@ function createHarness(options) {
   const document = {
     activeElement: null,
     addEventListener(type, handler) { (documentListeners[type] = documentListeners[type] || []).push(handler); },
-    querySelectorAll(selector) { return selector === '[data-part="sites"]' ? parts : []; }
+    querySelectorAll(selector) { return selector === '[data-part]' ? parts : []; }
   };
-  const parts = [{ hidden: false }, { hidden: false }];
+  const parts = ['sites', 'sites', 'managed-networks', 'ipv6-assignments'].map((part) => ({ hidden: false, dataset: { part } }));
   const elements = {};
   elementIds.forEach((id) => { elements[id] = createElement(document, id); });
   elements.loginRealmSystem.dataset.realm = 'system';
@@ -389,13 +389,19 @@ test('the session names the parts this build lacks, and their pages go away', ()
   // A full build names none: nothing changes.
   h.app.setMissingParts(undefined);
   assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [true, true]);
-  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false], []]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false, false, false], []]);
 
   h.app.setMissingParts(['userspace-forward', 'sites']);
   assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [false, false]);
-  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[true, true], ['rules']]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[true, true, false, false], ['rules']]);
+
+  // Without managed networks their two pages go, wherever the panel is.
+  h.app.state.activeTab = 'ipv6-assignments';
+  h.app.setMissingParts(['managed-networks', 'ipv6-assignments']);
+  assert.deepEqual([h.app.hasPart('managed-networks'), h.app.hasPart('sites')], [false, true]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false, true, true], ['rules', 'rules']]);
 
   // The panel stays open while the daemon is replaced by a full build.
   h.app.setMissingParts([]);
-  assert.deepEqual([h.app.hasPart('sites'), h.parts.map((item) => item.hidden)], [true, [false, false]]);
+  assert.deepEqual([h.app.hasPart('sites'), h.parts.map((item) => item.hidden)], [true, [false, false, false, false]]);
 });

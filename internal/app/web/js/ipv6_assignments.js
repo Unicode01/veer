@@ -745,6 +745,7 @@
   };
 
   app.loadIPv6Assignments = async function loadIPv6Assignments() {
+    if (!app.hasPart('ipv6-assignments')) return;
     try {
       app.state.ipv6Assignments.data = await app.apiCall('GET', '/api/ipv6-assignments');
       app.noteListLoad(app.el.noIPv6Assignments);

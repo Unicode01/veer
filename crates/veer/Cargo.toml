@@ -21,12 +21,14 @@ veer-sys = { path = "../veer-sys" }
 # What the binary contains; docs/EDITIONS.md explains the choices and has
 # the command for a minimal embedded build. No feature list of its own:
 # each is veer-app's.
-default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites"]
+default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites", "xdp", "managed-net"]
 webui = ["veer-app/webui"]
 net-api = ["veer-app/net-api"]
 plugin-host = ["veer-app/plugin-host"]
 userspace-forward = ["veer-app/userspace-forward"]
 sites = ["veer-app/sites"]
+xdp = ["veer-app/xdp"]
+managed-net = ["veer-app/managed-net"]
 store-sqlite = ["veer-app/store-sqlite"]
 store-fs = ["veer-app/store-fs"]
 plugin-ddns = ["veer-app/plugin-ddns"]

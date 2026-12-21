@@ -453,7 +453,7 @@ impl ProcessManager {
             }
         }
         let master_index = update.link.attrs.master_index as i64;
-        if !deleted && master_index > 0 {
+        if crate::edition::MANAGED_NET && !deleted && master_index > 0 {
             // Not left to the reload: the guest asks for its gateway as soon
             // as it is connected.
             for bridge in related_names.iter().filter(|related| **related != name) {

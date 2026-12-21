@@ -82,8 +82,14 @@ pub fn check_config(data: &[u8], cfg: &Config) -> ConfigFindings {
             }
             Some("kernel_engine_order") => {
                 for engine in value.as_array().into_iter().flatten().filter_map(GoValue::as_str) {
-                    if !cfg.kernel_engine_order.iter().any(|known| known.eq_ignore_ascii_case(engine.trim())) {
-                        found.warnings.push(format!("kernel_engine_order: there is no engine {}; it is skipped (known: tc, xdp)", quote(engine)));
+                    if cfg.kernel_engine_order.iter().any(|known| known.eq_ignore_ascii_case(engine.trim())) {
+                        continue;
+                    }
+                    if engine.trim().eq_ignore_ascii_case(crate::kernel_runtime::KERNEL_ENGINE_XDP) {
+                        found.warnings.push(format!("kernel_engine_order: {}; xdp is skipped", crate::edition::NO_XDP));
+                    } else {
+                        let known = if crate::edition::XDP { "tc, xdp" } else { "tc" };
+                        found.warnings.push(format!("kernel_engine_order: there is no engine {}; it is skipped (known: {known})", quote(engine)));
                     }
                 }
             }
@@ -265,13 +271,17 @@ mod tests {
     fn a_config_that_does_what_it_says_has_no_findings() {
         for members in [
             "",
-            r#""Web_Port": 9090, "default_engine": " Kernel ", "kernel_engine_order": ["TC", "xdp"], "max_workers": 4"#,
+            r#""Web_Port": 9090, "default_engine": " Kernel ", "kernel_engine_order": ["TC"], "max_workers": 4"#,
             r#""plugins_max_installed": 0, "kernel_flows_map_limit": 0, "plugins_min_sandbox_level": "PARTIAL", "tags": ["a"]"#,
             r#""experimental_features": {"kernel-tc-diag": true, "kernel_tc_flow_cache": true, "xdp_plugin_no_tc_fallback": false}"#,
             r#""plugins_resource_limits": {"control_pids": 32}, "device_table": true, "web_trusted_proxies": ["127.0.0.1"]"#,
         ] {
             assert_eq!(findings(members), ConfigFindings::default(), "{members}");
         }
+        // xdp in the order: a build without XDP skips it and says so.
+        let xdp = findings(r#""kernel_engine_order": ["TC", "xdp"]"#);
+        let want = if crate::edition::XDP { Vec::new() } else { vec![format!("kernel_engine_order: {}; xdp is skipped", crate::edition::NO_XDP)] };
+        assert_eq!(xdp, ConfigFindings { warnings: want, retired: Vec::new() });
         // The example, with a token of its own, and what deploy.sh makes of it.
         let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.json")).unwrap().replace("change-me-to-a-secure-api-key", TOKEN);
         let cfg = load_config_data(example.as_bytes()).unwrap();
@@ -287,13 +297,14 @@ mod tests {
             (r#""experimental_features": {"bridge_xpd": true}"#, r#"there is no setting "experimental_features.bridge_xpd"; it is ignored; did you mean experimental_features.bridge_xdp?"#),
             (r#""plugins_resource_limits": {"control_pid": 9}"#, r#"there is no setting "plugins_resource_limits.control_pid"; it is ignored; did you mean plugins_resource_limits.control_pids?"#),
             (r#""default_engine": "kernal""#, r#"default_engine: there is no engine "kernal"; "auto" is used (known: auto, kernel, userspace)"#),
-            (r#""kernel_engine_order": ["xpd", "tc"]"#, r#"kernel_engine_order: there is no engine "xpd"; it is skipped (known: tc, xdp)"#),
+            (r#""kernel_engine_order": ["xpd", "tc"]"#, r#"kernel_engine_order: there is no engine "xpd"; it is skipped (known: {known})"#),
             (r#""plugins_max_installed": 100000"#, "plugins_max_installed: 100000 is out of range; 1024 is used"),
             (r#""plugins_resource_limits": {"control_pids": 100000, "global_control_pids": 60000}"#, "plugins_resource_limits.control_pids: 100000 is out of range; 4096 is used"),
             (r#""max_workers": -1"#, "max_workers: -1 is out of range; 0 is used"),
             (r#""web_port": 80800"#, "web_port: 80800 is no port, so the panel and the API cannot be reached"),
         ] {
-            assert_eq!(findings(members), ConfigFindings { warnings: vec![want.to_string()], retired: Vec::new() }, "{members}");
+            let want = want.replace("{known}", if crate::edition::XDP { "tc, xdp" } else { "tc" });
+            assert_eq!(findings(members), ConfigFindings { warnings: vec![want], retired: Vec::new() }, "{members}");
         }
         let old = findings(r#""plugins_isolation": true, "experimental_features": {"xdp_generic": false}, "plugin_admin_token_sha256": "00""#);
         assert!(old.warnings.is_empty() && old.retired.len() == 3, "{old:?}");

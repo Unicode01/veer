@@ -347,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "xdp"), ignore = "the order names xdp")]
     fn kernel_runtime_availability_from_views_follows_the_order() {
         assert_eq!(kernel_runtime_availability_from_views(&[], &[]), None);
         let order = vec!["xdp".to_string(), "tc".to_string()];

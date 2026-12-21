@@ -4,7 +4,7 @@
 
 同一份代码可以编译出不同的 veer。默认是完整版，也就是 release 里的二进制；空间和内存紧张的设备（软路由、工控盒子）可以去掉用不到的部分，只留下转发核心和需要的插件。
 
-嵌入式版的默认组合：没有网页面板、没有插件宿主、不带 SQLite，也没有用户态转发和站点代理，只由内核转发；把 `wan_core`、`lan_core`、`pppoe_client` 三个插件直接编进主程序，得到一个静态链接的可执行文件。
+嵌入式版的默认组合：没有网页面板、没有插件宿主、不带 SQLite，也没有用户态转发、站点代理和 XDP，只由内核在 TC 上转发；把 `wan_core`、`lan_core`、`pppoe_client` 三个插件直接编进主程序，得到一个静态链接的可执行文件。
 
 ```bash
 scripts/build-edition.sh                                  # 默认组合，本机架构
@@ -18,12 +18,12 @@ scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态�
 `veer version` 会写明这个二进制和完整版的差别；完整版没有这一行：
 
 ```text
-  edition:        no webui, no plugin host, no userspace forwarding, no sites, file store, plugins lan_core pppoe_client wan_core
+  edition:        no webui, no plugin host, no userspace forwarding, no sites, no XDP, file store, plugins lan_core pppoe_client wan_core
 ```
 
 ## 开关
 
-都是 `crates/veer` 的 Cargo feature。完整版等于默认的 `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites`。
+都是 `crates/veer` 的 Cargo feature。完整版等于默认的 `webui,net-api,plugin-host,store-sqlite,userspace-forward,sites,xdp,managed-net`。
 
 | feature | 默认 | 去掉以后 |
 |---|---|---|
@@ -32,6 +32,8 @@ scripts/build-edition.sh --userspace-forward --sites      # 再加上用户态�
 | `plugin-host` | 开 | 不能安装、更新、加载外部插件：不读 `plugins_dir`，没有插件 worker 程序，安装类接口在本机 socket 上返回 501（经 TCP 与所有构建一样返回 403），`veer plugin` 只剩管理命令（`list`、`enable`、`action` 等） |
 | `userspace-forward` | 开 | 没有用户态转发进程，规则和端口范围只由内核转发，见[只由内核转发](#只由内核转发) |
 | `sites` | 开 | 没有站点的 HTTP、TLS、QUIC 代理，见[没有站点](#没有站点) |
+| `xdp` | 开 | 没有 XDP 引擎，也没有 XDP 上的插件 Hook；内核数据面在 TC 上运行，见[没有 XDP](#没有-xdp)。`plugin-firewall` 会自动打开它 |
+| `managed-net` | 开 | 没有托管网络、固定租约和 IPv6 分发，也就没有 Veer 自己的 DHCPv4、DHCPv6 和路由通告服务，见[没有托管网络](#没有托管网络)。`plugin-lan-core` 会自动打开它 |
 | `store-sqlite` | 开 | 不含 SQLite。必须改用 `store-fs` |
 | `store-fs` | 关 | 用文件存储代替 SQLite；两个都开时用 SQLite |
 | `plugin-<id>` | 关 | 把这个插件编进主程序，例如 `plugin-wan-core`。`plugins/` 下的 13 个插件都有对应的开关，彼此独立 |
@@ -70,9 +72,30 @@ cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
 
 站点代理按 HTTP 的 Host、TLS 的 SNI 和 QUIC 的 SNI 转发，不解密 TLS，也不申请证书，所以没有专属的 TLS 或 ACME 依赖可以去掉。它直接依赖的 `aes`、`idna` 已经随开关变成可选，但插件密钥的加密和清单校验也要用到，二进制里仍然有。省下来的是代理自己的代码。
 
+## 没有 XDP
+
+去掉 `xdp`（`build-edition.sh` 默认不带，`--xdp` 才加上）以后，二进制里没有 XDP 引擎、XDP 插件 Dispatcher，也没有它们的 eBPF 对象。所有版本的默认引擎都是 TC，所以默认配置的转发方式不变。
+
+- `kernel_engine_order` 只有 TC：里面的 `xdp` 被跳过，`veer config check` 会指出。设置页不提供 `kernel_engine_order` 和 `xdp_generic`，API 拒绝修改它们（`409`）。
+- 带 XDP Hook 的插件在安装或加载时被拒绝：`dataplane.xdp_pipeline.v1`、`dataplane.xdp_tc_fallback.v1`、`dataplane.xdp_tc_egress.v1` 不可用，并写明原因。防火墙有 XDP Hook，所以编入它会打开 `xdp`。
+- `veer hot-restart check` 只检查 TC 引擎。
+- 前一个进程留在网卡上的 XDP 程序（来自别的构建，或者顺序里有 `xdp`）在第一次 reconcile 时卸下，固定下来的状态一并丢弃；对应的规则改由 TC 转发。完整版在顺序里没有 `xdp` 时也这样做，不会留下一个用着没人更新的 map 继续转发的 XDP 程序。
+
+默认的嵌入式版去掉它以后小 0.46 MB（17.27 MB，加上 `--xdp` 是 17.73 MB）。
+
+## 没有托管网络
+
+去掉 `managed-net` 以后没有托管网络、固定租约和 IPv6 分发，它们背后的 DHCPv4、DHCPv6 和路由通告服务（`veer-managednet`、`veer-netservice`）也不在二进制里。这种构建适合放在另一台路由器后面只做转发。
+
+- `/api/managed-networks…`、`/api/managed-network-reservations…`、`/api/managed-network-reservation-candidates` 和 `/api/ipv6-assignments` 返回 `501`，`veer network`、`veer reservation`、`veer ipv6` 也一样。面板隐藏这两页，终端页不提供固定租约。设置页也不提供 `managed_network_auto_repair`。
+- 带 `dhcpv4_plans` 或 `ipv6_assignment_plans` 的插件在安装或加载时被拒绝。`lan_core` 有这两项，所以编入它会打开 `managed-net`；默认的嵌入式版因此带着它。
+- 出向 NAT、端口转发、终端列表（来自邻居表）和插件的出口目标不受影响。
+
+数据库里的托管网络和分发留在原处，不再读取；换回带这个开关的构建后恢复。
+
 ## 换版本
 
-从带用户态转发、站点的版本换成不带的，数据不会丢：存着的规则和站点都留在数据库里。内核转发的规则在热重启期间不断流；原来由用户态转发的规则变成错误状态，可以停用或删除；站点不再生效，启动日志写明有几个。换回原来的版本后全部恢复。两个版本用的存储要相同，见[文件存储](#文件存储)。
+从带用户态转发、站点或托管网络的版本换成不带的，数据不会丢：存着的规则、站点、托管网络和分发都留在数据库里。内核转发的规则在热重启期间不断流；原来由用户态转发的规则变成错误状态，可以停用或删除；站点不再生效，启动日志写明有几个。换回原来的版本后全部恢复。两个版本用的存储要相同，见[文件存储](#文件存储)。
 
 ## 构建配置
 
