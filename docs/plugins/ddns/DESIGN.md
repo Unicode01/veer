@@ -29,6 +29,7 @@ Supported providers:
 
 - Subscribes to `net.addr`, `net.link` and `resource.changed` (`wan_core/status`) and merges bursts of events with the one-shot 500 ms timer `ddns_event` (`arm_once`).
 - Updates in the background are dispatched to a separate instance with `worker.dispatch("ddns_sync", "onSyncWork", ...)`, so that a slow remote API does not block the main instance; when done, it sets the timer `ddns_work_done` to make the main instance store state and history, with a 30-second `ddns_watchdog` as the safety net.
+- An address counts as sent only for the target it was sent to (provider, record, zone, TTL, line, webhook request). After a change of the profile the provider is asked again, also when the address is the same; a digest of the target is kept with the state.
 - Failures back off exponentially (from 15 seconds, doubled up to 15 minutes); after a success the normal check interval applies again (it can be set to `0` for updates by events only).
 
 ## 4. Notes on the host SDK and its limits

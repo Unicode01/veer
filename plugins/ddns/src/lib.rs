@@ -255,7 +255,7 @@ fn backoff_ms(consecutive_failures: u64) -> u64 {
 }
 
 fn needs_sync(profile: &Profile, detected: &DetectedAddresses, state: &Value, now: u64, force: bool) -> bool {
-    if force {
+    if force || js::text(g(state, "target")) != profile.target() {
         return true;
     }
     let last_v4 = js::text(g(state, "last_ipv4"));
@@ -545,8 +545,14 @@ impl Ddns {
         let top_error = js::text(g(report, "error"));
         let outcomes = js::array(g(report, "outcomes"));
 
-        let mut last_ipv4 = js::text(g(&prev, "last_ipv4"));
-        let mut last_ipv6 = js::text(g(&prev, "last_ipv6"));
+        // A failed job may not have come to its target; the retry asks the
+        // provider either way.
+        let target = Some(js::text(g(report, "target"))).filter(|target| !target.is_empty()).unwrap_or_else(|| profile.target());
+        let prev_target = js::text(g(&prev, "target"));
+        let retargeted = !prev_target.is_empty() && prev_target != target;
+        let last_ip = |field: &str| if retargeted { String::new() } else { js::text(g(&prev, field)) };
+        let mut last_ipv4 = last_ip("last_ipv4");
+        let mut last_ipv6 = last_ip("last_ipv6");
         let mut last_update_at = g(&prev, "last_update_at").as_u64().unwrap_or(0);
         let mut last_success_at = g(&prev, "last_success_at").as_u64().unwrap_or(0);
         let mut profile_history = js::array(g(&prev, "history"));
@@ -645,6 +651,7 @@ impl Ddns {
 
         let next_state = json!({
             "state": state_label,
+            "target": target,
             "last_ipv4": last_ipv4,
             "last_ipv6": last_ipv6,
             "last_check_at": checked_at,
@@ -667,6 +674,10 @@ impl Ddns {
         };
         let status = build_status_record(&profile, cred_ok, &detected, &next_state, state_label, &last_error);
         set_record_if_changed(host, "status", &key, &status, true)?;
+        if target != profile.target() {
+            // The profile was changed while the job ran.
+            arm_once(host, EVENT_TIMER, EVENT_DELAY_MS)?;
+        }
         Ok(())
     }
 
@@ -964,11 +975,13 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool) -> R
     let prev = read_profile_state(host, key);
     let last_v4 = js::text(g(&prev, "last_ipv4"));
     let last_v6 = js::text(g(&prev, "last_ipv6"));
-    let prev_failures = g(&prev, "consecutive_failures").as_u64().unwrap_or(0);
+    let target = profile.target();
+    // Whether the provider has to be asked even for an address it was sent.
+    let ask = force || g(&prev, "consecutive_failures").as_u64().unwrap_or(0) > 0 || js::text(g(&prev, "target")) != target;
     let mut outcomes = Vec::new();
 
     if let Some(v4) = detected.ipv4 {
-        if !force && prev_failures == 0 && ipv4_str == last_v4 {
+        if !ask && ipv4_str == last_v4 {
             outcomes.push(
                 UpdateOutcome {
                     family: RecordFamily::A,
@@ -998,7 +1011,7 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool) -> R
     }
 
     if let Some(v6) = detected.ipv6 {
-        if !force && prev_failures == 0 && ipv6_str == last_v6 {
+        if !ask && ipv6_str == last_v6 {
             outcomes.push(
                 UpdateOutcome {
                     family: RecordFamily::Aaaa,
@@ -1031,6 +1044,7 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool) -> R
         "key": key,
         "trigger": trigger,
         "checked_at": checked_at,
+        "target": target,
         "resolved_interface": detected.egress_interface,
         "current_ipv4": ipv4_str,
         "current_ipv6": ipv6_str,

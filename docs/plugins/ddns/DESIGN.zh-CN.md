@@ -29,6 +29,7 @@
 
 - 订阅 `net.addr`、`net.link` 与 `resource.changed`（`wan_core/status`），通过 500 ms 一次性定时器 `ddns_event`（`arm_once`）合并突发事件。
 - 后台更新通过 `worker.dispatch("ddns_sync", "onSyncWork", ...)` 派发到独立实例执行，避免慢速远端 API 阻塞主实例；完成时写 `ddns_work_done` 定时器通知主实例落盘状态与历史，并配 30 秒 `ddns_watchdog` 兜底。
+- 地址“已同步”只对当时的更新目标有效（服务商、记录、区域、TTL、线路、Webhook 请求）。任务改动后，即使地址没变也会重新询问服务商；目标的摘要与状态一起保存。
 - 失败采用指数退避（15 秒起翻倍至最多 15 分钟），成功后恢复正常复检间隔（可设为 `0` 仅事件触发）。
 
 ## 4. 宿主 SDK 观察与边界说明

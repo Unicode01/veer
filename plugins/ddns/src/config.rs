@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use veer_plugin::js::{self, get as g};
 use veer_plugin::netconf::iface_name;
-use veer_plugin::{bail, Result, Value};
+use veer_plugin::{bail, json, Result, Value};
+
+use crate::crypto::{hex_encode, sha256};
 
 pub const MAX_PROFILES: usize = 32;
 pub const MIN_TTL: u32 = 60;
@@ -281,6 +283,26 @@ impl Profile {
 
     pub fn fqdn(&self) -> String {
         self.split_domain().2
+    }
+
+    /// A digest of where an update goes and what it writes besides the
+    /// address. With another one, an address sent before says nothing.
+    pub fn target(&self) -> String {
+        let target = json!([
+            self.provider.as_str(),
+            self.fqdn(),
+            self.zone_id,
+            self.api_base,
+            self.line,
+            self.ttl,
+            self.proxied,
+            self.webhook_url,
+            self.webhook_method,
+            self.webhook_body,
+            self.webhook_content_type,
+            self.webhook_headers,
+        ]);
+        hex_encode(&sha256(target.to_string().as_bytes())[..8])
     }
 }
 

@@ -467,6 +467,76 @@ fn dnspod_supports_both_tc3_and_classic_token_modes() {
     assert_eq!(env.fake.data("status", "legacy")["state"], "synced");
 }
 
+/// The address is the same, but the new record does not have it yet.
+#[test]
+fn a_profile_pointed_at_another_record_updates_it() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let profile = |host: &str| {
+        json!({
+            "name": "Moved",
+            "provider": "webhook",
+            "domain": format!("{host}.example.com"),
+            "source_mode": "interface",
+            "interface": "eth0",
+            "webhook_url": "https://hook.example.test/update?host={fqdn}&ip={ip}",
+            "webhook_method": "GET"
+        })
+    };
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).iter().map(|req| req["url"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "moved", profile("old"), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?host=old.example.com&ip=9.9.9.9"]);
+    h.reconcile().unwrap();
+    assert!(sent().is_empty(), "nothing changed");
+
+    env.fake.put_record("profiles", "moved", profile("new"), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?host=new.example.com&ip=9.9.9.9"]);
+    h.reconcile().unwrap();
+    assert!(sent().is_empty(), "nothing changed since");
+}
+
+#[test]
+fn a_profile_changed_while_its_job_runs_is_updated_after_it() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let profile = |host: &str| {
+        json!({
+            "provider": "webhook",
+            "source_mode": "interface",
+            "interface": "eth0",
+            "interval_seconds": 0,
+            "webhook_url": format!("https://{host}.example.test/update?ip={{ip}}")
+        })
+    };
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "busy", profile("old"), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    assert_eq!(first.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+
+    env.fake.put_record("profiles", "busy", profile("new"), true);
+    h.reconcile().unwrap();
+    assert!(jobs().is_empty(), "one job at a time");
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let second = jobs();
+    assert_eq!(second.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": second[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "up to date");
+    let urls: Vec<String> = env.http_requests.lock().unwrap().iter().map(|req| req["url"].as_str().unwrap().to_string()).collect();
+    assert_eq!(urls, ["https://old.example.test/update?ip=9.9.9.9", "https://new.example.test/update?ip=9.9.9.9"]);
+}
+
 #[test]
 fn webhook_renders_templates_redacts_errors_and_respects_readonly_mode() {
     let env = TestEnv::new(false);
