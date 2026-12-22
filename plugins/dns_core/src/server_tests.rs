@@ -359,7 +359,9 @@ fn servers_are_raced_and_the_first_answer_wins() {
     let fast = FakeUpstream::udp(answers_with([192, 0, 2, 2]));
     let dns = serve(config(&[slow.address, fast.address]));
     assert_eq!(addresses(&dns.ask(&query(1, "example.com", TYPE_A, None))), ["192.0.2.2"]);
-    assert_eq!((slow.udp_queries().len(), fast.udp_queries().len()), (1, 1));
+    // The slow one was asked too, though it may not have read the question yet.
+    eventually(|| slow.udp_queries().len() == 1);
+    assert_eq!(fast.udp_queries().len(), 1);
 }
 
 #[test]
