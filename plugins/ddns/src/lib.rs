@@ -44,12 +44,34 @@ const STATE_KV_PREFIX: &str = "ddns_state_";
 const EVENT_DELAY_MS: u64 = 500;
 const WORK_DONE_DELAY_MS: u64 = 10;
 const WATCHDOG_TIMEOUT_MS: u64 = 30_000;
+/// What the requests of one handler may take together. The host stops the
+/// process of a plugin whose handler takes 20 s, or 22 s with the wait for the
+/// handlers before it, and with it the other plugins in that process.
+const HANDLER_BUDGET_MS: u64 = 16_000;
+const WAIT_AND_HANDLER_BUDGET_MS: u64 = 20_000;
+/// A handler that starts later than this after the last one did not wait for it.
+const IDLE_MS: u64 = 500;
 const RETRY_BASE_MS: u64 = 15_000;
 const RETRY_MAX_MS: u64 = 900_000;
 const TIMER_MIN_MS: u64 = 10;
 const TIMER_MAX_MS: u64 = 86_400_000;
 const MAX_PROFILE_HISTORY: usize = 20;
 const MAX_GLOBAL_HISTORY: usize = 50;
+
+thread_local! {
+    /// The end of the running handler's budget, on the monotonic clock.
+    static DEADLINE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The timeout of a request that may take up to `most_ms`, within what the
+/// running handler has left.
+fn request_timeout(host: &Host, most_ms: u64) -> Result<u64> {
+    let left = DEADLINE_MS.get().saturating_sub(host.monotonic_ms());
+    if left < 500 {
+        bail!("no time left for this request, the ones before it took too long");
+    }
+    Ok(most_ms.min(left))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -69,9 +91,14 @@ struct InflightJob {
     key: String,
     trigger: String,
     started_at: u64,
+    /// The addresses (IPv4, IPv6) a reconcile found while the job ran.
+    seen: Option<(String, String)>,
 }
 
 pub struct Ddns {
+    /// Whether this instance knows what to watch. The host makes a new one,
+    /// for whatever comes next, when the plugin's process was lost.
+    reconciled: bool,
     /// Interfaces currently watched by enabled profiles.
     watched_interfaces: BTreeSet<String>,
     /// Whether any enabled profile watches `wan_core` status.
@@ -81,20 +108,44 @@ pub struct Ddns {
     /// Currently dispatched worker job.
     inflight: Option<InflightJob>,
     job_seq: u64,
+    /// The end of the last handler, and how long it and those right before it
+    /// took: the next one may have waited that long.
+    last_end: u64,
+    busy_ms: u64,
 }
 
 impl Plugin for Ddns {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
         Ok(Ddns {
+            reconciled: false,
             watched_interfaces: BTreeSet::new(),
             watches_wan: false,
             queue: Vec::new(),
             inflight: None,
             job_seq: 0,
+            last_end: 0,
+            busy_ms: 0,
         })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
+        let start = host.monotonic_ms();
+        // A job has an instance of its own and is sent when the last is done.
+        if start.saturating_sub(self.last_end) > IDLE_MS || msg.handler == SYNC_WORK_HANDLER {
+            self.busy_ms = 0;
+        }
+        DEADLINE_MS.set(start + HANDLER_BUDGET_MS.min(WAIT_AND_HANDLER_BUDGET_MS.saturating_sub(self.busy_ms)));
+        let outcome = self.run_handler(host, msg);
+        self.last_end = host.monotonic_ms();
+        self.busy_ms += self.last_end.saturating_sub(start);
+        outcome
+    }
+}
+
+export_plugin!(Ddns, "ddns");
+
+impl Ddns {
+    fn run_handler(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             SYNC_WORK_HANDLER => {
@@ -129,7 +180,7 @@ impl Plugin for Ddns {
                 Ok(Outcome::Done)
             }
             "onRecordEvent" => {
-                if self.watches_wan && concerns_wan_status(ctx) {
+                if (self.watches_wan || !self.reconciled) && concerns_wan_status(ctx) {
                     arm_once(host, EVENT_TIMER, EVENT_DELAY_MS)?;
                 }
                 Ok(Outcome::Done)
@@ -180,8 +231,6 @@ impl Plugin for Ddns {
         }
     }
 }
-
-export_plugin!(Ddns, "ddns");
 
 fn concerns_wan_status(ctx: &Value) -> bool {
     events(ctx).iter().any(|event| {
@@ -256,25 +305,30 @@ fn backoff_ms(consecutive_failures: u64) -> u64 {
     RETRY_BASE_MS.saturating_mul(1u64 << shift).min(RETRY_MAX_MS)
 }
 
-fn needs_sync(profile: &Profile, detected: &DetectedAddresses, state: &Value, now: u64, force: bool) -> bool {
-    if force || js::text(g(state, "target")) != profile.target() {
+/// When a failed update is tried again. A time further away than any back-off
+/// was noted before the clock was set back; that retry is due.
+fn next_retry_at(state: &Value, now: u64) -> u64 {
+    let at = g(state, "next_retry_at").as_u64().unwrap_or(0);
+    if at > now.saturating_add(RETRY_MAX_MS) { now } else { at }
+}
+
+fn needs_sync(profile: &Profile, creds: &Credentials, detected: &DetectedAddresses, state: &Value, now: u64, force: bool) -> bool {
+    if force || js::text(g(state, "target")) != profile.target(creds) {
         return true;
     }
     let last_v4 = js::text(g(state, "last_ipv4"));
     let last_v6 = js::text(g(state, "last_ipv6"));
-    let cur_v4 = detected.ipv4.map(|ip| ip.to_string()).unwrap_or_default();
-    let cur_v6 = detected.ipv6.map(|ip| ip.to_string()).unwrap_or_default();
+    let (cur_v4, cur_v6) = detected.texts();
 
     let v4_changed = profile.ip_version.wants_v4() && !cur_v4.is_empty() && cur_v4 != last_v4;
     let v6_changed = profile.ip_version.wants_v6() && !cur_v6.is_empty() && cur_v6 != last_v6;
-    if v4_changed || v6_changed {
-        return true;
+    let changed = v4_changed || v6_changed;
+    if g(state, "consecutive_failures").as_u64().unwrap_or(0) > 0 {
+        let tried = js::text(g(state, "tried_ipv4")) == cur_v4 && js::text(g(state, "tried_ipv6")) == cur_v6;
+        return (changed && !tried) || now >= next_retry_at(state, now);
     }
-
-    let failures = g(state, "consecutive_failures").as_u64().unwrap_or(0);
-    if failures > 0 {
-        let next_retry = g(state, "next_retry_at").as_u64().unwrap_or(0);
-        return now >= next_retry;
+    if changed {
+        return true;
     }
 
     if profile.interval_seconds > 0 {
@@ -288,6 +342,9 @@ fn needs_sync(profile: &Profile, detected: &DetectedAddresses, state: &Value, no
 
 impl Ddns {
     fn concerns_net(&self, ctx: &Value) -> bool {
+        if !self.reconciled {
+            return true;
+        }
         if self.watched_interfaces.is_empty() && !self.watches_wan {
             return false;
         }
@@ -309,10 +366,12 @@ impl Ddns {
         let now = now_ms();
         let profiles = load_profiles(host)?;
         let mut live_keys = BTreeSet::new();
+        self.reconciled = true;
         self.watched_interfaces.clear();
         self.watches_wan = false;
 
         let mut next_due_at: Option<u64> = None;
+        let mut checked = Vec::new();
 
         for (key, parsed) in profiles {
             live_keys.insert(key.clone());
@@ -391,7 +450,10 @@ impl Ddns {
                 continue;
             }
 
-            if needs_sync(&profile, &detected, &state, now, force) {
+            if let Some(job) = self.inflight.as_mut().filter(|job| job.key == key) {
+                job.seen = Some(detected.texts());
+            }
+            if needs_sync(&profile, &creds, &detected, &state, now, force) {
                 self.enqueue_sync(key.clone(), trigger.to_string(), force);
                 let status = build_status_record(&profile, true, &detected, &state, "running", "");
                 set_record_if_changed(host, "status", &key, &status, true)?;
@@ -405,16 +467,7 @@ impl Ddns {
                 set_record_if_changed(host, "status", &key, &status, true)?;
             }
 
-            // Compute next scheduled wake time for this enabled profile.
-            let failures = g(&state, "consecutive_failures").as_u64().unwrap_or(0);
-            if failures > 0 {
-                let retry_at = g(&state, "next_retry_at").as_u64().unwrap_or(now.saturating_add(RETRY_BASE_MS));
-                next_due_at = Some(next_due_at.map_or(retry_at, |cur| cur.min(retry_at)));
-            } else if profile.interval_seconds > 0 {
-                let base = g(&state, "last_check_at").as_u64().unwrap_or(now);
-                let due = base.saturating_add(profile.interval_seconds * 1000);
-                next_due_at = Some(next_due_at.map_or(due, |cur| cur.min(due)));
-            }
+            checked.push((key, profile.interval_seconds));
         }
 
         // Clean up orphan status records whose profiles were deleted directly via resource API.
@@ -428,8 +481,22 @@ impl Ddns {
         }
 
         self.pump_queue(host)?;
-        self.arm_periodic_timer(host, now, next_due_at)?;
-        Ok(())
+        let due = checked.iter().filter_map(|(key, interval)| self.next_due(host, key, *interval, now)).chain(next_due_at).min();
+        self.arm_periodic_timer(host, now, due)
+    }
+
+    /// When a profile is checked next: its retry or its interval. The state of
+    /// one whose job waits or runs still holds the time that brought the job.
+    fn next_due(&self, host: &Host, key: &str, interval_seconds: u64, now: u64) -> Option<u64> {
+        if self.inflight.as_ref().is_some_and(|job| job.key == key) || self.queue.iter().any(|(queued, _, _)| queued == key) {
+            return Some(now.saturating_add(WATCHDOG_TIMEOUT_MS));
+        }
+        let state = read_profile_state(host, key);
+        if g(&state, "consecutive_failures").as_u64().unwrap_or(0) > 0 {
+            return Some(next_retry_at(&state, now));
+        }
+        let last_check = g(&state, "last_check_at").as_u64().unwrap_or(now);
+        (interval_seconds > 0).then(|| last_check.saturating_add(interval_seconds * 1000))
     }
 
     fn enqueue_sync(&mut self, key: String, trigger: String, force: bool) {
@@ -462,7 +529,7 @@ impl Ddns {
 
         match host.call("worker.dispatch", json!([SYNC_WORKER_NAME, SYNC_WORK_HANDLER, payload])) {
             Ok(_) => {
-                self.inflight = Some(InflightJob { id: job_id, key, trigger, started_at: now_ms() });
+                self.inflight = Some(InflightJob { id: job_id, key, trigger, started_at: now_ms(), seen: None });
                 host.timer_set_timeout(WATCHDOG_TIMER, WATCHDOG_TIMEOUT_MS, &json!({}))?;
                 Ok(())
             }
@@ -497,10 +564,11 @@ impl Ddns {
 
     fn complete_worker_job(&mut self, host: &Host, report: &Value) -> Result<()> {
         let job_id = js::text(g(report, "job_id"));
-        if let Some(current) = &self.inflight {
-            if current.id == job_id {
-                self.inflight = None;
-                host.timer_clear(WATCHDOG_TIMER)?;
+        if let Some(job) = self.inflight.take_if(|job| job.id == job_id) {
+            host.timer_clear(WATCHDOG_TIMER)?;
+            if job.seen.is_some_and(|(v4, v6)| v4 != js::text(g(report, "current_ipv4")) || v6 != js::text(g(report, "current_ipv6"))) {
+                // An address changed while the job ran.
+                arm_once(host, EVENT_TIMER, EVENT_DELAY_MS)?;
             }
         }
         self.apply_sync_report(host, report)?;
@@ -511,7 +579,9 @@ impl Ddns {
 
     fn handle_watchdog(&mut self, host: &Host) -> Result<()> {
         let Some(job) = self.inflight.take() else {
-            return Ok(());
+            // The instance that started the job is gone, and with it the
+            // interfaces it watched.
+            return self.reconcile(host, "reconcile", false);
         };
         let elapsed = now_ms().saturating_sub(job.started_at);
         let report = json!({
@@ -549,9 +619,8 @@ impl Ddns {
 
         // A failed job may not have come to its target; the retry asks the
         // provider either way.
-        let target = Some(js::text(g(report, "target"))).filter(|target| !target.is_empty()).unwrap_or_else(|| profile.target());
-        let prev_target = js::text(g(&prev, "target"));
-        let retargeted = !prev_target.is_empty() && prev_target != target;
+        let target = Some(js::text(g(report, "target"))).filter(|target| !target.is_empty()).unwrap_or_else(|| profile.target(&creds));
+        let retargeted = js::text(g(&prev, "target")) != target;
         let last_ip = |field: &str| if retargeted { String::new() } else { js::text(g(&prev, field)) };
         let mut last_ipv4 = last_ip("last_ipv4");
         let mut last_ipv6 = last_ip("last_ipv6");
@@ -638,7 +707,8 @@ impl Ddns {
 
         let (state_label, consecutive_failures, next_retry_at, last_error) = if !errors.is_empty() {
             let failures = g(&prev, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
-            let retry_at = checked_at.saturating_add(backoff_ms(failures));
+            // From now: a job may have waited longer for an answer than this.
+            let retry_at = now_ms().saturating_add(backoff_ms(failures));
             ("error", failures, retry_at, errors.join("; "))
         } else {
             if any_ok {
@@ -656,6 +726,8 @@ impl Ddns {
             "target": target,
             "last_ipv4": last_ipv4,
             "last_ipv6": last_ipv6,
+            "tried_ipv4": cur_v4,
+            "tried_ipv6": cur_v6,
             "last_check_at": checked_at,
             "last_update_at": last_update_at,
             "last_success_at": last_success_at,
@@ -676,8 +748,8 @@ impl Ddns {
         };
         let status = build_status_record(&profile, cred_ok, &detected, &next_state, state_label, &last_error);
         set_record_if_changed(host, "status", &key, &status, true)?;
-        if target != profile.target() {
-            // The profile was changed while the job ran.
+        if target != profile.target(&creds) {
+            // The profile or its credentials were changed while the job ran.
             arm_once(host, EVENT_TIMER, EVENT_DELAY_MS)?;
         }
         Ok(())
@@ -685,24 +757,10 @@ impl Ddns {
 
     fn reschedule_after_sync(&self, host: &Host) -> Result<()> {
         let now = now_ms();
-        let mut next_due_at: Option<u64> = None;
-        for (key, parsed) in load_profiles(host)? {
-            let Ok(profile) = parsed else { continue };
-            if !profile.enabled {
-                continue;
-            }
-            let state = read_profile_state(host, &key);
-            let failures = g(&state, "consecutive_failures").as_u64().unwrap_or(0);
-            if failures > 0 {
-                let retry_at = g(&state, "next_retry_at").as_u64().unwrap_or(now.saturating_add(RETRY_BASE_MS));
-                next_due_at = Some(next_due_at.map_or(retry_at, |cur| cur.min(retry_at)));
-            } else if profile.interval_seconds > 0 {
-                let last_check = g(&state, "last_check_at").as_u64().unwrap_or(now);
-                let due = last_check.saturating_add(profile.interval_seconds * 1000);
-                next_due_at = Some(next_due_at.map_or(due, |cur| cur.min(due)));
-            }
-        }
-        self.arm_periodic_timer(host, now, next_due_at)
+        let profiles = load_profiles(host)?;
+        let enabled = profiles.iter().filter_map(|(key, parsed)| parsed.as_ref().ok().filter(|profile| profile.enabled).map(|profile| (key, profile)));
+        let due = enabled.filter_map(|(key, profile)| self.next_due(host, key, profile.interval_seconds, now)).min();
+        self.arm_periodic_timer(host, now, due)
     }
 
     fn arm_periodic_timer(&self, host: &Host, now: u64, next_due_at: Option<u64>) -> Result<()> {
@@ -760,6 +818,9 @@ impl Ddns {
                 stored.insert(k.to_string(), json!(v));
             }
         }
+        // They may belong to another account, which was sent nothing yet.
+        let saved_at = now_ms().max(read_secret(host, &key).saved_at + 1);
+        stored.insert("saved_at".to_string(), json!(saved_at));
         host.call("secret.set", json!([secret_key(&key), Value::Object(stored)]))?;
         if host.resources_get("profiles", &key)?.is_some() {
             self.reconcile(host, "credentials_updated", false)?;
@@ -793,6 +854,11 @@ impl Ddns {
             bail!("profile '{key}' not found");
         };
         let _ = Profile::from_record(&record)?;
+        // Two updates at once would both find the record missing and create it.
+        if self.inflight.as_ref().is_some_and(|job| job.key == key) {
+            self.enqueue_sync(key, "manual".to_string(), force);
+            return Ok(());
+        }
         // Run single-profile manual trigger inline so the caller immediately sees updated status.
         let report = execute_profile_sync(host, &key, "manual", force)?;
         self.apply_sync_report(host, &report)?;
@@ -816,8 +882,7 @@ impl Ddns {
 
         let mut records = Vec::new();
         let mut warnings = detected.warnings.clone();
-        let ipv4_str = detected.ipv4.map(|ip| ip.to_string()).unwrap_or_default();
-        let ipv6_str = detected.ipv6.map(|ip| ip.to_string()).unwrap_or_default();
+        let (ipv4_str, ipv6_str) = detected.texts();
         let now = now_ms();
 
         if !cred_ok {
@@ -956,8 +1021,7 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool) -> R
         bail!("credentials are not configured");
     }
     let detected = detect_addresses(host, &profile);
-    let ipv4_str = detected.ipv4.map(|ip| ip.to_string()).unwrap_or_default();
-    let ipv6_str = detected.ipv6.map(|ip| ip.to_string()).unwrap_or_default();
+    let (ipv4_str, ipv6_str) = detected.texts();
     if detected.ipv4.is_none() && detected.ipv6.is_none() {
         let reason = if detected.warnings.is_empty() {
             "no usable IPv4/IPv6 address detected".to_string()
@@ -979,7 +1043,7 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool) -> R
     let prev = read_profile_state(host, key);
     let last_v4 = js::text(g(&prev, "last_ipv4"));
     let last_v6 = js::text(g(&prev, "last_ipv6"));
-    let target = profile.target();
+    let target = profile.target(&creds);
     // Whether the provider has to be asked even for an address it was sent.
     let ask = force || g(&prev, "consecutive_failures").as_u64().unwrap_or(0) > 0 || js::text(g(&prev, "target")) != target;
     let mut outcomes = Vec::new();

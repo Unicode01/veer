@@ -2,12 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use veer_plugin::{js, json, Value};
+use veer_plugin::{js, json, MsgKind, Value};
 
 use crate::config::{Credentials, Provider};
 use crate::crypto::percent_encode;
 use crate::huaweicloud::sign_authorization;
 use crate::tests::TestEnv;
+use crate::{SYNC_WORK_HANDLER, WORK_DONE_TIMER};
 
 const AK: &str = "HUAWEI-AK-1";
 const SK: &str = "huawei-secret-key-1";
@@ -380,4 +381,64 @@ fn a_profile_moved_here_needs_its_own_key() {
     h.action("set_credentials", credentials("hw")).unwrap();
     assert_eq!(env.fake.data("status", "hw")["state"], "synced");
     assert_eq!(cloud.lock().unwrap().record_sets.len(), 1);
+}
+
+/// The same full name, but another zone holds it.
+#[test]
+fn a_profile_moved_to_another_zone_updates_it() {
+    let env = env();
+    let cloud = serve(&env, Cloud::default().zone("z1", "example.com."));
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "hw", profile("example.com", "nas.lab", "ipv4"), true);
+    h.action("set_credentials", credentials("hw")).unwrap();
+    cloud.lock().unwrap().zones.push(("z2".into(), "lab.example.com.".into()));
+    env.fake.put_record("profiles", "hw", profile("lab.example.com", "nas", "ipv4"), true);
+    h.reconcile().unwrap();
+    let sets: Vec<Value> = cloud.lock().unwrap().record_sets.iter().map(|set| json!([set["zone_id"], set["name"]])).collect();
+    assert_eq!(sets, [json!(["z1", "nas.lab.example.com."]), json!(["z2", "nas.lab.example.com."])]);
+}
+
+#[test]
+fn updates_of_one_profile_do_not_overlap_and_a_new_key_is_used_at_once() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    let cloud = serve(&env, Cloud::default().zone("z1", "example.com."));
+    let sent = || std::mem::take(&mut cloud.lock().unwrap().calls).len();
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let state = || env.fake.data("status", "hw")["state"].clone();
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "hw", profile("example.com", "home", "ipv4"), true);
+    h.action("set_credentials", json!({"key": "hw", "huawei_access_key": AK, "huawei_secret_key": "mistyped"})).unwrap();
+    let first = jobs();
+    assert_eq!(first.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+    assert_eq!(sent(), 1);
+
+    // The right key and a click on "update" before the job has reported.
+    h.action("set_credentials", credentials("hw")).unwrap();
+    h.action("trigger_update", json!({"key": "hw", "force": true})).unwrap();
+    assert_eq!((jobs().len(), sent()), (0, 0), "one update at a time");
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    let second = jobs();
+    assert_eq!((second.len(), &second[0].2["trigger"]), (1, &json!("manual")));
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": second[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!((state(), sent(), cloud.lock().unwrap().record_sets.len()), (json!("synced"), 3, 1));
+
+    // Without a job the click has its result at once.
+    h.action("trigger_update", json!({"key": "hw", "force": true})).unwrap();
+    assert_eq!((state(), sent(), jobs().len()), (json!("unchanged"), 2, 0));
+
+    // A new key is tried although the address is the same, and one that is put
+    // right does not wait for the retry of the wrong one.
+    for (key, result) in [("mistyped", "error"), (SK, "unchanged")] {
+        h.action("set_credentials", json!({"key": "hw", "huawei_access_key": AK, "huawei_secret_key": key})).unwrap();
+        let job = jobs();
+        assert_eq!(job.len(), 1, "{result}");
+        h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": job[0].2})).unwrap();
+        h.fire_timer(WORK_DONE_TIMER).unwrap();
+        assert_eq!(state(), result);
+    }
+    h.reconcile().unwrap();
+    assert!(jobs().is_empty(), "up to date");
 }

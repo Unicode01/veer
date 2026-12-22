@@ -1019,8 +1019,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1060,8 +1059,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1085,8 +1083,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1115,8 +1112,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1131,8 +1127,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1147,8 +1142,7 @@
         } catch (err) {
           notifyError(err);
         } finally {
-          busy = false;
-          syncButtons();
+          idle();
         }
       }
 
@@ -1288,6 +1282,13 @@
           [null, 'wrap', null, null, 'wrap', 'status', 'wrap'],
           list.map(function (item) { return [item.at, item.profile, item.family].join(' '); })
         )]);
+      }
+
+      function idle() {
+        busy = false;
+        syncButtons();
+        // The rows drawn meanwhile have their buttons switched off.
+        renderProfiles();
       }
 
       function syncButtons() {

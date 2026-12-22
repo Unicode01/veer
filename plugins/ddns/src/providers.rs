@@ -13,7 +13,7 @@ use veer_plugin::{bail, json, Host, Result, Value};
 
 use crate::config::{Credentials, Profile, Provider};
 use crate::crypto::{base64_encode, hex_encode, hmac_sha1, hmac_sha256, percent_encode, sha256};
-use crate::huaweicloud;
+use crate::{huaweicloud, request_timeout};
 
 const DEFAULT_CF_BASE: &str = "https://api.cloudflare.com/client/v4";
 const DEFAULT_ALIYUN_BASE: &str = "https://alidns.aliyuncs.com";
@@ -137,7 +137,7 @@ pub fn http_call(
         "method": method,
         "url": url,
         "headers": headers,
-        "timeout_ms": HTTP_TIMEOUT_MS,
+        "timeout_ms": request_timeout(host, HTTP_TIMEOUT_MS)?,
         "max_response_bytes": HTTP_MAX_RESPONSE_BYTES,
         "follow_redirects": false,
     });

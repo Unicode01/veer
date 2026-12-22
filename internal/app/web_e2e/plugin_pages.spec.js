@@ -1112,6 +1112,8 @@ test('DDNS page sets up a Huawei Cloud profile and its access key', async ({ pag
   expect(writes[0].body.data).not.toHaveProperty('zone_id');
   expect(writes[0].body.data).not.toHaveProperty('line');
 
+  // The rows are ready for the next click as soon as the profile is saved.
+  await expect(row.getByRole('button', { name: text('凭据', 'Credentials'), exact: true })).toBeEnabled({ timeout: 3000 });
   await row.getByRole('button', { name: text('凭据', 'Credentials'), exact: true }).click();
   const creds = frame.locator('.ddns-editor').nth(1);
   const ak = field('华为云 Access Key ID（AK）', 'Huawei Cloud Access Key ID (AK)'), sk = field('华为云 Secret Access Key（SK）', 'Huawei Cloud Secret Access Key (SK)');

@@ -7,6 +7,7 @@ use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Host, Value};
 
 use crate::config::{Profile, SourceMode};
+use crate::request_timeout;
 
 pub const DEFAULT_IP_CHECK_V4: &str = "https://api.ipify.org";
 pub const DEFAULT_IP_CHECK_V6: &str = "https://api6.ipify.org";
@@ -22,6 +23,13 @@ pub struct DetectedAddresses {
     /// Interfaces whose net.addr/net.link events should trigger a refresh.
     pub watched_interfaces: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+impl DetectedAddresses {
+    /// The IPv4 and the IPv6 address, empty where there is none.
+    pub fn texts(&self) -> (String, String) {
+        (self.ipv4.map(|ip| ip.to_string()).unwrap_or_default(), self.ipv6.map(|ip| ip.to_string()).unwrap_or_default())
+    }
 }
 
 /// Returns true if an IPv4 address is globally routable (excludes loopback,
@@ -264,6 +272,7 @@ fn detect_from_http(host: &Host, profile: &Profile, out: &mut DetectedAddresses)
 }
 
 fn fetch_ip_from_url(host: &Host, iface: &str, url: &str) -> std::result::Result<IpAddr, String> {
+    let timeout = request_timeout(host, IP_CHECK_TIMEOUT_MS).map_err(|err| err.to_string())?;
     let resp = host
         .call(
             "net.http.request",
@@ -271,7 +280,7 @@ fn fetch_ip_from_url(host: &Host, iface: &str, url: &str) -> std::result::Result
                 "interface": iface,
                 "url": url,
                 "method": "GET",
-                "timeout_ms": IP_CHECK_TIMEOUT_MS,
+                "timeout_ms": timeout,
                 "max_response_bytes": IP_CHECK_MAX_BYTES,
                 "follow_redirects": true,
                 "max_redirects": 2

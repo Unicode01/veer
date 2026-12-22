@@ -29,8 +29,9 @@ Supported providers:
 ## 3. Events and scheduling
 
 - Subscribes to `net.addr`, `net.link` and `resource.changed` (`wan_core/status`) and merges bursts of events with the one-shot 500 ms timer `ddns_event` (`arm_once`).
-- Updates in the background are dispatched to a separate instance with `worker.dispatch("ddns_sync", "onSyncWork", ...)`, so that a slow remote API does not block the main instance; when done, it sets the timer `ddns_work_done` to make the main instance store state and history, with a 30-second `ddns_watchdog` as the safety net.
-- An address counts as sent only for the target it was sent to (provider, record, zone, TTL, line, webhook request). After a change of the profile the provider is asked again, also when the address is the same; a digest of the target is kept with the state.
+- Updates in the background are dispatched to a separate instance with `worker.dispatch("ddns_sync", "onSyncWork", ...)`, so that a slow remote API does not block the main instance; when done, it sets the timer `ddns_work_done` to make the main instance store state and history, with a 30-second `ddns_watchdog` as the safety net. One profile has one update at a time: a manual update during a job runs after it, and so does a check for an address that changed meanwhile.
+- The requests of one handler take at most 16 seconds together, and 20 with the handlers it waited for. The host stops a plugin whose handler takes 20 seconds, or 22 with the wait, and with it the other plugins in the same process.
+- An address counts as sent only for the target it was sent to (provider, domain, record, zone, TTL, line, webhook request, and the credentials by the time they were saved). After a change of the profile or a new key the provider is asked again, also when the address is the same; a digest of the target is kept with the state.
 - Failures back off exponentially (from 15 seconds, doubled up to 15 minutes); after a success the normal check interval applies again (it can be set to `0` for updates by events only).
 
 ## 4. Notes on the host SDK and its limits

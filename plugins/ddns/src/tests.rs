@@ -19,7 +19,7 @@ pub(crate) struct TestEnv {
     links: Arc<Mutex<HashMap<String, Value>>>,
     wans: Arc<Mutex<HashMap<String, Value>>>,
     pub(crate) http_requests: Arc<Mutex<Vec<Value>>>,
-    dispatched: Arc<Mutex<Vec<(String, String, Value)>>>,
+    pub(crate) dispatched: Arc<Mutex<Vec<(String, String, Value)>>>,
 }
 
 impl TestEnv {
@@ -539,6 +539,214 @@ fn a_profile_changed_while_its_job_runs_is_updated_after_it() {
     assert!(env.fake.timer(EVENT_TIMER).is_none(), "up to date");
     let urls: Vec<String> = env.http_requests.lock().unwrap().iter().map(|req| req["url"].as_str().unwrap().to_string()).collect();
     assert_eq!(urls, ["https://old.example.test/update?ip=9.9.9.9", "https://new.example.test/update?ip=9.9.9.9"]);
+}
+
+fn webhook(interface: &str, ip_version: &str, interval_seconds: u64) -> Value {
+    json!({
+        "provider": "webhook",
+        "source_mode": "interface",
+        "interface": interface,
+        "ip_version": ip_version,
+        "interval_seconds": interval_seconds,
+        "webhook_url": "https://hook.example.test/update?ip={ip}"
+    })
+}
+
+#[test]
+fn an_address_that_changes_while_a_job_runs_is_updated_after_it() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "both", webhook("eth0", "both", 0), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+
+    // The IPv6 address comes a moment after the IPv4 one.
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    assert!(jobs().is_empty(), "one job at a time");
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let second = jobs();
+    assert_eq!(second.len(), 1);
+    h.reconcile().unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": second[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "both")["last_ipv6"], "2606:4700::9");
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "the second job had both addresses");
+
+    // Away and back again: the job sends the address in between.
+    env.set_link("eth0", &["9.9.9.8/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    let third = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": third[0].2})).unwrap();
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let fourth = jobs();
+    assert_eq!(fourth.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": fourth[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "both")["last_ipv4"], "9.9.9.9");
+}
+
+/// Reconciles come for other reasons too, such as another profile's interval.
+#[test]
+fn a_failed_address_waits_for_its_retry() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 403, "body_text": "no"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "refused", webhook("eth0", "ipv4", 300), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 0, "tried a moment ago");
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1, "a new address does not wait");
+    CLOCK_SHIFT_MS.with(|c| c.set(40_000));
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1, "the retry is due");
+
+    // A router without a battery starts in the past until it has the time.
+    CLOCK_SHIFT_MS.with(|c| c.set(10 * 86_400_000));
+    h.action("trigger_update", json!({"key": "refused", "force": true})).unwrap();
+    assert_eq!(sent(), 1);
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1, "a retry in ten days is one of another clock");
+}
+
+/// The host makes a new instance for the next event when it lost the process.
+#[test]
+fn a_new_instance_does_not_miss_the_event_it_was_made_for() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 0), true);
+    env.harness().reconcile().unwrap();
+    assert_eq!(sent(), 1);
+
+    let mut h = env.harness();
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    h.emit("net.addr", json!({"operation": "add", "interface": "eth0", "cidr": "9.9.9.8/24"})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(sent(), 1);
+    h.emit("net.addr", json!({"operation": "add", "interface": "eth7", "cidr": "9.9.9.7/24"})).unwrap();
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "it knows now what to watch");
+}
+
+#[test]
+fn a_running_job_is_not_checked_on_again_and_again() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let delay = || env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 300), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert!((290_000..=300_000).contains(&delay()), "{}", delay());
+
+    CLOCK_SHIFT_MS.with(|c| c.set(300_000));
+    h.fire_timer(PERIODIC_TIMER).unwrap();
+    assert_eq!(jobs().len(), 1);
+    assert_eq!(delay(), 30_000, "its last check is still the old one");
+
+    // The instance that started a job may be gone when the watchdog fires.
+    let mut fresh = env.harness();
+    fresh.fire_timer(WATCHDOG_TIMER).unwrap();
+    assert_eq!(jobs().len(), 1);
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+}
+
+#[test]
+fn a_retry_waits_from_the_end_of_the_failed_job() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| {
+        CLOCK_SHIFT_MS.with(|c| c.set(16_000));
+        Err("i/o timeout".into())
+    });
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 0), true);
+    h.reconcile().unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": jobs()[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "wh")["state"], "error");
+    let delay = env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((14_000..=15_000).contains(&delay), "{delay}");
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+}
+
+/// The host stops a plugin whose handler takes 20 s.
+#[test]
+fn requests_without_an_answer_leave_time_to_report_it() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let (log, clock) = (timeouts.clone(), env.fake.clone());
+    env.set_http(move |req| {
+        let timeout = req["timeout_ms"].as_u64().unwrap();
+        log.lock().unwrap().push(timeout);
+        clock.advance_ms(timeout);
+        Err("i/o timeout".into())
+    });
+    let mut h = env.harness();
+    // In tenths of a second: the test's own time counts too.
+    let asked = || std::mem::take(&mut *timeouts.lock().unwrap()).iter().map(|ms| ms.div_ceil(100)).collect::<Vec<u64>>();
+    env.fake.put_record("profiles", "dead", webhook("eth0", "both", 300), true);
+    h.reconcile().unwrap();
+    assert_eq!(asked(), [100, 60]);
+    assert_eq!(env.fake.data("status", "dead")["last_error"], "ipv4: i/o timeout; ipv6: i/o timeout");
+
+    // A handler that waited for this one has only the rest of its time.
+    for left in [vec![40], vec![]] {
+        h.action("trigger_update", json!({"key": "dead", "force": true})).unwrap();
+        assert_eq!(asked(), left);
+    }
+
+    // Finding the address counts too. After a pause there is time again.
+    env.fake.advance_ms(1_000);
+    let mut data = webhook("eth0", "both", 300);
+    data["source_mode"] = json!("http");
+    env.fake.put_record("profiles", "dead", data.clone(), true);
+    for key in ["dead2", "dead3"] {
+        env.fake.put_record("profiles", key, data.clone(), true);
+    }
+    h.reconcile().unwrap();
+    assert_eq!(asked(), [50, 50, 50, 10]);
+    let status = env.fake.data("status", "dead3");
+    assert_eq!(status["state"], "waiting_ip");
+    assert!(status["last_error"].as_str().unwrap().contains("no time left for this request"), "{status}");
+}
+
+/// Versions before 0.1.5 did not note what an address was sent to.
+#[test]
+fn a_state_without_a_target_proves_no_address() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).iter().map(|req| req["url"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    env.fake.put_record("profiles", "old", webhook("eth0", "both", 0), true);
+    env.fake.host().kv_set("ddns_state_old", &json!({"state": "synced", "last_ipv4": "9.9.9.9", "last_ipv6": "2606:4700::9"})).unwrap();
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?ip=9.9.9.9"]);
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?ip=2606%3A4700%3A%3A9"]);
 }
 
 #[test]

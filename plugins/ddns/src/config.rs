@@ -289,11 +289,14 @@ impl Profile {
     }
 
     /// A digest of where an update goes and what it writes besides the
-    /// address. With another one, an address sent before says nothing.
-    pub fn target(&self) -> String {
+    /// address. With another one, an address sent before says nothing. It is
+    /// kept in the open, so of the credentials it only holds when they were
+    /// saved.
+    pub fn target(&self, creds: &Credentials) -> String {
         let target = json!([
             self.provider.as_str(),
-            self.fqdn(),
+            self.domain,
+            self.record,
             self.zone_id,
             self.api_base,
             self.line,
@@ -304,6 +307,7 @@ impl Profile {
             self.webhook_body,
             self.webhook_content_type,
             self.webhook_headers,
+            creds.saved_at,
         ]);
         hex_encode(&sha256(target.to_string().as_bytes())[..8])
     }
@@ -327,6 +331,8 @@ pub struct Credentials {
     pub basic_user: String,
     pub basic_password: String,
     pub secret_token: String,
+    /// When they were saved, in milliseconds.
+    pub saved_at: u64,
 }
 
 impl Credentials {
@@ -354,6 +360,7 @@ impl Credentials {
             basic_user: js::text(g(v, "basic_user")),
             basic_password: js::text(g(v, "basic_password")),
             secret_token: js::text(g(v, "secret_token")),
+            saved_at: g(v, "saved_at").as_u64().unwrap_or(0),
         }
     }
 
