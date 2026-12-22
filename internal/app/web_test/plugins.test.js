@@ -1557,10 +1557,9 @@ test('plugin table keeps routine plugin information in four stable columns', () 
   }
 
   assert.equal(widths.size, 4);
-  assert.equal(widths.get(1), 30);
-  assert.equal(widths.get(4), 32);
+  assert.equal(widths.get(1), 27);
+  assert.equal(widths.get(4), 28);
   assert.equal(Array.from(widths.values()).reduce((sum, width) => sum + width, 0), 100);
-  assert.match(source, /@media \(max-width: 720px\)[\s\S]*?#pluginsTable\s*\{\s*min-width:\s*760px/);
 });
 
 test('plugin host data.upsert only falls back to create on missing records', async () => {

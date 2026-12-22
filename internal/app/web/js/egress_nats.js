@@ -321,7 +321,9 @@
     return 'ALL';
   };
 
+  // Empty when the parent takes the traffic itself: the column beside it names it already.
   app.formatEgressNATStatsChildScope = function formatEgressNATStatsChildScope(value, parentName) {
+    if (!value && app.isEgressNATSingleTargetInterfaceName(parentName)) return '';
     return app.formatEgressNATTableChildScope(value, parentName);
   };
 

@@ -318,7 +318,7 @@
         className: 'plugin-detail-header',
         title: item.name || item.id || app.t('plugins.details'),
         meta: meta || app.t('common.dash'),
-        aside: [pluginStabilityBadgeNode(item), app.createStatusBadgeNode(info, '')].filter(Boolean),
+        aside: [app.createStatusBadgeNode(info, ''), pluginStabilityBadgeNode(item)].filter(Boolean),
         actions: manageButton,
         closeClassName: 'plugin-detail-close',
         onClose: () => hidePluginPopover({ restoreFocus: true })
@@ -1226,7 +1226,7 @@
 
   function pluginControlsNode(plugin) {
     const controls = [pluginUINode(plugin), pluginActionsNode(plugin)].filter(Boolean);
-    if (!controls.length) return app.emptyCellNode('stat-muted');
+    if (!controls.length) return '';
     if (controls.length === 1) return controls[0];
     return app.createNode('div', {
       className: 'plugin-table-actions',
@@ -4504,8 +4504,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     app.renderRows('plugins', el.pluginsBody, rows);
   };
 
-  app.loadPlugins = async function loadPlugins(options) {
-    const opts = options || {};
+  app.loadPlugins = async function loadPlugins() {
     try {
       const resp = await app.apiCall('GET', '/api/plugins');
       app.state.plugins.catalog = resp || {};
@@ -4513,16 +4512,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       app.noteListLoad(app.el.noPlugins);
       renderPluginPageTabs();
       app.renderPluginsTable();
-      if (opts.notify) app.notify('success', app.t('toast.refreshed', { item: app.t('plugins.title') }));
       return true;
     } catch (e) {
       if (e.message !== 'unauthorized') {
         console.error('load plugins:', e);
         if (app.noteListLoad(app.el.noPlugins, e)) app.renderPluginsTable();
-        if (opts.notify) app.notify('error', app.t('errors.actionFailed', {
-          action: app.t('plugins.refresh'),
-          message: app.translateValidationMessage(e.message)
-        }));
       }
       return false;
     }

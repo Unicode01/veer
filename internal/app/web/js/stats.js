@@ -30,11 +30,7 @@
   }
 
   function currentConnsCellNode(value) {
-    if (value == null) return app.emptyCellNode('stat-muted');
-    return app.createNode('span', {
-      className: value > 0 ? 'stat-pill active' : 'stat-pill',
-      text: String(value)
-    });
+    return value == null ? app.emptyCellNode('stat-muted') : String(value);
   }
 
   // A plugin's egress target: traffic steered to it counts for the target, not for the Egress NAT it matched.
@@ -1673,7 +1669,8 @@
           share: kernelCpuShareLabel(rate.cpuShare),
           runs: kernelCompactCount(rate.runsPerSecond),
           avg: Math.round(rate.averageNs || 0)
-        })
+        }),
+        title: app.t('kernel.cpu.rateHint')
       });
     }
     const runs = Number(cpu.run_count || 0);
@@ -1841,6 +1838,7 @@
 
     const modeText = kernelRuntimeModeLabel(engine.last_reconcile_mode);
     const rows = kernelRuntimeEngineDetailRows(engine).filter((row) => row.group === 'reconcile');
+    if (!rows.length && !engine.last_reconcile_mode) return app.emptyCellNode('stat-muted');
     const badge = app.createNode('span', {
       className: 'badge ' + (engine.last_reconcile_error ? 'badge-error' : 'badge-disabled') + (rows.length ? ' kernel-runtime-reconcile-badge' : ''),
       text: modeText || app.t('common.dash'),
@@ -1987,7 +1985,7 @@
       }),
       [
         kernelRuntimeSummaryInline([
-          kernelStatePill(!!data.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled'),
+          kernelStatePill(!!data.traffic_stats, 'kernel.summary.trafficOn', 'kernel.summary.trafficOff'),
           kernelFlowCachePill(data),
           app.createNode('span', {
             text: app.t(data.retry_pending ? 'kernel.retry.pending' : 'kernel.retry.idle')
@@ -2019,7 +2017,9 @@
         })
       ]
     ));
-    const retryDetails = [
+    // The counters of the last attempt say something only once there was one.
+    const retried = (data.kernel_incremental_retry_count || 0) > 0 || !!data.last_kernel_incremental_retry_at;
+    const retryDetails = retried ? [
       app.createNode('div', {
         text: app.t('kernel.summary.incrementalMatchedValue', {
           rules: data.last_kernel_incremental_retry_matched_rule_owners || 0,
@@ -2049,7 +2049,7 @@
           count: data.kernel_incremental_retry_fallback_count || 0
         }) + (kernelRuntimeTimestampLabel(data.last_kernel_incremental_retry_at) ? (' @ ' + kernelRuntimeTimestampLabel(data.last_kernel_incremental_retry_at)) : '')
       })
-    ];
+    ] : [];
     if ((data.last_kernel_incremental_retry_cooldown_rule_owners || 0) > 0 || (data.last_kernel_incremental_retry_cooldown_range_owners || 0) > 0) {
       retryDetails.push(app.createNode('div', {
         text: app.t('kernel.summary.incrementalCooldownValue', {
@@ -2167,7 +2167,9 @@
       tr.appendChild(app.createCell(kernelStatePill(!!engine.loaded, 'kernel.loaded.yes', 'kernel.loaded.no')));
       tr.appendChild(app.createCell(String(engine.active_entries || 0), 'stat-mono'));
       tr.appendChild(app.createCell(String(engine.attachments || 0), 'stat-mono'));
-      tr.appendChild(app.createCell(kernelStatePill(!!engine.attachments_healthy, 'kernel.attachments.healthy', 'kernel.attachments.degraded')));
+      tr.appendChild(app.createCell(engine.attachments_healthy
+        ? kernelStatePill(true, 'kernel.attachments.healthy')
+        : app.createBadgeNode('badge-error', app.t('kernel.attachments.degraded'))));
       tr.appendChild(app.createCell(kernelRuntimeMapsNode(engine, data), 'kernel-runtime-maps'));
       tr.appendChild(app.createCell(kernelRuntimeReconcileNode(engine)));
       tr.appendChild(app.createCell(kernelStatePill(!!engine.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled')));
@@ -2315,9 +2317,9 @@
       ));
       tr.appendChild(app.createCell(s.parent_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(
-        !target && typeof app.formatEgressNATStatsChildScope === 'function'
+        (!target && typeof app.formatEgressNATStatsChildScope === 'function'
           ? app.formatEgressNATStatsChildScope(s.child_interface, s.parent_interface)
-          : (s.child_interface || app.emptyCellNode('stat-muted'))
+          : s.child_interface) || app.emptyCellNode('stat-muted')
       ));
       tr.appendChild(app.createCell(s.out_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(s.out_source_ip || app.emptyCellNode('stat-muted')));

@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261222-4">
+    <link rel="stylesheet" href="style.css?v=20261222-5">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -783,16 +783,15 @@
 
             <section class="rule-list">
                 <h2 data-i18n="managedNetworkCandidate.list.title">Discovered MAC Candidates</h2>
-                <p class="section-desc" data-i18n="managedNetworkCandidate.list.desc">Learn guest MAC addresses from the managed bridge forwarding database and offer one-click fixed DHCPv4 lease creation.</p>
                 <div class="table-toolbar">
                     <div class="table-toolbar-main">
-                        <input type="search" id="managedNetworkReservationCandidatesSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="managedNetworkReservationCandidatesTable" data-i18n-placeholder="search.managedNetworkReservationCandidates.placeholder" placeholder="Search managed network, guest, interface, MAC, IPv4...">
+                        <input type="search" id="managedNetworkReservationCandidatesSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="managedNetworkReservationCandidatesTable" data-i18n-placeholder="search.managedNetworkReservationCandidates.placeholder" placeholder="Search guest, interface, MAC, IPv4...">
                         <p id="managedNetworkReservationCandidatesFilterMeta" class="table-meta"></p>
                     </div>
                     <button type="button" id="clearManagedNetworkReservationCandidatesFilter" class="mini-btn" hidden data-i18n="filter.reset">Reset View</button>
                 </div>
                 <div class="table-scroll">
-                    <table id="managedNetworkReservationCandidatesTable">
+                    <table id="managedNetworkReservationCandidatesTable" class="data-table">
                         <thead>
                             <tr>
                                 <th data-i18n="managedNetworkReservation.form.managedNetwork">Managed Network</th>
@@ -818,13 +817,13 @@
                 <h2 data-i18n="managedNetworkReservation.list.title">Fixed DHCPv4 Leases</h2>
                 <div class="table-toolbar">
                     <div class="table-toolbar-main">
-                        <input type="search" id="managedNetworkReservationsSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="managedNetworkReservationsTable" data-i18n-placeholder="search.managedNetworkReservations.placeholder" placeholder="Search managed network, bridge, MAC, IPv4...">
+                        <input type="search" id="managedNetworkReservationsSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="managedNetworkReservationsTable" data-i18n-placeholder="search.managedNetworkReservations.placeholder" placeholder="Search MAC, IPv4, remark...">
                         <p id="managedNetworkReservationsFilterMeta" class="table-meta"></p>
                     </div>
                     <button type="button" id="clearManagedNetworkReservationsFilter" class="mini-btn" hidden data-i18n="filter.reset">Reset View</button>
                 </div>
                 <div class="table-scroll">
-                    <table id="managedNetworkReservationsTable">
+                    <table id="managedNetworkReservationsTable" class="data-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="managedNetworkReservations" data-sort="id">ID</th>
@@ -1035,17 +1034,11 @@
         </div>
 
         <div id="tab-plugins" class="tab-content" role="tabpanel" aria-labelledby="tab-plugins-button">
+            <div id="pluginsTools">
+                <button type="button" id="managePluginsAdvancedBtn" data-i18n="plugins.manager.advanced">Advanced</button>
+            </div>
             <section class="rule-list">
-                <div class="section-heading-row">
-                    <div>
-                        <h2 data-i18n="plugins.title">Runtime Plugins</h2>
-                        <p class="section-desc" data-i18n="plugins.desc">Configure plugins and inspect their status.</p>
-                    </div>
-                    <div class="section-heading-actions">
-                        <button type="button" id="managePluginsAdvancedBtn" class="mini-btn" data-i18n="plugins.manager.advanced">Advanced</button>
-                        <button type="button" id="refreshPluginsBtn" class="mini-btn" data-i18n="plugins.refresh">Refresh Plugins</button>
-                    </div>
-                </div>
+                <h2 data-i18n="tab.plugins">Plugins</h2>
                 <div class="table-toolbar">
                     <div class="table-toolbar-main">
                         <input type="search" id="pluginsSearchInput" name="veer-plugin-filter" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" enterkeyhint="search" aria-controls="pluginsTable" data-i18n-placeholder="search.plugins.placeholder" placeholder="Search plugin name or ID...">
@@ -1064,7 +1057,7 @@
                     <iframe id="pluginUIFrame" class="plugin-ui-frame" title="Plugin UI" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
                 </section>
                 <div class="table-scroll">
-                    <table id="pluginsTable">
+                    <table id="pluginsTable" class="data-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="plugins" data-sort="name" data-i18n="noun.plugin">Plugin</th>
@@ -1098,7 +1091,7 @@
                     <button type="button" id="clearDevicesFilter" class="mini-btn" hidden data-i18n="filter.reset">Reset View</button>
                 </div>
                 <div class="table-scroll">
-                    <table id="devicesTable">
+                    <table id="devicesTable" class="data-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="devices" data-sort="name" data-i18n="devices.col.device">Device</th>
@@ -1123,16 +1116,14 @@
         </div>
 
         <div id="tab-diagnostics" class="tab-content" role="tabpanel" aria-labelledby="tab-diagnostics-button">
+            <div id="diagnosticsTools">
+                <button type="button" id="refreshCurrentConnsBtn" data-i18n="stats.refreshCurrentConns" data-i18n-title="stats.currentConnsManual">Fetch Current Connections</button>
+            </div>
             <section class="rule-list">
-                <div class="section-heading-row">
-                    <div>
-                        <h2 data-i18n="kernel.runtime.title">Kernel Runtime</h2>
-                        <p class="section-desc" data-i18n="kernel.runtime.desc">Debug the current TC/XDP dataplane state, attachment health, and transient fallbacks.</p>
-                    </div>
-                </div>
+                <h2 data-i18n="kernel.runtime.title">Kernel Runtime</h2>
                 <div id="kernelRuntimeSummary" class="kernel-runtime-summary"></div>
                 <div class="table-scroll">
-                    <table id="kernelRuntimeTable" class="stats-table kernel-runtime-table">
+                    <table id="kernelRuntimeTable" class="data-table kernel-runtime-table">
                         <thead>
                             <tr>
                                 <th data-i18n="kernel.engine.name">Engine</th>
@@ -1141,10 +1132,10 @@
                                 <th data-i18n="kernel.engine.loaded">Program</th>
                                 <th data-i18n="kernel.engine.entries">Entries</th>
                                 <th data-i18n="kernel.engine.attachments">Attachments</th>
-                                <th data-i18n="kernel.engine.attachHealthy">Attachment Health</th>
+                                <th data-i18n="kernel.engine.attachHealthy">Health</th>
                                 <th data-i18n="kernel.engine.maps">Map Usage</th>
-                                <th data-i18n="kernel.engine.reconcile">Last Reconcile</th>
-                                <th data-i18n="kernel.engine.traffic">Traffic Stats</th>
+                                <th data-i18n="kernel.engine.reconcile">Reconcile</th>
+                                <th data-i18n="kernel.engine.traffic">Traffic</th>
                                 <th data-i18n="kernel.engine.details">Details</th>
                             </tr>
                         </thead>
@@ -1155,117 +1146,105 @@
             </section>
 
             <section class="rule-list">
-                <div class="section-heading-row">
-                    <h2 data-i18n="stats.rules.title">Rule Traffic Stats</h2>
-                    <button type="button" class="mini-btn refresh-current-conns-btn" data-i18n="stats.refreshCurrentConns">获取当前连接数</button>
-                </div>
+                <h2 data-i18n="stats.rules.title">Rule Traffic Stats</h2>
                 <div class="table-scroll">
-                    <table id="ruleStatsTable" class="stats-table">
+                    <table id="ruleStatsTable" class="data-table stats-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="ruleStats" data-sort="rule_id">ID</th>
                                 <th class="sortable" data-table="ruleStats" data-sort="remark" data-i18n="form.remark">Remark</th>
                                 <th data-i18n="stats.target">Target</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="current_conns" data-i18n="stats.currentConns">Connections</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Connections</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="rejected_conns" data-i18n="stats.rejectedConns">Rejected Connections</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="speed_in" data-i18n="stats.speedIn">Ingress Speed</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="speed_out" data-i18n="stats.speedOut">Egress Speed</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Ingress Total</th>
-                                <th class="sortable" data-table="ruleStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Egress Total</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="current_conns" data-i18n="stats.conns">Conns</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Conns</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="rejected_conns" data-i18n="stats.rejectedConns">Rejected</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="speed_in" data-i18n="stats.speedIn">Speed In</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="speed_out" data-i18n="stats.speedOut">Speed Out</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Total In</th>
+                                <th class="sortable" data-table="ruleStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Total Out</th>
                             </tr>
                         </thead>
                         <tbody id="ruleStatsBody"></tbody>
                     </table>
                 </div>
                 <div id="ruleStatsPagination" class="table-pagination" hidden></div>
-                <p id="noRuleStats" class="empty-hint" data-i18n="stats.rules.empty">No rule statistics yet.</p>
+                <p id="noRuleStats" class="empty-hint stats-empty" data-i18n="stats.rules.empty">No rule statistics yet.</p>
             </section>
 
             <section class="rule-list" data-part="sites">
-                <div class="section-heading-row">
-                    <h2 data-i18n="stats.sites.title">Site Traffic Stats</h2>
-                    <button type="button" class="mini-btn refresh-current-conns-btn" data-i18n="stats.refreshCurrentConns">获取当前连接数</button>
-                </div>
+                <h2 data-i18n="stats.sites.title">Site Traffic Stats</h2>
                 <div class="table-scroll">
-                    <table id="siteStatsTable" class="stats-table">
+                    <table id="siteStatsTable" class="data-table stats-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="siteStats" data-sort="site_id">ID</th>
                                 <th class="sortable" data-table="siteStats" data-sort="domain" data-i18n="site.form.domain">Domain</th>
                                 <th data-i18n="stats.target">Target</th>
-                                <th class="sortable" data-table="siteStats" data-sort="current_conns" data-i18n="stats.currentConns">Connections</th>
-                                <th class="sortable" data-table="siteStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Connections</th>
-                                <th class="sortable" data-table="siteStats" data-sort="speed_in" data-i18n="stats.speedIn">Ingress Speed</th>
-                                <th class="sortable" data-table="siteStats" data-sort="speed_out" data-i18n="stats.speedOut">Egress Speed</th>
-                                <th class="sortable" data-table="siteStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Ingress Total</th>
-                                <th class="sortable" data-table="siteStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Egress Total</th>
+                                <th class="sortable" data-table="siteStats" data-sort="current_conns" data-i18n="stats.conns">Conns</th>
+                                <th class="sortable" data-table="siteStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Conns</th>
+                                <th class="sortable" data-table="siteStats" data-sort="speed_in" data-i18n="stats.speedIn">Speed In</th>
+                                <th class="sortable" data-table="siteStats" data-sort="speed_out" data-i18n="stats.speedOut">Speed Out</th>
+                                <th class="sortable" data-table="siteStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Total In</th>
+                                <th class="sortable" data-table="siteStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Total Out</th>
                             </tr>
                         </thead>
                         <tbody id="siteStatsBody"></tbody>
                     </table>
                 </div>
                 <div id="siteStatsPagination" class="table-pagination" hidden></div>
-                <p id="noSiteStats" class="empty-hint" data-i18n="stats.sites.empty">No site statistics yet.</p>
+                <p id="noSiteStats" class="empty-hint stats-empty" data-i18n="stats.sites.empty">No site statistics yet.</p>
             </section>
 
             <section class="rule-list">
-                <div class="section-heading-row">
-                    <h2 data-i18n="stats.ranges.title">Range Traffic Stats</h2>
-                    <button type="button" class="mini-btn refresh-current-conns-btn" data-i18n="stats.refreshCurrentConns">获取当前连接数</button>
-                </div>
+                <h2 data-i18n="stats.ranges.title">Range Traffic Stats</h2>
                 <div class="table-scroll">
-                    <table id="rangeStatsTable" class="stats-table">
+                    <table id="rangeStatsTable" class="data-table stats-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="rangeStats" data-sort="range_id">ID</th>
                                 <th class="sortable" data-table="rangeStats" data-sort="remark" data-i18n="form.remark">Remark</th>
                                 <th data-i18n="stats.target">Target</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="current_conns" data-i18n="stats.currentConns">Connections</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Connections</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="rejected_conns" data-i18n="stats.rejectedConns">Rejected Connections</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="speed_in" data-i18n="stats.speedIn">Ingress Speed</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="speed_out" data-i18n="stats.speedOut">Egress Speed</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Ingress Total</th>
-                                <th class="sortable" data-table="rangeStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Egress Total</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="current_conns" data-i18n="stats.conns">Conns</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Conns</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="rejected_conns" data-i18n="stats.rejectedConns">Rejected</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="speed_in" data-i18n="stats.speedIn">Speed In</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="speed_out" data-i18n="stats.speedOut">Speed Out</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Total In</th>
+                                <th class="sortable" data-table="rangeStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Total Out</th>
                             </tr>
                         </thead>
                         <tbody id="rangeStatsBody"></tbody>
                     </table>
                 </div>
                 <div id="rangeStatsPagination" class="table-pagination" hidden></div>
-                <p id="noRangeStats" class="empty-hint" data-i18n="stats.ranges.empty">No range statistics yet.</p>
+                <p id="noRangeStats" class="empty-hint stats-empty" data-i18n="stats.ranges.empty">No range statistics yet.</p>
             </section>
 
             <section id="egressNATStatsSection" class="rule-list">
-                <div class="section-heading-row">
-                    <h2 data-i18n="stats.egressNATs.title">Egress NAT Traffic Stats</h2>
-                    <button type="button" class="mini-btn refresh-current-conns-btn" data-i18n="stats.refreshCurrentConns">获取当前连接数</button>
-                </div>
+                <h2 data-i18n="stats.egressNATs.title">Egress NAT Traffic Stats</h2>
                 <div class="table-scroll">
-                    <table id="egressNATStatsTable" class="stats-table">
+                    <table id="egressNATStatsTable" class="data-table stats-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="egressNATStats" data-sort="egress_nat_id">ID</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="parent_interface" data-i18n="egressNAT.form.parentInterface">Parent Interface</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="child_interface" data-i18n="egressNAT.form.childInterface">Child Interface</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="out_interface" data-i18n="form.outInterface">Outbound Interface</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="out_source_ip" data-i18n="form.outSourceIP">Fixed Source IP</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="parent_interface" data-i18n="stats.egressNATs.parent">Parent</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="child_interface" data-i18n="stats.egressNATs.child">Child</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="out_interface" data-i18n="stats.egressNATs.out">Outbound</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="out_source_ip" data-i18n="stats.egressNATs.source">Source IP</th>
                                 <th class="sortable" data-table="egressNATStats" data-sort="protocol" data-i18n="form.protocol">Protocol</th>
                                 <th class="sortable" data-table="egressNATStats" data-sort="nat_type" data-i18n="egressNAT.form.natType">NAT Type</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="current_conns" data-i18n="stats.currentConns">Connections</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Connections</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="speed_in" data-i18n="stats.speedIn">Ingress Speed</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="speed_out" data-i18n="stats.speedOut">Egress Speed</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Ingress Total</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Egress Total</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="current_conns" data-i18n="stats.conns">Conns</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Conns</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="speed_in" data-i18n="stats.speedIn">Speed In</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="speed_out" data-i18n="stats.speedOut">Speed Out</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Total In</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Total Out</th>
                             </tr>
                         </thead>
                         <tbody id="egressNATStatsBody"></tbody>
                     </table>
                 </div>
                 <div id="egressNATStatsPagination" class="table-pagination" hidden></div>
-                <p id="noEgressNATStats" class="empty-hint" data-i18n="stats.egressNATs.empty">No egress NAT statistics yet.</p>
+                <p id="noEgressNATStats" class="empty-hint stats-empty" data-i18n="stats.egressNATs.empty">No egress NAT statistics yet.</p>
             </section>
 
             <section class="rule-list">
@@ -1275,10 +1254,9 @@
                         <input type="search" id="workersSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="workersTable" data-i18n-placeholder="search.workers.placeholder" placeholder="Search worker type, hash, route...">
                         <p id="workersFilterMeta" class="table-meta"></p>
                     </div>
-                    <button type="button" id="refreshWorkersBtn" class="mini-btn" data-i18n="workers.refresh">Refresh Workers</button>
                 </div>
                 <div class="table-scroll">
-                    <table id="workersTable">
+                    <table id="workersTable" class="data-table">
                         <thead>
                             <tr>
                                 <th class="sortable" data-table="workers" data-sort="kind" data-i18n="workers.kind">Type</th>
@@ -1295,7 +1273,6 @@
                 <div id="workersPagination" class="table-pagination" hidden></div>
                 <div id="noWorkers" class="empty-hint" data-load="loadWorkers">
                     <p class="empty-title" data-i18n="common.loading">Loading...</p>
-                    <button type="button" id="emptyRefreshWorkersBtn" class="mini-btn" hidden data-i18n="workers.refresh">Refresh Workers</button>
                 </div>
             </section>
         </div>
@@ -1351,24 +1328,24 @@
         </div>
     </div>
 
-    <script defer src="js/core.js?v=20261222-2"></script>
+    <script defer src="js/core.js?v=20261222-3"></script>
     <script defer src="js/dom.js?v=20261220-3"></script>
-    <script defer src="js/i18n.js?v=20261222-5"></script>
-    <script defer src="js/ui.js?v=20261222-2"></script>
+    <script defer src="js/i18n.js?v=20261222-6"></script>
+    <script defer src="js/ui.js?v=20261222-3"></script>
     <script defer src="js/rules.js?v=20261220-3"></script>
     <script defer src="js/sites.js?v=20261220-3"></script>
     <script defer src="js/ranges.js?v=20261220-3"></script>
-    <script defer src="js/egress_nats.js?v=20261220-3"></script>
+    <script defer src="js/egress_nats.js?v=20261222-1"></script>
     <script defer src="js/ipv6_assignments.js?v=20261220-3"></script>
-    <script defer src="js/devices.js?v=20261222-1"></script>
+    <script defer src="js/devices.js?v=20261222-2"></script>
     <script defer src="js/managed_networks.js?v=20261220-3"></script>
-    <script defer src="js/workers.js?v=20261220-3"></script>
-    <script defer src="js/plugins.js?v=20261221-1"></script>
+    <script defer src="js/workers.js?v=20261222-1"></script>
+    <script defer src="js/plugins.js?v=20261222-1"></script>
     <script defer src="js/plugin_manager.js?v=20261221-1"></script>
-    <script defer src="js/stats.js?v=20261220-3"></script>
+    <script defer src="js/stats.js?v=20261222-1"></script>
     <script defer src="js/settings.js?v=20261222-3"></script>
-    <script defer src="js/patchbay.js?v=20261220-3"></script>
+    <script defer src="js/patchbay.js?v=20261222-1"></script>
     <script defer src="js/auth.js?v=20261221-1"></script>
-    <script defer src="js/init.js?v=20261220-3"></script>
+    <script defer src="js/init.js?v=20261222-1"></script>
 </body>
 </html>

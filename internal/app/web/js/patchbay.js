@@ -74,10 +74,13 @@
 
   function routeNode(cfg, item) {
     const labels = routeParts(cfg, item).map(portLabel);
-    // Two IPv6 addresses do not fit one line beside the other columns: the route breaks between its labels.
-    const wide = labels.reduce((length, label) => length + label.textContent.length, 0) > 64;
+    // A long route, such as one with an IPv6 address, does not fit one line beside the other columns (less still
+    // beside a traffic column): it breaks between its labels, one that is a little shorter only on a narrower page.
+    const lengths = labels.map((label) => label.textContent.length), length = lengths[0] + lengths[1];
+    const wide = length > (cfg.stats ? 54 : 64);
+    const long = !!cfg.stats && (Math.max(...lengths) > 30 || (cfg.state === 'rules' && length > 45));
     return node('div', {
-      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : '') + (wide ? ' is-wide' : ''),
+      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : '') + (wide ? ' is-wide' : '') + (long ? ' is-long' : ''),
       children: [labels[0], node('span', { className: 'patch-cable', attrs: { 'aria-hidden': 'true' } }), labels[1]]
     });
   }
@@ -410,8 +413,11 @@
     shell.networkTools = node('div', { className: 'page-heading-tools', children: ['managedNetworkRuntimeStatusBtn', 'repairManagedNetworkRuntimeBtn', 'reloadManagedNetworkRuntimeBtn'].map((id) => app.$(id)).filter(Boolean) });
     // The devices page's cleanup (docs/DEVICES.md 9.5) likewise.
     shell.deviceTools = app.$('devicesTools') || node('div');
-    shell.deviceTools.classList.add('page-heading-tools');
-    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.create] }));
+    // One action each: the plugin manager, and the counts Diagnostics reads only on request.
+    shell.pluginTools = app.$('pluginsTools') || node('div');
+    shell.diagnosticsTools = app.$('diagnosticsTools') || node('div');
+    [shell.deviceTools, shell.pluginTools, shell.diagnosticsTools].forEach((tools) => tools.classList.add('page-heading-tools'));
+    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.pluginTools, shell.diagnosticsTools, shell.create] }));
     shell.content.appendChild(shell.heading);
     Array.from(root.children).forEach((child) => {
       if (child === shell.sidebar || child === oldHeader) return;
@@ -519,6 +525,8 @@
     shell.create.hidden = !cfg || (tab === 'managed-networks' && selectedNetworkID > 0);
     shell.networkTools.hidden = tab !== 'managed-networks' || selectedNetworkID > 0;
     shell.deviceTools.hidden = tab !== 'devices';
+    shell.pluginTools.hidden = tab !== 'plugins';
+    shell.diagnosticsTools.hidden = tab !== 'diagnostics';
     if (cfg) app.setText(shell.create, text('patchbay.create.' + cfg.state));
     renderNav();
     if (cfg) {
@@ -773,7 +781,7 @@
       if (item.tag && typeof app.createTagBadgeNode === 'function') firstLine.appendChild(app.createTagBadgeNode(cfg.state, item.tag, app.state[cfg.state].filterTag === item.tag));
       const name = node('div', { className: 'resource-name-content', children: [firstLine] });
       const reason = app.translateRuntimeReason(item.runtime_error) || item.runtime_detail || item.ipv4_runtime_detail || item.ipv6_runtime_detail || item.fallback_reason || item.kernel_reason;
-      const meta = [item.domain && item.remark ? item.domain : '', item.out_source_ip || item.backend_source_ip ? text('form.outSourceIP') + ' ' + (item.out_source_ip || item.backend_source_ip) : '', item.transparent ? text('form.transparent') : '', item.nat_type || '', item.quic ? 'HTTP/3' : ''];
+      const meta = [item.domain && item.remark ? item.domain : '', cfg.state !== 'egressNATs' && (item.out_source_ip || item.backend_source_ip) ? text('form.outSourceIP') + ' ' + (item.out_source_ip || item.backend_source_ip) : '', item.transparent ? text('form.transparent') : '', item.nat_type ? app.formatEgressNATNatType(item.nat_type) : '', item.quic ? 'HTTP/3' : ''];
       if (cfg.state === 'managedNetworks') {
         // Tags come from the network itself; the CIDR is already in the route, so it is not repeated.
         const children = Array.isArray(item.child_interfaces) ? item.child_interfaces.length : Number(item.child_interface_count) || 0;
@@ -808,9 +816,23 @@
         route.classList.toggle('is-flowing', flow.classList.contains('is-flowing'));
         output.push(app.createCell(flow, 'resource-traffic'));
       }
-      output.push(app.createCell(String(item.protocol || (cfg.state === 'sites' ? (item.quic ? 'HTTP · H3' : 'HTTP · TLS') : cfg.state === 'ipv6Assignments' ? 'IPv6' : 'IPv4 / IPv6')).toUpperCase(), 'resource-protocol'), actions);
+      const protocol = item.protocol ? String(item.protocol).toUpperCase()
+        : cfg.state === 'sites' ? (item.quic ? 'HTTP · H3' : 'HTTP · TLS')
+          : cfg.state === 'ipv6Assignments' ? 'IPv6'
+            : [item.ipv4_enabled !== false && 'IPv4', item.ipv6_enabled !== false && 'IPv6'].filter(Boolean).join(' / ');
+      output.push(app.createCell(protocol, 'resource-protocol'), actions);
       row.replaceChildren(...output);
     });
+  }
+
+  // On a phone a row is a card without the table's header: each cell brings its column's name.
+  function labelCells(body, rows) {
+    const table = body && body.closest('table');
+    const heads = table && table.tHead ? Array.from(table.tHead.rows[0].cells) : [];
+    rows.forEach((row) => Array.from(row.children).forEach((cell, index) => {
+      const label = heads[index] ? heads[index].textContent.trim() : '';
+      if (label) cell.dataset.label = label;
+    }));
   }
 
   function decorateTable(cfg) {
@@ -1003,6 +1025,7 @@
   app.renderRows = function (table, body, rows) {
     const cfg = configs.find((entry) => entry.state === table);
     if (cfg) decorateRows(cfg, rows);
+    else labelCells(body, rows);
     originalRows(table, body, rows);
   };
   wrap('renderOverview', renderShell);

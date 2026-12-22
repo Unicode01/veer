@@ -189,7 +189,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('代理核心 JSON 配置')).toHaveCount(0);
   // From here on the outlet is torn down, so the editor may switch its type.
   savedApplied=false;
-  await frame.getByRole('button', {name:'编辑', exact:true}).click();
+  await clickFar(frame.getByRole('button', {name:'编辑', exact:true}));
   await expect(frame.getByLabel('本机 WireGuard 地址', {exact:true})).toHaveValue('10.77.0.1/32');
   await expect(frame.getByLabel('实际出站接口', {exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('内部 WAN 地址', {exact:true})).toBeHidden();
@@ -394,7 +394,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await frame.getByLabel('内部 WAN 地址',{exact:true}).fill('10.90.0.1/32');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await expect.poll(()=>records.vpn1.data.addresses).toEqual(['10.90.0.1/32']);
-  await frame.getByRole('button',{name:'外部 TUN',exact:true}).click();
+  await clickFar(frame.getByRole('button',{name:'外部 TUN',exact:true}));
   await expect(frame.getByLabel('实际出站接口',{exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('sing-box 配置（JSON）',{exact:true})).toHaveCount(0);
   await expect(frame.getByLabel('WireGuard 私钥',{exact:true})).toHaveCount(0);
@@ -1630,9 +1630,8 @@ test('Patchbay resource lists, drawers, filtering and hash navigation work witho
   await expect(page.locator('#rulesBody .patch-route')).toHaveCount(3);
   await expect(page.locator('#rulesBody')).toContainText('Port 587 is already in use');
   await expectNoPageOverflow(page);
-  // The count line sits the toolbar's 10 px gap below the search box, as on the other lists.
-  const searchGap = await page.evaluate(() => document.querySelector('#tab-rules .table-meta-row').getBoundingClientRect().top - document.querySelector('#rulesSearchInput').getBoundingClientRect().bottom);
-  expect(Math.abs(searchGap - 10)).toBeLessThan(0.5);
+  // Nothing filtered: no line says so, and no empty line is kept for it.
+  await expect(page.locator('#tab-rules .table-meta-row')).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath('patchbay-list-light.png'), fullPage: true });
   await page.evaluate(() => window.VeerApp.setTheme('dark'));
   expect(await contrastIssues(page.locator('body'))).toEqual([]);
@@ -2950,7 +2949,7 @@ test('diagnostics counts the traffic steered to a plugin exit', async ({ page },
   const section = page.locator('#egressNATStatsSection');
   const row = section.locator('tbody tr').filter({ hasText: 'veervpn1' });
   await expect(row).toHaveCount(1);
-  await section.locator('.refresh-current-conns-btn').click();
+  await page.locator('#refreshCurrentConnsBtn').click();
   const cells = row.locator('td');
   await expect(cells).toHaveCount(13);
   await expect(cells.nth(0)).toHaveText('vpn_core');
@@ -2960,7 +2959,7 @@ test('diagnostics counts the traffic steered to a plugin exit', async ({ page },
   const shown = await page.evaluate((item) => [item.speed_in, item.speed_out].map(window.VeerApp.formatSpeed).concat([item.bytes_in, item.bytes_out].map(window.VeerApp.formatBytes)), items[1]);
   for (const [index, text] of shown.entries()) await expect(cells.nth(9 + index)).toHaveText(text);
   await expect(section.locator('tbody tr').filter({ hasText: 'eno1' }).locator('td').nth(7)).toHaveText('0');
-  // Thirteen columns never run into each other, in both languages; on a phone they scroll in the table's box.
+  // Thirteen columns never run into each other, in both languages; on a phone they are a card's fields.
   for (const locale of ['zh-CN', 'en-US']) {
     await page.evaluate((next) => window.VeerApp.setLocale(next), locale);
     const overflowing = await section.locator('#egressNATStatsTable').evaluate((table) => [...table.querySelectorAll('thead th, tbody tr:last-child td')]
@@ -3472,9 +3471,13 @@ test('devices page deletes an offline record, cleans up offline devices and sets
 
   // Only the devices page shows them.
   await navigatePage(page, 'rules');
-  await expect(page.locator('#devicesTools')).toBeHidden();
-  await navigatePage(page, 'devices');
-  await expect(page.locator('#devicesTools')).toBeVisible();
+  const tools = page.locator('#devicesTools, #pluginsTools, #diagnosticsTools');
+  await expect(tools).toHaveCount(3);
+  for (const id of ['devicesTools', 'pluginsTools', 'diagnosticsTools']) await expect(page.locator('#' + id)).toBeHidden();
+  for (const [tab, id] of [['devices', 'devicesTools'], ['plugins', 'pluginsTools'], ['diagnostics', 'diagnosticsTools']]) {
+    await navigatePage(page, tab);
+    for (const other of ['devicesTools', 'pluginsTools', 'diagnosticsTools']) await expect(page.locator('#' + other))[other === id ? 'toBeVisible' : 'toBeHidden']();
+  }
 });
 
 // Every page stacks the same way: the heading, then the KPI strip (the resource pages and
@@ -3556,6 +3559,125 @@ test('every page keeps one rhythm from the heading through the KPI strip to the 
     const rows = new Set(layout.cells.map((cell) => cell.top)).size;
     expect(rows, tab + ' rows').toBe(wide ? 1 : 2);
     if (tab === 'devices') expect(layout.cells.some((cell) => cell.hero), 'devices has no throughput hero').toBe(false);
+  }
+});
+
+// The list pages: rows as high as each other, whole headers, nothing to scroll sideways, and no
+// control or line that has nothing to say.
+test('lists keep even rows and whole headers, fit a phone and show no idle controls', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  const wide = page.viewportSize().width >= 860, dropReads = [];
+  page.on('request', (request) => { if (request.url().includes('/api/diagnostics/drops')) dropReads.push(request.url()); });
+  const rule = { enabled: true, status: 'running', transparent: false, protocol: 'tcp', in_interface: 'pppoe0', in_ip: '0.0.0.0', out_interface: '', effective_engine: 'kernel', effective_kernel_engine: 'tc', tag: '' };
+  const rules = [
+    { ...rule, id: 1, remark: 'NAS HTTPS', tag: 'nas', in_port: 5001, out_ip: '192.168.1.20', out_port: 5001, transparent: true },
+    { ...rule, id: 2, remark: 'WireGuard', protocol: 'udp', in_port: 51820, out_ip: '192.168.1.2', out_port: 51820 },
+    { ...rule, id: 3, remark: '', tag: 'cam', in_port: 8554, out_ip: '192.168.1.60', out_port: 554, status: 'error', last_error: 'listen tcp 0.0.0.0:8554: bind: address already in use', effective_engine: 'userspace' },
+    { ...rule, id: 4, remark: 'Old web server', in_port: 8080, out_ip: '192.168.1.99', out_port: 80, enabled: false, status: 'stopped' }
+  ];
+  const device = { interface: 'br-lan', port: 'lan1', online: true, sources: ['table'], upload_bytes: 5e9, download_bytes: 4e11, connections: 184 };
+  const devices = [
+    { ...device, mac: '02:00:00:00:00:01', hostname: 'desktop-7950x', addresses: ['192.168.1.101', 'fe80::1'], tcp_latency: { samples: 40, late: 0, median_us: 12400, p90_us: 30000 } },
+    { ...device, mac: '02:00:00:00:00:02', hostname: 'living-room-tv', addresses: ['192.168.1.120'], download_kbps: 50000 },
+    { ...device, mac: '02:00:00:00:00:03', hostname: '', addresses: ['192.168.1.133'], connections: 0 },
+    { ...device, mac: '02:00:00:00:00:04', hostname: 'printer', addresses: [], port: '', online: false, connections: 0 }
+  ];
+  const stats = { total_conns: 48210, rejected_conns: 0, speed_in: 1150000, speed_out: 8900000, bytes_in: 3.1e10, bytes_out: 4.12e11 };
+  await page.route('**/api/rules', (route) => route.fulfill({ json: rules }));
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, connections_sampled_at_ms: 1765000000000, devices } }));
+  await page.route('**/api/rules/stats?*', (route) => route.fulfill({ json: { page: 1, page_size: 20, total: 2, sort_asc: true, items: rules.slice(0, 2).map((item) => ({ rule_id: item.id, ...stats })) } }));
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: true, engines: [] } }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {} }));
+  const tables = { rules: '#rulesTable', devices: '#devicesTable', plugins: '#pluginsTable', diagnostics: '#ruleStatsTable' };
+  for (const locale of ['zh-CN', 'en-US']) {
+    await page.evaluate((next) => window.VeerApp.setLocale(next), locale);
+    for (const [tab, table] of Object.entries(tables)) {
+      const where = tab + ' ' + locale;
+      await navigatePage(page, tab);
+      await page.evaluate(() => window.VeerApp.refreshActiveTab());
+      await expect(page.locator(table + ' tbody tr').nth(1)).toBeVisible();
+      const look = await page.locator(table).evaluate((el) => {
+        const box = (node) => node.getBoundingClientRect(), scroll = el.closest('.table-scroll'), card = box(el.closest('section'));
+        const cut = (node) => node.scrollWidth > node.clientWidth + 1;
+        return {
+          heights: [...el.tBodies[0].rows].map((row) => box(row).height),
+          heads: [...el.tHead.rows[0].cells].filter((cell) => cell.getClientRects().length && cut(cell)).map((cell) => cell.textContent),
+          over: scroll.scrollWidth - scroll.clientWidth,
+          past: [...el.tBodies[0].querySelectorAll('td, td *')].filter((node) => node.getClientRects().length && box(node).right > card.right).map((node) => node.className || node.tagName),
+          labels: [...el.tBodies[0].rows[0].cells].map((cell) => cell.dataset.label || '')
+        };
+      });
+      if (wide) expect(Math.max(...look.heights) - Math.min(...look.heights), where + ' row heights').toBeLessThanOrEqual(1);
+      expect(look.heads, where + ' headers cut off').toEqual([]);
+      expect(look.over, where + ' scrolls sideways').toBe(0);
+      expect(look.past, where + ' leaves its card').toEqual([]);
+      // A phone's card names its fields in the page's language.
+      if (tab === 'diagnostics') expect(look.labels[3], where).toBe(locale === 'zh-CN' ? '连接数' : 'Conns');
+      await expectNoPageOverflow(page);
+      await expect(page.locator('#tab-' + tab + ' .table-pagination:visible'), where + ' pager for one page').toHaveCount(0);
+      await expect(page.locator('#tab-' + tab + ' .table-meta-row:visible'), where + ' filter line').toHaveCount(0);
+    }
+  }
+  await expect(page.locator('#dropsCard')).toHaveCount(0);
+  expect(dropReads).toEqual([]);
+
+  // A filter says how much it leaves, beside the search box where there is room.
+  await navigatePage(page, 'rules');
+  await page.locator('#rulesSearchInput').fill('nas');
+  const meta = page.locator('#rulesFilterMeta');
+  await expect(meta).toBeVisible();
+  await expect(meta).toContainText('1');
+  if (wide) {
+    const [line, search] = [await meta.boundingBox(), await page.locator('#rulesSearchInput').boundingBox()];
+    expect(line.x).toBeGreaterThan(search.x + search.width);
+    expect(line.y + line.height).toBeLessThanOrEqual(search.y + search.height);
+  }
+  // Another language says the same.
+  await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
+  await expect(meta).toHaveText('显示 1 / 4 项');
+  await page.locator('#rulesSearchInput').fill('');
+  await expect(meta).toBeHidden();
+
+  // Lists sort from the keyboard too, and say how they are sorted.
+  await navigatePage(page, 'devices');
+  const heads = page.locator('#devicesTable th[data-sort="connections"]');
+  await expect(heads).toHaveAttribute('aria-sort', 'none');
+  await heads.focus();
+  await page.keyboard.press('Enter');
+  await expect(heads).toHaveAttribute('aria-sort', 'ascending');
+  await page.keyboard.press(' ');
+  await expect(heads).toHaveAttribute('aria-sort', 'descending');
+  await expect(heads).toBeFocused();
+  await expect(page.locator('#devicesTable tbody tr').first()).toContainText('184');
+
+  // A full IPv6 address and a long port name keep apart, and between a phone and a wide screen the
+  // routes, the states and the row menus stay in view.
+  devices[1].addresses = ['2001:db8:85a3:1201:1111:2222:3333:4444', 'fe80::2'];
+  devices[1].port = 'enxaabbccddeeff';
+  rules[1].out_ip = '2001:db8:85a3:1201:1111:2222:3333:4444';
+  rules[3] = { ...rules[3], in_interface: 'vmbr0', in_ip: '203.0.113.200', in_port: 25565, out_interface: 'vmbr1', out_ip: '192.168.100.200', out_port: 25565 };
+  await page.evaluate(() => window.VeerApp.setLocale('en-US'));
+  for (const width of wide ? [1440, 1366, 1280, 1200, 1024, 860] : [390, 360]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const [tab, table] of [['rules', '#rulesTable'], ['devices', '#devicesTable']]) {
+      await navigatePage(page, tab);
+      await page.evaluate(() => window.VeerApp.refreshActiveTab());
+      await expect(page.locator(table)).toContainText('2001:db8:85a3:1201:1111:2222:3333:4444');
+      const cut = await page.locator(table).evaluate((el) => {
+        const scroll = el.closest('.table-scroll'), cross = [];
+        for (const row of el.tBodies[0].rows) {
+          // Every line of a text that wraps counts for itself.
+          const boxes = [...row.querySelectorAll('.port-interface, .port-address, .port-number, .traffic-rate, .device-interface > span, .device-addresses > span')]
+            .flatMap((node) => [...node.getClientRects()]);
+          boxes.forEach((a, i) => boxes.slice(i + 1).forEach((b) => { if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 4) cross.push(row.textContent); }));
+        }
+        return { over: scroll.scrollWidth - scroll.clientWidth, cross };
+      });
+      // Beside the sidebar the narrowest lists may scroll in their card, but nothing is printed over another.
+      expect(cut, tab + ' at ' + width).toEqual({ over: width === 860 ? cut.over : 0, cross: [] });
+      await expectNoPageOverflow(page);
+    }
   }
 });
 
@@ -3764,10 +3886,11 @@ async function closeThemeMenu(page) {
 
 test('background polling keeps menus, the palette, modals and fields open on host tabs', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
-  const rules = [{ id: 1, remark: 'web-production', in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 443, out_interface: 'br0', out_ip: '10.0.0.12', out_port: 8443, protocol: 'tcp', enabled: true, status: 'running' }];
+  // More than one page of rules: only then the list has a page size to choose.
+  const rules = Array.from({ length: 11 }, (_, i) => ({ id: i + 1, remark: 'web-production', in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 443 + i, out_interface: 'br0', out_ip: '10.0.0.12', out_port: 8443, protocol: 'tcp', enabled: true, status: 'running' }));
   await page.route('**/api/rules', (route) => route.fulfill({ json: rules }));
   await page.evaluate(() => window.VeerApp.loadRules());
-  await expect(page.locator('#rulesBody tr')).toHaveCount(1);
+  await expect(page.locator('#rulesBody tr')).toHaveCount(10);
   await holdPolling(page);
   const themeMenu = page.locator('#themeMenu');
 
@@ -3792,6 +3915,14 @@ test('background polling keeps menus, the palette, modals and fields open on hos
   await pageSize.focus();
   expect(await pollPaused(page)).toBe(true);
   await expect(pageSize).toBeFocused();
+  // All rows on one page: no page buttons, and the size stays to choose.
+  await pageSize.selectOption('50');
+  await expect(page.locator('#rulesBody tr')).toHaveCount(11);
+  await expect(page.locator('#tab-rules .pagination-btn')).toHaveCount(0);
+  await expect(pageSize).toBeFocused();
+  await pageSize.selectOption('10');
+  await expect(page.locator('#rulesBody tr')).toHaveCount(10);
+  await expect(page.locator('#tab-rules .pagination-btn')).toHaveCount(2);
   await pageSize.blur();
   expect(await pollRuns(page)).toBe(true);
 

@@ -45,6 +45,7 @@
 .popover-header-actions { display: flex; flex: none; align-items: center; gap: 4px; margin: -4px -8px -4px 0; }
 .popover-header-actions .badge { display: inline-flex; align-items: center; gap: 6px; min-height: 0; margin-right: 6px; padding: 0; border: 0; background: transparent; font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; }
 .popover-header-actions .badge::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: var(--r-pill); background: currentColor; }
+.popover-header-actions .plugin-stability-badge { margin-right: 6px; }
 .popover-header-actions .plugin-stability-badge.is-stable { display: none; }
 .popover-figure { color: var(--ink); font-size: var(--fs-md); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; padding: 4px 8px 0 0; }
 

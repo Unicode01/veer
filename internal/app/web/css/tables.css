@@ -50,8 +50,9 @@ td {
     flex: 1 1 320px;
     min-width: min(100%, 260px);
     display: flex;
-    flex-direction: column;
-    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
 }
 
 .table-toolbar-actions {
@@ -68,6 +69,11 @@ td {
     align-items: center;
     flex-wrap: wrap;
     gap: 8px 12px;
+}
+
+/* Nothing filtered, nothing selected: the empty line takes no gap either. */
+.table-meta-row:not(:has(> :not([hidden]))) {
+    display: none;
 }
 
 .table-search {
@@ -104,9 +110,10 @@ td {
 }
 
 .table-meta {
-    min-height: 18px;
-    font-size: var(--fs-md);
+    margin: 0;
+    font-size: var(--fs-sm);
     color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
 }
 
 .info-card.compact {
@@ -537,33 +544,29 @@ td {
     white-space: nowrap;
 }
 
-#workersTable {
-    min-width: 980px;
-}
-
 #pluginsTable {
-    min-width: 720px;
+    min-width: 560px;
     table-layout: fixed;
 }
 
 #pluginsTable th:nth-child(1),
 #pluginsTable td:nth-child(1) {
-    width: 30%;
+    width: 27%;
 }
 
 #pluginsTable th:nth-child(2),
 #pluginsTable td:nth-child(2) {
-    width: 24%;
+    width: 28%;
 }
 
 #pluginsTable th:nth-child(3),
 #pluginsTable td:nth-child(3) {
-    width: 14%;
+    width: 17%;
 }
 
 #pluginsTable th:nth-child(4),
 #pluginsTable td:nth-child(4) {
-    width: 32%;
+    width: 28%;
 }
 
 #pluginsTable td {
@@ -1162,8 +1165,7 @@ thead th {
 
 :where(#rulesTable) tbody tr:nth-child(even) td,
 :where(#sitesTable) tbody tr:nth-child(even) td,
-:where(#rangesTable) tbody tr:nth-child(even) td,
-.stats-table tbody tr:nth-child(odd) td {
+:where(#rangesTable) tbody tr:nth-child(even) td {
     background: var(--table-stripe);
 }
 
@@ -1188,71 +1190,10 @@ tr.row-pending td {
     width: 1%;
 }
 
-:where(#rulesTable) td:nth-child(6),
-:where(#rulesTable) td:nth-child(9),
-:where(#sitesTable) td:nth-child(4),
-:where(#sitesTable) td:nth-child(5),
-:where(#rangesTable) td:nth-child(5),
-:where(#rangesTable) td:nth-child(8),
-:where(#rulesTable) td:nth-child(7),
-:where(#rulesTable) td:nth-child(10),
-:where(#sitesTable) td:nth-child(6),
-:where(#sitesTable) td:nth-child(7),
-:where(#rangesTable) td:nth-child(6),
-:where(#rangesTable) td:nth-child(9),
 .mono-cell,
 .stat-mono {
     white-space: nowrap;
     font-family: var(--font-mono);
-}
-
-:where(#rulesTable) td:nth-child(11),
-:where(#rulesTable) td:nth-child(12),
-:where(#rangesTable) td:nth-child(10),
-:where(#rulesTable) td:nth-child(13),
-:where(#sitesTable) td:nth-child(10),
-:where(#rangesTable) td:nth-child(12) {
-    white-space: nowrap;
-}
-
-.stats-table th,
-.stats-table td {
-    text-align: right;
-    white-space: nowrap;
-}
-
-.stats-table th:nth-child(1),
-.stats-table td:nth-child(1),
-.stats-table th:nth-child(2),
-.stats-table td:nth-child(2) {
-    text-align: left;
-}
-
-#ruleStatsTable th:nth-child(3),
-#ruleStatsTable td:nth-child(3),
-#siteStatsTable th:nth-child(3),
-#siteStatsTable td:nth-child(3),
-#rangeStatsTable th:nth-child(3),
-#rangeStatsTable td:nth-child(3) {
-    text-align: left;
-}
-
-#egressNATStatsTable th:nth-child(-n+6),
-#egressNATStatsTable td:nth-child(-n+6) {
-    text-align: left;
-}
-
-.stats-table td:nth-child(2) {
-    white-space: normal;
-    max-width: 260px;
-    word-break: break-word;
-}
-
-#ruleStatsTable td:nth-child(3),
-#siteStatsTable td:nth-child(3),
-#rangeStatsTable td:nth-child(3) {
-    white-space: normal;
-    max-width: 260px;
 }
 
 .stats-target-cell {
@@ -1365,25 +1306,6 @@ tr.row-pending td {
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-}
-
-.kernel-runtime-table th,
-.kernel-runtime-table td {
-    text-align: left;
-}
-
-.kernel-runtime-table td {
-    vertical-align: top;
-}
-
-.kernel-runtime-maps {
-    white-space: normal;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-
-.kernel-runtime-maps {
-    min-width: 0;
 }
 
 .kernel-runtime-map-list {
@@ -1532,194 +1454,6 @@ tr.row-pending td {
     outline-offset: 2px;
 }
 
-#kernelRuntimeTable,
-#ruleStatsTable,
-#siteStatsTable,
-#rangeStatsTable,
-#egressNATStatsTable {
-    width: 100%;
-}
-
-/* A plugin's egress target shows the plugin's ID here, which may be long. */
-#egressNATStatsTable td:nth-child(1) {
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-@media (min-width: 961px) {
-    #ruleStatsTable th,
-    #ruleStatsTable td,
-    #siteStatsTable th,
-    #siteStatsTable td,
-    #rangeStatsTable th,
-    #rangeStatsTable td,
-    #egressNATStatsTable th,
-    #egressNATStatsTable td {
-        max-width: 0;
-    }
-
-    #kernelRuntimeTable th,
-    #ruleStatsTable th,
-    #siteStatsTable th,
-    #rangeStatsTable th {
-        line-height: 1.35;
-    }
-
-    #kernelRuntimeTable th {
-        white-space: nowrap;
-    }
-
-    /* Fixed widths only where thirteen columns fit; a narrower page scrolls the table at its own widths. */
-    #egressNATStatsTable {
-        table-layout: fixed;
-    }
-
-    #egressNATStatsTable th {
-        white-space: normal;
-        line-height: 1.25;
-        font-size: var(--fs-xs);
-    }
-
-    #kernelRuntimeTable td,
-    #ruleStatsTable td,
-    #siteStatsTable td,
-    #rangeStatsTable td,
-    #egressNATStatsTable td {
-        line-height: 1.4;
-    }
-
-    #kernelRuntimeTable th,
-    #kernelRuntimeTable td {
-        padding: 11px 12px;
-    }
-
-    #ruleStatsTable th,
-    #ruleStatsTable td,
-    #siteStatsTable th,
-    #siteStatsTable td,
-    #rangeStatsTable th,
-    #rangeStatsTable td,
-    #egressNATStatsTable th,
-    #egressNATStatsTable td {
-        padding: 8px 10px;
-        max-width: none;
-        font-size: var(--fs-sm);
-    }
-
-    #ruleStatsTable th:nth-child(1),
-    #ruleStatsTable td:nth-child(1),
-    #siteStatsTable th:nth-child(1),
-    #siteStatsTable td:nth-child(1),
-    #rangeStatsTable th:nth-child(1),
-    #rangeStatsTable td:nth-child(1),
-    #egressNATStatsTable th:nth-child(1),
-    #egressNATStatsTable td:nth-child(1) {
-        width: 1%;
-        white-space: nowrap;
-    }
-
-    #ruleStatsTable th:nth-child(2),
-    #ruleStatsTable td:nth-child(2),
-    #siteStatsTable th:nth-child(2),
-    #siteStatsTable td:nth-child(2),
-    #rangeStatsTable th:nth-child(2),
-    #rangeStatsTable td:nth-child(2) {
-        white-space: normal;
-        overflow-wrap: anywhere;
-    }
-
-    #ruleStatsTable th:nth-child(n+3),
-    #siteStatsTable th:nth-child(n+3),
-    #rangeStatsTable th:nth-child(n+3) {
-        width: 1%;
-        white-space: nowrap;
-    }
-
-    #ruleStatsTable td:nth-child(n+3),
-    #siteStatsTable td:nth-child(n+3),
-    #rangeStatsTable td:nth-child(n+3) {
-        white-space: nowrap;
-        font-variant-numeric: tabular-nums;
-    }
-
-    #egressNATStatsTable th:nth-child(-n+6),
-    #egressNATStatsTable td:nth-child(-n+6) {
-        text-align: left;
-    }
-
-    #egressNATStatsTable th:nth-child(1),
-    #egressNATStatsTable td:nth-child(1) {
-        width: 76px;
-        white-space: nowrap;
-    }
-
-    #egressNATStatsTable th:nth-child(2),
-    #egressNATStatsTable th:nth-child(3),
-    #egressNATStatsTable th:nth-child(4),
-    #egressNATStatsTable td:nth-child(2),
-    #egressNATStatsTable td:nth-child(3),
-    #egressNATStatsTable td:nth-child(4) {
-        width: 80px;
-    }
-
-    #egressNATStatsTable td:nth-child(2),
-    #egressNATStatsTable td:nth-child(3),
-    #egressNATStatsTable td:nth-child(4) {
-        white-space: normal;
-        overflow-wrap: anywhere;
-        word-break: break-word;
-    }
-
-    #egressNATStatsTable th:nth-child(5),
-    #egressNATStatsTable td:nth-child(5) {
-        width: 92px;
-    }
-
-    #egressNATStatsTable td:nth-child(5) {
-        white-space: normal;
-        overflow-wrap: anywhere;
-        word-break: break-word;
-    }
-
-    #egressNATStatsTable th:nth-child(6),
-    #egressNATStatsTable td:nth-child(6) {
-        width: 96px;
-    }
-
-    #egressNATStatsTable th:nth-child(7),
-    #egressNATStatsTable td:nth-child(7) {
-        width: 88px;
-    }
-
-    #egressNATStatsTable td:nth-child(6),
-    #egressNATStatsTable td:nth-child(7) {
-        white-space: nowrap;
-    }
-
-    #egressNATStatsTable th:nth-child(8),
-    #egressNATStatsTable td:nth-child(8),
-    #egressNATStatsTable th:nth-child(9),
-    #egressNATStatsTable td:nth-child(9) {
-        width: 88px;
-    }
-
-    #egressNATStatsTable th:nth-child(10),
-    #egressNATStatsTable td:nth-child(10),
-    #egressNATStatsTable th:nth-child(11),
-    #egressNATStatsTable td:nth-child(11),
-    #egressNATStatsTable th:nth-child(12),
-    #egressNATStatsTable td:nth-child(12),
-    #egressNATStatsTable th:nth-child(13),
-    #egressNATStatsTable td:nth-child(13) {
-        width: 82px;
-    }
-
-    #egressNATStatsTable td:nth-child(n+8) {
-        white-space: nowrap;
-        font-variant-numeric: tabular-nums;
-    }
-}
-
 .stat-muted,
 .cell-empty,
 .worker-empty {
@@ -1814,94 +1548,6 @@ tr.row-pending td {
     flex: 0 0 auto;
 }
 
-#workersTable td {
-    vertical-align: top;
-}
-
-.worker-type {
-    display: inline-block;
-    padding: 3px 9px;
-    border-radius: var(--r-pill);
-    font-size: var(--fs-sm);
-    font-weight: 600;
-    border: 1px solid transparent;
-}
-
-.worker-type-rule {
-    background: var(--info-bg);
-    color: var(--info-text);
-    border-color: var(--info-border);
-}
-
-.worker-type-kernel {
-    background: var(--primary-soft);
-    color: var(--primary);
-    border-color: var(--primary);
-}
-
-.worker-type-range {
-    background: var(--success-bg);
-    color: var(--success-text);
-    border-color: var(--success-border);
-}
-
-.worker-type-egress-nat {
-    background: var(--danger-bg);
-    color: var(--danger-text);
-    border-color: var(--danger-border);
-}
-
-.worker-type-shared {
-    background: var(--warning-bg);
-    color: var(--warning-text);
-    border-color: var(--warning-border);
-}
-
-.worker-detail-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.worker-detail-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: var(--r-md);
-    background: var(--surface-muted);
-    border: 1px solid var(--border);
-}
-
-.worker-route,
-.worker-proto {
-    display: inline-flex;
-    align-items: center;
-    min-height: 26px;
-    border-radius: var(--r-pill);
-    border: 1px solid var(--border);
-    background: var(--surface-solid);
-}
-
-.worker-route {
-    padding: 0 10px;
-    font-family: var(--font-mono);
-    font-size: var(--fs-sm);
-    color: var(--text);
-}
-
-.worker-proto {
-    padding: 0 9px;
-    font-size: var(--fs-sm);
-    color: var(--text-muted);
-}
-
-.worker-meta {
-    color: var(--text-muted);
-    font-size: var(--fs-sm);
-}
-
 .empty-hint {
     display: none;
     text-align: center;
@@ -1939,10 +1585,17 @@ tr.row-pending td {
     margin-top: 10px;
     font-size: var(--fs-sm);
     color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
 }
 
 .table-pagination-summary {
     white-space: nowrap;
+}
+
+.pagination-pages {
+    display: flex;
+    align-items: center;
+    gap: 8px;
 }
 
 .table-pagination-actions {
@@ -1950,7 +1603,7 @@ tr.row-pending td {
     align-items: center;
     justify-content: flex-end;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 8px 16px;
 }
 
 .pagination-size-label {
@@ -2042,59 +1695,24 @@ tr.row-pending td {
         border-right: 0;
     }
 
-    #pluginsTable {
-        min-width: 760px;
-    }
-
-    .table-toolbar {
-        align-items: stretch;
-    }
-
-    .table-toolbar-actions,
-    .table-toolbar .mini-btn {
-        width: 100%;
-    }
-
     .table-search {
         width: 100%;
         transform: none;
     }
 
-    .table-meta-row {
-        align-items: stretch;
-    }
-
-    .table-pagination {
-        align-items: stretch;
-        gap: 8px;
-    }
-
-    .table-pagination-summary,
+    /* The summary and the page size share a line; the page buttons take the next one. */
     .table-pagination-actions {
-        width: 100%;
+        display: contents;
     }
 
-    .table-pagination-actions {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 8px;
-    }
-
-    .pagination-size-label,
-    .pagination-page-label {
-        grid-column: 1 / -1;
-    }
-
-    .pagination-size-label {
+    .pagination-pages {
+        flex: 1 0 100%;
         justify-content: space-between;
     }
 
-    .pagination-size-select {
-        min-width: 96px;
-    }
-
     .pagination-btn {
-        width: 100%;
+        min-width: 72px;
+        min-height: 32px;
     }
 
     .kernel-runtime-summary {
@@ -2125,14 +1743,14 @@ tr.row-pending td {
 }
 
 /* Lists are the primary resource view. Endpoint labels remain readable at every width. */
-.patchbay .table-toolbar { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
-.patchbay .table-toolbar-main { flex: 1 1 260px; min-width: 0; }
+.patchbay .table-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin: 0 0 8px; }
+.patchbay .table-toolbar-main { flex: 1 1 260px; min-width: 0; min-height: var(--h-ctl); }
+.table-toolbar-actions:not(:has(> :not([hidden]))) { display: none; }
 .patchbay .table-search { width: 100%; min-width: 0; max-width: 400px; height: var(--h-ctl); min-height: var(--h-ctl); border-radius: var(--r-md); border-color: var(--line); background: var(--surface-2); font-size: var(--fs-md); box-shadow: none; }
 .patchbay .table-toolbar-rules { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .patchbay .rule-list .table-scroll { border: 0; border-radius: 0; }
 .patchbay .resource-table tbody tr td { background: transparent; }
 .patchbay .resource-table tbody tr:hover td { background: transparent; }
-.patchbay .table-meta { font-size: var(--fs-xs); color: var(--ink-2); }
 .status-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .has-selection .status-chips { display: none; }
 .network-detail > .mini-btn { margin-bottom: 20px; }
@@ -2152,7 +1770,7 @@ tr.row-pending td {
 .status-chip[aria-pressed='true'] { background: var(--accent); color: var(--on-accent); }
 .patchbay .resource-table { width: 100%; min-width: 0; border-collapse: collapse; table-layout: auto; font-size: var(--fs-md); }
 .patchbay .resource-table th { background: transparent; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-2); padding: 12px 8px; height: 36px; border-bottom: 1px solid var(--line); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
-.patchbay .resource-table td { padding: 16px 8px; height: var(--h-row); border-bottom: 1px solid var(--line); vertical-align: top; white-space: normal; font-size: var(--fs-md); }
+.patchbay .resource-table td { padding: 8px 10px; height: var(--h-row); border-bottom: 1px solid var(--line); vertical-align: top; white-space: normal; font-size: var(--fs-md); }
 .patchbay .resource-table tbody tr { background: transparent; }
 .patchbay .resource-table tbody tr:hover { background: var(--surface-2); }
 .patchbay .resource-table tbody tr:has(input:checked) { background: var(--accent-soft); }
@@ -2191,7 +1809,7 @@ tr.row-pending td {
 .route-slate { --cable: var(--f-slate); }
 .route-rose { --cable: var(--f-rose); }
 .route-off .patch-cable { background: transparent; border-top: 2px dotted var(--off); }
-.route-off .patch-cable::after { border-left-color: var(--off); }
+.route-off .patch-cable::after { top: -4px; border-left-color: var(--off); }
 .patchbay .pagination { border-top-color: var(--line); font-size: var(--fs-xs); }
 .patchbay .empty-state { padding: 48px 20px; border: 0; background: transparent; }
 .patchbay .empty-state::before { content: '□ ┄┄→ □'; display: block; color: var(--off); font: 400 var(--fs-2xl) var(--font-mono); margin-bottom: 16px; }
@@ -2215,15 +1833,8 @@ tr.row-pending td {
     .patch-route { flex-wrap: wrap; row-gap: 8px; }
     .port-label { max-width: 100%; }
     .patchbay .table-scroll:has(.resource-table) { overflow-x: visible; }
-    .patchbay #pluginsTable { display: block; min-width: 0; width: 100%; }
-    .patchbay #pluginsTable thead { display: none; }
-    .patchbay #pluginsTable tbody { display: block; }
-    .patchbay #pluginsTable tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line); }
-    .patchbay #pluginsTable td { display: block; width: auto; padding: 0; border: 0; white-space: normal; }
-    .patchbay #pluginsTable td:nth-child(1), .patchbay #pluginsTable td:nth-child(4) { grid-column: 1 / -1; }
-    .patchbay #pluginsTable td:nth-child(3) { text-align: right; }
     .patchbay .table-toolbar-main { flex-basis: 100%; }
-    .status-chips { gap: 2px; }
+    .status-chips { gap: 2px; margin-right: auto; }
 }
 
 /* Devices page (docs/DEVICES.md 7.5) */

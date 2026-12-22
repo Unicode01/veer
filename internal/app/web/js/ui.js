@@ -56,7 +56,6 @@
     clearIPv6AssignmentsFilter: app.$('clearIPv6AssignmentsFilter'),
     workersFilterMeta: app.$('workersFilterMeta'),
     workersSearchInput: app.$('workersSearchInput'),
-    refreshWorkersBtn: app.$('refreshWorkersBtn'),
     emptyAddRuleBtn: app.$('emptyAddRuleBtn'),
     emptyAddSiteBtn: app.$('emptyAddSiteBtn'),
     emptyAddRangeBtn: app.$('emptyAddRangeBtn'),
@@ -64,7 +63,6 @@
     emptyAddManagedNetworkReservationBtn: app.$('emptyAddManagedNetworkReservationBtn'),
     emptyAddEgressNATBtn: app.$('emptyAddEgressNATBtn'),
     emptyAddIPv6AssignmentBtn: app.$('emptyAddIPv6AssignmentBtn'),
-    emptyRefreshWorkersBtn: app.$('emptyRefreshWorkersBtn'),
     rulesPagination: app.$('rulesPagination'),
     sitesPagination: app.$('sitesPagination'),
     rangesPagination: app.$('rangesPagination'),
@@ -92,7 +90,6 @@
     pluginManagerBody: app.$('pluginManagerBody'),
     closePluginManagerBtn: app.$('closePluginManagerBtn'),
     managePluginsAdvancedBtn: app.$('managePluginsAdvancedBtn'),
-    refreshPluginsBtn: app.$('refreshPluginsBtn'),
     pluginsPagination: app.$('pluginsPagination'),
     ruleStatsPagination: app.$('ruleStatsPagination'),
     siteStatsPagination: app.$('siteStatsPagination'),
@@ -651,12 +648,10 @@
   app.hasTableViewChanges = function hasTableViewChanges(table) {
     const state = app.state[table];
     if (!state) return false;
-    const hasSelection = state.selectedIds instanceof Set && state.selectedIds.size > 0;
     return app.hasActiveFilters(state) ||
       !!state.sortKey ||
       state.page !== 1 ||
-      state.pageSize !== app.getDefaultPageSize(table) ||
-      hasSelection;
+      state.pageSize !== app.getDefaultPageSize(table);
   };
 
   app.resetTableView = function resetTableView(table) {
@@ -848,7 +843,9 @@
     const state = app.state[table];
     if (!config || !state || !config.container) return;
 
-    if (!totalItems) {
+    const pageSizes = config.pageSizes || [10, 20, 50];
+    // A list that fits the smallest page has nothing to page through or to choose.
+    if (!(totalItems > Math.min(...pageSizes))) {
       config.container.hidden = true;
       app.clearNode(config.container);
       return;
@@ -872,7 +869,7 @@
       className: 'pagination-size-select',
       dataset: { table: table }
     });
-    (config.pageSizes || [10, 20, 50]).forEach((size) => {
+    pageSizes.forEach((size) => {
       const option = document.createElement('option');
       option.value = String(size);
       option.textContent = String(size);
@@ -881,6 +878,12 @@
     });
     sizeLabel.appendChild(sizeText);
     sizeLabel.appendChild(sizeSelect);
+    actions.appendChild(sizeLabel);
+    // One page: the size stays, to go back to a smaller one.
+    if (info.totalPages === 1) {
+      app.patchChildren(config.container, [summary, actions]);
+      return;
+    }
 
     const prevBtn = app.createActionButton({
       className: 'pagination-btn',
@@ -905,10 +908,7 @@
       disabled: info.page >= info.totalPages
     });
 
-    actions.appendChild(sizeLabel);
-    actions.appendChild(prevBtn);
-    actions.appendChild(pageLabel);
-    actions.appendChild(nextBtn);
+    actions.appendChild(app.createNode('div', { className: 'pagination-pages', children: [prevBtn, pageLabel, nextBtn] }));
     app.patchChildren(config.container, [summary, actions]);
   };
 
@@ -1148,13 +1148,7 @@
 
     app.setText(app.el.overviewRunningValue, runningTotal);
     const busy = app.state.activeRequests > 0;
-    [app.el.refreshNowBtn, app.el.refreshWorkersBtn, app.el.emptyRefreshWorkersBtn, app.el.refreshPluginsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
-      if (!button) return;
-      button.disabled = busy;
-      button.classList.toggle('is-busy', busy);
-      button.setAttribute('aria-busy', busy ? 'true' : 'false');
-    });
-    (app.el.refreshCurrentConnsBtns || []).forEach((button) => {
+    [app.el.refreshNowBtn, app.el.refreshCurrentConnsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
       if (!button) return;
       button.disabled = busy;
       button.classList.toggle('is-busy', busy);
@@ -1215,13 +1209,14 @@
     if (!target || !state) return;
 
     const filtered = app.hasActiveFilters(state);
-    const total = typeof totalCount === 'number' ? totalCount : (state.data || []).length;
-    const shown = typeof visibleCount === 'number' ? visibleCount : total;
+    // Without counts (the page's language changed) the ones of the last render stand.
+    if (typeof visibleCount === 'number') state.filterCounts = [visibleCount, totalCount];
+    const count = (state.data || []).length;
+    const [shown, total] = state.filterCounts || [count, count];
     if (target.meta) {
-      target.meta.hidden = app.listUnread(app.el['no' + table.charAt(0).toUpperCase() + table.slice(1)] || (table === 'ipv6Assignments' ? app.el.noIPv6Assignments : null));
-      app.setText(target.meta, filtered
-        ? app.t('filter.summary.filtered', { visible: shown, total: total })
-        : app.t('filter.summary.all', { count: total }));
+      // How much a filter leaves; the whole list is counted in the navigation already.
+      target.meta.hidden = !filtered || app.listUnread(app.el['no' + table.charAt(0).toUpperCase() + table.slice(1)] || (table === 'ipv6Assignments' ? app.el.noIPv6Assignments : null));
+      app.setText(target.meta, app.t('filter.summary.filtered', { visible: shown, total: total }));
     }
     if (target.clear) {
       target.clear.hidden = !app.hasTableViewChanges(table);

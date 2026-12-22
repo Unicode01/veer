@@ -316,26 +316,14 @@
     });
   }
 
-  if (app.el.refreshWorkersBtn) {
-    app.el.refreshWorkersBtn.addEventListener('click', () => app.loadWorkers({ notify: true }));
-  }
-
-  if (app.el.refreshPluginsBtn) {
-    app.el.refreshPluginsBtn.addEventListener('click', () => app.loadPlugins({ notify: true }));
-  }
-
   if (app.el.closePluginUIBtn) {
     app.el.closePluginUIBtn.addEventListener('click', () => {
       if (typeof app.closePluginUI === 'function') app.closePluginUI();
     });
   }
 
-  (app.el.refreshCurrentConnsBtns || []).forEach((button) => {
-    button.addEventListener('click', () => app.loadCurrentConns({ notify: true }));
-  });
-
-  if (app.el.emptyRefreshWorkersBtn) {
-    app.el.emptyRefreshWorkersBtn.addEventListener('click', () => app.loadWorkers({ notify: true }));
+  if (app.el.refreshCurrentConnsBtn) {
+    app.el.refreshCurrentConnsBtn.addEventListener('click', () => app.loadCurrentConns({ notify: true }));
   }
 
   if (app.el.emptyAddRuleBtn) {
@@ -607,6 +595,13 @@
     app.renderRulesTable();
   });
 
+  // A sortable header works from the keyboard as it does under the pointer.
+  document.addEventListener('keydown', (e) => {
+    if ((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches('th.sortable')) return;
+    e.preventDefault();
+    e.target.click();
+  });
+
   document.addEventListener('click', (e) => {
     if (e.target === app.el.egressNATProtocolTrigger) {
       e.stopPropagation();
@@ -657,6 +652,7 @@
         else if (table === 'sites') app.renderSitesTable();
         else if (table === 'ranges') app.renderRangesTable();
         else if (table === 'managedNetworks') app.renderManagedNetworksTable();
+        else if (table === 'managedNetworkReservations') app.renderManagedNetworkReservationsTable();
         else if (table === 'egressNATs') app.renderEgressNATsTable();
         else if (table === 'ipv6Assignments') app.renderIPv6AssignmentsTable();
         else if (table === 'devices') app.renderDevicesTable();

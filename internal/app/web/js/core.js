@@ -129,7 +129,7 @@
       noRangeStats: $('noRangeStats'),
       egressNATStatsBody: $('egressNATStatsBody'),
       noEgressNATStats: $('noEgressNATStats'),
-      refreshCurrentConnsBtns: Array.from(document.querySelectorAll('.refresh-current-conns-btn')),
+      refreshCurrentConnsBtn: $('refreshCurrentConnsBtn'),
 
       masterVersion: $('masterVersion')
     },
@@ -465,6 +465,8 @@
       th.classList.toggle('sort-asc', sorted && !!st.sortAsc);
       th.classList.toggle('sort-desc', sorted && !st.sortAsc);
       th.classList.toggle('tag-filtered', th.dataset.sort === 'tag' && !!st.filterTag);
+      th.tabIndex = 0;
+      th.setAttribute('aria-sort', !sorted ? 'none' : st.sortAsc ? 'ascending' : 'descending');
     });
   };
 

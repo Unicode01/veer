@@ -201,14 +201,14 @@
     const cell = app.createNode('td', { className: 'device-cell' });
     cell.appendChild(name
       ? app.createNode('span', { className: 'device-name', text: name, title: name })
-      : app.createNode('span', { className: 'device-name cell-empty', text: app.t('common.dash') }));
+      : app.createNode('span', { className: 'device-name cell-empty', text: app.t('devices.unnamed') }));
     cell.appendChild(app.createNode('span', { className: 'device-sub mono', text: device.mac }));
     return cell;
   }
 
   function addressCell(device) {
     const addresses = (device.addresses || []).filter(Boolean);
-    if (!addresses.length) return app.createCell(dash());
+    if (!addresses.length) return app.createCell(dash(), 'device-addresses');
     const cell = app.createNode('td', { className: 'mono device-addresses', title: addresses.join('\n') });
     cell.appendChild(app.createNode('span', { text: addresses[0] }));
     if (addresses.length > 1) cell.appendChild(app.createNode('span', { className: 'device-more', text: '+' + (addresses.length - 1) }));
@@ -217,14 +217,16 @@
 
   function interfaceCell(device) {
     const parts = [device.interface, device.port].filter(Boolean);
-    return app.createCell(parts.length ? app.createNode('span', { className: 'mono', text: parts.join(' · ') }) : dash());
+    return app.createCell(parts.length ? app.createNode('span', { className: 'mono', text: parts.join(' · '), title: parts.join(' · ') }) : dash(), 'device-interface');
   }
 
   function totalCell(device) {
-    if (!counted(device)) return app.createCell(dash());
+    if (!counted(device)) return app.createCell(dash(), 'device-total');
     const cell = app.createNode('td', { className: 'mono device-total' });
-    cell.appendChild(app.createNode('span', { text: '↑ ' + app.formatBytes(Number(device.upload_bytes) || 0) }));
-    cell.appendChild(app.createNode('span', { text: '↓ ' + app.formatBytes(Number(device.download_bytes) || 0) }));
+    // Equally wide figures in a monospace cell keep the two arrows under each other.
+    const totals = [device.upload_bytes, device.download_bytes].map((bytes) => app.formatBytes(Number(bytes) || 0));
+    const width = Math.max(...totals.map((total) => total.length));
+    totals.forEach((total, i) => cell.appendChild(app.createNode('span', { text: (i ? '↓ ' : '↑ ') + total.padStart(width, '\u00a0') })));
     return cell;
   }
 
@@ -263,13 +265,13 @@
     const policy = app.state.devices.enabled ? app.devicePolicyState(device) : null;
     if (policy && policy.kind === 'blocked') wrap.appendChild(app.createBadgeNode('badge-error', app.t('devices.policy.blocked')));
     else if (policy) wrap.appendChild(app.createBadgeNode('badge-warning', app.t('devices.policy.limited', { limits: policy.limits })));
-    return app.createCell(wrap);
+    return app.createCell(wrap, 'device-state');
   }
 
   function actionsCell(device) {
     const st = app.state.devices;
     const actions = app.deviceActions(device, { enabled: !!st.enabled, networks: st.reservationNetworks });
-    if (!actions.length) return app.createCell(dash(), 'cell-actions');
+    if (!actions.length) return app.createCell('', 'cell-actions');
     const pending = app.isRowPending('device', device.mac);
     const readOnly = app.state.readOnly === true;
     const dropdown = app.createActionDropdown(actions.map((action) => ({
@@ -383,6 +385,7 @@
     const page = app.paginateList(st, filtered).items;
 
     app.updateSortIndicators('devicesTable', st);
+    el.devicesBody.closest('table').classList.toggle('is-uncounted', st.enabled === false);
     app.renderFilterMeta('devices', filtered.length, (st.data || []).length);
     app.renderPagination('devices', filtered.length);
 

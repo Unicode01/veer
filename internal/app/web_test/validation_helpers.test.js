@@ -1540,7 +1540,7 @@ test('formatEgressNATChildScope shows selected-interface label for single-target
   assert.equal(app.formatEgressNATChildScope('', 'vmbr1'), 'All Eligible Child Interfaces');
 });
 
-test('formatEgressNATStatsChildScope shows ALL for wildcard parent takeover', () => {
+test('formatEgressNATStatsChildScope shows ALL for a wildcard parent and nothing for a single-target one', () => {
   const { app } = createHarness();
   app.interfaces = [
     { name: 'vmbr1', kind: 'bridge' },
@@ -1552,8 +1552,8 @@ test('formatEgressNATStatsChildScope shows ALL for wildcard parent takeover', ()
   assert.equal(app.formatEgressNATTableChildScope('', 'tap100i0'), 'Selected Interface');
   assert.equal(app.formatEgressNATTableChildScope('', 'enp1s0'), 'Selected Interface');
   assert.equal(app.formatEgressNATStatsChildScope('', 'vmbr1'), 'ALL');
-  assert.equal(app.formatEgressNATStatsChildScope('', 'tap100i0'), 'Selected Interface');
-  assert.equal(app.formatEgressNATStatsChildScope('', 'enp1s0'), 'Selected Interface');
+  assert.equal(app.formatEgressNATStatsChildScope('', 'tap100i0'), '');
+  assert.equal(app.formatEgressNATStatsChildScope('', 'enp1s0'), '');
 });
 
 test('populateEgressNATInterfaceSelectors filters standalone physical target from outbound list', () => {

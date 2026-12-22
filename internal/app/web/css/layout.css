@@ -322,44 +322,11 @@ section h2 {
     border-bottom: 1px solid var(--border);
 }
 
-.section-heading-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 14px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--border);
-}
-
-.section-heading-row > div {
-    min-width: 0;
-}
-
-.section-heading-row > .section-heading-actions {
-    display: flex;
-    flex: 0 0 auto;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-}
-
-.section-heading-row h2 {
-    margin: 0;
-    padding: 0;
-    border: 0;
-}
-
 .section-desc {
     margin: -8px 0 16px;
     color: var(--text-muted);
     font-size: var(--fs-md);
     line-height: 1.6;
-}
-
-.section-heading-row .section-desc {
-    margin: 6px 0 0;
-    max-width: 72ch;
 }
 
 .section-kicker {
@@ -593,20 +560,6 @@ section h2 {
 
     .overview-grid {
         grid-template-columns: 1fr;
-    }
-
-    .section-heading-row {
-        align-items: stretch;
-        flex-direction: column;
-    }
-
-    .section-heading-row .mini-btn {
-        width: 100%;
-    }
-
-    .section-heading-row > .section-heading-actions {
-        width: 100%;
-        justify-content: flex-start;
     }
 
     .confirm-actions {
