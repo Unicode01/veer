@@ -403,6 +403,17 @@ const redrawLikeAPoll = (page) => page.evaluate(async () => {
   await app.loadPlugins();
 });
 
+// A plugin page is a frame in a process of its own: right after a long scroll the
+// browser may still send the mouse to where things were, and a click that comes
+// at once goes to another place. The button is pressed once the mouse is on it.
+async function clickFar(target) {
+  await expect(async () => {
+    await target.hover();
+    expect(await target.evaluate((el) => el.matches(':hover'))).toBe(true);
+  }).toPass();
+  await target.click();
+}
+
 module.exports = {
   localeOf,
   openPlugin,
@@ -425,4 +436,5 @@ module.exports = {
   staleLocaleStrings,
   navigatePage,
   bundledPluginEntry,
+  clickFar,
 };

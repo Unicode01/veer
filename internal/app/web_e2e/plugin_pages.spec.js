@@ -13,7 +13,8 @@ const {
   expectNoPageOverflow,
   bundledPluginEntry,
   countPluginFrameRequests,
-  pacePluginFrameRequests
+  pacePluginFrameRequests,
+  clickFar
 } = require('./fixtures.cjs');
 
 const key32 = (n) => Buffer.alloc(32, n).toString('base64');
@@ -98,17 +99,6 @@ async function expectCleanLayout(page, frame, label) {
   await page.evaluate(() => document.fonts.ready);
   expect.soft(await layoutIssues(frame), label).toEqual([]);
   expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), label + ': dashboard scrolls sideways').toBeLessThanOrEqual(1);
-}
-
-// A plugin page is a frame in a process of its own: right after a long scroll the
-// browser may still send the mouse to where things were, and a click that comes
-// at once goes to another place. The button is pressed once the mouse is on it.
-async function clickFar(target) {
-  await expect(async () => {
-    await target.hover();
-    expect(await target.evaluate((el) => el.matches(':hover'))).toBe(true);
-  }).toPass();
-  await target.click();
 }
 
 // Long descriptions live behind a "?" whose text shows on hover, focus or tap.

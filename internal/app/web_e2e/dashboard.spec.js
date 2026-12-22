@@ -19,7 +19,8 @@ const {
   pacePluginFrameRequests,
   staleLocaleStrings,
   navigatePage,
-  bundledPluginEntry
+  bundledPluginEntry,
+  clickFar
 } = require('./fixtures.cjs');
 
 // A block's buttons sit right under its own fields and start at the same left edge.
@@ -608,8 +609,8 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   expect(saved).toEqual({key:'hk', name:'core_mihomo_hk', format:'links', driver:'mihomo', value:'', selected:0, via:[], options:saved.options, overlay,
     inbounds:[{type:'socks', listen:'192.168.1.1', port:1080, tag:'socks-in-1', users:[{name:'alice'}], udp:true},
       {type:'vless', listen:'', port:8443, users:[{name:'user1', uuid}], tls:{mode:'reality', server_name:'www.example.com', handshake:'', short_ids:[], private_key:realityKey}}]});
-  await expect.poll(() => records.hk.data.controller).toBe(true);
-  expect(records.hk.data.kernel_tcp).toBe(true);
+  await expect.poll(() => records.hk.data.kernel_tcp).toBe(true);
+  expect(records.hk.data.controller).toBe(true);
   // The saved form comes back redacted: the new credentials are kept too.
   await expect(vless.getByLabel('UUID', {exact:true})).toHaveValue('');
   await expect(vless.getByLabel('UUID', {exact:true})).toHaveAttribute('placeholder', '已保存，留空保持');
@@ -1563,7 +1564,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await frame.locator('.vpn-inbound').getByLabel('Protocol', {exact:true}).selectOption('trojan');
   await expect(frame.locator('.vpn-inbound')).toContainText('Server name (SNI)');
   expect(await chinese()).toEqual([]);
-  await frame.getByRole('tab', {name:'Steering', exact:true}).click();
+  await clickFar(frame.getByRole('tab', {name:'Steering', exact:true}));
   await expect(frame.locator('.vpn-flow').first()).toContainText('These interfaces do not exist: lan9');
   await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 packets');
   expect(await chinese()).toEqual([]);
@@ -2618,7 +2619,7 @@ test('QoS page shows the shapers and live counters and saves the lines', async (
   expect(writes[0]).toEqual({ method: 'PUT', path: 'qos/resources/settings/default', body: { data: { enabled: true, lines: [
     { wan: 'wan', interface: null, upload_kbps: 19000, download_kbps: 95000, link: 'auto', overhead: null, mpu: null, link_layer: null, ack_filter: 'auto' },
     { wan: 'wan2', interface: null, upload_kbps: 5000, download_kbps: 50000, link: 'vdsl2', overhead: 26, mpu: null, link_layer: null, ack_filter: 'on' }
-  ], lan_shares: { lan: 70 } }, enabled: true } });
+  ], lan_shares: { lan: 70 }, pace_limits: false }, enabled: true } });
   // An interface line for a deployment without WAN Core.
   await pacePluginFrameRequests(page);
   await form.getByRole('button', { name: text('添加接口线路', 'Add Interface Line') }).click();
