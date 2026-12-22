@@ -328,6 +328,65 @@ test('every sub-tab fits the screen and reads well, its folds opened', async ({ 
   expect(browserErrors.get(page)).toEqual([]);
 });
 
+// Where things sit on the page, in whole pixels.
+const place = (page, selector) => page.locator(selector).first().evaluate((el) => {
+  const box = el.getBoundingClientRect();
+  return { left: Math.round(box.left), top: Math.round(box.top + window.scrollY), right: Math.round(box.right), bottom: Math.round(box.bottom + window.scrollY), width: Math.round(box.width) };
+});
+
+test('cards and folded settings leave no empty columns', async ({ page }, testInfo) => {
+  await openSettings(page, testInfo);
+  const phone = page.viewportSize().width < 860;
+  const panel = await place(page, '#settingsPanel-general');
+  const card = (id) => place(page, '.settings-card[aria-labelledby="settingsGroup-' + id + '"]');
+  const [address, signIn, tags, browser] = [await card('panel'), await card('signIn'), await card('tags'), await card('browser')];
+  // The name is on top of the settings, which take the width of the card.
+  const head = await place(page, '#settingsPanel-general .settings-card-head');
+  const row = await place(page, '#settingsPanel-general .settings-option');
+  expect(row.top).toBeGreaterThanOrEqual(head.bottom);
+  expect(address.width - row.width).toBeLessThan(50);
+  if (phone) {
+    for (const item of [address, signIn, tags, browser]) expect(item.width).toBe(panel.width);
+    expect(signIn.top).toBeGreaterThan(address.bottom);
+  } else {
+    // Panel address beside Sign-in, Host tags beside This browser.
+    expect([signIn.top, signIn.bottom, signIn.right]).toEqual([address.top, address.bottom, panel.right]);
+    expect([browser.top, browser.bottom, browser.left]).toEqual([tags.top, tags.bottom, signIn.left]);
+    expect(signIn.left - address.right).toBeLessThan(24);
+  }
+
+  // Folded settings: the name and its number in one line, three to a row on
+  // a desktop.
+  await showSection(page, 'plugins');
+  await page.locator('#settingsFold-limits summary').click();
+  const ids = ['objects-per-plugin', 'capabilities-per-plugin', 'programs-per-plugin', 'maps-per-plugin'].map((name) => '#cfg-plugins-resource-limits-' + name);
+  const labels = await Promise.all(ids.map((id) => place(page, id + '-label')));
+  const inputs = await Promise.all(ids.map((id) => place(page, id)));
+  labels.forEach((label, index) => {
+    expect(label.right).toBeLessThanOrEqual(inputs[index].left);
+    expect(label.top).toBeGreaterThanOrEqual(inputs[index].top);
+    expect(label.bottom).toBeLessThanOrEqual(inputs[index].bottom);
+  });
+  expect(inputs.map((input) => input.top === inputs[0].top)).toEqual([true, !phone, !phone, false]);
+
+  // Nothing is cut off where two columns are at their narrowest, in the
+  // longer language.
+  if (!phone) {
+    await page.evaluate(() => window.VeerApp.setLocale('en-US'));
+    for (const width of [1100, 1200, 860]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const name of ['general', 'dataplane', 'plugins', 'certificate', 'backup', 'system']) {
+        await showSection(page, name);
+        await expectNoPageOverflow(page);
+        const cut = await page.locator('#settingsPanel-' + name).evaluate((panel) => Array.from(panel.querySelectorAll('.settings-option, .settings-line, .settings-fact, .settings-command, .settings-card-head'))
+          .filter((item) => item.scrollWidth > item.clientWidth + 1).map((item) => item.textContent.slice(0, 40)));
+        expect(cut, name + ' at ' + width).toEqual([]);
+      }
+    }
+  }
+  expect(browserErrors.get(page)).toEqual([]);
+});
+
 test('a backup is exported with and without its keys', async ({ page }, testInfo) => {
   const server = await openSettings(page, testInfo, {}, 'backup');
   let download = page.waitForEvent('download');

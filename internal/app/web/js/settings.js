@@ -196,15 +196,24 @@
 
   function block(children) { return h('div', 'settings-block', children); }
 
+  // The name of a part of a card, what it is about beside it.
+  function subhead(title, hint) {
+    return h('div', 'settings-subhead', [h('h3', {}, title), hint ? h('p', {}, hint) : null]);
+  }
+
+  // Two blocks side by side on a desktop, one under the other elsewhere.
+  function columns(left, right) { return h('div', 'settings-columns', [left, right]); }
+
   function note(tone, children, action) {
     return h('div', { className: 'settings-note is-' + tone }, [h('div', 'settings-note-text', children), action || null]);
   }
 
   function state(tone, text) { return h('span', 'popover-state is-' + tone, text); }
 
-  // Label and value rows; a long value takes a line of its own on a phone.
-  function facts(rows) {
-    return h('dl', 'settings-facts', rows.filter(Boolean).map(([label, value, long]) =>
+  // Label and value rows, two to a line on a desktop when `paired`; a long
+  // value takes a line of its own on a phone.
+  function facts(rows, paired) {
+    return h('dl', 'settings-facts' + (paired ? ' is-paired' : ''), rows.filter(Boolean).map(([label, value, long]) =>
       h('div', 'settings-fact' + (long ? ' is-long' : ''), [h('dt', {}, label), h('dd', {}, value)])));
   }
 
@@ -493,15 +502,17 @@
     return h('div', { className: 'settings-candidate', attrs: { id: 'settingsCandidate', role: 'group', tabindex: '-1', 'aria-label': t('candidate.label') } }, [
       h('div', 'settings-candidate-head', [h('strong', 'mono', candidate.file_name || t('candidate.label')), h('p', {}, origin)]),
       (candidate.warnings || []).length ? h('div', 'settings-notes', candidate.warnings.map(candidateWarning)) : null,
-      h('table', 'settings-compare', [
-        h('thead', {}, h('tr', {}, [h('th', { attrs: { scope: 'col' } }, t('candidate.contents')), h('th', { attrs: { scope: 'col' } }, t('candidate.now')), h('th', { attrs: { scope: 'col' } }, t('candidate.after'))])),
-        h('tbody', {}, body.length ? body : h('tr', {}, h('td', { attrs: { colspan: '3' } }, t('candidate.empty'))))
+      h('div', 'settings-candidate-parts', [
+        h('table', 'settings-compare', [
+          h('thead', {}, h('tr', {}, [h('th', { attrs: { scope: 'col' } }, t('candidate.contents')), h('th', { attrs: { scope: 'col' } }, t('candidate.now')), h('th', { attrs: { scope: 'col' } }, t('candidate.after'))])),
+          h('tbody', {}, body.length ? body : h('tr', {}, h('td', { attrs: { colspan: '3' } }, t('candidate.empty'))))
+        ]),
+        plugins.length ? h('div', 'settings-plugins', [
+          h('h4', {}, t('candidate.plugins')),
+          same ? h('p', {}, t(differing.length ? 'candidate.pluginsSame' : 'candidate.pluginsAllSame', { count: same })) : null,
+          differing.length ? h('ul', {}, differing.map(pluginRow)) : null
+        ]) : null
       ]),
-      plugins.length ? h('div', 'settings-plugins', [
-        h('h4', {}, t('candidate.plugins')),
-        same ? h('p', {}, t(differing.length ? 'candidate.pluginsSame' : 'candidate.pluginsAllSame', { count: same })) : null,
-        differing.length ? h('ul', {}, differing.map(pluginRow)) : null
-      ]) : null,
       access.available
         ? check('settingsPanelAccess', st.panelAccess, t('access.label'), t(st.panelAccess ? (access.certificate_missing ? 'access.onSelfSigned' : 'access.on') : 'access.off'), (value) => { st.panelAccess = value; render(); }, { changes: true })
         : h('p', 'settings-hint', access.error ? t('access.unusable', { message: access.error }) : t('access.none')),
@@ -530,27 +541,29 @@
     const last = backup.last_restore;
     const saved = backup.saved || [];
     const waiting = backup.pending || backup.restarting;
+    const candidate = !waiting && backup.candidate;
     const restore = [
       line(t('restore.title'), t('restore.hint'), [file, button('settingsChooseBackup', uploadLabel(), () => app.$('settingsBackupFile').click(), { changes: true, disabled: waiting, busy: st.busy === 'upload' })])
     ];
     if (waiting) {
       restore.push(note('warn', t(backup.restarting ? 'pending.restarting' : 'pending.message'),
         backup.restarting ? null : button('settingsDropRestore', t('pending.drop'), dropRestore, { changes: true })));
-    } else if (backup.candidate) {
-      restore.push(candidateBox(backup.candidate));
     }
-    if (last && !backup.candidate && !waiting) {
+    if (last && !candidate && !waiting) {
       const applied = last.outcome === 'applied';
       restore.push(h('p', 'settings-hint', [state(applied ? 'ok' : 'bad', t('last.' + last.outcome)), ' ' + when(last.finished_at) + (last.error ? ' · ' + last.error : '')]));
     }
     return [
-      block([
-        line(t('export.title'), t('export.hint'), button('settingsExportBackup', t(st.busy === 'export' ? 'export.working' : 'export.action'), exportBackup, { primary: true, busy: st.busy === 'export' })),
-        check('settingsIncludeSecrets', st.includeSecrets, t('secrets.label'), t(st.includeSecrets ? 'secrets.included' : 'secrets.off'), (value) => { st.includeSecrets = value; render(); }),
-        st.includeSecrets ? note('warn', t('secrets.on')) : null
-      ]),
-      block(restore),
-      saved.length ? block([line(t('saved.title'), t('saved.hint', { directory: backup.directory })), h('ul', 'settings-list', saved.map(savedRow))]) : null
+      columns(
+        block([
+          line(t('export.title'), t('export.hint'), button('settingsExportBackup', t(st.busy === 'export' ? 'export.working' : 'export.action'), exportBackup, { primary: true, busy: st.busy === 'export' })),
+          check('settingsIncludeSecrets', st.includeSecrets, t('secrets.label'), t(st.includeSecrets ? 'secrets.included' : 'secrets.off'), (value) => { st.includeSecrets = value; render(); }),
+          st.includeSecrets ? note('warn', t('secrets.on')) : null
+        ]),
+        block(restore)
+      ),
+      candidate ? block([candidateBox(candidate)]) : null,
+      saved.length ? block([subhead(t('saved.title'), t('saved.hint', { directory: backup.directory })), h('ul', 'settings-list', saved.map(savedRow))]) : null
     ];
   }
 
@@ -688,19 +701,22 @@
     const certificate = status.certificate;
     const uploaded = status.origin !== 'generated';
     return [
-      block([
-        line(state('ok', t('certificate.on')), t('origin.' + status.origin, { path: status.path }),
-          button('settingsDownloadCertificate', t('certificate.download'), () => saveFile('/api/settings/certificate/download', 'veer-panel.crt'), { disabled: !certificate })),
-        st.certificateChanged ? note('info', t('certificate.reload'), button('settingsReload', t('certificate.reloadAction'), () => window.location.reload())) : null,
-        certificate ? certificateNotes(certificate) : null,
-        certificate ? certificateFacts(certificate) : null
-      ]),
-      block([
-        line(t('replace.title'), t('replace.hint'), button('settingsUploadCertificate', t('replace.action'), openUpload, { changes: true })),
-        uploaded
-          ? line(t('selfSigned.title'), t('selfSigned.hint'), button('settingsSelfSigned', t('selfSigned.action'), () => useSelfSigned(false), { changes: true }))
-          : line(t('renew.title'), t('renew.hint'), button('settingsRenewCertificate', t('renew.action'), () => useSelfSigned(true), { changes: true }))
-      ])
+      columns(
+        block([
+          line(state('ok', t('certificate.on')), t('origin.' + status.origin, { path: status.path })),
+          st.certificateChanged ? note('info', t('certificate.reload'), button('settingsReload', t('certificate.reloadAction'), () => window.location.reload())) : null,
+          certificate ? certificateNotes(certificate) : null,
+          certificate ? certificateFacts(certificate) : null
+        ]),
+        block([
+          line(t('download.title'), t('download.hint'),
+            button('settingsDownloadCertificate', t('certificate.download'), () => saveFile('/api/settings/certificate/download', 'veer-panel.crt'), { disabled: !certificate })),
+          line(t('replace.title'), t('replace.hint'), button('settingsUploadCertificate', t('replace.action'), openUpload, { changes: true })),
+          uploaded
+            ? line(t('selfSigned.title'), t('selfSigned.hint'), button('settingsSelfSigned', t('selfSigned.action'), () => useSelfSigned(false), { changes: true }))
+            : line(t('renew.title'), t('renew.hint'), button('settingsRenewCertificate', t('renew.action'), () => useSelfSigned(true), { changes: true }))
+        ])
+      )
     ];
   }
 
@@ -725,6 +741,7 @@
     return swap;
   }
 
+  // What a command does, and it: in a second column on a desktop.
   function commandItem(title, hint, command) {
     return h('div', 'settings-command', [h('div', 'settings-text', [h('h4', {}, title), hint ? h('p', {}, hint) : null]), codeLine(command, t('copy.command'))]);
   }
@@ -743,19 +760,18 @@
           [t('version.platform'), [mono(system.platform), h('span', 'settings-aside', [system.edition || t('version.full'), system.kernel_release ? t('version.kernel', { release: system.kernel_release }) : ''].filter(Boolean).join(' · '))]],
           [t('version.helper'), [helper.value, helper.hint ? h('span', 'settings-aside', helper.hint) : null]],
           [t('version.rollback'), rollback.present ? [state('ok', t('rollback.present')), h('span', 'settings-aside', app.formatBytes(rollback.bytes) + ' · ' + when(rollback.saved_at))] : state('unknown', t('rollback.absent'))],
-          [t('version.started'), when(system.started_at)]
-        ])
+          [t('version.started'), [when(system.started_at), st.config ? restartControl() : null]]
+        ], true)
       ]),
       block([
-        line(t('commands.title'), t('commands.hint')),
+        subhead(t('commands.title'), t('commands.hint')),
         h('div', 'settings-commands', [
           helper.command ? commandItem(t('commands.helper'), '', helper.command) : null,
           commandItem(t('commands.backup'), t('commands.backupHint'), 'veer backup create'),
           commandItem(t('commands.upgrade'), t('commands.upgradeHint'), BOOTSTRAP),
           rollback.present ? commandItem(t('commands.rollback'), t('commands.rollbackHint'), rollbackCommand(system)) : null
         ])
-      ]),
-      st.config ? block([restartLine()]) : null
+      ])
     ];
   }
 
@@ -778,20 +794,28 @@
 
   function renderPreferences() {
     const chosen = app.getStartPage();
-    const select = h('select', { className: 'settings-select', attrs: { id: 'settingsStartPage', 'aria-label': t('start.title') } }, startPageOptions(chosen));
+    const select = h('select', { className: 'settings-select', attrs: { id: 'settingsStartPage', 'aria-describedby': 'settingsStartPage-hint' } }, startPageOptions(chosen));
     select.value = chosen;
     select.onchange = (event) => {
       app.setStartPage(event.currentTarget.value);
       app.notify('success', t('start.saved'));
     };
-    return [block([line(t('start.title'), t('start.hint'), select)])];
+    return h('div', 'settings-options', h('div', 'settings-option', [
+      h('div', 'settings-text', [
+        h('div', 'settings-label', h('label', { attrs: { for: select.id } }, t('start.title'))),
+        h('p', { attrs: { id: select.id + '-hint' } }, t('start.hint'))
+      ]),
+      h('div', 'settings-control', select)
+    ]));
   }
 
   // ---- config.json ----
 
   // The settings of config.json each sub-tab draws: a few everyday ones in
   // view, the rest folded away (Advanced, Experimental, plugin limits) and
-  // closed until someone opens them.
+  // closed until someone opens them. On a desktop the cards sit two to a row,
+  // one alone (`wide`) takes the row and its settings pair up, and folded
+  // settings sit three to a row, those with long hints (`halves`) two.
   const SECTIONS = ['general', 'dataplane', 'plugins', 'certificate', 'backup', 'system'];
   const GROUPS = {
     general: [
@@ -799,16 +823,18 @@
       { id: 'signIn', keys: ['web_auth_realms', 'web_session_idle_minutes', 'web_session_max_hours'] },
       { id: 'tags', keys: ['tags'] },
       { id: 'browser', browser: true },
-      { id: 'accessMore', fold: 'advanced', keys: ['web_root_login', 'web_admin_groups', 'web_trusted_proxies'] }
+      { id: 'accessMore', fold: 'advanced', grid: true, keys: ['web_root_login', 'web_admin_groups', 'web_trusted_proxies'] }
     ],
     dataplane: [
-      { id: 'engine', keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'tcp_latency', 'kernel_ipv6_maps'] },
-      { id: 'kernelMore', fold: 'advanced', grid: true, keys: ['kernel_engine_order', 'xdp_generic', 'kernel_rules_map_limit', 'kernel_flows_map_limit', 'kernel_nat_ports_map_limit', 'kernel_maps_preallocate', 'kernel_receive_steering', 'kernel_tcp_established_idle_timeout_seconds', 'kernel_nat_port_min', 'kernel_nat_port_max', 'max_workers', 'drain_timeout_hours'] },
+      { id: 'engine', wide: true, keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'tcp_latency', 'kernel_ipv6_maps'] },
+      { id: 'kernelMore', fold: 'advanced', grid: true, halves: ['kernel_engine_order', 'xdp_generic', 'kernel_maps_preallocate', 'kernel_receive_steering'],
+        keys: ['kernel_engine_order', 'xdp_generic', 'kernel_maps_preallocate', 'kernel_receive_steering', 'kernel_rules_map_limit', 'kernel_flows_map_limit', 'kernel_nat_ports_map_limit',
+          'kernel_nat_port_min', 'kernel_nat_port_max', 'kernel_tcp_established_idle_timeout_seconds', 'max_workers', 'drain_timeout_hours'] },
       { id: 'experimental', fold: 'experimental', grid: true, prefix: 'experimental_features.' }
     ],
     plugins: [
       // Installing plugins and its policies stay on the host (veer plugin).
-      { id: 'pluginsMain', keys: ['plugins_enabled', 'plugins_dataplane_enabled'] },
+      { id: 'pluginsMain', wide: true, keys: ['plugins_enabled', 'plugins_dataplane_enabled'] },
       { id: 'limits', fold: 'limits', grid: true, prefix: 'plugins_resource_limits.', parts: {
         counts: ['objects_per_plugin', 'capabilities_per_plugin', 'programs_per_plugin', 'maps_per_plugin', 'hooks_per_plugin', 'resources_per_plugin', 'actions_per_plugin', 'services_per_plugin', 'virtual_interfaces_per_plugin'],
         instructions: ['instructions_per_program', 'instructions_per_plugin'],
@@ -900,7 +926,7 @@
       changeField(field, whole ? number : text, fits ? '' : rangeText(field));
     };
     const unit = unitOf(field.key);
-    return h('span', 'settings-number', [input, unit ? h('span', 'settings-unit', t('unit.' + unit)) : null]);
+    return h('span', 'settings-number', [input, unit ? h('label', { className: 'settings-unit', attrs: { for: id } }, t('unit.' + unit)) : null]);
   }
 
   function selectControl(id, described, options, value, off, onChange) {
@@ -981,8 +1007,9 @@
     }
   }
 
-  // One setting: its name, marks and hint, and the control.
-  function fieldRow(field, compact) {
+  // One setting: its name, marks and hint, and the control. A switch or a
+  // number stays beside the name on a phone too.
+  function fieldRow(field, compact, half) {
     const id = controlId(field);
     const hint = optional('cfg.' + field.key + '.hint');
     const error = st.fieldErrors[field.key];
@@ -994,7 +1021,7 @@
     const name = field.type === 'subset' && field.key !== 'kernel_engine_order'
       ? h('span', { className: 'settings-label-text', attrs: { id: id + '-label' } }, label(field))
       : h('label', { attrs: { for: id, id: id + '-label' } }, label(field));
-    const row = h('div', 'settings-option' + (compact ? ' is-compact' : '') + (field.type === 'bool' ? ' is-switch' : '') + (error ? ' has-error' : ''), [
+    const row = h('div', 'settings-option' + (compact ? ' is-compact' : '') + (half ? ' is-half' : '') + (field.type === 'bool' || field.type === 'int' ? ' is-inline' : '') + (error ? ' has-error' : ''), [
       h('div', 'settings-text', [
         h('div', 'settings-label', [name].concat(marks)),
         hint ? h('p', { attrs: { id: id + '-hint' } }, hint) : null,
@@ -1016,12 +1043,12 @@
     render();
   }
 
-  // A group in view: a card with its name on the left.
-  function groupCard(group, children) {
+  // A group in view: a card with its name on top.
+  function groupCard(group, children, rows) {
     const hint = optional('group.' + group.id + '.hint');
-    const card = h('section', { className: 'settings-card', attrs: { 'aria-labelledby': 'settingsGroup-' + group.id } }, [
+    const card = h('section', { className: 'settings-card' + (group.wide ? ' is-wide' : ''), attrs: { 'aria-labelledby': 'settingsGroup-' + group.id } }, [
       h('div', 'settings-card-head', [h('h2', { attrs: { id: 'settingsGroup-' + group.id } }, t('group.' + group.id)), hint ? h('p', 'section-desc', hint) : null]),
-      h('div', 'settings-card-body', children)
+      h('div', 'settings-card-body' + (rows ? ' is-rows' : ''), children)
     ]);
     card.patchKey = group.id;
     return card;
@@ -1043,7 +1070,7 @@
   }
 
   function groupBlock(group) {
-    if (group.browser) return groupCard(group, renderPreferences());
+    if (group.browser) return groupCard(group, renderPreferences(), true);
     const fields = groupFields(group);
     if (!fields.length) return null;
     let body;
@@ -1055,9 +1082,11 @@
         return item;
       }));
     } else {
-      body = h('div', group.grid ? 'settings-grid' : 'settings-options', fields.map((field) => fieldRow(field, !!group.grid)));
+      const halves = group.halves || [];
+      const layout = group.grid ? 'settings-grid' + (halves.length ? ' has-halves' : '') : 'settings-options' + (group.wide ? ' is-paired' : '');
+      body = h('div', layout, fields.map((field) => fieldRow(field, !!group.grid, halves.includes(field.key))));
     }
-    return group.fold ? foldCard(group, fields, body) : groupCard(group, [body]);
+    return group.fold ? foldCard(group, fields, body) : groupCard(group, body, true);
   }
 
   function renderConfigSection(section) {
@@ -1065,8 +1094,7 @@
       const waiting = st.errors.config
         ? [line(t('loadFailed'), st.errors.config, button('settingsRetry-config', app.t('common.retry'), () => load('config')))]
         : [h('p', 'settings-hint', app.t('common.loading'))];
-      return GROUPS[section].filter((group) => group.browser).map((group) => groupBlock(group))
-        .concat([groupCard({ id: section === 'general' ? 'panel' : (section === 'dataplane' ? 'engine' : 'pluginsMain') }, waiting)]);
+      return [groupCard(GROUPS[section][0], waiting)].concat(GROUPS[section].filter((group) => group.browser).map((group) => groupBlock(group)));
     }
     const folds = [];
     const cards = [];
@@ -1247,14 +1275,15 @@
     }
   }
 
-  function restartLine() {
+  // Beside how long Veer runs: the button that restarts it, and what that does.
+  function restartControl() {
     const info = restartInfo();
-    if (!st.config) return null;
-    if (!info.available) return line(t('restart.title'), t('restart.unavailable'));
-    return line(t('restart.title'), t(info.hot ? 'restart.hintHot' : 'restart.hint'),
-      button('settingsRestart', t('restart.now'), restartVeer, { changes: true, disabled: info.requested, busy: st.busy === 'restart' }));
+    if (!info.available) return h('span', 'settings-restart', h('span', 'settings-aside', t('restart.unavailable')));
+    return h('span', 'settings-restart', [
+      button('settingsRestart', t('restart.title'), restartVeer, { changes: true, disabled: info.requested, busy: st.busy === 'restart' }),
+      h('span', 'settings-aside', t(info.hot ? 'restart.hintHot' : 'restart.hint'))
+    ]);
   }
-
 
   // ---- the page ----
 

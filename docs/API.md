@@ -258,7 +258,7 @@ veer network repair                              # network status / reload / per
 veer plugin list                                 # show, enable, disable, logs
 veer plugin action wan_core refresh --data '{}'
 veer plugin records wan_core profiles            # record-set, record-delete
-veer plugin install vpn_core-0.23.0.veerpkg      # shows the package and asks; --yes skips the question
+veer plugin install vpn_core-0.23.1.veerpkg      # shows the package and asks; --yes skips the question
 veer plugin updates                              # update ID, history ID, rollback ID HISTORY_ID, uninstall ID
 veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
 veer show workers                                # interfaces, runtime, kernel-memory, egress-targets, devices, latency, stats rules ...
