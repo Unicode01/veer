@@ -14,8 +14,11 @@ use veer_gocompat::fmt::quote;
 use crate::api_local::local_api_socket_path;
 use crate::api_read_only::{read_only_changed_by, read_read_only_file, record_active, unix_time_text, write_read_only_file, ReadOnlyRecord, ReadOnlyStatus, READ_ONLY_FILE_NAME, READ_ONLY_HEADER};
 
+/// Where the drop watch is (crate::drop_watch).
+const DROPS_PATH: &str = "/api/diagnostics/drops";
+
 /// The first words this module handles.
-pub const API_CLI_COMMANDS: &[&str] = &["readonly", "api", "rule", "site", "range", "egress-nat", "network", "reservation", "ipv6", "flows", "show"];
+pub const API_CLI_COMMANDS: &[&str] = &["readonly", "api", "rule", "site", "range", "egress-nat", "network", "reservation", "ipv6", "flows", "show", "drops"];
 
 /// The longest pause `veer readonly off --for` takes.
 pub const READ_ONLY_MAX_PAUSE_SECS: i64 = 7 * 24 * 3600;
@@ -25,6 +28,7 @@ pub const READ_ONLY_MAX_PAUSE_SECS: i64 = 7 * 24 * 3600;
 const VALUE_FLAGS: &[&str] = &[
     "install-dir",
     "socket",
+    "seconds",
     "data",
     "file",
     "set",
@@ -873,6 +877,72 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
     print_json(out, &client.json("GET", &path, None)?)
 }
 
+/// Watches packet drops and prints them once the watch is over.
+fn run_drops(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> {
+    args.only(&["seconds"])?;
+    args.no_more_args(0)?;
+    let mut body = Map::new();
+    if let Some(seconds) = args.value("seconds") {
+        let seconds = seconds.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| anyhow!("--seconds wants a number above 0"))?;
+        body.insert("seconds".into(), seconds.into());
+    }
+    let mut view = client.json("POST", DROPS_PATH, Some(&Value::Object(body)))?;
+    while text(&view, "state") == "running" {
+        let number = |field: &str| view.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+        let left = (number("seconds") - number("elapsed_seconds")).clamp(0.1, 60.0);
+        std::thread::sleep(std::time::Duration::from_secs_f64(left));
+        view = client.json("GET", DROPS_PATH, None)?;
+    }
+    if args.switch("json") {
+        return print_json(out, &view);
+    }
+    if let Some(err) = view.get("error").and_then(Value::as_str) {
+        bail!("{err}");
+    }
+    let entries = view.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+    if entries.is_empty() {
+        writeln!(out, "no packets dropped in {} s", text(&view, "elapsed_seconds"))?;
+    } else {
+        let rows: Vec<Vec<String>> = entries.iter().map(drop_row).collect();
+        print_table(out, &["PACKETS", "REASON", "FUNCTION", "INTERFACE", "PROTOCOL", "FIRST PACKET"], &rows)?;
+    }
+    for card in view.get("cards").and_then(Value::as_array).into_iter().flatten() {
+        writeln!(out, "{}: the card counted {} missed, {} receive errors, {} send errors", text(card, "interface"), text(card, "rx_missed"), text(card, "rx_errors"), text(card, "tx_errors"))?;
+    }
+    for (field, what) in [
+        ("entries_left_out", "more lines not shown"),
+        ("not_recorded", "packets not listed: too many different ones"),
+        ("other_namespaces", "packets dropped in other network namespaces (containers)"),
+    ] {
+        if let Some(count) = view.get(field).and_then(Value::as_u64).filter(|count| *count > 0) {
+            writeln!(out, "{count} {what}")?;
+        }
+    }
+    Ok(())
+}
+
+/// One line of the drops table.
+fn drop_row(entry: &Value) -> Vec<String> {
+    let reason = match (text(entry, "reason"), text(entry, "reason_code")) {
+        (name, code) if name.is_empty() && !code.is_empty() => format!("#{code}"),
+        (name, _) => name,
+    };
+    let interface = match (text(entry, "interface"), entry.get("ifindex").and_then(Value::as_u64)) {
+        (name, Some(index)) if name.is_empty() && index != 0 => format!("#{index}"),
+        (name, _) => name,
+    };
+    let protocol = [text(entry, "protocol"), text(entry, "transport")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+    let first = entry.get("example").cloned().unwrap_or_default();
+    let end = |address: &str, port: &str| match (text(&first, address), text(&first, port)) {
+        (address, port) if port.is_empty() => address,
+        (address, port) if address.contains(':') => format!("[{address}]:{port}"),
+        (address, port) => format!("{address}:{port}"),
+    };
+    let (source, destination) = (end("source", "source_port"), end("destination", "destination_port"));
+    let first = if source.is_empty() { String::new() } else { format!("{source} > {destination}") };
+    vec![text(entry, "packets"), or_dash(reason), or_dash(text(entry, "function")), or_dash(interface), or_dash(protocol), or_dash(first)]
+}
+
 fn run_flows(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> {
     args.only(&["client-ip", "client-mac", "rule-id", "egress-id", "in-interface", "in-ifindex"])?;
     match args.positional.first().map(String::as_str) {
@@ -1178,6 +1248,7 @@ pub fn run_api_command_with(command: &str, args: &CliArgs, transport: &dyn ApiTr
         "api" => run_raw_api(args, &client, stdin, out),
         "show" => run_show(args, &client, out),
         "flows" => run_flows(args, &client, out),
+        "drops" => run_drops(args, &client, out),
         noun => match kind(noun) {
             Some(kind) => run_kind(kind, args, &client, stdin, out),
             None => bail!("unknown command {}", quote(noun)),
@@ -1239,6 +1310,7 @@ pub fn write_api_cli_usage(command: &str, w: &mut dyn Write) {
         "api" => API_USAGE.to_string(),
         "show" => SHOW_USAGE.to_string(),
         "flows" => FLOWS_USAGE.to_string(),
+        "drops" => DROPS_USAGE.to_string(),
         noun => kind_usage(noun),
     };
     let _ = w.write_all(text.as_bytes());
@@ -1294,6 +1366,15 @@ const FLOWS_USAGE: &str = "Usage:
 
 Ends the active flows that match every given selector; their next packet
 is classified again.
+";
+
+const DROPS_USAGE: &str = "Usage:
+  veer drops [--seconds N]
+
+Watches the packets the kernel drops for N seconds (10; 60 at most) and
+lists them by reason, kernel function, interface and protocol, with the
+first packet of each. The same as \"Packet Drops\" on the panel's
+diagnostics page. The kernel gives reasons from Linux 5.17 on.
 ";
 
 fn kind_usage(noun: &str) -> String {

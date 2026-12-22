@@ -47,6 +47,7 @@ With the daemon running (as root, through its local API socket):
   veer plugin list|show|enable|disable|action|logs|records <...>
   veer show <what>         interfaces, workers, runtime, stats, egress targets
   veer flows evict <...>   end matching active flows
+  veer drops [--seconds N] list the packets the kernel drops, and why
   veer api [METHOD] PATH   call any API route
 
 Run "veer <command> help" for command details.

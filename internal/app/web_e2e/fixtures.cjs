@@ -213,6 +213,7 @@ const apiFixtures = new Map([
   ['/api/managed-network-reservations', []],
   ['/api/egress-nats', []],
   ['/api/ipv6-assignments', []],
+  ['/api/diagnostics/drops', { state: 'idle' }],
   ['/api/devices', { enabled: false, capacity: 0, sampled_at_ms: 0, devices: [] }],
   ['/api/plugins', pluginCatalog],
   ['/api/workers', { binary_hash: '0123456789abcdef', workers: [] }]

@@ -350,7 +350,7 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 
 **只读模式：** `veer readonly on` 让面板和经网络的 API 只能读、不能改（写操作返回 `423`，面板左下角显示“只读”），需要修改时 `veer readonly off`，或 `veer readonly off --for 30m` 临时放开、到时自动恢复。主机上的 `veer` 命令不受影响。详见 [API.md](API.zh-CN.md#只读模式)。
 
-**本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.zh-CN.md#本机-api-socket-与命令行)。
+**本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict`、`veer drops` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.zh-CN.md#本机-api-socket-与命令行)。
 
 **限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.zh-CN.md#日志)。
 
@@ -538,6 +538,7 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - map 占用、容量、自适应配置
 - degraded / pressure / retry / self-heal 状态
 - daemon 的 eBPF map 与程序占用的内核内存（`GET /api/kernel/memory`，按需读取）；内核已开启 `kernel.bpf_stats_enabled` 时还有 eBPF 程序的 CPU 占比、每秒次数和平均耗时，Veer 不替用户开启它
+- “丢包诊断”：内核丢掉了哪些包、为什么丢，点开始后观察 10 到 60 秒（[KERNEL.md](KERNEL.zh-CN.md#丢包诊断)）
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
 
@@ -628,6 +629,7 @@ cargo build --release -p veer
 - `internal/app/ebpf/forward-tc-bpf.o`
 - `internal/app/ebpf/forward-xdp-bpf.o`
 - `internal/app/ebpf/plugin-xdp-dispatcher-bpf.o`
+- `internal/app/ebpf/drop-watch-bpf.o`
 
 TC 和 XDP 各只有一个对象，开关不再各编一份。`kernel_traffic_stats` 这类设置是对象 `.rodata` 里的 `const volatile` 全局变量（如 `forward_load_traffic_stats`）：veer 加载前写入，并把每处读取直接换成这个值；加载器随后把 `.rodata` 冻结为只读，验证器就把它当常量，只走设置选中的分支，并在 JIT 之前删掉其余代码。测试机上（clang 14/18/21，内核 5.10、5.15、6.12），删完以后的代码比按设置单独编译的对象只多约 0.3%（clang 编译时不知道哪些代码会被删，寄存器分配略有不同）。四轮出口 NAT A/B 测下来，统计开、关时的每包 BPF 开销都和单独编译的对象分不出差别：同一轮内成对比较的差值在 −6 到 +7 ns（约 ±2%）之间，正负不固定，同一个二进制在不同轮次之间也相差约 9 ns。veer 二进制因此小了约 8.5 MB。
 

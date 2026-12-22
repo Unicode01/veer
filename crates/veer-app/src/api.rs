@@ -22,6 +22,7 @@
 
 pub mod dataplane;
 pub mod devices;
+pub mod drops;
 pub mod egress_nats;
 pub mod ipv6;
 pub mod managed_networks;
@@ -777,6 +778,7 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
         }
         dataplane::handle_dataplane_flows_evict(w, r, d.pm.as_ref())
     });
+    auth_route(&mut mux, "/api/diagnostics/drops", &d, |w, r, d| drops::handle_drop_watch(w, r, d.pm.as_ref()));
     get_only(&mut mux, "/api/devices", &d, |w, r, d| devices::handle_list_devices(w, r, d.db.as_ref(), d.pm.as_ref()));
     auth_route(&mut mux, "/api/devices/", &d, |w, r, d| devices::handle_device_route(w, r, d.pm.as_ref()));
     mux

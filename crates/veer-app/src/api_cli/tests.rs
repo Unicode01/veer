@@ -337,6 +337,36 @@ fn flows_evict_sends_the_selectors() {
 }
 
 #[test]
+fn drops_waits_for_the_watch_and_lists_it() {
+    let finished = r#"{"state":"finished","seconds":1,"elapsed_seconds":1.0,"packets":9,"other_namespaces":4,"not_recorded":0,"entries_left_out":0,
+        "cards":[{"interface":"wan0","rx_missed":15,"rx_errors":0,"tx_errors":0}],
+        "entries":[
+            {"packets":8,"reason":"NO_SOCKET","reason_code":3,"function":"tcp_v4_rcv","interface":"wan0","ifindex":2,"protocol":"IPv4","transport":"TCP",
+             "example":{"length":60,"source":"192.0.2.1","source_port":40000,"destination":"198.51.100.7","destination_port":23}},
+            {"packets":1,"reason":"","reason_code":65537,"function":"","interface":"","ifindex":7,"protocol":"IPv6","transport":"UDP",
+             "example":{"length":90,"source":"2001:db8::1","source_port":1,"destination":"2001:db8::2","destination_port":2}}]}"#;
+    let t = scripted(&[(200, r#"{"state":"running","seconds":1,"elapsed_seconds":1.0}"#), (200, finished)]);
+    assert_eq!(
+        run_on(&t, &["drops", "--seconds", "1"]).unwrap(),
+        "\
+PACKETS  REASON     FUNCTION    INTERFACE  PROTOCOL  FIRST PACKET
+8        NO_SOCKET  tcp_v4_rcv  wan0       IPv4 TCP  192.0.2.1:40000 > 198.51.100.7:23
+1        #65537     -           #7         IPv6 UDP  [2001:db8::1]:1 > [2001:db8::2]:2
+wan0: the card counted 15 missed, 0 receive errors, 0 send errors
+4 packets dropped in other network namespaces (containers)
+"
+    );
+    let calls = t.calls.lock().unwrap();
+    assert_eq!((calls[0].0.as_str(), calls[0].1.as_str(), calls[0].2.as_str()), ("POST", "/api/diagnostics/drops", r#"{"seconds":1}"#));
+    assert_eq!((calls[1].0.as_str(), calls[1].1.as_str()), ("GET", "/api/diagnostics/drops"));
+    drop(calls);
+    let quiet = scripted(&[(200, r#"{"state":"finished","elapsed_seconds":10.0,"entries":[]}"#)]);
+    assert_eq!(run_on(&quiet, &["drops"]).unwrap(), "no packets dropped in 10.0 s\n");
+    assert_eq!(err(run_on(&scripted(&[(200, r#"{"state":"finished","error":"no map"}"#)]), &["drops"])), "no map");
+    assert_eq!(err(run_on(&scripted(&[]), &["drops", "--seconds", "0"])), "--seconds wants a number above 0");
+}
+
+#[test]
 fn http_responses_are_parsed() {
     let r = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Veer-Read-Only: 1\r\nContent-Length: 2\r\n\r\n[]extra").unwrap();
     assert_eq!((r.status, r.body.as_slice(), r.header("x-veer-read-only")), (200, b"[]".as_slice(), Some("1")));

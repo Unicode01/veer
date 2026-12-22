@@ -79,6 +79,8 @@ EBPF_XDP_SRC="${EBPF_DIR}/forward-xdp-bpf.c"
 EBPF_XDP_OBJ="${EBPF_DIR}/forward-xdp-bpf.o"
 EBPF_PLUGIN_XDP_SRC="${EBPF_DIR}/plugin-xdp-dispatcher-bpf.c"
 EBPF_PLUGIN_XDP_OBJ="${EBPF_DIR}/plugin-xdp-dispatcher-bpf.o"
+EBPF_DROP_WATCH_SRC="${EBPF_DIR}/drop-watch-bpf.c"
+EBPF_DROP_WATCH_OBJ="${EBPF_DIR}/drop-watch-bpf.o"
 BPF_CLANG="${BPF_CLANG:-clang}"
 BPF_EXTRA_CFLAGS="${BPF_EXTRA_CFLAGS:-}"
 # BPF v1, as the objects are verified; see scripts/build-ebpf.sh.
@@ -223,6 +225,7 @@ run_with_retry 3 3 "下载 Rust 依赖" cargo fetch --locked
 [[ -f "${EBPF_TC_SRC}" ]] || fail "eBPF 源文件未找到: ${EBPF_TC_SRC}"
 [[ -f "${EBPF_XDP_SRC}" ]] || fail "eBPF 源文件未找到: ${EBPF_XDP_SRC}"
 [[ -f "${EBPF_PLUGIN_XDP_SRC}" ]] || fail "eBPF 源文件未找到: ${EBPF_PLUGIN_XDP_SRC}"
+[[ -f "${EBPF_DROP_WATCH_SRC}" ]] || fail "eBPF 源文件未找到: ${EBPF_DROP_WATCH_SRC}"
 
 find_multiarch_include() {
     local candidate=""
@@ -291,6 +294,7 @@ compile_bpf_object() {
 compile_bpf_object "${EBPF_TC_SRC}" "${EBPF_TC_OBJ}" "tc"
 compile_bpf_object "${EBPF_XDP_SRC}" "${EBPF_XDP_OBJ}" "xdp"
 compile_bpf_object "${EBPF_PLUGIN_XDP_SRC}" "${EBPF_PLUGIN_XDP_OBJ}" "plugin-xdp-dispatcher"
+compile_bpf_object "${EBPF_DROP_WATCH_SRC}" "${EBPF_DROP_WATCH_OBJ}" "drop-watch"
 
 # ---------- native plugins ----------
 # Each binary embeds the plugin worker of its architecture (glibc and musl);

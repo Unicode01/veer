@@ -700,6 +700,8 @@ pub struct ProcessManager {
     /// Where the plugins' hooks send what they take, as of the last
     /// reconcile of the plugin dataplane.
     pub hook_outputs: Mutex<Vec<crate::device_table::HookOutput>>,
+    /// The packet drop watch (crate::drop_watch); locks itself.
+    pub drop_watch: crate::drop_watch::DropWatch,
     /// The last kernel memory view (crate::kernel_memory); locks itself.
     pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
     /// The device inventory's LAN interfaces and probe pacing
@@ -777,6 +779,7 @@ impl ProcessManager {
             device_table: None,
             receive_steering: None,
             hook_outputs: Mutex::new(Vec::new()),
+            drop_watch: Default::default(),
             kernel_memory: Default::default(),
             device_inventory: Default::default(),
             state: Mutex::new(PmState::default()),

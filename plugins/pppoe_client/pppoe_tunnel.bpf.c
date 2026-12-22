@@ -1129,7 +1129,10 @@ static __always_inline int decap_pppoe_to_l3(struct __sk_buff *skb, struct pppoe
 	__builtin_memcpy(handoff.destination, cfg->local_dst_mac, 6);
 	if (!veer_skb_handoff_v1(skb, &handoff)) {
 		bump_tunnel_stat(7); bump_traffic_stats(1, l3_len);
-	} else bump_tunnel_stat(8);
+		/* Not a drop: the drop counters and the drop watch leave it out. */
+		return veer_tc_consumed();
+	}
+	bump_tunnel_stat(8);
 	return TC_ACT_SHOT;
 #else
 	if (merged) {

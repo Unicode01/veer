@@ -769,6 +769,7 @@
     } else if (target === 'diagnostics') {
       appendDashboardLoader(tasks, 'loadWorkers');
       appendDashboardLoader(tasks, 'loadAllStats');
+      appendDashboardLoader(tasks, 'loadDrops');
     } else if (target === 'settings') appendDashboardLoader(tasks, 'loadSettings');
 
     return Promise.all(tasks);

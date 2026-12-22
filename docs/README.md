@@ -350,7 +350,7 @@ After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, an
 
 **Read-only mode:** `veer readonly on` lets the panel and the API over the network read but not change anything (writes get `423`, and the panel shows "Read-only" in its lower left corner). To make changes, use `veer readonly off`, or `veer readonly off --for 30m` to open it for a while and have it restored automatically. The `veer` commands on the host are not affected. See [API.md](API.md#read-only-mode).
 
-**Command line on the host:** the daemon offers `api.sock` in the installation directory, for root only. `veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`, `veer plugin list|enable|disable|action|logs|records`, `veer show ...`, `veer flows evict` and the general `veer api [METHOD] PATH` all work through it and can do most of what the panel can. See [API.md](API.md#local-api-socket-and-command-line).
+**Command line on the host:** the daemon offers `api.sock` in the installation directory, for root only. `veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`, `veer plugin list|enable|disable|action|logs|records`, `veer show ...`, `veer flows evict`, `veer drops` and the general `veer api [METHOD] PATH` all work through it and can do most of what the panel can. See [API.md](API.md#local-api-socket-and-command-line).
 
 **Rate limits and logs:** failed web sign-ins and wrong Bearer tokens share one limit per client (10 per minute; per address for IPv4, per /64 prefix for IPv6), counted before the check, so concurrent requests cannot get around it. Successes, failures and sign-outs are logged in a format fail2ban can match (`auth: login failed client=<address> ...`); the log contains no passwords, and spaces, quotes and similar characters in user names are replaced. An example filter is in [API.md](API.md#logs).
 
@@ -538,6 +538,7 @@ The diagnostics page of the Web UI and `GET /api/kernel/runtime` show:
 - Map usage, capacity and adaptive configuration
 - The degraded / pressure / retry / self-heal states
 - The kernel memory used by the daemon's eBPF maps and programs (`GET /api/kernel/memory`, read on demand). If the kernel already has `kernel.bpf_stats_enabled` on, also the CPU share, runs per second and average time of the eBPF programs; Veer does not turn it on for you
+- "Packet Drops": which packets the kernel drops, and why, watched for 10 to 60 seconds when you start it ([KERNEL.md](KERNEL.md#packet-drops))
 - Worker state and runtime errors
 - Statistics of rules, sites, ranges and egress NAT
 
@@ -628,6 +629,7 @@ For every architecture `release.sh` compiles one statically linked musl binary w
 - `internal/app/ebpf/forward-tc-bpf.o`
 - `internal/app/ebpf/forward-xdp-bpf.o`
 - `internal/app/ebpf/plugin-xdp-dispatcher-bpf.o`
+- `internal/app/ebpf/drop-watch-bpf.o`
 
 TC and XDP have one object each; switches no longer need a build of their own. Settings such as `kernel_traffic_stats` are `const volatile` globals in the object's `.rodata` (such as `forward_load_traffic_stats`): veer writes them before loading and replaces every read with the value, the loader then freezes `.rodata` read-only, and the verifier treats it as a constant, follows only the branch the setting selects and removes the rest before the JIT. On the test machine (clang 14/18/21, kernels 5.10, 5.15 and 6.12) the remaining code is only about 0.3% larger than an object compiled for the setting (clang does not know at compile time which code will go away, so register allocation differs a little). In four rounds of egress NAT A/B measurements the BPF cost per packet could not be told apart from separately compiled objects, with statistics on or off: paired differences within a round lay between −6 and +7 ns (about ±2%) with no fixed sign, and the same binary also differed by about 9 ns between rounds. This made the veer binary about 8.5 MB smaller.
 

@@ -888,6 +888,14 @@ mod tests {
             assert!(!prog.instructions.is_empty());
             assert!(!spec.programs["veer_xdp_plugin_continue"].instructions.is_empty());
         }
+        if let Some(data) = object("internal/app/ebpf/drop-watch-bpf.o") {
+            let mut spec = CollectionSpec::from_bytes(&data).unwrap();
+            // Its two maps and .rodata.
+            assert_eq!(counts(&spec), (1, 3));
+            let prog = &spec.programs["veer_drop_watch"];
+            assert_eq!((prog.section_name.as_str(), prog.program_type), ("raw_tracepoint/kfree_skb", ProgramType::RAW_TRACEPOINT));
+            assert_eq!(spec.fold_variable("drop_watch_reason", 0).unwrap(), 1, "the reason is read in one place");
+        }
     }
 
     #[test]

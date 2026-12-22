@@ -219,6 +219,15 @@ pub fn attach_tcx(opts: &TcxOptions<'_>) -> Result<Link> {
     }
 }
 
+/// link.AttachRawTracepoint: the program runs on the tracepoint `name`
+/// until the link is closed. The error keeps the kernel's errno: EINVAL
+/// says that the program reads an argument the tracepoint does not have.
+pub fn attach_raw_tracepoint(name: &str, program: &Program) -> Result<Link> {
+    let tracepoint = std::ffi::CString::new(name).map_err(|_| err!("tracepoint name {name:?} contains a NUL byte"))?;
+    let fd = sys::raw_tracepoint_open(&tracepoint, program.fd()).map_err(|e| e.context(format!("attach to tracepoint {name}")))?;
+    Ok(Link { fd, pinned_path: None })
+}
+
 /// link.AttachedProgram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttachedProgram {

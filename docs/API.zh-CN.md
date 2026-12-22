@@ -236,7 +236,7 @@ veer readonly                 # 查看状态
 ```
 
 - 默认关闭，关闭时面板和 API 与以前完全一样。状态保存在安装目录的 `read-only.json`（root 所有，0600），daemon 每秒至多读一次，改动 1 秒内生效，不用重启，重启和升级后保持。文件存在但无法使用（格式错误、不是 root 所有、其他用户可写）时按开启处理并写日志。
-- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）和 `POST /api/settings/backup/export`。未登录的请求照旧返回 `401`，不透露是否只读。
+- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）、`POST /api/settings/backup/export` 和 `POST`/`DELETE /api/diagnostics/drops`（只计数，不改任何东西）。未登录的请求照旧返回 `401`，不透露是否只读。
 - 已登录请求的 `/api/*` 响应都带 `X-Veer-Read-Only: 1` 或 `0`，`GET /api/auth/session` 带 `read_only`。面板据此在左下角显示“只读”标记，写操作的报错来自服务端。
 - 插件动作（`POST /api/plugins/<id>/actions/<action>`）：`runtime_query` 照常执行；manifest 里声明 `"read_only": "plugin"` 的 `runtime_apply` 动作照常转给插件，由插件根据 `ctx.request.read_only` 自己决定；其余动作返回 `423`。插件资源的增删改是宿主写操作，返回 `423`。插件页面通过 `VeerPluginHost.readOnly` 得知状态，见 [PLUGIN.md](PLUGIN.zh-CN.md#只读模式)。
 - 不受影响：本机 API socket 上的 `veer` 命令，daemon 和插件自己的运行（重连、续租、定时任务等）。
@@ -263,6 +263,7 @@ veer plugin updates                              # update ID、history ID、roll
 veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
 veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、latency、stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
+veer drops --seconds 30                          # 内核丢掉了哪些包、为什么；脚本用 --json
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
 
@@ -429,6 +430,9 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/kernel/runtime`
 - `POST /api/kernel/runtime/dismiss-note`
 - `GET /api/kernel/memory`
+- `GET /api/diagnostics/drops`
+- `POST /api/diagnostics/drops`
+- `DELETE /api/diagnostics/drops`
 
 ### 数据面策略
 
@@ -1931,6 +1935,50 @@ perf report
 - `maps` 包含全部 map，按 `bytes` 从大到小；`owner` 为 `tc` 或 `xdp` 时属于该引擎当前加载的对象，空表示其他对象（插件流水线、监听器等）。引擎正在 reconcile 时不等待，这一次不标 owner
 - 没有 eBPF 的平台返回 `{}`
 - CLI：`veer show kernel-memory`
+
+### 9.5 丢包诊断
+
+`GET /api/diagnostics/drops`：正在进行的诊断到目前为止的结果，或上一次的结果（保留到 daemon 重启）。
+
+`POST /api/diagnostics/drops`：开始一次诊断。请求体：`{"seconds": 10}`，1 到 60；不写为 10。到时自动结束。
+
+`DELETE /api/diagnostics/drops`：立即结束正在进行的诊断。
+
+三者返回相同的内容。诊断能看到什么、看不到什么，见 [KERNEL.md](KERNEL.zh-CN.md#丢包诊断) 的“丢包诊断”。
+
+```json
+{
+  "state": "finished",
+  "seconds": 10,
+  "elapsed_seconds": 10.0,
+  "has_reasons": true,
+  "has_packets": true,
+  "packets": 14,
+  "bytes": 1204,
+  "handed_over": 0,
+  "other_namespaces": 3,
+  "not_recorded": 0,
+  "entries_left_out": 0,
+  "entries": [
+    {
+      "packets": 14, "bytes": 1204,
+      "reason": "NO_SOCKET", "reason_code": 3, "function": "tcp_v4_rcv",
+      "interface": "ppp0", "ifindex": 7, "protocol": "IPv4", "transport": "TCP",
+      "example": {"length": 60, "source": "198.51.100.7", "source_port": 40112, "destination": "192.0.2.10", "destination_port": 23}
+    }
+  ],
+  "cards": [{"interface": "eth0", "ifindex": 2, "rx_missed": 15, "rx_errors": 0, "tx_errors": 0}]
+}
+```
+
+- `state`：`idle`（daemon 启动后还没有诊断过，没有其他字段）、`running` 或 `finished`。读不到计数时，由 `error` 代替它们
+- `entries`：按包数从多到少，最多 200 行（其余的行数在 `entries_left_out`）；`bytes` 是包长之和。最外层的 `packets` 和 `bytes` 是所有行的合计
+- `reason` 是内核的名字去掉 `SKB_DROP_REASON_`，内核没有名字的编号为空；`has_reasons` 为 `false`（Linux 5.17 之前）时没有 `reason` 和 `reason_code`
+- 接口已经不在时 `interface` 为空，包没有接口时 `ifindex` 为 0。`has_packets` 为 `false`（内核没有类型信息）时没有 `example`；IPv4 和 IPv6 才有地址，TCP 和 UDP 才有端口
+- `handed_over`：交给可选内核模块的包。`other_namespaces`：在其他网络命名空间里丢掉的包。`not_recorded`：表里放不下的包（最多 1024 种）
+- `cards`：诊断期间自己的计数有增加的接口
+- 错误：`seconds` 超出范围返回 `400`，已有诊断在进行返回 `409`，内核不接受程序返回 `500`
+- 只读模式下可用。CLI：`veer drops [--seconds N] [--json]`
 
 ## 10. 统计接口
 

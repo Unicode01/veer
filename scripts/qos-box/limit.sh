@@ -19,8 +19,8 @@
 # usage: limit.sh
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/: plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are
-# kept), QOS_PARTS (list counters down up info block delete restart pace
-# paceplugin off; default all, about 8 minutes), QOS_LIMIT_SECS (15): how
+# kept), QOS_PARTS (list counters down up info block drops delete restart
+# pace paceplugin off; default all, about 8 minutes), QOS_LIMIT_SECS (15): how
 # long each limited transfer runs. pace and paceplugin need Linux 5.18 and
 # sch_fq, paceplugin also the qos plugin (qos/) and sch_cake.
 # Every check prints PASS or FAIL, informational lines INFO; the last line
@@ -32,7 +32,7 @@ WAN=${QOS_WAN:-ipoe}
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-limit}
-PARTS=${QOS_PARTS:-list counters down up info block delete restart pace paceplugin off}
+PARTS=${QOS_PARTS:-list counters down up info block drops delete restart pace paceplugin off}
 SECS=${QOS_LIMIT_SECS:-15}
 W=${TMPDIR:-/dev/shm}/qoslimit
 PORT=18156
@@ -416,6 +416,43 @@ if has block; then
 	between "A's TCP transfer stalls while blocked (bit/s)" "${stall:-x}" 0 100000
 	dropped=$(dev "$A_MAC" download_dropped)
 	between "the block counted drops" "$dropped" 1 1000000000
+fi
+
+if has drops; then
+	echo "--- drops: veer drops says why packets are dropped (docs/KERNEL.md)"
+	watch() { # name command...: the report of 4 s in which the command runs
+		w_name=$1
+		shift
+		"$VEER" drops --socket "$W/veer/api.sock" --seconds 4 --json >"$OUT/drops-$w_name.json" 2>"$OUT/drops-$w_name.err" &
+		w_pid=$!
+		sleep 0.7
+		"$@" >"$OUT/drops-$w_name.txt" 2>&1
+		wait $w_pid || bad "veer drops ($w_name): $(cut -c1-200 "$OUT/drops-$w_name.err")"
+	}
+	lines() { # name condition over e: the packets of the matching lines
+		py "sum(e['packets'] for e in d['entries'] if $2)" <"$OUT/drops-$1.json"
+	}
+	why() { # the reason a kernel that gives reasons would name
+		if [ "$(py "d['has_reasons']" <"$OUT/drops-$1.json")" = True ]; then echo "e['reason'] == '$2'"; else echo True; fi
+	}
+	check "PUT blocked" "$(policy "$A_MAC" '{"blocked":true}')" 200
+	# Without -w: with it ping counts replies, not requests.
+	watch blocked ip netns exec cli ping -c 10 -i 0.1 -W 1 8.8.8.8
+	check "a blocked device's packets, where they came in" "$(lines blocked "$(why blocked TC_INGRESS) and e['interface'] == 'lan0' and e['transport'] == 'ICMP' and e['example']['source'] == '$A_IP' and e['example']['destination'] == '8.8.8.8'")" 10
+	check "PUT upload_kbps 10000" "$(policy "$A_MAC" '{"upload_kbps":10000}')" 200
+	watch limited ip netns exec cli iperf3 -c 8.8.8.8 -p 5201 -t 2 -u -b 40M
+	between "packets over a device's limit" "$(lines limited "$(why limited TC_INGRESS) and e['interface'] == 'lan0' and e['example']['source'] == '$A_IP'")" 200 1000000
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
+	watch closed ip netns exec cli bash -c 'for i in 1 2 3 4 5; do echo x >/dev/udp/192.168.1.1/7009; sleep 0.1; done'
+	check "packets to a closed port" "$(lines closed "$(why closed NO_SOCKET) and e['example']['destination_port'] == 7009")" 5
+	watch download ip netns exec cli iperf3 -c 8.8.8.8 -p 5201 -t 2 -R -J
+	received=$(py "d['end']['sum_received']['bytes'] // 1500" <"$OUT/drops-download.txt")
+	echo "  a download of $received packets of 1500 bytes; report: $(py "{k: d[k] for k in ('packets', 'handed_over', 'other_namespaces', 'not_recorded')}" <"$OUT/drops-download.json")"
+	check "a download is no drop: packets of large lines on the WAN" "$(lines download "e['interface'] in ('wan0', 'veerl0', 'veerp0') and e['bytes'] > 100000")" 0
+	if [ "$WAN" = pppoe ] && [ -d /sys/module/veer_kfuncs ]; then
+		between "the packets the kernel module took over are counted apart" "$(py "d['handed_over']" <"$OUT/drops-download.json")" 100 100000000
+	fi
+	check "no program stays loaded" "$(bpftool prog show 2>/dev/null | grep -c veer_drop_watch)" 0
 fi
 
 if has delete; then

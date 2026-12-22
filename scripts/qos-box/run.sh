@@ -38,9 +38,10 @@
 #   api parts: api (default)
 #   sqm parts: base sqm fair up path rate state idle (default: all, about 9
 #              minutes); QOS_WAN=pppoe runs it over PPPoE
-#   limit parts: list counters down up info block delete restart pace
-#              paceplugin off (default: all, about 8 minutes);
-#              QOS_WAN=pppoe with pace or paceplugin runs them over PPPoE
+#   limit parts: list counters down up info block drops delete restart
+#              pace paceplugin off (default: all, about 8 minutes);
+#              QOS_WAN=pppoe with drops, pace or paceplugin runs them over
+#              PPPoE (drops: also with the optional kernel module loaded)
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".

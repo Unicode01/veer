@@ -199,11 +199,23 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 
 `kernel.bpf_stats_enabled` 为 1 时，卡片再显示一行 eBPF CPU：两次刷新之间程序运行时间占单核的比例、每秒运行次数和平均每次耗时（tail call 计入入口程序）。为 0（默认）时卡片不显示这一行，“映射明细”里注明未统计和原因：开启它会让每次程序运行多读两次时钟，Veer 不会替用户开启，需要时可临时执行 `sysctl -w kernel.bpf_stats_enabled=1`，看完改回 0。软中断和整机 CPU 无法归到 Veer 头上，不显示。
 
+## 丢包诊断
+
+诊断页的“丢包诊断”卡片和主机上的 `veer drops` 显示内核丢掉了哪些包、为什么丢：端口没人监听、防火墙规则、Veer 的限速和断网、没有路由、邻居不回应、队列满了、包比 MTU 大。一次诊断运行 10、30 或 60 秒（命令行可用 1 到 60 的任意秒数），到时自动结束；同一时间只有一次。数据来自 `/api/diagnostics/drops`（见 [API](API.zh-CN.md) 9.5 节）。
+
+- 诊断期间，内核的 `kfree_skb` tracepoint 上挂着一个很小的 eBPF 程序；内核每释放一个没有送达的包，它才运行一次，在 4 核虚拟机上实测每次约 0.6 微秒。正常通过的包不会触发它，不诊断时什么都不加载。
+- 每一行对应一种原因、内核函数、接口和协议，带包数和其中的第一个包（地址、端口、长度）。内核在接收时合并成一个的包（GRO）算一个。路由器上常见的原因在面板里有解释，其余只有内核给的名字。
+- 原因需要 Linux 5.17。更早的内核（5.10 起）只给出内核函数，其中 `kfree_skb_list` 既可能是队列满了丢的包，也可能是正常送达的大包的各个部分。接口和地址需要内核的类型信息（`/sys/kernel/btf/vmlinux`），常见发行版都有。
+- TC 程序丢掉的包，包括 Veer 自己丢的，原因是 `TC_INGRESS` 或 `TC_EGRESS`；内核不知道是哪个程序。“终端”页和防火墙插件有各自的计数。
+- 其他网络命名空间（容器）里的包只计数。插件交给内核模块的包也会被内核释放，但已经发出去了：它们单独计数，不在列表里。
+- 内核还没有拿到的包看不到：XDP 程序丢的，和网卡自己丢的。对网卡，诊断比较它在前后的计数：来不及收的包和错误的包。
+- 内核地址不离开 daemon：函数名由它自己从 `/proc/kallsyms` 查出。
+
 ## kfunc 开发边界
 
 公共声明在 [plugins/include/veer_kfuncs.h](../plugins/include/veer_kfuncs.h)：`veer_kfuncs_abi_v1()`、`veer_skb_handoff_v1()`，以及可选的 `veer_skb_handoff_ingress_v1()`、`veer_bridge_path_v1()`（只读，不修改 skb，见上文“网桥路径”）。后者仅接受 `VEER_L3_TO_ETH`，补 Ethernet 后送入目标设备接收路径，执行目标 TC ingress；原函数发送语义与 ABI 保持不变。handoff 配置为 28 字节，仅含标量，当前只注册给 `BPF_PROG_TYPE_SCHED_CLS`。
 
-handoff 不修改或释放调用方的 skb；所有修改都作用于独立 clone。调用后 **BPF 必须终止当前路径，让 TC 释放原 skb**：成功返回 `veer_tc_consumed()`（`plugins/include/veer_plugin_helpers.h`，即不带目标设备的重定向），失败返回 `TC_ACT_SHOT`，避免原包重复发送或回落宿主路由。ingress 调用方也可以在成功后返回 `TC_ACT_SHOT`；本机 egress 成功时必须返回 `veer_tc_consumed()`，否则内核会把已转交的包当作发送失败，本机 TCP 无法正确推进发送序号。不要返回 `TC_ACT_STOLEN`：核心程序通过 tcx 挂载时，tcx 把它当作“交给下一个程序”，原包会继续被发送。目标只能是同 netns 的有效、启用、类型匹配且不同于源设备的接口。模块校验参数、PPPoE 会话/长度，限制发送递归，并处理必要的 checksum/MSS。调用权限仍受宿主插件加载和 BPF 特权边界约束；这不是向不可信插件开放任意内核执行。
+handoff 不修改或释放调用方的 skb；所有修改都作用于独立 clone。调用后 **BPF 必须终止当前路径，让 TC 释放原 skb**：成功返回 `veer_tc_consumed()`（`plugins/include/veer_plugin_helpers.h`，即不带目标设备的重定向），失败返回 `TC_ACT_SHOT`，避免原包重复发送或回落宿主路由。ingress 调用方也可以在成功后返回 `TC_ACT_SHOT`，但内核和上文的“丢包诊断”会把它算作丢包；本机 egress 成功时必须返回 `veer_tc_consumed()`，否则内核会把已转交的包当作发送失败，本机 TCP 无法正确推进发送序号。不要返回 `TC_ACT_STOLEN`：核心程序通过 tcx 挂载时，tcx 把它当作“交给下一个程序”，原包会继续被发送。目标只能是同 netns 的有效、启用、类型匹配且不同于源设备的接口。模块校验参数、PPPoE 会话/长度，限制发送递归，并处理必要的 checksum/MSS。调用权限仍受宿主插件加载和 BPF 特权边界约束；这不是向不可信插件开放任意内核执行。
 
 Veer 自己的 `v1` 约定不代表 Linux 内部 ABI 稳定。增加操作或改变所有权语义需重新审查 verifier、skb/offload 和生命周期，不能把任意 skb 修改函数直接暴露为 kfunc。
 

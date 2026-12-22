@@ -236,7 +236,7 @@ veer readonly                 # show the state
 ```
 
 - Off by default, and the panel and the API then work exactly as before. The state is stored in `read-only.json` in the install directory (owned by root, 0600). The daemon reads it at most once per second, so a change takes effect within 1 second without a restart and survives restarts and upgrades. A file that exists but cannot be used (wrong format, not owned by root, writable for other users) counts as on and is logged.
-- While it is on, `GET`/`HEAD`/`OPTIONS` of signed-in requests work as usual; other methods return `423`: `{"error":"Veer is in read-only mode: ...","code":"read_only"}`. Exceptions: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/rules/validate` (checks only, writes nothing) and `POST /api/settings/backup/export`. Requests that are not signed in still get `401`, which does not reveal whether the mode is on.
+- While it is on, `GET`/`HEAD`/`OPTIONS` of signed-in requests work as usual; other methods return `423`: `{"error":"Veer is in read-only mode: ...","code":"read_only"}`. Exceptions: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/rules/validate` (checks only, writes nothing), `POST /api/settings/backup/export` and `POST`/`DELETE /api/diagnostics/drops` (counts packets, changes nothing). Requests that are not signed in still get `401`, which does not reveal whether the mode is on.
 - `/api/*` responses to signed-in requests carry `X-Veer-Read-Only: 1` or `0`, and `GET /api/auth/session` has `read_only`. The panel uses this to show a read-only mark at the bottom left; the errors of write operations come from the server.
 - Plugin actions (`POST /api/plugins/<id>/actions/<action>`): `runtime_query` runs as usual; a `runtime_apply` action with `"read_only": "plugin"` in the manifest is passed to the plugin, which decides by `ctx.request.read_only`; other actions return `423`. Creating, changing and deleting plugin resources are writes of the host and return `423`. Plugin pages learn the state through `VeerPluginHost.readOnly`, see [PLUGIN.md](PLUGIN.md#read-only-mode).
 - Not affected: `veer` commands on the local API socket, and the daemon's and the plugins' own work (reconnecting, renewing leases, scheduled tasks and so on).
@@ -263,6 +263,7 @@ veer plugin updates                              # update ID, history ID, rollba
 veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
 veer show workers                                # interfaces, runtime, kernel-memory, egress-targets, devices, latency, stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
+veer drops --seconds 30                          # which packets the kernel drops, and why; --json for scripts
 veer api POST /api/rules/toggle?id=3             # any route
 ```
 
@@ -429,6 +430,9 @@ A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…
 - `GET /api/kernel/runtime`
 - `POST /api/kernel/runtime/dismiss-note`
 - `GET /api/kernel/memory`
+- `GET /api/diagnostics/drops`
+- `POST /api/diagnostics/drops`
+- `DELETE /api/diagnostics/drops`
 
 ### Dataplane policy
 
@@ -1931,6 +1935,50 @@ The example was taken on kernel 6.12 with 3.9 GB of memory and the default confi
 - `maps` has all maps, from large to small by `bytes`; `owner` is `tc` or `xdp` for maps of the object that engine has loaded, and empty for other objects (the plugin pipeline, listeners and so on). When the engine is reconciling, the call does not wait and leaves out the owner this time
 - Platforms without eBPF return `{}`
 - CLI: `veer show kernel-memory`
+
+### 9.5 Packet drops
+
+`GET /api/diagnostics/drops`: the running watch so far, or the last one (kept until the daemon restarts).
+
+`POST /api/diagnostics/drops`: starts a watch. Body: `{"seconds": 10}`, from 1 to 60; without it 10. It ends by itself.
+
+`DELETE /api/diagnostics/drops`: ends the running watch now.
+
+All three return the same view. See "Packet drops" in [KERNEL.md](KERNEL.md#packet-drops) for what a watch sees and what it does not.
+
+```json
+{
+  "state": "finished",
+  "seconds": 10,
+  "elapsed_seconds": 10.0,
+  "has_reasons": true,
+  "has_packets": true,
+  "packets": 14,
+  "bytes": 1204,
+  "handed_over": 0,
+  "other_namespaces": 3,
+  "not_recorded": 0,
+  "entries_left_out": 0,
+  "entries": [
+    {
+      "packets": 14, "bytes": 1204,
+      "reason": "NO_SOCKET", "reason_code": 3, "function": "tcp_v4_rcv",
+      "interface": "ppp0", "ifindex": 7, "protocol": "IPv4", "transport": "TCP",
+      "example": {"length": 60, "source": "198.51.100.7", "source_port": 40112, "destination": "192.0.2.10", "destination_port": 23}
+    }
+  ],
+  "cards": [{"interface": "eth0", "ifindex": 2, "rx_missed": 15, "rx_errors": 0, "tx_errors": 0}]
+}
+```
+
+- `state`: `idle` (no watch since the start of the daemon; no other fields), `running` or `finished`. `error` takes the place of the counts when they could not be read
+- `entries`: the most packets first, 200 at most (`entries_left_out` counts the others); `bytes` is the sum of the packet lengths. `packets` and `bytes` at the top are the sums over all of them
+- `reason` is the kernel's name without `SKB_DROP_REASON_`, and empty for a number the kernel has no name for; `reason` and `reason_code` are missing when `has_reasons` is `false` (before Linux 5.17)
+- `interface` is empty for an interface that is gone, and `ifindex` 0 for a packet without one. `example` is missing when `has_packets` is `false` (a kernel without type information); its addresses are there for IPv4 and IPv6, its ports for TCP and UDP
+- `handed_over`: packets that went to the optional kernel module. `other_namespaces`: packets dropped in other network namespaces. `not_recorded`: packets the table had no room for (1024 different ones)
+- `cards`: interfaces whose own counters went up during the watch
+- Errors: `400` for `seconds` out of range, `409` when a watch is running, `500` when the kernel does not take the program
+- It works in read-only mode. CLI: `veer drops [--seconds N] [--json]`
 
 ## 10. Statistics
 

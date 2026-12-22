@@ -137,10 +137,11 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn unpack_cost() {
+        use crate::drop_watch_linux::EMBEDDED_DROP_WATCH_OBJECT;
         use crate::kernel_plugin_xdp_linux::EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT;
         use crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
         use crate::kernel_runtime_xdp_linux::EMBEDDED_FORWARD_XDP_OBJECT;
-        for (name, object) in [("tc", EMBEDDED_FORWARD_TC_OBJECT), ("xdp", EMBEDDED_FORWARD_XDP_OBJECT), ("dispatcher", EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT)] {
+        for (name, object) in [("tc", EMBEDDED_FORWARD_TC_OBJECT), ("xdp", EMBEDDED_FORWARD_XDP_OBJECT), ("dispatcher", EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT), ("drops", EMBEDDED_DROP_WATCH_OBJECT)] {
             let rounds = 20;
             let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
             let started = std::time::Instant::now();

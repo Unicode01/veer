@@ -2,7 +2,7 @@
 //!
 //!   veer-ebpf-spike inspect OBJ...
 //!   veer-ebpf-spike load [--tc OBJ] [--xdp OBJ] [--dispatcher OBJ] [--probe OBJ]... [--object OBJ]...
-//!                        [--stats 0|1|both] [--profile smoke|small|default]
+//!                        [--drop-watch OBJ] [--stats 0|1|both] [--profile smoke|small|default]
 //!   veer-ebpf-spike attach --tc OBJ --xdp OBJ --ifname DEV --mode clsbpf|tcx|xdp
 //!                        [--set legacy|pipeline] [--exec CMD]
 //!   veer-ebpf-spike takeover --tc OBJ [--stats 0|1] [--profile small] [--hold SECONDS] [--no-attach]
@@ -347,6 +347,29 @@ mod linux {
                 println!("KFUNC_PROBE {case} result={result}");
                 Ok(())
             });
+        }
+        // drop-watch-bpf.c, as crate veer-app's drop_watch_linux loads it: a
+        // kernel whose kfree_skb has no reason refuses to attach the first.
+        if let Some(path) = args.one("drop-watch") {
+            let bytes = read(path)?;
+            for with_reason in [1u32, 0] {
+                let case = format!("drop-watch/reason={with_reason}");
+                ok &= run_case(&case, || {
+                    let started = Instant::now();
+                    let (mut spec, _, _) = prepare(&bytes, None, false, None)?;
+                    spec.set_variable("drop_watch_reason", &with_reason.to_ne_bytes())?;
+                    spec.set_variable("drop_watch_fields", &1u32.to_ne_bytes())?;
+                    spec.fold_variable("drop_watch_reason", with_reason.into())?;
+                    let coll = Collection::new_with_options(&spec, &stats_opts())?;
+                    report(&case, &spec, &coll, 0, 0, started)?;
+                    let attached = veer_ebpf::link::attach_raw_tracepoint("kfree_skb", coll.require_program("veer_drop_watch")?);
+                    println!("ATTACH {case} {}", attached.as_ref().map_or_else(|err| err.to_string(), |_| "ok".into()));
+                    match attached {
+                        Err(err) if with_reason == 0 || err.raw_os_error() != Some(libc::EINVAL) => Err(err),
+                        _ => Ok(()),
+                    }
+                });
+            }
         }
         for path in args.all("object") {
             let bytes = read(&path)?;

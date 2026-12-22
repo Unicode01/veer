@@ -297,6 +297,8 @@ const READ_ONLY_POSTS: &[&str] = &[
     "/api/rules/validate",
     // Makes a file for the one who asks, and changes nothing else.
     "/api/settings/backup/export",
+    // Counts what the kernel drops for some seconds (DELETE ends it).
+    "/api/diagnostics/drops",
 ];
 
 /// GET routes that change something. Every GET route has been checked;

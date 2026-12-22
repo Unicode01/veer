@@ -233,6 +233,9 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     }
     // Validation changes nothing.
     assert_ne!(f.tcp("POST", "/api/rules/validate", "{}").code(), 423);
+    // Neither does watching packet drops.
+    assert_ne!(f.tcp("POST", "/api/diagnostics/drops", r#"{"seconds":1}"#).code(), 423);
+    assert_ne!(f.tcp("DELETE", "/api/diagnostics/drops", "").code(), 423);
     assert_eq!(f.tcp("GET", "/api/devices", "").code(), 200, "reads go on");
     assert_ne!(f.tcp("GET", "/api/devices/settings", "").code(), 423, "the cleanup setting is a read");
     assert_eq!(f.tcp("GET", "/api/kernel/memory", "").code(), 200, "the kernel memory view is a read");
@@ -448,6 +451,7 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/dataplane/accounting",
     "/api/dataplane/latency",
     "/api/dataplane/flows/evict",
+    "/api/diagnostics/drops",
     "/api/devices",
     "/api/devices/",
 ];

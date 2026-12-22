@@ -25,7 +25,7 @@
 //! the worker comes from VEER_PLUGIN_WORKER or a file next to the
 //! executable, as in Go.
 //!
-//! With `VEER_EBPF_GZIP=1` (build-edition.sh --gzip-ebpf) the three
+//! With `VEER_EBPF_GZIP=1` (build-edition.sh --gzip-ebpf) the
 //! objects of OBJECTS are stored as gzip, after their line info is gone,
 //! and src/embedded_object.rs unpacks them on each use; the build sets
 //! VEER_EBPF_OBJECTS_GZIP for it either way. A missing object stays
@@ -45,9 +45,9 @@ use std::path::{Path, PathBuf};
 mod line_info;
 
 /// The objects the kernel runtimes embed (kernel_runtime_linux.rs, kernel_runtime_xdp_linux.rs,
-/// the XDP plugin dispatcher of kernel_plugin_xdp_linux.rs);
+/// the XDP plugin dispatcher of kernel_plugin_xdp_linux.rs, the packet drop watch of drop_watch_linux.rs);
 /// later groups add theirs.
-const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o"];
+const OBJECTS: &[&str] = &["forward-tc-bpf.o", "forward-xdp-bpf.o", "plugin-xdp-dispatcher-bpf.o", "drop-watch-bpf.o"];
 
 /// The objects of [`OBJECTS`] only the `xdp` feature uses; without it they
 /// are embedded empty.
