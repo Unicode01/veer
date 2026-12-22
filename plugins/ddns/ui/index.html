@@ -79,6 +79,7 @@
           'provider.cloudflare': 'Cloudflare',
           'provider.aliyun': '阿里云 DNS',
           'provider.dnspod': '腾讯云 DNSPod',
+          'provider.huaweicloud': '华为云 DNS',
           'provider.webhook': '通用 Webhook',
           'source.wan': 'WAN Core 状态',
           'source.interface': '指定网卡接口',
@@ -145,6 +146,8 @@
           'field.secretId': '腾讯云 SecretId',
           'field.secretKey': '腾讯云 SecretKey',
           'field.loginToken': '旧版 DNSPod Token',
+          'field.huaweiAccessKey': '华为云 Access Key ID（AK）',
+          'field.huaweiSecretKey': '华为云 Secret Access Key（SK）',
           'field.secretWebhookUrl': '加密 Webhook URL',
           'field.authHeaderName': '认证 Header 名',
           'field.authHeaderValue': '认证 Header 值',
@@ -163,7 +166,7 @@
           'action.delete': '删除',
           'action.saveCreds': '保存加密凭据',
           'action.clearCreds': '清除凭据',
-          'desc.more': '监听 WAN 与网卡的地址变化，自动同步到 Cloudflare、阿里云、腾讯云 DNSPod 或通用 Webhook。凭据由宿主加密存储，不会回填到页面或状态记录。',
+          'desc.more': '监听 WAN 与网卡的地址变化，自动同步到 Cloudflare、阿里云、腾讯云 DNSPod、华为云或通用 Webhook。凭据由宿主加密存储，不会回填到页面或状态记录。',
           'help.record': '例如 home 或 @，可留空。',
           'help.interface': '从这个网卡取地址，向服务商发请求也走它。',
           'help.interval': '定期复检地址；0 表示只在地址变化时更新。',
@@ -176,6 +179,7 @@
           'help.webhookExpect': '可留空；填写后响应里含有这段文字才算成功。',
           'help.apiToken': '填 API Token，或者同时填 Global Key 邮箱和 Global API Key。',
           'help.secretId': '腾讯云 API 3.0 密钥；也可以只填旧版 DNSPod Token（id,token）。',
+          'help.huaweiKey': '华为云控制台“我的凭证”里的访问密钥。子用户需要查询公网域名，以及查询、创建和修改记录集的权限。',
           'help.secretWebhookUrl': '可含密钥，加密保存，并覆盖任务里的 Webhook URL。',
           'help.authHeader': '例如名称 Authorization、值 Bearer xxx。',
           'help.secretToken': '替换模板里的 {token}，可留空。',
@@ -232,6 +236,7 @@
           'provider.cloudflare': 'Cloudflare',
           'provider.aliyun': 'Aliyun DNS',
           'provider.dnspod': 'Tencent DNSPod',
+          'provider.huaweicloud': 'Huawei Cloud DNS',
           'provider.webhook': 'Generic Webhook',
           'source.wan': 'WAN Core Status',
           'source.interface': 'Interface Address',
@@ -298,6 +303,8 @@
           'field.secretId': 'Tencent Cloud SecretId',
           'field.secretKey': 'Tencent Cloud SecretKey',
           'field.loginToken': 'Classic DNSPod Token',
+          'field.huaweiAccessKey': 'Huawei Cloud Access Key ID (AK)',
+          'field.huaweiSecretKey': 'Huawei Cloud Secret Access Key (SK)',
           'field.secretWebhookUrl': 'Secret Webhook URL',
           'field.authHeaderName': 'Auth Header Name',
           'field.authHeaderValue': 'Auth Header Value',
@@ -316,7 +323,7 @@
           'action.delete': 'Delete',
           'action.saveCreds': 'Save Credentials',
           'action.clearCreds': 'Clear Credentials',
-          'desc.more': 'Watches WAN and interface address changes and syncs them to Cloudflare, Aliyun, Tencent DNSPod or a custom webhook. Credentials are stored encrypted by the host and never shown on the page or in status records.',
+          'desc.more': 'Watches WAN and interface address changes and syncs them to Cloudflare, Aliyun, Tencent DNSPod, Huawei Cloud or a custom webhook. Credentials are stored encrypted by the host and never shown on the page or in status records.',
           'help.record': 'For example home or @; may be blank.',
           'help.interface': 'The address is read from this interface, and requests to the provider leave through it.',
           'help.interval': 'Re-checks the address periodically; 0 updates only when the address changes.',
@@ -329,6 +336,7 @@
           'help.webhookExpect': 'May be blank; when set, the response must contain this text.',
           'help.apiToken': 'Enter an API token, or both the Global Key email and the Global API key.',
           'help.secretId': 'Tencent Cloud API 3.0 keys; or only a classic DNSPod token (id,token).',
+          'help.huaweiKey': 'An access key from My Credentials in the Huawei Cloud console. A sub-user needs permission to list public zones and to list, create and update record sets.',
           'help.secretWebhookUrl': 'May contain secrets; stored encrypted and overrides the profile webhook URL.',
           'help.authHeader': 'For example name Authorization, value Bearer xxx.',
           'help.secretToken': 'Replaces {token} in the templates; may be blank.',
@@ -361,7 +369,8 @@
       };
 
       // ---- pure helpers (tested by test-ui.test.js)
-      const PROVIDERS = ['cloudflare', 'aliyun', 'dnspod', 'webhook'];
+      const PROVIDERS = ['cloudflare', 'aliyun', 'dnspod', 'huaweicloud', 'webhook'];
+      const ZONE_ID_PROVIDERS = ['cloudflare', 'huaweicloud'];
       const SOURCE_MODES = ['wan', 'interface', 'http'];
       const IP_VERSIONS = ['ipv4', 'ipv6', 'both'];
       const WEBHOOK_METHODS = ['POST', 'GET', 'PUT', 'PATCH'];
@@ -428,7 +437,7 @@
           proxied: provider === 'cloudflare' && form.proxied === true,
           interval_seconds: interval_seconds
         };
-        if (provider === 'cloudflare' && String(form.zone_id || '').trim()) out.zone_id = String(form.zone_id).trim();
+        if (ZONE_ID_PROVIDERS.includes(provider) && String(form.zone_id || '').trim()) out.zone_id = String(form.zone_id).trim();
         if (provider === 'dnspod' && String(form.line || '').trim()) out.line = String(form.line).trim();
         if (String(form.api_base || '').trim()) out.api_base = String(form.api_base).trim();
         if (source_mode === 'http') {
@@ -469,6 +478,12 @@
           if (sid) out.secret_id = sid;
           if (skey) out.secret_key = skey;
           if (lt) out.login_token = lt;
+        } else if (provider === 'huaweicloud') {
+          const ak = String(form.huawei_access_key || '').trim();
+          const sk = String(form.huawei_secret_key || '').trim();
+          if (!ak || !sk) throw new Error(translate('error.credsRequired'));
+          out.huawei_access_key = ak;
+          out.huawei_secret_key = sk;
         } else if (provider === 'webhook') {
           for (const field of ['webhook_url', 'auth_header_name', 'auth_header_value', 'basic_user', 'basic_password', 'secret_token']) {
             const val = String(form[field] || '').trim();
@@ -694,7 +709,9 @@
         fWanId.hidden = src !== 'wan';
         fIpCheckV4.hidden = src !== 'http';
         fIpCheckV6.hidden = src !== 'http';
-        fZoneId.hidden = prov !== 'cloudflare';
+        fZoneId.hidden = !ZONE_ID_PROVIDERS.includes(prov);
+        // Beside the wide API address: with a third field, or the two alone.
+        fZoneId.classList.toggle('ddns-wide', prov !== 'cloudflare');
         fProxied.hidden = prov !== 'cloudflare';
         fLine.hidden = prov !== 'dnspod';
         const isWh = prov === 'webhook';
@@ -706,10 +723,14 @@
         F.requestResize();
       }
       // A TTL left at one provider's default follows the new provider's default.
+      // A Zone ID is one provider's: each keeps its own while the editor is open.
       let lastProvider = 'cloudflare';
+      let zoneIds = {};
       function defaultTtl(provider) { return provider === 'cloudflare' ? '1' : '300'; }
       pProvider.addEventListener('change', function () {
         if (!String(pTtl.value).trim() || pTtl.value === defaultTtl(lastProvider)) pTtl.value = defaultTtl(pProvider.value);
+        zoneIds[lastProvider] = pZoneId.value;
+        pZoneId.value = zoneIds[pProvider.value] || '';
         lastProvider = pProvider.value;
       });
       pProvider.addEventListener('change', syncProviderFields);
@@ -753,6 +774,8 @@
       const cTcId = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', autocomplete: 'off' } });
       const cTcKey = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
       const cLoginToken = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
+      const cHuaweiAccess = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', autocomplete: 'off' } });
+      const cHuaweiSecret = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
       const cWebhookUrl = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
       const cAuthHeaderName = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', autocomplete: 'off' } });
       const cAuthHeaderValue = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'password', autocomplete: 'off' } });
@@ -774,6 +797,10 @@
         fieldBox('field.secretKey', cTcKey, 'ddns-wide'),
         fieldBox('field.loginToken', cLoginToken, 'ddns-full')
       ]);
+      const cGroupHuawei = F.h('div', { className: 'ddns-form-grid' }, [
+        fieldBox('field.huaweiAccessKey', cHuaweiAccess, 'ddns-wide', 'help.huaweiKey'),
+        fieldBox('field.huaweiSecretKey', cHuaweiSecret, 'ddns-wide')
+      ]);
       const cGroupWebhook = F.h('div', { className: 'ddns-form-grid' }, [
         fieldBox('field.secretWebhookUrl', cWebhookUrl, 'ddns-full', 'help.secretWebhookUrl'),
         fieldBox('field.authHeaderName', cAuthHeaderName, '', 'help.authHeader'),
@@ -794,6 +821,7 @@
       credsEditorWrap.appendChild(cGroupCf);
       credsEditorWrap.appendChild(cGroupAliyun);
       credsEditorWrap.appendChild(cGroupDnspod);
+      credsEditorWrap.appendChild(cGroupHuawei);
       credsEditorWrap.appendChild(cGroupWebhook);
       credsEditorWrap.appendChild(F.h('div', { className: 'ddns-head-actions' }, [clearCredsBtn, cancelCredsBtn, saveCredsBtn]));
 
@@ -877,6 +905,7 @@
         pWebhookExpect.value = '';
         pWebhookBody.value = '';
         lastProvider = pProvider.value;
+        zoneIds = {};
         syncProviderFields();
         showEditor(profileEditorWrap, pName);
       }
@@ -914,6 +943,7 @@
         pWebhookExpect.value = d.webhook_expect || '';
         pWebhookBody.value = d.webhook_body || '';
         lastProvider = pProvider.value;
+        zoneIds = {};
         syncProviderFields();
         showEditor(profileEditorWrap, pName);
       }
@@ -932,14 +962,15 @@
         const prov = d.provider || 'cloudflare';
         editingCreds = { key: rec.key, provider: prov, name: d.name || rec.key, configured: credentialConfigured(rec.key) };
         cTitleSpec = ['creds.title', { name: editingCreds.name }];
-        for (const el of [cApiToken, cApiEmail, cApiKey, cAliyunId, cAliyunSecret, cTcId, cTcKey, cLoginToken, cWebhookUrl, cAuthHeaderName, cAuthHeaderValue, cBasicUser, cBasicPass, cSecretToken]) {
+        for (const el of [cApiToken, cApiEmail, cApiKey, cAliyunId, cAliyunSecret, cTcId, cTcKey, cLoginToken, cHuaweiAccess, cHuaweiSecret, cWebhookUrl, cAuthHeaderName, cAuthHeaderValue, cBasicUser, cBasicPass, cSecretToken]) {
           el.value = '';
         }
         cGroupCf.hidden = prov !== 'cloudflare';
         cGroupAliyun.hidden = prov !== 'aliyun';
         cGroupDnspod.hidden = prov !== 'dnspod';
+        cGroupHuawei.hidden = prov !== 'huaweicloud';
         cGroupWebhook.hidden = prov !== 'webhook';
-        const group = [cGroupCf, cGroupAliyun, cGroupDnspod, cGroupWebhook].find(function (node) { return !node.hidden; });
+        const group = [cGroupCf, cGroupAliyun, cGroupDnspod, cGroupHuawei, cGroupWebhook].find(function (node) { return !node.hidden; });
         showEditor(credsEditorWrap, group && group.querySelector('input'));
       }
 
@@ -1006,6 +1037,8 @@
             secret_id: cTcId.value,
             secret_key: cTcKey.value,
             login_token: cLoginToken.value,
+            huawei_access_key: cHuaweiAccess.value,
+            huawei_secret_key: cHuaweiSecret.value,
             webhook_url: cWebhookUrl.value,
             auth_header_name: cAuthHeaderName.value,
             auth_header_value: cAuthHeaderValue.value,

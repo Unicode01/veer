@@ -13,17 +13,17 @@ use crate::{Ddns, CLOCK_SHIFT_MS, EVENT_TIMER, PERIODIC_TIMER, SYNC_WORK_HANDLER
 
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json");
 
-struct TestEnv {
-    fake: Arc<FakeHost>,
+pub(crate) struct TestEnv {
+    pub(crate) fake: Arc<FakeHost>,
     secrets: Arc<Mutex<HashMap<String, Value>>>,
     links: Arc<Mutex<HashMap<String, Value>>>,
     wans: Arc<Mutex<HashMap<String, Value>>>,
-    http_requests: Arc<Mutex<Vec<Value>>>,
+    pub(crate) http_requests: Arc<Mutex<Vec<Value>>>,
     dispatched: Arc<Mutex<Vec<(String, String, Value)>>>,
 }
 
 impl TestEnv {
-    fn new(enable_worker: bool) -> Self {
+    pub(crate) fn new(enable_worker: bool) -> Self {
         let fake = FakeHost::new();
         let secrets = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let links = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
@@ -98,7 +98,7 @@ impl TestEnv {
         TestEnv { fake, secrets, links, wans, http_requests, dispatched }
     }
 
-    fn set_http(&self, mut responder: impl FnMut(&Value) -> Result<Value, String> + Send + 'static) {
+    pub(crate) fn set_http(&self, mut responder: impl FnMut(&Value) -> Result<Value, String> + Send + 'static) {
         let log = self.http_requests.clone();
         self.fake.adapter("net.http.request", move |args| {
             let req = args.first().cloned().unwrap_or(Value::Null);
@@ -107,18 +107,22 @@ impl TestEnv {
         });
     }
 
+    pub(crate) fn secrets_set(&self, key: &str, value: Value) {
+        self.secrets.lock().unwrap().insert(key.to_string(), value);
+    }
+
     fn set_wan(&self, key: &str, data: Value) {
         self.wans.lock().unwrap().insert(key.to_string(), json!({"key": key, "enabled": true, "data": data}));
     }
 
-    fn set_link(&self, name: &str, addresses: &[&str], up: bool) {
+    pub(crate) fn set_link(&self, name: &str, addresses: &[&str], up: bool) {
         self.links.lock().unwrap().insert(
             name.to_string(),
             json!({"name": name, "up": up, "kind": "ether", "addresses": addresses}),
         );
     }
 
-    fn harness(&self) -> Harness<Ddns> {
+    pub(crate) fn harness(&self) -> Harness<Ddns> {
         Harness::<Ddns>::load(MANIFEST, self.fake.clone())
     }
 }

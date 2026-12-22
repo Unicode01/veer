@@ -15,11 +15,12 @@
 1. **Cloudflare**（API v4）：支持 API Token 与 Global Key，支持自动按域名后缀反查 Zone ID、`A`/`AAAA` 自动新建或原地更新、TTL（含 `1` 自动）与 `proxied` 开关。
 2. **阿里云 DNS**（Alidns RPC `2015-01-09`）：纯 Rust 实现 RFC 3986 规范编码与 `HMAC-SHA1` + Base64 POP 签名，支持 `DescribeDomainRecords` / `UpdateDomainRecord` / `AddDomainRecord`。
 3. **腾讯云 DNSPod**：同时支持腾讯云 API 3.0（`dnspod.tencentcloudapi.com`，`TC3-HMAC-SHA256` 签名）与经典 DNSPod Token（`dnsapi.cn`，`id,token`）。
-4. **通用 Webhook**：支持 `GET`/`POST`/`PUT`/`PATCH`，模板变量 `{ip}`、`{ip_encoded}`、`{ipv4}`、`{ipv6}`、`{domain}`、`{zone}`、`{record}`、`{fqdn}`、`{type}`、`{ttl}`、`{token}`，支持自定义 Header、Basic Auth 与响应子串校验。
+4. **华为云 DNS**（API v2，`SDK-HMAC-SHA256` 签名）：自动查询公网域名的 Zone，再新建或原地更新 `A`/`AAAA` 记录集（见第 5 节）。
+5. **通用 Webhook**：支持 `GET`/`POST`/`PUT`/`PATCH`，模板变量 `{ip}`、`{ip_encoded}`、`{ipv4}`、`{ipv6}`、`{domain}`、`{zone}`、`{record}`、`{fqdn}`、`{type}`、`{ttl}`、`{token}`，支持自定义 Header、Basic Auth 与响应子串校验。
 
 ## 2. 凭据与只读安全
 
-- 所有敏感凭据（API Token、AccessKey Secret、SecretKey、Login Token、含密钥的 Webhook URL / Auth Header / Basic 密码 / `{token}`）通过 `set_credentials` 动作写入宿主加密存储 `secret.set("cred_<key>", ...)`，绝不写入 `profiles`、`status`、KV 或日志。
+- 所有敏感凭据（API Token、AccessKey Secret、SecretKey、Secret Access Key、Login Token、含密钥的 Webhook URL / Auth Header / Basic 密码 / `{token}`）通过 `set_credentials` 动作写入宿主加密存储 `secret.set("cred_<key>", ...)`，绝不写入 `profiles`、`status`、KV 或日志。
 - 错误信息与历史记录写入前均经过 `Credentials::redact()` 脱敏，将命中长度 ≥ 4 的密文替换为 `[redacted]`。
 - 只读模式（`control.read_only.v1`）：
   - `status`、`interfaces` 与 `test_profile`（干跑只读检测）声明为 `runtime_query`，只读模式下照常可用且不产生任何宿主或远端 DNS 写操作。
@@ -36,3 +37,14 @@
 
 - 现有宿主 SDK 提供 `crypto.md5` / `crypto.randomBytes` / `crypto.sha256File`，未提供 `crypto.hmacSha1` / `crypto.hmacSha256`；插件内置零外部依赖纯 Rust `SHA-1`/`SHA-256`/`HMAC` 实现（含 RFC/NIST 标准向量单测），无需改动 `crates/`。
 - `net.http.request` 禁止显式传入 `Host` 头（由宿主按 URL 自动发送）；腾讯云 TC3 签名规范头在签名计算时按 URL 主机名拼入 `host:<hostname>`，请求头 map 中不重复传递 `Host`。
+
+## 5. 华为云 DNS
+
+- 接口地址：`https://dns.myhuaweicloud.com`。公网域名是全局资源；官方文档指定调用的区域是 `cn-north-4`（中国站）和 `ap-southeast-3`（国际站）。需要用区域地址时，把 `https://dns.ap-southeast-3.myhuaweicloud.com` 这样的地址填到任务的 API 地址里。
+- 签名：用 Secret Access Key 对规范请求的哈希做一次 HMAC-SHA256；参与签名的路径总以斜杠结尾，实际请求的路径不必如此。与华为官方 SDK 一样只签 `X-Sdk-Date`，因此接口前面的代理可以改写 `Host`，也可以给路径加前缀。本机时钟偏差超过 15 分钟时网关返回 HTTP 401，错误信息会提示检查时钟。
+- Zone：`GET /v2/zones?type=public&name=<最后两级域名>` 一次查出所有候选。名称过滤是部分匹配，所以插件自己比较完整名称，取包含记录完整名称的最长一个。任务里填了 Zone ID 就省去这次请求。
+- 记录集：`GET /v2/zones/{zone_id}/recordsets?type=&name=` 同样由插件比较完整名称，每页 100 条。然后用 `POST` 新建，或用 `PUT` 修改值和 TTL，两者都返回 202。含多个值的记录集会改成只有当前地址。
+- 同名同类型的记录集有多条（每条解析线路一条）时报错：v2 的列表不返回线路，随便选一条可能改错线路。
+- 错误有两种格式：DNS 服务返回 `{code, message}`，网关返回 `{error_code, error_msg}`。应答里没有列表时按错误处理，不当作空列表，避免误建记录。
+- 子用户需要 `dns:zone:list`、`dns:recordset:list`、`dns:recordset:create` 和 `dns:recordset:update` 权限。
+- 已用华为 Go SDK 的签名向量和模拟接口测试，没有用真实账号测过。

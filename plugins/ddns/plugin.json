@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "ddns",
   "name": "DDNS",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "kind": "control",
   "stability": "lab",
-  "description": "Dynamic DNS updater for Cloudflare, Aliyun DNS, Tencent Cloud DNSPod and generic webhooks, triggered by WAN and interface address changes.",
+  "description": "Dynamic DNS updater for Cloudflare, Aliyun DNS, Tencent Cloud DNSPod, Huawei Cloud DNS and generic webhooks, triggered by WAN and interface address changes.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -99,7 +99,7 @@
           "runtime_update": "runtime_apply",
           "max_records": 32,
           "max_record_bytes": 8192,
-          "schema_version": 1,
+          "schema_version": 2,
           "schema": {
             "type": "object",
             "additionalProperties": false,
@@ -117,6 +117,7 @@
                   "cloudflare",
                   "aliyun",
                   "dnspod",
+                  "huaweicloud",
                   "webhook"
                 ]
               },
@@ -309,7 +310,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "01f17e6510adc6cf50ee72bb39f800e1031ba4e40723a3b4060f1ddbd7f90d0b",
+        "sha256": "ae7c9c0a5f947d045f2e0fd7431c8aa8371e21c7264d4a951448b200c5f75e27",
         "page": "ddns",
         "page_title": "DDNS",
         "resources": [

@@ -15,11 +15,12 @@ Supported providers:
 1. **Cloudflare** (API v4): API Token and Global Key, automatic lookup of the Zone ID by domain suffix, automatic creation or in-place update of `A`/`AAAA`, TTL (including `1` for automatic) and the `proxied` switch.
 2. **Alibaba Cloud DNS** (Alidns RPC `2015-01-09`): canonical encoding by RFC 3986 and the POP signature with `HMAC-SHA1` + Base64 in pure Rust, with support for `DescribeDomainRecords` / `UpdateDomainRecord` / `AddDomainRecord`.
 3. **Tencent Cloud DNSPod**: both the Tencent Cloud API 3.0 (`dnspod.tencentcloudapi.com`, signed with `TC3-HMAC-SHA256`) and the classic DNSPod token (`dnsapi.cn`, `id,token`).
-4. **Generic webhook**: `GET`/`POST`/`PUT`/`PATCH` with the template variables `{ip}`, `{ip_encoded}`, `{ipv4}`, `{ipv6}`, `{domain}`, `{zone}`, `{record}`, `{fqdn}`, `{type}`, `{ttl}` and `{token}`, custom headers, Basic Auth and a check of the response for a substring.
+4. **Huawei Cloud DNS** (API v2, signed with `SDK-HMAC-SHA256`): lookup of the public zone, then creation or in-place update of the `A`/`AAAA` record set (chapter 5).
+5. **Generic webhook**: `GET`/`POST`/`PUT`/`PATCH` with the template variables `{ip}`, `{ip_encoded}`, `{ipv4}`, `{ipv6}`, `{domain}`, `{zone}`, `{record}`, `{fqdn}`, `{type}`, `{ttl}` and `{token}`, custom headers, Basic Auth and a check of the response for a substring.
 
 ## 2. Credentials and read-only mode
 
-- All sensitive credentials (API Token, AccessKey Secret, SecretKey, Login Token, webhook URLs with keys / the auth header / the Basic password / `{token}`) are written into the host's encrypted store with the `set_credentials` action, as `secret.set("cred_<key>", ...)`, and never into `profiles`, `status`, KV or logs.
+- All sensitive credentials (API Token, AccessKey Secret, SecretKey, Secret Access Key, Login Token, webhook URLs with keys / the auth header / the Basic password / `{token}`) are written into the host's encrypted store with the `set_credentials` action, as `secret.set("cred_<key>", ...)`, and never into `profiles`, `status`, KV or logs.
 - Error messages and history records go through `Credentials::redact()` before they are written; secrets of length ≥ 4 that occur in them are replaced by `[redacted]`.
 - Read-only mode (`control.read_only.v1`):
   - `status`, `interfaces` and `test_profile` (a dry run that only checks) are declared as `runtime_query`; they still work in read-only mode and write neither to the host nor to the remote DNS.
@@ -36,3 +37,14 @@ Supported providers:
 
 - The present host SDK has `crypto.md5` / `crypto.randomBytes` / `crypto.sha256File` but no `crypto.hmacSha1` / `crypto.hmacSha256`; the plugin has its own `SHA-1`/`SHA-256`/`HMAC` in pure Rust without external dependencies (with unit tests on the standard RFC/NIST vectors), so `crates/` needs no change.
 - `net.http.request` forbids an explicit `Host` header (the host sends it by the URL); the canonical headers of the Tencent Cloud TC3 signature get `host:<hostname>` from the host name of the URL when the signature is computed, and `Host` is not passed again in the map of request headers.
+
+## 5. Huawei Cloud DNS
+
+- Endpoint: `https://dns.myhuaweicloud.com`. Public zones are global; the documentation names `cn-north-4` (China) and `ap-southeast-3` (international site) as the regions to call. A regional endpoint such as `https://dns.ap-southeast-3.myhuaweicloud.com` goes into the profile's API address.
+- Signature: one HMAC-SHA256 with the Secret Access Key over the hash of the canonical request; the signed path ends in a slash even if the requested one does not. Only `X-Sdk-Date` is signed, as in Huawei's own SDK, so a proxy in front of the API may change `Host` and prefix the path. The gateway refuses a clock that is more than 15 minutes off with HTTP 401; the error message says to check it.
+- Zone: `GET /v2/zones?type=public&name=<last two labels>` finds every candidate at once. The name filter matches parts of names, so the plugin compares whole names itself and takes the longest zone that holds the record's full name. A Zone ID in the profile saves the request.
+- Record set: `GET /v2/zones/{zone_id}/recordsets?type=&name=` is compared the same way, 100 entries a page. Then `POST` creates it or `PUT` changes its value and TTL; both answer 202. A set with several values is reduced to the current address.
+- Several record sets of the same name and type (one per resolution line) are an error: v2 does not list the line, and picking one could change the wrong line.
+- Errors come in two shapes, `{code, message}` from the DNS service and `{error_code, error_msg}` from the gateway. An answer without the list is an error, never an empty list, so nothing is created by mistake.
+- A sub-user needs `dns:zone:list`, `dns:recordset:list`, `dns:recordset:create` and `dns:recordset:update`.
+- Tested with the signature vectors of Huawei's Go SDK and against a simulated API, not with a real account.

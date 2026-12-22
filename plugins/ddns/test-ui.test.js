@@ -60,7 +60,7 @@ test('DDNS page derives stable keys and validates profile and credential forms',
     '// ---- UI state & elements',
     ['profileKey', 'buildProfilePayload', 'buildCredentialPayload', 'PROVIDERS']
   );
-  assert.deepEqual(PROVIDERS, ['cloudflare', 'aliyun', 'dnspod', 'webhook']);
+  assert.deepEqual(PROVIDERS, ['cloudflare', 'aliyun', 'dnspod', 'huaweicloud', 'webhook']);
   assert.equal(profileKey('Home CF'), 'home-cf');
   assert.match(profileKey('家里宽带'), /^ddns-[0-9a-f]{8}$/);
   assert.equal(profileKey('home', (k) => k === 'home'), 'home-2');
@@ -89,6 +89,30 @@ test('DDNS page derives stable keys and validates profile and credential forms',
   assert.deepEqual(buildCredentialPayload('k1', 'cloudflare', { api_token: 'tok' }, T), { key: 'k1', provider: 'cloudflare', api_token: 'tok' });
   assert.throws(() => buildCredentialPayload('k1', 'aliyun', { access_key_id: 'id', access_key_secret: '' }, T), /error\.credsRequired/);
   assert.deepEqual(buildCredentialPayload('k1', 'dnspod', { login_token: '1,abc' }, T), { key: 'k1', provider: 'dnspod', login_token: '1,abc' });
+});
+
+test('DDNS page offers the providers of the profile schema, each with a name', () => {
+  const { PROVIDERS } = pageFunctions('// ---- pure helpers', '// ---- UI state & elements', ['PROVIDERS']);
+  const { messages } = pageFunctions('const messages = {', '// ---- pure helpers', ['messages']);
+  const profiles = register.resources.find((r) => r.id === 'profiles');
+  assert.deepEqual(PROVIDERS, profiles.schema.properties.provider.enum);
+  for (const locale of ['zh-CN', 'en-US']) PROVIDERS.forEach((id) => assert.ok(messages[locale]['provider.' + id], locale + ' ' + id));
+});
+
+test('DDNS page builds Huawei Cloud profiles and credentials', () => {
+  const { buildProfilePayload, buildCredentialPayload } = pageFunctions('// ---- pure helpers', '// ---- UI state & elements', ['buildProfilePayload', 'buildCredentialPayload']);
+  const form = { name: 'HW', provider: 'huaweicloud', domain: 'example.com', record: 'home', ip_version: 'both', ttl: '', zone_id: ' 2c9eb155587194ec01587224c9f90149 ', proxied: true, line: '默认' };
+  const data = buildProfilePayload(form, T);
+  assert.equal(data.ttl, 300);
+  assert.equal(data.zone_id, '2c9eb155587194ec01587224c9f90149');
+  assert.equal(data.proxied, false);
+  assert.ok(!('line' in data));
+  assert.throws(() => buildProfilePayload({ ...form, ttl: '1' }, T), /error\.ttlRange/);
+  // Only the providers with zone IDs store one.
+  assert.ok(!('zone_id' in buildProfilePayload({ ...form, provider: 'aliyun' }, T)));
+
+  assert.deepEqual(buildCredentialPayload('k1', 'huaweicloud', { huawei_access_key: ' AK ', huawei_secret_key: 'SK', access_key_id: 'other' }, T), { key: 'k1', provider: 'huaweicloud', huawei_access_key: 'AK', huawei_secret_key: 'SK' });
+  assert.throws(() => buildCredentialPayload('k1', 'huaweicloud', { huawei_access_key: 'AK' }, T), /error\.credsRequired/);
 });
 
 test('DDNS page locks write actions in read-only mode and keeps queries/tests active', () => {

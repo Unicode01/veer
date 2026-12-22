@@ -1,6 +1,8 @@
 {
   "ddns/profiles": [
-    {"plugin": "0.1.0", "schema_version": 1, "digest": "b35e1535d6c0fbd53d958ab2fb915564337709034ae8adca328130ef4aaf6b67"}
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "b35e1535d6c0fbd53d958ab2fb915564337709034ae8adca328130ef4aaf6b67",
+      "record": {"allow_private": false, "domain": "example.com", "enabled": true, "interface": "", "interval_seconds": 300, "ip_version": "both", "line": "默认", "name": "Home", "provider": "dnspod", "proxied": false, "record": "home", "source_mode": "wan", "ttl": 600, "wan_id": "default"}},
+    {"plugin": "0.2.0", "schema_version": 2, "digest": "fe998ff842200eb44fbf035860e854ea88592eb048d23c76302255630086c5ed"}
   ],
   "firewall/policies": [
     {"plugin": "1.2.0", "schema_version": 2, "digest": "5d129254cfab8cd1060582b818d0b4039dc6e4d1829119c68600590222b5014c"}

@@ -1,8 +1,9 @@
 //! DDNS: Dynamic DNS control plugin for Veer.
 //!
 //! Supports Cloudflare, Aliyun DNS, Tencent Cloud DNSPod (TC3 API 3.0 and
-//! classic token) and generic webhooks, driven by `net.addr`, `net.link` and
-//! `wan_core` status changes for both IPv4 (`A`) and IPv6 (`AAAA`).
+//! classic token), Huawei Cloud DNS and generic webhooks, driven by `net.addr`,
+//! `net.link` and `wan_core` status changes for both IPv4 (`A`) and IPv6
+//! (`AAAA`).
 //!
 //! Design highlights:
 //! - Credentials are stored exclusively in the host encrypted `secret` store
@@ -16,6 +17,7 @@
 
 mod config;
 mod crypto;
+mod huaweicloud;
 mod ip;
 mod providers;
 
@@ -745,6 +747,8 @@ impl Ddns {
             ("secret_id", &creds.secret_id),
             ("secret_key", &creds.secret_key),
             ("login_token", &creds.login_token),
+            ("huawei_access_key", &creds.huawei_access_key),
+            ("huawei_secret_key", &creds.huawei_secret_key),
             ("webhook_url", &creds.webhook_url),
             ("auth_header_name", &creds.auth_header_name),
             ("auth_header_value", &creds.auth_header_value),
@@ -1137,5 +1141,7 @@ fn action_interfaces(host: &Host) -> Result<Value> {
     }))
 }
 
+#[cfg(test)]
+mod huaweicloud_tests;
 #[cfg(test)]
 mod tests;

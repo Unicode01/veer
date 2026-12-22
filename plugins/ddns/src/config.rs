@@ -25,6 +25,7 @@ pub enum Provider {
     Cloudflare,
     Aliyun,
     Dnspod,
+    Huaweicloud,
     Webhook,
 }
 
@@ -34,8 +35,9 @@ impl Provider {
             "cloudflare" => Ok(Provider::Cloudflare),
             "aliyun" => Ok(Provider::Aliyun),
             "dnspod" => Ok(Provider::Dnspod),
+            "huaweicloud" => Ok(Provider::Huaweicloud),
             "webhook" => Ok(Provider::Webhook),
-            other => bail!("unsupported provider '{other}' (expected cloudflare, aliyun, dnspod, or webhook)"),
+            other => bail!("unsupported provider '{other}' (expected cloudflare, aliyun, dnspod, huaweicloud, or webhook)"),
         }
     }
 
@@ -44,6 +46,7 @@ impl Provider {
             Provider::Cloudflare => "cloudflare",
             Provider::Aliyun => "aliyun",
             Provider::Dnspod => "dnspod",
+            Provider::Huaweicloud => "huaweicloud",
             Provider::Webhook => "webhook",
         }
     }
@@ -316,6 +319,8 @@ pub struct Credentials {
     pub secret_id: String,
     pub secret_key: String,
     pub login_token: String,
+    pub huawei_access_key: String,
+    pub huawei_secret_key: String,
     pub webhook_url: String,
     pub auth_header_name: String,
     pub auth_header_value: String,
@@ -341,6 +346,8 @@ impl Credentials {
             secret_id: js::text(g(v, "secret_id")),
             secret_key: js::text(g(v, "secret_key")),
             login_token: js::text(g(v, "login_token")),
+            huawei_access_key: js::text(g(v, "huawei_access_key")),
+            huawei_secret_key: js::text(g(v, "huawei_secret_key")),
             webhook_url: js::text(g(v, "webhook_url")),
             auth_header_name: js::text(g(v, "auth_header_name")),
             auth_header_value: js::text(g(v, "auth_header_value")),
@@ -355,6 +362,7 @@ impl Credentials {
             Provider::Cloudflare => !self.api_token.is_empty() || (!self.api_email.is_empty() && !self.api_key.is_empty()),
             Provider::Aliyun => !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
             Provider::Dnspod => (!self.secret_id.is_empty() && !self.secret_key.is_empty()) || !self.login_token.is_empty(),
+            Provider::Huaweicloud => !self.huawei_access_key.is_empty() && !self.huawei_secret_key.is_empty(),
             Provider::Webhook => !self.webhook_url.is_empty() || !profile_webhook_url.is_empty(),
         }
     }
@@ -390,6 +398,11 @@ impl Credentials {
                     bail!("dnspod requires secret_id + secret_key (Tencent Cloud API 3.0) or login_token");
                 }
             }
+            Provider::Huaweicloud => {
+                if self.huawei_access_key.is_empty() || self.huawei_secret_key.is_empty() {
+                    bail!("huaweicloud requires huawei_access_key and huawei_secret_key");
+                }
+            }
             Provider::Webhook => {
                 // Webhook may have credentials in URL, headers, basic auth, or token, or none if profile URL is used.
                 if !self.basic_password.is_empty() && self.basic_user.is_empty() {
@@ -409,6 +422,7 @@ impl Credentials {
             &self.access_key_secret,
             &self.secret_key,
             &self.login_token,
+            &self.huawei_secret_key,
             &self.auth_header_value,
             &self.basic_password,
             &self.secret_token,
@@ -429,6 +443,7 @@ impl Credentials {
             "has_aliyun_key": !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
             "has_tc3_key": !self.secret_id.is_empty() && !self.secret_key.is_empty(),
             "has_login_token": !self.login_token.is_empty(),
+            "has_huawei_key": !self.huawei_access_key.is_empty() && !self.huawei_secret_key.is_empty(),
             "has_webhook_url": !self.webhook_url.is_empty(),
             "has_auth_header": !self.auth_header_name.is_empty() && !self.auth_header_value.is_empty(),
             "has_basic_auth": !self.basic_user.is_empty(),

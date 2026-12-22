@@ -1044,6 +1044,97 @@ test('DDNS page keeps many long profiles readable and guards unsaved edits when 
   expect(writes).toEqual([]);
 });
 
+test('DDNS page sets up a Huawei Cloud profile and its access key', async ({ page }, testInfo) => {
+  test.setTimeout(90000);
+  const phone = page.viewportSize().width < 600;
+  if (phone) await page.setViewportSize({ width: 390, height: 844 });
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const zone = '2c9eb155587194ec01587224c9f90149';
+  const base = { enabled: true, domain: 'example.com', record: 'home', source_mode: 'wan', wan_id: 'default', interface: '', ip_version: 'both', interval_seconds: 300 };
+  const records = [{ key: 'hw', enabled: true, data: { ...base, name: 'Huawei', provider: 'huaweicloud', ttl: 300, zone_id: zone } }];
+  const status = { summary: { total: 1, synced: 0, waiting: 1, error: 0 }, history: [],
+    profiles: [{ key: 'hw', fqdn: 'home.example.com', state: 'waiting_credentials', credential_configured: false, current_ipv4: '203.0.113.7', current_ipv6: '2001:db8::7', resolved_interface: 'pppoe-wan' }] };
+  const writes = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'ddns', ({ method, kind, name, body }) => {
+    if (kind === 'resources' && name === 'profiles' && method === 'GET') return { records };
+    if (kind === 'actions' && name === 'status') return { result: status };
+    if (kind === 'actions' && name === 'interfaces') return { result: { wans: [{ key: 'default' }], interfaces: [{ name: 'eth0' }] } };
+    writes.push({ method, name, body });
+    return {};
+  }, locale);
+  const field = (zhName, enName) => frame.getByLabel(text(zhName, enName), { exact: true });
+  const provider = field('服务商', 'Provider'), zoneID = field('Zone ID', 'Zone ID'), api = field('API 地址', 'API Base URL');
+  const row = frame.locator('tbody').first().locator('tr').first();
+  await expect(row).toContainText(text('华为云 DNS', 'Huawei Cloud DNS'));
+  // The row's last fields fill it to its end; on a phone each has its own row.
+  const expectFilled = async (first, last, label) => {
+    const [a, b] = [await first.boundingBox(), await last.boundingBox()];
+    const width = await first.evaluate((el) => el.closest('.ddns-form-grid').getBoundingClientRect().width);
+    if (phone) {
+      expect(Math.abs(a.width - width), label).toBeLessThanOrEqual(1);
+      expect(Math.abs(b.width - a.width), label).toBeLessThanOrEqual(1);
+      expect(b.y, label).toBeGreaterThan(a.y);
+    } else {
+      expect(Math.abs(a.y - b.y), label).toBeLessThanOrEqual(1);
+      expect(Math.abs(a.width - b.width), label).toBeLessThanOrEqual(1);
+      expect(Math.abs(b.x + b.width - a.x - width), label).toBeLessThanOrEqual(1);
+    }
+  };
+
+  await row.getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await expect(provider).toHaveValue('huaweicloud');
+  await expect(zoneID).toHaveValue(zone);
+  await expect(field('线路', 'Record Line')).toBeHidden();
+  await expect(field('Cloudflare 代理（橙云）', 'Cloudflare Proxied')).toBeHidden();
+  await expectFilled(zoneID, api, 'zone ID and API address');
+  await expectCleanLayout(page, frame, 'ddns huawei profile');
+  await frame.locator('.ddns-editor').first().screenshot({ path: testInfo.outputPath('ddns-huawei-profile.png') });
+  // The zone ID is Huawei Cloud's: another provider starts without one.
+  await provider.selectOption('cloudflare');
+  await expect(zoneID).toHaveValue('');
+  await zoneID.fill('cf-zone');
+  await provider.selectOption('huaweicloud');
+  await expect(zoneID).toHaveValue(zone);
+  await frame.locator('.ddns-editor').first().getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
+  await expect(frame.locator('.ddns-editor').first()).toBeHidden();
+
+  await header.getByRole('button', { name: text('添加任务', 'Add Profile'), exact: true }).click();
+  await field('名称', 'Name').fill('Office');
+  await provider.selectOption('huaweicloud');
+  await expect(zoneID).toHaveValue('');
+  await expect(field('TTL（秒）', 'TTL (seconds)')).toHaveValue('300');
+  await field('主域名 / 完整域名', 'Domain / FQDN').fill('example.org');
+  await field('主机记录', 'Record').fill('office');
+  await field('IP 协议族', 'IP Family').selectOption('both');
+  await frame.getByRole('button', { name: text('保存配置', 'Save Profile'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].body.data).toMatchObject({ provider: 'huaweicloud', domain: 'example.org', record: 'office', ip_version: 'both', ttl: 300, proxied: false });
+  expect(writes[0].body.data).not.toHaveProperty('zone_id');
+  expect(writes[0].body.data).not.toHaveProperty('line');
+
+  await row.getByRole('button', { name: text('凭据', 'Credentials'), exact: true }).click();
+  const creds = frame.locator('.ddns-editor').nth(1);
+  const ak = field('华为云 Access Key ID（AK）', 'Huawei Cloud Access Key ID (AK)'), sk = field('华为云 Secret Access Key（SK）', 'Huawei Cloud Secret Access Key (SK)');
+  await expect(ak).toBeFocused();
+  await expect(creds.locator('input:visible')).toHaveCount(2);
+  await expect(sk).toHaveAttribute('type', 'password');
+  await expectFilled(ak, sk, 'access key and secret key');
+  await expectTip(page, frame, creds.locator('.ddns-label').filter({ hasText: 'Access Key ID' }).locator('.veer-tip'), text('访问密钥', 'access key'));
+  await expectCleanLayout(page, frame, 'ddns huawei credentials');
+  await creds.screenshot({ path: testInfo.outputPath('ddns-huawei-credentials.png') });
+  // Both parts of the key are needed.
+  await ak.fill('HWAK');
+  await creds.getByRole('button', { name: text('保存加密凭据', 'Save Credentials'), exact: true }).click();
+  await expect(page.locator('.toast').last()).toContainText(text('请填写当前服务商所需的凭据字段', 'required credentials'));
+  expect(writes).toHaveLength(1);
+  await sk.fill('hw-secret');
+  await creds.getByRole('button', { name: text('保存加密凭据', 'Save Credentials'), exact: true }).click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1].name).toBe('set_credentials');
+  expect(writes[1].body.payload || writes[1].body).toEqual({ key: 'hw', provider: 'huaweicloud', huawei_access_key: 'HWAK', huawei_secret_key: 'hw-secret' });
+  await expect(creds).toBeHidden();
+});
+
 test('Multi-WAN page keeps long members, rules and events readable and guards edits, modes and evictions', async ({ page }, testInfo) => {
   test.setTimeout(150000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;

@@ -1,5 +1,6 @@
 //! DNS provider clients: Cloudflare, Aliyun DNS, Tencent Cloud DNSPod
-//! (TC3-HMAC-SHA256 & classic token), and Generic Webhook.
+//! (TC3-HMAC-SHA256 & classic token), Huawei Cloud DNS (in `huaweicloud`)
+//! and Generic Webhook.
 //!
 //! Every network call goes through the Veer host's `net.http.request`
 //! capability broker so egress interface binding and `net_access` are enforced.
@@ -12,6 +13,7 @@ use veer_plugin::{bail, json, Host, Result, Value};
 
 use crate::config::{Credentials, Profile, Provider};
 use crate::crypto::{base64_encode, hex_encode, hmac_sha1, hmac_sha256, percent_encode, sha256};
+use crate::huaweicloud;
 
 const DEFAULT_CF_BASE: &str = "https://api.cloudflare.com/client/v4";
 const DEFAULT_ALIYUN_BASE: &str = "https://alidns.aliyuncs.com";
@@ -92,6 +94,7 @@ pub fn execute(host: &Host, req: &SyncRequest<'_>) -> UpdateOutcome {
         Provider::Cloudflare => run_cloudflare(host, req, &ip_str),
         Provider::Aliyun => run_aliyun(host, req, &ip_str),
         Provider::Dnspod => run_dnspod(host, req, &ip_str),
+        Provider::Huaweicloud => huaweicloud::run(host, req, &ip_str),
         Provider::Webhook => run_webhook(host, req, &ip_str),
     };
     let duration_ms = host.monotonic_ms().saturating_sub(started);
@@ -113,12 +116,12 @@ pub fn execute(host: &Host, req: &SyncRequest<'_>) -> UpdateOutcome {
     }
 }
 
-struct HttpResp {
-    status_code: i64,
-    body_text: String,
+pub struct HttpResp {
+    pub status_code: i64,
+    pub body_text: String,
 }
 
-fn http_call(
+pub fn http_call(
     host: &Host,
     interface: &str,
     method: &str,
