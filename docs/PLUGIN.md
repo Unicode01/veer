@@ -322,6 +322,8 @@ The `methods` of a resource control what HTTP/UI can access:
 }]
 ```
 
+A resource can declare the JSON Schema of its records with `schema`; every write is checked against it. `schema_version` (`1` by default) names the schema: the host stores the version and digest with the records, and one version cannot have two schemas. Every change of the schema, an added optional field too, needs a higher `schema_version`; without it the plugin fails to start on a host that has the earlier schema (`schema changed without increasing schema_version N`), and the records stay as they are. When the version differs, the plugin's handler `onResourceMigrate` gets `ctx.migration` (`from_version`, `to_version`) and `ctx.records` and returns `{"records": [{"key", "data", "enabled"}]}`. A plugin without this handler keeps its records as they are, as long as all of them match the new schema, so an added optional field needs only the higher version. The change is committed together with the update of the plugin and undone when that fails. For the bundled plugins, `crates/veer-app/tests/fixtures/plugin_schemas/history.json` lists every schema so far, and the tests take over a database of each one.
+
 The meaning of `runtime_update`:
 
 - `manual`: only stores the data or marks it pending, without recomputing automatically.

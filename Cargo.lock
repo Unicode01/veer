@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-qos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "veer-plugin",
 ]
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "miniz_oxide",
  "serde_json",

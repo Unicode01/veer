@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "qos",
   "name": "QoS",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "kind": "control",
   "stability": "lab",
   "description": "SQM: a cake shaper on each WAN line's upload and on each LAN bridge's download, so that a full line does not add latency.",
@@ -95,6 +95,7 @@
       "resources": [
         {
           "id": "settings",
+          "schema_version": 2,
           "description": "Whether shaping is on, each WAN line's upload and download rate and line type, each LAN's share of the download, and whether packets over a device's rate limit wait instead of being dropped. One record, key default.",
           "methods": [
             "list",

@@ -322,6 +322,8 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 }]
 ```
 
+资源可以用 `schema` 声明记录的 JSON Schema，每次写入都会校验。`schema_version`（默认 `1`）是这份 Schema 的版本：宿主把版本和摘要与记录一起保存，同一版本不能对应两份 Schema。Schema 的任何变化，包括新增一个可选字段，都必须提升 `schema_version`；否则在已保存旧 Schema 的主机上插件无法启动（`schema changed without increasing schema_version N`），记录保持原样。版本不同时，插件的 `onResourceMigrate` handler 会收到 `ctx.migration`（`from_version`、`to_version`）和 `ctx.records`，并返回 `{"records": [{"key", "data", "enabled"}]}`。没有这个 handler 的插件，只要全部记录都符合新 Schema，记录就原样保留，所以新增可选字段只需提升版本。这项变更与插件更新一起提交，更新失败时一并撤销。内置插件的历代 Schema 列在 `crates/veer-app/tests/fixtures/plugin_schemas/history.json`，测试会逐一接管每一版留下的数据库。
+
 `runtime_update` 语义：
 
 - `manual`：只落库或标记 pending，不自动重算。
