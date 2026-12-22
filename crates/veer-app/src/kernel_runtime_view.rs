@@ -74,6 +74,7 @@ impl ProcessManager {
             resp.traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
             resp.kernel_tc_flow_cache = cfg.kernel_tc_flow_cache_enabled();
             resp.device_table = cfg!(target_os = "linux") && cfg.device_table;
+            resp.tcp_latency = cfg!(target_os = "linux") && cfg.tcp_latency;
             resp.kernel_receive_steering = cfg!(target_os = "linux") && cfg.kernel_receive_steering;
             resp.tc_diagnostics_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
             resp.tc_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG) || resp.tc_diagnostics_verbose;

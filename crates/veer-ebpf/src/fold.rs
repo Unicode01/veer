@@ -26,6 +26,10 @@ pub const TERMINAL_PACING_VARIABLE: &str = "forward_load_terminal_pacing";
 /// bpf_skb_set_tstamp, the helper [`TERMINAL_PACING_VARIABLE`] calls.
 pub const FN_SKB_SET_TSTAMP: i32 = 192;
 
+/// The setting that times the TCP handshakes of egress NAT connections
+/// (forward-tc-bpf.c only, tcp_latency_v4).
+pub const TCP_LATENCY_VARIABLE: &str = "forward_load_tcp_latency";
+
 /// The setting that lets the TC programs ask the optional kernel module for
 /// the member port and VLAN tag of next hops behind bridges (forward-tc-bpf.c
 /// only, docs/KERNEL.md). Off, the kfunc call is never verified and is
@@ -42,13 +46,14 @@ pub const BRIDGE_KFUNC: &str = "veer_bridge_path_v1";
 pub const KFUNC_CALL_POISON: i32 = 0xdedc0de;
 
 /// The load-time settings of the TC and XDP objects. The XDP object has no
-/// terminal table and no bridge path kfunc, so `terminals`,
-/// `terminal_pacing` and `bridge_kfunc` must stay off for it.
+/// terminal table, no handshake times and no bridge path kfunc, so everything
+/// but `traffic_stats` must stay off for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoadSettings {
     pub traffic_stats: bool,
     pub terminals: bool,
     pub terminal_pacing: bool,
+    pub tcp_latency: bool,
     pub bridge_kfunc: bool,
 }
 
@@ -63,8 +68,8 @@ impl LoadSettings {
 /// object hash, so a change of any of them reloads the programs.
 pub fn load_settings_tag(settings: LoadSettings) -> String {
     format!(
-        "{TRAFFIC_STATS_VARIABLE}={},{TERMINALS_VARIABLE}={},{TERMINAL_PACING_VARIABLE}={},{BRIDGE_KFUNC_VARIABLE}={}",
-        settings.traffic_stats as u8, settings.terminals as u8, settings.terminal_pacing as u8, settings.bridge_kfunc as u8
+        "{TRAFFIC_STATS_VARIABLE}={},{TERMINALS_VARIABLE}={},{TERMINAL_PACING_VARIABLE}={},{TCP_LATENCY_VARIABLE}={},{BRIDGE_KFUNC_VARIABLE}={}",
+        settings.traffic_stats as u8, settings.terminals as u8, settings.terminal_pacing as u8, settings.tcp_latency as u8, settings.bridge_kfunc as u8
     )
 }
 
@@ -117,6 +122,17 @@ pub fn fold_setting(insns: &mut [Instruction], map_ref: i32, offset: u32, value:
 /// useKernelCoarseClock does for one program. Returns the number of calls
 /// changed.
 pub fn use_coarse_clock(insns: &mut [Instruction]) -> usize {
+    replace_helper(insns, asm::FN_KTIME_GET_NS, asm::FN_KTIME_GET_COARSE_NS)
+}
+
+/// Turns the marked calls of [`asm::KTIME_GET_NS_PRECISE`] into
+/// bpf_ktime_get_ns calls; the last rewrite before a program is loaded.
+/// Returns the number of calls changed.
+pub fn resolve_precise_clock(insns: &mut [Instruction]) -> usize {
+    replace_helper(insns, asm::KTIME_GET_NS_PRECISE, asm::FN_KTIME_GET_NS)
+}
+
+fn replace_helper(insns: &mut [Instruction], from: i32, to: i32) -> usize {
     let mut changed = 0;
     let mut i = 0;
     while i < insns.len() {
@@ -125,8 +141,8 @@ pub fn use_coarse_clock(insns: &mut [Instruction]) -> usize {
             i += 2;
             continue;
         }
-        if ins.is_builtin_call() && ins.imm == asm::FN_KTIME_GET_NS {
-            ins.imm = asm::FN_KTIME_GET_COARSE_NS;
+        if ins.is_builtin_call() && ins.imm == from {
+            ins.imm = to;
             changed += 1;
         }
         i += 1;
@@ -182,22 +198,30 @@ mod tests {
     }
 
     #[test]
+    fn precise_clock_calls_keep_their_helper() {
+        let mut insns = vec![Instruction::call(5), Instruction::call(asm::KTIME_GET_NS_PRECISE)];
+        assert_eq!(use_coarse_clock(&mut insns), 1);
+        assert_eq!(resolve_precise_clock(&mut insns), 1);
+        assert_eq!((insns[0].imm, insns[1].imm), (160, 5));
+    }
+
+    #[test]
     fn settings_tag() {
         assert_eq!(
             load_settings_tag(LoadSettings::traffic_stats(true)),
-            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
+            "forward_load_traffic_stats=1,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_tcp_latency=0,forward_load_bridge_kfunc=0"
         );
         assert_eq!(
             load_settings_tag(LoadSettings::default()),
-            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=0"
+            "forward_load_traffic_stats=0,forward_load_terminals=0,forward_load_terminal_pacing=0,forward_load_tcp_latency=0,forward_load_bridge_kfunc=0"
         );
         assert_eq!(
-            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: false, bridge_kfunc: true }),
-            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=0,forward_load_bridge_kfunc=1"
+            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: false, tcp_latency: false, bridge_kfunc: true }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=0,forward_load_tcp_latency=0,forward_load_bridge_kfunc=1"
         );
         assert_eq!(
-            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: true, bridge_kfunc: false }),
-            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=1,forward_load_bridge_kfunc=0"
+            load_settings_tag(LoadSettings { traffic_stats: false, terminals: true, terminal_pacing: true, tcp_latency: true, bridge_kfunc: false }),
+            "forward_load_traffic_stats=0,forward_load_terminals=1,forward_load_terminal_pacing=1,forward_load_tcp_latency=1,forward_load_bridge_kfunc=0"
         );
     }
 }

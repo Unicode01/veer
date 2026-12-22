@@ -79,6 +79,7 @@ When a pool is selected (`MWAN_CHOICE_POOL` or default), a zero-loop, zero-divis
 - **`http`**: calls `net.http.request` (`response_body: "text"`, `max_response_bytes: 4096`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
 - **`link`**: checks `net.link.get` `up` state only.
 - Up to 4 targets per WAN with ANY-pass semantics, configurable `rise` / `fall` hysteresis, EWMA RTT, manual `force_state` (`auto`/`up`/`down`), and automatic `dataplane.flows.evict` on IPv4 failover/recovery.
+- Next to the probes, the WAN table shows how long the clients' own TCP connections took to open over each line, when the host times them (config `tcp_latency`, `dataplane.latency.read`, host contract 46). It is shown only; choosing a line does not use it.
 
 ---
 

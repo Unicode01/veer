@@ -261,7 +261,7 @@ veer plugin records wan_core profiles            # record-set, record-delete
 veer plugin install vpn_core-0.23.0.veerpkg      # shows the package and asks; --yes skips the question
 veer plugin updates                              # update ID, history ID, rollback ID HISTORY_ID, uninstall ID
 veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
-veer show workers                                # interfaces, runtime, kernel-memory, egress-targets, devices, stats rules ...
+veer show workers                                # interfaces, runtime, kernel-memory, egress-targets, devices, latency, stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
 veer api POST /api/rules/toggle?id=3             # any route
 ```
@@ -434,6 +434,7 @@ A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…
 
 - `GET /api/egress-targets`: exit targets declared by plugins (`egress_target_plans`) with their state (`running`, `down`, `pending`), exit, SNAT address and traffic statistics.
 - `GET /api/dataplane/accounting?groups=1,2`: forward/reply packets and bytes of the accounting groups of policies; without `groups` it returns every group that is not zero.
+- `GET /api/dataplane/latency`: how long the TCP handshakes of outgoing connections took in the last one to two minutes, by exit (config `tcp_latency`, "How long connections take to open" in [the manual](README.md)): `{"enabled": true, "window_seconds": 97, "interfaces": [{"interface": "ppp0", "samples": 412, "late": 3, "median_us": 23400, "p90_us": 81000}]}`. `samples` counts the connections that opened within a second, `late` those that took longer; `median_us` and `p90_us` are the times in microseconds that half and nine tenths of `samples` stayed within, and are left out while `samples` is 0. An exit without connections is not listed. With the setting off, `enabled` is `false` and the list is empty.
 - `POST /api/dataplane/flows/evict`: evicts active flows by `client_ip`, `client_mac`, `rule_id`, `egress_id`, `in_interface` or `in_ifindex` and returns `{"flows": n}`.
 
 For details see "Policy record ABI v1" and "Evicting active flows" in `docs/PLUGIN.md`.
@@ -993,6 +994,7 @@ Common values of `status`:
   "tc_diagnostics": false,
   "kernel_tc_flow_cache": true,
   "device_table": true,
+  "tcp_latency": true,
   "ipv6_maps": true,
   "kernel_tcp_established_idle_timeout_seconds": 0,
   "kernel_tcp_established_idle_timeout_mode": "auto",
@@ -1026,7 +1028,7 @@ Common values of `status`:
 
 The fields of the TC flow cache also have two levels. The top-level `kernel_tc_flow_cache` is the configured value (`true` when not configured). `flow_cache` of the TC engine being `true` means that the core programs are writing and using the fast path records in the connection entries (`diag_flow_cache_hit` is the number of packets sent straight from a record); when it is configured but not in effect, `flow_cache_disabled_by` names the experimental feature that is the cause (`kernel_tc_reply_l2_cache` or `kernel_tc_redirect_neigh_fast`). Traffic statistics do not affect the cache: the example above has both on, and packets sent from a record count in the rule's traffic too.
 
-`device_table` being `true` means that the device table is enabled in the configuration (`device_table`, read at start, see [DEVICES.md](DEVICES.md)), not that the TC dataplane has been loaded successfully; the field is left out when it is off.
+`device_table` being `true` means that the device table is enabled in the configuration (`device_table`, read at start, see [DEVICES.md](DEVICES.md)), not that the TC dataplane has been loaded successfully; the field is left out when it is off. `tcp_latency` says the same of the handshake times.
 
 `ipv6_maps` of an engine being `true` means that this engine's IPv6 rule, flow and NAT maps have their full capacity; when `kernel_ipv6_maps` is off (the default) and the engine has no IPv6 rules yet, these maps are placeholders with 1 entry and the field is left out. The top-level `ipv6_maps` is `true` when any loaded engine has `true`, and is left out otherwise. `ipv6_maps_growth_ready` of an engine is `true` only when the engine has IPv6 rules, kept the placeholders for the time being because the IPv6 old bank had not drained, and that old bank has now drained (the rebuild that follows creates the IPv6 maps at full capacity); it is left out otherwise. See [KERNEL.md](KERNEL.md#ipv6-maps-on-demand).
 
@@ -2161,6 +2163,7 @@ The device table records the devices on the LAN by MAC address, and counts, limi
 - `removable` says whether the record of this device can be deleted (11.4): it has a record, is offline, and has no speed limit, block or fixed IP. `cleanup` at the top level of the list is `{"auto_cleanup_days": 30, "removable": 12}`: the number of days set for the automatic cleanup and the number of devices that can be deleted now.
 - `pacing` (only with the device table on): `available` says whether the dataplane can pace the speed limits (Linux 5.18 or later), `upload` and `download` whether that direction is paced now: a packet over the limit then waits in fq on the interface it leaves by instead of being dropped. A direction is paced when every interface it leaves by has fq (section 3.6 of [DEVICES.md](DEVICES.md)).
 - With `connections=1` (or `true`), every device in the device table has `connections`: the active connections that belong to it in the IPv4 flow table of the TC engine, counted like the current connections of egress NAT (a TCP connection, a UDP 5-tuple and an ICMP echo identifier each count 1). Devices that are not in the device table do not have the field. `connections_sampled_at_ms` is when these connections were counted: the result is reused for 5 seconds, and requests that come at the same time share one scan. Both fields are left out when the device table is off or the dataplane has no TC engine. Without this parameter the flow table is not scanned. Connections of the XDP engine are not counted.
+- With the handshake times on (config `tcp_latency`), every device in the device table has `tcp_latency`: `{"samples", "late", "median_us", "p90_us"}` of its own connections, as in `GET /api/dataplane/latency`.
 
 ### 11.2 Set the policy of a device
 

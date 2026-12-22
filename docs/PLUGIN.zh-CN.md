@@ -925,6 +925,8 @@ int tc_steer(struct __sk_buff *skb)
 
 记账读取接口（只读）：插件用 `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])`（需要 `dataplane.accounting_read` 权限；省略 `groups` 返回所有非零分组），HTTP 用 `GET /api/dataplane/accounting?groups=1,2`。返回 `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`。
 
+握手时延（只读）：`host.call("dataplane.latency.read", [])` 返回最近经各出口的 TCP 握手用了多久，内容与 `GET /api/dataplane/latency` 相同（[API.md](API.zh-CN.md)）；需要 `dataplane.flow_evict` 或 `dataplane.accounting_read` 权限。配置 `tcp_latency` 关闭时 `enabled` 为 `false`，`interfaces` 为空。单台终端的时延在 `devices.list` 里。特性 `dataplane.tcp_latency.v1`（SDK contract 46）。
+
 对应 feature 为 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.egress_targets.ipv6_route.v1`（IPv6 路由模式）、`dataplane.egress_targets.ipv6_nptv6.v1`（IPv6 前缀转换）、`dataplane.egress_targets.tcp_listener.v1`（TCP 交给本机监听端口）、`dataplane.accounting.v1`。
 
 #### 出口目标：`egress_target_plans`

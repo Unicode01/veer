@@ -285,6 +285,9 @@ veer_gocompat::go_json_struct! {
         /// blocking on the TC engine (docs/DEVICES.md). Read at start. Not
         /// in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// Times the TCP handshakes of egress NAT connections, per exit and
+        /// device (crate::tcp_latency). Read at start. Not in Go.
+        pub tcp_latency: bool => "tcp_latency" [omitempty],
         /// The kernel engines' IPv6 rule, flow and NAT maps are sized from
         /// the start. Off (the default), they are one-entry placeholders
         /// until an engine has an IPv6 rule (docs/KERNEL.md). Read at
@@ -1021,6 +1024,8 @@ veer_gocompat::go_json_struct! {
         /// Whether the TC dataplane runs with the terminal table
         /// (docs/DEVICES.md). Not in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// Config `tcp_latency`. Not in Go.
+        pub tcp_latency: bool => "tcp_latency" [omitempty],
         /// Whether an engine runs with sized IPv6 rule, flow and NAT maps
         /// (each engine's `ipv6_maps` says which). Not in Go.
         pub ipv6_maps: bool => "ipv6_maps" [omitempty],

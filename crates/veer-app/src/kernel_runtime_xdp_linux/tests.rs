@@ -48,6 +48,9 @@ fn egress_nat_stays_on_tc_while_the_device_table_is_on() {
     let opts = XdpPrepareOptions { device_table: true, ..Default::default() };
     let err = prepare_xdp_egress_nat_rule(&rule, &opts, &veth(1), &veth(2)).unwrap_err();
     assert_eq!(format!("{err:#}"), XDP_EGRESS_NAT_DEVICE_TABLE_REASON);
+    let opts = XdpPrepareOptions { tcp_latency: true, ..Default::default() };
+    let err = prepare_xdp_egress_nat_rule(&rule, &opts, &veth(1), &veth(2)).unwrap_err();
+    assert_eq!(format!("{err:#}"), XDP_EGRESS_NAT_TCP_LATENCY_REASON);
 }
 
 fn addr(literal: &str, family: &str) -> KernelPreparedAddr {
@@ -516,9 +519,9 @@ fn new_xdp_kernel_rule_runtime_takes_the_experimental_paths_and_limits() {
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_BRIDGE_XDP.into(), true);
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
     let rt = new_xdp_kernel_rule_runtime(Some(&cfg));
-    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true, device_table: false });
-    let rt = new_xdp_kernel_rule_runtime(Some(&Config { device_table: true, ..cfg.clone() }));
-    assert!(rt.conf.prepare_options.device_table);
+    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true, device_table: false, tcp_latency: false });
+    let rt = new_xdp_kernel_rule_runtime(Some(&Config { device_table: true, tcp_latency: true, ..cfg.clone() }));
+    assert!(rt.conf.prepare_options.device_table && rt.conf.prepare_options.tcp_latency);
     assert_eq!((rt.conf.rules_map_limit, rt.conf.flows_map_limit, rt.conf.nat_map_limit), (11, 22, 33));
     assert!(rt.as_engine_view().is_some() && rt.as_rule_support().is_some() && rt.as_reconcile_progress().is_some());
     assert!(rt.as_path_hold_releaser().is_none() && rt.as_with_plugin_catalog().is_none());

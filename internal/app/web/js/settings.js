@@ -802,7 +802,7 @@
       { id: 'accessMore', fold: 'advanced', keys: ['web_root_login', 'web_admin_groups', 'web_trusted_proxies'] }
     ],
     dataplane: [
-      { id: 'engine', keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'kernel_ipv6_maps'] },
+      { id: 'engine', keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'tcp_latency', 'kernel_ipv6_maps'] },
       { id: 'kernelMore', fold: 'advanced', grid: true, keys: ['kernel_engine_order', 'xdp_generic', 'kernel_rules_map_limit', 'kernel_flows_map_limit', 'kernel_nat_ports_map_limit', 'kernel_maps_preallocate', 'kernel_receive_steering', 'kernel_tcp_established_idle_timeout_seconds', 'kernel_nat_port_min', 'kernel_nat_port_max', 'max_workers', 'drain_timeout_hours'] },
       { id: 'experimental', fold: 'experimental', grid: true, prefix: 'experimental_features.' }
     ],

@@ -92,6 +92,11 @@ test('device sort values leave uncounted devices last', () => {
   assert.equal(app.getDeviceSortValue(counted, 'up'), -1, 'nothing is counted with the table off');
 });
 
+test('handshake times read as milliseconds', () => {
+  const app = loadDevices();
+  assert.deepEqual([400, 1540, 9940, 9960, 23_400, 812_345].map((us) => app.formatDeviceLatency(us)), ['0.4', '1.5', '9.9', '10', '23', '812']);
+});
+
 test('device limits read Mbit/s and send kbit/s', () => {
   const app = loadDevices();
   assert.deepEqual({ ...app.parseDeviceLimitMbit('') }, { kbps: 0 });

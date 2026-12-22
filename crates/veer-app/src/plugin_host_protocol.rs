@@ -193,11 +193,12 @@ mod tests {
     /// The installed bindings are exactly the declared table (Go's init).
     #[test]
     fn method_set_matches_capability_table() {
-        assert_eq!(plugin_host_control_methods().len(), 196);
+        assert_eq!(plugin_host_control_methods().len(), 197);
         assert!(plugin_host_method_allowed("files.read"));
         assert!(plugin_host_method_allowed("kv.get"));
         assert!(plugin_host_method_allowed("dataplane.flows.evict"));
         assert!(plugin_host_method_allowed("dataplane.accounting.read"));
+        assert!(plugin_host_method_allowed("dataplane.latency.read"));
         assert!(plugin_host_method_allowed("dataplane.egressTargets.list"));
         assert!(plugin_host_method_allowed("devices.list"));
         assert!(plugin_host_method_allowed("net.bridge.fdb.list"));

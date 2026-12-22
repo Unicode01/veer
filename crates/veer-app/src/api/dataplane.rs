@@ -1,4 +1,5 @@
-//! `/api/egress-targets`, `/api/dataplane/accounting` and
+//! `/api/egress-targets`, `/api/dataplane/accounting`,
+//! `/api/dataplane/latency` and
 //! `/api/dataplane/flows/evict` (crate::dataplane_policy).
 
 use veer_gocompat::json::{self, GoValue};
@@ -42,6 +43,19 @@ pub fn handle_dataplane_accounting(w: &mut ResponseWriter, r: &mut Request, pm: 
             write_json(w, 200, &go_value_from_serde(&serde_json::Value::Array(items)))
         }
         Err(err) => write_error(w, 500, &format!("read policy accounting: {err:#}")),
+    }
+}
+
+/// `GET /api/dataplane/latency`: the handshake times of each exit
+/// (crate::tcp_latency).
+pub fn handle_dataplane_latency(w: &mut ResponseWriter, pm: Pm<'_>) {
+    let view = match pm {
+        Some(pm) => pm.tcp_latency_view(),
+        None => Ok(crate::tcp_latency::disabled_view()),
+    };
+    match view {
+        Ok(view) => write_json(w, 200, &go_value_from_serde(&view)),
+        Err(err) => write_error(w, 500, &format!("read the handshake times: {err:#}")),
     }
 }
 

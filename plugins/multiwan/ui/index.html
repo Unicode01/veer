@@ -87,6 +87,8 @@
           'state.active': '运行中',
           'state.standby': '待机',
           'state.disabled': '已停用',
+          'latency.line': '客户端建连 {{median}} · 九成在 {{p90}} 内',
+          'latency.title': '最近一两分钟经这条线路的 {{count}} 个 TCP 连接，从发出请求到收到应答的时间；另有 {{late}} 个用了 1 秒以上。',
           'state.down': '故障',
           'state.up': '正常',
           'state.unknown': '探测中',
@@ -268,6 +270,8 @@
           'state.active': 'Active',
           'state.standby': 'Standby',
           'state.disabled': 'Disabled',
+          'latency.line': 'clients connect in {{median}} · nine in ten within {{p90}}',
+          'latency.title': 'Time to the answer of {{count}} TCP connections over this line in the last minute or two; {{late}} more took a second or longer.',
           'state.down': 'Down',
           'state.up': 'Up',
           'state.unknown': 'Probing',
@@ -1392,6 +1396,17 @@
         return (n >= 100 || Number.isInteger(n) ? String(Math.round(n)) : n.toFixed(1)) + ' ms';
       }
 
+      // How long the clients' connections took to open over the WAN, while
+      // the host times them.
+      function latencyLine(latency) {
+        if (!latency || !(Number(latency.samples) > 0)) return null;
+        const ms = function (us) { return rttText(us < 10000 ? us / 1000 : Math.round(us / 1000)); };
+        return h('span', {
+          className: 'mwan-sub',
+          title: T('latency.title', { count: latency.samples, late: Number(latency.late) || 0 })
+        }, [T('latency.line', { median: ms(latency.median_us), p90: ms(latency.p90_us) })]);
+      }
+
       function fillWanLive(live, w) {
         const health = w.health || {};
         const target = w.egress_target || {};
@@ -1404,8 +1419,9 @@
         redraw(live.share, [document.createTextNode(String(w.share_percent || 0) + '%')]);
         redraw(live.health, [
           pill(badge + (ov !== 'auto' ? ' [' + ov + ']' : ''), tone),
-          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
-        ]);
+          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')]),
+          latencyLine(w.tcp_latency)
+        ].filter(Boolean));
         redraw(live.traffic, [document.createTextNode(target.bytes != null || target.forward_bytes != null
           ? formatBytes(target.bytes || target.forward_bytes || 0)
           : '-')]);

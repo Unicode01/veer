@@ -959,6 +959,18 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
         };
         read_kernel_policy_accounting(map, groups)
     }
+
+    fn read_tcp_latency(&self) -> Result<Option<crate::tcp_latency::TcpLatencySnapshot>> {
+        use crate::kernel_tcp_latency_linux::{read_kernel_tcp_latency, KERNEL_TCP_LATENCY_MAP_NAME};
+        if !self.conf.enable_tcp_latency {
+            return Ok(None);
+        }
+        let coll = self.state.lock().coll.clone();
+        // On, with nothing forwarded in the kernel yet.
+        let Some(coll) = coll else { return Ok(Some(Default::default())) };
+        let map = coll.maps.get(KERNEL_TCP_LATENCY_MAP_NAME).ok_or_else(|| anyhow!("kernel object is missing map {KERNEL_TCP_LATENCY_MAP_NAME}"))?;
+        read_kernel_tcp_latency(map, crate::kernel_runtime_linux::kernel_monotonic_now_ns().0).map(Some)
+    }
 }
 
 #[cfg(test)]
@@ -1135,5 +1147,14 @@ impl KernelPolicyRuntime for crate::kernel_runtime_chain_linux::OrderedKernelRul
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("policy accounting is unavailable")))
+    }
+
+    fn read_tcp_latency(&self) -> Result<Option<crate::tcp_latency::TcpLatencySnapshot>> {
+        for policy in self.entries.iter().filter_map(|entry| entry.rt.as_policy()) {
+            if let Some(snapshot) = policy.read_tcp_latency()? {
+                return Ok(Some(snapshot));
+            }
+        }
+        Ok(None)
     }
 }

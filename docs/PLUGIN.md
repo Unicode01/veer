@@ -925,6 +925,8 @@ Rules:
 
 Reading the accounting (read only): a plugin uses `host.call("dataplane.accounting.read", [{"groups": [1, 2]}])` (needs the permission `dataplane.accounting_read`; without `groups` it returns all groups that are not zero), and HTTP uses `GET /api/dataplane/accounting?groups=1,2`. The result is `[{group, forward_packets, forward_bytes, reply_packets, reply_bytes}]`.
 
+Handshake times (read only): `host.call("dataplane.latency.read", [])` returns how long the TCP handshakes over each exit took lately, the object of `GET /api/dataplane/latency` ([API.md](API.md)); it needs the permission `dataplane.flow_evict` or `dataplane.accounting_read`. While config `tcp_latency` is off, `enabled` is `false` and `interfaces` is empty. A device's own times are in `devices.list`. Feature `dataplane.tcp_latency.v1` (SDK contract 46).
+
 The corresponding features are `dataplane.policy.v1`, `dataplane.egress_targets.v1`, `dataplane.egress_targets.ipv6_route.v1` (IPv6 route mode), `dataplane.egress_targets.ipv6_nptv6.v1` (IPv6 prefix translation), `dataplane.egress_targets.tcp_listener.v1` (TCP for a listener on this host) and `dataplane.accounting.v1`.
 
 #### Exit targets: `egress_target_plans`

@@ -76,6 +76,7 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "dataplane.egress_targets.tcp_listener.v1",
     "dataplane.flow_evict.v1",
     "dataplane.accounting.v1",
+    "dataplane.tcp_latency.v1",
     "dataplane.kfuncs.handoff.v1",
     "dataplane.kfuncs.handoff_ingress.v1",
     "dataplane.kfuncs.wan.v1",
@@ -125,6 +126,7 @@ pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailabili
         ("dataplane.policy.v1", "TC policy record"),
         ("dataplane.egress_targets.v1", "TC egress targets"),
         ("dataplane.accounting.v1", "TC policy accounting"),
+        ("dataplane.tcp_latency.v1", "TC handshake times"),
     ] {
         status.insert(feature.into(), plugin_host_feature_status_from_checks(name, &[&caps.tc, &caps.bpf_map_per_cpu_array]));
     }

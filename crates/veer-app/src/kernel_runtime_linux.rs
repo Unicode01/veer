@@ -859,6 +859,9 @@ pub struct TcRuntimeConf {
     /// packet its departure time: they can pace the rate limits
     /// (docs/DEVICES.md 3.6).
     pub enable_terminal_pacing: bool,
+    /// The handshakes of egress NAT connections are timed (config
+    /// `tcp_latency`, crate::tcp_latency).
+    pub enable_tcp_latency: bool,
 }
 
 impl TcRuntimeConf {
@@ -868,6 +871,7 @@ impl TcRuntimeConf {
             traffic_stats: self.enable_traffic_stats,
             terminals: self.enable_device_table,
             terminal_pacing: self.enable_terminal_pacing,
+            tcp_latency: self.enable_tcp_latency,
             bridge_kfunc: self.enable_bridge_kfunc,
         }
     }
@@ -1043,6 +1047,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         (nat_port_min, nat_port_max) = (cfg.kernel_nat_port_min, cfg.kernel_nat_port_max);
         conf.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
         conf.enable_device_table = cfg.device_table;
+        conf.enable_tcp_latency = cfg.tcp_latency;
         conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.enable_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG);
         conf.enable_diag_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
@@ -1200,6 +1205,9 @@ impl LinuxKernelRuleRuntime {
         }
         if conf.enable_device_table {
             reason.push_str("; device_table enabled");
+        }
+        if conf.enable_tcp_latency {
+            reason.push_str("; tcp_latency enabled");
         }
         if conf.enable_diagnostics {
             reason.push_str("; kernel_tc_diag experimental path enabled");
@@ -4374,8 +4382,8 @@ pub fn load_embedded_kernel_object_spec(settings: KernelLoadSettings) -> Result<
 }
 
 /// `loadEmbeddedKernelCollectionSpec` for the given object bytes (tests
-/// load the object from disk). The terminal table's maps get one entry
-/// each while it is off.
+/// load the object from disk). The maps of the terminal table and of the
+/// handshake times get one entry each while they are off.
 pub fn load_kernel_collection_spec_from_bytes(object: &[u8], settings: KernelLoadSettings) -> Result<CollectionSpec> {
     if object.is_empty() {
         return Err(anyhow!("embedded tc eBPF object is empty; build {KERNEL_TC_OBJECT_NAME} before compiling"));
@@ -4384,6 +4392,7 @@ pub fn load_kernel_collection_spec_from_bytes(object: &[u8], settings: KernelLoa
         CollectionSpec::from_bytes(object).map_err(|err| anyhow::Error::from(err).context("load embedded tc eBPF object"))?;
     spec.set_kernel_load_settings(settings).map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
     veer_ebpf::capacity::apply_terminal_capacities(&mut spec, settings.terminals)
+        .and_then(|()| veer_ebpf::capacity::apply_tcp_latency_capacity(&mut spec, settings.tcp_latency))
         .map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
     if kernel_coarse_clock_supported() {
         spec.use_coarse_clock();
@@ -6621,7 +6630,7 @@ mod tests {
     #[test]
     fn no_program_uses_more_maps_than_the_kernel_takes() {
         let Some(_) = embedded_spec() else { return };
-        let settings = KernelLoadSettings { traffic_stats: true, terminals: true, terminal_pacing: true, ..Default::default() };
+        let settings = KernelLoadSettings { traffic_stats: true, terminals: true, terminal_pacing: true, tcp_latency: true, ..Default::default() };
         let spec = load_embedded_kernel_object_spec(settings).unwrap();
         for (name, program) in &spec.programs {
             let maps: BTreeSet<String> = program.map_references().into_iter().collect();
@@ -6644,6 +6653,19 @@ mod tests {
             assert_eq!(sizes, if terminals { vec![4095, 4096, 4096] } else { vec![1, 1, 1] });
             let conf = TcRuntimeConf { enable_device_table: terminals, ..Default::default() };
             assert_eq!(conf.load_settings(), settings);
+        }
+    }
+
+    /// The same for the handshake times.
+    #[test]
+    fn the_tcp_latency_setting_folds_and_sizes_its_map() {
+        let Some(_) = embedded_spec() else { return };
+        for tcp_latency in [false, true] {
+            let conf = TcRuntimeConf { enable_tcp_latency: tcp_latency, ..Default::default() };
+            let spec = conf.load_collection_spec().unwrap();
+            let value = spec.variable_value(veer_ebpf::fold::TCP_LATENCY_VARIABLE).expect("the load-time setting");
+            assert_eq!(value, &(tcp_latency as u32).to_ne_bytes());
+            assert_eq!(spec.maps[names::TCP_LATENCY].max_entries, if tcp_latency { 2048 } else { 1 });
         }
     }
 

@@ -4,8 +4,10 @@
 //! exists before its device is registered taking the device's index within
 //! about a second, counters of both directions, blocking, a rate limit's
 //! drops, every packet of an existing flow counted once across fast-path
-//! windows for both NAT types, the off setting's one-entry maps, and a
-//! policy that is in the maps before the programs attach.
+//! windows for both NAT types, the off setting's one-entry maps, a policy
+//! that is in the maps before the programs attach, and the handshake times
+//! (crate::tcp_latency) of a device's connections over a line with a known
+//! delay.
 //!
 //! `#[ignore]`d: run them on the test box inside the wrapper of
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
@@ -59,7 +61,11 @@ fn tc_running(t: &EgressNATIntegrationTopology, device_table: bool) -> (Tc, Rule
 }
 
 fn tc_running_rule(device_table: bool, rule: Rule) -> (Tc, Rule) {
-    let rt = Tc::new(&Config { device_table, ..Default::default() });
+    tc_running_config(&Config { device_table, ..Default::default() }, rule)
+}
+
+fn tc_running_config(cfg: &Config, rule: Rule) -> (Tc, Rule) {
+    let rt = Tc::new(cfg);
     let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
     let result = results.get(&rule.id).cloned().unwrap_or_default();
     assert!(result.running && result.engine == KERNEL_ENGINE_TC && result.error.is_empty(), "egress NAT = {result:?}, want running tc");
@@ -464,4 +470,66 @@ fn root_device_table_hook_programs_policies_before_the_programs_attach() {
     // same ones and writes nothing.
     rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
     assert!(tcp_opens(&t), "a connection opens after another reconcile");
+}
+
+/// Opens `count` connections one after the other and closes them. The
+/// backend accepts them without a word.
+fn open_connections(t: &EgressNATIntegrationTopology, port: u16, count: usize) -> Vec<std::io::Result<Duration>> {
+    let target: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{port}").parse().unwrap();
+    in_named_netns(&t.client_ns, move || {
+        (0..count)
+            .map(|_| {
+                let started = Instant::now();
+                TcpStream::connect_timeout(&target, Duration::from_secs(8)).map(|_| started.elapsed())
+            })
+            .collect()
+    })
+}
+
+/// The delay of everything the backend sends.
+fn backend_delay(t: &EgressNATIntegrationTopology, delay: &str) {
+    must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.backend_ns, "tc", "qdisc", "replace", "dev", &t.backend_ns_if, "root", "netem", "delay", delay]);
+}
+
+/// The handshake times by exit and device are the line's delay, for both
+/// kinds of NAT; a refused connection has none, and an answer after the SYN
+/// was sent again is late.
+#[test]
+#[ignore = "root: needs tc netem, the egress NAT topology and the wrapper's namespaces"]
+fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
+    const CONNECTIONS: usize = 20;
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    let cfg = Config { device_table: true, tcp_latency: true, ..Default::default() };
+    let listen: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{BULK_PORT}").parse().unwrap();
+    let _listener = in_named_netns(&t.backend_ns, move || TcpListener::bind(listen)).expect("backend listener");
+    for nat_type in [EGRESS_NAT_TYPE_SYMMETRIC, EGRESS_NAT_TYPE_FULL_CONE] {
+        let (rt, _rule) = tc_running_config(&cfg, egress_nat_rule_of(&t, "tcp", nat_type));
+        let table = table_on(&rt, &t);
+        let device = *table.snapshot_indices().get(&client_mac(&t)).expect("the client is registered from the bridge's neighbour table");
+        let exit = veer_sys::netlink::link_by_name(&t.uplink_host_if).expect("the uplink").attrs.index as u32;
+        let read = || rt.0.as_policy().expect("policy runtime").read_tcp_latency().expect("read").expect("the times are on");
+        assert!(read().counts.is_empty(), "{nat_type}: nothing opened yet");
+
+        backend_delay(&t, "40ms");
+        assert!(open_connections(&t, ECHO_PORT, 3).iter().all(|result| result.is_err()), "nobody listens there");
+        assert!(read().counts.is_empty(), "{nat_type}: a refused connection has no handshake");
+        let mut took: Vec<Duration> = open_connections(&t, BULK_PORT, CONNECTIONS).into_iter().map(|result| result.expect("connect")).collect();
+        took.sort();
+        let snapshot = read();
+        assert_eq!(snapshot.counts.keys().copied().collect::<Vec<_>>(), [(exit, device)], "{nat_type}: {snapshot:?}");
+        let times = snapshot.counts[&(exit, device)];
+        let (median, p90) = (times.quantile_us(0.5).unwrap(), times.quantile_us(0.9).unwrap());
+        eprintln!("{nat_type}: the client waited {:?} (median), the dataplane counted median {median} us, p90 {p90} us", took[CONNECTIONS / 2]);
+        assert_eq!((times.samples(), times.late), (CONNECTIONS as u64, 0), "{nat_type}: {times:?}");
+        // 40 ms lie in the bucket from 32.8 to 49.2 ms.
+        assert!((32_768..=49_152).contains(&median) && (32_768..=65_536).contains(&p90), "{nat_type}: median {median} us, p90 {p90} us: {times:?}");
+
+        backend_delay(&t, "1200ms");
+        assert!(open_connections(&t, BULK_PORT, 1).iter().all(|result| result.is_ok()), "{nat_type}: the slow line");
+        let times = read().counts[&(exit, device)];
+        assert_eq!((times.samples(), times.late), (CONNECTIONS as u64, 1), "{nat_type}: {times:?}");
+        // Answers of the slow line are still under way.
+        std::thread::sleep(Duration::from_millis(2500));
+    }
 }

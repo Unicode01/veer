@@ -674,6 +674,19 @@ impl MultiWanPlugin {
             .collect()
     }
 
+    /// Adds to each WAN how long the TCP connections of the clients took to
+    /// open over it lately (`{samples, late, median_us, p90_us}`), when the
+    /// host times them. An older host has no such method.
+    fn attach_tcp_latency(host: &Host, snapshot: &mut Value) {
+        let Ok(view) = host.call("dataplane.latency.read", json!([])) else { return };
+        let exits = js::array(g(&view, "interfaces"));
+        for wan in snapshot["wans"].as_array_mut().into_iter().flatten() {
+            if let Some(latency) = exits.iter().find(|exit| text(exit, "interface") == text(wan, "interface")) {
+                wan["tcp_latency"] = latency.clone();
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_status_snapshot(
         &self,
@@ -1139,6 +1152,7 @@ impl MultiWanPlugin {
                     read_only,
                 );
                 snap["events"] = Value::Array(self.load_events(host));
+                Self::attach_tcp_latency(host, &mut snap);
                 Ok(Outcome::Value(snap))
             }
             "interfaces" => Ok(Outcome::Value(Self::list_candidate_interfaces(host))),

@@ -436,6 +436,16 @@ volatile const __u32 forward_load_terminals = 0;
  */
 volatile const __u32 forward_load_terminal_pacing = 0;
 #define FORWARD_TERMINAL_PACING_ON (forward_load_terminal_pacing != 0)
+/* The handshake times of egress NAT connections: see tcp_latency_v4. */
+volatile const __u32 forward_load_tcp_latency = 0;
+#define FORWARD_TCP_LATENCY_ON (forward_load_tcp_latency != 0)
+/*
+ * bpf_ktime_get_ns for what needs better than the tick of the coarse clock,
+ * which the loader puts in place of that helper everywhere else: a number of
+ * its own (KTIME_GET_NS_PRECISE, veer-ebpf/src/asm.rs) that the loader turns
+ * into the helper's after that.
+ */
+static __u64 (*const forward_ktime_get_ns_precise)(void) = (void *)0x7eec105;
 /*
  * The bridge path kfunc of the optional kernel module (tc_bridge_links). Off,
  * the loader also turns its call into the poison helper call, so the
@@ -1212,6 +1222,51 @@ struct bpf_map_def SEC("maps") terminal_stats = {
 };
 
 /*
+ * How long TCP handshakes take (FORWARD_TCP_LATENCY_ON): the time from the
+ * SYN of an IPv4 egress NAT connection to the SYN-ACK that answers it, by
+ * the interface it leaves on and the device it comes from (0 while the
+ * terminal table is off or does not know it). The reply program counts it
+ * once per connection, when the SYN-ACK passes; note_tcp_latency_v4.
+ *
+ * buckets are times: bucket 0 is below 256 us, and then two for each
+ * doubling, [2^e, 1.5 * 2^e) and [1.5 * 2^e, 2^(e+1)) us, up to one second.
+ * An answer later than that is counted in late instead, as the client has
+ * sent its SYN again by then (RFC 6298 starts at one second), and which one
+ * was answered is not known.
+ *
+ * Nothing has to clear the counters: time is cut into slots of 2^36 ns
+ * (69 s), a window belongs to one slot, and the first handshake of a new
+ * slot takes over the older window. User space adds up the windows of the
+ * current slot and the one before it (kernel_tcp_latency_linux.rs).
+ */
+#define FORWARD_TCP_LATENCY_SLOT_SHIFT 36
+#define FORWARD_TCP_LATENCY_BUCKETS 25
+#define FORWARD_TCP_LATENCY_LATE_US 1000000
+
+struct tcp_latency_key {
+	__u32 ifindex;
+	__u32 terminal;
+};
+
+struct tcp_latency_window {
+	__u32 slot;
+	__u32 late;
+	__u32 buckets[FORWARD_TCP_LATENCY_BUCKETS];
+	__u32 pad;
+};
+
+struct tcp_latency_value {
+	struct tcp_latency_window windows[2];
+};
+
+struct bpf_map_def SEC("maps") tcp_latency_v4 = {
+	.type = BPF_MAP_TYPE_LRU_PERCPU_HASH,
+	.key_size = sizeof(struct tcp_latency_key),
+	.value_size = sizeof(struct tcp_latency_value),
+	.max_entries = 2048,
+};
+
+/*
  * Keys and values the NAT paths and the next-hop cache build for map calls.
  * They live here rather than on the stack: 5.15 verifiers do not count a
  * store narrower than 8 bytes as a write of its stack slot, so paths that
@@ -1228,7 +1283,8 @@ struct bpf_map_def SEC("maps") terminal_stats = {
  * handle_egress_nat_forward_existing's, which it holds across the fast path
  * and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's and
  * bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
- * terminal_key terminal_of_source's.
+ * terminal_key terminal_of_source's, latency_key note_tcp_latency_v4's.
+ * Nothing writes latency_zero: it is the value new entries start with.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
@@ -1245,6 +1301,8 @@ struct tc_scratch_keys {
 	struct terminal_id_key terminal_key;
 	__u32 bridge_link_key;
 	struct veer_bridge_path_v1 bridge_path;
+	struct tcp_latency_key latency_key;
+	struct tcp_latency_value latency_zero;
 };
 
 struct bpf_map_def SEC("maps") scratch_keys = {
@@ -6083,6 +6141,12 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	}
 }
 
+/* When an egress NAT connection opens, precise where its handshake is timed. */
+static __always_inline __u64 flow_open_time(void)
+{
+	return FORWARD_TCP_LATENCY_ON ? forward_ktime_get_ns_precise() : bpf_ktime_get_ns();
+}
+
 static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, const struct flow_key_v4 *front_key)
 {
 	struct flow_key_v4 reply_key = {};
@@ -6090,7 +6154,7 @@ static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, 
 	struct flow_value_v4 *front_value = lookup_scratch_flow_v4();
 	struct flow_value_v4 *reply_value = lookup_scratch_flow_aux_v4();
 	struct flow_value_v4 *front_flow;
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = flow_open_time();
 	__u64 session_id = new_flow_session_id();
 	__u16 nat_port = 0;
 	__u8 created_front = 0;
@@ -6176,7 +6240,7 @@ static __always_inline int handle_egress_nat_forward_full_cone_new(struct __sk_b
 	struct flow_value_v4 *front_value = lookup_scratch_flow_v4();
 	struct flow_value_v4 *reply_value = lookup_scratch_flow_aux_v4();
 	struct flow_value_v4 *front_flow;
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = flow_open_time();
 	__u64 session_id = new_flow_session_id();
 	__u16 nat_port = 0;
 	__u8 count_udp_now = 0;
@@ -6686,6 +6750,76 @@ static __always_inline int try_fullnat_reply_fast(struct __sk_buff *skb, const s
 	}
 }
 
+/*
+ * Counts the handshake that this SYN-ACK completes on the far side (see
+ * tcp_latency_v4). reply is the flow's reply entry as the SYN left it, so its
+ * last_seen_ns is when that passed: a SYN that is sent again does not renew
+ * it.
+ */
+static __always_inline void note_tcp_latency_v4(const struct packet_ctx *ctx, const struct flow_key_v4 *reply_key, const struct flow_value_v4 *reply)
+{
+	const __u8 syn_ack = FORWARD_TCP_FLAG_SYN | FORWARD_TCP_FLAG_ACK;
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	struct tcp_latency_value *value;
+	struct tcp_latency_window *window;
+	__u64 now = forward_ktime_get_ns_precise();
+	__u64 us;
+	__u32 bucket = 0;
+	__u32 slot = now >> FORWARD_TCP_LATENCY_SLOT_SHIFT;
+
+	if (!keys || (reply->flags & FORWARD_FLOW_FLAG_EGRESS_NAT) == 0 || (ctx->tcp_flags & syn_ack) != syn_ack)
+		return;
+	if (reply->last_seen_ns == 0 || now <= reply->last_seen_ns)
+		return;
+	us = (now - reply->last_seen_ns) / 1000;
+
+	keys->latency_key.ifindex = reply_key->ifindex;
+	keys->latency_key.terminal = reply->terminal;
+	value = bpf_map_lookup_elem(&tcp_latency_v4, &keys->latency_key);
+	if (!value) {
+		bpf_map_update_elem(&tcp_latency_v4, &keys->latency_key, &keys->latency_zero, BPF_NOEXIST);
+		value = bpf_map_lookup_elem(&tcp_latency_v4, &keys->latency_key);
+		if (!value)
+			return;
+	}
+	window = &value->windows[slot & 1];
+	if (window->slot != slot) {
+		__builtin_memset(window, 0, sizeof(*window));
+		window->slot = slot;
+	}
+	if (us >= FORWARD_TCP_LATENCY_LATE_US) {
+		window->late++;
+		return;
+	}
+	if (us >= 256) {
+		__u32 v = us >> 7;
+
+		/* v becomes 2 or 3: the leading bit and the one that halves its range. */
+		bucket = 1;
+		if (v >= 2 << 8) {
+			v >>= 8;
+			bucket += 16;
+		}
+		if (v >= 2 << 4) {
+			v >>= 4;
+			bucket += 8;
+		}
+		if (v >= 2 << 2) {
+			v >>= 2;
+			bucket += 4;
+		}
+		if (v >= 2 << 1) {
+			v >>= 1;
+			bucket += 2;
+		}
+		bucket += v & 1;
+	}
+	/* The verifier does not follow the sum above. */
+	asm volatile("" : "+r"(bucket));
+	if (bucket < FORWARD_TCP_LATENCY_BUCKETS)
+		window->buckets[bucket]++;
+}
+
 static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_key_v4 *reply_key, struct flow_value_v4 *flow, __u8 flow_bank)
 {
 	struct flow_key_v4 front_key = {};
@@ -6768,6 +6902,8 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
+			if (FORWARD_TCP_LATENCY_ON)
+				note_tcp_latency_v4(ctx, reply_key, reply_value);
 			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;

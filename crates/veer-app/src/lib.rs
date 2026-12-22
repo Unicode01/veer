@@ -108,6 +108,8 @@ pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nptv6_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_tcp_latency_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_prepared_rule;
 pub mod kernel_rule_id;
 pub mod kernel_runtime;
@@ -416,6 +418,7 @@ pub mod shared_proxy_tls;
 #[cfg(feature = "sites")]
 pub mod shared_site_domain;
 pub mod system_accounts;
+pub mod tcp_latency;
 pub mod tls_cli;
 pub mod token_cli;
 #[cfg(any(feature = "userspace-forward", feature = "sites"))]

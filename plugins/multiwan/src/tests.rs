@@ -550,6 +550,15 @@ fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
     let st_ok = h.query("status", json!({}));
     assert_eq!(st_ok["wans"][0]["health"]["last_rtt_ms"], json!(15)); // 14600 us -> 15 ms
 
+    // A host without dataplane.latency.read, then one that times handshakes.
+    assert!(st_ok["wans"][0]["tcp_latency"].is_null());
+    let latency = json!({"interface": "eth0", "samples": 40, "late": 2, "median_us": 23400, "p90_us": 81000});
+    let view = json!({"enabled": true, "window_seconds": 90, "interfaces": [latency.clone(), {"interface": "ppp7", "samples": 1, "late": 0}]});
+    fake.adapter("dataplane.latency.read", move |_| Ok(view.clone()));
+    let st_latency = h.query("status", json!({}));
+    assert_eq!(st_latency["wans"][0]["interface"], json!("eth0"));
+    assert_eq!(st_latency["wans"][0]["tcp_latency"], latency);
+
     // Read-only mode blocks write actions while allowing status queries
     let ro_status = h
         .run(

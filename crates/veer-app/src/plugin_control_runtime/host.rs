@@ -514,6 +514,7 @@ impl PluginControlHost {
         let dataplane = vm.new_object();
         set(&dataplane, "flows", object(&[("evict", Self::dataplane_flows_evict)])?)?;
         set(&dataplane, "accounting", object(&[("read", Self::dataplane_accounting_read)])?)?;
+        set(&dataplane, "latency", object(&[("read", Self::dataplane_latency_read)])?)?;
         set(&dataplane, "egressTargets", object(&[("list", Self::dataplane_egress_targets_list)])?)?;
         let devices = object(&[("list", Self::devices_list)])?;
 

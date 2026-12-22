@@ -446,6 +446,7 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/stats/current-conns",
     "/api/egress-targets",
     "/api/dataplane/accounting",
+    "/api/dataplane/latency",
     "/api/dataplane/flows/evict",
     "/api/devices",
     "/api/devices/",

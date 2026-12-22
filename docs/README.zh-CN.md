@@ -278,6 +278,7 @@ Authorization: Bearer <api_key>
 - `kernel_tc_flow_cache`：TC 连接缓存，默认开启；只跑大量短连接时可设为 `false`，取舍见下文 Dataplane 一节
 - `xdp_generic`：网卡驱动没有原生 XDP 时，允许 XDP 程序（XDP 转发引擎和 XDP 插件）以 generic 模式挂载，默认开启；设为 `false` 只允许原生模式。旧配置 `experimental_features` 里的同名项不再生效，部署脚本会删除它
 - `device_table`：终端表，默认关闭。开启后 TC 数据面按 LAN 终端（MAC 地址）计数、限速和断流，接口见 [API.md](API.zh-CN.md#11-终端表接口)，设计见 [DEVICES.md](DEVICES.zh-CN.md)。启动时读取，改动后重启（热重启即可）生效
+- `tcp_latency`：TC 数据面是否统计经 Egress NAT 出去的 TCP 连接的握手时延，按出口和终端分开，默认 `false`，见下文“连接建立要多久”。启动时读取
 - `web_tls`：管理面使用 HTTPS，`deploy.sh` 新安装写为 `true`；配置里没有这一项时按 `false` 处理，所以升级前的配置继续用明文 HTTP。`web_tls_cert_file` / `web_tls_key_file`：自备证书和私钥（PEM，相对路径相对安装目录），两项须同时设置；不设时使用自签证书。见下文“管理面 HTTPS”
 - `experimental_features`：实验特性开关，默认都应保持关闭，按需验证后再开
 
@@ -404,7 +405,7 @@ TC 与 XDP 选择建议：
 - `XDP` 可用但应按目标拓扑单独验证
 - `xdp_generic` 默认开启：XDP 转发引擎在 veth 和 bridge 成员口上优先用 generic 模式，其他接口先试原生模式；用了 XDP 转发引擎、网卡又没有原生 XDP 时，会以 generic 模式挂载，而不是退回 TC。只想在原生 XDP 网卡上用 XDP 时设为 `false`
 - `bridge_xdp`、`kernel_tc_*` 系列开关都属于实验路径
-- 开启 `device_table` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（终端表只在 TC 引擎上），运行时视图的回退原因里写明
+- 开启 `device_table` 或 `tcp_latency` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（两者都只在 TC 引擎上），运行时视图的回退原因里写明
 
 终端表（`device_table: true`）：TC 数据面按 LAN 终端的 MAC 地址给经路由器上网的 IPv4 Egress NAT 连接记上终端编号，每个终端上行、下行各计字节、包数和丢包数，可以分别限速（超出的包丢弃）或整体断流。LAN 接口是 Egress NAT 条目的 `parent_interface`，daemon 跟着这些接口的邻居表登记终端；计数只在接口查询时读取，策略变更和 daemon 退出时写入数据库，空闲时没有周期任务和磁盘写入。IPv6、端口转发、终端与路由器本机之间的流量和 XDP 引擎上的流量不在范围内。范围、开销和限制见 [DEVICES.md](DEVICES.zh-CN.md)。
 
@@ -460,6 +461,17 @@ Egress NAT 的 `protocol` 含 `icmp` 时，ICMP 回显请求和应答以标识�
 - 填了具体容量就按所填的建，可以超过这些上限。主机内存够用、需要容纳更多连接时可以填大；想少占内存时，只填 `kernel_flows_map_limit` 就能让两种 map 一起变小。
 - 这里的内存是内核报告的整机内存，识别不到容器或 cgroup 的更低限制，这类环境请直接填容量。
 - 热重启按原有大小和原有的分配方式接管 map：旧版本预先分配的 map 会保留到引擎重新创建 map 时，即引擎下一次重建时或 map 空闲时（在此之前运行视图显示它们低于期望容量）。旧版本已经扩到超过上限的 map 会保持原大小，直到引擎下次重建 map；最迟在冷重启时变小。热重启回 v0.7.0 或更早的版本时，旧版本认为按连接取内存的 map 不兼容，会改用新建的 map（数据面冷启动），内核里的连接随之中断；那个版本的 `hot-restart check` 会给出 `cold`。
+
+### 连接建立要多久
+
+打开 `tcp_latency` 后，TC 数据面记下每条出站连接从 SYN 到应答它的 SYN-ACK 用了多久。这就是到服务器的往返时间，走的是连接实际用的线路，目标是用户实际访问的地方，不发任何探测包。统计按连接出去的接口分开；开着 `device_table` 时还按来源终端分开。
+
+- 在哪里看：“终端”页面、`multiwan` 插件的 WAN 表、`GET /api/dataplane/latency` 和 `veer show latency`；其他插件用 `dataplane.latency.read` 读取。
+- 显示什么：最近一到两分钟的连接数、一半连接不超过的时间（中位数），以及九成连接不超过的时间。时间按区间记录，每翻一倍分两个区间，所以数值可能差四分之一左右；它用来比较线路、发现线路变慢，不是精确测量。
+- 用了一秒或更久的连接单独计数（`late`），不进入上面的时间：那时客户端已经重发过 SYN。这类连接很多，说明丢包或线路过载。被拒绝或一直没有应答的连接不计。
+- 覆盖范围：经 Egress NAT 的 IPv4 TCP 连接，包括走出口目标的。IPv6、端口转发、UDP 和路由器本机的连接不统计。
+- 走代理出口（`vpn_core` 的 TUN 接口）时，本机的核心自己应答 SYN，往往还没有连到服务器，所以这个时间只说明核心应答得多快，说明不了它后面那段路。由代理核心直接从内核接手的连接（`tcp_listener_port`）不统计。
+- 开销：连接的第一个包用更精细的时钟，应答包加一次计数。其他包的开销不变；关闭时加载的程序与没有这项功能时相同。重启后重新开始计数，热重启也一样。
 
 ### 把收到的包分给多个 CPU
 

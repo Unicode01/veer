@@ -2383,7 +2383,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   const results = {
     multiwan: {
       status: { enabled: true, active: true, healthy_wans: 1, enabled_wans: 1, active_tier: 1, active_rules: 0, total_rules: 0, steer_interfaces: ['br-lan'], warnings: [], events: [],
-        wans: [{ key: 'fiber', name: 'Fiber', interface: 'eth1', egress_id: 63001, tier: 1, weight: 10, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'], health: { ewma_rtt_ms: 12 } }] }
+        wans: [{ key: 'fiber', name: 'Fiber', interface: 'eth1', egress_id: 63001, tier: 1, weight: 10, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'], health: { ewma_rtt_ms: 12 }, tcp_latency: { samples: 40, late: 2, median_us: 9400, p90_us: 81000 } }] }
     },
     ddns: {
       status: { summary: { total: 7, enabled: 7, synced: 5, error: 2, waiting: 0 }, profiles: [{ key: 'home', state: 'synced', fqdn: 'home.example.com', credential_configured: true, current_ipv4: '203.0.113.7', last_ipv4: '203.0.113.7', resolved_interface: 'eth1', last_update_at: 1765590000000, last_error: '' }], history: [] },
@@ -2433,6 +2433,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('运行状态', 'Status') }).locator('.veer-stat-value')).toHaveText(text('运行中', 'Active'));
   await expect(mwanKpis.locator('.veer-stat').filter({ hasText: text('健康 / 启用 WAN', 'Healthy / Enabled WANs') }).locator('.veer-stat-value')).toHaveText('1 / 1');
   await expect(mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' })).toHaveCount(1);
+  await expect(mwan.locator('tr').filter({ hasText: 'Fiber (fiber)' })).toContainText(text('客户端建连 9.4 ms · 九成在 81 ms 内', 'clients connect in 9.4 ms · nine in ten within 81 ms'));
   await expect(mwan.locator('main')).not.toContainText('[object ');
   // The editors stay closed until asked for; the switches are checkboxes and
   // the choices send their codes, not their labels.
@@ -3034,9 +3035,9 @@ test('devices page shows rates from two samples, connections and host names as t
     return {
       enabled: true, capacity: 4095, sampled_at_ms: at, connections_sampled_at_ms: at,
       devices: [
-        { mac: '02:00:00:00:00:0b', hostname: '', reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, sources: ['table', 'reservation'], upload_bytes: 4096 + grow * 5 * 2048, download_bytes: 8192 + grow * 5 * 10240, connections: 3 },
+        { mac: '02:00:00:00:00:0b', hostname: '', reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, sources: ['table', 'reservation'], upload_bytes: 4096 + grow * 5 * 2048, download_bytes: 8192 + grow * 5 * 10240, connections: 3, tcp_latency: { samples: 0, late: 0 } },
         { mac: '02:00:00:00:00:0c', hostname: 'tv', addresses: [], interface: 'br-lan', port: '', online: false, sources: ['lease'], upload_bytes: 0, download_bytes: 0 },
-        { mac: '02:00:00:00:00:0a', hostname: hostile, addresses: ['192.168.1.10', '2001:db8:1::a', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table', 'lease', 'neighbour'], upload_bytes: 6 * MiB + grow * 5 * 2 * MiB, download_bytes: 9 * MiB + grow * 5 * 3 * MiB, connections: 12 }
+        { mac: '02:00:00:00:00:0a', hostname: hostile, addresses: ['192.168.1.10', '2001:db8:1::a', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table', 'lease', 'neighbour'], upload_bytes: 6 * MiB + grow * 5 * 2 * MiB, download_bytes: 9 * MiB + grow * 5 * 3 * MiB, connections: 12, tcp_latency: { samples: 40, late: 2, median_us: 23400, p90_us: 81000 } }
       ]
     };
   };
@@ -3075,7 +3076,12 @@ test('devices page shows rates from two samples, connections and host names as t
   await expect(first.locator('td.device-rate').nth(0)).toHaveText('2.0 MB/s');
   await expect(first.locator('td.device-rate').nth(1)).toHaveText('3.0 MB/s');
   await expect(first.locator('.device-more')).toHaveText('+2');
-  await expect(first.locator('td.device-connections')).toHaveText('12');
+  await expect(first.locator('td.device-connections .mono')).toHaveText('12');
+  const latency = first.locator('td.device-connections .device-sub');
+  await expect(latency).toHaveText(zh ? '握手 23 ms' : 'opens in 23 ms');
+  await expect(latency).toHaveAttribute('title', zh
+    ? '最近一两分钟 40 个 TCP 连接：一半在 23 ms 内建立，九成在 81 ms 内。 另有 2 个用了 1 秒以上。'
+    : '40 TCP connections in the last minute or two: half opened within 23 ms, nine in ten within 81 ms. 2 more took a second or longer.');
   const printer = rows.nth(1);
   await expect(printer.locator('.device-name')).toHaveText('printer');
   await expect(printer.locator('td.device-rate').nth(0)).toHaveText('2.0 KB/s');

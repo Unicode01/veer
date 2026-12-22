@@ -1084,6 +1084,7 @@ fn root_policy_egress_target_statistics_reach_the_process_manager() {
     }
     let mut cfg = pipeline_cfg(&plugins_root.0);
     cfg.experimental.insert(crate::config::EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
+    cfg.tcp_latency = true;
     let rt = Arc::new(Tc::new(&cfg));
     let rule = egress_nat_rule(t);
     reconcile(&rt, &rule, vec![target(2, &wan2.host_if)], "initial");
@@ -1125,6 +1126,13 @@ fn root_policy_egress_target_statistics_reach_the_process_manager() {
     assert!(of_target.speed_in > 0 && of_target.speed_out > 0, "{stats:?}");
     let shown = pm.egress_target_status_values();
     assert_eq!((shown[0]["bytes_in"].as_i64(), shown[0]["active_flows"].as_i64()), (Some(of_target.bytes_in), Some(3)), "GET /api/egress-targets counts the same: {shown:?}");
+
+    // GET /api/dataplane/latency: each exit has the handshakes over it.
+    let latency = pm.tcp_latency_view().unwrap();
+    assert_eq!(latency["enabled"], json!(true));
+    let samples: BTreeMap<&str, u64> =
+        latency["interfaces"].as_array().unwrap().iter().map(|item| (item["interface"].as_str().unwrap(), item["samples"].as_u64().unwrap())).collect();
+    assert_eq!(samples, BTreeMap::from([(t.uplink_host_if.as_str(), 1), (wan2.host_if.as_str(), 3)]), "{latency}");
 }
 
 /// The target's state and address once it settles, or what it has at the

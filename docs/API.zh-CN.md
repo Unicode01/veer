@@ -261,7 +261,7 @@ veer plugin records wan_core profiles            # record-set、record-delete
 veer plugin install vpn_core-0.23.0.veerpkg      # 列出插件包信息后询问；--yes 不再询问
 veer plugin updates                              # update ID、history ID、rollback ID HISTORY_ID、uninstall ID
 veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
-veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、stats rules ...
+veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、latency、stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
@@ -434,6 +434,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 - `GET /api/egress-targets`：插件声明的出口目标（`egress_target_plans`）及其状态（`running`、`down`、`pending`）、出口、SNAT 地址和流量统计。
 - `GET /api/dataplane/accounting?groups=1,2`：策略记账分组的 forward/reply 包数和字节数；省略 `groups` 返回所有非零分组。
+- `GET /api/dataplane/latency`：最近一到两分钟出站连接的 TCP 握手时延，按出口分开（配置 `tcp_latency`，见[手册](README.zh-CN.md)“连接建立要多久”）：`{"enabled": true, "window_seconds": 97, "interfaces": [{"interface": "ppp0", "samples": 412, "late": 3, "median_us": 23400, "p90_us": 81000}]}`。`samples` 是一秒内建立的连接数，`late` 是用时更久的连接数；`median_us` 和 `p90_us` 是 `samples` 里一半和九成连接不超过的时间，单位微秒，`samples` 为 0 时没有这两项。没有连接的出口不列出。没有打开这项配置时 `enabled` 为 `false`，列表为空。
 - `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex` 驱逐活跃 flow，返回 `{"flows": n}`。
 
 详见 `docs/PLUGIN.md` 的“策略记录 ABI v1”和“活跃 flow 驱逐”。
@@ -993,6 +994,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
   "tc_diagnostics": false,
   "kernel_tc_flow_cache": true,
   "device_table": true,
+  "tcp_latency": true,
   "ipv6_maps": true,
   "kernel_tcp_established_idle_timeout_seconds": 0,
   "kernel_tcp_established_idle_timeout_mode": "auto",
@@ -1026,7 +1028,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配置值（未配置时默认 `true`）；TC 引擎的 `flow_cache` 为 `true` 表示核心程序正在写入并使用连接表项里的快路径记录（`diag_flow_cache_hit` 是直接从记录发出的包数），配置开启却未生效时 `flow_cache_disabled_by` 给出原因所在的实验特性（`kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast`）。流量统计不影响缓存：上例同时开启了两者，从记录发出的包也计入规则流量。
 
-`device_table` 为 `true` 表示配置里开启了终端表（`device_table`，启动时读取，见 [DEVICES.md](DEVICES.zh-CN.md)），不代表 TC 数据面已经加载成功；关闭时省略这个字段。
+`device_table` 为 `true` 表示配置里开启了终端表（`device_table`，启动时读取，见 [DEVICES.md](DEVICES.zh-CN.md)），不代表 TC 数据面已经加载成功；关闭时省略这个字段。 `tcp_latency` 同样只说明配置里打开了握手时延统计。
 
 引擎的 `ipv6_maps` 为 `true` 表示这个引擎的 IPv6 规则、flow 和 NAT map 已按容量建好；`kernel_ipv6_maps` 关闭（默认）且引擎还没有 IPv6 规则时这些 map 是 1 项的占位 map，字段省略。顶层 `ipv6_maps` 在任一已加载引擎为 `true` 时为 `true`，否则省略。引擎的 `ipv6_maps_growth_ready` 只在引擎已有 IPv6 规则、因 IPv6 old bank 未排空而暂时保留占位 map、且该 old bank 现已排空时为 `true`（随后的重建会按容量建好 IPv6 map），其他时候省略。见 [KERNEL.md](KERNEL.zh-CN.md#ipv6-map-按需建立)。
 
@@ -2161,6 +2163,7 @@ perf report
 - `removable` 表示这台终端的记录能不能删（11.4）：有记录、离线、没有限速和断流、没有固定 IP。列表顶层的 `cleanup` 是 `{"auto_cleanup_days": 30, "removable": 12}`：自动清理的天数设置和现在能删的终端数。
 - `pacing`（只在终端表开启时有）：`available` 表示数据面能不能让限速排队（Linux 5.18 及以上），`upload` 和 `download` 表示这个方向现在是否排队：超过限速的包在它出去的网卡的 fq 里等，而不是被丢掉。一个方向出去的网卡全都是 fq 时才排队（[DEVICES.zh-CN.md](DEVICES.zh-CN.md) 第 3.6 节）。
 - 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
+- 打开握手时延统计（配置 `tcp_latency`）时，终端表里的每台终端多一个 `tcp_latency`：它自己的连接的 `{"samples", "late", "median_us", "p90_us"}`，含义同 `GET /api/dataplane/latency`。
 
 ### 11.2 设置终端策略
 

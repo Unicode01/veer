@@ -769,6 +769,7 @@ pub fn build_api_mux(d: ApiDeps, auth: &Arc<WebAuth>) -> ServeMux {
     get_only(&mut mux, "/api/stats/current-conns", &d, |w, r, d| stats::handle_list_current_conns(w, r, d.db.as_ref(), d.pm.as_ref()));
     get_only(&mut mux, "/api/egress-targets", &d, |w, r, d| dataplane::handle_list_egress_targets(w, r, d.pm.as_ref()));
     get_only(&mut mux, "/api/dataplane/accounting", &d, |w, r, d| dataplane::handle_dataplane_accounting(w, r, d.pm.as_ref()));
+    get_only(&mut mux, "/api/dataplane/latency", &d, |w, _r, d| dataplane::handle_dataplane_latency(w, d.pm.as_ref()));
     auth_route(&mut mux, "/api/dataplane/flows/evict", &d, |w, r, d| {
         if r.method != "POST" {
             method_not_allowed(w);

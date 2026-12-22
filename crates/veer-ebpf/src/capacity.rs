@@ -164,6 +164,15 @@ pub fn apply_terminal_capacities(spec: &mut CollectionSpec, terminals: bool) -> 
     Ok(())
 }
 
+/// The handshake times (tcp_latency_v4) hold one entry while the setting is
+/// off: no program reaches them then. Objects without the map are left alone.
+pub fn apply_tcp_latency_capacity(spec: &mut CollectionSpec, tcp_latency: bool) -> Result<()> {
+    if tcp_latency {
+        return Ok(());
+    }
+    set_collection_map_capacity(spec, names::TCP_LATENCY, 1, false, "TCP handshake times")
+}
+
 /// The reply next-hop cache holds one entry while its experimental path is
 /// off (config `kernel_tc_reply_l2_cache`): the programs test the flag of
 /// nat_config_v4 before every access, so nothing reaches it then, and its

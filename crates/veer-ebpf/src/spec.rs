@@ -554,6 +554,9 @@ impl CollectionSpec {
         if self.variables.contains_key(fold::TERMINAL_PACING_VARIABLE) || settings.terminal_pacing {
             folded += self.set_load_setting(fold::TERMINAL_PACING_VARIABLE, settings.terminal_pacing)?;
         }
+        if self.variables.contains_key(fold::TCP_LATENCY_VARIABLE) || settings.tcp_latency {
+            folded += self.set_load_setting(fold::TCP_LATENCY_VARIABLE, settings.tcp_latency)?;
+        }
         if self.variables.contains_key(fold::BRIDGE_KFUNC_VARIABLE) || settings.bridge_kfunc {
             folded += self.set_load_setting(fold::BRIDGE_KFUNC_VARIABLE, settings.bridge_kfunc)?;
         }
@@ -748,12 +751,15 @@ mod tests {
     /// Reads of the terminal table's pacing setting: one in each place its
     /// limiter is inlined (terminal_admit).
     const TC_TERMINAL_PACING_READS: usize = 39;
+    /// Reads of the handshake times' setting: where the reply programs time
+    /// one, and the clock of the programs that open egress NAT flows.
+    const TC_LATENCY_READS: usize = 11;
 
     #[test]
     fn tc_object_folds_and_switches_like_go() {
         let Some(data) = object("internal/app/ebpf/forward-tc-bpf.o") else { return };
         let spec = CollectionSpec::from_bytes(&data).unwrap();
-        assert_eq!(counts(&spec), (40, 72));
+        assert_eq!(counts(&spec), (40, 73));
         let rodata = &spec.maps[".rodata"];
         assert_eq!((rodata.map_type, rodata.flags & BPF_F_RDONLY_PROG), (MapType::ARRAY, BPF_F_RDONLY_PROG));
         assert!(spec.variable(fold::TRAFFIC_STATS_VARIABLE).unwrap().constant());
@@ -767,7 +773,9 @@ mod tests {
                 .sum()
         };
         assert_eq!(kfunc_calls(&spec), TC_BRIDGE_KFUNC_CALLS);
-        for (stats, terminals, terminal_pacing, bridge_kfunc) in [(false, false, false, false), (true, false, false, true), (false, true, true, false), (true, true, true, true)] {
+        for (stats, terminals, terminal_pacing, tcp_latency, bridge_kfunc) in
+            [(false, false, false, false, false), (true, false, false, true, true), (false, true, true, false, false), (true, true, true, true, true)]
+        {
             let mut spec = spec.clone();
             // Go's numbers (docs/riir/spike-ebpf.md): 356 folded reads and
             // 212 switched clock calls over the TC object; the shared NAT
@@ -787,16 +795,17 @@ mod tests {
             // reads of the traffic statistics, 3 of the terminal table and 4
             // clock calls: 283. The bridge path kfunc adds
             // TC_BRIDGE_KFUNC_READS reads of its setting: 436 + those.
-            let settings = fold::LoadSettings { traffic_stats: stats, terminals, terminal_pacing, bridge_kfunc };
-            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 436 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS);
+            let settings = fold::LoadSettings { traffic_stats: stats, terminals, terminal_pacing, tcp_latency, bridge_kfunc };
+            assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 436 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS + TC_LATENCY_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINALS_VARIABLE).unwrap(), &(terminals as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINAL_PACING_VARIABLE).unwrap(), &(terminal_pacing as u32).to_ne_bytes());
+            assert_eq!(spec.variable_value(fold::TCP_LATENCY_VARIABLE).unwrap(), &(tcp_latency as u32).to_ne_bytes());
             assert_eq!(spec.use_coarse_clock(), 283);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // any setting is left.
-            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
+            for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::TCP_LATENCY_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {
                 assert_no_unfolded_read(&spec, setting);
             }
             // Off, the kfunc's calls are poison helper calls: the programs
@@ -827,6 +836,13 @@ mod tests {
         assert_no_unfolded_read(&only_terminals, fold::TERMINALS_VARIABLE);
         assert_eq!(only_terminals.fold_variable(fold::BRIDGE_KFUNC_VARIABLE, 1).unwrap(), TC_BRIDGE_KFUNC_READS);
         assert_eq!(only_terminals.fold_variable(fold::TERMINAL_PACING_VARIABLE, 1).unwrap(), TC_TERMINAL_PACING_READS);
+        assert_eq!(only_terminals.fold_variable(fold::TCP_LATENCY_VARIABLE, 1).unwrap(), TC_LATENCY_READS);
+        // The handshake times' map, one entry while they are off.
+        let mut sized = spec.clone();
+        crate::capacity::apply_tcp_latency_capacity(&mut sized, true).unwrap();
+        assert_eq!((sized.maps[names::TCP_LATENCY].max_entries, sized.maps[names::TCP_LATENCY].value_size), (2048, 224));
+        crate::capacity::apply_tcp_latency_capacity(&mut sized, false).unwrap();
+        assert_eq!(sized.maps[names::TCP_LATENCY].max_entries, 1);
         // The helper the pacing calls: once in each of those places.
         let set_tstamp_calls: usize = spec
             .programs

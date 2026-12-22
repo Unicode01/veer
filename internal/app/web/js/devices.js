@@ -228,6 +228,31 @@
     return cell;
   }
 
+  // A time in microseconds as milliseconds with two or three digits.
+  app.formatDeviceLatency = function formatDeviceLatency(us) {
+    const ms = Number(us) / 1000;
+    return ms < 10 ? String(Math.round(ms * 10) / 10) : String(Math.round(ms));
+  };
+
+  // The live connections, and how long the last TCP connections took to
+  // open while the dataplane times them.
+  function connectionsCell(device) {
+    if (!counted(device) || device.connections == null) return app.createCell(dash(), 'device-connections');
+    const cell = app.createNode('td', { className: 'device-connections' });
+    cell.appendChild(app.createNode('span', { className: 'mono', text: Number(device.connections).toLocaleString() }));
+    const latency = device.tcp_latency;
+    if (latency && Number(latency.samples) > 0) {
+      const title = [app.t('devices.latency.title', {
+        count: Number(latency.samples).toLocaleString(),
+        median: app.formatDeviceLatency(latency.median_us),
+        p90: app.formatDeviceLatency(latency.p90_us)
+      })];
+      if (Number(latency.late) > 0) title.push(app.t('devices.latency.late', { count: Number(latency.late).toLocaleString() }));
+      cell.appendChild(app.createNode('span', { className: 'device-sub', text: app.t('devices.latency', { ms: app.formatDeviceLatency(latency.median_us) }), title: title.join(' ') }));
+    }
+    return cell;
+  }
+
   function deviceLabel(device) {
     return app.deviceDisplayName(device) || device.mac;
   }
@@ -383,9 +408,7 @@
       row.appendChild(app.createCell(rateNode(rate ? rate.up : null), 'device-rate'));
       row.appendChild(app.createCell(rateNode(rate ? rate.down : null), 'device-rate'));
       row.appendChild(totalCell(device));
-      row.appendChild(app.createCell(counted(device) && device.connections != null
-        ? app.createNode('span', { className: 'mono', text: Number(device.connections).toLocaleString() })
-        : dash(), 'device-connections'));
+      row.appendChild(connectionsCell(device));
       row.appendChild(statusCell(device));
       row.appendChild(actionsCell(device));
       return row;

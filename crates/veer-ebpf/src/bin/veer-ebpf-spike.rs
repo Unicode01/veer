@@ -215,6 +215,7 @@ mod linux {
             folded = spec.set_kernel_load_settings(settings)?;
             if capacities.is_some() {
                 capacity::apply_terminal_capacities(&mut spec, settings.terminals)?;
+                capacity::apply_tcp_latency_capacity(&mut spec, settings.tcp_latency)?;
                 capacity::apply_reply_l2_cache_capacity(&mut spec, false)?;
             }
         }
@@ -284,10 +285,12 @@ mod linux {
         // also sizes its maps.
         let terminals = settings.iter().any(|(name, value)| name == fold::TERMINALS_VARIABLE && *value != 0);
         let terminal_pacing = settings.iter().any(|(name, value)| name == fold::TERMINAL_PACING_VARIABLE && *value != 0);
+        let tcp_latency = settings.iter().any(|(name, value)| name == fold::TCP_LATENCY_VARIABLE && *value != 0);
         // So is the bridge path kfunc, whose call the loader poisons while
         // it is off.
         let bridge_kfunc = settings.iter().any(|(name, value)| name == fold::BRIDGE_KFUNC_VARIABLE && *value != 0);
-        settings.retain(|(name, _)| name != fold::TERMINALS_VARIABLE && name != fold::TERMINAL_PACING_VARIABLE && name != fold::BRIDGE_KFUNC_VARIABLE);
+        let own = [fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::TCP_LATENCY_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE];
+        settings.retain(|(name, _)| !own.contains(&name.as_str()));
         let mut ok = true;
         if let Some(path) = args.one("tc") {
             let bytes = read(path)?;
@@ -295,7 +298,7 @@ mod linux {
                 let case = format!("tc-s{}{suffix}", stats as u8);
                 ok &= run_case(&case, || {
                     let started = Instant::now();
-                    let load_settings = LoadSettings { traffic_stats: stats, terminals, terminal_pacing, bridge_kfunc };
+                    let load_settings = LoadSettings { traffic_stats: stats, terminals, terminal_pacing, tcp_latency, bridge_kfunc };
                     let (mut spec, folded, switched) = prepare(&bytes, Some(load_settings), true, Some(capacities))?;
                     let folded = folded + apply_settings(&mut spec, &settings)?;
                     let coll = Collection::new_with_options(&spec, &stats_opts())?;

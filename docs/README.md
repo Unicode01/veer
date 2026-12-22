@@ -278,6 +278,7 @@ Main settings:
 - `kernel_tc_flow_cache`: the TC flow cache, on by default; `false` can make sense when almost all traffic is short connections, see the trade-offs in the Dataplane section below
 - `xdp_generic`: allows XDP programs (the XDP forwarding engine and XDP plugins) to attach in generic mode when the network driver has no native XDP, on by default; `false` allows native mode only. The entry of the same name in an old configuration's `experimental_features` no longer has any effect, and the deployment script deletes it
 - `device_table`: the device table, off by default. When on, the TC dataplane counts, limits and blocks traffic per LAN device (MAC address); the API is in [API.md](API.md#11-device-table), the design in [DEVICES.md](DEVICES.md). Read at start, so a change needs a restart (a hot restart is enough)
+- `tcp_latency`: whether the TC dataplane times the TCP handshakes of connections that go out through egress NAT, per exit and per device, `false` by default, see "How long connections take to open" below. Read at start
 - `web_tls`: HTTPS for the management interface; `deploy.sh` writes `true` in new installations. Without the setting it counts as `false`, so configurations from before an upgrade go on with plain HTTP. `web_tls_cert_file` / `web_tls_key_file`: your own certificate and private key (PEM, relative paths start at the installation directory); set both or neither, and without them a self-signed certificate is used. See "HTTPS for the management interface" below
 - `experimental_features`: switches for experimental features; keep them all off by default and turn one on only after verifying it
 
@@ -404,7 +405,7 @@ Choosing between TC and XDP:
 - `XDP` works, but should be verified separately on the target topology
 - `xdp_generic` is on by default: the XDP forwarding engine prefers generic mode on veth and on bridge member ports and tries native mode first on other interfaces. When the XDP engine is used and the network card has no native XDP, it attaches in generic mode instead of falling back to TC. Set it to `false` to use XDP only on cards with native XDP
 - `bridge_xdp` and the `kernel_tc_*` switches are experimental paths
-- With `device_table` on, egress NAT is not given to the XDP engine but falls back to TC (the device table exists only in the TC engine); the fallback reason in the runtime view says so
+- With `device_table` or `tcp_latency` on, egress NAT is not given to the XDP engine but falls back to TC (both exist only in the TC engine); the fallback reason in the runtime view says so
 
 The device table (`device_table: true`): the TC dataplane marks the IPv4 egress NAT connections that go out through the router with a device number, by the MAC address of the LAN device. For each device it counts bytes, packets and drops for upload and download separately, and it can limit the rate of each (packets above it are dropped) or block the device altogether. The LAN interfaces are the `parent_interface` of the egress NAT entries, and the daemon follows the neighbour tables of these interfaces to register devices. Counters are read only when an API asks, and written to the database when a policy changes or the daemon exits; when idle there is no periodic task and no disk write. IPv6, port forwards, traffic between a device and the router itself, and traffic on the XDP engine are outside its scope. Scope, cost and limits are in [DEVICES.md](DEVICES.md).
 
@@ -460,6 +461,17 @@ With `kernel_flows_map_limit` and `kernel_nat_ports_map_limit` at `0`, the TC an
 - A configured capacity is used as it is, also above these limits. Configure one when the host has the memory for more connections, or when it should use less: `kernel_flows_map_limit` alone is enough to make both maps smaller.
 - The memory counted is that of the whole machine as the kernel reports it. A lower memory limit of a container or cgroup is not seen; configure the capacity there.
 - A hot restart takes over the maps at the size they have, and as they allocate: the preallocated maps of an earlier version stay until the engine creates its maps anew, at its next rebuild or once they are idle (until then the runtime view shows them below the wanted size). Maps that an earlier version let grow beyond the limit keep that size until the engine next creates them anew, at the latest with a cold restart. A hot restart back to v0.7.0 or earlier finds maps that allocate per entry incompatible and falls back to fresh maps (a cold restart of the dataplane), which ends the connections in the kernel; that version's `hot-restart check` says `cold`.
+
+### How long connections take to open
+
+With `tcp_latency` on, the TC dataplane takes the time from the SYN of an outgoing connection to the SYN-ACK that answers it. That is the round trip to the server over the line the connection really uses, for the places the users really go to, without a single probe packet. It is counted by the interface the connection leaves on and, with `device_table` on, by the device it comes from.
+
+- Where it is shown: the Devices page, the WAN table of the `multiwan` plugin, `GET /api/dataplane/latency` and `veer show latency`; other plugins read it with `dataplane.latency.read`.
+- What is shown: the number of connections of the last one to two minutes, the time half of them stayed within (the median) and the time nine in ten stayed within. The times are kept in ranges of which each doubling has two, so a value can be off by about a quarter; it is meant for comparing lines and for seeing a line get slow, not for measuring.
+- A connection that took a second or longer is counted on its own (`late`) and does not enter the times: the client has sent its SYN again by then. Many of these mean loss or an overloaded line. A connection that was refused or never answered is not counted.
+- What it covers: IPv4 TCP connections through egress NAT, those of exit targets included. IPv6, port forwards, UDP and the router's own connections are not timed.
+- Behind a proxy exit (a TUN interface of `vpn_core`), the core on this machine answers the SYN itself, often before it has reached the server, so the time says how fast the core answers and nothing about the way behind it. Connections that a proxy core takes from the kernel (`tcp_listener_port`) are not timed.
+- The cost: a finer clock for the first packet of a connection and one counter for its answer. Every other packet costs the same as before, and with the setting off the programs are the same as without it. The counts begin again at a restart, a hot restart included.
 
 ### Spreading received packets over the CPUs
 

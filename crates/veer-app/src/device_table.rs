@@ -529,6 +529,10 @@ pub struct DeviceView {
     /// Its live flows in the dataplane, when the list counted them
     /// (docs/DEVICES.md 7.4): devices of the terminal table only.
     pub connections: Option<u64>,
+    /// How long its TCP connections took to open lately, when the dataplane
+    /// times them (config `tcp_latency`): devices of the terminal table
+    /// only.
+    pub tcp_latency: Option<crate::tcp_latency::TcpLatencyHistogram>,
     /// The flow entries a policy write that blocked the device removed
     /// (docs/DEVICES.md 8.2); only when it did evict.
     pub evicted: Option<u64>,
@@ -588,6 +592,9 @@ impl DeviceView {
         });
         if let Some(connections) = self.connections {
             out["connections"] = serde_json::json!(connections);
+        }
+        if let Some(latency) = &self.tcp_latency {
+            out["tcp_latency"] = latency.to_json();
         }
         if let Some(evicted) = self.evicted {
             out["evicted"] = serde_json::json!(evicted);
@@ -1498,10 +1505,28 @@ impl crate::procmgr::ProcessManager {
             self.attach_device_table_maps(table);
         }
         let mut list = self.inventory_with_cleanup(true)?;
+        self.attach_device_tcp_latency(&mut list);
         if connections {
             self.attach_device_connections(&mut list);
         }
         Ok(list)
+    }
+
+    /// Gives each device of the terminal table the handshake times of its
+    /// connections, while the dataplane times them.
+    fn attach_device_tcp_latency(&self, list: &mut DeviceList) {
+        let Some(table) = self.enabled_device_table() else { return };
+        let by_device = match self.tcp_latency_snapshot() {
+            Ok(Some(snapshot)) => snapshot.by_device(),
+            Ok(None) => return,
+            Err(err) => return log::printf!("devices: read the handshake times: {err:#}"),
+        };
+        let indices = table.snapshot_indices();
+        for device in &mut list.devices {
+            if let Some(index) = indices.get(&device.mac) {
+                device.tcp_latency = Some(by_device.get(index).copied().unwrap_or_default());
+            }
+        }
     }
 
     /// Gives each device of the terminal table its live flows: the kernel

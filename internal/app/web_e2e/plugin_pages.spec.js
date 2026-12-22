@@ -1067,6 +1067,7 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
     wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, wan_id: w.data.wan_id, egress_id: 63001 + i, tier: w.data.tier, weight: w.data.weight,
       share_percent: Math.round(100 / 8), ring_slots: 32, role: ['active', 'standby', 'down', 'disabled'][i % 4], probe_mode: w.data.probe_mode, probe_targets: w.data.probe_targets,
       ipv6_mode: w.data.ipv6_mode, ipv6_prefix: w.data.ipv6_prefix, egress_target: { bytes: 123456789 * (i + 1), ipv6: { status: 'waiting' } },
+      tcp_latency: i % 2 ? undefined : { samples: 12345, late: 67, median_us: 23400, p90_us: 181000 },
       health: { ewma_rtt_ms: 12 + i, last_error: i % 4 === 2 ? longError : '', override_mode: i === 3 ? 'down' : 'auto' } })),
     events: Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 60000, kind: i % 2 ? 'failover' : 'probe_down', wan: wans[i % 8].key + '-' + longKey, detail: longError })) };
   const rules = Array.from({ length: 15 }, (_, i) => ({ key: 'rule' + (i + 1), enabled: i % 4 !== 3, data: {

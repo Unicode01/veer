@@ -858,6 +858,7 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
             Some(groups) => format!("/api/dataplane/accounting?groups={}", query_escape(groups)),
             None => "/api/dataplane/accounting".to_string(),
         },
+        "latency" => "/api/dataplane/latency".to_string(),
         "stats" => {
             let of = args.arg(1, "what to show stats of (rules, sites, ranges, egress-nats)")?;
             match of {
@@ -1281,7 +1282,7 @@ Examples:
 const SHOW_USAGE: &str = "Usage:
   veer show interfaces | host-network | tags | workers | runtime | kernel-memory
   veer show egress-targets | devices | conns | plugin-sdk-contract
-  veer show accounting [--groups 1,2]
+  veer show latency | accounting [--groups 1,2]
   veer show stats rules | sites | ranges | egress-nats
 
 Prints what the panel shows, as JSON.

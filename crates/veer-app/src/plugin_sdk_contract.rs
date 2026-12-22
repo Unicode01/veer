@@ -73,8 +73,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// holds the packets of a paced device limit, and `leaf` in
 /// `net.qdisc.list` (`control.net_qdisc.fq.v1`). 45: `tcp_listener_port` of
 /// `egress_target_plans` records, a listener on this host that takes the
-/// target's TCP (`dataplane.egress_targets.tcp_listener.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 45;
+/// target's TCP (`dataplane.egress_targets.tcp_listener.v1`). 46:
+/// `dataplane.latency.read`, how long TCP handshakes take on each exit
+/// (`dataplane.tcp_latency.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 46;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -240,7 +242,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 196);
+        assert_eq!(decoded.control.capabilities.len(), 197);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

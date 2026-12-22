@@ -65,6 +65,7 @@
   "kernel_tc_flow_cache": true,
   "xdp_generic": true,
   "device_table": false,
+  "tcp_latency": false,
   "kernel_ipv6_maps": false,
   "kernel_maps_preallocate": false,
   "kernel_receive_steering": false,

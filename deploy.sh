@@ -1610,6 +1610,7 @@ hardcoded_defaults = OrderedDict([
     ("kernel_tc_flow_cache", True),
     ("xdp_generic", True),
     ("device_table", False),
+    ("tcp_latency", False),
     ("kernel_ipv6_maps", False),
     ("kernel_maps_preallocate", False),
     ("kernel_receive_steering", False),

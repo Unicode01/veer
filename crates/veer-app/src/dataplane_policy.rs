@@ -699,6 +699,12 @@ pub trait KernelPolicyRuntime {
         let _ = groups;
         Err(anyhow!("policy accounting is unavailable"))
     }
+
+    /// The handshake times of the last minutes (config `tcp_latency`,
+    /// crate::tcp_latency); None while this engine does not time them.
+    fn read_tcp_latency(&self) -> Result<Option<crate::tcp_latency::TcpLatencySnapshot>> {
+        Ok(None)
+    }
 }
 
 /// What a refresh of the egress targets on some exits did.
@@ -745,6 +751,8 @@ pub fn go_value_from_serde(value: &Value) -> veer_gocompat::json::GoValue {
 pub trait DataplanePolicyController: Send + Sync {
     fn evict_flows(&self, request: &Value) -> Result<FlowEvictResult>;
     fn read_policy_accounting(&self, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>>;
+    /// `{enabled, window_seconds, interfaces}` (crate::tcp_latency).
+    fn read_tcp_latency(&self) -> Result<Value>;
     fn egress_targets(&self) -> Vec<Value>;
 }
 
@@ -769,7 +777,7 @@ pub fn platform_flow_evict_resolver() -> &'static dyn FlowEvictResolver {
 }
 
 impl crate::procmgr::ProcessManager {
-    fn dataplane_policy_runtime(&self) -> Option<&dyn KernelPolicyRuntime> {
+    pub(crate) fn dataplane_policy_runtime(&self) -> Option<&dyn KernelPolicyRuntime> {
         self.kernel_runtime.as_deref().and_then(|runtime| runtime.as_policy())
     }
 
@@ -826,6 +834,10 @@ impl DataplanePolicyController for ProcessManagerDataplanePolicy {
 
     fn read_policy_accounting(&self, groups: Option<&[u32]>) -> Result<Vec<PolicyAccountingGroup>> {
         self.manager()?.read_dataplane_policy_accounting(groups)
+    }
+
+    fn read_tcp_latency(&self) -> Result<Value> {
+        self.manager()?.tcp_latency_view()
     }
 
     fn egress_targets(&self) -> Vec<Value> {

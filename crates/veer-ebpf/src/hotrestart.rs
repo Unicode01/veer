@@ -62,6 +62,7 @@ pub mod names {
     pub const TERMINAL_IDS: &str = "terminal_ids";
     pub const TERMINALS: &str = "terminals";
     pub const TERMINAL_STATS: &str = "terminal_stats";
+    pub const TCP_LATENCY: &str = "tcp_latency_v4";
     /// The next hops of the experimental reply path, programs only; never
     /// preserved.
     pub const REPLY_L2_CACHE_V4: &str = "reply_l2_cache_v4";

@@ -173,6 +173,10 @@ pub const XDP_GENERIC_UNSAFE_OFFLOAD_FEATURES: &[&str] = &["rx", "tx", "sg", "ts
 pub const XDP_EGRESS_NAT_DEVICE_TABLE_REASON: &str =
     "xdp dataplane egress nat takeover is off while device_table is enabled: the device table runs on the tc engine";
 
+/// The same while the handshake times are on.
+pub const XDP_EGRESS_NAT_TCP_LATENCY_REASON: &str =
+    "xdp dataplane egress nat takeover is off while tcp_latency is enabled: handshakes are timed on the tc engine";
+
 /// Go `xdpPrepareOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XdpPrepareOptions {
@@ -181,6 +185,8 @@ pub struct XdpPrepareOptions {
     /// The TC object carries the terminal table (config `device_table`),
     /// which this engine does not have: egress NAT entries stay on TC.
     pub device_table: bool,
+    /// The same for the handshake times (config `tcp_latency`).
+    pub tcp_latency: bool,
 }
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
@@ -386,6 +392,7 @@ pub fn new_xdp_kernel_rule_runtime(cfg: Option<&Config>) -> XdpKernelRuleRuntime
         conf.prepare_options.enable_bridge = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_BRIDGE_XDP);
         conf.prepare_options.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
         conf.prepare_options.device_table = cfg.device_table;
+        conf.prepare_options.tcp_latency = cfg.tcp_latency;
         conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.rules_map_limit = cfg.kernel_rules_map_limit;
         conf.flows_map_limit = cfg.kernel_flows_map_limit;
@@ -3297,6 +3304,9 @@ pub fn prepare_xdp_kernel_rule(rule: &Rule, opts: &XdpPrepareOptions) -> Result<
 pub fn prepare_xdp_egress_nat_rule(rule: &Rule, opts: &XdpPrepareOptions, in_link: &Link, out_link: &Link) -> Result<Vec<PreparedXDPKernelRule>> {
     if opts.device_table {
         return Err(anyhow!("{XDP_EGRESS_NAT_DEVICE_TABLE_REASON}"));
+    }
+    if opts.tcp_latency {
+        return Err(anyhow!("{XDP_EGRESS_NAT_TCP_LATENCY_REASON}"));
     }
     let in_addr = parse_kernel_inbound_ipv4_uint32(&rule.in_ip).map_err(|err| err.context(format!("parse inbound ip {}", quote(&rule.in_ip))))?;
     if in_addr != 0 {
