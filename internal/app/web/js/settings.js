@@ -909,8 +909,13 @@
     return /^(\d{1,3}\.){3}\d{1,3}$/.test(text) && text.split('.').every((part) => Number(part) <= 255) || /^[0-9a-f:.]+$/i.test(text) && text.includes(':');
   }
 
+  // What Veer uses on this host now for a setting left to it.
+  function autoText(field) {
+    return field.auto_value ? t('cfg.autoValue', { value: field.auto_value }) : t('cfg.auto');
+  }
+
   function numberControl(field, id, value, off, described) {
-    const input = h('input', { className: 'settings-input is-number', attrs: { type: 'number', id, inputmode: 'numeric', step: '1', min: String(field.auto ? 0 : field.min), max: String(field.max), placeholder: field.auto ? t('cfg.auto') : String(field.default), 'aria-describedby': described } });
+    const input = h('input', { className: 'settings-input is-number', attrs: { type: 'number', id, inputmode: 'numeric', step: '1', min: String(field.auto ? 0 : field.min), max: String(field.max), placeholder: field.auto ? autoText(field) : String(field.default), 'aria-describedby': described } });
     input.value = field.auto && value === 0 ? '' : String(value);
     input.disabled = off;
     input.onchange = (event) => {
@@ -940,6 +945,7 @@
 
   function choiceText(field, choice) {
     const text = t('cfg.choice.' + field.key + '.' + choice);
+    if (choice === 'auto' && field.auto_value) return t('cfg.autoCurrent', { choice: text, current: t('cfg.choice.' + field.key + '.' + field.auto_value) });
     return choice === field.default ? t('cfg.recommended', { choice: text }) : text;
   }
 
@@ -1083,7 +1089,7 @@
       }));
     } else {
       const halves = group.halves || [];
-      const layout = group.grid ? 'settings-grid' + (halves.length ? ' has-halves' : '') : 'settings-options' + (group.wide ? ' is-paired' : '');
+      const layout = group.grid ? 'settings-grid' + (halves.length ? ' has-halves' : '') + (fields.some((field) => field.auto) ? ' has-auto' : '') : 'settings-options' + (group.wide ? ' is-paired' : '');
       body = h('div', layout, fields.map((field) => fieldRow(field, !!group.grid, halves.includes(field.key))));
     }
     return group.fold ? foldCard(group, fields, body) : groupCard(group, body, true);
@@ -1102,9 +1108,7 @@
       const item = groupBlock(group);
       if (item) (group.fold ? folds : cards).push(item);
     });
-    const note = h('p', 'settings-section-note', t('cfg.restartNote'));
-    note.patchKey = 'note';
-    return [note].concat(cards, folds.length ? [h('div', 'settings-folds', folds)] : []);
+    return cards.concat(folds.length ? [h('div', 'settings-folds', folds)] : []);
   }
 
   // ---- saving ----
@@ -1184,12 +1188,13 @@
     const keys = draftKeys();
     if (!keys.length) return [];
     const restart = keys.filter((key) => { const field = fieldOf(key); return field && field.apply !== 'live'; }).length;
+    const waits = restart === keys.length ? t('save.restartAll') : t('save.restart', { count: restart });
     const invalid = Object.keys(st.fieldErrors).length;
     const saving = st.busy === 'config';
     return [
       h('div', 'settings-savebar-text', [
         h('strong', {}, keys.length === 1 ? t('save.one') : t('save.count', { count: keys.length })),
-        invalid ? h('span', 'settings-savebar-bad', t('save.invalid')) : (restart ? h('span', {}, t('save.restart', { count: restart })) : null)
+        invalid ? h('span', 'settings-savebar-bad', t('save.invalid')) : (restart ? h('span', {}, waits) : null)
       ]),
       h('div', 'settings-savebar-actions', [
         button('settingsDiscard', t('save.discard'), discardDraft, { disabled: saving }),

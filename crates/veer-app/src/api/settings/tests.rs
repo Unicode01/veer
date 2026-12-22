@@ -296,6 +296,15 @@ fn config_json_is_read_checked_and_saved() {
     assert_eq!((&port["value"], &port["default"], &port["set"], &port["apply"], &port["pending"]), (&Value::from(8443), &Value::from(8080), &Value::from(true), &Value::from("restart"), &Value::from(false)));
     assert_eq!((&field(&config, "tags")["apply"], &field(&config, "kernel_flows_map_limit")["auto"]), (&Value::from("live"), &Value::from(true)));
     assert_eq!(field(&config, "web_ui_enabled")["locked"], true);
+    // Settings left to Veer say what that comes to; the others have no such thing.
+    for key in ["kernel_rules_map_limit", "kernel_flows_map_limit", "kernel_nat_ports_map_limit", "kernel_tcp_established_idle_timeout_seconds", "max_workers"] {
+        let field = field(&config, key);
+        let available = field["available"] != false;
+        assert_eq!(field["auto_value"].as_i64().is_some_and(|n| n > 1), available, "{field}");
+    }
+    // A test has no kernel dataplane.
+    assert_eq!(field(&config, "default_engine")["auto_value"].as_str(), crate::edition::USERSPACE_FORWARD.then_some("userspace"));
+    assert!(port.get("auto_value").is_none(), "{port}");
     assert_eq!(field(&config, "experimental_features.bridge_xdp")["value"], false);
     assert_eq!(config["restart"]["available"], false, "no service manager in a test");
 

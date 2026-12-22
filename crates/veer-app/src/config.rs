@@ -47,6 +47,8 @@ pub const REMOTE_MANAGEMENT_MINIMUM_TOKEN_CHARACTERS: usize = 24;
 pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_AUTO: &str = "auto";
 pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MODE_FIXED: &str = "fixed";
 pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_MAX_SECONDS: i64 = 9_223_372_036;
+/// Where the automatic timeout starts; it shortens as the flow map fills.
+pub const KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_AUTO_SECONDS: i64 = 24 * 60 * 60;
 
 /// The flow cache was an experimental feature before kernel_tc_flow_cache
 /// became a setting of its own; configs may still enable it there.

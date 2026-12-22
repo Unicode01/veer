@@ -69,6 +69,14 @@ pub fn stable_worker_slot_for_id(id: i64, slots: i64) -> i64 {
     (u % slots as u64) as i64
 }
 
+/// The userspace workers that `total_workers` (config `max_workers`) asks
+/// for: the CPU count for 0, and never less than one each for the rules, the
+/// ranges and the shared proxy.
+pub fn userspace_worker_total(total_workers: i64) -> i64 {
+    let total = if total_workers > 0 { total_workers } else { num_cpu() };
+    total.max(3)
+}
+
 /// Go `buildUserspaceAssignments`: the enabled rules and ranges the kernel
 /// does not carry (by id), and their slots. A kind without items gets no
 /// slots. `total_workers <= 0` uses the CPU count. Without userspace
@@ -89,11 +97,7 @@ pub fn build_userspace_assignments(
     let mut enabled_ranges: Vec<PortRange> = ranges.iter().filter(|r| r.enabled && !is_kernel(range_plans, r.id)).cloned().collect();
     enabled_ranges.sort_by_key(|r| r.id);
 
-    let mut total_workers = total_workers;
-    if total_workers <= 0 {
-        total_workers = num_cpu();
-    }
-    let (mut rule_count, mut range_count) = compute_worker_counts(total_workers.max(3));
+    let (mut rule_count, mut range_count) = compute_worker_counts(userspace_worker_total(total_workers));
     if enabled_rules.is_empty() {
         rule_count = 0;
     }

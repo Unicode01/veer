@@ -2342,13 +2342,14 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
   "pending_restart": ["web_port"],
   "fields": [
     { "key": "web_port", "section": "access", "type": "int", "apply": "restart", "value": 9443, "default": 8080, "set": true, "pending": true, "min": 1, "max": 65535 },
-    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true }
+    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true, "auto_value": 131072 }
   ]
 }
 ```
 
 - `section`：`access`、`dataplane` 或 `plugins`。`type`：`bool`、`int`、`choice`（`choices` 之一）、`address`、`words`（名称列表）、`networks`（地址或 CIDR）或 `subset`（`choices` 中的若干项）。`experimental_features` 和 `plugins_resource_limits` 按成员逐个列出，形如 `experimental_features.<名称>`。
 - `value` 是文件里写的值；文件没写时为默认值（`set: false`）。带 `auto: true` 的 `int` 设置用 `0` 表示“由 Veer 决定”。
+- `auto_value` 是交给 Veer 决定时，这台主机上当前的实际取值：`auto: true` 的设置和 `default_engine` 都有（后者为 `kernel`，内核数据面不可用时为 `userspace`）。各个表的容量和 TCP 空闲超时取自正在运行的内核数据面，会随规则和连接变化；内核引擎还没有加载，或正在运行的 Veer 仍在用指定的数值时，给出的是启动时的初始值。无论 `value` 是什么都会给出；无法得知时省略。
 - `apply: live` 的设置（`web_session_idle_minutes`、`web_session_max_hours`、`tags`、`managed_network_auto_repair`）立即生效。其余的等到下次启动：`pending` 表示文件与正在运行的 Veer 不一致，`pending_restart` 列出全部这类设置。
 - `locked: true`（`web_ui_enabled`）只显示，不能在这里修改；`available: false` 表示当前版本类型没有这个设置。
 

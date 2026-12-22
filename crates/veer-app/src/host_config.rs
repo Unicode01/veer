@@ -24,6 +24,9 @@ use crate::gosync::Mutex;
 use crate::model::Config;
 use crate::plugin_resource_limits::PLUGIN_RESOURCE_LIMIT_BOUNDS;
 
+mod auto_values;
+pub use auto_values::AutoValues;
+
 pub const SECTION_ACCESS: &str = "access";
 pub const SECTION_DATAPLANE: &str = "dataplane";
 pub const SECTION_PLUGINS: &str = "plugins";

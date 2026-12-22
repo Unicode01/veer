@@ -70,6 +70,9 @@ const LIMITS = [['objects_per_plugin', 16, 1, 128], ['capabilities_per_plugin', 
   ['control_cpu_percent', 200, 10, 6400]];
 const EXPERIMENTAL = ['bridge_xdp', 'kernel_traffic_stats', 'kernel_tc_diag', 'kernel_tc_diag_verbose', 'kernel_tc_redirect_neigh_fast', 'kernel_tc_prepared_l2', 'kernel_tc_reply_l2_cache', 'kernel_tc_legacy_attach', 'xdp_plugin_no_tc_fallback'];
 
+// What the settings left to Veer come to on this host.
+const AUTO = { default_engine: 'kernel', max_workers: 8, kernel_rules_map_limit: 16384, kernel_flows_map_limit: 1048576, kernel_nat_ports_map_limit: 524288, kernel_tcp_established_idle_timeout_seconds: 86400 };
+
 function configFields(values) {
   const bool = (key, section, def, apply) => ({ key, section, type: 'bool', default: def, apply: apply || 'restart' });
   const int = (key, section, def, min, max, apply, auto) => ({ key, section, type: 'int', default: def, min, max, apply: apply || 'restart', ...(auto ? { auto: true } : {}) });
@@ -107,7 +110,7 @@ function configFields(values) {
   ];
   return fields.map((field) => {
     const set = Object.prototype.hasOwnProperty.call(values, field.key);
-    return { ...field, value: set ? values[field.key] : field.default, set, pending: false };
+    return { ...field, value: set ? values[field.key] : field.default, set, pending: false, ...(AUTO[field.key] ? { auto_value: AUTO[field.key] } : {}) };
   });
 }
 
@@ -691,12 +694,15 @@ test('config.json settings are drafted, saved and applied by a restart', async (
   await expect(general.locator('.settings-option').filter({ hasText: '闲置多久后退出' }).locator('.settings-mark')).toHaveText('立即生效');
   await expect(page.locator('#tab-settings')).not.toContainText(/web_port|web_bind|plugins_resource_limits/);
   await expect(page.locator('#settingsSaveBar')).toBeHidden();
+  // Nothing speaks of a restart until something waits for one.
+  for (const name of ['general', 'dataplane', 'plugins']) await expect(page.locator('#settingsPanel-' + name)).not.toContainText('重启');
+  await expect(page.locator('#settingsNotice')).toBeHidden();
 
   // A change and its way back leave nothing to save.
   await page.locator('#cfg-web-port').fill('9443');
   await page.locator('#cfg-web-port').press('Tab');
   await expect(page.locator('#settingsSaveBar')).toContainText('1 项更改未保存');
-  await expect(page.locator('#settingsSaveBar')).toContainText('其中 1 项在重启后生效');
+  await expect(page.locator('#settingsSaveBar')).toContainText('重启 Veer 后生效');
   await page.locator('#cfg-web-port').fill('8443');
   await page.locator('#cfg-web-port').press('Tab');
   await expect(page.locator('#settingsSaveBar')).toBeHidden();
@@ -717,6 +723,7 @@ test('config.json settings are drafted, saved and applied by a restart', async (
   // A draft outlives a look at another sub-tab.
   await showSection(page, 'certificate');
   await expect(page.locator('#settingsSaveBar')).toContainText('3 项更改未保存');
+  await expect(page.locator('#settingsSaveBar')).toContainText('其中 1 项在重启后生效');
   await showSection(page, 'general');
   await expect(page.locator('#cfg-tags')).toHaveValue('edge, lab');
   await shots(page, testInfo, 'config-draft');
@@ -746,7 +753,7 @@ test('folded settings show what is not default and go back to the defaults', asy
   await fold.locator('summary').click();
   // 0 is shown as automatic, not as a number.
   await expect(page.locator('#cfg-kernel-rules-map-limit')).toHaveValue('');
-  await expect(page.locator('#cfg-kernel-rules-map-limit')).toHaveAttribute('placeholder', '自动');
+  await expect(page.locator('#cfg-kernel-rules-map-limit')).toHaveAttribute('placeholder', '自动 (16384)');
   await expect(page.locator('#cfg-kernel-flows-map-limit')).toHaveValue('262144');
   await page.locator('#cfg-kernel-nat-port-min').fill('30000');
   await page.locator('#cfg-kernel-nat-port-min').press('Tab');
@@ -767,6 +774,58 @@ test('folded settings show what is not default and go back to the defaults', asy
   await expect(page.locator('#settingsFold-limits .settings-part h4')).toHaveText(['每个插件的数量', 'eBPF 指令', 'eBPF 映射内存', '存储', '控制进程']);
   await expect(page.locator('#cfg-plugins-resource-limits-control-cpu-percent')).toHaveValue('200');
   await expectNoPageOverflow(page);
+});
+
+// What does not fit its box: the browser cuts a placeholder, a number or the
+// text of a select off without a trace.
+const cutTexts = (page, selector) => page.locator(selector).evaluateAll((controls) => controls.filter((control) => control.offsetParent).map((control) => {
+  const style = getComputedStyle(control);
+  const probe = document.createElement('span');
+  const select = control.tagName === 'SELECT';
+  probe.textContent = select ? control.selectedOptions[0].textContent : control.value || control.placeholder;
+  Object.assign(probe.style, { position: 'absolute', whiteSpace: 'pre', font: style.font, fontVariantNumeric: style.fontVariantNumeric, letterSpacing: style.letterSpacing });
+  document.body.appendChild(probe);
+  const needs = probe.getBoundingClientRect().width;
+  probe.remove();
+  // A select keeps room for its arrow.
+  const room = control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - (select ? 20 : 0);
+  return needs > room ? `${control.id}: ${probe.textContent} takes ${Math.ceil(needs)} of ${Math.floor(room)}` : '';
+}).filter(Boolean));
+
+test('settings left to Veer show what it uses now', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'dataplane');
+  const phone = page.viewportSize().width < 860;
+  await page.locator('#settingsFold-kernelMore summary').click();
+  const flows = page.locator('#cfg-kernel-flows-map-limit');
+  const engine = page.locator('#cfg-default-engine option:checked');
+  for (const [locale, auto, current] of [['en-US', 'Auto', 'Auto (current: Kernel)'], ['zh-CN', '自动', '自动（当前：内核）']]) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    await expect(engine).toHaveText(current);
+    await expect(page.locator('#cfg-max-workers')).toHaveAttribute('placeholder', auto + ' (8)');
+    await expect(page.locator('#cfg-kernel-nat-ports-map-limit')).toHaveAttribute('placeholder', auto + ' (524288)');
+    await expect(page.locator('#cfg-kernel-tcp-established-idle-timeout-seconds')).toHaveAttribute('placeholder', auto + ' (86400)');
+    // A number of one's own hides it; without one it is back.
+    await expect(flows).toHaveValue('262144');
+    await flows.fill('');
+    await flows.press('Tab');
+    await expect(flows).toHaveAttribute('placeholder', auto + ' (1048576)');
+    for (const width of phone ? [375, 320] : [1440, 1280, 1200, 1100, 860]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await cutTexts(page, '#settingsPanel-dataplane :is(input[type="number"], select)'), locale + ' at ' + width).toEqual([]);
+      // No name runs under the control beside it.
+      const names = await page.locator('#settingsPanel-dataplane .settings-label').evaluateAll((labels) => labels.filter((item) => item.scrollWidth > item.clientWidth).map((item) => item.textContent));
+      expect(names, locale + ' at ' + width).toEqual([]);
+      await expectNoPageOverflow(page);
+      await shots(page, testInfo, 'auto-' + locale + '-' + width, page.locator('#settingsFold-kernelMore'));
+    }
+    await page.locator('#settingsDiscard').click();
+  }
+  // A daemon that does not say leaves it at automatic.
+  server.config = { ...server.config, fields: server.config.fields.map(({ auto_value, ...field }) => field) };
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(engine).toHaveText('自动（推荐）');
+  await expect(page.locator('#cfg-max-workers')).toHaveAttribute('placeholder', '自动');
+  expect(browserErrors.get(page)).toEqual([]);
 });
 
 test('risky changes are confirmed and refusals are shown at the setting', async ({ page }, testInfo) => {

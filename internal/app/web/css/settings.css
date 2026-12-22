@@ -130,7 +130,6 @@
 .settings-config { display: grid; gap: 12px; min-width: 0; }
 .settings-notice { margin: 0 0 12px; }
 .settings-notice[hidden] { display: none; }
-.settings-section-note { margin: -4px 0 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; }
 
 /* One setting: its name, marks and hint on the left, the control on the right. */
 .settings-options { display: grid; min-width: 0; }
@@ -157,6 +156,8 @@
 .settings-number .settings-input { flex: 1; width: 0; min-width: 0; min-height: 30px; padding-right: 0; border: 0; background: transparent; box-shadow: none; font-variant-numeric: tabular-nums; text-align: right; appearance: textfield; -moz-appearance: textfield; }
 .settings-number .settings-input::-webkit-inner-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
 .settings-number .settings-input::-webkit-outer-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
+/* What "Auto" comes to is there to be read. */
+.settings-number .settings-input::placeholder { opacity: 1; }
 .settings-number:focus-within { border-color: var(--ink-2); box-shadow: 0 0 0 3px var(--focus); }
 .settings-number:has(:disabled) { opacity: .55; }
 .settings-number .settings-input:disabled { opacity: 1; }
@@ -185,7 +186,7 @@
 .settings-more-title { font-size: var(--fs-base); font-weight: 600; }
 .settings-more-hint { flex: 1 1 16em; min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); }
 .settings-count { padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--r-pill); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; }
-.settings-more-body { display: grid; padding: 4px 20px 6px; border-top: 1px solid var(--line); }
+.settings-more-body { display: grid; container-type: inline-size; padding: 4px 20px 6px; border-top: 1px solid var(--line); }
 .settings-more-actions { display: flex; justify-content: flex-end; padding: 8px 0 4px; border-top: 1px solid var(--line); }
 @media (prefers-reduced-motion: reduce) { .settings-more > summary::before { transition: none; } }
 
@@ -218,7 +219,7 @@
 /* Two columns: short cards beside each other, a lone card's rows in pairs. */
 @media (min-width: 1100px) {
     .settings-config { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .settings-config > :is(.settings-section-note, .settings-folds, .settings-card.is-wide) { grid-column: 1 / -1; }
+    .settings-config > :is(.settings-folds, .settings-card.is-wide) { grid-column: 1 / -1; }
     .settings-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .settings-columns > .settings-block:first-child { padding-right: 24px; }
     .settings-columns > .settings-block + .settings-block { margin-top: 0; padding: 0 0 0 24px; border-top: 0; border-left: 1px solid var(--line); }
@@ -244,6 +245,20 @@
 }
 @media (max-width: 1199px) {
     .settings-option.is-compact { grid-column: span 3; }
+}
+/* Settings left to Veer: room for "Auto (1048576)" and its unit, as wide as the selects, and fewer
+   to a row where their names would not fit beside them (on the smallest phones, above them). */
+.settings-grid.has-auto .settings-number { width: 180px; }
+@container (max-width: 999px) {
+    .settings-grid.has-auto .settings-option.is-compact { grid-column: span 3; }
+}
+@container (max-width: 599px) {
+    .settings-grid.has-auto .settings-option.is-compact { grid-column: 1 / -1; }
+    .settings-grid.has-auto > .settings-option:nth-child(2) { border-top: 1px solid var(--line); }
+}
+@container (max-width: 289px) {
+    .settings-grid.has-auto .settings-option.is-compact:not(:has(.settings-switch)) { grid-template-columns: minmax(0, 1fr); }
+    .settings-grid.has-auto .settings-option.is-compact:not(:has(.settings-switch)) .settings-control { grid-area: 2 / 1; justify-content: flex-start; }
 }
 @media (max-width: 679px) {
     .settings-card-head { padding: 10px 16px; }

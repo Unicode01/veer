@@ -2342,13 +2342,14 @@ Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someo
   "pending_restart": ["web_port"],
   "fields": [
     { "key": "web_port", "section": "access", "type": "int", "apply": "restart", "value": 9443, "default": 8080, "set": true, "pending": true, "min": 1, "max": 65535 },
-    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true }
+    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true, "auto_value": 131072 }
   ]
 }
 ```
 
 - `section`: `access`, `dataplane` or `plugins`. `type`: `bool`, `int`, `choice` (one of `choices`), `address`, `words` (a list of names), `networks` (addresses or CIDRs) or `subset` (some of `choices`). `experimental_features` and `plugins_resource_limits` are listed one member at a time, as `experimental_features.<name>`.
 - `value` is what the file says, or the default when it says nothing (`set: false`). `int` settings with `auto: true` take `0` for "let Veer choose".
+- `auto_value` is what leaving a setting to Veer comes to on this host now: for the `auto: true` settings, and for `default_engine` (`kernel`, or `userspace` while the kernel dataplane is unavailable). The map sizes and the TCP idle timeout are those of the running kernel dataplane, which change with the rules and the connections; with no engine loaded, or while the running Veer still uses a number of its own, they are what a start begins with. It is given whatever `value` is, and left out when it is not known.
 - `apply: live` settings (`web_session_idle_minutes`, `web_session_max_hours`, `tags`, `managed_network_auto_repair`) are used at once. The others wait for the next start: `pending` says that the file and the running Veer differ, and `pending_restart` lists them all.
 - `locked: true` (`web_ui_enabled`) is shown, never changed here; `available: false` marks a setting this edition does not have.
 

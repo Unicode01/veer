@@ -161,7 +161,7 @@ pub const KERNEL_TCP_UNREPLIED_TIMEOUT: u64 = 30 * 1_000_000_000;
 /// server gives up on it after about as long (nf_conntrack's syn_recv).
 pub const KERNEL_TCP_HALF_OPEN_TIMEOUT: u64 = 60 * 1_000_000_000;
 pub const KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT: u64 = 10 * 60 * 1_000_000_000;
-pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = 24 * 60 * 60 * 1_000_000_000;
+pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = crate::config::KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_AUTO_SECONDS as u64 * 1_000_000_000;
 pub const KERNEL_ICMP_FLOW_IDLE_TIMEOUT: u64 = 30 * 1_000_000_000;
 pub const KERNEL_UDP_FLOW_IDLE_TIMEOUT: u64 = 300 * 1_000_000_000;
 pub const KERNEL_ORPHAN_NAT_PRUNE_LOG_EVERY: GoDuration = GoDuration::from_secs(10 * 60);

@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use veer_gocompat::json::GoValue;
+use veer_gocompat::time::GoTime;
 
 use super::{read_body, reply};
 use crate::api::ApiDeps;
 use crate::api_listener::api_addr_ip;
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
 use crate::gohttp::{Request, ResponseWriter};
-use crate::host_config::{self as hc, Apply, Field, Kind, LiveConfig};
+use crate::host_config::{self as hc, Apply, AutoValues, Field, Kind, LiveConfig};
 use crate::host_settings::{object, refusal, HostSettings};
 use crate::model::Config;
 use crate::system_accounts::SystemLoginPolicy;
@@ -40,7 +41,9 @@ fn default_value(kind: &Kind) -> GoValue {
     }
 }
 
-fn field_value(field: &Field, value: GoValue, set: bool, pending: bool) -> GoValue {
+/// `auto`: what the setting stands for on this host now when it is left to
+/// Veer.
+fn field_value(field: &Field, value: GoValue, set: bool, pending: bool, auto: Option<GoValue>) -> GoValue {
     let kind = match field.kind {
         Kind::Bool(_) => "bool",
         Kind::Int { .. } => "int",
@@ -76,6 +79,9 @@ fn field_value(field: &Field, value: GoValue, set: bool, pending: bool) -> GoVal
         Kind::Choice(choices, _) | Kind::Subset(choices, _) => entries.push(("choices", texts(choices))),
         _ => {}
     }
+    if let Some(auto) = auto {
+        entries.push(("auto_value", auto));
+    }
     object(entries)
 }
 
@@ -99,6 +105,8 @@ fn running(field: &Field, live: Option<&LiveConfig>, cfg: &Config) -> GoValue {
 fn config_value(settings: &HostSettings, d: &ApiDeps) -> Result<GoValue> {
     let file = hc::read_config_file(&settings.paths.config_path).map_err(|err| refusal(500, "unreadable", format!("{err:#}")))?;
     let live = d.auth.as_ref().map(|auth| auth.live.as_ref());
+    let kernel = d.pm.as_ref().map(|pm| pm.snapshot_kernel_runtime_shared(GoTime::default(), false));
+    let auto = AutoValues::new(&d.cfg, &file.loaded, kernel.as_ref());
     let mut fields = Vec::new();
     let mut pending = Vec::new();
     for field in hc::fields() {
@@ -107,7 +115,8 @@ fn config_value(settings: &HostSettings, d: &ApiDeps) -> Result<GoValue> {
         if waiting {
             pending.push(GoValue::from(field.key.as_str()));
         }
-        fields.push(field_value(&field, value, hc::is_set(&file.data, &field.key), waiting));
+        let auto = auto.of(&field.key).filter(|_| field.available);
+        fields.push(field_value(&field, value, hc::is_set(&file.data, &field.key), waiting, auto));
     }
     Ok(object(vec![
         ("revision", GoValue::from(file.revision.as_str())),
