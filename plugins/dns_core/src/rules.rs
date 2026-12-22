@@ -13,6 +13,8 @@
 
 use std::sync::Arc;
 
+use crate::clients::{ClientSet, View};
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// The bit that makes an entry a suffix entry.
@@ -254,9 +256,23 @@ pub struct RuleSet {
     pub inline: Table,
     /// The entries of its subscription, once fetched.
     pub list: Option<Arc<ListTable>>,
+    /// The clients it is limited to; None is for everyone.
+    pub clients: Option<ClientSet>,
+    /// It names no domains and has no list, so it is for every name of its
+    /// clients.
+    pub any: bool,
 }
 
 impl RuleSet {
+    /// Whether it says something about `name`: how many labels of it an
+    /// entry matches, 0 for one that is for every name.
+    fn applies(&self, name: Option<&Suffixes>) -> Option<usize> {
+        match name.map_or(0, |name| self.matches(name)) {
+            0 => self.any.then_some(0),
+            labels => Some(labels),
+        }
+    }
+
     pub fn matches(&self, name: &Suffixes) -> usize {
         let listed = self.list.as_ref().map_or(0, |list| list.longest(name));
         self.inline.longest(name).max(listed)
@@ -295,13 +311,14 @@ impl Rules {
     }
 
     /// Allow beats block; among `forward` sets the longest matching suffix
-    /// wins, and of two as long the one with the smaller key.
-    pub fn decide(&self, name: &[u8]) -> Decision {
+    /// wins, of two as long the one limited to clients, then the one with
+    /// the smaller key. A limited set counts only for clients whose `view`
+    /// has it.
+    pub fn decide(&self, name: &[u8], view: View) -> Decision {
         let mut decision = Decision { block: None, allow: None, forward: None };
-        let Some(suffixes) = Suffixes::of_wire(name) else {
-            return decision;
-        };
-        let matching = |action: Action| self.sets.iter().position(|set| set.action == action && set.matches(&suffixes) > 0);
+        let suffixes = Suffixes::of_wire(name);
+        let sets = |action: Action| self.sets.iter().enumerate().filter(move |(place, set)| set.action == action && (set.clients.is_none() || view.has(*place)));
+        let matching = |action: Action| sets(action).find(|(_, set)| set.applies(suffixes.as_ref()).is_some()).map(|(place, _)| place);
         if let Some(block) = matching(Action::Block) {
             match matching(Action::Allow) {
                 Some(allow) => decision.allow = Some(allow),
@@ -311,12 +328,12 @@ impl Rules {
                 }
             }
         }
-        let mut longest = 0;
-        for (index, set) in self.sets.iter().enumerate().filter(|(_, set)| set.action == Action::Forward) {
-            let labels = set.matches(&suffixes);
-            if labels > longest {
-                longest = labels;
-                decision.forward = Some(index);
+        let mut best = None;
+        for (place, set) in sets(Action::Forward) {
+            let rank = set.applies(suffixes.as_ref()).map(|labels| (labels, set.clients.is_some()));
+            if rank > best {
+                best = rank;
+                decision.forward = Some(place);
             }
         }
         decision
@@ -401,7 +418,7 @@ mod tests {
     }
 
     fn set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSet {
-        RuleSet { key: key.into(), action, group, inline: table(domains), list: None }
+        RuleSet { key: key.into(), action, group, inline: table(domains), list: None, clients: None, any: false }
     }
 
     #[test]
@@ -505,7 +522,7 @@ mod tests {
         ]);
         let keys: Vec<&str> = rules.sets.iter().map(|set| set.key.as_str()).collect();
         assert_eq!(keys, ["a-corp", "ads", "b-corp", "cn", "ok"]);
-        let decide = |name: &str| rules.decide(&name_from_text(name).unwrap());
+        let decide = |name: &str| rules.decide(&name_from_text(name).unwrap(), View::default());
         assert_eq!(decide("x.ads.example"), Decision { block: Some(1), allow: None, forward: None });
         assert_eq!(decide("tracker.example").block, Some(1));
         let lifted = decide("good.ads.example");
@@ -514,7 +531,34 @@ mod tests {
         assert_eq!(decide("www.baidu.cn").forward, Some(3));
         assert_eq!(decide("mail.corp.cn").forward, Some(0), "same length: the smaller key");
         assert_eq!(decide("example.org"), Decision { block: None, allow: None, forward: None });
-        assert_eq!(rules.decide(&[0]), Decision { block: None, allow: None, forward: None });
+        assert_eq!(rules.decide(&[0], View::default()), Decision { block: None, allow: None, forward: None });
+    }
+
+    #[test]
+    fn a_rule_set_limited_to_clients_counts_for_them_alone() {
+        let limited = |set: RuleSet| RuleSet { any: set.inline.is_empty(), clients: Some(ClientSet::default()), ..set };
+        let rules = Rules::new(vec![
+            set("a-cn", Action::Forward, 1, &["cn"]),
+            set("b-ads", Action::Block, 0, &["ads.example"]),
+            limited(set("c-tv", Action::Allow, 0, &[])),
+            limited(set("d-kids", Action::Block, 0, &["games.example"])),
+            limited(set("e-cn", Action::Forward, 2, &["cn"])),
+            limited(set("f-all", Action::Forward, 3, &[])),
+            limited(set("g-all", Action::Forward, 4, &[])),
+        ]);
+        let decide = |name: &str, sets: &[usize]| {
+            let decision = rules.decide(&name_from_text(name).unwrap(), View { sets: sets.iter().map(|set| 1 << set).sum(), group: 0 });
+            (decision.block, decision.allow, decision.forward)
+        };
+        assert_eq!(decide("games.example", &[]), (None, None, None));
+        assert_eq!(decide("games.example", &[3]), (Some(3), None, None));
+        assert_eq!(decide("ads.example", &[3]), (Some(1), None, None));
+        assert_eq!(decide("ads.example", &[2]), (None, Some(2), None), "without domains it is for every name");
+        assert_eq!(decide("www.cn", &[]), (None, None, Some(0)));
+        assert_eq!(decide("www.cn", &[4]), (None, None, Some(4)), "of two as long the limited one");
+        assert_eq!(decide("www.cn", &[5]), (None, None, Some(0)), "one for every name matches the least");
+        assert_eq!(decide("www.org", &[6, 5]), (None, None, Some(5)), "then the smaller key");
+        assert_eq!(rules.decide(&[0], View { sets: 1 << 5, group: 0 }).forward, Some(5), "every name: the root, too");
     }
 
     #[test]
@@ -526,9 +570,9 @@ mod tests {
         let blocked = RuleSet { list: Some(Arc::new(list)), ..set("list", Action::Block, 0, &[]) };
         let other = set("mine", Action::Block, 0, &["=cdn.ads.example"]);
         let rules = Rules::new(vec![blocked.clone()]);
-        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap()).block, None);
+        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap(), View::default()).block, None);
         let rules = Rules::new(vec![blocked.clone(), other]);
-        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap()).block, Some(1), "another rule set still blocks it");
+        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap(), View::default()).block, Some(1), "another rule set still blocks it");
         let with_inline = RuleSet { inline: table(&["=cdn.ads.example"]), ..blocked };
         assert_eq!(with_inline.matches(&suffixes("cdn.ads.example")), 3, "the record's own domains are not the list's");
     }

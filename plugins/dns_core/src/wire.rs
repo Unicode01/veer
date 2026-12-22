@@ -5,6 +5,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::clients::View;
+
 pub const HEADER_LEN: usize = 12;
 pub const MAX_NAME_LEN: usize = 255;
 pub const MAX_LABEL_LEN: usize = 63;
@@ -67,10 +69,10 @@ pub struct Edns {
 }
 
 /// What follows the name in a [`Key`].
-pub const KEY_TAIL: usize = 5;
+pub const KEY_TAIL: usize = 5 + View::BYTES;
 
-/// A cache key: the name in lowercase wire form, then type, class and the
-/// query bits that change the answer (DO, CD).
+/// A cache key: the name in lowercase wire form, then type, class, the
+/// query bits that change the answer (DO, CD) and the view of the client.
 #[derive(Clone)]
 pub struct Key {
     len: usize,
@@ -84,7 +86,13 @@ impl Key {
         self.bytes[at..at + 2].copy_from_slice(&qtype.to_be_bytes());
         self.bytes[at + 2..at + 4].copy_from_slice(&qclass.to_be_bytes());
         self.bytes[at + 4] = (if do_bit { KEY_DO } else { 0 }) | (if cd { KEY_CD } else { 0 });
+        self.bytes[at + 5..at + KEY_TAIL].fill(0);
         self.len = at + KEY_TAIL;
+    }
+
+    /// For whom the answer is; a parsed query is for [`View::default`].
+    pub fn set_view(&mut self, view: View) {
+        self.bytes[self.len - View::BYTES..self.len].copy_from_slice(&view.to_bytes());
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -235,7 +243,7 @@ pub fn parse_query(msg: &[u8]) -> Result<Query<'_>, Rejected> {
     if counts[0] != 1 || counts[1] != 0 || counts[2] != 0 {
         return Err(reject(RCODE_FORMERR));
     }
-    let mut key = Key { len: 0, name_len: 0, bytes: [0; MAX_NAME_LEN + 5] };
+    let mut key = Key { len: 0, name_len: 0, bytes: [0; MAX_NAME_LEN + KEY_TAIL] };
     let (name_len, after_name) = read_question_name(msg, HEADER_LEN, &mut key.bytes).ok_or_else(|| reject(RCODE_FORMERR))?;
     let question_end = after_name + 4;
     let (Some(qtype), Some(qclass)) = (u16_at(msg, after_name), u16_at(msg, after_name + 2)) else {

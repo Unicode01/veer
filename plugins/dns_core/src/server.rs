@@ -3,6 +3,7 @@
 //!
 //! A query is answered from the local names, then from the cache; on a
 //! miss the rules block it or pick the upstream group it is forwarded to.
+//! What differs from client to client is told apart by [`crate::clients`].
 //! Everything here runs on the one thread, so nothing is locked. The loop
 //! sleeps without a timeout unless a forwarded query or a connection is
 //! waiting for something. Servers over TLS are asked through
@@ -25,7 +26,8 @@ use veer_plugin::service::{Inbox, Reply, ServiceThread};
 use veer_plugin::{json, Error, Host, Result, Value};
 
 use crate::cache::{Answer, Cache, Hit, Route};
-use crate::config::{self, Config, Listen, Strategy};
+use crate::clients::{self, Follow, View, Views};
+use crate::config::{self, Config, Group, Listen, Strategy};
 use crate::exits::Exits;
 use crate::querylog::{QueryLog, Seen, Wanted};
 use crate::secure::Links;
@@ -71,9 +73,14 @@ const LONGEST_HOLD: Duration = Duration::from_secs(600);
 pub enum Control {
     /// Run on this configuration; answers with the state of every listener.
     Configure(Box<Config>, Reply<Vec<ListenStatus>>),
+    /// Of the configuration it runs on, replace whom to follow, and the
+    /// groups after the `configured` ones.
+    Follow { configured: usize, groups: Vec<Group>, follow: Follow, reply: Reply<()> },
     Stats(Reply<Value>),
-    /// Resolve a question (in wire form) the way a client's would be.
-    Lookup(Vec<u8>, Reply<Lookup>),
+    /// Resolve a question (in wire form) the way a client's would be: that
+    /// of the one with this address on the interface with this index, or of
+    /// one no rule or exit knows.
+    Lookup(Vec<u8>, Option<(u32, IpAddr)>, Reply<Lookup>),
     /// Empty the cache; answers with the number of entries dropped.
     Flush(Reply<usize>),
     /// A part of the query log.
@@ -136,7 +143,7 @@ pub struct Lookup {
     pub server: Option<Arc<str>>,
     /// The rule set that blocked the name.
     pub rule: Option<String>,
-    /// The upstream group the query went to.
+    /// The upstream group the query went to, or the cached answer came from.
     pub group: Option<String>,
     /// For an answer of a group marked `through_exit`.
     pub exit: Option<LookupExit>,
@@ -178,6 +185,8 @@ struct Listener {
 
 struct Client {
     stream: TcpStream,
+    /// The index of the interface it connected on.
+    interface: u32,
     peer: IpAddr,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -489,6 +498,7 @@ struct Server {
     host: Host,
     config: Config,
     cache: Cache,
+    views: Views,
     exits: Option<Box<Exits>>,
     listeners: Vec<Listener>,
     udp: HashMap<usize, UdpSocket>,
@@ -609,6 +619,7 @@ impl Server {
             host,
             config: Config::default(),
             cache: Cache::new(0),
+            views: Views::default(),
             exits: None,
             listeners: Vec::new(),
             udp: HashMap::new(),
@@ -690,6 +701,10 @@ impl Server {
     fn control(&mut self, control: Control, now: Instant) {
         match control {
             Control::Configure(config, reply) => reply.send(self.configure(*config, now)),
+            Control::Follow { configured, groups, follow, reply } => {
+                self.follow(configured, groups, follow, now);
+                reply.send(())
+            }
             Control::Stats(reply) => reply.send(self.stats_json(now)),
             Control::Flush(reply) => reply.send(self.cache.clear()),
             Control::Log(wanted, reply) => reply.send(self.log.page(&wanted)),
@@ -698,7 +713,7 @@ impl Server {
                 self.set_exits(exits, now);
                 reply.send(())
             }
-            Control::Lookup(question, reply) => self.lookup(&question, reply, now),
+            Control::Lookup(question, client, reply) => self.lookup(&question, client, reply, now),
             #[cfg(test)]
             Control::Panic => panic!("told to panic"),
         }
@@ -754,6 +769,15 @@ impl Server {
         self.cache.set_refresh(config.stale_seconds, config.prefetch);
         self.log.configure(config.query_log, config.rules.sets.iter().map(|set| set.key.as_str()), config.groups.iter().map(|group| group.key.as_str()));
         self.listen_on(&config.listen);
+        // Who is still connected on an interface no longer listened on would
+        // get the answers of a client without one.
+        let left: Vec<usize> = self.clients.iter().filter(|(_, client)| !config.listen.iter().any(|listen| listen.ifindex == client.interface)).map(|(token, _)| *token).collect();
+        for token in left {
+            self.close_client(token);
+        }
+        if groups_changed || rules_changed || config.follow != self.config.follow || config.listen != self.config.listen {
+            self.views.configure(&config.rules, &config.follow);
+        }
         self.config = config;
         self.listeners.iter().map(|listener| ListenStatus {
             interface: listener.listen.interface.clone(),
@@ -763,6 +787,15 @@ impl Server {
             error: listener.error.clone(),
         })
         .collect()
+    }
+
+    /// Replaces whom to follow, and the groups after the `configured` ones.
+    fn follow(&mut self, configured: usize, groups: Vec<Group>, follow: Follow, now: Instant) {
+        let mut config = self.config.clone();
+        config.groups.truncate(configured);
+        config.groups.extend(groups);
+        config.follow = follow;
+        self.configure(config, now);
     }
 
     /// New maps have nothing of the answers given so far, and clients go on
@@ -783,13 +816,12 @@ impl Server {
         let mut current = std::mem::take(&mut self.listeners);
         let mut listeners = Vec::with_capacity(wanted.len());
         for listen in wanted {
-            let mut listener = match current.iter().position(|listener| listener.listen == *listen) {
+            listeners.push(match current.iter().position(|listener| listener.listen == *listen) {
                 Some(at) => current.swap_remove(at),
                 None => Listener { listen: listen.clone(), udp: None, tcp: None, error: String::new() },
-            };
-            self.open(&mut listener);
-            listeners.push(listener);
+            });
         }
+        // First, so that their addresses can be had again.
         for listener in current {
             if let Some(mut socket) = listener.udp.and_then(|(token, _)| self.udp.remove(&token)) {
                 let _ = self.poll.registry().deregister(&mut socket);
@@ -797,6 +829,9 @@ impl Server {
             if let Some(mut socket) = listener.tcp.and_then(|(token, _)| self.tcp.remove(&token)) {
                 let _ = self.poll.registry().deregister(&mut socket);
             }
+        }
+        for listener in &mut listeners {
+            self.open(listener);
         }
         self.listeners = listeners;
     }
@@ -834,18 +869,21 @@ impl Server {
         }
     }
 
-    fn lookup(&mut self, question: &[u8], reply: Reply<Lookup>, now: Instant) {
+    fn lookup(&mut self, question: &[u8], client: Option<(u32, IpAddr)>, reply: Reply<Lookup>, now: Instant) {
         let mut message = Vec::with_capacity(question.len() + 24);
         wire::upstream_query(&mut message, 0, question, false, false);
-        match self.answer_locally(&message, None, false, now) {
+        let view = client.map_or(View::default(), |(interface, address)| self.view(interface, address, now));
+        match self.answer_locally(&message, view, None, false, now) {
             Step::Answered(source) => {
-                let cached = wire::parse_query(&message).ok().filter(|_| matches!(source, Source::Cache | Source::Stale)).and_then(|query| {
+                let cached = wire::parse_query(&message).ok().filter(|_| matches!(source, Source::Cache | Source::Stale)).and_then(|mut query| {
+                    query.key.set_view(view);
                     let answer = self.cache.get(query.key.as_bytes(), now)?.answer;
-                    answer.through_exit.then(|| answer.addresses())
+                    Some((answer.route.group, answer.through_exit.then(|| answer.addresses())))
                 });
-                let exit = cached.map(|addresses| self.lookup_exit(&addresses));
+                let group = cached.as_ref().and_then(|(group, _)| self.config.groups.get(*group as usize)).map(|group| group.key.clone());
+                let exit = cached.and_then(|(_, addresses)| addresses).map(|addresses| self.lookup_exit(&addresses));
                 let rule = (source == Source::Blocked).then(|| self.config.rules.sets.get(self.last_block).map(|set| set.key.clone())).flatten();
-                reply.send(Lookup { source, server: None, rule, group: None, exit, message: self.out.clone(), elapsed: Duration::ZERO })
+                reply.send(Lookup { source, server: None, rule, group, exit, message: self.out.clone(), elapsed: Duration::ZERO })
             }
             Step::Dropped => reply.send(Lookup { source: Source::Failed, server: None, rule: None, group: None, exit: None, message: Vec::new(), elapsed: Duration::ZERO }),
             Step::Forward(query, route) => {
@@ -927,6 +965,7 @@ impl Server {
             "connections": self.links.len(),
             "inflight": self.queries.len(),
             "clients": self.clients.len(),
+            "neighbours_error": self.views.error(),
             "cache": {"entries": self.cache.len(), "capacity": self.cache.capacity(), "evictions": self.cache.evictions()},
             // The default group's servers, as before there were groups.
             "upstreams": self.stats.groups.first().map(|servers| servers_json(servers)).unwrap_or_default(),
@@ -937,14 +976,37 @@ impl Server {
 
     // ---- clients ----------------------------------------------------
 
+    /// What the client at `address` on this interface gets.
+    fn view(&mut self, interface: u32, address: IpAddr, now: Instant) -> View {
+        let config = &self.config;
+        #[cfg(not(test))]
+        let read = clients::neighbours;
+        #[cfg(test)]
+        let read = |listen: &[Listen]| if config.test_neighbours.is_empty() { clients::neighbours(listen) } else { Ok(config.test_neighbours.clone()) };
+        let view = self.views.of(&config.rules, &config.follow, &config.listen, (interface, address), now, &read);
+        if let Some(trouble) = self.views.trouble.take() {
+            self.host.warn(&format!("the neighbour table cannot be read, so clients are not known by their MAC address: {trouble}"));
+        }
+        view
+    }
+
+    /// The index of the interface a listening socket is on.
+    fn interface_of(&self, token: usize) -> u32 {
+        let has = |socket: &Option<(usize, SocketAddr)>| socket.is_some_and(|(open, _)| open == token);
+        self.listeners.iter().find(|listener| has(&listener.udp) || has(&listener.tcp)).map_or(0, |listener| listener.listen.ifindex)
+    }
+
     /// Answers `message` from the local names or the cache into `out`, or
     /// says that it has to be forwarded. `udp` answers are cut down to
     /// what the client takes in one datagram. Without a `client` the query
     /// is not logged.
-    fn answer_locally<'a>(&mut self, message: &'a [u8], client: Option<IpAddr>, udp: bool, now: Instant) -> Step<'a> {
+    fn answer_locally<'a>(&mut self, message: &'a [u8], view: View, client: Option<IpAddr>, udp: bool, now: Instant) -> Step<'a> {
         self.stats.queries += 1;
         let query = match wire::parse_query(message) {
-            Ok(query) => query,
+            Ok(mut query) => {
+                query.key.set_view(view);
+                query
+            }
             Err(Rejected::Drop) => {
                 self.stats.malformed += 1;
                 return Step::Dropped;
@@ -956,7 +1018,7 @@ impl Server {
             }
         };
         let asker = query.asker();
-        let (mut route, mut exit) = (Route::default(), None);
+        let (mut route, mut exit) = (Route { group: view.group, ..Route::default() }, None);
         let source = if let Some(local) = (query.qclass == wire::CLASS_IN).then(|| self.config.hosts.answer(query.key.name(), query.qtype)).flatten() {
             wire::local_reply(&mut self.out, &asker, self.config.local_ttl, &local);
             self.stats.local += 1;
@@ -984,7 +1046,7 @@ impl Server {
             // Rules are read only after a miss: a hit costs no more than
             // without them, and the cache is emptied when they change.
             if query.qclass == wire::CLASS_IN && !self.config.rules.is_empty() {
-                let decision = self.config.rules.decide(query.key.name());
+                let decision = self.config.rules.decide(query.key.name(), view);
                 if let Some(allow) = decision.allow {
                     self.stats.rule_hits[allow] += 1;
                     route.rule = allow as u16;
@@ -1021,6 +1083,7 @@ impl Server {
         let Some(socket) = self.udp.remove(&token) else {
             return;
         };
+        let interface = self.interface_of(token);
         let mut buffer = [0u8; QUERY_BUFFER];
         let (mut taken, mut errors) = (0, 0);
         loop {
@@ -1032,7 +1095,8 @@ impl Server {
                 Ok((len, peer)) => {
                     taken += 1;
                     self.stats.udp += 1;
-                    let answered = match self.answer_locally(&buffer[..len], Some(peer.ip()), true, now) {
+                    let view = self.view(interface, peer.ip(), now);
+                    let answered = match self.answer_locally(&buffer[..len], view, Some(peer.ip()), true, now) {
                         Step::Answered(_) => true,
                         Step::Dropped => false,
                         Step::Forward(query, route) => {
@@ -1060,6 +1124,7 @@ impl Server {
     }
 
     fn accept(&mut self, token: usize, now: Instant) {
+        let interface = self.interface_of(token);
         loop {
             let accepted = match self.tcp.get(&token) {
                 Some(listener) => listener.accept(),
@@ -1075,7 +1140,7 @@ impl Server {
                     if self.poll.registry().register(&mut stream, Token(client), Interest::READABLE).is_err() {
                         continue;
                     }
-                    self.clients.insert(client, Client { stream, peer: peer.ip(), input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false });
+                    self.clients.insert(client, Client { stream, interface, peer: peer.ip(), input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false });
                     self.timer(now + CLIENT_IDLE, TimerKind::ClientIdle(client));
                     // The first query may have arrived with the connection.
                     self.client_ready(client, now);
@@ -1122,7 +1187,8 @@ impl Server {
                     break;
                 };
                 self.stats.tcp += 1;
-                let answered = match self.answer_locally(message, Some(client.peer), false, now) {
+                let view = self.view(client.interface, client.peer, now);
+                let answered = match self.answer_locally(message, view, Some(client.peer), false, now) {
                     Step::Answered(_) => true,
                     Step::Dropped => false,
                     Step::Forward(query, route) => {
@@ -1215,8 +1281,10 @@ impl Server {
         if self.queries.len() >= MAX_INFLIGHT {
             return None;
         }
-        let group = if (route.group as usize) < self.config.groups.len() { route.group as usize } else { 0 };
-        let servers = self.config.groups[group].upstream.servers.len();
+        // Not the default group in its place: a client whose group is not
+        // known ([`clients::UNDECIDED`]) may be one that must not use it.
+        let group = route.group as usize;
+        let servers = self.config.groups.get(group)?.upstream.servers.len();
         let mut pending = Pending {
             key: key.into(),
             group,

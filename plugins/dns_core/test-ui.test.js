@@ -41,7 +41,7 @@ test('DNS manifest pins the page by its hash and grants only what the page uses'
   for (const id of ['rules', 'upstreams']) {
     assert.deepEqual(register.resources.find((item) => item.id === id).secret_fields, ['proxy_password'], id);
   }
-  assert.deepEqual(manifest.control.resource_access, [{ plugin: 'vpn_core', resource: 'egress_target_plans', methods: ['list'] }]);
+  assert.deepEqual(manifest.control.resource_access, ['egress_target_plans', 'steering_assignments'].map((resource) => ({ plugin: 'vpn_core', resource, methods: ['list'] })));
   // The list states come with the status action, not from a resource.
   assert.ok(!register.ui.resources.some((entry) => entry.resource === 'list_state'));
   assert.deepEqual(register.ui.resources.find((entry) => entry.resource === 'rules').methods, ['list', 'create', 'update', 'delete']);
@@ -110,9 +110,9 @@ test('DNS page derives a stable record key from a local name', () => {
 
 test('DNS page starts from the plugin defaults when there is no record', () => {
   const { SETTINGS_DEFAULTS, UPSTREAM_DEFAULTS, RULE_DEFAULTS, MAX_DOMAINS } = pageFunctions('const RECORD_KEY', 'const LOOKUP_TYPES', ['SETTINGS_DEFAULTS', 'UPSTREAM_DEFAULTS', 'RULE_DEFAULTS', 'MAX_DOMAINS']);
-  assert.deepEqual(RULE_DEFAULTS, { action: 'block', domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' });
+  assert.deepEqual(RULE_DEFAULTS, { action: 'block', clients: [], domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' });
   assert.equal(MAX_DOMAINS, 2000);
-  assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero', stale_seconds: 0, prefetch: false, query_log: false });
+  assert.deepEqual(SETTINGS_DEFAULTS, { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero', stale_seconds: 0, prefetch: false, query_log: false, follow_exits: false });
   assert.deepEqual(UPSTREAM_DEFAULTS, { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' });
 });
 
@@ -198,6 +198,37 @@ test('DNS page tells encrypted servers and keeps saved proxy passwords', () => {
   assert.deepEqual(kept('', 'u', true), {}, 'the host keeps the one it has');
   assert.deepEqual(kept('', '', true), { proxy_password: '' }, 'no user, no password');
   assert.deepEqual(kept('', '', false), {});
+});
+
+test('DNS page checks the clients of a rule set like the plugin and names a list of them briefly', () => {
+  const { validClient } = pageFunctions('const RECORD_KEY', '// ---- elements', ['validClient']);
+  ['192.168.1.20', '192.168.2.0/24', '0.0.0.0/0', '10.0.0.1/32', 'fd00::20', 'fd00:1::/64', '::/0', '::ffff:192.0.2.1', '::ffff:192.0.2.0/120', '::ffff:0:0/96', '::ffff:1/64', 'aa:bb:cc:dd:ee:ff', 'AA-BB-CC-DD-EE-FF', '00:11:22:33:44:55'].forEach((client) => assert.ok(validClient(client), client));
+  ['', 'nas.lan', '192.168.1', '192.168.1.20.1', '192.168.1.256', '192.168.1.', '192.168.1.0/33', '192.168.1.0/', '192.168.1.0/24/1', '192.168.1.10-20', '01.2.3.4', 'fd00::/129', '::ffff:192.0.2.0/95', '0:0:0:0:0:ffff:c000:201/64', 'fd00:::1', '1:2:3', '[fd00::1]', 'fe80::1%br-lan', 'aa:bb:cc:dd:ee', 'aa:bb-cc:dd:ee:ff', '01:00:5e:00:00:01', '00:00:00:00:00:00', 'aabb.ccdd.eeff'].forEach((client) => assert.ok(!validClient(client), client));
+  const { clientsText } = pageFunctions('function clientsText(clients) {', 'function syncRuleForm() {', ['clientsText: ((global) => { global.T = (key, params) => key + JSON.stringify(params); global.count = String; return clientsText; })(globalThis)']);
+  assert.equal(clientsText(['a', 'b', 'c']), 'a, b, c');
+  assert.equal(clientsText(['a', 'b', 'c', 'd']), 'value.moreClients{"clients":"a, b","count":"4"}');
+  // The one-click rules of the log are for everyone, whatever limited sets there are.
+  assert.equal(source.match(/&& !ruleClients\(record\)\.length/g).length, 1);
+});
+
+test('DNS page finds the rule set that still lets a blocked name through', () => {
+  const { stillAllowing } = pageFunctions('function covers(entry, name) {', 'async function quickRule', ["stillAllowing: ((global) => { global.ruleData = (record) => record.data; global.ruleEnabled = (record) => record.enabled !== false; global.ruleClients = (record) => record.data.clients || []; return stillAllowing; })(globalThis)"]);
+  const set = (key, data, enabled) => ({ key, data: { action: 'allow', ...data }, enabled });
+  const found = (...records) => (stillAllowing(records, 'x.tracker.example') || {}).key;
+  const all = set('all', { domains: ['tracker.example'] }), tv = set('tv', { domains: ['tracker.example'], clients: ['192.168.1.30'] });
+  assert.equal(found(tv, all), 'all', 'the one for everyone says more');
+  assert.equal(found(tv), 'tv');
+  assert.equal(found(set('every', { clients: ['192.168.1.30'] })), 'every');
+  for (const other of [set('off', tv.data, false), set('ads', { ...all.data, action: 'block' }), set('else', { domains: ['other.example'] }), set('list', { clients: ['192.168.1.30'], url: 'https://lists.example/a' }), set('empty', {})]) assert.equal(found(other), undefined, other.key);
+});
+
+test('DNS page names the upstream group of a VPN exit after the exit', () => {
+  const { groupName, exitOfGroup } = pageFunctions('function exitOfGroup(key) {', 'function serverTable(', ['exitOfGroup', "groupName: ((global) => { global.T = (key, params) => key + ':' + params.name; global.EXIT_GROUP = 'vpn:'; return groupName; })(globalThis)"]);
+  assert.match(source, /const EXIT_GROUP = 'vpn:';/);
+  assert.equal(groupName('vpn:hk'), 'choice.exit:hk');
+  assert.equal(groupName('office'), 'stats.group:office');
+  assert.equal(exitOfGroup('vpn-2'), '');
+  assert.equal(exitOfGroup(undefined), '');
 });
 
 test('DNS page knows which names of the log a rule set covers', () => {

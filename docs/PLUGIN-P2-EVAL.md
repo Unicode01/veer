@@ -20,6 +20,8 @@ So the gap is only in the second case: the resolver on the router does not know 
 - Rules of dns_core learn to match by client (source address, network or MAC). A match uses an upstream group whose server is the DNS inbound of the proxy core (such as `127.0.0.1:1053`). dns_core already supports choosing an upstream group by domain and binding an upstream to an interface; only matching by client is missing.
 - vpn_core writes "which clients use which exit" as a resource. dns_core reads it through `resource_access` and subscribes to `resource.changed` to follow changes. The two do not have to call each other.
 
+**Implemented** in dns_core 0.7.0 and vpn_core 0.24.0 this way, with one difference: the servers are the DNS servers of the client's exit, asked over the exit's interface, instead of a DNS inbound on `127.0.0.1`. That works for every kind of exit (WireGuard as well), a proxy core that takes over DNS on its TUN still answers itself, and the core needs no further port. See chapter 16 of the [design of dns_core](plugins/dns_core/DESIGN.md).
+
 **What the host will not do**: rewriting the destination port per client for packets to the host in the TC core. That needs a new DNAT decision for local traffic and the reverse rewriting of replies, in effect another stateful NAT inside the core. The core programs are already close to the verifier's limit on kernel 5.15, and it is not worth taking this risk for a problem that can be solved in the resolver.
 
 ## 2. crypto.hmacSha1 / crypto.hmacSha256

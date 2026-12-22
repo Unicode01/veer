@@ -267,5 +267,5 @@ if len(sys.argv) > 3 and sys.argv[1] == "dns":
     dns_server(int(sys.argv[2]), int(sys.argv[3]))
 elif len(sys.argv) > 2 and sys.argv[1] == "names-client":
     client(*sys.argv[2:])
-else:
+elif __name__ == "__main__":
     main()

@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-Status: lab. Phase 1a (forwarding, cache, hosts, status page) is accepted; for 1b (blocking and steering to upstreams) see section 10; for 1c (handing out this router in lan_core with one click) see section 11; for 1d (DoT/DoH upstreams, query log) see chapter 15.
+Status: lab. Phase 1a (forwarding, cache, hosts, status page) is accepted; for 1b (blocking and steering to upstreams) see section 10; for 1c (handing out this router in lan_core with one click) see section 11; for 1d (DoT/DoH upstreams, query log) see chapter 15; for rule sets for clients and names that follow the VPN exit see chapter 16.
 
 ## 1. Goals
 
@@ -53,7 +53,7 @@ handler (main instance, serial)                 service thread (event loop, one 
 
 1. Parse the header and the question section. What is not a standard query (QR=1, opcode≠0, a number of questions ≠1) gets FORMERR / NOTIMP; packets that cannot be parsed are dropped.
 2. **hosts**: a name in the local table is answered locally. A / AAAA return its addresses; when the name exists but has no address of this family, or another type is asked for, the answer is an empty NOERROR and nothing is forwarded (local names do not leak). PTR queries for local addresses are answered locally too.
-3. **Cache**: the key is (name in lower case, type, class, DO bit). On a hit the remaining TTL is written into every record, the client's ID is put in, and the answer is sent.
+3. **Cache**: the key is (name in lower case, type, class, DO bit) and, since 0.7.0, the client's view (16.2). On a hit the remaining TTL is written into every record, the client's ID is put in, and the answer is sent.
 4. **Forwarding**: when a query for the same question is in flight, the client is attached to it (the upstream is not asked again); otherwise it is sent to the upstream group.
 5. Checks of upstream answers: only when the source address (a connected socket), the ID and the question section match is an answer accepted; it is then cached by its TTL and sent to all waiting clients.
 
@@ -107,17 +107,17 @@ TCP clients: a length prefix of two bytes, at most 64 connections, closed after 
 
 | Resource | Contents |
 |---|---|
-| `settings` (one record, key `default`) | `enabled`, `listen_interfaces`, `port` (default 53), `cache_entries`, `min_ttl`, `max_ttl`, `negative_max_ttl`, `local_ttl`, `block_response` (`zero` / `nxdomain`, 1b); `stale_seconds`, `prefetch`, `query_log` (0.6.0, chapter 15) |
+| `settings` (one record, key `default`) | `enabled`, `listen_interfaces`, `port` (default 53), `cache_entries`, `min_ttl`, `max_ttl`, `negative_max_ttl`, `local_ttl`, `block_response` (`zero` / `nxdomain`, 1b); `stale_seconds`, `prefetch`, `query_log` (0.6.0, chapter 15); `follow_exits` (0.7.0, chapter 16) |
 | `upstreams` (one per group, at most 16 groups) | `servers` (`223.5.5.5`, `119.29.29.29:53`, `[2400:3200::1]:53`), `strategy` (`race` / `order`), `timeout_ms`, `interface` (1b, can be empty), `through_exit` (0.3.0, see section 12); `bootstrap`, `proxy`, `proxy_username`, `proxy_password` and servers of the form `tls://` and `https://` (0.6.0, see 15.1); the group `default` answers names that no rule sends elsewhere |
 | `hosts` (one per name) | `name`, `addresses`, `enabled`; a name that starts with `*.` stands for all names under this suffix |
-| `rules` (1b, one per rule set, at most 32) | `name`, `enabled`, `action`, `upstream`, `domains`, `url`, `interval_hours`, `interface`, see 10.1; `category` (0.4.0, 13.4); `file`, `proxy`, `proxy_username`, `proxy_password` (0.5.0, chapter 14) |
+| `rules` (1b, one per rule set, at most 32) | `name`, `enabled`, `action`, `upstream`, `domains`, `url`, `interval_hours`, `interface`, see 10.1; `category` (0.4.0, 13.4); `file`, `proxy`, `proxy_username`, `proxy_password` (0.5.0, chapter 14); `clients` (0.7.0, 16.1) |
 | `list_state` (1b, written by the plugin, one per rule set with a subscription or a file, with the same key) | See 10.6 |
-| `status` (written by the plugin) | `state`, the state and the error of every listening address, `upstreams`, `strategy` (these two of the group `default`), `groups` (`key`, `servers`, `strategy`, `interface` of every group), `rules` (number of rule sets in effect), `block_response`, `hosts` (number of local names in effect), `problems`, `restarts`; since 0.2.1 also `interfaces` (the listening interfaces of the settings) and `port`, which are written when it is disabled too. It is also the resource of the service `dns.resolver` 1.0.0, which lan_core reads in 1c to decide whether a LAN has DNS on this router |
+| `status` (written by the plugin) | `state`, the state and the error of every listening address, `upstreams`, `strategy` (these two of the group `default`), `groups` (`key`, `servers`, `strategy`, `interface` of every group), `rules` (number of rule sets in effect), `block_response`, `hosts` (number of local names in effect), `problems`, `restarts`; since 0.2.1 also `interfaces` (the listening interfaces of the settings) and `port`, which are written when it is disabled too; since 0.7.0 `follow`, see 16.3. It is also the resource of the service `dns.resolver` 1.0.0, which lan_core reads in 1c to decide whether a LAN has DNS on this router |
 
 | Action | Description |
 |---|---|
 | `status` (query) | Statistics: queries, cache hits, local answers, forwarded, upstream timeouts, SERVFAIL, cache entries, average latency of the upstreams, queries in flight; since 1b also `blocked`, `entries` and `hits` of every rule set, the server statistics of every upstream group (`groups`), and `list_state` of every subscription (`lists`, with which the page shows the state of subscriptions without reading the resource `list_state`); since 0.5.0 `updating`, see 14.4; since 0.6.0 `stale`, `refreshes`, `connections`, and `error` per server, see chapter 15 |
-| `lookup` (query) | Has the service resolve a name in the normal way and returns which step answered (hosts / cache / blocked / upstream), the rcode, the addresses and the time taken; with `rule` when blocked and `upstream` (the key of the group) when forwarded; since 0.5.0 `through_exit`, see 14.5 |
+| `lookup` (query) | Has the service resolve a name in the normal way and returns which step answered (hosts / cache / blocked / upstream), the rcode, the addresses and the time taken; with `rule` when blocked and `upstream` (the key of the group) when forwarded, since 0.7.0 also for an answer from the cache; since 0.5.0 `through_exit`, see 14.5; since 0.7.0 `client` in the payload, see 16.3 |
 | `flush_cache` | Empties the cache |
 | `refresh_lists` (1b) | Checks the subscriptions now; with `key` in the payload only one, which can also be an uploaded file (0.5.0) |
 | `interfaces` (query, 0.5.0) | The interfaces offered for upstream groups and downloads, see 14.1 |
@@ -193,6 +193,7 @@ The new resource `rules`; every record is a rule set: a number of names with an 
 | `url` | Subscription URL (`http` / `https`), can be empty |
 | `file` (0.5.0) | The name of an uploaded file that is read instead of a subscription, see 14.3; `url` and `file` together are an error |
 | `category` (0.4.0) | The categories to use when the subscription is a geosite.dat, at most 16, separated by commas, see 13.4; other formats ignore it |
+| `clients` (0.7.0) | The clients it is for: addresses, networks or MAC addresses, at most 64; empty = everyone, see 16.1 |
 | `interval_hours` | How often the subscription is checked, 1–720, default 24 |
 | `interface` | The interface for downloading the subscription, empty = automatic (see 10.4 and 14.1) |
 | `proxy`, `proxy_username`, `proxy_password` (0.5.0) | The proxy for downloading the subscription, see 14.2; the password is stored encrypted |
@@ -646,3 +647,74 @@ Who may use the panel sees which device asked for which name: that is why the lo
 `doh_tests.rs` checks HTTP/2 and HTTP/1.1 as bytes, `secure_tests.rs` runs against real TLS servers on loopback (DNS over TLS, HTTP/2, HTTP/1.1): reused connections, bootstrap, HTTP and SOCKS5 proxies, wrong certificates and names, servers that hang at every step. The cache and the log have unit tests; `plugin_pages.spec.js` has a Playwright case for the log, the quick rules and the encrypted upstreams.
 
 Not tried yet: public DoT and DoH servers, a proxy that other people run, and the load on the test machine.
+
+## 16. Rule sets for clients, and names that follow the VPN exit of a client (0.7.0, together with vpn_core 0.24.0)
+
+vpn_core steers what the router forwards. A query to port 53 of the router itself is not forwarded, so a client steered into an exit got the answers of the default uplink, for the wrong country, and its names left by that uplink. Now the server knows who asks: rule sets can be for certain clients, and the names of a steered client go to the DNS servers of its exit.
+
+### 16.1 Rule sets for clients
+
+A rule set can have `clients`: at most 64 addresses, networks (`192.168.2.0/24`, `fd00::/64`) or MAC addresses. It then applies only to queries of these clients; without the field it is for everyone, as before. With `clients` but no domains and no list it stands for every name, for example to send everything a child's device asks to a filtering upstream group.
+
+The order of 10.2 stays: a rule set that does not apply to the client does not exist for it. Between forward rule sets the longest suffix wins, then one with `clients` over one without, then the smaller key; a rule set for every name is the shortest suffix there is.
+
+### 16.2 Who asks
+
+- The address is that of the query. The MAC address comes from the kernel's neighbour table, which is read by netlink, on the service thread and only for a query that needs it: when there are rules by MAC address, or a query over IPv6 meets rules by IPv4 address, or the other way round. It is read again when the last reading is 10 s old, or at once when the client is not in it (for the same client again after 100 ms). Several readings in a row may take 50 ms, beyond that reading takes at most a tenth of the time. A device that joins looks for the router's MAC address before its first query, and by that the kernel knows it. Nothing runs on a timer.
+- A client is also known by the addresses of the other IP version that its MAC address has in the table: a rule for `192.168.1.20` holds when this device asks over IPv6, and a rule for one of its IPv6 addresses when it asks over IPv4. An address that the kernel has forgotten in the meantime still counts, up to 16 per device, until another device has it; an IPv4 address only for an hour when the kernel has another one of the device. So a client is also recognised that asks right after its entry went.
+- **A client that may be steered while that cannot be told**, because the table could not be read, gets SERVFAIL and not the answer of the default uplink. The action `status` gives the reason in `problems` (the record does not have it).
+- What a client gets differs only by its **view**: the limited rule sets that apply to it, and the upstream group of the names that no rule set forwards. The view is part of the key of the cache and of the queries in flight, so clients with the same view share their answers, and nobody is given an answer meant for others. Without rule sets for clients and without following there is one view, and a query costs what it did before.
+
+### 16.3 Following the exits
+
+`settings.follow_exits` ("Follow the VPN exit of a client" on the page, off by default):
+
+- vpn_core writes the resource `steering_assignments` (key `current`, 4.15 of its [DESIGN-V2.md](../vpn_core/DESIGN-V2.md)): the interfaces it steers on, the client rules in the order of the plan (which of them decides is said below), and for every exit its local interface and its DNS servers (`resolvers` of its health check, by default 1.1.1.1, 8.8.8.8 and 9.9.9.9). dns_core reads it through `resource_access` and follows `resource.changed`; neither plugin calls the other.
+- Every exit named there becomes an upstream group `vpn:<exit>` that exists only in memory: strategy `order`, 1.5 s per server, bound to the interface of the exit. When the exit is the TUN of a proxy core that takes over DNS, the core answers. The group takes `through_exit` (chapter 12) from the group `default` that it stands in for.
+- A client is assigned as in the steering program: its MAC address first, then the longest prefix, then the interface. "Direct" ends the search, and the client keeps the group `default`. For a query over IPv6 the address it comes from is looked up first, then the device's IPv4 addresses as the steering program would take their connections: when one of them is steered, by its prefix or by the interface, the names go there too. Over IPv4 the device's IPv6 addresses are looked at last, after the interface.
+- Before the exit come the local names, `block` and `allow`, and every forward rule set that applies. A name that a rule set sends elsewhere does not follow the exit.
+- **An exit that is not applied has no servers**: the names of its clients fail (SERVFAIL), as their connections do, instead of leaving by the default uplink. `problems` names the exit, and the state is `degraded`.
+- **What cannot be read changes nothing**: when the assignments cannot be read, or the settings of dns_core itself cannot be used after a change, the last ones stay in force; changes of the steering are followed all the same. The state is then `degraded`, with the reason. When there are no last ones, because the assignments could not be read even once, any client may be a steered one: only local names and those of the rule sets are answered, the rest gets SERVFAIL. What the host could not do for a moment is tried again after 2 s, then at longer intervals up to a minute.
+- An interface that vpn_core steers on and that joins a listening bridge later is noticed by `net.link`.
+
+`follow` in the `status` record has the `state` and, per exit, `key`, `interface`, `servers` and `clients` (the number of client rules):
+
+| `follow.state` | Meaning |
+|---|---|
+| `off` | Not switched on |
+| `waiting` | vpn_core does not run, or is older than 0.24.0 |
+| `unread` | Its assignments could not be read, not even once |
+| `idle` | It steers no client on an interface this server listens on |
+| `active` | Following |
+
+The query log and the statistics name the group, and so does `lookup`; with `client` (an address on a listening interface) it resolves the way this client would. The page writes "VPN exit <name>" for these groups.
+
+### 16.4 Limits
+
+- A device that still has the router's MAC address does not say who it is, for example right after the router has restarted, or when it uses a further address. If neither the kernel nor dns_core knows that address, its queries of the first 100 ms are treated as those of a client without a MAC address; the kernel asks for it when the first answer is sent.
+- A rule for an IPv4 address holds for queries over IPv6 only once the router has seen this address of the device, which it has not when the device has used nothing but IPv6 since the router started. The other way round, a rule for an IPv6 address holds for queries over IPv4 only once the router has seen that address, and up to 10 s later. A rule for the MAC address has no such gap.
+- A rule for one IPv6 address of a device does not hold for queries from another of its IPv6 addresses, such as a temporary one, just as the steering does not. Use the MAC address or the network.
+- MAC addresses are known only for devices that are attached to a listening interface directly, not for those behind another router.
+- For a rule that vpn_core has for a port of a bridge, the port does not show in a query to the bridge. `problems` says so; use the device's MAC address or address instead.
+- A device that uses a resolver of its own (DoH in a browser) does not ask here. What it sends to a resolver in the Internet follows the exit like all its traffic.
+- An exit's DNS servers are IPv4 addresses, asked in plain DNS inside the exit.
+
+### 16.5 The page
+
+- The rule set editor has "Only for these clients" beside the domains; the table shows the clients under the name, and "All names" when there are no domains.
+- The switch is in the settings, with its state and the exits beside it. The lookup has the field "Client IP".
+- "Allow" and "Block" of the query log go on writing rule sets for everyone.
+
+### 16.6 Tests
+
+`clients.rs` and `rules.rs` have unit tests; `server_tests.rs` runs clients with different views against real sockets (shared and separate cache entries, questions in flight, an exit without servers), `tests.rs` reading the assignments, the events and the states with a fake host; in vpn_core `tests/steer.rs` checks the record. `plugin_pages.spec.js` has a Playwright case at desktop and phone width.
+
+On the test machine `scripts/vpn-box/run.sh follow` runs both plugins with a WireGuard exit, two clients on a bridge and DNS servers that each answer with an address of their own.
+
+Result (83 checks, Debian 12, kernel 6.12):
+
+- Each of the two clients gets the answers of its own way for the same name, also from the cache, over IPv6, and from a second address of the device. A rule for its IPv4 address holds over IPv6 even after the kernel has forgotten that address, and a rule for its MAC address at the first query after that.
+- With settings that cannot be used, a change of the steering plan still arrives.
+- After every change of the steering plan the first probe already got the new answers, about 150 ms after the plan was applied; most of that is the probe itself.
+- Through a hot and a cold restart, with both clients asking all the time, no name of the steered client went to the server of the default uplink, and none of the exit's servers was asked over the uplink. Around each restart about 25 queries had no answer.
+- An answer from the cache takes 62 µs at the median with following switched on or off.

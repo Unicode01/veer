@@ -2,6 +2,7 @@
 //! upstream servers.
 
 use super::*;
+use crate::clients::{ClientSet, Follow, Prefix};
 use crate::config::{Group, Upstream};
 use crate::hosts::Hosts;
 use crate::rules::{Action, RuleSet, Rules};
@@ -147,7 +148,7 @@ fn eventually(mut done: impl FnMut() -> bool) {
 }
 
 fn loopback() -> Listen {
-    Listen { interface: String::new(), address: "127.0.0.1:0".parse().unwrap() }
+    Listen { interface: String::new(), ifindex: 0, address: "127.0.0.1:0".parse().unwrap() }
 }
 
 fn config(servers: &[SocketAddr]) -> Config {
@@ -216,7 +217,7 @@ impl Dns {
     }
 
     fn lookup(&self, name: &str, qtype: u16) -> Lookup {
-        self.service.request(WAIT, |reply| Control::Lookup(question(name, qtype), reply)).unwrap()
+        self.service.request(WAIT, |reply| Control::Lookup(question(name, qtype), None, reply)).unwrap()
     }
 }
 
@@ -560,7 +561,7 @@ fn listeners_follow_the_configuration() {
 
     // An address whose UDP port another program holds cannot be opened.
     let holder = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-    let held = Listen { interface: String::new(), address: holder.local_addr().unwrap() };
+    let held = Listen { interface: String::new(), ifindex: 0, address: holder.local_addr().unwrap() };
     let mut wanted = config(&[upstream.address]);
     wanted.listen = vec![loopback(), held.clone()];
     let listeners = dns.configure(wanted.clone());
@@ -755,7 +756,7 @@ fn race_moves_no_server_back() {
 
 fn rule_set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSet {
     let entries = domains.iter().map(|domain| crate::rules::domain_entry(domain).expect("a valid domain")).collect();
-    RuleSet { key: key.into(), action, group, inline: crate::rules::Table::from_unsorted(entries), list: None }
+    RuleSet { key: key.into(), action, group, inline: crate::rules::Table::from_unsorted(entries), list: None, clients: None, any: false }
 }
 
 fn group(key: &str, servers: &[SocketAddr]) -> Group {
@@ -796,7 +797,7 @@ fn names_go_to_the_upstream_group_of_their_longest_matching_suffix() {
     let found = dns.lookup("intranet.corp.example", TYPE_A);
     assert_eq!((found.source, found.group.as_deref(), found.server, found.rule), (Source::Upstream, Some("office"), Some(vpn.address.to_string().into()), None));
     let found = dns.lookup("example.org", TYPE_A);
-    assert_eq!((found.source, found.group.as_deref()), (Source::Cache, None));
+    assert_eq!((found.source, found.group.as_deref()), (Source::Cache, Some("default")));
 
     let stats = dns.stats();
     assert_eq!(stats["groups"][1]["key"], "office");
@@ -863,6 +864,192 @@ fn new_rules_empty_the_cache_so_they_apply_at_once() {
     assert_eq!(dns.stats()["cache"]["entries"], 0);
     assert_eq!(addresses(&dns.ask(&query(3, "ads.example", TYPE_A, None))), ["0.0.0.0"]);
     assert_eq!(addresses(&dns.ask(&query(4, "git.corp.example", TYPE_A, None))), ["10.8.0.1"]);
+}
+
+/// A client with an address of its own on the loopback network.
+fn ask_from(server: SocketAddr, address: &str, name: &str) -> Vec<u8> {
+    let socket = StdUdpSocket::bind((address, 0)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    socket.send_to(&query(7, name, TYPE_A, None), server).unwrap();
+    let mut buffer = [0u8; 4096];
+    let len = socket.recv(&mut buffer).expect("no answer over UDP");
+    buffer[..len].to_vec()
+}
+
+fn clients(entries: &[&str]) -> Option<ClientSet> {
+    let mut set = ClientSet::default();
+    assert!(entries.iter().all(|entry| set.add(entry)));
+    Some(set)
+}
+
+#[test]
+fn rule_sets_limited_to_clients_leave_the_others_answers_alone() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let vpn = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let mut config = config(&[main.address]);
+    config.groups.push(group("office", &[vpn.address]));
+    config.rules = Arc::new(Rules::new(vec![
+        RuleSet { clients: clients(&["127.0.0.2"]), ..rule_set("kids", Action::Block, 0, &["games.example"]) },
+        RuleSet { clients: clients(&["127.0.0.3", "02:00:00:00:00:04"]), any: true, ..rule_set("laptop", Action::Forward, 1, &[]) },
+    ]));
+    config.test_neighbours = vec![(0, "127.0.0.4".parse().unwrap(), [2, 0, 0, 0, 0, 4]), (0, "127.0.0.5".parse().unwrap(), [2, 0, 0, 0, 0, 5])];
+    let dns = serve(config);
+    let from = |last: u8, name: &str| addresses(&ask_from(dns.udp, &format!("127.0.0.{last}"), name));
+
+    // Whoever asks first, and whether the cache has the name for others.
+    assert_eq!(from(5, "games.example"), ["192.0.2.1"]);
+    assert_eq!(from(2, "games.example"), ["0.0.0.0"]);
+    assert_eq!(from(3, "games.example"), ["10.8.0.1"]);
+    assert_eq!(from(4, "games.example"), ["10.8.0.1"], "known by its MAC");
+    assert_eq!(from(5, "games.example"), ["192.0.2.1"]);
+    assert_eq!((main.udp_queries().len(), vpn.udp_queries().len()), (1, 1), "clients of one kind share their answers");
+    let stats = dns.stats();
+    assert_eq!((&stats["cache"]["entries"], &stats["blocked"]), (&json!(2), &json!(1)));
+
+    // Over TCP, too; the query comes from 127.0.0.1.
+    assert_eq!(addresses(&dns.ask_tcp(&[query(1, "games.example", TYPE_A, None)])[0]), ["192.0.2.1"]);
+    // And for the page, which may ask as any of them.
+    let lookup = |last: Option<u8>| {
+        let client = last.map(|last| (0, IpAddr::from([127, 0, 0, last])));
+        let found = dns.service.request(WAIT, |reply| Control::Lookup(question("games.example", TYPE_A), client, reply)).unwrap();
+        (found.source, found.rule, found.group)
+    };
+    assert_eq!(lookup(None), (Source::Cache, None, Some("default".into())));
+    assert_eq!(lookup(Some(2)), (Source::Blocked, Some("kids".into()), None));
+    assert_eq!(lookup(Some(4)), (Source::Cache, None, Some("office".into())));
+}
+
+/// The groups of followed exits: `default`, `office`, `vpn:hk`, `vpn:us`.
+#[test]
+fn a_steered_clients_names_go_to_its_exit_unless_a_rule_set_says_otherwise() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let office = FakeUpstream::udp(answers_with([10, 8, 0, 1]));
+    let hk = FakeUpstream::udp(answers_with([10, 9, 0, 1]));
+    let mut config = config(&[main.address]);
+    config.groups.extend([group("office", &[office.address]), group("vpn:hk", &[hk.address]), group("vpn:us", &[])]);
+    config.query_log = true;
+    config.hosts.add("nas.lan", &["192.168.1.5".parse().unwrap()]).unwrap();
+    config.rules = Arc::new(Rules::new(vec![
+        rule_set("ads", Action::Block, 0, &["ads.example"]),
+        rule_set("corp", Action::Forward, 1, &["corp.example"]),
+        rule_set("home", Action::Forward, 0, &["home.example"]),
+    ]));
+    let everyone = config.clone();
+    config.follow = Follow {
+        interfaces: vec![String::new()],
+        macs: Default::default(),
+        prefixes: [("127.0.0.2", 2), ("127.0.0.3", 3), ("127.0.0.4", 0)].map(|(client, group)| (Prefix::parse(client).unwrap(), group)).to_vec(),
+        places: Default::default(),
+        ..Follow::default()
+    };
+    let dns = serve(config.clone());
+    let from = |last: u8, name: &str| addresses(&ask_from(dns.udp, &format!("127.0.0.{last}"), name));
+
+    assert_eq!(from(1, "www.example"), ["192.0.2.1"]);
+    assert_eq!(from(2, "www.example"), ["10.9.0.1"]);
+    assert_eq!(from(4, "www.example"), ["192.0.2.1"]);
+    assert_eq!(from(2, "nas.lan"), ["192.168.1.5"]);
+    assert_eq!(from(2, "x.ads.example"), ["0.0.0.0"]);
+    assert_eq!(from(2, "git.corp.example"), ["10.8.0.1"]);
+    assert_eq!(from(2, "home.example"), ["192.0.2.1"]);
+    // Its exit is not applied: nothing leaves another way.
+    let asked = main.udp_queries().len();
+    for name in ["www.example", "other.example"] {
+        assert_eq!(rcode(&ask_from(dns.udp, "127.0.0.3", name)), RCODE_SERVFAIL);
+    }
+    assert_eq!((main.udp_queries().len(), hk.udp_queries().len()), (asked, 1));
+
+    let log = dns.service.request(WAIT, |reply| Control::Log(Wanted { search: "www.example".into(), limit: 50, ..Wanted::default() }, reply)).unwrap();
+    let groups: Vec<(String, String)> = log["entries"].as_array().unwrap().iter().map(|entry| (entry["client"].as_str().unwrap().into(), entry["upstream"].as_str().unwrap().into())).collect();
+    let expected = [("127.0.0.3", "vpn:us"), ("127.0.0.4", "default"), ("127.0.0.2", "vpn:hk"), ("127.0.0.1", "default")];
+    assert_eq!(groups, expected.map(|(client, group)| (client.to_string(), group.to_string())));
+
+    // Steering that moves a client moves its names with the next query, and
+    // what the others' names resolved to stays.
+    config.follow.prefixes[2].1 = 2;
+    dns.configure(config);
+    assert_eq!(from(4, "www.example"), ["10.9.0.1"]);
+    assert_eq!((main.udp_queries().len(), hk.udp_queries().len()), (asked, 1), "both from the cache");
+    dns.configure(everyone);
+    assert_eq!(from(2, "www.example"), ["192.0.2.1"]);
+}
+
+/// Only the clients change, as when the plugin's own settings cannot be used.
+#[test]
+fn whom_to_follow_changes_without_the_rest_of_the_configuration() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let hk = FakeUpstream::udp(answers_with([10, 9, 0, 1]));
+    let mut config = config(&[main.address]);
+    config.groups.extend([group("office", &[]), group("vpn:old", &[])]);
+    config.hosts.add("nas.lan", &["192.168.1.5".parse().unwrap()]).unwrap();
+    let dns = serve(config);
+    let follow = |client: &str| Follow { interfaces: vec![String::new()], prefixes: vec![(Prefix::parse(client).unwrap(), 2)], ..Follow::default() };
+    let change = |groups: Vec<Group>, follow: Follow| dns.service.request(WAIT, |reply| Control::Follow { configured: 2, groups, follow, reply }).unwrap();
+    let from = |last: u8, name: &str| ask_from(dns.udp, &format!("127.0.0.{last}"), name);
+    assert_eq!(addresses(&from(2, "www.example")), ["192.0.2.1"]);
+    change(vec![group("vpn:hk", &[hk.address])], follow("127.0.0.2"));
+    assert_eq!(addresses(&from(2, "www.example")), ["10.9.0.1"]);
+    assert_eq!(addresses(&from(2, "nas.lan")), ["192.168.1.5"]);
+    assert_eq!(addresses(&from(3, "www.example")), ["192.0.2.1"]);
+    let keys: Vec<Value> = dns.stats()["groups"].as_array().unwrap().iter().map(|group| group["key"].clone()).collect();
+    assert_eq!(keys, ["default", "office", "vpn:hk"]);
+    // A client of which nobody can say whether it is steered: its group is
+    // none, and not the default one.
+    let asked = main.udp_queries().len();
+    change(Vec::new(), Follow { prefixes: vec![(Prefix::parse("127.0.0.2").unwrap(), clients::UNDECIDED)], ..follow("127.0.0.2") });
+    assert_eq!(rcode(&from(2, "www.example")), RCODE_SERVFAIL);
+    assert_eq!(addresses(&from(2, "nas.lan")), ["192.168.1.5"]);
+    assert_eq!(main.udp_queries().len(), asked);
+}
+
+/// Without its interface a client could not be told from one that is not
+/// steered.
+#[test]
+fn a_connection_ends_with_the_listener_on_its_interface() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let mut config = config(&[main.address]);
+    let dns = serve(config.clone());
+    let mut stream = StdTcpStream::connect(dns.tcp).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let message = query(1, "www.example", TYPE_A, None);
+    let ask = |stream: &mut StdTcpStream| {
+        stream.write_all(&[&(message.len() as u16).to_be_bytes()[..], &message].concat()).ok()?;
+        read_frame(stream)
+    };
+    assert_eq!(addresses(&ask(&mut stream).unwrap()), ["192.0.2.1"]);
+    // Other settings leave it open.
+    config.local_ttl += 1;
+    dns.configure(config.clone());
+    assert_eq!(addresses(&ask(&mut stream).unwrap()), ["192.0.2.1"]);
+    // The interface was made anew.
+    config.listen[0].ifindex = 77;
+    dns.configure(config);
+    assert!(ask(&mut stream).is_none());
+}
+
+/// Two clients of different exits that ask the same at the same time wait
+/// for different queries.
+#[test]
+fn a_question_under_way_for_one_view_is_not_the_answer_for_another() {
+    let slow = |address: [u8; 4]| {
+        let answer = answers_with(address);
+        move |message: &[u8], before: usize| {
+            std::thread::sleep(Duration::from_millis(150));
+            answer(message, before)
+        }
+    };
+    let (main, hk) = (FakeUpstream::udp(slow([192, 0, 2, 1])), FakeUpstream::udp(slow([10, 9, 0, 1])));
+    let mut config = config(&[main.address]);
+    config.groups.push(group("vpn:hk", &[hk.address]));
+    config.follow = Follow { interfaces: vec![String::new()], prefixes: vec![(Prefix::parse("127.0.0.2").unwrap(), 1)], ..Follow::default() };
+    let dns = serve(config);
+    let server = dns.udp;
+    let asked = [1, 2, 1, 2].map(|last| std::thread::spawn(move || (last, addresses(&ask_from(server, &format!("127.0.0.{last}"), "www.example")))));
+    for thread in asked {
+        let (last, found) = thread.join().unwrap();
+        assert_eq!(found, [if last == 2 { "10.9.0.1" } else { "192.0.2.1" }]);
+    }
+    assert_eq!((main.udp_queries().len(), hk.udp_queries().len()), (1, 1));
 }
 
 #[test]
@@ -991,6 +1178,8 @@ fn the_query_log_says_what_became_of_each_query() {
         group: 0,
         inline: crate::rules::Table::from_unsorted(vec![crate::rules::domain_entry(domain).unwrap()]),
         list: None,
+        clients: None,
+        any: false,
     };
     let rules = Arc::new(Rules::new(vec![set("ads", Action::Block, "ads.example"), set("split", Action::Forward, "up.example")]));
     let logged = Config { query_log: true, hosts, rules, ..config(&[upstream.address]) };
@@ -1003,7 +1192,7 @@ fn the_query_log_says_what_became_of_each_query() {
         dns.ask(&query(1, name, TYPE_A, None));
     }
     dns.ask_tcp(&[query(2, "b.example", TYPE_AAAA, None)]);
-    dns.service.request(WAIT, |reply| Control::Lookup(question("page.example", TYPE_A), reply)).unwrap();
+    dns.service.request(WAIT, |reply| Control::Lookup(question("page.example", TYPE_A), None, reply)).unwrap();
     let page = log("");
     let lines: Vec<String> = page["entries"]
         .as_array()

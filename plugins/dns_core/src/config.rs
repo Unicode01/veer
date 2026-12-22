@@ -9,6 +9,7 @@ use veer_plugin::netconf::iface_name;
 use veer_plugin::{bail, Result, Value};
 
 use crate::cache::TtlLimits;
+use crate::clients::{ClientSet, Follow};
 use crate::formats::parse_category;
 use crate::hosts::Hosts;
 use crate::rules::{domain_entry, Action, Rules};
@@ -20,6 +21,7 @@ pub const MAX_SERVERS: usize = 4;
 pub const MAX_GROUPS: usize = 16;
 pub const MAX_RULE_SETS: usize = 32;
 pub const MAX_DOMAINS: usize = 2000;
+pub const MAX_CLIENTS: usize = 64;
 pub const MAX_URL: usize = 4096;
 /// Asked for the address of a server given by name when no plain server is
 /// configured.
@@ -48,6 +50,8 @@ pub struct Settings {
     pub prefetch: bool,
     /// Keep the last queries in memory for the page.
     pub query_log: bool,
+    /// Ask the DNS servers of a client's VPN exit for its names.
+    pub follow_exits: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +67,7 @@ impl Default for Settings {
             stale_seconds: 0,
             prefetch: false,
             query_log: false,
+            follow_exits: false,
         }
     }
 }
@@ -124,6 +129,7 @@ impl Settings {
             stale_seconds: uint(data, "stale_seconds", defaults.stale_seconds as u64, 0, 604_800)? as u32,
             prefetch: js::is_true(g(data, "prefetch")),
             query_log: js::is_true(g(data, "query_log")),
+            follow_exits: js::is_true(g(data, "follow_exits")),
         })
     }
 }
@@ -457,6 +463,8 @@ pub struct RuleRecord {
     pub action: Action,
     /// The group key of a `forward` rule set.
     pub upstream: String,
+    /// The clients it is for; None is for everyone.
+    pub clients: Option<ClientSet>,
     /// The entries of its `domains`, unsorted.
     pub domains: Vec<u64>,
     /// The subscription address; empty without one.
@@ -623,6 +631,20 @@ impl RuleRecord {
         if domains.len() > MAX_DOMAINS {
             return fail(format!("at most {MAX_DOMAINS} domains"));
         }
+        let listed = g(data, "clients");
+        if !listed.is_null() && !listed.is_array() {
+            return fail("clients must be a list".to_string());
+        }
+        let mut clients = ClientSet::default();
+        for value in js::array(listed) {
+            let text = js::text(&value);
+            if !text.trim().is_empty() && !clients.add(text.trim()) {
+                return fail(format!("{:?} is not an IP address, a network or a MAC address", text.trim()));
+            }
+        }
+        if clients.len() > MAX_CLIENTS {
+            return fail(format!("at most {MAX_CLIENTS} clients"));
+        }
         let url = js::text(g(data, "url")).trim().to_string();
         if !url.is_empty() && !valid_url(&url) {
             return fail(format!("{url:?} is not an http or https address"));
@@ -659,6 +681,7 @@ impl RuleRecord {
             enabled: enabled && !js::is_false(g(data, "enabled")),
             action,
             upstream,
+            clients: (!clients.is_empty()).then_some(clients),
             domains,
             url,
             file,
@@ -737,6 +760,9 @@ pub struct Listen {
     /// The interface the sockets are bound to; empty binds to the address
     /// alone.
     pub interface: String,
+    /// Its index, by which the kernel's neighbour table names it. A
+    /// recreated interface has another, and the sockets have to be, too.
+    pub ifindex: u32,
     pub address: SocketAddr,
 }
 
@@ -762,7 +788,7 @@ pub fn listen_addresses(interface: &str, link: &Value, port: u16) -> Vec<Listen>
             }
             ip => SocketAddr::new(ip, port),
         };
-        let entry = Listen { interface: interface.to_string(), address };
+        let entry = Listen { interface: interface.to_string(), ifindex, address };
         if !listen.contains(&entry) {
             listen.push(entry);
         }
@@ -781,6 +807,8 @@ pub struct Config {
     pub groups: Vec<Group>,
     pub hosts: Hosts,
     pub rules: Arc<Rules>,
+    /// The groups of the clients vpn_core steers.
+    pub follow: Follow,
     pub block_response: BlockResponse,
     /// As in [`Settings`].
     pub stale_seconds: u32,
@@ -791,6 +819,9 @@ pub struct Config {
     /// A certificate trusted besides the system's.
     #[cfg(test)]
     pub test_root: Vec<u8>,
+    /// Stands in for the kernel's neighbour table.
+    #[cfg(test)]
+    pub test_neighbours: Vec<crate::clients::Neighbour>,
 }
 
 impl Default for Config {
@@ -803,6 +834,7 @@ impl Default for Config {
             groups: vec![Group { key: DEFAULT_GROUP.to_string(), upstream: Upstream::default() }],
             hosts: Hosts::default(),
             rules: Arc::new(Rules::default()),
+            follow: Follow::default(),
             block_response: BlockResponse::Zero,
             stale_seconds: 0,
             prefetch: false,
@@ -810,6 +842,8 @@ impl Default for Config {
             query_deadline: crate::server::QUERY_DEADLINE,
             #[cfg(test)]
             test_root: Vec::new(),
+            #[cfg(test)]
+            test_neighbours: Vec::new(),
         }
     }
 }
@@ -826,7 +860,7 @@ mod tests {
         let settings = Settings::from_record(&json!({
             "enabled": true, "listen_interfaces": ["br-lan", "br-lan", "br-guest"], "port": 5353,
             "cache_entries": 500, "min_ttl": 30, "max_ttl": 600, "negative_max_ttl": 60, "local_ttl": 5,
-            "stale_seconds": 3600, "prefetch": true, "query_log": true
+            "stale_seconds": 3600, "prefetch": true, "query_log": true, "follow_exits": true
         }))
         .unwrap();
         assert_eq!(
@@ -842,6 +876,7 @@ mod tests {
                 stale_seconds: 3600,
                 prefetch: true,
                 query_log: true,
+                follow_exits: true,
             }
         );
         for (bad, message) in [
@@ -1002,6 +1037,9 @@ mod tests {
             (json!({"action": "forward"}), "rule set k: a forward rule set needs an upstream group"),
             (json!({"action": "block", "domains": "a.example"}), "rule set k: domains must be a list"),
             (json!({"action": "block", "domains": ["a b.example"]}), "rule set k: \"a b.example\" is not a domain"),
+            (json!({"action": "block", "clients": "192.168.1.9"}), "rule set k: clients must be a list"),
+            (json!({"action": "block", "clients": ["192.168.1.9", "the tv"]}), "rule set k: \"the tv\" is not an IP address, a network or a MAC address"),
+            (json!({"action": "block", "clients": vec!["192.168.1.9"; MAX_CLIENTS + 1]}), "rule set k: at most 64 clients"),
             (json!({"action": "block", "url": "ftp://x.example/list"}), "rule set k: \"ftp://x.example/list\" is not an http or https address"),
             (json!({"action": "block", "category": "cn, a/b"}), "rule set k: \"a/b\" is not a category of a geosite.dat"),
             (json!({"action": "block", "interval_hours": 0}), "rule set k: interval_hours must be a whole number from 1 to 720"),
@@ -1010,6 +1048,9 @@ mod tests {
             assert_eq!(RuleRecord::from_record("k", true, &data).unwrap_err().to_string(), message, "{data}");
         }
         assert!(RuleRecord::from_record("k", true, &json!({"action": "block", "interface": "a b"})).is_err());
+        let clients = |list: Value| RuleRecord::from_record("k", true, &json!({"action": "block", "clients": list})).unwrap().clients.map(|clients| clients.len());
+        assert_eq!(clients(json!(["192.168.1.9", " 192.168.2.0/24", "", "fd00::/64", "02-00-00-00-00-01"])), Some(4));
+        assert_eq!((clients(json!([" "])), clients(Value::Null)), (None, None), "an empty list is for everyone");
         let geosite = RuleRecord::from_record("k", true, &json!({"action": "block", "category": " geosite:CN, Geolocation-!cn google@ads,cn "})).unwrap();
         assert_eq!(geosite.category, "cn,geolocation-!cn,google@ads");
         for good in ["http://a.example", "https://a.example:8443/x/y.txt?x=1", "HTTP://10.0.0.1/list"] {
@@ -1046,7 +1087,7 @@ mod tests {
         let listen = listen_addresses("br-lan", &link, 53);
         let addresses: Vec<String> = listen.iter().map(|entry| entry.address.to_string()).collect();
         assert_eq!(addresses, ["192.168.1.1:53", "[fd00::1]:53", "[fe80::1%7]:53"]);
-        assert!(listen.iter().all(|entry| entry.interface == "br-lan"));
+        assert!(listen.iter().all(|entry| entry.interface == "br-lan" && entry.ifindex == 7));
         assert!(listen_addresses("br-lan", &json!({"ifindex": 7, "addresses": null}), 53).is_empty());
         assert_eq!(listen_addresses("br-lan", &json!({"addresses": ["fe80::1/64", "10.0.0.1/8"]}), 53).len(), 1, "a link-local address needs the interface index");
     }

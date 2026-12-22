@@ -241,7 +241,7 @@ fn dns_over_tls_asks_many_questions_on_one_connection() {
     assert_eq!(server.names().len(), 40);
     let stats = server_stats(&dns);
     assert_eq!((stats["server"].as_str().unwrap(), stats["answered"].as_u64(), stats["failed"].as_u64(), stats["error"].as_str()), (&*format!("tls://127.0.0.1:{}", server.port), Some(40), Some(0), Some("")));
-    let found = dns.service.request(WAIT, |reply| Control::Lookup(question("lookup.example", TYPE_A), reply)).unwrap();
+    let found = dns.service.request(WAIT, |reply| Control::Lookup(question("lookup.example", TYPE_A), None, reply)).unwrap();
     assert_eq!((found.source, found.server.as_deref()), (Source::Upstream, stats["server"].as_str()));
     assert_eq!(dns.stats()["connections"], 1);
 }

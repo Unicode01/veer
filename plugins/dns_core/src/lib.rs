@@ -15,9 +15,11 @@
 #![recursion_limit = "256"]
 
 mod cache;
+mod clients;
 mod config;
 mod doh;
 mod exits;
+mod follow;
 mod formats;
 mod hosts;
 mod lists;
@@ -36,10 +38,11 @@ use std::time::Duration;
 use veer_plugin::js::{self, get as g};
 use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::service::ServiceThread;
-use veer_plugin::{bail, export_plugin, json, Host, Message, MsgKind, Outcome, Plugin, Result, Value};
+use veer_plugin::{bail, export_plugin, json, Error, Host, Message, MsgKind, Outcome, Plugin, Result, Value};
 
-use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, Proxy, RuleRecord, Settings, Upstream, PUBLIC_SERVERS};
+use config::{groups_from_records, hosts_from_records, listen_addresses, rules_from_records, Config, Group, Listen, Proxy, RuleRecord, Settings, Upstream, PUBLIC_SERVERS};
 use exits::Exits;
+use follow::Followed;
 use formats::Reader;
 use lists::{hex_decode, Finished};
 use querylog::Wanted;
@@ -127,8 +130,22 @@ pub struct DnsCore {
     /// Whether a group is marked `through_exit`.
     through_exit: bool,
     exits: ExitState,
-    /// The interfaces of the settings in force, for sorting out events.
+    /// Whether the settings in force ask to follow the VPN exits of clients.
+    follow: bool,
+    /// What vpn_core said last of them, as [`follow::said`] gives it.
+    said: Option<Value>,
+    /// The interfaces of the settings in force, for sorting out events, and
+    /// those vpn_core steers at besides.
     interfaces: Vec<String>,
+    elsewhere: Vec<String>,
+    /// Of the settings in force, for following on when newer ones cannot be
+    /// used: the addresses listened on, the number of upstream groups, and
+    /// whether the default one is marked `through_exit`.
+    listen: Vec<Listen>,
+    groups: usize,
+    default_through_exit: bool,
+    /// Whether the last failure to apply the records was their own fault.
+    unusable: bool,
     retry_ms: u64,
     restarts: u64,
     /// The stored lists the service runs on, by rule set key.
@@ -170,7 +187,14 @@ impl Plugin for DnsCore {
             service: None,
             through_exit: false,
             exits: ExitState { state: "off", error: String::new(), maps: None },
+            follow: false,
+            said: None,
             interfaces: Vec::new(),
+            elsewhere: Vec::new(),
+            listen: Vec::new(),
+            groups: 0,
+            default_through_exit: false,
+            unusable: false,
             retry_ms: RETRY_FIRST_MS,
             restarts: 0,
             lists: BTreeMap::new(),
@@ -212,7 +236,7 @@ impl Plugin for DnsCore {
                     host.timer_clear(timer)?;
                 }
                 self.service = None;
-                self.interfaces.clear();
+                self.forget_settings();
                 self.lists.clear();
                 self.job = None;
                 self.forced.clear();
@@ -264,6 +288,17 @@ impl Plugin for DnsCore {
                 self.sync_exits(host);
                 Ok(Outcome::Done)
             }
+            "onAssignments" => {
+                // This plugin's own records are told of here, too.
+                let theirs = |event: &Value| {
+                    let payload = g(event, "payload");
+                    js::text(g(payload, "plugin_id")) == follow::OWNER && js::text(g(payload, "resource_id")) == follow::RESOURCE
+                };
+                if self.follow && events(ctx).iter().any(theirs) {
+                    self.apply(host)?;
+                }
+                Ok(Outcome::Done)
+            }
             "onAction" => {
                 let payload = js::or(g(ctx, "payload"), &json!({})).clone();
                 let id = js::text(g(g(ctx, "action"), "id"));
@@ -272,7 +307,7 @@ impl Plugin for DnsCore {
                 }
                 match id.as_str() {
                     "status" => self.status(host),
-                    "lookup" => self.lookup(&payload),
+                    "lookup" => self.lookup(host, &payload),
                     "interfaces" => interfaces(host),
                     "file_verify" => self.file_verify(host, &payload),
                     "flush_cache" => {
@@ -430,7 +465,15 @@ fn compile_rules(records: &[RuleRecord], groups: &[Group], lists: &BTreeMap<Stri
             .has_list()
             .then(|| lists.get(&record.key).filter(|loaded| loaded.url_hash == record.url_hash()).map(|loaded| loaded.table.clone()))
             .flatten();
-        sets.push(RuleSet { key: record.key.clone(), action: record.action, group, inline: Table::from_unsorted(record.domains.clone()), list });
+        sets.push(RuleSet {
+            key: record.key.clone(),
+            action: record.action,
+            group,
+            inline: Table::from_unsorted(record.domains.clone()),
+            list,
+            clients: record.clients.clone(),
+            any: record.clients.is_some() && record.domains.is_empty() && !record.has_list(),
+        });
     }
     Rules::new(sets)
 }
@@ -555,7 +598,74 @@ impl DnsCore {
             return !self.interfaces.is_empty();
         }
         let interface = js::text(js::or(g(payload, "interface"), g(payload, "name")));
-        self.interfaces.contains(&interface)
+        // A port vpn_core steers at may have joined a bridge listened on.
+        self.interfaces.contains(&interface) || topic == "net.link" && self.elsewhere.contains(&interface)
+    }
+
+    fn forget_settings(&mut self) {
+        self.follow = false;
+        self.said = None;
+        self.interfaces.clear();
+        self.elsewhere.clear();
+        self.listen.clear();
+    }
+
+    /// Whom vpn_core steers, for a server. False when that could not be
+    /// read: what it said before stays in force, and is read again soon.
+    fn followed(&mut self, host: &Host, server: &follow::Server) -> (Followed, bool) {
+        let failure = match follow::said(host) {
+            Ok(said) => {
+                self.said = said;
+                None
+            }
+            Err(err) => Some(err),
+        };
+        let Some(err) = failure else {
+            return (follow::read(host, self.said.as_ref(), server), true);
+        };
+        host.warn(&format!("the clients of the VPN exits cannot be read: {err}"));
+        let (mut followed, so) = match &self.said {
+            Some(said) => (follow::read(host, Some(said), server), "those known before are followed"),
+            None => (Followed::unread(server), "only local names and those of the rule sets are answered"),
+        };
+        followed.problems.push(format!("which clients use a VPN exit cannot be read, so {so}: {err}"));
+        (followed, false)
+    }
+
+    /// Settings that cannot be used, or be applied just now, leave the
+    /// service on the last ones that could. Whom vpn_core steers is not to
+    /// wait for them: a client steered since would go on asking over the
+    /// default uplink. False when that could not be read.
+    fn follow_on(&mut self, host: &Host, refused: &Error) -> Result<bool> {
+        if !self.follow || self.service.as_ref().is_none_or(|service| !service.is_running()) {
+            return Ok(true);
+        }
+        let (interfaces, listen) = (self.interfaces.clone(), self.listen.clone());
+        let server = follow::Server { interfaces: &interfaces, listen: &listen, groups: self.groups, through_exit: self.default_through_exit };
+        let (followed, read) = self.followed(host, &server);
+        let (configured, groups, follow) = (self.groups, followed.groups.clone(), followed.follow.clone());
+        if let Some(service) = &self.service {
+            service.request(CONTROL_TIMEOUT, |reply| Control::Follow { configured, groups, follow, reply })?;
+        }
+        let mut status = host.resources_data("status", RECORD_KEY)?;
+        status["state"] = json!("degraded");
+        status["follow"] = followed.to_json();
+        let refused = match self.unusable {
+            true => format!("the saved settings cannot be used, so the last ones that could stay in force: {refused}"),
+            false => format!("the settings could not be applied, which is tried again soon: {refused}"),
+        };
+        status["problems"] = std::iter::once(refused).chain(followed.problems).collect();
+        self.elsewhere = followed.elsewhere;
+        set_record_if_changed(host, "status", RECORD_KEY, &status, true)?;
+        Ok(read)
+    }
+
+    /// Applies the records again shortly, and slowly once that keeps
+    /// happening.
+    fn try_again(&mut self, host: &Host) -> Result<()> {
+        host.timer_set_timeout(RETRY_TIMER, self.retry_ms, &json!({}))?;
+        self.retry_ms = (self.retry_ms * 2).min(RETRY_LAST_MS);
+        Ok(())
     }
 
     /// The status while the server does not run. `interfaces` and `port`
@@ -564,6 +674,7 @@ impl DnsCore {
     fn disabled_status(&self, settings: &Settings) -> Value {
         json!({
             "state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [],
+            "follow": Followed::nothing("off").to_json(),
             "restarts": self.restarts, "interfaces": settings.listen_interfaces, "port": settings.port,
         })
     }
@@ -572,10 +683,43 @@ impl DnsCore {
     /// when enabled, stopped when not. A configuration that cannot be used
     /// is an error, and the service keeps running on the one it has.
     fn apply(&mut self, host: &Host) -> Result<()> {
-        let settings = Settings::from_record(&host.resources_data("settings", RECORD_KEY)?)?;
+        self.unusable = false;
+        let applied = self.apply_records(host);
+        let settled = match &applied {
+            Ok(settled) => *settled,
+            Err(refused) => {
+                let followed = self.follow_on(host, refused).unwrap_or_else(|err| {
+                    host.warn(&format!("the clients of the VPN exits are not followed: {err}"));
+                    false
+                });
+                // What the records say stays wrong until they change, and that
+                // is an event; what the host or the service could not do
+                // passes.
+                self.unusable && followed
+            }
+        };
+        if settled {
+            host.timer_clear(RETRY_TIMER)?;
+            self.retry_ms = RETRY_FIRST_MS;
+        } else {
+            self.try_again(host)?;
+        }
+        applied.map(|_| ())
+    }
+
+    /// What was made of the saved records.
+    fn usable<T>(&mut self, made: Result<T>) -> Result<T> {
+        self.unusable = made.is_err();
+        made
+    }
+
+    /// False when a part of it is to be tried again soon.
+    fn apply_records(&mut self, host: &Host) -> Result<bool> {
+        let settings = host.resources_data("settings", RECORD_KEY)?;
+        let settings = self.usable(Settings::from_record(&settings))?;
         if !settings.enabled {
             self.service = None;
-            self.interfaces.clear();
+            self.forget_settings();
             self.lists.clear();
             self.forced.clear();
             self.tried.clear();
@@ -585,10 +729,13 @@ impl DnsCore {
             for timer in ALL_TIMERS {
                 host.timer_clear(timer)?;
             }
-            return set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true);
+            set_record_if_changed(host, "status", RECORD_KEY, &self.disabled_status(&settings), true)?;
+            return Ok(true);
         }
-        let groups = groups_from_records(&host.resources_list("upstreams")?)?;
-        let records = rules_from_records(&host.resources_list("rules")?)?;
+        let groups = host.resources_list("upstreams")?;
+        let groups = self.usable(groups_from_records(&groups))?;
+        let records = host.resources_list("rules")?;
+        let records = self.usable(rules_from_records(&records))?;
         let (hosts, mut problems) = hosts_from_records(&host.resources_list("hosts")?);
         let mut listen = Vec::new();
         for interface in &settings.listen_interfaces {
@@ -603,12 +750,14 @@ impl DnsCore {
                 _ => problems.push(format!("{interface}: no such interface")),
             }
         }
-        let own = |server: &SocketAddr| listen.iter().any(|entry| config::canonical_ip(entry.address.ip()) == config::canonical_ip(server.ip()) && entry.address.port() == server.port());
+        let own = |server: &SocketAddr| follow::listens_at(&listen, server);
         for upstream in groups.iter().map(|group| &group.upstream) {
             if let Some(server) = upstream.servers.iter().find(|server| server.address().as_ref().is_some_and(own)) {
+                self.unusable = true;
                 bail!("upstream server {server} is this server's own address");
             }
             if let Some(server) = upstream.bootstrap.iter().find(|server| own(server)) {
+                self.unusable = true;
                 bail!("bootstrap server {server} is this server's own address");
             }
         }
@@ -628,14 +777,22 @@ impl DnsCore {
         let rules = compile_rules(&records, &groups, &self.lists, &mut problems);
         let hosts_count = hosts.len();
         let rule_sets = rules.sets.len();
+        let through_exit = groups[0].upstream.through_exit;
+        let (mut followed, read) = if settings.follow_exits {
+            self.followed(host, &follow::Server { interfaces: &settings.listen_interfaces, listen: &listen, groups: groups.len(), through_exit })
+        } else {
+            (Followed::nothing("off"), true)
+        };
+        problems.append(&mut followed.problems);
         let config = Config {
-            listen,
+            listen: listen.clone(),
             cache_entries: settings.cache_entries,
             ttl: settings.ttl,
             local_ttl: settings.local_ttl,
-            groups: groups.clone(),
+            groups: groups.iter().chain(&followed.groups).cloned().collect(),
             hosts,
             rules: Arc::new(rules),
+            follow: followed.follow.clone(),
             block_response: settings.block_response,
             stale_seconds: settings.stale_seconds,
             prefetch: settings.prefetch,
@@ -653,20 +810,18 @@ impl DnsCore {
             None => self.service.insert(server::start(host)?),
         };
         let listeners = service.request(CONTROL_TIMEOUT, |reply| Control::Configure(Box::new(config), reply))?;
+        self.follow = settings.follow_exits;
+        if !self.follow {
+            // Nobody tells of changes from now on.
+            self.said = None;
+        }
         self.interfaces = settings.listen_interfaces.clone();
+        self.elsewhere = std::mem::take(&mut followed.elsewhere);
+        (self.listen, self.groups, self.default_through_exit) = (listen, groups.len(), through_exit);
         self.through_exit = groups.iter().any(|group| group.upstream.through_exit);
         self.sync_exits(host);
 
         let unbound = listeners.iter().any(|listener| !listener.listening());
-        if unbound {
-            // An address still being checked for duplicates cannot be
-            // bound, and nothing says when it can.
-            host.timer_set_timeout(RETRY_TIMER, self.retry_ms, &json!({}))?;
-            self.retry_ms = (self.retry_ms * 2).min(RETRY_LAST_MS);
-        } else {
-            host.timer_clear(RETRY_TIMER)?;
-            self.retry_ms = RETRY_FIRST_MS;
-        }
         let state = if unbound || !problems.is_empty() { "degraded" } else { "running" };
         let default = &groups[0].upstream;
         let status = json!({
@@ -675,6 +830,7 @@ impl DnsCore {
             "upstreams": default.servers.iter().map(|server| server.to_string()).collect::<Vec<_>>(),
             "strategy": default.strategy.as_str(),
             "groups": groups.iter().map(group_json).collect::<Vec<_>>(),
+            "follow": followed.to_json(),
             "rules": rule_sets,
             "block_response": settings.block_response.as_str(),
             "hosts": hosts_count,
@@ -689,7 +845,9 @@ impl DnsCore {
         if self.job.is_none() {
             self.arm_lists_timer(host, &subscriptions)?;
         }
-        Ok(())
+        // An address still being checked for duplicates cannot be bound, and
+        // nothing says when it can.
+        Ok(!unbound && read)
     }
 
     /// Gives the service vpn_core's maps while a group wants them. Names are
@@ -1087,7 +1245,16 @@ impl DnsCore {
         if let Some(job) = &self.job {
             updating.insert(job.key.clone(), json!({"state": "running", "bytes": job.bytes, "total": job.total}));
         }
-        Ok(Outcome::Value(json!({"status": host.resources_data("status", RECORD_KEY)?, "stats": stats, "lists": lists, "updating": updating, "exits": exits})))
+        let mut status = host.resources_data("status", RECORD_KEY)?;
+        let unread = js::text(g(&stats, "neighbours_error"));
+        if !unread.is_empty() {
+            // Not in the record: it comes and goes with the queries.
+            status["state"] = json!("degraded");
+            let mut problems = js::array(g(&status, "problems"));
+            problems.push(json!(format!("the neighbour table cannot be read, so clients are not known by their MAC address: {unread}")));
+            status["problems"] = Value::Array(problems);
+        }
+        Ok(Outcome::Value(json!({"status": status, "stats": stats, "lists": lists, "updating": updating, "exits": exits})))
     }
 
     /// What became of the addresses of a name that belongs behind a VPN
@@ -1137,7 +1304,23 @@ impl DnsCore {
         Ok(Outcome::Value(log))
     }
 
-    fn lookup(&self, payload: &Value) -> Result<Outcome> {
+    /// The interface a client asks on, by its index: the one that leads
+    /// to its address.
+    fn client(&self, host: &Host, text: &str) -> Result<(u32, IpAddr)> {
+        let Ok(address) = text.parse::<IpAddr>().map(config::canonical_ip) else {
+            bail!("{text:?} is not an IP address");
+        };
+        let interface = match interface_to(host, SocketAddr::new(address, config::DEFAULT_PORT)) {
+            Ok(interface) if self.interfaces.contains(&interface) => interface,
+            _ => bail!("{address} is not reached over an interface this server listens on"),
+        };
+        let link = host.call("net.link.get", json!([interface]))?;
+        Ok((number(&link, "ifindex") as u32, address))
+    }
+
+    /// Resolves a name for the page, on request the way the client with an
+    /// address would get it.
+    fn lookup(&self, host: &Host, payload: &Value) -> Result<Outcome> {
         let name = js::text(g(payload, "name"));
         let Some(wire_name) = wire::name_from_text(&name).filter(|wire_name| wire_name.len() > 1) else {
             bail!("{name:?} is not a host name");
@@ -1150,10 +1333,14 @@ impl DnsCore {
         let Some(service) = self.service.as_ref().filter(|service| service.is_running()) else {
             bail!("the DNS service is not running");
         };
+        let client = match js::text(g(payload, "client")).trim() {
+            "" => None,
+            text => Some(self.client(host, text)?),
+        };
         let mut question = wire_name;
         question.extend_from_slice(&qtype.to_be_bytes());
         question.extend_from_slice(&wire::CLASS_IN.to_be_bytes());
-        let found = service.request(LOOKUP_TIMEOUT, |reply| Control::Lookup(question, reply))?;
+        let found = service.request(LOOKUP_TIMEOUT, |reply| Control::Lookup(question, client, reply))?;
         let rcode = wire::parse_response(&found.message).map(|response| wire::rcode_text(response.rcode())).unwrap_or_default();
         let answers: Vec<Value> = wire::answer_records(&found.message)
             .iter()

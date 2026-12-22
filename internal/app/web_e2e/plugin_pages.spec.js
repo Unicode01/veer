@@ -1654,7 +1654,7 @@ test('DNS page fetches lists over a chosen way, takes uploaded files and shows w
   await page.screenshot({ path: testInfo.outputPath('dns-rule-proxy.png') });
   await save();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0]).toEqual({ key: 'ads', data: { name: 'Ads', action: 'block', domains: [], url: 'https://lists.example/hosts.txt', file: '', category: '', interval_hours: 24, interface: 'veer-vpn-tokyo', proxy: 'socks5://192.168.1.2:1080', proxy_username: 'veer', enabled: true } });
+  expect(writes[0]).toEqual({ key: 'ads', data: { name: 'Ads', action: 'block', clients: [], domains: [], url: 'https://lists.example/hosts.txt', file: '', category: '', interval_hours: 24, interface: 'veer-vpn-tokyo', proxy: 'socks5://192.168.1.2:1080', proxy_username: 'veer', enabled: true } });
   // Without the proxy its password goes as well.
   await expect(editor).toBeHidden();
   await row('Ads').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
@@ -1697,7 +1697,7 @@ test('DNS page fetches lists over a chosen way, takes uploaded files and shows w
   await page.screenshot({ path: testInfo.outputPath('dns-rule-file.png') });
   await save();
   await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2]).toEqual({ key: 'trackers', data: { name: 'Trackers', action: 'block', domains: [], url: '', file: 'My-trackers.txt', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true } });
+  expect(writes[2]).toEqual({ key: 'trackers', data: { name: 'Trackers', action: 'block', clients: [], domains: [], url: '', file: 'My-trackers.txt', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true } });
   // A file no rule set uses can go.
   files = files.concat([{ area: 'rulesets', name: 'old.srs', bytes: 900, sha256: 'c', updated_at: '2026-12-20T00:00:00Z' }]);
   await expect(editor).toBeHidden();
@@ -1917,6 +1917,167 @@ test('DNS page logs queries, turns names into rules and takes encrypted upstream
   expect(writes[3].data).toMatchObject({ stale_seconds: 3600, prefetch: true, query_log: true });
   await expect(frame.locator('.dns-error-text')).toHaveText(["the server's certificate is for another name"]);
   await expectCleanLayout(page, frame, 'dns statistics of encrypted servers');
+});
+
+test('DNS page limits rule sets to clients, follows their VPN exits and looks names up as a client', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const wide = testInfo.project.name.startsWith('desktop');
+  const records = {
+    settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'], port: 53 } }],
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } }, { key: 'family', enabled: true, data: { servers: ['1.1.1.3'] } }],
+    rules: [
+      { key: 'ads', enabled: true, data: { name: 'Ads', action: 'block', domains: ['ads.example'] } },
+      { key: 'kids', enabled: true, data: { name: 'Kids', action: 'forward', upstream: 'family', clients: ['aa:bb:cc:dd:ee:ff', '192.168.1.64/26', '2001:db8:85a3:1234:5678:9abc:def0:7334', '192.168.1.40'], domains: [] } }
+    ],
+    hosts: []
+  };
+  const server = (name) => ({ server: name, sent: 4, answered: 4, failed: 0, timeouts: 0, average_ms: 30, last_ms: 31, demoted: false, error: '' });
+  const group = (key, iface, servers) => ({ key, interface: iface, upstreams: servers.map(server) });
+  let follow = { state: 'off', exits: [] }, extra = [];
+  const now = Date.now();
+  const entry = (sequence, upstream, source) => ({ sequence, time: now, client: '192.168.1.' + sequence, name: 'site-' + sequence + '.example', type: 'A', rcode: source === 'failed' ? 'SERVFAIL' : 'NOERROR', source, rule: null, upstream, server: source === 'failed' ? null : '10.64.0.1:53', elapsed_ms: 30, exit: null });
+  const writes = [], asked = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'dns_core', ({ method, kind, name, key, body, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (kind === 'resources') {
+      const recordKey = key || body.key;
+      writes.push({ resource: name, key: recordKey, data: body && body.data });
+      records[name] = records[name].filter((record) => record.key !== recordKey).concat([{ key: recordKey, enabled: true, data: body.data }]);
+      return {};
+    }
+    if (kind === 'files') return { area: 'rulesets', files: [] };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: [], restarts: 0, follow },
+      stats: { queries: 9, cache: { entries: 1, capacity: 10000 }, rules: [{ key: 'kids', hits: 7 }], groups: [group('default', '', ['223.5.5.5:53'])].concat(extra) }, updating: {}, lists: {} } };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
+    if (name === 'query_log') return { result: { enabled: true, capacity: 1000, total: 3, entries: [entry(9, 'vpn:hk', 'upstream'), entry(8, 'vpn:home', 'failed'), entry(7, 'family', 'upstream')], next: null } };
+    if (name === 'lookup') {
+      asked.push(payload);
+      if (payload.client === '10.9.9.9') return { status: 400, json: { error: 'client 10.9.9.9 is not on a LAN this server listens on' } };
+      return { result: { name: payload.name, type: payload.type, source: 'upstream', server: '10.64.0.1:53', upstream: payload.client ? 'vpn:hk' : 'default', rcode: 'NOERROR', elapsed_ms: 31, answers: [{ type: 'A', ttl: 60, data: '203.0.113.7' }] } };
+    }
+    return undefined;
+  });
+  const button = (scope, a, b) => scope.getByRole('button', { name: text(a, b), exact: true });
+  const box = (scope, a, b) => scope.getByRole('textbox', { name: text(a, b), exact: true });
+  const shot = async (name, target) => {
+    await page.locator('#toastStack').evaluate((stack) => stack.replaceChildren());
+    for (const theme of process.env.VEER_E2E_SHOTS ? ['light', 'dark'] : []) {
+      await page.evaluate((value) => window.VeerApp.setTheme(value), theme);
+      await page.waitForTimeout(250);
+      await target.screenshot({ path: testInfo.outputPath(name + '-' + theme + '.png') });
+    }
+    await page.evaluate(() => window.VeerApp.setTheme('light'));
+  };
+
+  // A row says who a rule set is for; one for everyone says nothing more.
+  const rules = frame.locator('section').filter({ has: button(frame, '添加规则集', 'Add Rule Set') });
+  const row = (name) => rules.locator('tbody tr').filter({ hasText: name });
+  await expect(row('Kids')).toContainText(text('aa:bb:cc:dd:ee:ff, 192.168.1.64/26 等 4 个', 'aa:bb:cc:dd:ee:ff, 192.168.1.64/26 and more, 4 in all'));
+  await expect(row('Kids')).toContainText(text('所有域名', 'All names'));
+  await expect(row('Kids').locator('[title*="192.168.1.40"]')).toHaveCount(1);
+  await expect(row('Ads').locator('.dns-log-below')).toHaveCount(0);
+
+  // The editor: clients are checked before anything is sent, and stand in for domains.
+  const editor = rules.locator('.dns-editor');
+  await clickFar(row('Kids').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
+  const clients = box(editor, '只对这些终端（每行一个，可空）', 'Only for these clients (one per line, optional)');
+  await expect(clients).toHaveValue('aa:bb:cc:dd:ee:ff\n192.168.1.64/26\n2001:db8:85a3:1234:5678:9abc:def0:7334\n192.168.1.40');
+  await expectTip(page, frame, editor.locator('.dns-field-label').filter({ hasText: text('只对这些终端', 'Only for these clients') }).locator('.veer-tip'), 'MAC');
+  await expectCleanLayout(page, frame, 'dns rule set for clients');
+  const area = (locator) => locator.evaluate((el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; });
+  const [left, right] = [await area(box(editor, '域名（每行一个）', 'Domains (one per line)')), await area(clients)];
+  expect(Math.abs(left.width - right.width) + Math.abs(left.height - right.height), 'domains and clients are as large').toBeLessThanOrEqual(2);
+  expect(wide ? Math.abs(left.top - right.top) : Math.abs(left.left - right.left), 'side by side, or one under the other').toBeLessThanOrEqual(1);
+  await shot('clients', rules);
+  await clients.fill('192.168.1.40 192.168.1.300');
+  await clickFar(button(editor, '保存', 'Save'));
+  await expect(editor.locator('.dns-note.is-error')).toContainText(text('192.168.1.300 不是 IP、网段或 MAC 地址。', '192.168.1.300 is not an IP address, a network or a MAC address.'));
+  await clients.fill('');
+  await clickFar(button(editor, '保存', 'Save'));
+  await expect(editor.locator('.dns-note.is-error')).toContainText(text('只对哪些终端', 'name the clients'));
+  expect(writes).toEqual([]);
+  await clients.fill('192.168.1.40, aa-bb-cc-dd-ee-ff\n192.168.2.0/24');
+  await clickFar(button(editor, '保存', 'Save'));
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ resource: 'rules', key: 'kids', data: { clients: ['192.168.1.40', 'aa-bb-cc-dd-ee-ff', '192.168.2.0/24'], domains: [], action: 'forward', upstream: 'family' } });
+  await expect(editor).toBeHidden();
+  await expect(row('Kids')).toContainText('192.168.1.40, aa-bb-cc-dd-ee-ff, 192.168.2.0/24');
+
+  // Following: off says nothing; then what the switch comes to, beside it.
+  const settings = frame.locator('section').filter({ has: box(frame, '监听接口', 'Listen Interfaces') });
+  const state = settings.locator('.dns-follow-state');
+  const line = settings.locator('.dns-check').filter({ hasText: text('跟随终端的 VPN 出口', 'Follow the VPN exit of a client') });
+  const toggle = settings.getByRole('checkbox', { name: text('跟随终端的 VPN 出口', 'Follow the VPN exit of a client'), exact: true });
+  const stats = frame.locator('section').filter({ has: button(frame, '刷新状态', 'Refresh Status') });
+  const refresh = () => clickFar(button(stats, '刷新状态', 'Refresh Status'));
+  await expect(toggle).not.toBeChecked();
+  await expect(state).toBeHidden();
+  follow = { state: 'waiting', exits: [] };
+  await clickFar(toggle);
+  await expect(toggle).toBeChecked();
+  await clickFar(button(header, '保存设置', 'Save Settings'));
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toMatchObject({ resource: 'settings', data: { follow_exits: true, listen_interfaces: ['br-lan'] } });
+  await expect(state.locator('.veer-status')).toHaveText(text('等待 VPN Core', 'Waiting for VPN Core'));
+  await expect(state.locator('.veer-status')).toHaveAttribute('data-tone', 'warn');
+  follow = { state: 'unread', exits: [] };
+  await refresh();
+  await expect(state.locator('.veer-status')).toHaveText(text('读不到 VPN Core 的分流', 'VPN Core cannot be read'));
+  await expect(state.locator('.veer-status')).toHaveAttribute('data-tone', 'warn');
+  follow = { state: 'idle', exits: [] };
+  await refresh();
+  await expect(state.locator('.veer-status')).toHaveText(text('没有要跟随的终端', 'No client to follow'));
+  follow = { state: 'active', exits: [
+    { key: 'hk', interface: 'veer-vpn-hk', servers: ['10.64.0.1:53', '[fd00:64::1]:53'], clients: 3 },
+    { key: 'home', interface: '', servers: [], clients: 1 },
+    { key: 'us', interface: 'veer-vpn-us', servers: [], clients: 2 }
+  ] };
+  extra = [group('vpn:hk', 'veer-vpn-hk', ['10.64.0.1:53', '[fd00:64::1]:53']), group('vpn:home', '', [])];
+  await refresh();
+  await expect(state.locator('.veer-status')).toHaveText(text('跟随中', 'Following'));
+  await expect(state).toContainText(text('hk：DNS 10.64.0.1, [fd00:64::1]（3 条终端规则）', 'hk: DNS 10.64.0.1, [fd00:64::1] (client rules: 3)'));
+  await expect(state).toContainText(text('home：出口没有生效', 'home: the exit is not applied'));
+  await expect(state).toContainText(text('us：没有可用的 DNS 服务器', 'us: no usable DNS server'));
+  await expect(state.locator('.veer-status')).toHaveAttribute('data-tone', 'warn');
+  if (wide) {
+    const middle = (locator) => locator.evaluate((el) => { const r = el.getBoundingClientRect(); return [r.left, (r.top + r.bottom) / 2]; });
+    const [left, right] = [await middle(toggle), await middle(state.locator('.veer-status'))];
+    expect(right[0], 'the state is beside its switch').toBeGreaterThan(left[0]);
+    expect(Math.abs(right[1] - left[1]), 'on the same line, however many lines the exits take').toBeLessThanOrEqual(3);
+  }
+  await expectTip(page, frame, line.locator('.veer-tip'), text('不会改走默认线路', 'instead of taking the default uplink'));
+  await expectCleanLayout(page, frame, 'dns following exits');
+  await shot('follow', settings);
+
+  // The groups of the exits go by the exit's name everywhere, never by their key.
+  await expect(stats.getByRole('heading', { name: text('VPN 出口 hk · veer-vpn-hk', 'VPN exit hk · veer-vpn-hk'), exact: true })).toBeVisible();
+  await expect(stats).toContainText(text('出口没有生效或没有 DNS 服务器', 'The exit is not applied or has no DNS server'));
+  await shot('follow-stats', stats);
+
+  const lookup = frame.locator('section').filter({ has: button(frame, '解析', 'Look Up') });
+  await box(lookup, '名字', 'Name').fill('site.example');
+  await clickFar(button(lookup, '解析', 'Look Up'));
+  await expect(lookup).toContainText('203.0.113.7');
+  await expect(lookup).not.toContainText(text('VPN 出口 hk', 'VPN exit hk'));
+  await box(lookup, '终端 IP（可空）', 'Client IP (optional)').fill(' 192.168.1.40 ');
+  await box(lookup, '终端 IP（可空）', 'Client IP (optional)').press('Enter');
+  await expect(lookup).toContainText(text('上游 · 10.64.0.1:53 · VPN 出口 hk', 'Upstream · 10.64.0.1:53 · VPN exit hk'));
+  expect(asked).toEqual([{ name: 'site.example', type: 'A' }, { name: 'site.example', type: 'A', client: '192.168.1.40' }]);
+  await expectCleanLayout(page, frame, 'dns lookup as a client');
+  await shot('lookup', lookup);
+  await box(lookup, '终端 IP（可空）', 'Client IP (optional)').fill('10.9.9.9');
+  await clickFar(button(lookup, '解析', 'Look Up'));
+  await expect(lookup.locator('.dns-note.is-error')).toContainText('10.9.9.9');
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((item) => !/status of 400/.test(item)));
+
+  const log = frame.locator('section').filter({ has: frame.getByRole('heading', { name: text('查询日志', 'Query Log'), exact: true }) });
+  await clickFar(button(log, '开启日志', 'Turn Log On'));
+  await expect(log.locator('tbody tr').filter({ hasText: 'site-9.example' })).toContainText(text('VPN 出口 hk', 'VPN exit hk'));
+  await expect(log.locator('tbody tr').filter({ hasText: 'site-8.example' })).toContainText(text('VPN 出口 home', 'VPN exit home'));
+  await expect(log.locator('tbody tr').filter({ hasText: 'site-7.example' })).toContainText('family');
+  await expect(frame.locator('main')).not.toContainText('vpn:');
+  await expectCleanLayout(page, frame, 'dns log with exits');
 });
 
 test('DNS page keeps long names, servers, rule sets and answers readable and guards unsaved edits', async ({ page }, testInfo) => {

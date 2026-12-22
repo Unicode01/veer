@@ -2,10 +2,10 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "kind": "control",
   "stability": "lab",
-  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, subscribed and uploaded lists, split upstream groups and encrypted upstreams (DoT, DoH), served from the plugin's own worker process.",
+  "description": "A caching DNS forwarder for the LAN with local names, domain blocking, rules per client, subscribed and uploaded lists, split upstream groups, encrypted upstreams (DoT, DoH) and names that follow each client's VPN exit, served from the plugin's own worker process.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
@@ -69,6 +69,7 @@
           "dns",
           "http",
           "link.read",
+          "neigh.read",
           "tcp",
           "udp"
         ]
@@ -86,6 +87,13 @@
       {
         "plugin": "vpn_core",
         "resource": "egress_target_plans",
+        "methods": [
+          "list"
+        ]
+      },
+      {
+        "plugin": "vpn_core",
+        "resource": "steering_assignments",
         "methods": [
           "list"
         ]
@@ -113,7 +121,7 @@
       "resources": [
         {
           "id": "settings",
-          "description": "Whether the server runs, the LAN interfaces it listens on, its port, cache size, TTL limits, the answer to blocked names, how long expired answers stay usable (stale_seconds), prefetch, and whether the query log is on. One record, key default.",
+          "description": "Whether the server runs, the LAN interfaces it listens on, its port, cache size, TTL limits, the answer to blocked names, how long expired answers stay usable (stale_seconds), prefetch, whether the query log is on, and follow_exits: names of a client VPN Core steers into an exit are asked of that exit's DNS servers. One record, key default.",
           "methods": [
             "list",
             "get",
@@ -158,7 +166,7 @@
         },
         {
           "id": "rules",
-          "description": "Rule sets: domains to block, to allow, or to send to an upstream group, written in the record and from an optional list: a subscription URL (with an interface and a proxy to fetch it over) or an uploaded file; category names the categories of a geosite.dat.",
+          "description": "Rule sets: domains to block, to allow, or to send to an upstream group, written in the record and from an optional list: a subscription URL (with an interface and a proxy to fetch it over) or an uploaded file; category names the categories of a geosite.dat. clients (addresses, networks, MACs) limits one to these clients, and then it needs no domains to be for every name.",
           "methods": [
             "list",
             "get",
@@ -175,7 +183,7 @@
         },
         {
           "id": "status",
-          "description": "What the server is doing: state, every listening address, upstream groups, rule sets and problems. Written by the plugin, key default.",
+          "description": "What the server is doing: state, every listening address, upstream groups, the VPN exits followed (follow), rule sets and problems. Written by the plugin, key default.",
           "methods": [
             "list",
             "get"
@@ -219,7 +227,7 @@
         },
         {
           "id": "lookup",
-          "description": "Resolve a name through the server and report whether the local names, the cache, a block rule or an upstream group answered, and whether its addresses are kept behind the VPN exit.",
+          "description": "Resolve a name through the server and report whether the local names, the cache, a block rule or an upstream group answered, and whether its addresses are kept behind the VPN exit. With client, an address on a LAN this server listens on, the way that client would get it.",
           "runtime_update": "runtime_query",
           "max_payload_bytes": 1024
         },
@@ -290,12 +298,18 @@
           "topic": "plugin.vpn_core.proxy_addresses",
           "handler": "onExitMaps",
           "queue_size": 4
+        },
+        {
+          "id": "dns_assignments",
+          "topic": "resource.changed",
+          "handler": "onAssignments",
+          "queue_size": 64
         }
       ],
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "c6f06bd77a3fecdf1da9eb71df22e730e2e61c92c7a6b7c91ce60134754d1b6f",
+        "sha256": "d1803ae019f05ea949b882095f39a38d586ad7d80c4df413b4a8a02c4916bc65",
         "page": "dns",
         "page_title": "DNS",
         "resources": [

@@ -108,7 +108,7 @@ fn without_a_settings_record_the_status_says_disabled_and_nothing_runs() {
     f.h.reconcile().unwrap();
     assert_eq!(
         f.status(),
-        json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": 0, "interfaces": [], "port": 53})
+        json!({"state": "disabled", "listeners": [], "upstreams": [], "strategy": "", "groups": [], "rules": 0, "hosts": 0, "problems": [], "restarts": 0, "interfaces": [], "port": 53, "follow": {"state": "off", "exits": []}})
     );
     assert!(f.h.plugin.service.is_none());
     assert!(f.h.fake.calls_to("net.link.get").is_empty());
@@ -655,4 +655,361 @@ fn a_lookup_tells_whether_the_addresses_are_kept_behind_the_exit() {
     *shared.lock().unwrap() = Some([MemoryMap::new(4, 8, 1), MemoryMap::new(16, 8, 1)]);
     f.h.emit("plugin.vpn_core.proxy_addresses", json!({"shared": true})).unwrap();
     assert_eq!(lookup(&mut f, "a.abroad.example", "A"), ("cache".into(), says("partly", 2, 1)));
+}
+
+/// What vpn_core publishes, as the tests change it; None is a vpn_core that
+/// does not say, or none at all.
+type Assignments = Arc<Mutex<Option<Value>>>;
+
+fn followed() -> (Fixture, Assignments) {
+    let mut f = fixture();
+    let published: Assignments = Arc::default();
+    let record = published.clone();
+    f.h.fake.adapter("plugins.resources.list", move |args| {
+        assert_eq!((&args[0], &args[1]), (&json!("vpn_core"), &json!("steering_assignments")));
+        match &*record.lock().unwrap() {
+            Some(Value::Null) => Ok(json!([])),
+            Some(data) => Ok(json!([{"key": "current", "enabled": true, "data": data}])),
+            None => Err("plugins.resources.list: resource vpn_core/steering_assignments is not declared".into()),
+        }
+    });
+    let mut settings = f.settings(&["lo"]);
+    settings["follow_exits"] = json!(true);
+    f.write("settings", settings).unwrap();
+    (f, published)
+}
+
+impl Fixture {
+    fn steering_changed(&mut self) {
+        let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
+        assert_eq!(self.h.emit("resource.changed", change).unwrap(), 1);
+    }
+}
+
+#[test]
+fn the_exits_of_steered_clients_are_followed_as_vpn_core_changes_them() {
+    let (mut f, published) = followed();
+    let upstream = |address: [u8; 4]| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            while let Ok((len, from)) = socket.recv_from(&mut buffer) {
+                let _ = socket.send_to(&crate::wire::testing::a_response(&buffer[..len], 300, &[address]), from);
+            }
+        });
+        at.to_string()
+    };
+    let (main, exit) = (upstream([192, 0, 2, 1]), upstream([10, 9, 0, 1]));
+    f.write("upstreams", json!({"servers": [main]})).unwrap();
+    let state = |f: &Fixture| (f.status()["state"].clone(), f.status()["follow"].clone());
+
+    // Nobody to follow yet: everyone gets the default group, and that is
+    // not a problem of this plugin.
+    assert_eq!(state(&f), (json!("running"), json!({"state": "waiting", "exits": []})));
+    *published.lock().unwrap() = Some(Value::Null);
+    f.steering_changed();
+    assert_eq!(state(&f), (json!("running"), json!({"state": "idle", "exits": []})));
+    assert_eq!(f.ask(1, "a.example"), ["192.0.2.1"]);
+
+    let assigned = |interface: &str, dns: Value| {
+        json!({
+            "interfaces": ["lo"],
+            "clients": [{"match": "mac", "value": "02:00:00:00:00:01", "exit": ""}, {"match": "source", "value": "127.0.0.0/8", "exit": "hk"}],
+            "exits": [{"key": "hk", "interface": interface, "dns": dns}],
+        })
+    };
+    // On Windows nothing binds to the interface; where it does, `lo` leads
+    // to the test's server.
+    *published.lock().unwrap() = Some(assigned("lo", json!([exit])));
+    f.steering_changed();
+    let active = json!({"state": "active", "exits": [{"key": "hk", "interface": "lo", "servers": [exit], "clients": 1}]});
+    assert_eq!(state(&f), (json!("running"), active));
+    assert_eq!(f.status()["groups"].as_array().unwrap().len(), 1, "the configured groups are the user's");
+    assert_eq!(f.ask(2, "a.example"), ["10.9.0.1"]);
+
+    // The exit goes: its clients' names fail, as their traffic does.
+    *published.lock().unwrap() = Some(assigned("", json!([])));
+    f.steering_changed();
+    assert_eq!(f.status()["problems"], json!(["VPN exit hk is not applied, so its clients' names are not resolved"]));
+    let found = f.h.query("lookup", json!({"name": "a.example", "client": "127.0.0.9"}));
+    assert_eq!((&found["source"], &found["rcode"], &found["upstream"]), (&json!("failed"), &json!("SERVFAIL"), &json!("vpn:hk")));
+
+    // Records of others, this plugin's own among them, are no news.
+    f.h.fake.clear_calls();
+    for (plugin, resource) in [("dns_core", "status"), ("vpn_core", "profiles")] {
+        f.h.emit("resource.changed", json!({"plugin_id": plugin, "resource_id": resource, "operation": "set", "key": "x"})).unwrap();
+    }
+    assert!(f.h.fake.calls().is_empty(), "{:?}", f.h.fake.calls());
+
+    let settings = f.settings(&["lo"]);
+    f.write("settings", settings).unwrap();
+    assert_eq!(state(&f), (json!("running"), json!({"state": "off", "exits": []})));
+    assert_eq!(f.ask(3, "a.example"), ["192.0.2.1"]);
+    f.h.fake.clear_calls();
+    f.steering_changed();
+    assert!(f.h.fake.calls().is_empty(), "who does not follow does not read");
+}
+
+/// A failed save leaves the record in place: the clients vpn_core steers
+/// from then on are followed all the same.
+#[test]
+fn settings_that_cannot_be_used_do_not_hold_up_the_steering() {
+    let (mut f, published) = followed();
+    let assigned = |client: &str| {
+        json!({
+            "interfaces": ["lo"],
+            "clients": [{"match": "source", "value": client, "exit": "hk"}],
+            "exits": [{"key": "hk", "interface": "", "dns": []}],
+        })
+    };
+    *published.lock().unwrap() = Some(assigned("127.0.0.8"));
+    f.steering_changed();
+    let refused = f.write("upstreams", json!({"servers": [f.address().to_string()]})).unwrap_err().to_string();
+    assert!(refused.contains("own address"), "{refused}");
+    let problem = format!("the saved settings cannot be used, so the last ones that could stay in force: {refused}");
+    let exit = "VPN exit hk is not applied, so its clients' names are not resolved";
+    assert_eq!((&f.status()["state"], &f.status()["problems"]), (&json!("degraded"), &json!([problem, exit])));
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none(), "trying again would not change that");
+
+    let group = |f: &mut Fixture| {
+        let found = f.h.query("lookup", json!({"name": "a.example", "client": "127.0.0.9"}));
+        (found["rcode"].clone(), found["upstream"].clone())
+    };
+    *published.lock().unwrap() = Some(assigned("127.0.0.9"));
+    let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
+    f.h.emit("resource.changed", change).unwrap_err();
+    assert_eq!(group(&mut f), (json!("SERVFAIL"), json!("vpn:hk")));
+    assert_eq!(f.status()["follow"]["exits"][0]["key"], "hk");
+
+    // Usable again: nothing of it is left.
+    f.write("upstreams", json!({"servers": [UNUSED_UPSTREAM]})).unwrap();
+    assert_eq!(f.status()["problems"], json!([exit]));
+    assert_eq!(group(&mut f).1, "vpn:hk");
+}
+
+#[test]
+fn steering_that_cannot_be_read_stays_what_it_was() {
+    let (mut f, published) = followed();
+    *published.lock().unwrap() = Some(json!({
+        "interfaces": ["lo"],
+        "clients": [{"match": "source", "value": "127.0.0.9", "exit": "hk"}],
+        "exits": [{"key": "hk", "interface": "", "dns": []}],
+    }));
+    f.steering_changed();
+    let failing = Arc::new(Mutex::new("plugins.resources.list: database is locked"));
+    let error = failing.clone();
+    f.h.fake.adapter("plugins.resources.list", move |_| Err(error.lock().unwrap().to_string()));
+    f.apply("hosts").unwrap();
+    let status = f.status();
+    assert_eq!((&status["state"], &status["follow"]["state"]), (&json!("degraded"), &json!("active")));
+    assert!(js::text(&status["problems"][1]).ends_with("database is locked"), "{status}");
+    assert!(f.h.fake.timer(RETRY_TIMER).is_some(), "it is read again soon");
+    // A vpn_core that was stopped steers nobody.
+    *failing.lock().unwrap() = "plugin vpn_core is not active";
+    f.h.fire_timer(RETRY_TIMER).unwrap();
+    assert_eq!((&f.status()["state"], &f.status()["follow"]["state"]), (&json!("running"), &json!("waiting")));
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+}
+
+/// Who is steered was never read: then nobody may leave by the default
+/// uplink.
+#[test]
+fn names_fail_while_it_was_never_read_who_is_steered() {
+    let (mut f, published) = followed();
+    *published.lock().unwrap() = None;
+    f.steering_changed();
+    assert_eq!(f.status()["follow"]["state"], "waiting");
+    let failing = Arc::new(Mutex::new(true));
+    let what = failing.clone();
+    let published = published.clone();
+    f.h.fake.adapter("plugins.resources.list", move |_| match *what.lock().unwrap() {
+        true => Err("plugins.resources.list: database is locked".into()),
+        false => Ok(json!([{"key": "current", "enabled": true, "data": published.lock().unwrap().clone().unwrap_or(json!({}))}])),
+    });
+    f.write("hosts", json!({"name": "nas.lan", "addresses": ["192.0.2.7"]})).unwrap();
+    let ask = |f: &mut Fixture, name: &str| f.h.query("lookup", json!({"name": name, "client": "127.0.0.9"}))["rcode"].clone();
+    assert_eq!((ask(&mut f, "a.example"), ask(&mut f, "nas.lan")), (json!("SERVFAIL"), json!("NOERROR")));
+    let status = f.status();
+    assert_eq!((&status["state"], &status["follow"]), (&json!("degraded"), &json!({"state": "unread", "exits": []})));
+    assert!(js::text(&status["problems"][0]).starts_with("which clients use a VPN exit cannot be read, so only local names"), "{status}");
+    *failing.lock().unwrap() = false;
+    f.h.fire_timer(RETRY_TIMER).unwrap();
+    assert_eq!((&f.status()["state"], &f.status()["follow"]["state"]), (&json!("running"), &json!("idle")));
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+}
+
+/// Not the settings' fault: they are applied again soon.
+#[test]
+fn a_host_that_fails_for_a_moment_is_asked_again() {
+    for method in ["resources.list", "resources.get"] {
+        let (mut f, published) = followed();
+        *published.lock().unwrap() = Some(json!({
+            "interfaces": ["lo"],
+            "clients": [{"match": "source", "value": "127.0.0.9", "exit": "hk"}],
+            "exits": [{"key": "hk", "interface": "", "dns": []}],
+        }));
+        let failing = Arc::new(Mutex::new(true));
+        let (what, fake) = (failing.clone(), f.h.fake.clone());
+        f.h.fake.adapter(method, move |args| if *what.lock().unwrap() { Err("database is locked".into()) } else { fake.call_builtin(method, args) });
+        let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
+        f.h.emit("resource.changed", change).unwrap_err();
+        assert!(f.h.fake.timer(RETRY_TIMER).is_some(), "{method}");
+        *failing.lock().unwrap() = false;
+        if method == "resources.list" {
+            assert!(js::text(&f.status()["problems"][0]).starts_with("the settings could not be applied, which is tried again soon: "), "{}", f.status());
+        }
+        f.h.fire_timer(RETRY_TIMER).unwrap();
+        assert_eq!(f.status()["problems"], json!(["VPN exit hk is not applied, so its clients' names are not resolved"]), "{method}");
+        assert!(f.h.fake.timer(RETRY_TIMER).is_none(), "{method}");
+    }
+}
+
+#[test]
+fn what_keeps_failing_is_tried_at_longer_intervals() {
+    let mut f = fixture();
+    f.running();
+    let failing = Arc::new(Mutex::new(true));
+    let (what, fake) = (failing.clone(), f.h.fake.clone());
+    f.h.fake.adapter("resources.set", move |args| {
+        if *what.lock().unwrap() && args[0] == "status" { Err("the record is too large".into()) } else { fake.call_builtin("resources.set", args) }
+    });
+    f.write("hosts", json!({"name": "a.lan", "addresses": ["192.0.2.7"]})).unwrap_err();
+    for delay in [2000, 4000, 8000] {
+        assert_eq!(f.h.fake.timer(RETRY_TIMER).unwrap()["delay_ms"], delay);
+        f.h.fire_timer(RETRY_TIMER).unwrap_err();
+    }
+    *failing.lock().unwrap() = false;
+    f.h.fire_timer(RETRY_TIMER).unwrap();
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+}
+
+/// The one restart after the service has ended meets a host that fails for a
+/// moment.
+#[test]
+fn a_restart_that_fails_is_tried_again() {
+    let mut f = fixture();
+    f.running();
+    let payload = f.crash();
+    f.wake(payload);
+    let failing = Arc::new(Mutex::new(true));
+    let (what, fake) = (failing.clone(), f.h.fake.clone());
+    f.h.fake.adapter("resources.get", move |args| if *what.lock().unwrap() { Err("database is locked".into()) } else { fake.call_builtin("resources.get", args) });
+    f.h.fire_timer(RESTART_TIMER).unwrap_err();
+    assert!(f.h.plugin.service.is_none());
+    assert_eq!(f.h.fake.timer(RETRY_TIMER).unwrap()["delay_ms"], 2000);
+    *failing.lock().unwrap() = false;
+    f.h.fire_timer(RETRY_TIMER).unwrap();
+    assert_eq!(f.ask(1, "nas.lan"), ["192.168.1.10"]);
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+}
+
+/// While nobody is followed nothing is heard of changes, so what was read
+/// before is worth nothing afterwards.
+#[test]
+fn old_assignments_are_not_followed_after_following_was_off() {
+    let (mut f, published) = followed();
+    *published.lock().unwrap() = Some(json!({"interfaces": ["lo"], "clients": [], "exits": []}));
+    f.steering_changed();
+    assert_eq!(f.status()["follow"]["state"], "idle");
+    let mut settings = f.settings(&["lo"]);
+    f.write("settings", settings.clone()).unwrap();
+    assert_eq!(f.status()["follow"]["state"], "off");
+    f.h.fake.adapter("plugins.resources.list", |_| Err("plugins.resources.list: database is locked".into()));
+    settings["follow_exits"] = json!(true);
+    f.write("settings", settings).unwrap();
+    assert_eq!(f.status()["follow"]["state"], "unread");
+}
+
+/// vpn_core names the port; nothing it publishes changes when the port joins
+/// the bridge.
+#[test]
+fn a_steered_port_that_joins_the_bridge_later_is_noticed() {
+    let (mut f, published) = followed();
+    *published.lock().unwrap() = Some(json!({
+        "interfaces": ["wlan0"],
+        "clients": [{"match": "source", "value": "127.0.0.9", "exit": "hk"}],
+        "exits": [{"key": "hk", "interface": "", "dns": []}],
+    }));
+    f.steering_changed();
+    assert_eq!((&f.status()["state"], &f.status()["follow"]["state"]), (&json!("running"), &json!("idle")));
+    f.links.lock().unwrap().insert("wlan0".into(), json!({"ifindex": 9, "master_name": "lo"}));
+    f.h.emit("net.link", json!({"operation": "update", "name": "eth7", "ifindex": 7})).unwrap();
+    assert!(f.h.fake.timer(ADDRESS_TIMER).is_none());
+    f.h.emit("net.link", json!({"operation": "update", "name": "wlan0", "ifindex": 9, "master_index": 1})).unwrap();
+    f.h.fire_timer(ADDRESS_TIMER).unwrap();
+    assert_eq!(f.status()["follow"]["state"], "active");
+    let found = f.h.query("lookup", json!({"name": "a.example", "client": "127.0.0.9"}));
+    assert_eq!(found["upstream"], "vpn:hk");
+}
+
+/// What the default group resolves belongs behind the exit, and the exit's
+/// own servers stand in for that group.
+#[test]
+fn a_followed_exit_keeps_its_addresses_like_the_group_it_stands_in_for() {
+    let (mut f, published) = followed();
+    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 1500];
+        while let Ok((size, from)) = upstream.recv_from(&mut buffer) {
+            let _ = upstream.send_to(&crate::wire::testing::a_response(&buffer[..size], 300, &[[192, 0, 2, 1]]), from);
+        }
+    });
+    let maps = [MemoryMap::new(4, 8, 16), MemoryMap::new(16, 8, 16)];
+    f.h.fake.set_available_features(&["ebpf.map_share.v1"]);
+    f.h.fake.adapter("ebpf.mapOpen", move |args| Ok(maps[(args[1] == "steer_proxy_v6") as usize].reply()));
+    *published.lock().unwrap() = Some(json!({
+        "interfaces": ["lo"],
+        "clients": [{"match": "source", "value": "127.0.0.9", "exit": "hk"}],
+        "exits": [{"key": "hk", "interface": "lo", "dns": [address]}],
+    }));
+    let mut exit_of = |marked: bool| {
+        f.write("upstreams", json!({"servers": [UNUSED_UPSTREAM], "through_exit": marked})).unwrap();
+        let found = f.h.query("lookup", json!({"name": "a.example", "client": "127.0.0.9"}));
+        assert_eq!(found["upstream"], "vpn:hk", "{found}");
+        found["through_exit"]["state"].clone()
+    };
+    assert_eq!(exit_of(false), Value::Null);
+    assert_eq!(exit_of(true), "kept");
+}
+
+#[test]
+fn steering_this_server_cannot_see_is_named() {
+    let (mut f, published) = followed();
+    f.links.lock().unwrap().insert("eth5".into(), json!({"ifindex": 5, "master_name": "lo"}));
+    f.links.lock().unwrap().insert("br-far".into(), json!({"ifindex": 6, "master_name": ""}));
+    let own = f.address().to_string();
+    *published.lock().unwrap() = Some(json!({
+        "interfaces": ["br-far", "eth5"],
+        "clients": [{"match": "interface", "value": "eth5", "exit": "hk"}, {"match": "interface", "value": "br-far", "exit": "hk"}, {"match": "source", "value": "127.0.0.2", "exit": "us"}],
+        "exits": [{"key": "hk", "interface": "veervpn1", "dns": ["9.9.9.9", own]}, {"key": "us", "interface": "veervpn2", "dns": []}],
+    }));
+    f.steering_changed();
+    let status = f.status();
+    assert_eq!(status["follow"]["exits"][0], json!({"key": "hk", "interface": "veervpn1", "servers": ["9.9.9.9:53"], "clients": 0}));
+    assert_eq!(status["follow"]["exits"][1]["clients"], 1, "eth5 is a port of an interface listened on");
+    assert_eq!(status["state"], "degraded");
+    let problems: Vec<String> = js::array(&status["problems"]).iter().map(js::text).collect();
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert_eq!(problems[0], format!("VPN exit hk: the DNS server {own:?} cannot be used"));
+    assert!(problems[1].starts_with("VPN exit us: it has no DNS server"), "{problems:?}");
+    assert!(problems[2].starts_with("eth5 is a port of lo:"), "{problems:?}");
+}
+
+#[test]
+fn a_lookup_may_be_that_of_a_client() {
+    let mut f = fixture();
+    f.running();
+    f.h.fake.put_record("rules", "tv", json!({"action": "block", "clients": ["127.0.0.2"]}), true);
+    f.apply("rules").unwrap();
+    f.h.fake.adapter("net.link.list", |_| Ok(json!([{"name": "eth0", "addresses": ["192.0.2.7/24"]}])));
+    let mut source = |client: &str| match f.h.action("lookup", json!({"name": "a.example", "client": client})) {
+        Ok(Outcome::Value(found)) => Ok(found["source"].clone()),
+        other => Err(other.unwrap_err().to_string()),
+    };
+    assert_eq!(source("127.0.0.2"), Ok(json!("blocked")), "without domains it is for every name");
+    assert_eq!(source(" ::ffff:127.0.0.2 "), Ok(json!("blocked")));
+    assert_eq!(source("tv"), Err("\"tv\" is not an IP address".to_string()));
+    assert!(source("192.0.2.9").unwrap_err().ends_with("192.0.2.9 is not reached over an interface this server listens on"));
 }

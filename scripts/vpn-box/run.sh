@@ -15,22 +15,25 @@
 #   tcp     tcp.py: a sing-box exit whose TCP the kernel hands over (4.14):
 #           rates against the TUN, devices, restarts, a killed core;
 #           about 1 minute
+#   follow  follow.py: names that DNS Core asks of the DNS servers of the
+#           client's exit, and rule sets for clients
+#           (docs/plugins/dns_core/DESIGN.md 16); about 2 minutes
 #
 # Staged next to this file:
 #
-#   direct.py names.py ports.py tcp.py
+#   direct.py names.py ports.py tcp.py follow.py
 #                      this directory's files
 #   netns_wrap.sh      crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer               the daemon (static musl build, with its eBPF objects:
 #                      VEER_EBPF_OBJECT_DIR at build time)
 #   plugins/wan_core/  plugin.json, ui/, lib/<host triple>/
 #   plugins/vpn_core/  the same and its eBPF objects (build.sh)
-#   plugins/dns_core/  as wan_core; for names only
+#   plugins/dns_core/  as wan_core; for names and follow
 #   sing-box           a release of sing-box; for tcp only
 #
 # The machine needs python3, wg, bpftool and the wireguard module.
 #
-# usage: run.sh [direct|names|ports|tcp]
+# usage: run.sh [direct|names|ports|tcp|follow]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -38,9 +41,9 @@ D=$(cd "$(dirname "$0")" && pwd)
 cd "$D" || exit 1
 RUN=${1:-direct}
 case $RUN in
-direct | names | ports | tcp) ;;
+direct | names | ports | tcp | follow) ;;
 *)
-	echo "usage: run.sh [direct|names|ports|tcp]"
+	echo "usage: run.sh [direct|names|ports|tcp|follow]"
 	exit 2
 	;;
 esac
