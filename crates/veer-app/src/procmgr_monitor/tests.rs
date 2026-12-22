@@ -184,8 +184,7 @@ fn a_monitor_wake_ends_the_wait() {
     let seen = wake.generation();
     let start = Instant::now();
     assert_eq!(wake.wait_until(seen, start + Duration::from_millis(30)), seen, "no wake: the wait times out");
-    // Windows ends a timed wait a fraction of a millisecond early now and then.
-    assert!(start.elapsed() >= Duration::from_millis(29));
+    assert!(start.elapsed() >= Duration::from_millis(30), "the wait ended early");
     let waker = wake.clone();
     let thread = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));

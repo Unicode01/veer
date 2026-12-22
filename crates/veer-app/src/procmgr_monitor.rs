@@ -95,12 +95,9 @@ impl MonitorWake {
     /// Waits until `deadline` or a wake after `seen`; the generation then.
     pub fn wait_until(&self, seen: u64, deadline: Instant) -> u64 {
         let mut generation = self.generation.lock();
-        while *generation == seen {
-            let (next, timed_out) = self.cond.wait_until(generation, deadline);
-            generation = next;
-            if timed_out {
-                break;
-            }
+        // By the clock: a timed wait may end early, as on a busy Windows.
+        while *generation == seen && Instant::now() < deadline {
+            (generation, _) = self.cond.wait_until(generation, deadline);
         }
         *generation
     }
