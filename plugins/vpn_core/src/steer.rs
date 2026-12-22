@@ -17,6 +17,15 @@
 //! bridge itself. steer_ports gives each such port the bridge's MAC; the hook
 //! steers there only frames addressed to the router, never those the bridge
 //! switches between two LAN devices.
+//!
+//! steer_own_v6 holds the router's own global IPv6 addresses there: what a
+//! client sends to them, such as its DNS queries, is not dropped where its
+//! IPv6 is blocked.
+//!
+//! Which clients use which exit is published as the `steering_assignments`
+//! resource, for the resolver of the router: a query to the router itself is
+//! no forwarded traffic, so the hook cannot send it anywhere (dns_core asks
+//! the DNS servers of the client's exit instead).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +44,9 @@ pub(crate) const FLOW_CACHE_MODE: &str = "new_flows";
 pub(crate) const RESOURCE: &str = "steering";
 pub(crate) const PLAN: &str = "plan";
 pub(crate) const TARGETS: &str = "egress_target_plans";
+/// Which clients use which exit, for other plugins to read: one record.
+pub(crate) const ASSIGNMENTS: &str = "steering_assignments";
+pub(crate) const ASSIGNED: &str = "current";
 /// vpn_core's egress target IDs: 64000 + slot. 64999 is never declared, so a
 /// rule whose exit is missing selects a target that does not exist and Veer
 /// Core drops its packets.
@@ -46,7 +58,10 @@ pub(crate) const MAX_INTERFACES: usize = 8;
 const F_DIRECT: u64 = 1;
 const F_BLOCK_V6: u64 = 2;
 const F_ROUTE_V6: u64 = 4;
-const MAPS: [&str; 5] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_ports"];
+const MAPS: [&str; 6] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_ports", OWN_V6];
+const OWN_V6: &str = "steer_own_v6";
+/// What steer_own_v6 holds at most.
+const MAX_OWN_V6: usize = 256;
 pub(crate) const CONFIG_MAP: &str = "steer_config";
 const STATE_KEY: &str = "steer_state";
 pub(crate) const TX_LIMIT: usize = 256;
@@ -295,6 +310,10 @@ pub(crate) struct Lan {
     pub mac: String,
     /// A bridge's ports (name, ifindex), by name.
     pub ports: Vec<(String, u64)>,
+    /// Who has the router's addresses there, the interface or the bridge it
+    /// is a port of, and the global IPv6 ones among them, as map keys.
+    pub holders: Vec<String>,
+    pub own_v6: Vec<String>,
 }
 
 impl Lan {
@@ -329,6 +348,15 @@ pub(crate) struct Compiled {
     pub missing: Vec<String>,
     /// Exits of enabled rules that are not applied: their devices are dropped.
     pub missing_exits: Vec<String>,
+    /// The interfaces whose addresses are in steer_own_v6.
+    pub holders: BTreeSet<String>,
+}
+
+/// The steer_own_v6 key of an address the hook would drop packets to: a
+/// global unicast one (2000::/3).
+pub(crate) fn own_v6_key(address: &str) -> Option<String> {
+    let bytes = address.split('/').next()?.parse::<std::net::Ipv6Addr>().ok()?.octets();
+    (bytes[0] & 0xe0 == 0x20).then(|| hex(&bytes))
 }
 
 fn lpm_key(p: &crate::Prefix) -> String {
@@ -344,6 +372,11 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
         if let Some(l) = &found {
             for (_, index) in &l.ports {
                 out.entries.insert(("steer_ports".to_string(), u32hex(*index)), format!("{}0000", l.mac));
+            }
+            if out.holders.insert(name.to_string()) {
+                out.holders.extend(l.holders.iter().cloned());
+                let room = MAX_OWN_V6.saturating_sub(out.entries.keys().filter(|(map, _)| map == OWN_V6).count());
+                out.entries.extend(l.own_v6.iter().take(room).map(|key| ((OWN_V6.to_string(), key.clone()), u32hex(1))));
             }
         }
         found
@@ -426,6 +459,41 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
     out
 }
 
+/// The `steering_assignments` record of a plan: what vpn_steer does with a
+/// client, in words. A client is one that enters by one of `interfaces`; of
+/// `clients` its MAC decides first, then the longest prefix its address is
+/// in, then the interface it enters by. An empty `exit` is the default
+/// uplink. An exit that is not applied has no `interface`: its clients reach
+/// nothing until it is. `dns` are the servers to ask over the interface.
+pub(crate) fn assignments(plan: &Value, exits: &BTreeMap<String, Exit>, dns: &dyn Fn(&str) -> Vec<String>) -> Value {
+    let rules: Vec<Value> = js::array(g(plan, "rules")).into_iter().filter(|r| flag(r, "enabled")).collect();
+    let exit_of = |rule: &Value| if text(rule, "action") == "direct" { String::new() } else { text(rule, "exit").to_string() };
+    let named: BTreeSet<String> = rules.iter().map(exit_of).filter(|key| !key.is_empty()).collect();
+    if named.is_empty() {
+        return json!({"interfaces": [], "clients": [], "exits": []});
+    }
+    // The hook runs, and looks at MACs and addresses, on the interfaces of
+    // interface rules, too.
+    let mut interfaces: BTreeSet<String> = rules.iter().filter(|r| text(r, "match") == "interface").map(|r| text(r, "value").to_string()).collect();
+    if rules.iter().any(|r| text(r, "match") != "interface") {
+        interfaces.extend(js::array(g(plan, "interfaces")).iter().map(js::string));
+    }
+    let clients: Vec<Value> = rules.iter().map(|r| json!({"match": r["match"], "value": r["value"], "exit": exit_of(r)})).collect();
+    let exits: Vec<Value> = named
+        .iter()
+        .map(|key| match exits.get(key) {
+            Some(exit) => json!({"key": key, "interface": exit.local, "dns": dns(key)}),
+            None => json!({"key": key, "interface": "", "dns": []}),
+        })
+        .collect();
+    json!({"interfaces": interfaces, "clients": clients, "exits": exits})
+}
+
+/// Whether a record of assignments has clients.
+fn steers(record: &Value) -> bool {
+    !js::array(g(record, "clients")).is_empty()
+}
+
 /// What a sync left in KV: the generation in steer_config, and the
 /// signatures and places it evicted against.
 #[derive(Default)]
@@ -482,7 +550,14 @@ impl<'a> Ctx<'a> {
         if !(index.is_finite() && index > 0.0) {
             return None;
         }
-        let mut lan = Lan { ifindex: index as u64, ..Lan::default() };
+        let mut lan = Lan { ifindex: index as u64, holders: vec![name.to_string()], ..Lan::default() };
+        let own = |link: &Value| -> Vec<String> { js::array(g(link, "addresses")).iter().filter_map(|address| own_v6_key(&js::string(address))).collect() };
+        lan.own_v6 = own(&info);
+        let master = text(&info, "master_name");
+        if !master.is_empty() {
+            lan.own_v6.extend(self.host.call("net.link.get", json!([master])).map(|link| own(&link)).unwrap_or_default());
+            lan.holders.push(master.to_string());
+        }
         let mac = js::string(js::or(g(&info, "mac"), &json!(""))).to_lowercase().replace(':', "");
         if text(&info, "kind") != "bridge" || mac.len() != 12 || !mac.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(lan);
@@ -640,12 +715,23 @@ impl<'a> Ctx<'a> {
     }
 
     /// Brings targets, maps, hooks and flows in line with the plan and the
-    /// applied exits. Cheap when nothing changed.
+    /// applied exits. Cheap when nothing changed. A failure is made up for by
+    /// the map check.
     pub(crate) fn steer_sync(&mut self) -> Result<()> {
+        let outcome = self.steer_sync_once();
+        self.st.steer_failed = outcome.as_ref().err().map(|err| err.to_string());
+        if outcome.is_err() {
+            self.st.steer_written = None;
+        }
+        outcome
+    }
+
+    fn steer_sync_once(&mut self) -> Result<()> {
         let leases = self.all_leases()?;
         self.sync_targets(&leases)?;
         let plan = self.steer_plan()?;
-        let compiled = self.compile_plan(&plan, &exits(&leases, self.ipv6_route))?;
+        let applied = exits(&leases, self.ipv6_route);
+        let compiled = self.compile_plan(&plan, &applied)?;
         let saved = Saved::load(self)?;
         let generation = saved.generation;
         let active = !compiled.steer.is_empty();
@@ -656,6 +742,11 @@ impl<'a> Ctx<'a> {
             Err(err) if not_loaded(&err) => None,
             Err(err) => return Err(err),
         };
+        self.st.steer_holders = compiled.holders.clone();
+        // The hook that runs has the new maps now, whatever fails below.
+        if written.is_some() {
+            self.publish_assignments(&plan, &applied);
+        }
         // Without its direct table the hook still runs: every destination
         // then goes through the exit until the table is in place.
         let destinations = direct::of(&plan);
@@ -676,7 +767,8 @@ impl<'a> Ctx<'a> {
         }
         self.st.steer_active = active;
         self.proxy_share(active, &destinations);
-        let egress: Vec<u64> = exits(&leases, self.ipv6_route).values().map(|e| e.egress_id).collect();
+        self.publish_assignments(&plan, &applied);
+        let egress: Vec<u64> = applied.values().map(|e| e.egress_id).collect();
         let current = next == generation && saved.selectors == compiled.selectors && saved.places.as_ref() == Some(&compiled.places);
         self.steer_evict(&saved.upgraded(&compiled), &compiled, &egress);
         if !current {
@@ -685,9 +777,90 @@ impl<'a> Ctx<'a> {
         direct.map(|_| ())
     }
 
+    /// Writes the assignments when they changed. Steering works without, so a
+    /// failure is no error; the map check tries again.
+    fn publish_assignments(&mut self, plan: &Value, exits: &BTreeMap<String, Exit>) {
+        let dns = |key: &str| self.health_config(key).map(|c| js::array(g(&c, "resolvers")).iter().map(js::string).collect()).unwrap_or_default();
+        let record = assignments(plan, exits, &dns);
+        if self.st.steer_published.as_ref() != Some(&record) {
+            self.write_assignments(record);
+        }
+    }
+
+    fn write_assignments(&mut self, record: Value) {
+        let outcome = (|| -> Result<bool> {
+            // Whoever never steered a client gets no record.
+            if !steers(&record) && self.host.resources_get(ASSIGNMENTS, ASSIGNED)?.is_none() {
+                return Ok(false);
+            }
+            // The host leaves an equal record alone, and tells nobody.
+            self.host.resources_set(ASSIGNMENTS, ASSIGNED, &record, true)?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(written) => {
+                self.st.steer_published = Some(record);
+                self.st.steer_unverified |= written;
+            }
+            Err(err) => {
+                self.st.steer_published = None;
+                self.st.steer_unverified = true;
+                self.host.warn(&format!("The steering assignments could not be published: {err}"));
+            }
+        }
+    }
+
+    /// Writes the assignments again when they are not what was written last:
+    /// that is what the maps have, also while syncs fail. When a reconcile
+    /// pass fails, be it by another plugin, the host takes back what was
+    /// written in it, and tells nobody; the maps stay.
+    fn check_assignments(&mut self) -> Result<()> {
+        let stored = self.host.resources_get(ASSIGNMENTS, ASSIGNED)?.filter(|r| !js::is_false(g(r, "enabled"))).map(|r| g(&r, "data").clone());
+        let Some(published) = &self.st.steer_published else {
+            return self.republish_assignments();
+        };
+        let intact = match &stored {
+            Some(stored) => stored == published,
+            None => !steers(published),
+        };
+        if intact {
+            self.st.steer_unverified = false;
+        } else {
+            self.write_assignments(published.clone());
+        }
+        Ok(())
+    }
+
+    /// The DNS servers of an exit changed: they are part of the assignments.
+    pub(crate) fn republish_assignments(&mut self) -> Result<()> {
+        let exits = exits(&self.all_leases()?, self.ipv6_route);
+        let plan = self.steer_plan()?;
+        self.publish_assignments(&plan, &exits);
+        Ok(())
+    }
+
+    /// The hook goes with this instance: nobody is steered any more.
+    pub(crate) fn withdraw_assignments(&mut self) {
+        self.publish_assignments(&json!({}), &BTreeMap::new());
+    }
+
     /// Whether the maps still hold what was last written; called by the map
     /// check timer. A reloaded object reads generation 0.
     pub(crate) fn steer_check(&mut self) -> Result<()> {
+        if let Some(before) = self.st.steer_failed.take() {
+            if let Err(err) = self.steer_sync() {
+                if err.to_string() != before {
+                    self.host.error(&format!("Steering sync failed: {err}"));
+                }
+                if self.st.steer_published.is_some() {
+                    return self.check_assignments();
+                }
+            }
+            return Ok(());
+        }
+        if self.st.steer_active || self.st.steer_unverified {
+            self.check_assignments()?;
+        }
         let known = self.st.steer_written.is_some();
         if known && (!self.st.steer_active || self.st.steer_generation == 0) {
             return Ok(());
@@ -705,6 +878,24 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// Whether an address event changes what steer_own_v6 has to hold. Most
+    /// only renew the lifetime of an address.
+    pub(crate) fn own_v6_changes(&self, event: &Value) -> bool {
+        let payload = g(event, "payload");
+        let operation = text(payload, "operation");
+        if operation == "resync" {
+            return self.st.steer_active;
+        }
+        if !self.st.steer_holders.contains(text(payload, "interface")) {
+            return false;
+        }
+        let Some(key) = own_v6_key(text(payload, "address")) else {
+            return false;
+        };
+        let held = self.st.steer_written.as_ref().is_some_and(|written| written.contains_key(&(OWN_V6.to_string(), key)));
+        held == (operation == "delete")
+    }
+
     /// Moves the flows of every client whose choice changed: they are
     /// sticky to the exit they started on. Where only the interfaces a rule
     /// is taken at changed, such as the ports of a bridge, it moves what
@@ -714,12 +905,6 @@ impl<'a> Ctx<'a> {
         let nowhere = BTreeMap::new();
         let before = old.places.as_ref().unwrap_or(&nowhere);
         let entered = |places: &BTreeMap<String, Place>, group: &str| -> BTreeSet<u64> { places.get(group).into_iter().flat_map(|place| place.values().copied()).collect() };
-        // An interface that is gone has only its index left.
-        let names: BTreeMap<u64, &String> = c.places.values().flatten().map(|(name, index)| (*index, name)).collect();
-        let at = |index: &u64| match names.get(index) {
-            Some(name) => ("in_interface", json!(name)),
-            None => ("in_ifindex", json!(index)),
-        };
         let (changed, kept): (BTreeSet<&String>, BTreeSet<&String>) =
             old.selectors.keys().chain(c.selectors.keys()).partition(|selector| old.selectors.get(*selector) != c.selectors.get(*selector));
         let many = changed.len() > EVICT_EACH_MAX;
@@ -752,17 +937,14 @@ impl<'a> Ctx<'a> {
             interfaces.extend(moved);
         } else {
             for index in &moved {
-                let (field, value) = at(index);
                 filters.extend(clients.iter().cloned().map(|mut filter| {
-                    filter[field] = value.clone();
+                    filter["in_ifindex"] = json!(index);
                     filter
                 }));
             }
         }
-        filters.extend(interfaces.iter().map(|index| {
-            let (field, value) = at(index);
-            json!({field: value})
-        }));
+        // By index: an interface may be gone by now, and its name with it.
+        filters.extend(interfaces.iter().map(|index| json!({"in_ifindex": index})));
         for filter in filters {
             if let Err(err) = self.host.call("dataplane.flows.evict", json!([filter])) {
                 self.host.warn(&format!("Steering flow eviction failed: {err}"));
@@ -806,8 +988,9 @@ impl<'a> Ctx<'a> {
         if js::stable_json(&plan) != js::stable_json(&previous) {
             self.host.resources_set(RESOURCE, PLAN, &plan, true)?;
         }
-        self.steer_sync()?;
+        let synced = self.steer_sync();
         self.arm_steer_check()?;
+        synced?;
         self.steering_get()
     }
 

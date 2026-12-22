@@ -41,7 +41,7 @@ mod webproxy;
 pub mod wgserver;
 mod zstd;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use veer_plugin::js::{self, get as g, truthy};
@@ -128,8 +128,19 @@ pub struct VpnCore {
     steer_generation: u64,
     /// Whether the steer hook is bound.
     steer_active: bool,
+    /// Why the last sync failed; the map check tries again.
+    steer_failed: Option<String>,
+    /// The interfaces whose addresses the hook knows as the router's own.
+    steer_holders: BTreeSet<String>,
     /// The proxied-address maps shared with dns_core, by kernel ID.
     proxy_shared: Option<(u64, u64)>,
+    /// The steering assignments as last written; None until then.
+    steer_published: Option<Value>,
+    /// Whether the record has not been looked at since it was written, or
+    /// could not be written.
+    steer_unverified: bool,
+    /// MAP_TIMER was cleared: the host lists it until the handler ends.
+    map_timer_cleared: bool,
     /// The direct table built while a new plan was checked.
     direct_ready: Option<direct::Table>,
     /// Set while a reconcile or repair applies several exits: they sync the
@@ -153,6 +164,13 @@ fn default_sources() -> Vec<IpAddr> {
     [source("0.0.0.0:0", "1.1.1.1:53"), source("[::]:0", "[2606:4700:4700::1111]:53")].into_iter().flatten().collect()
 }
 
+impl VpnCore {
+    /// Whether the map check has something to do for the steering.
+    fn steer_is_checked(&self) -> bool {
+        self.steer_active || self.steer_failed.is_some() || self.steer_unverified
+    }
+}
+
 impl Plugin for VpnCore {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
         Ok(VpnCore {
@@ -163,7 +181,12 @@ impl Plugin for VpnCore {
             steer_written: None,
             steer_generation: 0,
             steer_active: false,
+            steer_failed: None,
+            steer_holders: BTreeSet::new(),
             proxy_shared: None,
+            steer_published: None,
+            steer_unverified: false,
+            map_timer_cleared: false,
             direct_ready: None,
             steer_batch: false,
             default_sources,
@@ -229,6 +252,12 @@ impl Plugin for VpnCore {
             }
             "onNetEvent" => {
                 ctx.arm_event_check()?;
+                Ok(Outcome::Done)
+            }
+            "onAddrEvent" => {
+                if veer_plugin::netconf::events(c).iter().any(|event| ctx.own_v6_changes(event)) {
+                    ctx.arm_event_check()?;
+                }
                 Ok(Outcome::Done)
             }
             "onProcessEvent" => {
@@ -1058,10 +1087,28 @@ impl<'a> Ctx<'a> {
     /// Steering without an applied exit still blackholes its devices, so its
     /// maps are checked even when arm_repair stopped MAP_TIMER.
     fn arm_steer_check(&mut self) -> Result<()> {
-        if self.st.steer_active && !self.host.timer_pending(MAP_TIMER)? {
-            self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
+        if self.st.steer_is_checked() && (self.st.map_timer_cleared || !self.host.timer_pending(MAP_TIMER)?) {
+            self.set_map_timer()?;
         }
         Ok(())
+    }
+
+    fn set_map_timer(&mut self) -> Result<()> {
+        self.st.map_timer_cleared = false;
+        self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))
+    }
+
+    fn clear_map_timer(&mut self) -> Result<()> {
+        self.st.map_timer_cleared = true;
+        self.host.timer_clear(MAP_TIMER)
+    }
+
+    /// Stops the map check when it has nothing left to look at.
+    fn rest_map_timer(&mut self) -> Result<()> {
+        if self.st.steer_is_checked() || !self.st.expected_maps.is_empty() || self.all_leases()?.values().any(|lease| flag(lease, "active") && is_exit_plan(g(lease, "plan"))) {
+            return Ok(());
+        }
+        self.clear_map_timer()
     }
 
     /// Applies every active exit again; steering syncs once afterwards.
@@ -1101,7 +1148,6 @@ impl<'a> Ctx<'a> {
             return;
         }
         if let Err(err) = self.steer_sync() {
-            self.st.steer_written = None;
             self.host.error(&format!("Steering sync failed: {err}"));
         }
     }
@@ -1122,7 +1168,8 @@ impl<'a> Ctx<'a> {
         }
         if name == MAP_TIMER {
             self.check_maps()?;
-            return self.steer_check();
+            self.steer_check()?;
+            return self.rest_map_timer();
         }
         // Stop timers this version no longer arms, such as wg_repair from 0.9.0.
         if name != REPAIR_TIMER && name != EVENT_TIMER && name != RETRY_TIMER {
@@ -1135,6 +1182,7 @@ impl<'a> Ctx<'a> {
         let outcome = self.repair_exits();
         self.st.steer_batch = false;
         self.sync_steering();
+        self.arm_steer_check()?;
         outcome
     }
 
@@ -1256,9 +1304,10 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
             self.host.timer_clear(name)?;
         }
+        self.clear_map_timer()?;
         self.st.expected_maps.clear();
         let mut failures = Vec::new();
         // Chained exits first, so no core keeps dialing through a removed front.
@@ -1273,6 +1322,7 @@ impl<'a> Ctx<'a> {
         self.sync_steering();
         // The object goes with this instance.
         self.proxy_share(false, &direct::Direct::default());
+        self.withdraw_assignments();
         if !failures.is_empty() {
             bail!("VPN cleanup incomplete: {}", failures.join("; "));
         }
@@ -1287,9 +1337,9 @@ impl<'a> Ctx<'a> {
             self.host.timer_set_interval(REPAIR_TIMER, SAFETY_REPAIR_MS, &json!({}))?;
             // A service has no TC map entries; steering re-arms the check itself.
             if leases.values().any(|lease| flag(lease, "active") && is_exit_plan(g(lease, "plan"))) {
-                self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
-            } else if !self.st.steer_active {
-                self.host.timer_clear(MAP_TIMER)?;
+                self.set_map_timer()?;
+            } else if !self.st.steer_is_checked() {
+                self.clear_map_timer()?;
             }
             // Whatever was just applied gets one check soon: a TUN that is
             // still negotiating or an apply that failed is then retried from there.
@@ -1297,8 +1347,11 @@ impl<'a> Ctx<'a> {
                 self.host.timer_set_timeout(RETRY_TIMER, PENDING_RETRY_MS, &json!({}))?;
             }
         } else {
-            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER] {
+            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER] {
                 self.host.timer_clear(name)?;
+            }
+            if !self.st.steer_is_checked() {
+                self.clear_map_timer()?;
             }
         }
         Ok(())

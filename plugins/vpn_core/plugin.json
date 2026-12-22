@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "vpn_core",
   "name": "VPN WAN",
-  "version": "0.23.1",
+  "version": "0.24.0",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Opt-in VPN WAN adapters for kernel WireGuard, Mihomo, sing-box and external TUN cores.",
@@ -332,6 +332,11 @@
               "schema_version": 1
             },
             {
+              "name": "steer_own_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
               "name": "steer_bypass_v4",
               "policy": "preserve",
               "schema_version": 1
@@ -610,6 +615,108 @@
           "max_record_bytes": 4096
         },
         {
+          "id": "steering_assignments",
+          "description": "Which clients use which VPN exit, for the resolver of this router. A client enters by one of interfaces; its MAC decides first, then the longest prefix its address is in, then the interface. An empty exit is the default uplink, an exit without an interface is not applied, and dns are the servers to ask over the interface. Written by the plugin, key current.",
+          "schema_version": 1,
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 1,
+          "max_record_bytes": 65536,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "interfaces",
+              "clients",
+              "exits"
+            ],
+            "properties": {
+              "interfaces": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
+              },
+              "clients": {
+                "type": "array",
+                "maxItems": 256,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "match",
+                    "value",
+                    "exit"
+                  ],
+                  "properties": {
+                    "match": {
+                      "type": "string",
+                      "enum": [
+                        "mac",
+                        "source",
+                        "interface"
+                      ]
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "exit": {
+                      "type": "string",
+                      "maxLength": 64
+                    }
+                  }
+                }
+              },
+              "exits": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "interface",
+                    "dns"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "interface": {
+                      "type": "string",
+                      "maxLength": 64
+                    },
+                    "dns": {
+                      "type": "array",
+                      "maxItems": 4,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
           "id": "subscriptions",
           "description": "Subscription metadata, traffic userinfo and redacted node summaries; URLs and node credentials live in encrypted secrets.",
           "methods": [
@@ -881,6 +988,12 @@
           "id": "vpn_links",
           "topic": "net.link",
           "handler": "onNetEvent",
+          "queue_size": 64
+        },
+        {
+          "id": "vpn_addresses",
+          "topic": "net.addr",
+          "handler": "onAddrEvent",
           "queue_size": 64
         },
         {

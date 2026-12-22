@@ -14,7 +14,9 @@
  *
  * IPv6 cannot change exits, so a steered client's public IPv6 is dropped here
  * on the first packet (creating no flow or cache entry) unless its rule allows
- * it.
+ * it. What it sends to the router itself is no traffic of an exit and stays,
+ * such as the DNS queries to the router's own global address on the interface
+ * it is steered at.
  *
  * A bridge with ports is steered at its ports, where Veer Core takes the
  * bridge's Egress NAT: steer_ports gives each such port the bridge's MAC, and
@@ -110,6 +112,16 @@ struct bpf_map_def SEC("maps") steer_ports = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(struct steer_port),
+	.max_entries = 256,
+};
+
+/* The router's own global addresses on the steered interfaces. A route lookup
+ * would not do: it answers the same for "no route", and does not see the route
+ * a policy rule for the bridge or a mark gives the packet later. */
+struct bpf_map_def SEC("maps") steer_own_v6 = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = 16,
+	.value_size = sizeof(__u32),
 	.max_entries = 256,
 };
 
@@ -264,14 +276,11 @@ static __always_inline int steer_v6(struct __sk_buff *skb, const struct veer_pac
 	__builtin_memcpy(key.addr, ip->daddr, 16);
 	if (steer_bypassed(veer_bpf_map_lookup_elem(&steer_bypass_v6, &key), &steer_proxy_v6, key.addr))
 		return 0;
-	if (choice->flags & STEER_F_BLOCK_V6)
-		return 1;
-	if ((choice->flags & STEER_F_ROUTE_V6) && choice->egress_id) {
-		/* Fail-closed when the chosen exit is missing: Core ignores undeclared egress IDs on IPv6. */
-		if (choice->egress_id == STEER_EGRESS_BLACKHOLE)
-			return 1;
+	/* Fail-closed when the chosen exit is missing: Core ignores undeclared egress IDs on IPv6. */
+	if ((choice->flags & STEER_F_BLOCK_V6) || ((choice->flags & STEER_F_ROUTE_V6) && choice->egress_id == STEER_EGRESS_BLACKHOLE))
+		return !veer_bpf_map_lookup_elem(&steer_own_v6, key.addr);
+	if ((choice->flags & STEER_F_ROUTE_V6) && choice->egress_id)
 		veer_policy_select_egress(choice->egress_id, 0);
-	}
 	return 0;
 }
 

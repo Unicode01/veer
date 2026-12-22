@@ -308,7 +308,7 @@ endpoint accepts only numeric IP:port, with IPv6 as `[2001:db8::2]:51820`. Allow
 
 The remote side has to add the local tunnel source address to its AllowedIPs; when it provides an Internet exit, it also has to configure forwarding and NAT. To reach a remote network, add the prefix of that LAN to AllowedIPs. **Veer's present IPv4 egress NAT translates source addresses** and supports connections started downstream and their replies; for access from the remote side to downstream devices a port forward has to be configured in addition. This is not a routed two-way mesh that keeps the original LAN source addresses, and there is no automatic discovery, hole punching, relaying or key distribution. IPv6 addresses and packets can pass the adapter, but IPv6 routes for downstream devices still have to be configured separately, and IPv6 egress NAT is not claimed to be supported.
 
-DNS follows the LAN settings. DNS that Veer itself sends on behalf of clients is traffic of the host and does not inherit the WAN choice of the downstream device.
+DNS follows the LAN settings. DNS that Veer itself sends on behalf of clients is traffic of the host and does not inherit the WAN choice of the downstream device. For devices sent to an exit by a rule of the "Steering" tab, dns_core 0.7.0 can ask the DNS servers of their exit instead: switch on "Follow the VPN exit of a client" in its settings (chapter 16 of its [design](../dns_core/DESIGN.md)); the servers are the `resolvers` of the exit's health check above.
 
 ## Keys and life cycle
 

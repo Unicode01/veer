@@ -40,5 +40,8 @@
     {"plugin": "0.23.0", "schema_version": 4, "digest": "f4bd308a2938740d5628f31cb68b2be5c2db4f34d236bdaafee8565ee6bef796",
       "record": {"addresses": ["198.18.0.1/32"], "config_secret": "config_hk", "controller": true, "driver": "sing_box", "kernel_tcp": true, "mtu": 1500, "slot": 1, "upstream_interface": "veerwan0"}},
     {"plugin": "0.23.1", "schema_version": 5, "digest": "f4bd308a2938740d5628f31cb68b2be5c2db4f34d236bdaafee8565ee6bef796"}
+  ],
+  "vpn_core/steering_assignments": [
+    {"plugin": "0.24.0", "schema_version": 1, "digest": "0a51d3675569feb255f716d185bb29f88d75bccca1cb3db72027ad77cce498be"}
   ]
 }

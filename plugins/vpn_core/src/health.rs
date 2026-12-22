@@ -438,6 +438,7 @@ impl<'a> Ctx<'a> {
         let c = settings(raw)?;
         self.health_invalidate(key)?;
         self.host.kv_set(&format!("health_config_{key}"), &c)?;
+        self.republish_assignments()?;
         self.health_arm()?;
         self.health_status(key)
     }

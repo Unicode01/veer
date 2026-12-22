@@ -77,7 +77,7 @@
   - `block`（默认）：目的为全局单播（`2000::/3`）且不在 `bypass` 里的 IPv6 包在 Hook 里首包丢弃（不建 flow/缓存），防止从默认 WAN 泄露。
   - `route`（SDK contract 33，`dataplane.egress_targets.ipv6_route.v1`）：原生 IPv6 随 TUN / 双栈出口分流。插件对支持 IPv6 的出口（Mihomo / sing-box / Xray / TUN 及带 IPv6 地址的 WireGuard）在 `egress_target_plans` 声明 `"ipv6": {"mode": "route"}`，并为托管核心 TUN 分配内部 ULA 地址（`fdfe:dcba:9876:<slot>::1/126`）；`tc_steer` 对命中 `STEER_F_ROUTE_V6` 的全局单播 IPv6 调用 `veer_policy_select_egress(egress_id, 0)`（出口缺失黑洞 `64999` 时仍首包 `TC_ACT_SHOT` 保持 fail-closed），由 Veer Core 经每出口内核路由表（含 `unreachable default` fail-closed）路由进 TUN。
   - `allow`：不阻断、不换出口，照常走主路由 IPv6。
-  ND、链路本地、ULA 和发往本机的 IPv6 不受影响。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
+  ND、链路本地、ULA 和发往本机的 IPv6 不受影响（本机自己的全局地址，从 `0.24.0` 起，在分流接口上的才是这样，见 4.15）。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
 - 旧版 `group` / `next_group` 字段在升级到 `flow_cache: "new_flows"` 后不再分配（输入时兼容忽略、保存时省去），避免阻断 TC 连接缓存。
 - 上限 256 条规则、64 个 bypass 前缀、16 个直连规则集、8 个入口接口。
 
@@ -103,6 +103,7 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 | `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
 | `steer_bypass_v4` / `steer_bypass_v6` | LPM_TRIE 65536 / 32768（`0.20.0` 之前都是 64） | 目的前缀 → 1（名单里写的）或 2（来自规则集） |
 | `steer_proxy_v4` / `steer_proxy_v6`（`0.21.0`） | HASH 32768，按需分配 | 地址 → 到期时刻（CLOCK_MONOTONIC 纳秒），由 dns_core 写，见 4.12 |
+| `steer_own_v6`（`0.24.0`） | HASH 256 | 路由器在分流接口上的全局 IPv6 地址 → 1，见 4.15 |
 | `steer_config` | ARRAY 2 | 0：控制面最后写的代数；1：直连表的指纹 |
 
 这些 map 都声明了 `state_maps`（`preserve`）：对象重新加载和守护进程热重启时保留内容，不用重写几万条，中间也没有空表的时候。
@@ -116,12 +117,12 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 `steering_apply` 与出口变化时：
 
 1. 规则编译成 map 条目，与当前 map 对比后一个事务写入（先写新、后删旧）。
-2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_interface}`（网桥连同各成员口：flow 记的是进入的成员口）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
+2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_ifindex}`（网桥连同各成员口：flow 记的是进入的成员口）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
    `bypass_sets` 变化和 `bypass` 一样处理；同一个规则集的内容更新不驱逐，已有连接留在原来的路上，新连接按新表走。
-   分流网桥增减一个成员口时，规则的选择没有变，只驱逐这个口的 flow（`0.22.3` 起；之前会连同其他成员口一起驱逐）：新加入的口用 `{in_interface}`，因为 Hook 挂上之前从这里进来的连接走了默认 WAN；离开的口用 `{in_ifindex}`，因为它的名字可能已经不在。MAC 和源地址规则的过滤条件还带上客户端。为此插件的 KV 记录 `steer_state` 把各规则的选择（`selectors`）和它们生效的接口（`places`，名称 → ifindex）分开保存。`scripts/vpn-box/ports.py` 在测试机上用保持打开的连接检查这一点。
+   分流网桥增减一个成员口时，规则的选择没有变，只驱逐这个口的 flow（`0.22.3` 起；之前会连同其他成员口一起驱逐）：新加入的口要驱逐，因为 Hook 挂上之前从这里进来的连接走了默认 WAN；离开的口也要驱逐。过滤条件一律用 `{in_ifindex}`（`0.24.0` 起）：驱逐时这个口的名字可能已经不在。MAC 和源地址规则的过滤条件还带上客户端。为此插件的 KV 记录 `steer_state` 把各规则的选择（`selectors`）和它们生效的接口（`places`，名称 → ifindex）分开保存。`scripts/vpn-box/ports.py` 在测试机上用保持打开的连接检查这一点。
 3. 出口删除、重建（目标内容变化）由宿主清理该目标的 flow；出口暂停时 flow 保留但丢包，恢复后继续。
 
-fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢包；边界消失 → 目标 `down` 丢包；被拉入出口设备的公网 IPv6 → Hook 丢弃。已知边界：没有命中任何出向 NAT 的包，Core 不处理、交给内核，出口选择不起作用（宿主 ABI 只在命中出向 NAT 时换出口）——设备要能上网本来就需要出向 NAT；插件停用时 Hook 随之卸下，流量回到默认 WAN（这是停用的本意）。路由器自身的 DNS（设备把路由器当 DNS）仍经路由器自己的上联解析，第二期"DNS 跟随出口"再处理。
+fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢包；边界消失 → 目标 `down` 丢包；被拉入出口设备的公网 IPv6 → Hook 丢弃。已知边界：没有命中任何出向 NAT 的包，Core 不处理、交给内核，出口选择不起作用（宿主 ABI 只在命中出向 NAT 时换出口）——设备要能上网本来就需要出向 NAT；插件停用时 Hook 随之卸下，流量回到默认 WAN（这是停用的本意）。路由器自身的 DNS（设备把路由器当 DNS）仍经路由器自己的上联解析，除非 dns_core 打开了跟随出口（4.15）。
 
 #### 2.1.5 统计
 
@@ -281,7 +282,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
   - **v30 持久工作目录（`control.process.work_dir.v1`）**：运行时检测到宿主支持后，`start_core` 为托管核心传递 `work_dir: true` 并改写参数（Mihomo `-d {work_dir}`、sing-box `-D {work_dir}`、Xray 工作目录切至持久目录），使 Mihomo `rule-providers` 与 sing-box `rule_set` / `cache_file` 跨重启与热重启持久化；`delete_profile` 删除托管配置时自动调用 `process.clearWorkDir` 释放目录配额。
   - **v31 增量日志游标（`control.process.logs_cursor.v1`）**：`core_logs` 接受可选 `since` 参数并透传至 `process.logs(id, {since})`，返回增量 `stdout`/`stderr`、新游标 `next` 与 `reset` 标志；WebUI 日志查看器原地追加增量片段（遇 `reset` 重置缓冲区）且保持筛选输入框焦点不丢失。
 - **与 `docs/PLUGIN-P2-EVAL.md` 对照说明（DNS 跟随出口）**：
-  - 直连公网 53 的 DNS 流量已随 `veer_policy_select_egress` 走代理出口并被核心 `dns-hijack` 接管；针对发往路由器本机 53 端口的查询，宿主评估不引入 TC 本机 DNAT（见 `docs/PLUGIN-P2-EVAL.md` §1），后续在插件侧由 `dns_core` 扩展按客户端匹配并读取 `vpn_core` 规则资源实现协同。
+  - 直连公网 53 的 DNS 流量已随 `veer_policy_select_egress` 走代理出口并被核心 `dns-hijack` 接管；针对发往路由器本机 53 端口的查询，宿主评估不引入 TC 本机 DNAT（见 `docs/PLUGIN-P2-EVAL.md` §1），改由 `dns_core` 在插件侧完成：按终端匹配，并读取 `vpn_core` 公布的分配（4.15）。
 
 ### 4.4 规则集、本地核心与大列表（`0.17.0`，SDK 契约 35）
 
@@ -475,6 +476,18 @@ Mihomo 和 sing-box 用自带的 TCP 协议栈（gVisor）处理从 TUN 读到�
 - **原生配置**：JSON 配置自己的监听会和 `veer-tcp` 一起保留。Mihomo 的 YAML 文档如果已有 `listeners`，会以 `kernel_tcp_listeners` 拒绝，因为插件不改写其中的列表。写明入站 `veer-vpn` 或类型 TUN 的规则匹配不到这些连接，需要把 `veer-tcp` 也写上。
 - Xray 和外部 TUN 会以 `kernel_tcp_driver` 拒绝。
 - 测试：`src/tests/core.rs` 的 `kernel_tcp_adds_a_listener_next_to_the_tun_and_names_it_in_the_target` 及其后两项；生成的配置在 CI 里经过真实核心的检查；`scripts/vpn-box/run.sh tcp` 使用真实 sing-box：经 Shadowsocks 节点的单条连接，走 TUN 时下行 497、上行 1593 Mbit/s，打开此选项后为 2801 和 4084 Mbit/s（测试机，4 核，不经过物理网卡）；还包括设备的限速和断流、带着已有连接的热重启，以及杀掉核心。
+
+### 4.15 把终端的分配公布给路由器上的解析器（`0.24.0`，与 dns_core `0.7.0` 配合）
+
+发往路由器自己的 DNS 查询不是转发流量，分流程序没法把它送进出口。所以插件公布哪个终端走哪个出口，由 dns_core 去问该出口的 DNS 服务器（它的 [DESIGN.md](../dns_core/DESIGN.zh-CN.md) 第 16 章）。
+
+- **记录**：资源 `steering_assignments`，key `current`，在 `resource_access` 里写明它的插件可以读：`interfaces`（Hook 在哪些接口上看终端：方案里的接口，以及接口规则里的接口）、`clients`（`match`：`mac` / `source` / `interface`，`value`，`exit`；`exit` 为空表示默认线路）、`exits`（`key`、`interface`、`dns`）。停用的规则不写；没有启用的规则指向出口时，三个列表都是空的。
+- **怎么读**：和分流程序的判断一致。先看 MAC 地址，再看最长的前缀，最后看接口；“直连”结束查找。
+- **没有生效的出口**没有 `interface` 也没有 `dns`：它的终端什么也到不了，读取方不能把它们的查询改走别的路。
+- `dns` 是插件自己经该出口查询时用的 DNS 服务器（`health_settings` 的 `resolvers`，默认 1.1.1.1、8.8.8.8 和 9.9.9.9），经 `interface` 去问。
+- **什么时候写**：每次同步分流时（方案变化，出口被应用、暂停或删除，修复），以及健康检测设置改动后，而且只在内容有变化时写：宿主随后通知 `resource.changed` 的订阅者。分流程序的 map 一写好就写它，先于 Hook 的接口和已有连接的处理；后面哪一步失败也照写。停用插件会把它清空。从没分流过终端的，没有这条记录。写入失败只记一条警告，分流本身不依赖它。写入失败或同步失败，都由 map 检查（有终端被分流时，以及在全部写好之前，每 5 秒一次）补上。无论同步是否成功，它都会核对记录是否仍是写入的内容：一轮 reconcile 失败时，哪怕是别的插件的原因，宿主也会撤回这一轮写入的全部内容，而且不通知任何人。
+- **被禁止 IPv6 的终端用 IPv6 查询**：`ipv6: "block"` 的规则以前会把终端发往路由器自己全局地址的包也丢掉，而 lan_core 在 RA 里下发的 DNS 服务器正是这种地址，这些查询因此超时。现在 map `steer_own_v6` 存着路由器在各分流接口上的全局地址（2000::/3，最多 256 个），网桥的某个端口则取网桥的地址。本来要丢的包，目的地是其中之一就放行；进出口的和本来就放行的包不查这张表。查路由不行：“是路由器自己”和“没有路由”得到同一个答案，也看不到策略规则稍后给这个包的路由。地址在每次同步时读取；插件订阅 `net.addr`，只在事件真的改变这些地址时才同步，所以路由通告给地址续期时，只多一条发给插件的消息，不会同步。clang 14 / 18 / 21 编译的 `vpn_steer.o` 都能在 5.10.0-32、5.15.0-25、5.15.0-203 和 6.12 上加载，最多 1,795 条指令。
+- 测试：`tests/steer.rs`（方案对应的记录、接口、最大的方案不超过一条记录的大小、后面的步骤失败或宿主撤回时的记录、路由器的地址及其事件）；`scripts/vpn-box/run.sh follow` 同时跑两个插件。
 
 ## 5. 风险
 
