@@ -406,6 +406,7 @@ TC 与 XDP 选择建议：
 - `xdp_generic` 默认开启：XDP 转发引擎在 veth 和 bridge 成员口上优先用 generic 模式，其他接口先试原生模式；用了 XDP 转发引擎、网卡又没有原生 XDP 时，会以 generic 模式挂载，而不是退回 TC。只想在原生 XDP 网卡上用 XDP 时设为 `false`
 - `bridge_xdp`、`kernel_tc_*` 系列开关都属于实验路径
 - 开启 `device_table` 或 `tcp_latency` 时 Egress NAT 不交给 XDP 引擎，回退到 TC（两者都只在 TC 引擎上），运行时视图的回退原因里写明
+- 透明端口转发回退到 TC 时，XDP 引擎把其后端所在接口的 Egress NAT 也留给 TC：后端直接回复访问者的地址，不认识这条连接的 XDP Egress NAT 会丢弃这个回包
 
 终端表（`device_table: true`）：TC 数据面按 LAN 终端的 MAC 地址给经路由器上网的 IPv4 Egress NAT 连接记上终端编号，每个终端上行、下行各计字节、包数和丢包数，可以分别限速（超出的包丢弃）或整体断流。LAN 接口是 Egress NAT 条目的 `parent_interface`，daemon 跟着这些接口的邻居表登记终端；计数只在接口查询时读取，策略变更和 daemon 退出时写入数据库，空闲时没有周期任务和磁盘写入。IPv6、端口转发、终端与路由器本机之间的流量和 XDP 引擎上的流量不在范围内。范围、开销和限制见 [DEVICES.md](DEVICES.zh-CN.md)。
 

@@ -1176,6 +1176,24 @@ fn root_resolve_xdp_bridge_target_through_the_fdb() {
     );
 }
 
+#[test]
+fn transparent_backends_meet_the_egress_nat_of_their_interface() {
+    let nat = Rule { id: 1, in_interface: "lan-x".into(), protocol: "tcp".into(), kernel_mode: "egress_nat".into(), ..Default::default() };
+    let forward = Rule { id: 2, out_interface: "lan-x".into(), out_ip: "192.0.2.9".into(), protocol: "tcp".into(), transparent: true, ..Default::default() };
+    assert!(TransparentBackends::of([&forward]).meet(&nat));
+    assert!(TransparentBackends::of([&forward]).meet(&Rule { protocol: "tcp+udp".into(), ..nat.clone() }));
+    for (what, nat, forward) in [
+        ("another interface", nat.clone(), Rule { out_interface: "lan-y".into(), ..forward.clone() }),
+        ("another protocol", Rule { protocol: "udp".into(), ..nat.clone() }, forward.clone()),
+        ("full NAT answers this host", nat.clone(), Rule { transparent: false, ..forward.clone() }),
+        ("IPv6 is not translated", nat.clone(), Rule { out_ip: "2001:db8::9".into(), ..forward.clone() }),
+        ("two forwards", Rule { kernel_mode: String::new(), ..nat.clone() }, forward.clone()),
+        ("two egress NATs", nat.clone(), Rule { kernel_mode: "egress_nat".into(), ..forward.clone() }),
+    ] {
+        assert!(!TransparentBackends::of([&forward]).meet(&nat), "{what}");
+    }
+}
+
 // The whole preparation on veth pairs: a full NAT forward with prepared L2
 // MACs, a wildcard transparent forward with its local MAC guard, an egress
 // NAT takeover and an IPv6 forward.
@@ -1270,6 +1288,16 @@ fn root_prepare_xdp_kernel_rules_on_veth_pairs() {
     assert_eq!(v6.value_v6.nat_addr, addr("2001:db8:55::1", IP_FAMILY_IPV6).0);
     assert_eq!(v6.value_v6.flags, XDP_RULE_FLAG_FULL_NAT | XDP_RULE_FLAG_PREPARED_L2);
     assert_eq!(v6.value_v6.dst_mac, [2, 0, 0, 0, 0x30, 6]);
+
+    // A transparent forward XDP cannot run (no neighbour) leaves the egress
+    // NAT its backend's replies meet to TC, and only that one.
+    let refused = Rule { id: 12, out_ip: "10.55.0.3".into(), transparent: true, ..forward.clone() };
+    let inside = |id: i64, protocol: &str| Rule { id, in_interface: "xpr0".into(), out_interface: "xpi0".into(), protocol: protocol.into(), ..egress.rule.clone() };
+    let out = prepare_xdp_kernel_rules(&[inside(13, "tcp"), inside(14, "udp"), forward.clone(), refused], &XdpPrepareOptions::default(), &[], false);
+    assert_eq!(out.results.keys().copied().collect::<Vec<_>>(), vec![12, 13], "{:?}", out.results);
+    assert_eq!(out.results[&13].error, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON);
+    assert_eq!(out.prepared.iter().map(|item| item.rule.id).collect::<BTreeSet<_>>(), BTreeSet::from([7, 14]));
+    assert_eq!(out.forward_if_rules[&out_index], vec![14]);
 
     let rt = new_xdp_kernel_rule_runtime(Some(&Config::default()));
     assert_eq!(rt.supports_rule(&forward), (true, String::new()));

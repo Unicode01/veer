@@ -42,7 +42,7 @@ use crate::kernel_runtime_log::KernelKeyedStateLogger;
 use crate::kernel_runtime_pressure::KernelPressureAwareRuntime;
 use crate::kernel_runtime_recovery::{KernelAttachmentHealRuntime, KernelAttachmentHealthRuntime};
 use crate::kernel_runtime_view::{snapshot_ordered_kernel_runtime_engines_with_force, KernelOrderedRuntimeViewer};
-use crate::kernel_runtime_xdp_linux::new_xdp_kernel_rule_runtime;
+use crate::kernel_runtime_xdp_linux::{new_xdp_kernel_rule_runtime, TransparentBackends, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON};
 use crate::model::{Config, KernelEngineRuntimeView, PluginCatalog, Rule};
 
 pub use pending::*;
@@ -427,7 +427,7 @@ impl OrderedKernelRuleRuntime {
         let mut assigned_log_keys: BTreeSet<String> = BTreeSet::new();
         let mut fallback_log_keys: BTreeSet<String> = BTreeSet::new();
 
-        for entry in &entries {
+        for (position, entry) in entries.iter().enumerate() {
             let fixed: Vec<Rule> = retained_by_engine.get(&entry.name).cloned().unwrap_or_default();
             if !fixed.is_empty() {
                 assigned_entries.insert(entry.name.clone());
@@ -454,10 +454,24 @@ impl OrderedKernelRuleRuntime {
                 continue;
             }
 
+            // An Egress NAT that meets the replies of a transparent forward
+            // the engines after this one keep follows the forward there;
+            // XDP finds those among its own request by itself.
+            let mut held = Vec::new();
+            if entry.name == KERNEL_ENGINE_XDP {
+                let later = entries[position + 1..].iter().filter_map(|entry| retained_by_engine.get(&entry.name));
+                let elsewhere = TransparentBackends::of(later.flatten());
+                (held, pending) = pending.into_iter().partition(|rule| elsewhere.meet(rule));
+                for rule in &held {
+                    failures_by_rule.entry(rule.id).or_default().push(format!("{}: {XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON}", entry.name));
+                }
+            }
+
             let mut request = Vec::with_capacity(fixed.len() + pending.len());
             request.extend(fixed.iter().cloned());
             request.extend(pending.iter().cloned());
             if request.is_empty() {
+                pending = held;
                 continue;
             }
 
@@ -504,6 +518,7 @@ impl OrderedKernelRuleRuntime {
                 st.engine_fallback_log.log(&entry.name, format!("kernel dataplane engine fallback: {} reconcile failed: {err:#}", entry.name));
             }
             pending = next_pending;
+            pending.extend(held);
         }
 
         st.assignment_log.retain(&assigned_log_keys);

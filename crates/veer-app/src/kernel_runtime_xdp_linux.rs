@@ -3047,28 +3047,35 @@ pub fn prepare_xdp_kernel_rules(
     let mut out = PreparedXDPKernelRules::default();
     let mut skip_logger = KernelSkipLogger::new("xdp");
     let previous_by_key = group_prepared_xdp_kernel_rules_by_match_key(previous);
+    let mut accepted: Vec<(&Rule, Vec<PreparedXDPKernelRule>)> = Vec::with_capacity(rules.len());
+    let mut refused: Vec<&Rule> = Vec::new();
     for rule in rules {
-        let mut items = match prepare_xdp_kernel_rule(rule, opts) {
-            Ok(items) => items,
+        let prepared = prepare_xdp_kernel_rule(rule, opts).map(|items| (items, true)).or_else(|err| {
+            let reused = reusable_prepared_xdp_kernel_rules(rule, &err, &previous_by_key, allow_transient_reuse);
+            reused.map(|items| (items, false)).ok_or(err)
+        });
+        // A reused entry keeps the revision it has.
+        let prepared = prepared.and_then(|(mut items, fresh)| {
+            if fresh {
+                items.iter_mut().try_for_each(assign_prepared_xdp_kernel_rule_revision)?;
+            }
+            Ok(items)
+        });
+        match prepared {
+            Ok(items) => accepted.push((rule, items)),
             Err(err) => {
-                if let Some(reused) = reusable_prepared_xdp_kernel_rules(rule, &err, &previous_by_key, allow_transient_reuse) {
-                    for item in &reused {
-                        out.forward_if_rules.entry(item.in_if_index).or_default().push(rule.id);
-                        out.reply_if_rules.entry(item.out_if_index).or_default().push(rule.id);
-                    }
-                    out.prepared.extend(reused);
-                    continue;
-                }
                 let text = format!("{err:#}");
                 skip_logger.add(rule, &text);
                 out.results.insert(rule.id, KernelRuleApplyResult::error(text));
-                continue;
+                refused.push(rule);
             }
-        };
-        if let Err(revision_err) = items.iter_mut().try_for_each(assign_prepared_xdp_kernel_rule_revision) {
-            let text = format!("{revision_err:#}");
-            skip_logger.add(rule, &text);
-            out.results.insert(rule.id, KernelRuleApplyResult::error(text));
+        }
+    }
+    let elsewhere = TransparentBackends::of(refused);
+    for (rule, items) in accepted {
+        if elsewhere.meet(rule) {
+            skip_logger.add(rule, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON);
+            out.results.insert(rule.id, KernelRuleApplyResult::error(XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON));
             continue;
         }
         for item in &items {
@@ -3141,6 +3148,34 @@ pub fn prepared_xdp_kernel_rule_groups_equal_by(
         matched[i] = true;
     }
     true
+}
+
+/// Why the XDP engine leaves an Egress NAT to TC: see
+/// [`TransparentBackends`].
+pub const XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON: &str =
+    "xdp dataplane leaves the egress nat of an interface to tc while a transparent port forward to a backend there does not run on xdp";
+
+/// The interfaces the replies of transparent forwards' backends come in on,
+/// each with the protocol, for forwards another engine runs. Such a reply
+/// carries the visitor's address, and an Egress NAT that does not know the
+/// forward's connection takes it for one of the backend's own. (XDP has no
+/// Egress NAT on bridges and their ports, so the names decide.)
+pub struct TransparentBackends(BTreeSet<(String, String)>);
+
+impl TransparentBackends {
+    pub fn of<'a>(forwards: impl IntoIterator<Item = &'a Rule>) -> TransparentBackends {
+        let forwards = forwards.into_iter().filter(|rule| rule.transparent && !is_kernel_egress_nat_rule(rule) && !rule.out_ip.contains(':'));
+        TransparentBackends(forwards.flat_map(|rule| interface_protocols(&rule.out_interface, rule)).collect())
+    }
+
+    /// Whether this Egress NAT meets such replies.
+    pub fn meet(&self, nat: &Rule) -> bool {
+        is_kernel_egress_nat_rule(nat) && interface_protocols(&nat.in_interface, nat).any(|item| self.0.contains(&item))
+    }
+}
+
+fn interface_protocols<'a>(interface: &'a str, rule: &'a Rule) -> impl Iterator<Item = (String, String)> + 'a {
+    rule.protocol.split('+').map(|protocol| (interface.trim().to_string(), protocol.trim().to_ascii_lowercase()))
 }
 
 /// Go `reusablePreparedXDPKernelRules`: the previous entries of a rule
