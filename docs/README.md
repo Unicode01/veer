@@ -539,9 +539,10 @@ The diagnostics page of the Web UI and `GET /api/kernel/runtime` show:
 - Map usage, capacity and adaptive configuration
 - The degraded / pressure / retry / self-heal states
 - The kernel memory used by the daemon's eBPF maps and programs (`GET /api/kernel/memory`, read on demand). If the kernel already has `kernel.bpf_stats_enabled` on, also the CPU share, runs per second and average time of the eBPF programs; Veer does not turn it on for you
-- "Packet Drops": which packets the kernel drops, and why, watched for 10 to 60 seconds when you start it ([KERNEL.md](KERNEL.md#packet-drops))
 - Worker state and runtime errors
 - Statistics of rules, sites, ranges and egress NAT
+
+`veer drops` on the host lists the packets the kernel drops, and why ([KERNEL.md](KERNEL.md#packet-drops)).
 
 When the main process uses an unusual amount of CPU, sample it with `perf`: `perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`, then `perf report`. For memory, see `VmRSS` and `RssAnon` in `/proc/<pid>/status` and `/proc/<pid>/smaps_rollup`. `/debug/pprof/` is only a path kept for compatibility and returns `501` after authentication (see `GET /debug/pprof/` in [API](API.md)).
 

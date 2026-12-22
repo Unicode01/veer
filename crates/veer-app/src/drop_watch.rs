@@ -1,6 +1,5 @@
-//! Which packets the kernel drops, and why: `/api/diagnostics/drops`, the
-//! panel's "Packet Drops" card and `veer drops` (docs/KERNEL.md "Packet
-//! drops").
+//! Which packets the kernel drops, and why: `/api/diagnostics/drops` and
+//! `veer drops` (docs/KERNEL.md "Packet drops").
 //!
 //! A watch runs for the seconds it was asked for (60 at most). Only then is
 //! a small eBPF program on the kernel's kfree_skb tracepoint

@@ -201,15 +201,35 @@ When `kernel.bpf_stats_enabled` is 1, the card has one more line for the eBPF CP
 
 ## Packet drops
 
-The card "Packet Drops" on the diagnostics page and `veer drops` on the host show which packets the kernel drops, and why: closed ports, firewall rules, rate limits and blocks of Veer, missing routes, neighbours that do not answer, full queues, packets larger than the MTU. A watch runs for 10, 30 or 60 seconds (any number from 1 to 60 from the command line) and ends by itself; one can run at a time. The data comes from `/api/diagnostics/drops` (section 9.5 of the [API](API.md)).
+`veer drops` on the host shows which packets the kernel drops, and why: closed ports, firewall rules, rate limits and blocks of Veer, missing routes, neighbours that do not answer, full queues, packets larger than the MTU. A watch runs for 10 seconds, or 1 to 60 with `--seconds`, and ends by itself; one can run at a time. The data comes from `/api/diagnostics/drops` (section 9.5 of the [API](API.md)).
 
 - While a watch runs, a small eBPF program is on the kernel's `kfree_skb` tracepoint, which fires once for each packet the kernel frees without delivering it; a run took about 0.6 µs on a 4-core virtual machine. Packets that get through never reach it, and outside a watch nothing is loaded.
-- Each line stands for one reason, kernel function, interface and protocol, with the number of packets and the first of them (addresses, ports, length). Packets the kernel merged on receipt (GRO) count as one. The panel explains the reasons a router meets; the rest have only the kernel's name.
+- Each line stands for one reason, kernel function, interface and protocol, with the number of packets and the first of them (addresses, ports, length). Packets the kernel merged on receipt (GRO) count as one.
 - Reasons need Linux 5.17. Earlier kernels (from 5.10) give only the kernel function, and `kfree_skb_list` there stands both for packets a full queue dropped and for the parts of large packets that arrived. Interfaces and addresses need the kernel's type information (`/sys/kernel/btf/vmlinux`), which the usual distributions have.
 - What a TC program drops, Veer's own included, has the reason `TC_INGRESS` or `TC_EGRESS`; the kernel does not know which program it was. The "Devices" page and the firewall plugin have their own counters.
 - Packets of other network namespaces (containers) are only counted. Packets that a plugin gave to the kernel module are freed by the kernel as well, but were sent on: they are counted apart and are not in the list.
 - Drops before the kernel has a packet are not seen: those of an XDP program and those of the network card itself. For the card, the watch compares its counters for packets not received in time and for errors before and after.
 - Kernel addresses stay in the daemon: it looks up the function names in `/proc/kallsyms` itself.
+
+Reasons are the kernel's names. The ones a router meets most:
+
+| Reason | Meaning |
+| --- | --- |
+| `NOT_SPECIFIED` | The kernel gives no reason; see the kernel function |
+| `NO_SOCKET` | No program on this host listens on the port |
+| `SOCKET_RCVBUFF` | The receiving program read too slowly; its buffer was full |
+| `NETFILTER_DROP` | An iptables or nftables rule |
+| `TC_INGRESS`, `TC_EGRESS` | A TC program: a rate limit, a block or a firewall rule of Veer, or another TC filter |
+| `QDISC_DROP` | The send queue was full, or a smart queue keeps the delay low |
+| `CPU_BACKLOG` | The CPU was too slow; its receive queue was full |
+| `FULL_RING` | The ring of a virtual interface (tun, veth) was full; its reader was too slow |
+| `IP_RPFILTER` | The reverse path check: the source address does not belong on this interface |
+| `IP_INNOROUTES`, `IP_OUTNOROUTES` | No route to the destination |
+| `IP_INADDRERRORS` | The destination cannot be reached from here, or forwarding is off |
+| `PKT_TOO_BIG` | Larger than the MTU of the outgoing interface, and may not be split |
+| `NEIGH_FAILED` | The next hop does not answer ARP/NDP: it is offline or the address is wrong |
+| `OTHERHOST`, `UNHANDLED_PROTO` | For another MAC address, or of a protocol nothing here handles; usually harmless |
+| `TCP_OLD_DATA`, `TCP_OLD_SEQUENCE`, `TCP_OLD_ACK` | TCP received twice or too late, usually a retransmission; harmless |
 
 ## Boundaries for kfunc development
 

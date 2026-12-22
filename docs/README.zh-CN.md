@@ -539,9 +539,10 @@ Web UI 的诊断页和 `GET /api/kernel/runtime` 可查看：
 - map 占用、容量、自适应配置
 - degraded / pressure / retry / self-heal 状态
 - daemon 的 eBPF map 与程序占用的内核内存（`GET /api/kernel/memory`，按需读取）；内核已开启 `kernel.bpf_stats_enabled` 时还有 eBPF 程序的 CPU 占比、每秒次数和平均耗时，Veer 不替用户开启它
-- “丢包诊断”：内核丢掉了哪些包、为什么丢，点开始后观察 10 到 60 秒（[KERNEL.md](KERNEL.zh-CN.md#丢包诊断)）
 - Worker 状态和 runtime error
 - 规则、站点、范围、Egress NAT 统计
+
+主机上的 `veer drops` 列出内核丢掉了哪些包、为什么丢（[KERNEL.md](KERNEL.zh-CN.md#丢包诊断)）。
 
 主进程 CPU 异常时用 `perf` 采样：`perf record -g -p "$(pgrep -o -x veer)" -- sleep 25`，再 `perf report`。内存看 `/proc/<pid>/status` 的 `VmRSS`、`RssAnon` 和 `/proc/<pid>/smaps_rollup`。`/debug/pprof/` 只是为兼容保留的路径，认证通过后返回 `501`（见 [API](API.zh-CN.md) 中的 `GET /debug/pprof/`）。
 

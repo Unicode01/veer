@@ -1373,8 +1373,7 @@ const DROPS_USAGE: &str = "Usage:
 
 Watches the packets the kernel drops for N seconds (10; 60 at most) and
 lists them by reason, kernel function, interface and protocol, with the
-first packet of each. The same as \"Packet Drops\" on the panel's
-diagnostics page. The kernel gives reasons from Linux 5.17 on.
+first packet of each. The kernel gives reasons from Linux 5.17 on.
 ";
 
 fn kind_usage(noun: &str) -> String {

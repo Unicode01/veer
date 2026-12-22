@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261222-3">
+    <link rel="stylesheet" href="style.css?v=20261222-4">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -1154,37 +1154,6 @@
                 <p id="noKernelRuntime" class="empty-hint" data-i18n="kernel.runtime.empty">No kernel engine runtime details are available right now.</p>
             </section>
 
-            <section id="dropsCard" class="rule-list">
-                <div class="section-heading-row">
-                    <div>
-                        <h2 data-i18n="drops.title">Packet Drops</h2>
-                        <p class="section-desc" data-i18n="drops.desc">See which packets the kernel drops in the next seconds, and why. It runs only once you start it and stops by itself.</p>
-                    </div>
-                    <div class="section-heading-actions">
-                        <label class="drops-seconds"><span data-i18n="drops.seconds">Duration</span><select id="dropsSeconds"><option value="10">10 s</option><option value="30">30 s</option><option value="60">60 s</option></select></label>
-                        <button type="button" id="dropsStartBtn" class="mini-btn" data-i18n="drops.start">Start</button>
-                        <button type="button" id="dropsStopBtn" class="mini-btn" data-i18n="drops.stop" hidden>Stop</button>
-                    </div>
-                </div>
-                <p id="dropsStatus" class="table-meta drops-status" role="status" hidden></p>
-                <div id="dropsTableBox" class="table-scroll" hidden>
-                    <table id="dropsTable" class="drops-table">
-                        <thead>
-                            <tr>
-                                <th data-i18n="drops.col.packets">Packets</th>
-                                <th data-i18n="drops.col.reason">Reason</th>
-                                <th data-i18n="drops.col.interface">Interface</th>
-                                <th data-i18n="drops.col.protocol">Protocol</th>
-                                <th data-i18n="drops.col.example">First Packet</th>
-                                <th data-i18n="drops.col.function">Kernel Function</th>
-                            </tr>
-                        </thead>
-                        <tbody id="dropsBody"></tbody>
-                    </table>
-                </div>
-                <ul id="dropsNotes" class="drops-notes" hidden></ul>
-            </section>
-
             <section class="rule-list">
                 <div class="section-heading-row">
                     <h2 data-i18n="stats.rules.title">Rule Traffic Stats</h2>
@@ -1382,10 +1351,10 @@
         </div>
     </div>
 
-    <script defer src="js/core.js?v=20261222-1"></script>
+    <script defer src="js/core.js?v=20261222-2"></script>
     <script defer src="js/dom.js?v=20261220-3"></script>
-    <script defer src="js/i18n.js?v=20261222-4"></script>
-    <script defer src="js/ui.js?v=20261222-1"></script>
+    <script defer src="js/i18n.js?v=20261222-5"></script>
+    <script defer src="js/ui.js?v=20261222-2"></script>
     <script defer src="js/rules.js?v=20261220-3"></script>
     <script defer src="js/sites.js?v=20261220-3"></script>
     <script defer src="js/ranges.js?v=20261220-3"></script>
@@ -1397,7 +1366,6 @@
     <script defer src="js/plugins.js?v=20261221-1"></script>
     <script defer src="js/plugin_manager.js?v=20261221-1"></script>
     <script defer src="js/stats.js?v=20261220-3"></script>
-    <script defer src="js/drops.js?v=20261222-2"></script>
     <script defer src="js/settings.js?v=20261222-3"></script>
     <script defer src="js/patchbay.js?v=20261220-3"></script>
     <script defer src="js/auth.js?v=20261221-1"></script>
