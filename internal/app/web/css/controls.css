@@ -405,6 +405,10 @@ kbd { font-size: var(--fs-xs); font-weight: 400; }
 .modal-content { border-radius: var(--r-lg); box-shadow: var(--shadow-pop); }
 .confirm-dialog h2 { font-size: var(--fs-xl); font-weight: 500; }
 .confirm-dialog button { border-radius: var(--r-md); }
+/* The "?" of the plugin pages (F.tip): a ring drawn in the middle of a 24px target. */
+.veer-tip { --tip-ring: var(--line-strong); display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; min-height: 24px; margin: -4px -2px; padding: 0; border: 0; border-radius: var(--r-pill); background: radial-gradient(circle closest-side, transparent 6px, var(--tip-ring) 6.5px, var(--tip-ring) 7.5px, transparent 8px); color: var(--ink-2); font: 500 11px/1 var(--font-ui); cursor: help; }
+.veer-tip:is(:hover, [aria-expanded='true']) { --tip-ring: var(--ink); color: var(--ink); }
+.veer-tip:focus-visible { outline-offset: -2px; }
 .command-overlay { position: fixed; inset: 0; z-index: var(--z-command); display: flex; align-items: flex-start; justify-content: center; padding: min(14vh, 100px) 16px 24px; background: var(--overlay); }
 .command-panel { width: min(560px, 100%); border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-pop); overflow: hidden; }
 #commandSearch { display: block; width: 100%; height: 56px; padding: 16px; color: var(--ink); background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; font: 400 var(--fs-base) var(--font-ui); outline-offset: -3px; }

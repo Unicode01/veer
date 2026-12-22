@@ -130,6 +130,9 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .popover-rows dd.is-warn { color: var(--warn); }
 .popover-hint { color: var(--ink-2); font-family: var(--font-ui); font-size: var(--fs-xs); line-height: 1.45; }
 .popover-muted { color: var(--ink-3); }
+/* What a "?" says: a line or two, and a box no larger than that. */
+.popover:has(> .popover-tip) { min-width: 0; max-width: min(320px, calc(100vw - 24px)); padding: 8px 12px; }
+.popover-tip { margin: 0; color: var(--ink); line-height: 1.6; text-wrap: pretty; }
 .popover-empty { margin: 12px 0 0; color: var(--ink-2); }
 
 /* State: dot + word, never colour alone (DESIGN §5.3). */

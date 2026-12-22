@@ -20,6 +20,7 @@
 .settings-subhead p { min-width: 0; margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
 .settings-line { display: flex; align-items: center; justify-content: space-between; gap: 10px 24px; min-width: 0; }
 .settings-line-action { flex: none; max-width: 100%; }
+.settings-actions { display: grid; gap: 12px; }
 .settings-text { display: grid; gap: 1px; min-width: 0; }
 .settings-text :is(h3, h4, strong, label) { margin: 0; color: var(--ink); font-size: var(--fs-md); font-weight: 500; line-height: 1.5; }
 .settings-text p, .settings-hint { max-width: 84ch; margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
@@ -52,8 +53,7 @@
 .settings-fact dd .mono { font-size: var(--fs-sm); }
 .settings-block > .settings-facts { margin-bottom: -6px; }
 .settings-block > .settings-facts:first-child { margin-top: -8px; }
-.settings-fact dd > .settings-restart { display: contents; }
-.settings-restart > .settings-aside { flex-basis: 100%; }
+.settings-restart { display: inline-flex; align-items: center; gap: 8px; }
 .settings-range { display: flex; flex-wrap: wrap; gap: 0 4px; }
 .settings-range > span { white-space: nowrap; }
 .settings-fingerprint { display: grid; max-width: calc(100% - 40px); }
@@ -223,10 +223,29 @@
     .settings-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .settings-columns > .settings-block:first-child { padding-right: 24px; }
     .settings-columns > .settings-block + .settings-block { margin-top: 0; padding: 0 0 0 24px; border-top: 0; border-left: 1px solid var(--line); }
-    :is(.settings-options, .settings-facts).is-paired, .settings-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 48px; }
-    :is(.settings-options, .settings-facts).is-paired > :nth-child(2), .settings-list li:nth-child(2) { border-top: 0; }
+    .settings-options.is-paired, .settings-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 48px; }
+    .settings-options.is-paired > :nth-child(2), .settings-list li:nth-child(2) { border-top: 0; }
     .settings-command { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); align-items: center; }
+    /* What can be done, side by side: the text, the button under it. */
+    .settings-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 40px; }
+    .settings-actions > .settings-line { flex-direction: column; align-items: flex-start; }
     .settings-candidate-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* Facts in pairs once each fits its line, a long one across both; beside a button every row is as tall as it. */
+@media (min-width: 680px) {
+    .settings-facts:has(.settings-restart) > .settings-fact { min-height: 44px; }
+    .settings-fact dd:has(> .is-line) { flex-wrap: nowrap; }
+    .settings-fact dd:has(> .is-line) > .mono { flex: none; }
+    .settings-aside.is-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (min-width: 1280px) {
+    .settings-facts.is-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; }
+    .settings-facts.is-paired > .settings-fact { grid-template-columns: minmax(0, 136px) minmax(0, 1fr); }
+    .settings-facts.is-paired:has(.settings-restart) > .settings-fact { grid-template-columns: minmax(0, 120px) minmax(0, 1fr); }
+    .settings-facts.is-paired > .settings-fact dd { column-gap: 8px; }
+    .settings-facts.is-paired > :nth-child(2) { border-top: 0; }
+    .settings-facts.is-paired > .is-long { grid-column: 1 / -1; }
+    .settings-facts.is-paired .settings-fingerprint { display: flex; }
 }
 /* Two narrow columns: hints get the whole width, below the name and the control. */
 @media (min-width: 1100px) and (max-width: 1279px) {

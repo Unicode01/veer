@@ -94,7 +94,10 @@ function configFields(values) {
     bool('kernel_tc_flow_cache', 'dataplane', true),
     bool('xdp_generic', 'dataplane', true),
     bool('device_table', 'dataplane', false),
+    bool('tcp_latency', 'dataplane', false),
     bool('kernel_ipv6_maps', 'dataplane', false),
+    bool('kernel_maps_preallocate', 'dataplane', false),
+    bool('kernel_receive_steering', 'dataplane', false),
     int('max_workers', 'dataplane', 0, 0, 1024, 'restart', true),
     int('drain_timeout_hours', 'dataplane', 24, 1, 720),
     int('kernel_rules_map_limit', 'dataplane', 0, 0, 16777216, 'restart', true),
@@ -544,6 +547,60 @@ test('the certificate is shown, copied, downloaded and renewed', async ({ page, 
   await shots(page, testInfo, 'certificate', body);
 });
 
+test('the certificate fills the width of its card, with HTTPS on and off', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'certificate');
+  const body = page.locator('#settingsCertificateBody');
+  const phone = page.viewportSize().width < 860;
+  const boxes = (selector) => body.locator(selector).evaluateAll((items) => items.map((item) => {
+    const box = item.getBoundingClientRect();
+    return { left: Math.round(box.left), right: Math.round(box.right), top: Math.round(box.top), height: Math.round(box.height) };
+  }));
+  const widths = phone ? [375, 320] : [1440, 1280, 1100, 860];
+  for (const locale of ['en-US', 'zh-CN']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      await expectNoPageOverflow(page);
+      const at = locale + ' at ' + width;
+      const [card] = await boxes(':scope');
+      const facts = await boxes('.settings-fact');
+      const actions = await boxes('.settings-actions .mini-btn');
+      expect([facts.length, actions.length], at).toEqual([8, 3]);
+      if (width >= 1280) {
+        // Six short facts in pairs, the two long ones in a line each.
+        expect(new Set(facts.slice(0, 6).map((fact) => fact.top)).size, at).toBe(3);
+        for (const fact of facts.slice(6)) expect([fact.left, fact.right], at).toEqual([facts[0].left, facts[1].right]);
+        expect(Math.max(...facts.map((fact) => fact.height)), at).toBeLessThan(44);
+      }
+      // What can be done stands side by side under them, the buttons in line.
+      expect(new Set(actions.map((action) => action.top)).size, at).toBe(width >= 1100 ? 1 : 3);
+      if (width >= 1100) expect(actions[2].left - card.left, at).toBeGreaterThan((card.right - card.left) * 0.6);
+      await shots(page, testInfo, 'certificate-on-' + locale + '-' + width, body);
+    }
+  }
+
+  server.certificate = { enabled: false };
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(body).toContainText('HTTPS 没有开启');
+  for (const locale of ['en-US', 'zh-CN']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      await expectNoPageOverflow(page);
+      // What it means beside what to do about it, about as tall.
+      const blocks = await boxes('.settings-block');
+      expect(blocks.length).toBe(2);
+      if (width >= 1100) expect([blocks[1].top, blocks[1].height], locale + ' at ' + width).toEqual([blocks[0].top, blocks[0].height]);
+      await shots(page, testInfo, 'certificate-off-' + locale + '-' + width, body);
+    }
+  }
+  // The button leads to the switch.
+  await page.locator('#settingsOpenHTTPS').click();
+  await expect(page.locator('#settingsPanel-general')).toBeVisible();
+  await expect(page.locator('#cfg-web-tls')).toBeFocused();
+  expect(browserErrors.get(page)).toEqual([]);
+});
+
 test('an uploaded certificate is checked before it is used', async ({ page }, testInfo) => {
   const server = await openSettings(page, testInfo, {}, 'certificate');
   server.checked = { ...server.checked, covers_host: false, warnings: ['p256_issuer'] };
@@ -626,7 +683,12 @@ test('a panel over plain HTTP and a bare host are explained', async ({ page }, t
   await shots(page, testInfo, 'bare');
   // A part that cannot be read does not hide the others.
   await page.route('**/api/settings/system', (route) => route.fulfill({ status: 503, json: { error: 'restarting' } }));
-  await page.evaluate(() => { window.VeerApp.state.settings.system = null; return window.VeerApp.loadSettings(); });
+  await page.evaluate(() => {
+    // The refresh every few seconds would bring it back before the button does.
+    window.clearInterval(window.VeerApp.state.pollerId);
+    window.VeerApp.state.settings.system = null;
+    return window.VeerApp.loadSettings();
+  });
   await expect(facts).toContainText('没有读取成功');
   await page.unroute('**/api/settings/system');
   await page.locator('#settingsRetry-system').click();
@@ -681,6 +743,58 @@ test('the panel opens on the last visited page or on a chosen one', async ({ pag
   expect(await page.evaluate(() => localStorage.getItem('veer_start_page'))).toBe(null);
 });
 
+
+test('what runs is told in rows of one height, a "?" says what a restart does', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'system');
+  const phone = page.viewportSize().width < 860;
+  const tip = page.locator('#settingsSystemBody .veer-tip');
+  const box = page.getByRole('tooltip');
+  // The longest texts a host is likely to have.
+  server.system = { ...server.system, kernel_release: '6.12.117+deb12-cloud-amd64', rollback: { present: true, bytes: 28.8 * 1048576, saved_at: '2026-12-22T12:38:00' }, started_at: '2026-12-22T12:38:20' };
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(page.locator('#settingsSystemBody')).toContainText('6.12.117+deb12-cloud-amd64');
+  for (const locale of ['en-US', 'zh-CN']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    for (const width of phone ? [375, 320] : [1440, 1366, 1280, 1200, 1100, 860]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expectNoPageOverflow(page);
+      const rows = await page.locator('#settingsSystemBody .settings-fact').evaluateAll((items) => items.map((item) => {
+        const rect = item.getBoundingClientRect();
+        const parts = Array.from(item.querySelector('dd').children).map((part) => { const at = part.getBoundingClientRect(); return (at.top + at.bottom) / 2; });
+        return { top: Math.round(rect.top), height: Math.round(rect.height), lines: Math.max(...parts) - Math.min(...parts) < 4 ? 1 : 2 };
+      }));
+      if (!phone) {
+        expect(rows.map((row) => [row.height, row.lines]), locale + ' at ' + width).toEqual(rows.map(() => [rows[0].height, 1]));
+        expect(new Set(rows.map((row) => row.top)).size, locale + ' at ' + width).toBe(width < 1280 ? 6 : 3);
+      }
+      await shots(page, testInfo, 'version-' + locale + '-' + width, page.locator('#settingsSystemBody'));
+    }
+  }
+  await expect(box).toBeHidden();
+  if (phone) {
+    await tip.tap();
+    await expect(box).toHaveText('热重启：转发不中断，重新读取 config.json。');
+    await tip.tap();
+  } else {
+    await tip.hover();
+    await expect(box).toHaveText('热重启：转发不中断，重新读取 config.json。');
+    await page.mouse.move(0, 0);
+    await expect(box).toBeHidden();
+    // From the keyboard, right after the button.
+    await page.locator('#settingsRestart').focus();
+    await page.keyboard.press('Tab');
+    await expect(tip).toBeFocused();
+    await expect(box).toBeVisible();
+    await page.keyboard.press('Escape');
+  }
+  await expect(box).toBeHidden();
+  // Where nothing starts Veer again, it says so instead.
+  server.config = { ...server.config, restart: { ...server.config.restart, available: false } };
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(page.locator('#settingsRestart')).toBeDisabled();
+  await expect(tip).toHaveAccessibleName(/不是由服务管理器启动的/);
+  expect(browserErrors.get(page)).toEqual([]);
+});
 
 test('config.json settings are drafted, saved and applied by a restart', async ({ page }, testInfo) => {
   const server = await openSettings(page, testInfo);

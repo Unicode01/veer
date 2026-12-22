@@ -174,6 +174,13 @@
     return item;
   }
 
+  // The "?" of the plugin pages: what it says shows on hover, focus or a tap.
+  function tip(text) {
+    const item = h('button', { className: 'veer-tip', attrs: { type: 'button', 'aria-label': text, 'aria-expanded': 'false' } }, '?');
+    app.bindFloatingDetailTooltip(item, () => h('p', 'popover-tip', text));
+    return item;
+  }
+
   function check(id, checked, label, hint, onChange, options) {
     const opts = options || {};
     const input = h('input', { attrs: { type: 'checkbox', id, 'aria-describedby': id + 'Hint' } });
@@ -211,7 +218,7 @@
   function state(tone, text) { return h('span', 'popover-state is-' + tone, text); }
 
   // Label and value rows, two to a line on a desktop when `paired`; a long
-  // value takes a line of its own on a phone.
+  // value takes the whole line there, and one of its own on a phone.
   function facts(rows, paired) {
     return h('dl', 'settings-facts' + (paired ? ' is-paired' : ''), rows.filter(Boolean).map(([label, value, long]) =>
       h('div', 'settings-fact' + (long ? ' is-long' : ''), [h('dt', {}, label), h('dd', {}, value)])));
@@ -569,18 +576,25 @@
 
   // ---- the certificate ----
 
-  function certificateFacts(certificate) {
+  // `status`: the facts of the certificate in use, with where it came from,
+  // for the width of the card.
+  function certificateFacts(certificate, status) {
     const names = (certificate.dns_names || []).concat(certificate.ip_addresses || []);
     const issuer = certificate.self_signed ? t('certificate.selfSigned') : [certificate.issuer_common_name, certificate.issuer_organization].filter(Boolean).join(' · ') || app.t('common.dash');
     const left = Math.floor((new Date(certificate.not_after).getTime() - Date.now()) / 86400000);
+    const print = [t('certificate.fingerprint'), [fingerprint(certificate.sha256), copyButton(certificate.sha256, t('copy.fingerprint'))], true];
+    const covers = [t('certificate.names'), h('span', 'popover-chips', names.map((name) => h('span', 'popover-chip mono', name))), true];
     return facts([
-      [t('certificate.fingerprint'), [fingerprint(certificate.sha256), copyButton(certificate.sha256, t('copy.fingerprint'))], true],
+      status ? [t('certificate.status'), state('ok', t('certificate.on'))] : print,
+      status ? [t('certificate.origin'), t('origin.' + status.origin, { path: status.path })] : null,
       [t('certificate.subject'), [certificate.common_name, certificate.organization].filter(Boolean).join(' · ') || app.t('common.dash')],
-      [t('certificate.names'), h('span', 'popover-chips', names.map((name) => h('span', 'popover-chip mono', name))), true],
+      status ? null : covers,
       [t('certificate.issuer'), issuer],
       [t('certificate.validity'), [h('span', 'settings-range', [h('span', {}, day(certificate.not_before) + ' –'), h('span', {}, day(certificate.not_after))]), h('span', 'settings-aside', left >= 0 ? t('certificate.daysLeft', { count: left.toLocaleString(app.state.locale) }) : t('certificate.expired'))]],
-      [t('certificate.key'), mono(certificate.key_type)]
-    ]);
+      [t('certificate.key'), mono(certificate.key_type)],
+      status ? print : null,
+      status ? covers : null
+    ], !!status);
   }
 
   function certificateNotes(certificate) {
@@ -694,29 +708,42 @@
     return dialog;
   }
 
+  // Over plain HTTP: what that means, and the two ways to turn HTTPS on.
+  function renderPlainHTTP() {
+    const field = fieldOf('web_tls');
+    const open = () => {
+      chooseSection('general');
+      app.$(controlId(field)).focus();
+    };
+    return [columns(
+      block([line(state('warn', t('plain.title')), t('plain.hint')), h('p', 'settings-hint', t('plain.after'))]),
+      block([
+        field ? line(t('plain.enable'), t('plain.enableHint'), button('settingsOpenHTTPS', t('plain.enableAction'), open)) : null,
+        h('p', 'settings-hint', t('plain.host')),
+        codeLine('"web_tls": true', t('copy.setting'))
+      ])
+    )];
+  }
+
   function renderCertificate(status) {
-    if (!status.enabled) {
-      return [block([line(t('plain.title'), t('plain.hint')), codeLine('"web_tls": true', t('copy.setting')), h('p', 'settings-hint', t('plain.after'))])];
-    }
+    if (!status.enabled) return renderPlainHTTP();
     const certificate = status.certificate;
     const uploaded = status.origin !== 'generated';
     return [
-      columns(
-        block([
-          line(state('ok', t('certificate.on')), t('origin.' + status.origin, { path: status.path })),
-          st.certificateChanged ? note('info', t('certificate.reload'), button('settingsReload', t('certificate.reloadAction'), () => window.location.reload())) : null,
-          certificate ? certificateNotes(certificate) : null,
-          certificate ? certificateFacts(certificate) : null
-        ]),
-        block([
-          line(t('download.title'), t('download.hint'),
-            button('settingsDownloadCertificate', t('certificate.download'), () => saveFile('/api/settings/certificate/download', 'veer-panel.crt'), { disabled: !certificate })),
-          line(t('replace.title'), t('replace.hint'), button('settingsUploadCertificate', t('replace.action'), openUpload, { changes: true })),
-          uploaded
-            ? line(t('selfSigned.title'), t('selfSigned.hint'), button('settingsSelfSigned', t('selfSigned.action'), () => useSelfSigned(false), { changes: true }))
-            : line(t('renew.title'), t('renew.hint'), button('settingsRenewCertificate', t('renew.action'), () => useSelfSigned(true), { changes: true }))
-        ])
-      )
+      block([
+        certificate ? null : line(state('ok', t('certificate.on')), t('origin.' + status.origin, { path: status.path })),
+        st.certificateChanged ? note('info', t('certificate.reload'), button('settingsReload', t('certificate.reloadAction'), () => window.location.reload())) : null,
+        certificate ? certificateNotes(certificate) : null,
+        certificate ? certificateFacts(certificate, status) : null
+      ]),
+      block(h('div', 'settings-actions', [
+        line(t('download.title'), t('download.hint'),
+          button('settingsDownloadCertificate', t('certificate.download'), () => saveFile('/api/settings/certificate/download', 'veer-panel.crt'), { disabled: !certificate })),
+        line(t('replace.title'), t('replace.hint'), button('settingsUploadCertificate', t('replace.action'), openUpload, { changes: true })),
+        uploaded
+          ? line(t('selfSigned.title'), t('selfSigned.hint'), button('settingsSelfSigned', t('selfSigned.action'), () => useSelfSigned(false), { changes: true }))
+          : line(t('renew.title'), t('renew.hint'), button('settingsRenewCertificate', t('renew.action'), () => useSelfSigned(true), { changes: true }))
+      ]))
     ];
   }
 
@@ -752,15 +779,16 @@
     const commit = system.revision
       ? [mono(system.revision.slice(0, 12)), copyButton(system.revision, t('copy.revision')), h('span', 'settings-aside', [system.modified ? t('version.modified') : '', system.commit_time ? day(system.commit_time) : ''].filter(Boolean).join(' · '))]
       : app.t('common.unknown');
+    const build = [system.edition || t('version.full'), system.kernel_release ? t('version.kernel', { release: system.kernel_release }) : ''].filter(Boolean).join(' · ');
     return [
       block([
         facts([
           [t('version.version'), [mono(system.version), h('span', 'settings-aside', t(system.release ? 'version.release' : 'version.development'))]],
           [t('version.commit'), commit],
-          [t('version.platform'), [mono(system.platform), h('span', 'settings-aside', [system.edition || t('version.full'), system.kernel_release ? t('version.kernel', { release: system.kernel_release }) : ''].filter(Boolean).join(' · '))]],
+          [t('version.platform'), [mono(system.platform), h('span', { className: 'settings-aside is-line', attrs: { title: build } }, build)]],
           [t('version.helper'), [helper.value, helper.hint ? h('span', 'settings-aside', helper.hint) : null]],
           [t('version.rollback'), rollback.present ? [state('ok', t('rollback.present')), h('span', 'settings-aside', app.formatBytes(rollback.bytes) + ' · ' + when(rollback.saved_at))] : state('unknown', t('rollback.absent'))],
-          [t('version.started'), [when(system.started_at), st.config ? restartControl() : null]]
+          [t('version.started'), [h('span', {}, when(system.started_at)), st.config ? restartControl() : null]]
         ], true)
       ]),
       block([
@@ -1280,13 +1308,13 @@
     }
   }
 
-  // Beside how long Veer runs: the button that restarts it, and what that does.
+  // Beside how long Veer runs: the button that restarts it, and what that
+  // does or why it cannot.
   function restartControl() {
     const info = restartInfo();
-    if (!info.available) return h('span', 'settings-restart', h('span', 'settings-aside', t('restart.unavailable')));
     return h('span', 'settings-restart', [
-      button('settingsRestart', t('restart.title'), restartVeer, { changes: true, disabled: info.requested, busy: st.busy === 'restart' }),
-      h('span', 'settings-aside', t(info.hot ? 'restart.hintHot' : 'restart.hint'))
+      button('settingsRestart', t('restart.title'), restartVeer, { changes: true, disabled: !info.available || info.requested, busy: st.busy === 'restart' }),
+      tip(t(!info.available ? 'restart.unavailable' : info.hot ? 'restart.hintHot' : 'restart.hint'))
     ]);
   }
 
