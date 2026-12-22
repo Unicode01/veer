@@ -175,8 +175,9 @@
   }
 
   // The "?" of the plugin pages: what it says shows on hover, focus or a tap.
-  function tip(text) {
-    const item = h('button', { className: 'veer-tip', attrs: { type: 'button', 'aria-label': text, 'aria-expanded': 'false' } }, '?');
+  // Its name is that text, so a control can name it (`id`) as its description.
+  function tip(text, id) {
+    const item = h('button', { className: 'veer-tip', attrs: Object.assign({ type: 'button', 'aria-label': text, 'aria-expanded': 'false' }, id ? { id } : {}) }, '?');
     app.bindFloatingDetailTooltip(item, () => h('p', 'popover-tip', text));
     return item;
   }
@@ -843,7 +844,9 @@
   // view, the rest folded away (Advanced, Experimental, plugin limits) and
   // closed until someone opens them. On a desktop the cards sit two to a row,
   // one alone (`wide`) takes the row and its settings pair up, and folded
-  // settings sit three to a row, those with long hints (`halves`) two.
+  // settings sit three to a row. Hints are written out where people decide
+  // something every day or who gets in; the dense folds (`tips`) keep them
+  // behind a "?".
   const SECTIONS = ['general', 'dataplane', 'plugins', 'certificate', 'backup', 'system'];
   const GROUPS = {
     general: [
@@ -855,15 +858,15 @@
     ],
     dataplane: [
       { id: 'engine', wide: true, keys: ['default_engine', 'kernel_tc_flow_cache', 'managed_network_auto_repair', 'device_table', 'tcp_latency', 'kernel_ipv6_maps'] },
-      { id: 'kernelMore', fold: 'advanced', grid: true, halves: ['kernel_engine_order', 'xdp_generic', 'kernel_maps_preallocate', 'kernel_receive_steering'],
+      { id: 'kernelMore', fold: 'advanced', grid: true, tips: true,
         keys: ['kernel_engine_order', 'xdp_generic', 'kernel_maps_preallocate', 'kernel_receive_steering', 'kernel_rules_map_limit', 'kernel_flows_map_limit', 'kernel_nat_ports_map_limit',
           'kernel_nat_port_min', 'kernel_nat_port_max', 'kernel_tcp_established_idle_timeout_seconds', 'max_workers', 'drain_timeout_hours'] },
-      { id: 'experimental', fold: 'experimental', grid: true, prefix: 'experimental_features.' }
+      { id: 'experimental', fold: 'experimental', grid: true, tips: true, prefix: 'experimental_features.' }
     ],
     plugins: [
       // Installing plugins and its policies stay on the host (veer plugin).
       { id: 'pluginsMain', wide: true, keys: ['plugins_enabled', 'plugins_dataplane_enabled'] },
-      { id: 'limits', fold: 'limits', grid: true, prefix: 'plugins_resource_limits.', parts: {
+      { id: 'limits', fold: 'limits', grid: true, tips: true, prefix: 'plugins_resource_limits.', parts: {
         counts: ['objects_per_plugin', 'capabilities_per_plugin', 'programs_per_plugin', 'maps_per_plugin', 'hooks_per_plugin', 'resources_per_plugin', 'actions_per_plugin', 'services_per_plugin', 'virtual_interfaces_per_plugin'],
         instructions: ['instructions_per_program', 'instructions_per_plugin'],
         memory: ['map_memory_mb', 'plugin_map_memory_mb', 'global_map_memory_mb'],
@@ -1042,8 +1045,9 @@
   }
 
   // One setting: its name, marks and hint, and the control. A switch or a
-  // number stays beside the name on a phone too.
-  function fieldRow(field, compact, half) {
+  // number stays beside the name on a phone too. The hint, under the name or
+  // in a "?" after it, describes the control either way.
+  function fieldRow(field, group) {
     const id = controlId(field);
     const hint = optional('cfg.' + field.key + '.hint');
     const error = st.fieldErrors[field.key];
@@ -1055,10 +1059,11 @@
     const name = field.type === 'subset' && field.key !== 'kernel_engine_order'
       ? h('span', { className: 'settings-label-text', attrs: { id: id + '-label' } }, label(field))
       : h('label', { attrs: { for: id, id: id + '-label' } }, label(field));
-    const row = h('div', 'settings-option' + (compact ? ' is-compact' : '') + (half ? ' is-half' : '') + (field.type === 'bool' || field.type === 'int' ? ' is-inline' : '') + (error ? ' has-error' : ''), [
+    const tipped = hint && group.tips ? tip(hint, id + '-hint') : null;
+    const row = h('div', 'settings-option' + (group.grid ? ' is-compact' : '') + (field.type === 'bool' || field.type === 'int' ? ' is-inline' : '') + (error ? ' has-error' : ''), [
       h('div', 'settings-text', [
-        h('div', 'settings-label', [name].concat(marks)),
-        hint ? h('p', { attrs: { id: id + '-hint' } }, hint) : null,
+        h('div', 'settings-label', [tipped ? h('span', 'settings-name', [name, tipped]) : name].concat(marks)),
+        hint && !tipped ? h('p', { attrs: { id: id + '-hint' } }, hint) : null,
         error ? h('p', { className: 'settings-option-error', attrs: { role: 'alert' } }, error) : null
       ]),
       h('div', 'settings-control', fieldControl(field))
@@ -1110,15 +1115,14 @@
     let body;
     if (group.parts) {
       body = h('div', 'settings-parts', Object.keys(group.parts).map((part) => {
-        const rows = groupFields(group, group.parts[part]).map((field) => fieldRow(field, true));
+        const rows = groupFields(group, group.parts[part]).map((field) => fieldRow(field, group));
         const item = h('div', 'settings-part', [h('h4', {}, t('limits.' + part)), h('div', 'settings-grid', rows)]);
         item.patchKey = part;
         return item;
       }));
     } else {
-      const halves = group.halves || [];
-      const layout = group.grid ? 'settings-grid' + (halves.length ? ' has-halves' : '') + (fields.some((field) => field.auto) ? ' has-auto' : '') : 'settings-options' + (group.wide ? ' is-paired' : '');
-      body = h('div', layout, fields.map((field) => fieldRow(field, !!group.grid, halves.includes(field.key))));
+      const layout = group.grid ? 'settings-grid' + (fields.some((field) => field.auto) ? ' has-auto' : '') : 'settings-options' + (group.wide ? ' is-paired' : '');
+      body = h('div', layout, fields.map((field) => fieldRow(field, group)));
     }
     return group.fold ? foldCard(group, fields, body) : groupCard(group, body, true);
   }

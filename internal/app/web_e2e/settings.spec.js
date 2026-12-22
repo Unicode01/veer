@@ -393,6 +393,81 @@ test('cards and folded settings leave no empty columns', async ({ page }, testIn
   expect(browserErrors.get(page)).toEqual([]);
 });
 
+test('hints are written out on everyday settings and behind a "?" in the dense folds', async ({ page }, testInfo) => {
+  test.slow();
+  await openSettings(page, testInfo);
+  const phone = page.viewportSize().width < 860;
+  const box = page.locator('#kernelRuntimeFloatingTooltip');
+  // Who gets in is told in full, folded or not.
+  await page.locator('#settingsFold-accessMore summary').click();
+  await expect(page.locator('#settingsPanel-general .veer-tip')).toHaveCount(0);
+  await expect(page.locator('#settingsFold-accessMore .settings-option p')).toHaveCount(3);
+  await expect(page.locator('#cfg-web-root-login')).toHaveAccessibleDescription(/管理员组/);
+  await expect(page.locator('#cfg-web-bind-hint')).toBeVisible();
+
+  await showSection(page, 'dataplane');
+  const engine = page.locator('.settings-card[aria-labelledby="settingsGroup-engine"]');
+  await expect(engine.locator('.settings-option p')).toHaveCount(6);
+  await expect(engine.locator('.veer-tip')).toHaveCount(0);
+  const folds = [['kernelMore', 4, { 1440: 3, 1280: 2, 1200: 2, 1100: 2 }], ['experimental', 9, { 1440: 3, 1280: 3, 1200: 3, 1100: 2, 860: 2 }]];
+  for (const [id, count] of folds) {
+    const fold = page.locator('#settingsFold-' + id);
+    await fold.locator('summary').click();
+    await expect(fold.locator('.settings-option p')).toHaveCount(0);
+    await expect(fold.locator('.veer-tip')).toHaveCount(count);
+  }
+
+  // The "?" says it on hover, focus or a tap, changes nothing, and describes
+  // the control to a screen reader.
+  const control = page.locator('#cfg-kernel-receive-steering');
+  const tip = page.locator('#cfg-kernel-receive-steering-hint');
+  await expect(control).toHaveAccessibleDescription(/一个接收队列/);
+  const before = await control.isChecked();
+  if (phone) await tip.tap();
+  else await tip.hover();
+  await expect(box).toContainText('一个接收队列');
+  if (!phone) {
+    await page.mouse.move(2, 2);
+    await expect(box).toBeHidden();
+    await tip.focus();
+    await expect(box).toBeVisible();
+    await tip.click();
+  }
+  await page.keyboard.press('Escape');
+  await expect(box).toBeHidden();
+  expect(await control.isChecked()).toBe(before);
+  await expect(page.locator('#settingsSaveBar')).toBeHidden();
+
+  // As many to a row as fit (the boxes that show "Auto" are wider); three
+  // side by side are of one height, and a "?" never leaves the line of its
+  // name.
+  for (const locale of ['zh-CN', 'en-US']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    for (const width of phone ? [375, 320] : [1440, 1280, 1200, 1100, 860]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expectNoPageOverflow(page);
+      const at = locale + ' at ' + width;
+      for (const [id, , columns] of folds) {
+        const rows = await page.locator('#settingsFold-' + id + ' .settings-option').evaluateAll((items) => items.map((item) => {
+          const [row, name, tip, control] = [item, item.querySelector('label'), item.querySelector('.veer-tip'), item.querySelector('.settings-control')].map((el) => el && el.getBoundingClientRect());
+          return {
+            top: Math.round(row.top),
+            height: Math.round(row.height),
+            cut: item.scrollWidth > item.clientWidth + 1 || name.right > control.left && name.bottom > control.top + 1 && name.top < control.bottom - 1,
+            stray: !!tip && (tip.left < name.right || (tip.top + tip.bottom) / 2 < name.top || (tip.top + tip.bottom) / 2 > name.bottom || tip.right > control.left && tip.bottom > control.top + 5)
+          };
+        }));
+        expect(rows.filter((row) => row.cut || row.stray), id + ' ' + at).toEqual([]);
+        const perRow = rows.filter((row) => row.top === rows[0].top).length;
+        expect(perRow, id + ' ' + at).toBe(columns[width] || 1);
+        if (perRow === 3) expect(Math.max(...rows.map((row) => row.height)) - Math.min(...rows.map((row) => row.height)), id + ' ' + at).toBeLessThanOrEqual(1);
+      }
+      await shots(page, testInfo, 'hints-' + locale + '-' + width, page.locator('#settingsPanel-dataplane'));
+    }
+  }
+  expect(browserErrors.get(page)).toEqual([]);
+});
+
 test('a backup is exported with and without its keys', async ({ page }, testInfo) => {
   const server = await openSettings(page, testInfo, {}, 'backup');
   let download = page.waitForEvent('download');
