@@ -1396,6 +1396,15 @@ fn root_policy_egress_target_gives_tcp_to_a_local_listener() {
     assert_eq!(listener_side(&rt, 2).2, 0);
     first.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("after the table lost the connection: {err}"));
     assert_eq!(listener_side(&rt, 2).2, 1, "the connection came back into the table");
+    // Somebody else takes the routing away: the next pass puts it back.
+    for args in [["ip", "rule", "del", "priority", "5203"], ["ip", "rule", "del", "priority", "5202"]] {
+        must_run_dataplane_perf_cmd(&args);
+    }
+    must_run_dataplane_perf_cmd(&["ip", "route", "flush", "table", &crate::kernel_local_listener_linux::LOCAL_LISTENER_TABLE.to_string()]);
+    assert_eq!(listener_rules().len(), 0);
+    apply(targets.clone(), "the routing again");
+    assert_eq!(listener_rules().len(), 2);
+    first.echo(Duration::from_secs(5)).unwrap_or_else(|err| panic!("after the routing came back: {err}"));
     // As a new collection has it: loaded again, the connection goes on.
     rt.0.state.lock().local_listeners = LocalListeners::default();
     apply(targets.clone(), "loaded again");
@@ -1432,8 +1441,15 @@ fn root_policy_egress_target_gives_tcp_to_a_local_listener() {
     conn.echo(Duration::from_secs(3)).unwrap();
     drop(conn);
 
-    // No target has a listener any more.
-    apply(vec![target(2, &wan2.host_if), target(3, &t.uplink_host_if)], "no listener");
+    // No target has a listener any more, seen by the process that had it and
+    // by the next one.
+    let without = vec![target(2, &wan2.host_if), target(3, &t.uplink_host_if)];
+    apply(without.clone(), "no listener");
+    assert_eq!((listener_rules().len(), reply_filters(&t.bridge_if)), (0, 0), "left behind: {:?}", listener_rules());
+    apply(targets.clone(), "a listener again");
+    assert_eq!((listener_rules().len(), reply_filters(&t.bridge_if)), (2, 1));
+    rt.0.state.lock().local_listeners = LocalListeners::default();
+    apply(without, "no listener after a restart");
     assert_eq!((listener_rules().len(), reply_filters(&t.bridge_if)), (0, 0), "left behind: {:?}", listener_rules());
     assert!(status_of(&rt, 2).unwrap().tcp_listener.is_none());
     let conn = Conn::open(t, &backends[3], ports[3]);
@@ -1443,4 +1459,164 @@ fn root_policy_egress_target_gives_tcp_to_a_local_listener() {
         set_sysctl(&format!("conf/{interface}/rp_filter"), "0");
     }
     set_sysctl("conf/all/src_valid_mark", "0");
+}
+
+/// Hooks that only go on, with the steering hook as many as an interface
+/// may have (14): 7 before the core, 2 after the lookup, 4 after the
+/// rewrite, which count the packets they see by their action.
+const FULL_CHAIN_SOURCE: &str = r#"#include "../include/veer_plugin_helpers.h"
+
+VEER_DECLARE_PROG_CHAIN_V4();
+VEER_DECLARE_PLUGIN_CONTEXTS();
+
+struct bpf_map_def SEC("maps") full_chain_actions = {
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(__u64),
+	.max_entries = 8,
+};
+
+SEC("tc/veer/pre_forward")
+int tc_pre(struct __sk_buff *skb)
+{
+	veer_continue_pre_forward(skb);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("tc/veer/post_lookup")
+int tc_looked_up(struct __sk_buff *skb)
+{
+	veer_continue_post_lookup(skb);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("tc/veer/post_apply")
+int tc_applied(struct __sk_buff *skb)
+{
+	struct tc_plugin_ctx_v4 *ctx = veer_lookup_plugin_ctx_v4_for_skb(skb);
+	__u32 key = ctx ? (__u32)ctx->final_action & 7 : 7;
+	__u64 *count = veer_bpf_map_lookup_elem(&full_chain_actions, &key);
+
+	if (count)
+		(*count)++;
+	veer_continue_post_apply(skb);
+	return TC_ACT_UNSPEC;
+}
+
+char __license[] SEC("license") = "GPL";
+"#;
+
+fn write_full_chain_plugin(plugins_root: &Path, forward_if: &str) -> bool {
+    let dir = plugins_root.join("full_chain");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = r#"{
+  "api_version": "v1",
+  "id": "full_chain",
+  "name": "Full Chain",
+  "version": "0.1.0",
+  "kind": "pipeline",
+  "stability": "lab",
+  "control": {
+    "main": "control.js",
+    "permissions": ["ebpf.load", "hook.attach", "plugin.register"]
+  }
+}"#;
+    std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+    let mut control = String::from(
+        r#"plugin.capabilities(['tc']);
+ebpf.loadObject({
+  id: 'chain',
+  path: 'full_chain.o',
+  programs: [
+    {id: 'tc_pre', section: 'tc/veer/pre_forward', type: 'tc'},
+    {id: 'tc_looked_up', section: 'tc/veer/post_lookup', type: 'tc'},
+    {id: 'tc_applied', section: 'tc/veer/post_apply', type: 'tc'}
+  ]
+});
+"#,
+    );
+    let mut attach = |id: String, at: &str, priority: i32, program: &str| {
+        control.push_str(&format!(
+            "hooks.attach({{id: '{id}', engine: 'tc', attach: 'ingress', {at}, priority: {priority}, program: 'chain:{program}', mode: 'observe', interfaces: [{forward_if:?}]}});\n"
+        ));
+    };
+    (0..7).for_each(|i| attach(format!("pre-{i}"), "stage: 'pre_forward'", 30 + i, "tc_pre"));
+    (0..2).for_each(|i| attach(format!("found-{i}"), "stage: 'post_lookup'", 30 + i, "tc_looked_up"));
+    (0..4).for_each(|i| attach(format!("applied-{i}"), "stage: 'post_apply'", 30 + i, "tc_applied"));
+    std::fs::write(dir.join("control.js"), control).unwrap();
+    std::fs::write(dir.join("full_chain.bpf.c"), FULL_CHAIN_SOURCE).unwrap();
+    compile_bpf_object_from_source(&dir.join("full_chain.bpf.c"), &dir.join("full_chain.o"))
+}
+
+// With as many hooks as an interface may have, a packet that a listener
+// passes on to its target's interface, and one of a connection that stays
+// with its listener, still reach the last hook and get their action: a run
+// of BPF programs has 33 tail calls, and past them the packet goes up the
+// stack half handled: a connection then opens with its second SYN, a
+// second later.
+#[test]
+#[ignore = "root: needs clang, the egress NAT topology and the wrapper's namespaces"]
+fn root_policy_local_listener_fits_a_full_chain_of_hooks() {
+    if !require_commands(&["ip", "tc"]) {
+        return;
+    }
+    let topology = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&topology);
+    let wan2 = SecondUplink::add(&topology);
+    let t = &topology;
+    let plugins_root = TempDir::new();
+    if !write_steer_plugin(&plugins_root.0, &t.child_host_if, false) || !write_full_chain_plugin(&plugins_root.0, &t.child_host_if) {
+        return;
+    }
+    let cfg = pipeline_cfg(&plugins_root.0);
+    let catalog = crate::plugin_runtime::load_plugin_catalog(Some(&cfg));
+    for plugin in &catalog.plugins {
+        assert!(plugin.error.is_empty(), "{}", plugin.error);
+    }
+    let rt = Tc::new(&cfg);
+    let rule = egress_nat_rule(t);
+    reconcile(&rt, &rule, vec![listener_target(2, &wan2.host_if), target(3, &t.uplink_host_if)], "a full chain");
+    let state = rt.state_for("full_chain").unwrap_or_default();
+    assert!(state.attachments.len() == 13 && state.error.is_empty(), "the chain's hooks: {state:?}");
+    // Packets at the hooks after the rewrite by action (redirected, left to
+    // the stack): each one passes all four.
+    let seen = || {
+        let loaded = rt.loaded();
+        let counts = crate::plugin_ebpf_maps_linux::find_plugin_loaded_map(&loaded, "full_chain", "chain", "full_chain_actions").unwrap();
+        [7u32, 0].map(|action| {
+            let hooks = counts.lookup_per_cpu::<u32, u64>(&action).unwrap().iter().sum::<u64>();
+            assert_eq!(hooks % 4, 0, "{hooks} hooks after the rewrite saw a packet with action {action}");
+            hooks / 4
+        })
+    };
+    let ports = [STEER_PORT_BASE, STEER_PORT_BASE + 1];
+    let backends = ports.map(|port| backend_listen(t, port));
+    ports.iter().for_each(|&port| steer(&rt, port, 2, 0, 0, 0));
+
+    let open = |listener: &TcpListener, port: u16| {
+        let started = Instant::now();
+        let conn = Conn::open(t, listener, port);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(900), "port {port}: the first SYN was lost, connected after {took:?}");
+        conn
+    };
+
+    // Nobody listens: from the listener's program to the one that opens
+    // NAT connections.
+    let mut conn = open(&backends[0], ports[0]);
+    assert_eq!(conn.seen.ip().to_string(), WAN2_HOST_ADDR);
+    conn.echo(Duration::from_secs(3)).unwrap();
+    let [redirected, _] = seen();
+    assert!(redirected >= 3, "{redirected} packets left by the target's interface");
+    // The listener takes one.
+    let proxy = transparent_listener();
+    let mut conn = open(&proxy, ports[1]);
+    conn.echo(Duration::from_secs(3)).unwrap();
+    // Its client's choice changes: from the program that opens NAT
+    // connections to the listener's.
+    steer(&rt, ports[1], 3, 0, 0, 0);
+    let [_, before] = seen();
+    conn.echo(Duration::from_secs(3)).unwrap_or_else(|err| panic!("after the choice changed: {err}"));
+    let [_, after] = seen();
+    assert!(after > before, "{before} packets for this host, then {after}");
 }

@@ -999,7 +999,7 @@ int tc_encap(struct __sk_buff *skb)
 - 端口上没有监听者，或者客户端复用了上一条连接尚未完全结束的端口时，这条连接照旧从 `out_interface` 离开。内核不支持时（需要 Linux 5.7）所有连接都是如此。
 - 连接在结束之前一直留在它的监听者上，客户端的包之后选了别的出口也不变。`VEER_POLICY_F_REBIND` 对它不起作用；`dataplane.flows.evict` 会结束它，客户端收到复位。
 - 它不建立 flow。目标的统计计入它的字节数和连接数，终端表照常对它所属的终端计数、限速和断流。记账分组只计客户端发来的包，不计回包。
-- core 给它的包打防火墙标记 `0x76670000`，两条 IPv4 策略路由规则（优先级 5202 和 5203）和路由表 `0x76670000` 把它们交给本机协议栈。宿主在第一个带监听端口的目标出现时添加这些规则，最后一个消失时删除。这些包会经过本机防火墙的 `INPUT` 链：只放行已知端口的防火墙要放行带这个标记的包（`iptables -I INPUT -m mark --mark 0x76670000/0xffff0000 -j ACCEPT`）。
+- core 给它的包打防火墙标记 `0x76670000`，两条 IPv4 策略路由规则（优先级 5202 和 5203）和路由表 `0x76670000` 把它们交给本机协议栈。宿主在第一个带监听端口的目标出现时添加这些规则，最后一个消失时删除；被别的程序删掉时，下一次规则同步会补回。这些包会经过本机防火墙的 `INPUT` 链：只放行已知端口的防火墙要放行带这个标记的包（`iptables -I INPUT -m mark --mark 0x76670000/0xffff0000 -j ACCEPT`）。
 - 状态：这类目标在 `GET /api/egress-targets` 和 `dataplane.egressTargets.list()` 中多一个 `tcp_listener` 对象：`{"port", "status", "active_connections", "error"}`。`status` 为 `running`、`down`（原因在 `error`；此时 TCP 从 `out_interface` 离开）或 `pending`。它表示内核会移交连接，不表示有人在监听。
 - 特性：`dataplane.egress_targets.tcp_listener.v1`（Linux，SDK contract 45）。
 

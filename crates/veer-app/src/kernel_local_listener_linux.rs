@@ -142,8 +142,9 @@ pub struct LocalListeners {
     error: String,
     /// Nothing of an earlier process is left in the kernel.
     clean: bool,
-    /// The routing rules and the table stand.
-    routed: bool,
+    /// The routing of a listener was found when it was taken away, by an
+    /// earlier process unless this one loaded the programs.
+    found: bool,
     /// The filters of an earlier process on interfaces without a listener's
     /// clients are gone.
     swept: bool,
@@ -221,6 +222,7 @@ fn errno_is(err: &anyhow::Error, code: rustix::io::Errno) -> bool {
 }
 
 /// Puts the table and the rules there, whatever of them already stands.
+/// Writing the route again as it is costs no event.
 fn add_local_listener_routes() -> Result<()> {
     netlink::route_replace(&local_default_route()?).map_err(|err| err.context(format!("write table {LOCAL_LISTENER_TABLE}")))?;
     let present = nlretry::rule_list(AF_INET).map_err(|err| err.context("list IPv4 rules"))?;
@@ -238,16 +240,15 @@ fn add_local_listener_routes() -> Result<()> {
     Ok(())
 }
 
-/// Removes the rules and the table. Returns whether a rule stood, which
-/// says that listeners were in use.
-fn remove_local_listener_routes() -> Result<bool> {
-    let mut found = false;
+/// Removes the rules and the table. Sets `found` when a rule stood, which
+/// says that listeners were in use, also when it fails later.
+fn remove_local_listener_routes(found: &mut bool) -> Result<()> {
     let rules = nlretry::rule_list(AF_INET).map_err(|err| err.context("list IPv4 rules"))?;
     // The one that delivers first, for the same reason as above.
     let mut ours: Vec<&Rule> = rules.iter().filter(|rule| is_local_listener_rule(rule)).collect();
     ours.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
     for rule in ours {
-        found = true;
+        *found = true;
         match netlink::rule_del(rule) {
             Err(err) if !errno_is(&err, rustix::io::Errno::NOENT) => return Err(err.context(format!("delete IPv4 rule priority {}", rule.priority))),
             _ => {}
@@ -263,7 +264,7 @@ fn remove_local_listener_routes() -> Result<bool> {
             _ => {}
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Whether listeners take the TCP of a prepared target.
@@ -316,10 +317,8 @@ impl LocalListeners {
 
     fn apply(&mut self, core: &Collection, settings: KernelLoadSettings, prepared: &[PreparedKernelRule]) -> Result<()> {
         self.clean = false;
-        if !self.routed {
-            add_local_listener_routes()?;
-            self.routed = true;
-        }
+        // Each time: nothing says when somebody else took a rule away.
+        add_local_listener_routes()?;
         let chain_id = coll_map(core, KERNEL_TC_EGRESS_NAT_NEW_CHAIN_MAP_NAME).and_then(|chain| chain.id().ok());
         if self.loaded.as_ref().is_none_or(|loaded| Some(loaded.chain_id) != chain_id) {
             // The filters of the last load stay until this one's replace
@@ -386,27 +385,22 @@ impl LocalListeners {
         if let Some(chain) = core.and_then(|core| coll_map(core, KERNEL_TC_EGRESS_NAT_NEW_CHAIN_MAP_NAME)) {
             let _ = chain.delete(&TC_LOCAL_LISTENER_CHAIN_INDEX);
         }
+        // Its filters first, whatever becomes of the routing: nothing else
+        // knows them.
         let loaded = self.loaded.take();
+        for filter in loaded.iter().flat_map(|loaded| loaded.replies.values()) {
+            let _ = tcnl::filter_del(filter);
+        }
         self.error.clear();
-        self.routed = false;
-        let found = match remove_local_listener_routes() {
-            Ok(found) => found,
-            Err(err) => {
-                log::printf!("kernel dataplane: remove the listener routing failed: {err:#}");
-                return;
+        if let Err(err) = remove_local_listener_routes(&mut self.found) {
+            log::printf!("kernel dataplane: remove the listener routing failed: {err:#}");
+            return;
+        }
+        // An earlier process's, on interfaces only the kernel knows.
+        if std::mem::take(&mut self.found) && !(loaded.is_some() && self.swept) {
+            for link in nlretry::link_list().unwrap_or_default() {
+                remove_leftover_reply_filter(link.attrs().index);
             }
-        };
-        match loaded {
-            Some(loaded) => loaded.replies.values().for_each(|filter| {
-                let _ = tcnl::filter_del(filter);
-            }),
-            // An earlier process's, on interfaces only the kernel knows.
-            None if found => {
-                for link in nlretry::link_list().unwrap_or_default() {
-                    remove_leftover_reply_filter(link.attrs().index);
-                }
-            }
-            None => {}
         }
         self.clean = true;
     }

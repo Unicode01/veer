@@ -928,8 +928,10 @@ impl KernelPolicyRuntime for LinuxKernelRuleRuntime {
     }
 
     fn egress_target_statuses(&self) -> Vec<EgressTargetStatus> {
+        // The table is read without the lock.
+        let connections = self.state.lock().local_listeners.connections();
+        let connections = connections.count_by_rule_id();
         let st = self.state.lock();
-        let connections = st.local_listeners.connections().count_by_rule_id();
         let prepared: BTreeMap<u32, &PreparedEgressTarget> = st.egress_target_prepared.iter().map(|item| (item.target.egress_id, item)).collect();
         st.egress_targets
             .iter()

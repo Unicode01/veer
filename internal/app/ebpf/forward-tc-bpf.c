@@ -7541,6 +7541,36 @@ static __always_inline int finish_forward_pipeline_v4(struct __sk_buff *skb, int
 	return action;
 }
 
+/*
+ * finish_forward_pipeline_v4 for the programs of tc_egress_nat_new_chain_v4,
+ * where one can hand a packet on to the other: a tail call more than the
+ * depth of an interface's hooks leaves room for. They start the first hook
+ * themselves instead of by the continuation, which saves one again.
+ */
+static __always_inline int finish_forward_new_v4(struct __sk_buff *skb, int action)
+{
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct tc_plugin_ctx_v4 *plugin_ctx;
+	__u32 position;
+
+	if (!dispatch || dispatch->plugin_pipeline_active == 0 || dispatch->plugin_apply_mask == 0)
+		return action;
+	dispatch->plugin_final_action = action;
+	plugin_ctx = lookup_tc_plugin_ctx_v4();
+	if (plugin_ctx)
+		plugin_ctx->final_action = action;
+	position = tc_plugin_lowest_set_bit(dispatch->plugin_apply_mask);
+	if (position < FORWARD_TC_PLUGIN_STAGE_CAPACITY) {
+		dispatch->plugin_chain_index = position + 1;
+		tc_plugin_metric_attempt(skb, FORWARD_TC_PLUGIN_METRIC_POST_APPLY_BASE, position, 0);
+		bpf_tail_call(skb, &tc_plugin_hooks_v4, tc_plugin_hook_slot(dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_POST_APPLY, position));
+	}
+	/* Nothing in its slot: the continuation skips it. */
+	dispatch->plugin_chain_index = 0;
+	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_POST_APPLY_CONTINUE);
+	return action;
+}
+
 static __always_inline int finish_reply_pipeline_v4(struct __sk_buff *skb, int action)
 {
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
@@ -9529,7 +9559,7 @@ int forward_ingress_v4_egress_nat(struct __sk_buff *skb)
 SEC("classifier/forward_ingress_v4_egress_nat_new")
 int forward_ingress_v4_egress_nat_new(struct __sk_buff *skb)
 {
-	return finish_forward_pipeline_v4(skb, handle_forward_ingress_v4_egress_nat_new(skb));
+	return finish_forward_new_v4(skb, handle_forward_ingress_v4_egress_nat_new(skb));
 }
 
 SEC("classifier/forward_ingress_v6")
@@ -10413,7 +10443,7 @@ leave:
 SEC("classifier/forward_local_listener_v4")
 int forward_local_listener_v4(struct __sk_buff *skb)
 {
-	return finish_forward_pipeline_v4(skb, handle_local_listener_v4(skb));
+	return finish_forward_new_v4(skb, handle_local_listener_v4(skb));
 }
 
 /*
