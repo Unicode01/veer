@@ -3001,7 +3001,7 @@
       'drops.reason.IP_INNOROUTES': 'No route to the destination',
       'drops.reason.IP_OUTNOROUTES': 'No route to the destination on sending',
       'drops.reason.IP_INADDRERRORS': 'The destination cannot be reached from here, or forwarding is off',
-      'drops.reason.IP_LOCAL_SOURCE': 'The source address is one of this host',
+      'drops.reason.IP_LOCAL_SOURCE': 'The source address belongs to this host',
       'drops.reason.IP_INVALID_SOURCE': 'The source address is invalid',
       'drops.reason.IP_LOCALNET': 'A loopback address on a network card',
       'drops.reason.IP_INVALID_DEST': 'The destination address is invalid',

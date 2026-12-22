@@ -163,3 +163,16 @@ test('a running watch is not read while another page is open', async () => {
   await h.app.loadDrops();
   assert.equal(h.timers.length, 0);
 });
+
+test('a watch is read again after a failure, not after the login ended', async () => {
+  let failure = null;
+  const h = loadDrops({ GET: () => failure || view('running') });
+  await h.app.loadDrops();
+  assert.equal(h.timers.length, 1);
+  failure = new Error('timeout');
+  await h.timers[0].run();
+  assert.equal(h.timers.length, 2);
+  failure = new Error('unauthorized');
+  await h.timers[1].run();
+  assert.equal(h.timers.length, 2);
+});

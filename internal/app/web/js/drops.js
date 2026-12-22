@@ -147,7 +147,9 @@
     try {
       show(await app.apiCall('GET', '/api/diagnostics/drops'));
     } catch (e) {
-      if (e.message !== 'unauthorized') console.error('load packet drops:', e);
+      // The next look comes with the page, after the login.
+      if (e.message === 'unauthorized') return;
+      console.error('load packet drops:', e);
       schedule();
     }
   };
