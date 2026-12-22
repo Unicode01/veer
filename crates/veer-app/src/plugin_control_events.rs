@@ -243,23 +243,37 @@ impl PluginControlEventSubscriptionRuntime {
         if event.delivery_id.is_empty() || self.is_stopped() {
             return false;
         }
-        {
-            let mut in_flight = self.durable_in_flight.lock();
-            if !in_flight.insert(event.delivery_id.clone()) {
-                return false;
-            }
-        }
-        let delivery_id = event.delivery_id.clone();
-        if self.is_stopped() {
-            self.unmark_durable_in_flight(&delivery_id);
+        if !self.durable_in_flight.lock().insert(event.delivery_id.clone()) {
             return false;
         }
-        if self.try_send(event) {
+        self.enqueue_claimed_durable_event(event)
+    }
+
+    /// Queues a delivery its caller has claimed (it is in flight). Gives
+    /// the claim up when it cannot: the recovery scan then finds the
+    /// delivery in the store.
+    fn enqueue_claimed_durable_event(&self, event: PluginControlBusEvent) -> bool {
+        let delivery_id = event.delivery_id.clone();
+        if !self.is_stopped() && self.try_send(event) {
             self.enqueued.fetch_add(1, Ordering::SeqCst);
             return true;
         }
         self.unmark_durable_in_flight(&delivery_id);
         false
+    }
+
+    /// Claims a new delivery and counts it as pending, before it is
+    /// stored: once it is, the recovery scan sees it, and would queue it,
+    /// and even finish it, ahead of its own publication.
+    fn claim_new_durable_event(&self, delivery_id: &str) {
+        self.durable_in_flight.lock().insert(delivery_id.to_string());
+        self.durable_pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Takes `claim_new_durable_event` back: the delivery was not stored.
+    fn release_new_durable_event(&self, delivery_id: &str) {
+        self.durable_pending.fetch_sub(1, Ordering::SeqCst);
+        self.unmark_durable_in_flight(delivery_id);
     }
 
     /// Go `unmarkDurableInFlight`.
@@ -1471,9 +1485,13 @@ impl PluginControlManager {
             return result;
         }
         let items: Vec<store::PluginEventDelivery> = durable.iter().map(|target| target.item.clone()).collect();
+        for target in &durable {
+            target.sub.claim_new_durable_event(&target.item.delivery_id);
+        }
         if let Err(err) = store::create_plugin_event_deliveries(self.db.as_ref(), &items, PLUGIN_EVENT_DURABLE_PER_PLUGIN_MAX, PLUGIN_EVENT_DURABLE_GLOBAL_MAX) {
             let err = anyhow!("persist durable event: {err:#}");
             for target in &durable {
+                target.sub.release_new_durable_event(&target.item.delivery_id);
                 target.sub.note_rejection(&event.published_at, Some(&err));
             }
             result.rejected += durable.len() as i64;
@@ -1481,8 +1499,7 @@ impl PluginControlManager {
         }
         result.persisted = durable.len() as i64;
         for target in durable {
-            target.sub.durable_pending.fetch_add(1, Ordering::SeqCst);
-            if target.sub.enqueue_durable_event(target.event) {
+            if target.sub.enqueue_claimed_durable_event(target.event) {
                 result.enqueued += 1;
             } else {
                 result.deferred += 1;
@@ -1618,6 +1635,10 @@ pub fn reconcile_plugin_event_subscriptions(rt: &PluginControlManager, plugins: 
         }
         for (key, (plugin_id, spec)) in desired {
             let sub = PluginControlEventSubscriptionRuntime::new(&plugin_id, spec);
+            // Counted before anything can be published to it, which takes
+            // this lock too: a delivery stored meanwhile would count twice
+            // or not at all.
+            rt.initialize_durable_plugin_event_subscription(&sub);
             subscriptions.insert(key, sub.clone());
             started.push(sub);
         }
@@ -1626,9 +1647,6 @@ pub fn reconcile_plugin_event_subscriptions(rt: &PluginControlManager, plugins: 
         sub.stop_runtime();
     }
     for sub in started {
-        if sub.spec.delivery == PLUGIN_EVENT_DELIVERY_DURABLE {
-            rt.initialize_durable_plugin_event_subscription(&sub);
-        }
         // Changes made before the subscription existed (during start-up,
         // reconcile or an upgrade) were never published to it.
         rt.queue_plugin_net_resync(&sub, "subscription_started");
