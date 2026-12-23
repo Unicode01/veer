@@ -999,6 +999,12 @@ impl<'a> Ctx<'a> {
                         self.timer_clear("lcp_echo")?;
                         self.timer_clear(DHCPV6_LEASE_TIMER)?;
                         self.clear_tunnel_config()?;
+                        // Nothing dials this session again on its own, and
+                        // nobody takes it for one that is up.
+                        if let Some(last) = self.res_data("sessions", "last")? {
+                            let down = merge(&last, &json!({"phase": result["phase"], "lcp_ready": false, "tunnel_installed": false, "updated_at": iso_now()}));
+                            self.res_set("sessions", "last", &down)?;
+                        }
                         self.mark_wan_link_down(&profile, payload, &s(&result, "phase"))?;
                     } else {
                         self.arm_keepalive_marked(&profile, payload, failures, started, &mark)?;

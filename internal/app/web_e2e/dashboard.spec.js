@@ -2732,7 +2732,7 @@ test('disabling a plugin asks first and names the plugins that stop with it', as
   await openDashboard(page, testInfo);
   const plugins = [
     { id: 'wan_core', name: 'WAN Core', version: '1.8.2', kind: 'control', status: 'active', enabled: true },
-    { id: 'pppoe_client', name: 'PPPoE Client', version: '1.13.9', kind: 'control', status: 'active', enabled: true, dependencies: [{ id: 'wan_core', version: '>=1.6.0' }] },
+    { id: 'pppoe_client', name: 'PPPoE Client', version: '1.13.10', kind: 'control', status: 'active', enabled: true, dependencies: [{ id: 'wan_core', version: '>=1.6.0' }] },
     { id: 'upnp', name: 'UPnP', version: '0.1.0', kind: 'control', status: 'active', enabled: true, dependencies: [{ id: 'wan_core', version: '>=1.4.0', optional: true }] }
   ];
   const writes = [];

@@ -1909,6 +1909,14 @@ fn disabled_auto_redial_honors_the_failure_grace() {
     assert!(t.has_timer("lcp_echo"), "disabled redial must keep probing during grace");
     assert_eq!(t.data("wan_links", "default")["state"], "up");
     assert!(!t.tunnel_puts().contains(&zero()), "one timeout must not clear the tunnel when auto redial is disabled");
+
+    // After it the session is down on record too, for a dial to start a new one.
+    t.timer("lcp_echo", echo_payload(json!({"keepalive_failure_threshold": 1, "keepalive_failure_grace_ms": 0, "auto_redial": false,
+        "redial_clear_tunnel": true})));
+    assert!(!t.has_timer("lcp_echo"));
+    let session = t.data("sessions", "last");
+    assert_eq!((session["phase"].clone(), session["lcp_ready"].clone(), session["tunnel_installed"].clone()), (json!("keepalive_confirm_timeout"), json!(false), json!(false)));
+    assert_eq!(session["session_id"], json!(SESSION_ID));
 }
 
 #[test]
