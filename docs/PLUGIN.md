@@ -1093,12 +1093,12 @@ host.call("dataplane.flows.evict", json!([{"client_mac": "aa:bb:cc:dd:ee:ff"}]))
 host.call("dataplane.flows.evict", json!([{"client_ip": "192.168.1.20", "egress_id": 2}]))?;
 ```
 
-- It needs the permission `dataplane.flow_evict`. At least one filter is required, and several must all match: `client_ip` (an IPv4/IPv6 address or CIDR), `client_mac` (resolved through the kernel's neighbour table to the current IPv4/IPv6 addresses of this MAC), `rule_id` (the kernel rule ID), `egress_id` (the same as the rule ID of that exit target), and `in_interface` or `in_ifindex` (the interface through which the flow comes in).
+- It needs the permission `dataplane.flow_evict`. At least one filter is required, and several must all match: `client_ip` (an IPv4/IPv6 address or CIDR), `client_mac` (resolved through the kernel's neighbour table to the current IPv4/IPv6 addresses of this MAC), `rule_id` (the kernel rule ID), `egress_id` (the same as the rule ID of that exit target), and `in_interface` or `in_ifindex` (the interface through which the flow comes in). `in_ifindex` also takes a list of up to 4096 indexes, and a flow that came in through any of them matches: one call for the ports of a bridge walks the connection table once instead of once per port.
 - It evicts the forward and reply entries of the matching flows in `flows_v4/flows_v6` (the old bank included) and the `nat_ports` and `nat_peers` mappings that only they use, and corrects the usage counters and rule statistics. It returns `{"flows": n}`, where `n` is the number of flow entries deleted (one NAT session is usually two, forward and reply). When `client_mac` has no address in the neighbour table, nothing is evicted.
 - The next packet of an evicted connection creates a flow again by the current policy, or is dropped by the plugin's filter rules; for TCP the remote end sees a new NAT port, and the connection usually breaks and is set up again.
 - Over HTTP use `POST /api/dataplane/flows/evict`, with the same filters as above in the request body; administrator permission is needed.
 
-The corresponding feature is `dataplane.flow_evict.v1`.
+The corresponding feature is `dataplane.flow_evict.v1`; the list is `dataplane.flow_evict.interfaces.v1` (SDK contract 47).
 
 `hooks.attach()` still supports explicit `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply`, for low-level tests or to name the concrete stage exactly; new plugins should prefer `pipeline.attach()`.
 

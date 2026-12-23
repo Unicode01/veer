@@ -1093,12 +1093,12 @@ host.call("dataplane.flows.evict", json!([{"client_mac": "aa:bb:cc:dd:ee:ff"}]))
 host.call("dataplane.flows.evict", json!([{"client_ip": "192.168.1.20", "egress_id": 2}]))?;
 ```
 
-- 需要 `dataplane.flow_evict` 权限。过滤条件至少一项，多项同时满足才匹配：`client_ip`（IPv4/IPv6 地址或 CIDR）、`client_mac`（按内核邻居表解析成该 MAC 当前的 IPv4/IPv6 地址）、`rule_id`（内核规则 ID）、`egress_id`（等价于对应出口目标的规则 ID）、`in_interface` 或 `in_ifindex`（flow 的入口接口）。
+- 需要 `dataplane.flow_evict` 权限。过滤条件至少一项，多项同时满足才匹配：`client_ip`（IPv4/IPv6 地址或 CIDR）、`client_mac`（按内核邻居表解析成该 MAC 当前的 IPv4/IPv6 地址）、`rule_id`（内核规则 ID）、`egress_id`（等价于对应出口目标的规则 ID）、`in_interface` 或 `in_ifindex`（flow 的入口接口）。`in_ifindex` 也可以是最多 4096 个索引的列表，flow 从其中任何一个进入都算匹配：网桥的所有成员口一次调用就够，只遍历一次连接表。
 - 驱逐 `flows_v4/flows_v6`（含旧 bank）中匹配的 flow 的去程和回程条目，以及它们独占的 `nat_ports` 和 `nat_peers` 映射，并修正占用计数和规则统计。返回 `{"flows": n}`，`n` 为删除的 flow 条目数（一个 NAT 会话通常是去程和回程两条）。`client_mac` 在邻居表里查不到地址时什么也不驱逐。
 - 被驱逐的连接下一个包按当前策略重新建 flow，或被插件的过滤规则丢弃；对 TCP 而言，远端会看到新的 NAT 端口，连接通常会断开重连。
 - HTTP 用 `POST /api/dataplane/flows/evict`，请求体与上面的过滤条件相同，需要管理员权限。
 
-对应 feature 为 `dataplane.flow_evict.v1`。
+对应 feature 为 `dataplane.flow_evict.v1`；列表形式为 `dataplane.flow_evict.interfaces.v1`（SDK contract 47）。
 
 `hooks.attach()` 仍支持显式 `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply`，用于底层测试或精确指定 concrete stage；新插件应优先用 `pipeline.attach()`。
 

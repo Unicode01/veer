@@ -439,7 +439,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/egress-targets`：插件声明的出口目标（`egress_target_plans`）及其状态（`running`、`down`、`pending`）、出口、SNAT 地址和流量统计。
 - `GET /api/dataplane/accounting?groups=1,2`：策略记账分组的 forward/reply 包数和字节数；省略 `groups` 返回所有非零分组。
 - `GET /api/dataplane/latency`：最近一到两分钟出站连接的 TCP 握手时延，按出口分开（配置 `tcp_latency`，见[手册](README.zh-CN.md)“连接建立要多久”）：`{"enabled": true, "window_seconds": 97, "interfaces": [{"interface": "ppp0", "samples": 412, "late": 3, "median_us": 23400, "p90_us": 81000}]}`。`samples` 是一秒内建立的连接数，`late` 是用时更久的连接数；`median_us` 和 `p90_us` 是 `samples` 里一半和九成连接不超过的时间，单位微秒，`samples` 为 0 时没有这两项。没有连接的出口不列出。没有打开这项配置时 `enabled` 为 `false`，列表为空。
-- `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex` 驱逐活跃 flow，返回 `{"flows": n}`。
+- `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex`（一个索引或列表）驱逐活跃 flow，返回 `{"flows": n}`。
 
 详见 `docs/PLUGIN.md` 的“策略记录 ABI v1”和“活跃 flow 驱逐”。
 

@@ -32,7 +32,7 @@ use serde_json::json;
 use crate::core_dataplane_test_support::*;
 use crate::dataplane_perf_test_support::*;
 use crate::dataplane_policy::{
-    egress_target_rule_id, parse_flow_evict_request, EgressTarget, KernelPolicyRuntime, EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_RUNNING,
+    egress_target_rule_id, parse_flow_evict_request, EgressTarget, FlowEvictResolver, KernelPolicyRuntime, EGRESS_TARGET_STATUS_DOWN, EGRESS_TARGET_STATUS_RUNNING,
 };
 use crate::db::test_support::TempDir;
 use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_SYMMETRIC, WORKER_KIND_EGRESS_NAT};
@@ -527,6 +527,18 @@ fn root_policy_egress_targets_select_exits_fail_closed_and_evict() {
     assert!(!filter.client_prefixes.is_empty(), "client MAC {mac} resolved to no address: {filter:?}");
     assert!(rt.evict_flows(&filter).expect("evict by MAC").flows >= 2, "eviction by client MAC removed nothing");
     drop(by_mac);
+
+    // Eviction by the interface a flow came in through, any of a list.
+    let mut by_port = Conn::open(t, listener(p_default), p_default);
+    by_port.echo(Duration::from_secs(3)).unwrap();
+    let evict_at = |interfaces: [&str; 2]| {
+        let indexes = interfaces.map(|name| NetlinkFlowEvictResolver.interface_index(name).unwrap());
+        let filter = parse_flow_evict_request(&json!({"in_ifindex": indexes}), &NetlinkFlowEvictResolver).unwrap();
+        rt.evict_flows(&filter).expect("evict by interfaces").flows
+    };
+    assert_eq!(evict_at(["lo", &t.uplink_host_if]), 0, "no flow came in there");
+    assert!(evict_at(["lo", &t.child_host_if]) >= 2, "eviction by the client's interface removed nothing");
+    drop(by_port);
 
     // A failed target keeps its flows: their packets are dropped until it
     // comes back with the same exit.

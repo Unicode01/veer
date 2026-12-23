@@ -439,7 +439,7 @@ A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…
 - `GET /api/egress-targets`: exit targets declared by plugins (`egress_target_plans`) with their state (`running`, `down`, `pending`), exit, SNAT address and traffic statistics.
 - `GET /api/dataplane/accounting?groups=1,2`: forward/reply packets and bytes of the accounting groups of policies; without `groups` it returns every group that is not zero.
 - `GET /api/dataplane/latency`: how long the TCP handshakes of outgoing connections took in the last one to two minutes, by exit (config `tcp_latency`, "How long connections take to open" in [the manual](README.md)): `{"enabled": true, "window_seconds": 97, "interfaces": [{"interface": "ppp0", "samples": 412, "late": 3, "median_us": 23400, "p90_us": 81000}]}`. `samples` counts the connections that opened within a second, `late` those that took longer; `median_us` and `p90_us` are the times in microseconds that half and nine tenths of `samples` stayed within, and are left out while `samples` is 0. An exit without connections is not listed. With the setting off, `enabled` is `false` and the list is empty.
-- `POST /api/dataplane/flows/evict`: evicts active flows by `client_ip`, `client_mac`, `rule_id`, `egress_id`, `in_interface` or `in_ifindex` and returns `{"flows": n}`.
+- `POST /api/dataplane/flows/evict`: evicts active flows by `client_ip`, `client_mac`, `rule_id`, `egress_id`, `in_interface` or `in_ifindex` (one index or a list) and returns `{"flows": n}`.
 
 For details see "Policy record ABI v1" and "Evicting active flows" in `docs/PLUGIN.md`.
 

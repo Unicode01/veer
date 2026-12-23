@@ -75,8 +75,10 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// `egress_target_plans` records, a listener on this host that takes the
 /// target's TCP (`dataplane.egress_targets.tcp_listener.v1`). 46:
 /// `dataplane.latency.read`, how long TCP handshakes take on each exit
-/// (`dataplane.tcp_latency.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 46;
+/// (`dataplane.tcp_latency.v1`). 47: a list for `in_ifindex` of
+/// `dataplane.flows.evict`, so that one walk over the flows covers many
+/// interfaces (`dataplane.flow_evict.interfaces.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 47;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()

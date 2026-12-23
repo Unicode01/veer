@@ -21,6 +21,8 @@ use crate::nptv6::{Nptv6Prefix, NPTV6_MAX_PREFIX_LEN};
 pub const PLUGIN_EGRESS_TARGET_PLANS_RESOURCE_ID: &str = "egress_target_plans";
 /// The highest egress_id (the low 16 bits of the target's rule ID).
 pub const EGRESS_TARGET_ID_MAX: u32 = 0xffff;
+/// The most interfaces one `dataplane.flows.evict` request names.
+pub const FLOW_EVICT_INTERFACES_MAX: usize = 4096;
 /// The accounting groups of tc_policy_accounting_v1; group 0 counts nothing.
 pub const POLICY_ACCOUNTING_GROUPS: u32 = 1024;
 /// The permission of `dataplane.flows.evict`.
@@ -457,12 +459,14 @@ impl EvictPrefix {
 /// The conditions of `dataplane.flows.evict`, all of which a flow meets to
 /// be evicted. `client_prefixes` is empty when the request gave no client;
 /// a client MAC the neighbour table does not know gives `no_client`.
+/// `in_ifindexes` is empty when it named no interface; a flow entered by one
+/// of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlowEvictFilter {
     pub client_prefixes: Vec<EvictPrefix>,
     pub no_client: bool,
     pub rule_id: Option<u32>,
-    pub in_ifindex: Option<u32>,
+    pub in_ifindexes: BTreeSet<u32>,
 }
 
 impl FlowEvictFilter {
@@ -471,15 +475,19 @@ impl FlowEvictFilter {
         self.no_client
     }
 
+    fn matches_rule_and_interface(&self, rule_id: u32, in_ifindex: u32) -> bool {
+        !self.no_client && self.rule_id.is_none_or(|id| id == rule_id) && (self.in_ifindexes.is_empty() || self.in_ifindexes.contains(&in_ifindex))
+    }
+
     pub fn matches_v4(&self, rule_id: u32, in_ifindex: u32, client_addr: u32) -> bool {
-        if self.no_client || self.rule_id.is_some_and(|id| id != rule_id) || self.in_ifindex.is_some_and(|index| index != in_ifindex) {
+        if !self.matches_rule_and_interface(rule_id, in_ifindex) {
             return false;
         }
         self.client_prefixes.is_empty() || self.client_prefixes.iter().any(|prefix| prefix.contains_v4(client_addr))
     }
 
     pub fn matches_v6(&self, rule_id: u32, in_ifindex: u32, client_addr: &[u8; 16]) -> bool {
-        if self.no_client || self.rule_id.is_some_and(|id| id != rule_id) || self.in_ifindex.is_some_and(|index| index != in_ifindex) {
+        if !self.matches_rule_and_interface(rule_id, in_ifindex) {
             return false;
         }
         self.client_prefixes.is_empty() || self.client_prefixes.iter().any(|prefix| prefix.contains_v6(client_addr))
@@ -517,6 +525,22 @@ fn u32_field(request: &Map<String, Value>, name: &str, max: u64) -> Result<Optio
         }
         Some(_) => Err(anyhow!("{name} must be an integer")),
     }
+}
+
+/// The `in_ifindex` of a request: an interface index, or a list of them.
+fn ifindex_field(request: &Map<String, Value>) -> Result<BTreeSet<u32>> {
+    let max = i32::MAX as u64;
+    let Some(Value::Array(items)) = request.get("in_ifindex") else {
+        return Ok(u32_field(request, "in_ifindex", max)?.into_iter().collect());
+    };
+    if items.is_empty() || items.len() > FLOW_EVICT_INTERFACES_MAX {
+        return Err(anyhow!("in_ifindex must list 1 to {FLOW_EVICT_INTERFACES_MAX} interfaces"));
+    }
+    items
+        .iter()
+        .map(|item| item.as_u64().filter(|index| (1..=max).contains(index)).map(|index| index as u32))
+        .collect::<Option<_>>()
+        .ok_or_else(|| anyhow!("in_ifindex must list integers between 1 and {max}"))
 }
 
 /// Parses a `dataplane.flows.evict` request; at least one condition is
@@ -578,17 +602,19 @@ pub fn parse_flow_evict_request(request: &Value, resolver: &dyn FlowEvictResolve
     if filter.rule_id.is_some() {
         conditions += 1;
     }
-    let in_ifindex = u32_field(request, "in_ifindex", i32::MAX as u64)?;
+    filter.in_ifindexes = ifindex_field(request)?;
     let in_interface = match request.get("in_interface") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if !name.trim().is_empty() => Some(resolver.interface_index(name.trim())?),
         Some(_) => return Err(anyhow!("in_interface must be an interface name")),
     };
-    filter.in_ifindex = match (in_ifindex, in_interface) {
-        (Some(a), Some(b)) if a != b => return Err(anyhow!("in_interface and in_ifindex name different interfaces")),
-        (a, b) => a.or(b),
-    };
-    if filter.in_ifindex.is_some() {
+    if let Some(index) = in_interface {
+        if filter.in_ifindexes.iter().any(|other| *other != index) {
+            return Err(anyhow!("in_interface and in_ifindex name different interfaces"));
+        }
+        filter.in_ifindexes.insert(index);
+    }
+    if !filter.in_ifindexes.is_empty() {
         conditions += 1;
     }
     if conditions == 0 {
@@ -1011,9 +1037,19 @@ mod tests {
         assert!(filter.matches_v6(0xffff_0002, 9, &"2001:db8::20".parse::<std::net::Ipv6Addr>().unwrap().octets()));
 
         let filter = parse_flow_evict_request(&json!({"client_ip": "10.0.0.0/8", "in_interface": "br-lan"}), &Resolver).unwrap();
-        assert_eq!(filter.in_ifindex, Some(7));
+        assert_eq!(filter.in_ifindexes, BTreeSet::from([7]));
         assert!(filter.matches_v4(5, 7, u32::from(std::net::Ipv4Addr::new(10, 1, 2, 3))));
         assert!(!filter.matches_v4(5, 8, u32::from(std::net::Ipv4Addr::new(10, 1, 2, 3))));
+
+        let filter = parse_flow_evict_request(&json!({"in_ifindex": [9, 12, 9]}), &Resolver).unwrap();
+        assert_eq!(filter.in_ifindexes, BTreeSet::from([9, 12]));
+        assert_eq!([8, 9, 12].map(|index| filter.matches_v4(5, index, 1)), [false, true, true]);
+        assert_eq!([8, 9, 12].map(|index| filter.matches_v6(5, index, &[0x20; 16])), [false, true, true]);
+        for same in [json!({"in_interface": "br-lan", "in_ifindex": 7}), json!({"in_interface": "br-lan", "in_ifindex": [7]})] {
+            assert_eq!(parse_flow_evict_request(&same, &Resolver).unwrap().in_ifindexes, BTreeSet::from([7]), "{same}");
+        }
+        let most: Vec<usize> = (1..=FLOW_EVICT_INTERFACES_MAX).collect();
+        assert_eq!(parse_flow_evict_request(&json!({"in_ifindex": most}), &Resolver).unwrap().in_ifindexes.len(), FLOW_EVICT_INTERFACES_MAX);
 
         let unknown = parse_flow_evict_request(&json!({"client_mac": "00:11:22:33:44:55"}), &Resolver).unwrap();
         assert!(unknown.matches_nothing());
@@ -1031,6 +1067,12 @@ mod tests {
             json!({"egress_id": 70000}),
             json!({"in_interface": "nope"}),
             json!({"in_interface": "br-lan", "in_ifindex": 8}),
+            json!({"in_interface": "br-lan", "in_ifindex": [7, 8]}),
+            json!({"in_ifindex": 0}),
+            json!({"in_ifindex": []}),
+            json!({"in_ifindex": [7, 0]}),
+            json!({"in_ifindex": [7, "8"]}),
+            json!({"in_ifindex": vec![7; FLOW_EVICT_INTERFACES_MAX + 1]}),
             json!({"client": "x"}),
             json!([1]),
         ] {
