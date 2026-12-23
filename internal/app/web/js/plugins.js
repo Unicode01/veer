@@ -4681,11 +4681,44 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
   };
 
+  // The running plugins that cannot work without this one, directly or
+  // through another: the host stops them together with it.
+  function pluginsThatNeed(id) {
+    const running = (app.state.plugins.data || []).filter((plugin) => plugin && plugin.enabled !== false &&
+      !/^(disabled|error)$/i.test(String(plugin.status || '')));
+    const stopped = new Set([id]);
+    const found = [];
+    for (let before = -1; before !== found.length;) {
+      before = found.length;
+      running.forEach((plugin) => {
+        if (stopped.has(plugin.id)) return;
+        if (!(plugin.dependencies || []).some((dependency) => dependency && !dependency.optional && stopped.has(dependency.id))) return;
+        stopped.add(plugin.id);
+        found.push(plugin);
+      });
+    }
+    return found;
+  }
+
+  function confirmDisablePlugin(id) {
+    const name = (plugin) => plugin && plugin.name || plugin && plugin.id || id;
+    const parts = [app.t('plugins.disable.message')];
+    const others = pluginsThatNeed(id);
+    if (others.length) parts.push(app.t('plugins.disable.others', { names: others.map(name).join(app.t('settings.listSeparator')) }));
+    return app.confirmAction({
+      title: app.t('plugins.disable.title', { name: name((app.state.plugins.data || []).find((plugin) => plugin && plugin.id === id)) }),
+      message: parts.join('\n\n'),
+      confirmText: app.t('common.disable'),
+      danger: true
+    });
+  }
+
   app.togglePluginEnabled = async function togglePluginEnabled(pluginId, enabled) {
     const id = String(pluginId || '').trim();
     if (!id || id === 'veer_core') return;
     if (app.isRowPending && app.isRowPending('plugin', id)) return;
     const willEnable = !!enabled;
+    if (!willEnable && !await confirmDisablePlugin(id)) return;
     if (app.setRowPending) app.setRowPending('plugin', id, true);
     app.renderPluginsTable();
     try {

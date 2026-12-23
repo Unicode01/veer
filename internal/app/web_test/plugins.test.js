@@ -149,6 +149,10 @@ function createHarness() {
     'common.actions': 'Actions',
     'common.dash': '-',
     'common.disable': 'Disable',
+    'settings.listSeparator': ', ',
+    'plugins.disable.title': 'Disable {{name}}?',
+    'plugins.disable.message': 'What it set up on the network is taken back at once.',
+    'plugins.disable.others': 'These plugins need it and stop with it: {{names}}',
     'common.enable': 'Enable',
     'common.no': 'No',
     'common.noMatches': 'No matches.',
@@ -865,7 +869,36 @@ test('togglePluginEnabled updates persisted plugin state and refreshes catalog',
   app.loadPlugins = async function loadPluginsForToggleTest() {
     calls.push({ method: 'LOAD_PLUGINS' });
   };
+  // Disabling asks first, and names what stops with it.
+  const questions = [];
+  let answer = false;
+  app.confirmAction = async function confirmAction(options) {
+    questions.push(options);
+    return answer;
+  };
+  const needs = (id, optional) => ({ id, version: '>=1.0.0', ...(optional ? { optional: true } : {}) });
+  app.state.plugins.data = [
+    { id: 'packet_observer', name: 'Packet Observer', enabled: true, status: 'active' },
+    { id: 'direct', name: 'Direct', enabled: true, status: 'active', dependencies: [needs('packet_observer')] },
+    { id: 'indirect', enabled: true, status: 'active', dependencies: [needs('direct')] },
+    { id: 'can_do_without', name: 'Optional', enabled: true, status: 'active', dependencies: [needs('packet_observer', true)] },
+    { id: 'off', name: 'Off', enabled: false, status: 'disabled', dependencies: [needs('packet_observer')] },
+    { id: 'broken', name: 'Broken', enabled: true, status: 'error', dependencies: [needs('packet_observer')] },
+    { id: 'other', name: 'Other', enabled: true, status: 'active' }
+  ];
 
+  await app.togglePluginEnabled('packet_observer', false);
+  assert.deepEqual(calls, []);
+  assert.equal(renderCount, 0);
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].title, 'Disable Packet Observer?');
+  assert.equal(questions[0].danger, true);
+  assert.match(questions[0].message, /stop with it: Direct, indirect$/);
+
+  await app.togglePluginEnabled('other', false);
+  assert.doesNotMatch(questions[1].message, /stop with it/);
+
+  answer = true;
   await app.togglePluginEnabled('packet_observer', false);
 
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {

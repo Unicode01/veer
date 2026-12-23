@@ -2727,6 +2727,46 @@ test('read-only mode shows only a lock beside the theme and language tools', asy
   await expect(badge).toBeHidden();
 });
 
+test('disabling a plugin asks first and names the plugins that stop with it', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const plugins = [
+    { id: 'wan_core', name: 'WAN Core', version: '1.8.2', kind: 'control', status: 'active', enabled: true },
+    { id: 'pppoe_client', name: 'PPPoE Client', version: '1.13.9', kind: 'control', status: 'active', enabled: true, dependencies: [{ id: 'wan_core', version: '>=1.6.0' }] },
+    { id: 'upnp', name: 'UPnP', version: '0.1.0', kind: 'control', status: 'active', enabled: true, dependencies: [{ id: 'wan_core', version: '>=1.4.0', optional: true }] }
+  ];
+  const writes = [];
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins } }));
+  await page.route('**/api/plugins/*/state', (route) => {
+    const id = route.request().url().split('/').at(-2);
+    const { enabled } = route.request().postDataJSON();
+    writes.push(id + ':' + enabled);
+    Object.assign(plugins.find((plugin) => plugin.id === id), { enabled, status: enabled ? 'active' : 'disabled' });
+    return route.fulfill({ json: { plugin_id: id, enabled } });
+  });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await holdPolling(page);
+  await navigatePage(page, 'plugins');
+  const toggle = page.locator('.btn-toggle-plugin[data-plugin-id="wan_core"]');
+  const dialog = page.locator('#confirmModal');
+  await toggle.click();
+  await expect(page.locator('#confirmTitle')).toHaveText(/WAN Core/);
+  await expect(page.locator('#confirmMessage')).toContainText(/(一起停止：|stop with it: )PPPoE Client$/);
+  await expect(page.locator('#confirmSubmitBtn')).toHaveClass(/is-danger/);
+  await expectReadableThemes(page, dialog);
+  await page.locator('#confirmCancelBtn').click();
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual([]);
+  await toggle.click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(toggle).toHaveClass(/btn-enable/);
+  expect(writes).toEqual(['wan_core:false']);
+  // Enabling takes nothing away: no question.
+  await toggle.click();
+  await expect(toggle).toHaveClass(/btn-disable/);
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual(['wan_core:false', 'wan_core:true']);
+});
+
 test('dashboard shell localizes cleanly and plugin details stay usable', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugins');
