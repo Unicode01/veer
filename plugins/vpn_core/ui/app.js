@@ -875,12 +875,10 @@
     await F.data.upsert('profiles',key,profile,{enabled:true});
     original=M.copy(profile);editing=true;savedDriver=currentDriver;keyInput.readOnly=true;dirty=false;
     if (apply) {
-      say('save.applying',null,'info');
-      try {
-        const response=await F.action('apply',{key});upstreamsAt=0;
-        appliedNotice(response && response.result || {});
-      } catch (error) { await reload();throw error; }
-    } else say(currentRole==='server'?'save.serverDraft':'save.draftOnly');
+      await applyOutlet(key);
+      return;
+    }
+    say(currentRole==='server'?'save.serverDraft':'save.draftOnly');
     await reload();
   }
   // Typed credentials and the overlay never outlive the editor.
@@ -1596,18 +1594,26 @@
     renderApiVersion();renderApiGroups();renderApiConnections();renderApiRules();renderApiPollNote();
   }
 
-  function appliedNotice(result) {
-    if (result.phase==='starting') say('save.starting',null,'info');
+  // The host hands no result of an apply to the page: what came of it is in
+  // the status record, which reload() has just read.
+  function appliedNotice(key) {
+    const result=statuses[key] || {};
+    if (['failed','error'].includes(result.phase)) notify(errorLine(statusError(result)),'error');
+    else if (result.phase==='starting') say('save.starting',null,'info');
     else if (result.role==='server') say('save.serverApplied',{port:result.listen_port});
     else if (result.role==='service') say('save.serviceApplied');
     else if (result.egress_nat_interface && result.egress_nat_source_ip) say('save.appliedAssign',{interface:result.egress_nat_interface,source:result.egress_nat_source_ip});
     else say('save.applied');
   }
+  // An action that fails may have changed the status as well.
+  async function reloadAfter(action) {
+    try {await action;upstreamsAt=0;} catch (error) {await reload();throw error;}
+    await reload();
+  }
   async function applyOutlet(key) {
     say('save.applying',null,'info');
-    const response=await F.action('apply',{key});upstreamsAt=0;
-    appliedNotice(response && response.result || {});
-    await reload();
+    await reloadAfter(F.action('apply',{key}));
+    appliedNotice(key);
   }
   function renderList() {
     // The open panel stays where it is, so a refresh never takes the focus out of the editor.
@@ -1647,13 +1653,13 @@
       const controlled=status.phase==='applied' && M.controllers.includes(profile.driver) && profile.controller!==false && status.controller!==false;
       const remove=writeButton(T('list.delete'),async()=>{
         if (!await F.confirm({title:T('confirm.delete.title',{key:record.key}),message:T('confirm.delete.message'),confirmText:T('list.delete'),cancelText:T('action.cancel'),danger:true}))return;
-        await F.action('delete_profile',{key:record.key});
+        try {await F.action('delete_profile',{key:record.key});} catch (error) {await reload();throw error;}
         if(panelFor===record.key || (panelKind==='editor' && editing && keyInput.value===record.key)) {dirty=false;closePanel();editing=false;original={};}
         await reload();say('list.deleted',{key:record.key});
       },true);
       const teardown=applied || status.phase==='error' || status.phase==='failed'?writeButton(T('list.teardown'),async()=>{
         if (!await F.confirm({title:T('confirm.teardown.title',{key:record.key}),message:T('confirm.teardown.message'),confirmText:T('list.teardown'),cancelText:T('action.cancel'),danger:true}))return;
-        await F.action('teardown',{key:record.key});await reload();
+        await reloadAfter(F.action('teardown',{key:record.key}));
       },true):null;
       [remove,teardown].forEach(b=>{if(b)danger(b);});
       // Rarely used and destructive actions stay one click away, not beside Edit.
