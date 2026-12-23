@@ -71,9 +71,27 @@
     });
   }
 
+  // options.followers are fields whose content belongs to the interface chosen
+  // here. The value changes with every letter, and a letter too many must not
+  // cost them: while options.form is open, what they held is kept for each
+  // interface, and onSync gets it as its third argument when that one is back.
   function bindInterfacePicker(hiddenInput, pickerInput, options) {
     if (!hiddenInput || !pickerInput) return;
     const opts = options || {};
+    const followers = opts.followers || [];
+    let kept = new Map();
+    let keptFor = null;
+    const synced = function synced(result, previousValue) {
+      if (typeof opts.onSync !== 'function') return;
+      // Filling a form for another entry gives it a new state object.
+      const form = opts.form ? app.state.forms[opts.form] : null;
+      if (form !== keptFor) kept = new Map();
+      keptFor = form;
+      if (result.value === previousValue) return opts.onSync(result, previousValue, null);
+      const back = kept.get(result.value) || null;
+      kept.set(previousValue, followers.map((field) => field.value));
+      return opts.onSync(result, previousValue, back);
+    };
     const sync = function sync(commitLabel) {
       const previousValue = String(hiddenInput.value || '').trim();
       const result = app.syncInterfacePickerSelection(
@@ -81,7 +99,7 @@
         pickerInput,
         Object.assign({}, opts, { commitLabel: !!commitLabel })
       );
-      if (typeof opts.onSync === 'function') opts.onSync(result, previousValue);
+      synced(result, previousValue);
     };
 
     pickerInput.addEventListener('input', () => sync(false));
@@ -90,9 +108,24 @@
     pickerInput.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || !pickerInput.value) return;
       e.preventDefault();
+      const previousValue = String(hiddenInput.value || '').trim();
       pickerInput.value = '';
       hiddenInput.value = '';
-      if (typeof opts.onSync === 'function') opts.onSync({ value: '', item: null, items: [], text: '' });
+      synced({ value: '', item: null, items: [], text: '' }, previousValue);
+    });
+  }
+
+  // The interface an entry listens on, with the address next to it: another
+  // interface takes the address away, the old one brings it back.
+  function bindListenInterface(form, hiddenInput, pickerInput, addressSelect, onSync) {
+    bindInterfacePicker(hiddenInput, pickerInput, {
+      form,
+      followers: [addressSelect],
+      onSync(result, previousValue, kept) {
+        const back = !addressSelect.value && kept ? kept[0] : '';
+        app.populateIPSelect(hiddenInput, addressSelect, back || addressSelect.value, { interfaceChanged: !back && result.value !== previousValue });
+        if (onSync) onSync();
+      }
     });
   }
 
@@ -392,11 +425,7 @@
     app.el.emptyAddIPv6AssignmentBtn.addEventListener('click', () => app.focusSection('ipv6-assignments', app.el.ipv6AssignmentFormTitle, app.el.ipv6ParentPicker || app.el.ipv6ParentInterface));
   }
 
-  bindInterfacePicker(app.el.inInterface, app.el.inInterfacePicker, {
-    onSync(result, previousValue) {
-      app.populateIPSelect(app.el.inInterface, app.el.inIP, app.el.inIP.value, { interfaceChanged: result.value !== previousValue });
-    }
-  });
+  bindListenInterface('rule', app.el.inInterface, app.el.inInterfacePicker, app.el.inIP);
   bindInterfacePicker(app.el.outInterface, app.el.outInterfacePicker, {
     onSync() {
       if (typeof app.refreshRuleSourceIPOptions === 'function') app.refreshRuleSourceIPOptions(app.el.ruleOutSourceIP.value);
@@ -404,17 +433,8 @@
       app.updateRuleTransparentWarning();
     }
   });
-  bindInterfacePicker(app.el.siteListenIface, app.el.siteListenIfacePicker, {
-    onSync(result, previousValue) {
-      app.populateSiteListenIP(app.el.siteListenIface, app.el.siteListenIP, app.el.siteListenIP.value, { interfaceChanged: result.value !== previousValue });
-      app.updateSiteTransparentWarning();
-    }
-  });
-  bindInterfacePicker(app.el.rangeInInterface, app.el.rangeInInterfacePicker, {
-    onSync(result, previousValue) {
-      app.populateIPSelect(app.el.rangeInInterface, app.el.rangeInIP, app.el.rangeInIP.value, { interfaceChanged: result.value !== previousValue });
-    }
-  });
+  bindListenInterface('site', app.el.siteListenIface, app.el.siteListenIfacePicker, app.el.siteListenIP, () => app.updateSiteTransparentWarning());
+  bindListenInterface('range', app.el.rangeInInterface, app.el.rangeInInterfacePicker, app.el.rangeInIP);
   bindInterfacePicker(app.el.rangeOutInterface, app.el.rangeOutInterfacePicker, {
     onSync() {
       if (typeof app.refreshRangeSourceIPOptions === 'function') app.refreshRangeSourceIPOptions(app.el.rangeOutSourceIP.value);
@@ -426,7 +446,11 @@
     getItems() {
       return typeof app.getManagedNetworkBridgeItems === 'function' ? app.getManagedNetworkBridgeItems() : [];
     },
-    preserveSelected: true,
+    // A bridge to create gets the name that is typed, also when it is part of
+    // the name it had.
+    get preserveSelected() {
+      return app.el.managedNetworkBridgeMode.value === 'existing';
+    },
     onSync(result, previousValue) {
       const existingMode = String(app.el.managedNetworkBridgeMode && app.el.managedNetworkBridgeMode.value || '').trim().toLowerCase() === 'existing';
       if (!existingMode) return;
@@ -449,10 +473,12 @@
       return typeof app.getManagedNetworkIPv6ParentItems === 'function' ? app.getManagedNetworkIPv6ParentItems() : [];
     },
     preserveSelected: true,
-    onSync(result, previousValue) {
+    form: 'managedNetwork',
+    followers: [app.el.managedNetworkIPv6ParentPrefix],
+    onSync(result, previousValue, kept) {
       if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshManagedNetworkInterfaceSelectors === 'function') {
-        app.refreshManagedNetworkInterfaceSelectors({ preservePrefix: false });
+        app.refreshManagedNetworkInterfaceSelectors({ prefix: kept ? kept[0] : '' });
       }
     }
   });
@@ -461,11 +487,14 @@
       return typeof app.getEgressNATParentInterfaces === 'function' ? app.getEgressNATParentInterfaces() : (app.interfaces || []);
     },
     preserveSelected: true,
-    onSync(result, previousValue) {
+    form: 'egressNAT',
+    followers: [app.el.egressNATChildInterface, app.el.egressNATChildPicker, app.el.egressNATOutInterface],
+    onSync(result, previousValue, kept) {
       if (previousValue === String((result && result.value) || '').trim()) return;
-      app.el.egressNATChildInterface.value = '';
-      if (app.el.egressNATChildPicker) app.el.egressNATChildPicker.value = '';
-      app.populateEgressNATInterfaceSelectors();
+      app.el.egressNATChildInterface.value = kept ? kept[0] : '';
+      app.el.egressNATChildPicker.value = kept ? kept[1] : '';
+      if (kept) app.el.egressNATOutInterface.value = kept[2];
+      app.populateEgressNATInterfaceSelectors({ preserveOutSelection: !!(kept && kept[2]) });
     }
   });
   bindInterfacePicker(app.el.egressNATChildInterface, app.el.egressNATChildPicker, {
@@ -475,7 +504,8 @@
         : [];
     },
     preserveSelected: true,
-    onSync() {
+    onSync(result, previousValue) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       app.populateEgressNATInterfaceSelectors({ preserveOutSelection: true, autoSelectOut: false });
     }
   });
@@ -500,10 +530,12 @@
         : [];
     },
     preserveSelected: true,
-    onSync(result, previousValue) {
+    form: 'ipv6Assignment',
+    followers: [app.el.ipv6ParentPrefix],
+    onSync(result, previousValue, kept) {
       if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshIPv6AssignmentInterfaceSelectors === 'function') {
-        app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: false });
+        app.refreshIPv6AssignmentInterfaceSelectors({ prefix: kept ? kept[0] : '' });
       }
     }
   });

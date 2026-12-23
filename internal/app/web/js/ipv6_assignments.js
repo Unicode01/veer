@@ -524,11 +524,12 @@
 
     app.populateInterfacePicker(el.ipv6TargetInterface, el.ipv6TargetPicker, el.ipv6TargetOptions, {
       items: getTargetInterfaceItems(el.ipv6ParentInterface.value),
-      preserveSelected: false,
+      // The parent takes the target's name on the way to a longer one.
+      preserveSelected: true,
       placeholder: app.t('interface.picker.placeholder')
     });
 
-    populateParentPrefixSelect(opts.preservePrefix ? el.ipv6ParentPrefix.value : '');
+    populateParentPrefixSelect(opts.preservePrefix ? el.ipv6ParentPrefix.value : opts.prefix || '');
     syncIPv6AssignedPrefixFromParentPrefix();
     app.updateIPv6AssignmentModeHint();
   };

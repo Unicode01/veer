@@ -1379,7 +1379,7 @@
       placeholder: app.t('interface.picker.placeholder')
     });
 
-    populateManagedNetworkIPv6ParentPrefixSelect(opts.preservePrefix ? el.managedNetworkIPv6ParentPrefix.value : '');
+    populateManagedNetworkIPv6ParentPrefixSelect(opts.preservePrefix ? el.managedNetworkIPv6ParentPrefix.value : opts.prefix || '');
     syncManagedNetworkOptionStates();
   };
 
@@ -1531,7 +1531,7 @@
       bridge_mode: bridgeMode,
       bridge: app.getInterfaceSubmissionValue(el.managedNetworkBridgeInterface, el.managedNetworkBridgePicker, {
         items: app.getManagedNetworkBridgeItems(),
-        preserveSelected: true
+        preserveSelected: !createMode
       }),
       bridge_mtu: createMode ? parseManagedNetworkBridgeMTUValue() : 0,
       bridge_vlan_aware: createMode && !!(el.managedNetworkBridgeVLANAware && el.managedNetworkBridgeVLANAware.checked),

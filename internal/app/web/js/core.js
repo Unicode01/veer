@@ -662,6 +662,7 @@
     }
 
     hiddenEl.value = '';
+    if (pickerEl) pickerEl.dataset.unmatched = text;
     return { value: '', item: null, items: items, text: text, matches: matches };
   };
 
@@ -706,7 +707,10 @@
       app.setInterfacePickerValue(hiddenEl, textEl, currentValue, opts);
     } else {
       if (hiddenEl && currentValue && !opts.preserveSelected) hiddenEl.value = '';
-      if (textEl && !opts.preserveText) textEl.value = '';
+      // A name that is no interface stays to be corrected: without it the
+      // entry would be for all of them.
+      const typed = textEl && !currentValue && textEl.value !== '' && textEl.value.trim() === textEl.dataset.unmatched;
+      if (textEl && !opts.preserveText && !typed) textEl.value = '';
     }
     return items;
   };
@@ -920,7 +924,7 @@
         app.populateSourceIPSelect(el.egressNATOutInterface, el.egressNATOutSourceIP, el.egressNATOutSourceIP.value);
       }
       if (typeof app.populateEgressNATInterfaceSelectors === 'function') {
-        app.populateEgressNATInterfaceSelectors();
+        app.populateEgressNATInterfaceSelectors({ preserveOutSelection: true });
       }
       app.updateRuleTransparentWarning();
       app.updateSiteTransparentWarning();

@@ -137,6 +137,33 @@ for (const editor of editors) {
   });
 }
 
+test('a letter too many in the interface does not cost an entry its listen address', async ({ page }, testInfo) => {
+  test.slow();
+  for (const editor of editors) {
+    const ui = await openEditorPage(page, testInfo, editor, [editor.item(1, 'wan0', '198.51.100.7'), editor.item(2, 'wan0', '192.0.2.2')]);
+    const picker = page.locator(editor.pickers[0]);
+    // The host does not have this address now, so only the form knows it.
+    await ui.edit(1);
+    await picker.fill('wan0');
+    await picker.press('End');
+    await picker.pressSequentially('9');
+    await expect(ui.address).toHaveValue('');
+    await picker.press('Backspace');
+    await expect(ui.address).toHaveValue('198.51.100.7');
+    await picker.press('Escape');
+    await picker.fill('wan0');
+    await expect(ui.address).toHaveValue('198.51.100.7');
+    await ui.submit.click();
+    await expect(ui.drawer).toBeHidden();
+    expect(ui.writes[0].body).toMatchObject({ [editor.iface]: 'wan0', [editor.listen]: '198.51.100.7' });
+    // What one entry held is not for the next.
+    await ui.edit(2);
+    await picker.fill('br-lan');
+    await picker.fill('wan0');
+    await expect(ui.address).toHaveValue('192.0.2.2');
+  }
+});
+
 test('a new egress NAT does not start with the interfaces of the last one', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await page.route('**/api/interfaces', (route) => route.fulfill({ json: interfaces }));
@@ -198,6 +225,121 @@ test('an interface field takes a name that starts with the name of another inter
     await page.locator('#confirmSubmitBtn').click();
     await expect(page.locator('#resourceDrawer')).toBeHidden();
   }
+});
+
+test('an egress NAT keeps its scope and exit while an interface is typed', async ({ page }, testInfo) => {
+  const nat = { id: 1, parent_interface: 'vmbr1', child_interface: 'tap101i0', out_interface: 'gone0', out_source_ip: '', protocol: 'tcp+udp', nat_type: 'symmetric', enabled: true, status: 'running' };
+  const writes = [];
+  await openDashboard(page, testInfo);
+  await page.route('**/api/interfaces', (route) => route.fulfill({ json: [
+    ...interfaces, { name: 'vmbr1', kind: 'bridge', addrs: ['10.0.3.1'] },
+    { name: 'tap100i0', kind: 'tun', parent: 'vmbr1', addrs: [] }, { name: 'tap101i0', kind: 'tun', parent: 'vmbr1', addrs: [] }
+  ] }));
+  await page.route('**/api/egress-nats', (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: [nat] });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: route.request().postDataJSON() });
+  });
+  await navigatePage(page, 'egress-nats');
+  await page.evaluate(async () => { await window.VeerApp.loadInterfaces(); await window.VeerApp.loadEgressNATs(); });
+  await holdPolling(page);
+  const [parent, child, out] = ['Parent', 'Child', 'Out'].map((name) => page.locator('#egressNAT' + name + 'Picker'));
+  const save = async () => {
+    await page.locator('#egressNATSubmitBtn').click();
+    await expect(page.locator('#resourceDrawer')).toBeHidden();
+    return writes.pop();
+  };
+  await page.locator('#egressNATsBody .quick-edit').click();
+  await parent.fill('vmbr1');
+  await parent.press('End');
+  await parent.pressSequentially('9');
+  await parent.press('Backspace');
+  await expect(child).toHaveValue(/^tap101i0/);
+  // New data from the host does not choose another exit either.
+  await page.evaluate(() => window.VeerApp.loadInterfaces());
+  await expect(out).toHaveValue('gone0');
+  expect(await save()).toMatchObject({ parent_interface: 'vmbr1', child_interface: 'tap101i0', out_interface: 'gone0' });
+
+  // No single interface has this name: it stays for the server to refuse.
+  // Without it the entry would be for all of the bridge.
+  await page.locator('#egressNATsBody .quick-edit').click();
+  await child.fill('tap10');
+  await page.locator('#closeResourceDrawer').focus();
+  await expect(child).toHaveValue('tap10');
+  await page.evaluate(() => window.VeerApp.loadInterfaces());
+  await expect(child).toHaveValue('tap10');
+  await parent.fill('vmbr');
+  await parent.fill('vmbr19');
+  await parent.fill('vmbr1');
+  await expect(child).toHaveValue('tap10');
+  expect(await save()).toMatchObject({ parent_interface: 'vmbr1', child_interface: 'tap10' });
+  // Another bridge starts with all of it.
+  await page.locator('#egressNATsBody .quick-edit').click();
+  await parent.fill('br-lan');
+  await expect(child).toHaveValue('');
+});
+
+test('the IPv6 prefix and target stay while their parent is typed', async ({ page }, testInfo) => {
+  const v4 = (ip) => ({ family: 'ipv4', ip, cidr: ip + '/24', prefix_len: 24 });
+  const v6 = (prefix) => ({ family: 'ipv6', ip: prefix + '::1', cidr: prefix + '::/64', prefix_len: 64 });
+  const host = [
+    { name: 'wan0', kind: 'device', addresses: [v4('192.0.2.2'), v6('fd00:1'), v6('2001:db8:5')] },
+    { name: 'vmbr1', kind: 'bridge', addresses: [v4('10.0.3.1')] },
+    { name: 'vmbr10', kind: 'bridge', addresses: [v4('10.0.4.1'), v6('2001:db8:6')] }
+  ];
+  const writes = [];
+  const list = async (path, item) => page.route('**/api/' + path, (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: [item] });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: route.request().postDataJSON() });
+  });
+  await openDashboard(page, testInfo);
+  await page.route('**/api/interfaces', (route) => route.fulfill({ json: host.map((iface) => ({ name: iface.name, kind: iface.kind, addrs: iface.addresses.map((address) => address.ip) })) }));
+  await page.route('**/api/host-network', (route) => route.fulfill({ json: { host: {}, interfaces: host } }));
+  await list('managed-networks', { id: 1, name: 'lan', bridge_mode: 'create', bridge: 'vmbr10', uplink_interface: '', ipv4_enabled: false, ipv6_enabled: true, ipv6_parent_interface: 'wan0', ipv6_parent_prefix: '2001:db8:5::/64', ipv6_assignment_mode: 'single_128', enabled: true, status: 'running' });
+  await list('ipv6-assignments', { id: 1, parent_interface: 'wan0', target_interface: 'vmbr1', parent_prefix: '2001:db8:5::/64', assigned_prefix: '2001:db8:5::/64', enabled: true, runtime_status: 'running' });
+  await navigatePage(page, 'managed-networks');
+  await page.evaluate(async () => { await window.VeerApp.loadInterfaces(); await window.VeerApp.loadHostNetwork(); await window.VeerApp.loadManagedNetworks(); });
+  await holdPolling(page);
+
+  const drawer = page.locator('#resourceDrawer');
+  await page.locator('#managedNetworksBody .quick-edit').click();
+  const parent = page.locator('#managedNetworkIPv6ParentPicker');
+  const prefix = page.locator('#managedNetworkIPv6ParentPrefix');
+  await expect(prefix).toHaveValue('2001:db8:5::/64');
+  await parent.fill('wan0');
+  await parent.press('End');
+  await parent.pressSequentially('x');
+  await expect(prefix).toHaveValue('');
+  await parent.press('Backspace');
+  await expect(prefix).toHaveValue('2001:db8:5::/64');
+  // The name of a bridge to create may be part of the one it had.
+  const bridge = page.locator('#managedNetworkBridgePicker');
+  await bridge.fill('vmbr10');
+  await bridge.press('End');
+  await bridge.press('Backspace');
+  await page.locator('#closeResourceDrawer').focus();
+  await page.locator('#managedNetworkSubmitBtn').click();
+  await expect(drawer).toBeHidden();
+  expect(writes.pop()).toMatchObject({ bridge_mode: 'create', bridge: 'vmbr1', ipv6_parent_interface: 'wan0', ipv6_parent_prefix: '2001:db8:5::/64' });
+
+  await navigatePage(page, 'ipv6-assignments');
+  await page.evaluate(() => window.VeerApp.loadIPv6Assignments());
+  await page.locator('#ipv6AssignmentsBody .quick-edit').click();
+  const source = page.locator('#ipv6ParentPicker');
+  const target = page.locator('#ipv6TargetPicker');
+  await source.fill('wan0');
+  await source.press('End');
+  await source.pressSequentially('x');
+  await source.press('Backspace');
+  await expect(page.locator('#ipv6ParentPrefix')).toHaveValue('2001:db8:5::/64');
+  // "vmbr1", the target, is a parent on the way to "vmbr10".
+  await source.fill('');
+  await source.pressSequentially('vmbr10');
+  await expect(target).toHaveValue(/^vmbr1 /);
+  // The prefixes are those of the new parent, for one to be chosen.
+  await expect(page.locator('#ipv6ParentPrefix')).toHaveValue('');
+  await expect(page.locator('#ipv6ParentPrefix option[value="2001:db8:6::/64"]')).toHaveCount(1);
 });
 
 test('an interface the host does not have now is not replaced by one with a similar name', async ({ page }, testInfo) => {

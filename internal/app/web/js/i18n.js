@@ -3699,8 +3699,8 @@
   // interface chosen next to the list. An address that is set but not among
   // them stays as an entry of its own; putting "all addresses" in its place
   // would open the entry up to every address of the host. Only picking another
-  // interface takes it away, and then one has to be chosen. It comes back
-  // together with its interface: the list follows every letter typed there.
+  // interface takes it away, and then one has to be chosen, until it is on
+  // offer again or its interface is back (bindListenInterface).
   app.populateIPSelect = function populateIPSelect(ifaceSel, ipSel, selected, options) {
     if (!ipSel) return;
     const picked = selected || ipSel.value;
@@ -3831,7 +3831,7 @@
       app.populateSourceIPSelect(app.el.rangeOutInterface, app.el.rangeOutSourceIP, app.el.rangeOutSourceIP.value, true);
     }
     app.populateSourceIPSelect(app.el.egressNATOutInterface, app.el.egressNATOutSourceIP, app.el.egressNATOutSourceIP.value, true);
-    if (typeof app.populateEgressNATInterfaceSelectors === 'function') app.populateEgressNATInterfaceSelectors();
+    if (typeof app.populateEgressNATInterfaceSelectors === 'function') app.populateEgressNATInterfaceSelectors({ preserveOutSelection: true });
     if (typeof app.refreshEgressNATProtocolUI === 'function') app.refreshEgressNATProtocolUI();
 
     app.populateTagSelect(app.$('ruleTag'), app.$('ruleTag').value);
