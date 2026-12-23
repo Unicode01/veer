@@ -334,6 +334,7 @@
 .plugin-manager-nav-btn { min-height: 40px !important; padding: 0 !important; border: 0 !important; border-bottom: 2px solid transparent !important; border-radius: 0 !important; background: transparent !important; color: var(--ink-2) !important; font-size: var(--fs-md) !important; font-weight: 500 !important; }
 .plugin-manager-nav-btn:hover, .plugin-manager-nav-btn:focus-visible { color: var(--ink) !important; }
 .plugin-manager-nav-btn.is-active { border-bottom-color: var(--ink) !important; color: var(--ink) !important; font-weight: 600 !important; }
+.plugin-manager-back { margin-block: 8px; }
 .plugin-manager-fact { grid-template-columns: max-content minmax(0, 1fr); gap: 16px; padding: 10px 12px; }
 .plugin-manager-fact dt { white-space: nowrap; }
 .plugin-manager-fact dd { font-family: var(--font-mono); }

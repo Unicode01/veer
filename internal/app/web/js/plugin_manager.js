@@ -7,7 +7,7 @@
   // the host's: veer plugin there (the network API refuses them).
   const auditPageSize = 50;
 	const deadLetterPageSize = 100;
-  const managerAdvancedViews = new Set(['advanced', 'audit', 'dead-letters', 'secrets']);
+  const managerAdvancedPages = new Set(['audit', 'dead-letters', 'secrets']);
   let managerFocusReturn = null;
 
   function managerState() {
@@ -138,12 +138,13 @@
         const button = app.createNode('button', {
           className: 'plugin-manager-menu-item',
           attrs: { type: 'button' },
+          dataset: { managerView: item.view },
           children: [
             app.createNode('span', { text: item.label }),
             app.createNode('span', { className: 'plugin-manager-menu-open', text: app.t('plugins.manager.open'), attrs: { 'aria-hidden': 'true' } })
           ]
         });
-        button.addEventListener('click', item.open);
+        button.addEventListener('click', () => app.openPluginManager(item.view));
         return button;
       })
     });
@@ -232,10 +233,6 @@
     return true;
   }
 
-  function managerGlobalNav() {
-    return [{ id: 'advanced', label: app.t('plugins.manager.advanced') }];
-  }
-
   function managerPluginNav() {
     return [
       { id: 'overview', label: app.t('plugins.manager.overview') },
@@ -253,34 +250,39 @@
     }
     if (!nav) return;
     app.clearNode(nav);
-    const items = state.view === 'plugin' ? managerPluginNav() : managerGlobalNav();
-    const active = state.view === 'plugin'
-      ? state.tab
-      : (managerAdvancedViews.has(state.view) ? 'advanced' : state.view);
-    items.forEach((item) => {
-      nav.appendChild(managerButton(item.label, 'plugin-manager-nav-btn' + (item.id === active ? ' is-active' : ''), () => {
-        if (state.view === 'plugin') app.openPluginManager('plugin', { pluginID: state.pluginID, tab: item.id });
-        else app.openPluginManager(item.id);
+    // A plugin has tabs, a page of the advanced overview the way back to it,
+    // and the overview itself nothing: its title says where one is.
+    if (state.view === 'plugin') {
+      managerPluginNav().forEach((item) => {
+        nav.appendChild(managerButton(item.label, 'plugin-manager-nav-btn' + (item.id === state.tab ? ' is-active' : ''), () => {
+          app.openPluginManager('plugin', { pluginID: state.pluginID, tab: item.id });
+        }, { disabled: !!state.busy }));
+      });
+    } else if (managerAdvancedPages.has(state.view)) {
+      const from = state.view;
+      nav.appendChild(managerButton(app.t('plugins.manager.back'), 'mini-btn plugin-manager-back', () => {
+        app.openPluginManager('advanced', { from });
       }, { disabled: !!state.busy }));
-    });
-    nav.hidden = false;
+    }
+    nav.hidden = !nav.firstChild;
   }
 
-  function managerRenderAdvanced() {
+  // from: the page one comes back from, whose entry gets the focus.
+  function managerRenderAdvanced(from) {
     managerSetHeader(app.t('plugins.manager.advanced'), '');
     managerRender(app.createNode('div', {
       className: 'plugin-manager-stack',
       children: [
         managerSection(app.t('plugins.manager.security'), [managerMenu([
-          { label: app.t('plugins.secrets.title'), open: () => app.openPluginManager('secrets') }
+          { label: app.t('plugins.secrets.title'), view: 'secrets' }
         ])]),
         managerSection(app.t('plugins.manager.operationsAndAudit'), [managerMenu([
-          { label: app.t('plugins.audit.title'), open: () => app.openPluginManager('audit') },
-          { label: app.t('plugins.deadLetters.title'), open: () => app.openPluginManager('dead-letters') }
+          { label: app.t('plugins.audit.title'), view: 'audit' },
+          { label: app.t('plugins.deadLetters.title'), view: 'dead-letters' }
         ])])
       ]
     }));
-    managerFocusInitial();
+    managerFocusInitial(from && '[data-manager-view="' + from + '"]');
   }
 
   function managerOpenShell() {
@@ -293,11 +295,11 @@
     }
   }
 
-  function managerFocusInitial() {
+  function managerFocusInitial(selector) {
     window.setTimeout(() => {
       const body = app.el.pluginManagerBody;
       const target = body && body.querySelector
-        ? body.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])')
+        ? (selector && body.querySelector(selector)) || body.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])')
         : null;
       if (target && typeof target.focus === 'function') target.focus();
       else if (app.el.closePluginManagerBtn && typeof app.el.closePluginManagerBtn.focus === 'function') app.el.closePluginManagerBtn.focus();
@@ -819,6 +821,9 @@
     state.tab = state.view === 'plugin' ? String(opts.tab || 'overview') : '';
     state.busy = false;
     managerRenderNav();
+    // The entry that was clicked is gone with the overview.
+    const back = managerAdvancedPages.has(state.view) && app.el.pluginManagerNav && app.el.pluginManagerNav.firstChild;
+    if (back && typeof back.focus === 'function') back.focus();
     if (state.view === 'audit') {
       state.auditLogs = [];
       state.auditHasMore = false;
@@ -853,7 +858,7 @@
     }
     state.view = 'advanced';
     managerRenderNav();
-    managerRenderAdvanced();
+    managerRenderAdvanced(opts.from);
   };
 
   app.closePluginManager = function closePluginManager(force) {

@@ -449,9 +449,9 @@ test('plugin manager keeps routine navigation separate from advanced operations'
   await app.el.managePluginsAdvancedBtn.dispatch('click');
 
   assert.equal(app.state.plugins.manager.view, 'advanced');
-  const navText = descendantText(app.el.pluginManagerNav);
-  assert.match(navText, /plugins\.manager\.advanced/);
-  assert.doesNotMatch(navText, /plugins\.catalog\.add|plugins\.trust\.title|plugins\.audit\.title|plugins\.secrets\.title/);
+  // The overview is named in the title; there is nowhere to go back to.
+  assert.equal(app.el.pluginManagerNav.hidden, true);
+  assert.equal(descendantText(app.el.pluginManagerNav), '');
 
   const bodyText = descendantText(app.el.pluginManagerBody);
   assert.doesNotMatch(bodyText, /plugins\.package\.install|plugins\.repository\.title|plugins\.trust\.title/);

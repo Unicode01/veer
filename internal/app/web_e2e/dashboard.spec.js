@@ -1606,6 +1606,37 @@ test('the panel has no plugin installation controls and plugin pages stay access
   await page.unroute('**/api/plugins');
 });
 
+test('a page of the advanced plugin management has a way back to the overview', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugin-audit?**', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/plugin-event-dead-letters**', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/plugin-secrets**', (route) => route.fulfill({ json: [] }));
+  await navigatePage(page, 'plugins');
+  await page.locator('#managePluginsAdvancedBtn').click();
+  const nav = page.locator('#pluginManagerNav');
+  const title = page.locator('#pluginManagerTitle');
+  const text = (key) => page.evaluate((name) => window.VeerApp.t(name), key);
+  const entries = page.locator('#pluginManagerBody .plugin-manager-menu-item');
+  await expect(entries).toHaveCount(3);
+  await expect(nav).toBeHidden();
+  const overview = await text('plugins.manager.advanced');
+  const back = nav.getByRole('button', { name: await text('plugins.manager.back'), exact: true });
+  for (const [view, key] of [['secrets', 'plugins.secrets.title'], ['audit', 'plugins.audit.title'], ['dead-letters', 'plugins.deadLetters.title']]) {
+    const entry = page.locator('[data-manager-view="' + view + '"]');
+    await entry.click();
+    await expect(title).toHaveText(await text(key));
+    await expect(nav.getByRole('button')).toHaveCount(1);
+    await expect(back).toBeFocused();
+    await back.click();
+    await expect(title).toHaveText(overview);
+    await expect(nav).toBeHidden();
+    // Back where one left off, for the keyboard too.
+    await expect(entry).toBeFocused();
+  }
+  await expectNoPageOverflow(page);
+  await page.locator('#closePluginManagerBtn').click();
+});
+
 test('Patchbay resource lists, drawers, filtering and hash navigation work without losing edits', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const rules = [
@@ -2815,6 +2846,14 @@ test('dashboard shell localizes cleanly and plugin details stay usable', async (
   expect(overlap.popover.top).toBeGreaterThanOrEqual(0);
   expect(overlap.popover.right).toBeLessThanOrEqual(overlap.viewport.width);
   expect(overlap.popover.bottom).toBeLessThanOrEqual(overlap.viewport.height);
+  // The state, Manage and the cross stand on the middle line of the name.
+  const middles = await popover.locator('.popover-header').first().evaluate((header) => {
+    const middle = (el) => { const box = el.getBoundingClientRect(); return box.top + box.height / 2; };
+    const shown = [...header.querySelector('.popover-header-actions').children].filter((el) => el.getBoundingClientRect().height);
+    return { heading: middle(header.querySelector('.popover-heading')), actions: shown.map(middle) };
+  });
+  expect(middles.actions.length).toBeGreaterThanOrEqual(3);
+  for (const at of middles.actions) expect(Math.abs(at - middles.heading)).toBeLessThanOrEqual(1);
 
   const paused = await page.evaluate(() => window.VeerApp.runAutoRefresh() === null);
   expect(paused).toBe(true);
