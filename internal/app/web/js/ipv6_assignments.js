@@ -734,6 +734,7 @@
         {
           className: 'btn-delete-ipv6-assignment',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: item.id },
           disabled: pending
         }

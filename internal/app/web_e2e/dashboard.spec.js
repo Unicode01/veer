@@ -3332,11 +3332,16 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   const closeMenu = () => page.keyboard.press('Escape');
 
   // The actions: reservation only on a network that takes it, none when one exists.
-  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('固定 IP…', 'Reserve IP…')]);
+  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('断流', 'Block'), L('固定 IP', 'Reserve IP')]);
+  // Only what cuts something off has a colour.
+  const colours = await laptop.locator('.action-dropdown-menu button').evaluateAll((items) => items.map((item) => getComputedStyle(item).color));
+  expect(colours[1]).toBe(await cssColour(page, '--danger'));
+  expect(colours[0]).not.toBe(colours[1]);
+  expect(colours[2]).toBe(colours[0]);
   await closeMenu();
-  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
-  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // A limit in Mbit/s goes out as kbit/s; a bad value stays in the dialog.
@@ -3374,7 +3379,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: true } });
   await expect(page.locator('.toast-success').last()).toContainText(L('移除 5 个连接条目', 'removed 5 connection entries'));
   await expect(laptop.locator('.device-status .badge-error')).toHaveText(L('已断流', 'Blocked'));
-  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP…', 'Reserve IP…')]);
+  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP', 'Reserve IP')]);
   await expectNoPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('devices-blocked.png'), fullPage: true });
 
@@ -3395,7 +3400,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await page.locator('#confirmSubmitBtn').click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes.pop()).toEqual({ method: 'POST', body: { managed_network_id: 3, mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.1.10', remark: 'laptop' } });
-  await expect(await menuOf(laptop)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // On a LAN plugin's network the plugin takes it; a refusal is shown and changes nothing.
@@ -3412,7 +3417,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
   await expect.poll(() => writes.length).toBe(1);
   expect(writes.pop()).toEqual({ method: 'POST', body: { payload: { lan_id: 'home', mac_address: '02:00:00:00:00:0e', ipv4_address: '192.168.50.7', remark: 'camera' } } });
-  await expect(await menuOf(camera)).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await expect(await menuOf(camera)).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // Read-only: every menu off, with the reason.
@@ -3501,11 +3506,11 @@ test('devices page deletes an offline record, cleans up offline devices and sets
   // Delete sits last in the menu, only on removable rows, and keeps the row height.
   const heights = async () => page.locator('#devicesBody tr').evaluateAll((rows) => Object.fromEntries(rows.map((r) => [r.dataset.mac, Math.round(r.getBoundingClientRect().height)])));
   const before = await heights();
-  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block'), L('删除', 'Delete')]);
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block'), L('删除', 'Delete')]);
   await page.keyboard.press('Escape');
-  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('限速…', 'Limit…'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
   await page.keyboard.press('Escape');
-  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速…', 'Limit…'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
   await page.keyboard.press('Escape');
 
   // A cancelled confirmation writes nothing; a confirmed one deletes the record.
@@ -4026,6 +4031,8 @@ test('background polling keeps menus, the palette, modals and fields open on hos
   await page.locator('#rulesBody .action-dropdown-trigger').first().click();
   const rowMenu = page.locator('#rulesBody .action-dropdown.open .action-dropdown-menu');
   await expect(rowMenu).toBeVisible();
+  const danger = await cssColour(page, '--danger');
+  expect(await rowMenu.locator('button').evaluateAll((items, red) => items.filter((item) => getComputedStyle(item).color === red).map((item) => item.className), danger)).toEqual([expect.stringContaining('btn-delete')]);
   expect(await pollPaused(page)).toBe(true);
   await page.keyboard.press('Escape');
   await expect(rowMenu).toHaveCount(0);
@@ -5149,6 +5156,17 @@ const lanCorePlugin = { id: 'lan_core', name: 'LAN Core', version: '1.7.0', kind
 const lanCorePlans = '/api/plugins/lan_core/resources/dhcpv4_plans';
 
 // What a refresh meets that has no fixture: the browser logs the status.
+// A colour token as computed styles spell it.
+function cssColour(page, name) {
+  return page.evaluate((token) => {
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(' + token + ')';
+    const colour = getComputedStyle(probe).color;
+    probe.remove();
+    return colour;
+  }, name);
+}
+
 function allowMissingFixtures(page, pattern) {
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !pattern.test(entry)));
 }

@@ -258,6 +258,7 @@
         {
           className: 'btn-delete',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: site.id, type: 'site' },
           disabled: pending
         }

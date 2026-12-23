@@ -299,6 +299,7 @@
         {
           className: 'btn-delete',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: range.id, type: 'range' },
           disabled: pending
         }

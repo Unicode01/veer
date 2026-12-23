@@ -152,11 +152,11 @@
       'devices.status.offline': '离线',
       'devices.policy.blocked': '已断流',
       'devices.policy.limited': '限速 {{limits}}',
-      'devices.action.limit': '限速…',
+      'devices.action.limit': '限速',
       'devices.action.block': '断流',
       'devices.action.unblock': '恢复',
       'devices.action.clear': '清除策略',
-      'devices.action.reserve': '固定 IP…',
+      'devices.action.reserve': '固定 IP',
       'devices.action.remove': '删除',
       'devices.readOnly': '只读模式下不能修改',
       'devices.remove.title': '删除终端记录',
@@ -1783,11 +1783,11 @@
       'devices.status.offline': 'Offline',
       'devices.policy.blocked': 'Blocked',
       'devices.policy.limited': 'Limited {{limits}}',
-      'devices.action.limit': 'Limit…',
+      'devices.action.limit': 'Limit',
       'devices.action.block': 'Block',
       'devices.action.unblock': 'Unblock',
       'devices.action.clear': 'Clear policy',
-      'devices.action.reserve': 'Reserve IP…',
+      'devices.action.reserve': 'Reserve IP',
       'devices.action.remove': 'Delete',
       'devices.readOnly': 'Read-only mode: changes are off',
       'devices.remove.title': 'Delete device record',
@@ -3525,6 +3525,9 @@
     return button;
   };
 
+  // A row's action menu. Labels are plain words, without an ellipsis for
+  // those that open a form; danger marks what deletes or cuts something off,
+  // the only items with a colour.
   app.createActionDropdown = function createActionDropdown(items, disabled) {
     const wrapper = app.createNode('div', { className: 'action-dropdown' });
     const trigger = app.createActionButton({
@@ -3537,6 +3540,7 @@
     (items || []).forEach((item) => {
       const button = app.createActionButton(item);
       button.setAttribute('role', 'menuitem');
+      if (item.danger) button.classList.add('is-danger');
       menu.appendChild(button);
     });
     wrapper.appendChild(trigger);

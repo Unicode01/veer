@@ -276,8 +276,9 @@
     const pending = app.isRowPending('device', device.mac);
     const readOnly = app.state.readOnly === true;
     const dropdown = app.createActionDropdown(actions.map((action) => ({
-      className: action === 'remove' ? 'btn-device-action btn-device-remove' : 'btn-device-action',
+      className: 'btn-device-action',
       text: app.t('devices.action.' + action),
+      danger: action === 'block' || action === 'remove',
       dataset: { deviceAction: action, mac: device.mac },
       disabled: pending
     })), pending || readOnly);

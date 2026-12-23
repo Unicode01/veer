@@ -587,7 +587,7 @@ Later packets (not SYN) of a TCP connection whose entries were deleted cannot cr
 
 ### 8.3 The page
 
-- A last column, "Actions", in every row with the panel's existing action menu: "Limit…", "Block" ("Unblock" when the device is blocked), "Clear policy" (only with a limit or a block) and "Reserve IP…" (see 8.4).
+- A last column, "Actions", in every row with the panel's existing action menu: "Limit", "Block" ("Unblock" when the device is blocked; red, like everything in the menus that deletes or cuts something off), "Clear policy" (only with a limit or a block) and "Reserve IP" (see 8.4). Menu labels are plain words without an ellipsis, on every page.
 - Limit: two number fields in a dialog, upload and download, in Mbit/s, decimals allowed, empty or 0 for no limit, at most 10000 (the limit of the API is 10,000,000 kbit/s). When submitted, the values are multiplied by 1000 and rounded to kbit/s (`upload_kbps`, `download_kbps`), and the current block is sent along (the API replaces the policy as a whole). Errors from the API are shown in the dialog; when the dialog was closed before the answer, a notification names the device.
 - Block: a confirmation first (stating the scope of 8.1), then `blocked: true` with the current limits. When it succeeds, a message says how many connections were evicted. Unblocking needs no confirmation and writes `blocked: false`, keeping the limits.
 - Clear policy: `DELETE /api/devices/{mac}/policy`, without a confirmation.

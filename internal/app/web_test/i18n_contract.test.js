@@ -79,6 +79,29 @@ test('WebUI locale dictionaries expose the same unique keys', () => {
   assert.deepEqual(duplicateOrMissing, []);
 });
 
+test('row menus: labels without an ellipsis, a colour for what deletes', () => {
+  const translations = loadTranslations();
+  let labels = 0;
+  let deletes = 0;
+  for (const name of ['devices', 'egress_nats', 'ipv6_assignments', 'managed_networks', 'ranges', 'rules', 'sites']) {
+    const source = fs.readFileSync(path.join(webRoot, 'js', name + '.js'), 'utf8');
+    assert.match(source, /createActionDropdown\(/, name);
+    // An item is its class, its text and the line after it.
+    for (const [, className, key, next] of source.matchAll(/className: '(btn-[\w-]+)',\s+text: app\.t\('([\w.]+)'\),([^\n]*\n[^\n]*)/g)) {
+      labels += 1;
+      for (const dictionary of Object.values(translations)) assert.doesNotMatch(dictionary[key], /(…|\.\.\.)$/, key);
+      if (!className.startsWith('btn-delete')) continue;
+      deletes += 1;
+      assert.match(next, /danger: true/, name + ': ' + className);
+    }
+  }
+  assert.ok(labels >= 15, 'labels found: ' + labels);
+  assert.equal(deletes, 7);
+  for (const dictionary of Object.values(translations)) {
+    for (const [key, text] of Object.entries(dictionary)) if (key.startsWith('devices.action.')) assert.doesNotMatch(text, /(…|\.\.\.)$/, key);
+  }
+});
+
 test('WebUI static translation references exist in every locale', () => {
   const translations = loadTranslations();
   const references = staticTranslationReferences();

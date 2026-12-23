@@ -116,14 +116,6 @@
 }
 
 /* Action buttons */
-.btn-delete,
-.btn-delete-egress-nat,
-.btn-delete-ipv6-assignment,
-.btn-delete-managed-network,
-.btn-delete-managed-network-reservation {
-    color: var(--danger-text);
-}
-
 .btn-edit,
 .btn-edit-range,
 .btn-edit-site,
@@ -400,7 +392,7 @@ button:disabled { opacity: .45; }
 kbd { font-size: var(--fs-xs); font-weight: 400; }
 .patchbay .mini-btn, .drawer-cancel, .patchbay .ghost-btn { min-height: 28px; padding: 4px 8px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink-2); border-radius: var(--r-md); box-shadow: none; }
 .patchbay .mini-btn:hover, .drawer-cancel:hover, .patchbay .ghost-btn:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); box-shadow: none; transform: none; }
-.patchbay .mini-btn-danger, .patchbay .btn-delete, .patchbay .btn-delete-egress-nat, .patchbay .btn-delete-ipv6-assignment { color: var(--danger); }
+.patchbay .mini-btn-danger { color: var(--danger); }
 .patchbay .resource-actions .quick-edit { border-color: transparent; background: transparent; }
 .modal-content { border-radius: var(--r-lg); box-shadow: var(--shadow-pop); }
 .confirm-dialog h2 { font-size: var(--fs-xl); font-weight: 500; }

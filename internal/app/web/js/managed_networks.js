@@ -1736,6 +1736,7 @@
       actions.push({
         className: 'btn-delete-managed-network',
         text: app.t('common.delete'),
+        danger: true,
         dataset: { id: item.id },
         disabled: pending
       });
@@ -2130,6 +2131,7 @@
         {
           className: 'btn-delete-managed-network-reservation',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: item.id },
           disabled: pending
         }

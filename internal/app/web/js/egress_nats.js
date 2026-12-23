@@ -692,6 +692,7 @@
         {
           className: 'btn-delete-egress-nat',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: item.id },
           disabled: pending
         }
