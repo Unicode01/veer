@@ -861,7 +861,13 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
                 Map::from_iter([(op.to_string(), json!([object]))])
             };
             let body = rule_batch(kind, body)?;
-            print_json(out, &client.json("POST", "/api/rules/validate", Some(&body))?)
+            // The answer is a 200 either way; a script goes by the exit code.
+            let answer = client.json("POST", "/api/rules/validate", Some(&body))?;
+            print_json(out, &answer)?;
+            if answer.get("valid").and_then(Value::as_bool) != Some(true) {
+                bail!("not valid: {}", or_dash(text(&answer, "error")));
+            }
+            Ok(())
         }
         "batch" if kind.noun == "rule" => {
             args.only(&["data", "file"])?;
@@ -1017,10 +1023,13 @@ fn run_drops(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()>
         view = client.json("GET", DROPS_PATH, None)?;
     }
     if args.switch("json") {
-        return print_json(out, &view);
+        print_json(out, &view)?;
     }
     if let Some(err) = view.get("error").and_then(Value::as_str) {
         bail!("{err}");
+    }
+    if args.switch("json") {
+        return Ok(());
     }
     let entries = view.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
     if entries.is_empty() {
@@ -1541,7 +1550,7 @@ fn kind_usage(noun: &str) -> String {
         text.push_str(&format!("  veer {noun} toggle ID\n"));
     }
     match noun {
-        "rule" => text.push_str("  veer rule validate [--set FIELD=VALUE ...] [--file FILE]\n  veer rule batch --file FILE\n"),
+        "rule" => text.push_str("  veer rule validate [--set FIELD=VALUE ...] [--file FILE]   (fails when it is not valid)\n  veer rule batch --file FILE\n"),
         "network" => text.push_str("  veer network status\n  veer network reload\n  veer network repair\n  veer network persist-bridge ID\n"),
         "reservation" => text.push_str("  veer reservation candidates\n"),
         _ => {}

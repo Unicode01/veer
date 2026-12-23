@@ -59,16 +59,27 @@ fn strings(words: &[&str]) -> Vec<String> {
 }
 
 fn run_on(transport: &dyn ApiTransport, words: &[&str]) -> Result<String> {
-    let args = CliArgs::parse(&strings(&words[1..]))?;
     let mut out = Vec::new();
+    run_into(transport, words, &mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn run_into(transport: &dyn ApiTransport, words: &[&str], out: &mut Vec<u8>) -> Result<()> {
+    let args = CliArgs::parse(&strings(&words[1..]))?;
     if words[0] == "plugin" {
         let sub = args.positional.first().cloned().unwrap_or_default();
         let rest = CliArgs::parse(&strings(&words[2..]))?;
-        run_plugin_api_command_with(&sub, &rest, transport, &mut std::io::empty(), &mut out)?;
+        run_plugin_api_command_with(&sub, &rest, transport, &mut std::io::empty(), out)
     } else {
-        run_api_command_with(words[0], &args, transport, &mut std::io::empty(), &mut out)?;
+        run_api_command_with(words[0], &args, transport, &mut std::io::empty(), out)
     }
-    Ok(String::from_utf8(out).unwrap())
+}
+
+/// What a command that fails has printed before, and its error.
+fn printed_and_failed(transport: &dyn ApiTransport, words: &[&str]) -> (Value, String) {
+    let mut out = Vec::new();
+    let failed = run_into(transport, words, &mut out).expect_err("an error");
+    (serde_json::from_slice(&out).unwrap(), format!("{failed:#}"))
 }
 
 fn run(f: &Fixture, words: &[&str]) -> Result<String> {
@@ -131,6 +142,10 @@ fn a_rule_goes_through_its_whole_life() {
 
     let validated = run(&f, &["rule", "validate", "--set", "in_ip=0.0.0.0", "--set", "in_port=9090", "--set", "out_ip=192.0.2.12", "--set", "out_port=90"]).unwrap();
     assert!(validated.contains("\"valid\": true"), "{validated}");
+    // One that conflicts is told as the API does, and by the exit code.
+    let (answer, failed) = printed_and_failed(&f.transport, &["rule", "validate", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.12", "--set", "out_port=90"]);
+    assert_eq!(answer["valid"], false);
+    assert!(failed.starts_with("not valid: create[1] in_port: listener conflicts with rule #1"), "{failed}");
     assert_eq!(run(&f, &["rule", "delete", "1"]).unwrap(), "deleted rule 1\n");
     assert_eq!(run(&f, &["rule", "list"]).unwrap().lines().count(), 1);
 }
@@ -542,7 +557,10 @@ wan0: the card counted 15 missed, 0 receive errors, 0 send errors
     drop(calls);
     let quiet = scripted(&[(200, r#"{"state":"finished","elapsed_seconds":10.0,"entries":[]}"#)]);
     assert_eq!(run_on(&quiet, &["drops"]).unwrap(), "no packets dropped in 10.0 s\n");
-    assert_eq!(err(run_on(&scripted(&[(200, r#"{"state":"finished","error":"no map"}"#)]), &["drops"])), "no map");
+    let failed = [(200, r#"{"state":"finished","error":"no map"}"#)];
+    assert_eq!(err(run_on(&scripted(&failed), &["drops"])), "no map");
+    let (view, error) = printed_and_failed(&scripted(&failed), &["drops", "--json"]);
+    assert_eq!((view["state"].as_str(), error.as_str()), (Some("finished"), "no map"));
     assert_eq!(err(run_on(&scripted(&[]), &["drops", "--seconds", "0"])), "--seconds wants a number above 0");
 }
 
