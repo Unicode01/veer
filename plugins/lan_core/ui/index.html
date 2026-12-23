@@ -204,12 +204,14 @@
           'empty.status': '还没有已应用的 LAN 状态。',
           'empty.plan': '还没有生成出站 NAT 配置。',
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
           'error.keyRequired': '请输入新 LAN 名称。',
           'error.protocolRequired': '至少选择一种协议。',
           'error.bridgeInvalid': 'Bridge 名称无效（1–15 个字符，不能包含空白、/、\\ 或 :）。',
           'error.mtuInvalid': 'MTU 必须是 576 到 65535 之间的整数。',
           'error.subnetIdInvalid': 'IPv6 子网编号必须是 0 到 65535 之间的整数。',
           'error.portEqualsBridge': '成员端口不能与 Bridge 同名。',
+          'error.dhcpRange': '地址池必须在 {{cidr}} 所在的网段内，并且不能包含这个地址。请修改地址池，或留空使用默认范围。',
           'error.manualDnsRequired': '手动 DNS 模式至少需要填写一个 DNS 服务器 IP。',
           'toast.loaded': 'LAN 配置已加载。',
           'toast.applied': 'LAN bridge 已应用。',
@@ -407,12 +409,14 @@
           'empty.status': 'No applied LAN status yet.',
           'empty.plan': 'No generated outbound NAT config yet.',
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
           'error.keyRequired': 'Enter a new LAN name.',
           'error.protocolRequired': 'Select at least one protocol.',
           'error.bridgeInvalid': 'Invalid bridge interface name (1–15 chars, no spaces, /, \\ or :).',
           'error.mtuInvalid': 'MTU must be an integer between 576 and 65535.',
           'error.subnetIdInvalid': 'IPv6 subnet ID must be an integer between 0 and 65535.',
           'error.portEqualsBridge': 'Member ports must not include the bridge itself.',
+          'error.dhcpRange': 'The address pool has to lie in the network of {{cidr}} and leave out that address. Change the pool, or leave it blank for the default range.',
           'error.manualDnsRequired': 'Manual DNS mode requires at least one DNS server IP.',
           'toast.loaded': 'LAN profile loaded.',
           'toast.applied': 'LAN bridge applied.',
@@ -518,9 +522,7 @@
       // The stored profile's mode: a profile already in local mode keeps
       // the option selectable whatever DNS Core says now.
       let storedDNSMode = '';
-      // Until the stored profiles have been read the form shows defaults: the
-      // panel refuses to apply those and says why, and what the plugin makes of
-      // them is of no interest.
+      // Until the stored profiles have been read the form shows defaults.
       let profilesRead = false;
       // Edits not applied yet: switching LAN or reloading asks first.
       let formDirty = false;
@@ -893,7 +895,6 @@
           throw new Error(T('error.subnetIdInvalid'));
         }
         const addrList = csv(addresses.value);
-        const firstV4 = addrList.find(function (a) { return !a.includes(':'); }) || '';
         const mode = dnsMode.value || 'auto';
         const dnsList = csv(dnsServers.value);
         if (mode === 'manual' && !dnsList.length) throw new Error(T('error.manualDnsRequired'));
@@ -913,7 +914,6 @@
           auto_egress_nat: autoNAT.checked,
           auto_ipv6_pd: autoIPv6PD.checked,
           dhcpv4_enabled: dhcpv4Enabled.checked,
-          dhcpv4_cidr: firstV4,
           dhcpv4_pool_start: dhcpv4PoolStart.value.trim(),
           dhcpv4_pool_end: dhcpv4PoolEnd.value.trim(),
           dns_mode: mode,
@@ -1121,15 +1121,21 @@
       // whether the form is stored.
       async function apply(button) {
         if (readOnly() || pendingButton) return;
+        if (!profilesRead) {
+          setStatus('status.applyFailed');
+          notifyError(new Error(T('error.notLoaded')));
+          return false;
+        }
         let p;
         let check;
         setBusy(button, true, T('status.checking'));
         try {
           p = payload();
-          check = profilesRead ? await checkNetwork(p) : {};
+          check = await checkNetwork(p);
         } catch (e) {
           setStatus('status.applyFailed');
-          notifyError(e);
+          const range = /DHCPv4 range has to lie in the network of (\S+)/.exec(String((e && e.message) || ''));
+          notifyError(range ? new Error(T('error.dhcpRange', { cidr: range[1] })) : e);
           return false;
         } finally {
           setBusy(button, false);

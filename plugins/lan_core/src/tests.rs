@@ -13,6 +13,8 @@ struct Net {
     gro: BTreeMap<String, bool>,
     /// Links whose delete fails.
     undeletable: std::collections::BTreeSet<String>,
+    /// Links the plugin created and did not release: it may delete no other.
+    owned: std::collections::BTreeSet<String>,
 }
 
 fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
@@ -38,6 +40,7 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
             let index = n.next;
             n.next += 1;
             n.links.insert(name.clone(), json!({"name": name, "ifindex": index, "kind": "bridge", "up": true, "mtu": args[0]["mtu"]}));
+            n.owned.insert(name.clone());
         }
         let mut link = n.links[&name].clone();
         link["created"] = json!(created);
@@ -70,9 +73,16 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         if n.undeletable.contains(name) {
             return Err(format!("delete {name}: device or resource busy"));
         }
+        if !n.owned.remove(name) {
+            return Err("net.link.delete: only links created and owned by this plugin may be deleted".to_string());
+        }
         n.links.remove(name);
         Ok(Value::Null)
     });
+    let m = net.clone();
+    fake.adapter("net.link.release", move |args| Ok(json!(m.lock().unwrap().owned.remove(args[0].as_str().unwrap()))));
+    let m = net.clone();
+    fake.adapter("net.link.owned", move |_| Ok(m.lock().unwrap().owned.iter().map(|name| json!({"name": name, "namespace": "host"})).collect()));
     let m = net.clone();
     fake.adapter("net.link.getOffloads", move |args| {
         let (n, name) = (m.lock().unwrap(), args[0].as_str().unwrap());
@@ -198,8 +208,15 @@ fn dhcpv4_stays_on_an_address_that_is_not_lan_cores() {
     assert_eq!(cidr(&h), "10.0.0.1/24");
     h.fake.edit_record("profiles", "default", |profile| profile["dhcpv4_cidr"] = json!("192.168.1.1/24"));
     on_bridge(json!(["10.0.0.1/24"]));
-    h.action("apply_network", dns).unwrap();
+    h.action("apply_network", dns.clone()).unwrap();
     assert_eq!(cidr(&h), "10.0.0.1/24");
+    // A profile from the API may name the bridge otherwise.
+    h.fake.edit_record("profiles", "default", |profile| {
+        *profile = json!({"bridge_interface": "brlan0", "addresses": ["10.0.0.1/24"], "dhcpv4_enabled": true, "dhcpv4_cidr": "192.168.1.1/24"});
+    });
+    on_bridge(json!(["10.0.0.1/24", "192.168.1.1/24"]));
+    h.action("apply_network", dns).unwrap();
+    assert_eq!(cidr(&h), "192.168.1.1/24");
 }
 
 /// Go by what the host refuses (veer-managednet, reservation_ipv4.rs).
@@ -245,6 +262,76 @@ fn a_teardown_gets_done_without_the_links_that_are_gone() {
     h.action("teardown", json!({"lan_id": "default"})).unwrap();
     let status = h.fake.data("status", "default");
     assert_eq!((status["phase"].clone(), status["cleanup_errors"].clone()), (json!("deleted"), json!([])), "{status}");
+}
+
+/// A bridge that was preserved once is not LAN Core's to delete, and one a
+/// partial teardown deleted is not there to delete again: a repeat gets done.
+#[test]
+fn a_teardown_can_be_repeated_until_it_is_done() {
+    let (net, mut h) = fixture(None);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "preserve_bridge": true})).unwrap();
+    h.action("apply_network", json!({"lan_id": "default", "preserve_bridge": false})).unwrap();
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
+    assert!(net.lock().unwrap().links.contains_key("brlan0"), "it is somebody else's now");
+
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan1", "ports": ["lanp0", "lanp1"]})).unwrap();
+    let fake = h.fake.clone();
+    let stuck = Arc::new(Mutex::new(true));
+    let flag = stuck.clone();
+    h.fake.adapter("net.link.clearMaster", move |args| {
+        if *flag.lock().unwrap() { Err("net.link.clearMaster: device or resource busy".to_string()) } else { fake.call_builtin("net.link.clearMaster", args) }
+    });
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status["bridge_created"].clone()), (json!("delete_partial"), json!(false)), "{status}");
+    assert!(!net.lock().unwrap().links.contains_key("brlan1"));
+    *stuck.lock().unwrap() = false;
+    let m = net.clone();
+    h.fake.adapter("net.link.clearMaster", move |args| {
+        m.lock().unwrap().links.get_mut(args[0].as_str().unwrap()).unwrap().as_object_mut().unwrap().remove("master_name");
+        Ok(Value::Null)
+    });
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
+
+    // One that is still there and still its own is tried again.
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan2"})).unwrap();
+    net.lock().unwrap().undeletable.insert("brlan2".into());
+    for _ in 0..2 {
+        h.action("teardown", json!({"lan_id": "default"})).unwrap();
+        let status = h.fake.data("status", "default");
+        assert_eq!((status["phase"].clone(), status["bridge_created"].clone()), (json!("delete_partial"), json!(true)), "{status}");
+    }
+    net.lock().unwrap().undeletable.clear();
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
+    assert!(!net.lock().unwrap().links.contains_key("brlan2"));
+}
+
+/// The page sends the range with every apply, as it is in the form.
+#[test]
+fn a_dhcpv4_range_the_host_would_not_serve_is_refused_before_the_apply() {
+    let (_, mut h) = fixture(None);
+    let page = |address: &str, start: &str| json!({"lan_id": "default", "addresses": [address], "dhcpv4_enabled": true, "dhcpv4_pool_start": start, "dhcpv4_pool_end": if start.is_empty() { "" } else { "192.168.1.200" }});
+    h.action("apply_network", page("192.168.1.1/24", "192.168.1.100")).unwrap();
+    for address in ["192.168.1.150/24", "10.0.0.1/24"] {
+        let err = h.action("check_network", page(address, "192.168.1.100")).unwrap_err().to_string();
+        assert!(err.contains("the DHCPv4 range has to lie in the network of") && err.contains(address), "{err}");
+        h.query("check_network", page(address, ""));
+        h.query("check_network", js::merge(&page(address, "192.168.1.100"), &json!({"dhcpv4_enabled": false})));
+    }
+    h.query("check_network", page("192.168.1.2/24", "192.168.1.100"));
+    // No address, no DHCPv4: the page shows a note about it.
+    h.query("check_network", js::merge(&page("192.168.1.1/24", "192.168.1.100"), &json!({"addresses": [], "dhcpv4_cidr": ""})));
+    // A stored one goes on being repaired and torn down.
+    h.fake.edit_record("profiles", "default", |profile| profile["dhcpv4_pool_start"] = json!("10.0.0.5"));
+    h.reconcile().unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "applied");
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
 }
 
 #[test]

@@ -329,7 +329,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "87f07f078a5a7331c910311b3ce0f75d045d90440a180098c93ddbbfc9944fd0",
+        "sha256": "1ba1d88978d4bffd99b7dbf76f2f35aa13afc37c45eb676520df1c0f7e451ad0",
         "page": "lan",
         "page_title": "LAN",
         "resources": [

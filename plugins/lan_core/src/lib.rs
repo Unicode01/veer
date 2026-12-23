@@ -474,10 +474,17 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let gone = || !now.is_empty() && !addresses(&raw).iter().any(|cidr| host_part(cidr) == host_part(&derived)) && !on_bridge_by_others(host, &key, &raw, &derived);
     if g(source, "dhcpv4_cidr").is_null() && !derived.is_empty() && (followed || gone()) {
         raw["dhcpv4_cidr"] = Value::Null;
-        // The gateway is the LAN's address, which is what none means. The host
-        // refuses another one, and a range the address lies in.
-        let mut left = vec!["dhcpv4_gateway"];
-        if !reservations::pool_fits(&now, &js::text(g(&raw, "dhcpv4_pool_start")), &js::text(g(&raw, "dhcpv4_pool_end"))) {
+    }
+    // What goes with an address before leaves as well: the host takes no
+    // gateway but the address, which is what none means, and no range the
+    // address lies in.
+    let served = first_text(&[g(&raw, "dhcpv4_cidr"), &json!(now)]);
+    if !served.is_empty() {
+        let mut left = Vec::new();
+        if js::text(g(&raw, "dhcpv4_gateway")) != host_part(&served) {
+            left.push("dhcpv4_gateway");
+        }
+        if !dhcpv4_pool_fits(&served, &raw) {
             left.extend(["dhcpv4_pool_start", "dhcpv4_pool_end"]);
         }
         for field in left {
@@ -489,6 +496,10 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     Ok(Plan { profile: normalize_profile(&key, &raw)?, key })
 }
 
+fn dhcpv4_pool_fits(cidr: &str, profile: &Value) -> bool {
+    reservations::pool_fits(cidr, &js::text(g(profile, "dhcpv4_pool_start")), &js::text(g(profile, "dhcpv4_pool_end")))
+}
+
 fn host_part(cidr: &str) -> &str {
     cidr.split('/').next().unwrap_or_default()
 }
@@ -497,16 +508,27 @@ fn host_part(cidr: &str) -> &str {
 /// Core: DHCPv4 may be meant to serve that network.
 fn on_bridge_by_others(host: &Host, key: &str, profile: &Value, cidr: &str) -> bool {
     let holds = |addresses: &Value| js::array(addresses).iter().any(|address| host_part(&js::text(address)) == host_part(cidr));
-    let bridge = safe_iface_name(g(profile, "bridge"));
+    let bridge = profile_bridge(profile);
     let own = previous_status(host, key).is_ok_and(|status| js::text(g(&status, "phase")) != "deleted" && holds(g(&status, "bridge_addresses")));
     !own && !bridge.is_empty() && host.call("net.link.get", json!([bridge])).is_ok_and(|link| holds(g(&link, "addresses")))
+}
+
+/// The bridge a stored profile names, which may be from the API.
+fn profile_bridge(profile: &Value) -> String {
+    safe_iface_name(js::first(&[g(profile, "bridge"), g(profile, "bridge_interface"), &json!("br-lan")]))
 }
 
 /// What applying a profile comes to, for the page to ask before it does:
 /// refused like the apply itself, or the key the profile gets, the addresses
 /// that LAN loses and whether the profile is stored like this already.
+/// A DHCPv4 range the host will not serve is refused here alone: a stored
+/// profile with one has to go on being repaired and torn down.
 fn check_network(host: &Host, payload: &Value) -> Result<Value> {
     let plan = load_plan(host, payload)?;
+    let cidr = js::text(g(&plan.profile, "dhcpv4_cidr"));
+    if js::is_true(g(&plan.profile, "dhcpv4_enabled")) && !cidr.is_empty() && !dhcpv4_pool_fits(&cidr, &plan.profile) {
+        bail!("the DHCPv4 range has to lie in the network of {cidr} and leave out that address");
+    }
     let status = previous_status(host, &plan.key)?;
     let held = if js::text(g(&status, "phase")) == "deleted" { &Value::Null } else { g(&status, "bridge_addresses") };
     let stored = host.resources_get("profiles", &plan.key)?.is_some_and(|record| !js::is_false(g(&record, "enabled")) && record["data"] == plan.profile);
@@ -727,19 +749,32 @@ fn delete_retired_bridges(host: &Host, key: &str, bridges: Vec<String>, errors: 
         .unwrap_or_default()
         .iter()
         .filter(|record| !record.is_null() && record_token(record) != key)
-        .map(|record| safe_iface_name(js::first(&[g(g(record, "data"), "bridge"), g(g(record, "data"), "bridge_interface"), &json!("br-lan")])))
+        .map(|record| profile_bridge(g(record, "data")))
         .collect();
     let mut left = Vec::new();
     for bridge in bridges {
         if in_use.contains(&bridge) || !link_exists(host, &bridge) {
             continue;
         }
-        if let Err(err) = host.call("net.link.delete", json!([bridge])) {
+        if let Err(err) = delete_bridge(host, &bridge) {
             errors.push(format!("retired bridge {bridge}: {err}"));
             left.push(bridge);
         }
     }
     left
+}
+
+/// Deletes a bridge LAN Core created. With one that is gone, or that is not
+/// its own any more (a preserved one is released), nothing is left to do.
+fn delete_bridge(host: &Host, bridge: &str) -> Result<()> {
+    let Err(err) = host.call("net.link.delete", json!([bridge])) else {
+        return Ok(());
+    };
+    let own = || host.call("net.link.owned", json!([])).map_or(true, |links| js::array(&links).iter().any(|link| js::text(g(link, "name")) == bridge));
+    if link_exists(host, bridge) && own() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn cleanup_managed_bridge_state(host: &Host, previous: &Value, profile: &Value) -> Vec<String> {
@@ -835,7 +870,7 @@ fn teardown_network(host: &Host, plan: &Plan) -> Result<()> {
     let preserve = js::is_true(&profile["preserve_bridge"]);
     let bridge_delete_skipped = !preserve && !bridge_delete_allowed;
     if bridge_delete_allowed {
-        if let Err(err) = host.call("net.link.delete", json!([bridge_name])) {
+        if let Err(err) = delete_bridge(host, &bridge_name) {
             bridge_error = err.to_string();
         }
     }
@@ -847,7 +882,8 @@ fn teardown_network(host: &Host, plan: &Plan) -> Result<()> {
         "phase": phase,
         "lan_id": plan.key,
         "bridge": profile["bridge"],
-        "bridge_created": bridge_was_plugin_created,
+        // Until it is deleted: a repeat has nothing to look for then.
+        "bridge_created": bridge_was_plugin_created && (!bridge_delete_allowed || !bridge_error.is_empty()),
         "bridge_preserved": profile["preserve_bridge"],
         "preserve_bridge": profile["preserve_bridge"],
         "bridge_delete_skipped": bridge_delete_skipped,
@@ -886,7 +922,7 @@ fn should_delete_bridge(previous: &Value, profile: &Value) -> bool {
 }
 
 fn bridge_delete_skip_reason(previous: &Value) -> &'static str {
-    if js::is_true(g(previous, "bridge_created")) && js::text(g(previous, "phase")) == "deleted" {
+    if js::text(g(previous, "phase")) == "deleted" {
         return "previous lan_core status already deleted this plugin-created bridge";
     }
     "no previous lan_core status proves this bridge was plugin-created"
