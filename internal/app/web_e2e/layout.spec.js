@@ -47,8 +47,8 @@ function listFixtures() {
     address: '2001:db8:85a3:120' + i + '::', prefix_len: 64, remark, enabled: true, runtime_status: 'running', runtime_detail: ''
   }));
   const devices = [
-    ['desktop-7950x', ['192.168.1.101', 'fe80::1a2b'], [2.1e6, 11.4e6], {}], ['iPhone-15', ['192.168.1.112'], [24e3, 610e3], {}], ['living-room-tv', ['192.168.1.120'], [18e3, 3.1e6], { download_kbps: 50000 }],
-    ['nas', ['192.168.1.20'], [480e3, 120e3], { upload_kbps: 100000, download_kbps: 500000 }], ['cam-front-door', ['192.168.100.200', 'fe80::60'], [260e3, 4e3], { blocked: true }], ['', ['192.168.1.133'], [0, 0], {}],
+    ['desktop-7950x', ['192.168.1.101', 'fe80::1a2b'], [2.1e6, 11.4e6], {}], ['iPhone-15', ['192.168.1.112'], [24e3, 610e3], {}], ['living-room-tv', ['192.168.1.120'], [18e3, 1047e3], { download_kbps: 50000 }],
+    ['nas', ['192.168.1.20'], [1047e3, 120e3], { upload_kbps: 1048576, download_kbps: 2345678 }], ['cam-front-door', ['192.168.100.200', 'fe80::60'], [260e3, 4e3], { blocked: true }], ['', ['192.168.1.133'], [0, 0], {}],
     ['MacBook-Pro-von-Thomas-Mueller', [V6, 'fe80::1'], [123e6, 987e3], { port: 'enxaabbccddeeff' }], ['printer', [], [0, 0], { online: false, port: '' }]
   ];
   const deviceList = (sample) => ({ enabled: true, capacity: 4095, sampled_at_ms: 1765000000000 + sample * 5000, connections_sampled_at_ms: 1765000000000 + sample * 5000, cleanup_after_days: 30,
@@ -80,11 +80,15 @@ async function showList(page, tab) {
   await expect(rows.nth(5)).toBeVisible();
 }
 
+// The first width of every band of the style sheets is its tightest: text is up to a tenth wider
+// on Linux than on Windows, and a row has no spare room there.
+const PHONE_WIDTHS = [360, 390, 430, 480, 600, 679];
+const WIDTHS = [680, 700, 720, 767, 768, 800, 859, 860, 880, 900, 939, 940, 980, 1023, 1024, 1060, 1080, 1100, 1120, 1200, 1280, 1360, 1366, 1400, 1440, 1460, 1520, 1920];
+
 for (const locale of ['zh-CN', 'en-US']) {
   test('every list keeps its row buttons in view at every width, ' + locale, async ({ page }, testInfo) => {
     await openLists(page, testInfo, locale);
-    const phone = testInfo.project.name.startsWith('mobile');
-    const widths = phone ? [360, 390, 430, 480, 600, 679] : [680, 700, 720, 740, 767, 768, 800, 859, 860, 880, 900, 920, 939, 940, 960, 980, 1000, 1023, 1024, 1060, 1100, 1200, 1280, 1366, 1440, 1920];
+    const widths = testInfo.project.name.startsWith('mobile') ? PHONE_WIDTHS : WIDTHS;
     for (const tab of Object.keys(LISTS)) {
       await page.setViewportSize({ width: widths[widths.length - 1], height: 900 });
       await showList(page, tab);
@@ -106,7 +110,7 @@ for (const locale of ['zh-CN', 'en-US']) {
         }, LISTS[tab]);
         if (!now.buttons || now.past || now.over > 0 || now.page > 0 || now.names.length) out.push({ width, ...now });
       }
-      expect(out, tab).toEqual([]);
+      expect.soft(out, tab).toEqual([]);
     }
   });
 }

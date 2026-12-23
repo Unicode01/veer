@@ -406,25 +406,24 @@
 .patchbay #pluginsTable .plugin-cell-tight > .plugin-text-truncate { white-space: normal; }
 /* Without the device table there are no figures: their columns step aside. */
 #devicesTable.is-uncounted :is(th, td):nth-child(n+4):nth-child(-n+7) { display: none; }
-.device-status { flex-wrap: nowrap; }
 .device-name { font-weight: 600; }
 .device-name.cell-empty { color: var(--ink-3); font-weight: 400; }
 .device-connections .device-sub { font-size: var(--fs-xs); }
 .plugin-table-actions { justify-content: flex-end; }
 
 /* Devices, narrower: long names and IPv6 addresses yield first (the cell's title has them whole), then
-   the interface, the totals and the connections, so the state and the menu stay in view. */
+   the interface, the totals and the connections, so the state and the menu stay in view. The state is
+   the column that gives way in between: its badges go under each other, then break between words, so
+   the table fits whatever the fonts of the system make of the other columns. */
 @media (min-width: 680px) {
+    #devicesTable .device-status .badge { white-space: normal; word-break: keep-all; }
     #devicesTable .device-name { max-width: 20ch; }
     #devicesTable :is(.device-addresses, .device-interface) > span:first-child { display: inline-block; max-width: 17ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 }
-@media (min-width: 680px) and (max-width: 1459px) {
+@media (min-width: 680px) and (max-width: 1519px) {
     .patchbay #devicesTable :is(th, td) { padding-inline: 8px; letter-spacing: 0; }
     /* The menu's column is as wide as the menu, not as its title. */
     #devicesTable th:last-child { font-size: 0; }
-}
-@media (min-width: 680px) and (max-width: 1399px) {
-    .device-status { flex-wrap: wrap; }
 }
 @media (min-width: 680px) and (max-width: 1359px) {
     #devicesTable:not(.is-uncounted) :is(th, td):nth-child(3) { display: none; }
@@ -452,7 +451,10 @@
     .resource-table .resource-name:has(.tag-badge) { min-width: 100px; }
     .patchbay #pluginsTable { min-width: 0; }
     #devicesTable .device-more { display: none; }
-    #devicesTable .device-status .badge { white-space: normal; }
+}
+/* Even a limit of 1048.576 Mbit/s, which cannot break, fits there. */
+@media (min-width: 860px) and (max-width: 879px) {
+    .patchbay #devicesTable :is(th, td) { padding-inline: 4px; }
 }
 
 /* A state is a dot and a word, as in the summary above; what opens a panel is underlined. */

@@ -2026,6 +2026,28 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   var tipFor = null;
   // The part of the page the window shows, or null until it is known.
   var tipView = null;
+  // Where on the screen the pointer last was on the "?" of the open tip. An opening tip may scroll the
+  // page, which takes the "?" from under the pointer: one that still rests about there has not left it.
+  // Only screen pixels are compared, because those of a zoomed page have another size.
+  var tipPoint = null;
+  function atTipPoint(event) {
+    return !!tipPoint && tipFor.isConnected &&
+      Math.abs(event.screenX - tipPoint.x) <= 12 && Math.abs(event.screenY - tipPoint.y) <= 12;
+  }
+  // The scroll waits until the pointer rests: one that only passes over a "?" scrolls nothing, and
+  // one that still moves would leave the tip behind.
+  var tipRest = 0;
+  function dropTipReveal() {
+    clearTimeout(tipRest);
+    tipRest = 0;
+  }
+  function revealTipAtRest() {
+    dropTipReveal();
+    tipRest = setTimeout(function () {
+      tipRest = 0;
+      fitTip(true);
+    }, 120);
+  }
   function tipButton(text) {
     var el = document.createElement('button');
     el.type = 'button';
@@ -2071,7 +2093,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       if (opens) revealElement(tipBox);
     }).observe(document.documentElement);
   }
-  function showTip(el) {
+  function showTip(el, hovered) {
     var text = el.getAttribute('aria-label') || '';
     if (!text || !document.body) return;
     if (!tipBox) {
@@ -2081,6 +2103,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       tipBox.setAttribute('role', 'tooltip');
     }
     if (tipFor && tipFor !== el) tipFor.removeAttribute('aria-describedby');
+    if (tipFor !== el) tipPoint = null;
     if (!tipBox.isConnected) document.body.appendChild(tipBox);
     tipFor = el;
     tipBox.textContent = text;
@@ -2088,24 +2111,45 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     el.setAttribute('aria-describedby', tipBox.id);
     tipView = null;
     placeTip();
-    fitTip(true);
+    dropTipReveal();
+    fitTip(!hovered);
+    if (hovered) revealTipAtRest();
   }
   function hideTip() {
     if (tipFor) tipFor.removeAttribute('aria-describedby');
     tipFor = null;
+    tipPoint = null;
+    dropTipReveal();
     if (tipBox) tipBox.hidden = true;
   }
   function tipOf(target) {
     return target && target.closest ? target.closest('.veer-tip') : null;
   }
-  document.addEventListener('mouseover', function (event) {
-    var el = tipOf(event.target);
-    if (el && el !== tipFor) showTip(el);
-  });
-  document.addEventListener('mouseout', function (event) {
-    var el = tipOf(event.target);
-    if (el && el === tipFor && !el.contains(event.relatedTarget) && document.activeElement !== el) hideTip();
-  });
+  // Where the pointer is now: on a node, or out of the page when there is none. A "?" opens as the
+  // pointer enters it, or as it moves on from the point where it held another tip open.
+  function pointerOver(event, node, enters) {
+    var el = tipOf(node);
+    if (!el || el !== tipFor) {
+      if (node && atTipPoint(event)) return;
+      var held = !!tipPoint;
+      tipPoint = null;
+      if (el && (enters || held)) showTip(el, true);
+      else if (tipFor && document.activeElement !== tipFor) hideTip();
+    }
+    if (!el || el !== tipFor) return;
+    tipPoint = { x: event.screenX, y: event.screenY };
+    if (tipRest) revealTipAtRest();
+  }
+  document.addEventListener('mouseover', function (event) { pointerOver(event, event.target, true); });
+  document.addEventListener('mouseout', function (event) { pointerOver(event, event.relatedTarget, false); });
+  document.addEventListener('mousemove', function (event) { pointerOver(event, event.target, false); });
+  // Scrolling on, the person leaves the tip behind.
+  document.addEventListener('wheel', function (event) {
+    if (!tipPoint) return;
+    tipPoint = null;
+    dropTipReveal();
+    if (tipOf(event.target) !== tipFor && document.activeElement !== tipFor) hideTip();
+  }, { passive: true });
   document.addEventListener('focusin', function (event) {
     var el = tipOf(event.target);
     if (el) showTip(el);
@@ -2141,7 +2185,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (el) {
       event.preventDefault();
       showTip(el);
-    } else if (tipFor) hideTip();
+    } else if (tipFor && !atTipPoint(event)) hideTip();
   });
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape' || !tipFor) return;

@@ -9,10 +9,10 @@ test.afterEach(async ({ page }) => {
 });
 
 // Timers and Date.now run ten times as fast in the panel and in the plugin's
-// frame. page.clock does not reach a sandboxed frame, and an init script may
+// frame, or at another speed. page.clock does not reach a sandboxed frame, and an init script may
 // come there after the page's own scripts, so the panel hands it over.
 const SPEED = 10;
-async function fastTime(page) {
+async function fastTime(page, speed = SPEED) {
   await page.addInitScript((speed) => {
     if (window !== window.top) return;
     const speedUp = (speed) => {
@@ -27,7 +27,7 @@ async function fastTime(page) {
       configurable: true,
       set(html) { set.call(this, html.replace(/<head[^>]*>/, (head) => head + '<script>(' + speedUp + ')(' + speed + ')</' + 'script>')); }
     });
-  }, SPEED);
+  }, speed);
 }
 const pass = (page, seconds) => page.waitForTimeout(seconds * 1000 / SPEED);
 
@@ -150,38 +150,44 @@ test('a plugin confirmation answered after half a minute still counts', async ({
   await expect.poll(answer).toBe(true);
 });
 
-const tipText = 'Which exit a client takes is decided by the first rule that names it, by its address or by its network. '.repeat(3).trim();
-const tipPage = `<!doctype html>
+const tipText = 'Which exit a client takes is decided by the first rule that names it, by its address or by its network. '.repeat(4).trim();
+const tipPage = (rowHeight) => `<!doctype html>
 <html><head><meta charset="utf-8"><title>Tips</title></head>
 <body><main class="veer-page"><div id="rows"></div></main>
 <script>
   for (var i = 0; i < 60; i++) {
     var row = document.createElement('div');
-    row.style.height = '40px';
+    row.style.height = '${rowHeight}px';
     row.append('Row ' + i + ' ', window.VeerPluginHost.tip(${JSON.stringify(tipText)}));
     document.getElementById('rows').append(row);
   }
 </script></body></html>`;
 
-test('a help tip opens where the window shows it', async ({ page }, testInfo) => {
-  const { width } = page.viewportSize();
-  await page.setViewportSize({ width, height: 800 });
-  const frame = await openFixturePage(page, testInfo, tipPage);
+const isPhone = (testInfo) => testInfo.project.name.startsWith('mobile');
+
+async function openTipPage(page, testInfo, rowHeight = 40) {
+  await page.setViewportSize({ width: page.viewportSize().width, height: 800 });
+  const frame = await openFixturePage(page, testInfo, tipPage(rowHeight));
   const box = frame.locator('#veer-tip-box');
-  const phone = testInfo.project.name.startsWith('mobile');
   // Puts the top of a row's "?" at a height in the window and opens its tip.
   const openTipAt = async (row, y) => {
     const tip = frame.locator('.veer-tip').nth(row);
     await page.evaluate((by) => window.scrollBy({ top: by, behavior: 'instant' }), (await tip.boundingBox()).y - y);
     await expect.poll(async () => Math.abs((await tip.boundingBox()).y - y)).toBeLessThan(2);
-    if (phone) await tip.tap(); else await tip.hover();
+    if (isPhone(testInfo)) await tip.tap(); else await tip.hover();
     await expect(box).toBeVisible();
     return tip;
   };
   const place = async (tip) => {
     const t = await box.boundingBox(), at = await tip.boundingBox(), bar = await page.locator('.topbar').boundingBox();
-    return { side: t.y > at.y ? 'below' : 'above', shown: t.y >= bar.y + bar.height && t.y + t.height <= page.viewportSize().height };
+    return t && { side: t.y > at.y ? 'below' : 'above', shown: t.y >= bar.y + bar.height && t.y + t.height <= page.viewportSize().height };
   };
+  const isOpen = (tip) => tip.evaluate((el) => el.hasAttribute('aria-describedby'));
+  return { frame, box, openTipAt, place, isOpen };
+}
+
+test('a help tip opens where the window shows it', async ({ page }, testInfo) => {
+  const { box, openTipAt, place } = await openTipPage(page, testInfo);
   const closeTip = async (tip) => { await tip.press('Escape'); await expect(box).toBeHidden(); };
 
   let tip = await openTipAt(20, 300);
@@ -196,15 +202,98 @@ test('a help tip opens where the window shows it', async ({ page }, testInfo) =>
   await closeTip(tip);
 
   // No room on either side: the dashboard scrolls the tip into view.
-  await page.setViewportSize({ width, height: 330 });
+  await page.setViewportSize({ width: page.viewportSize().width, height: 330 });
   tip = await openTipAt(30, 190);
-  await expect.poll(async () => (await place(tip)).shown).toBe(true);
+  await expect.poll(async () => (await place(tip))?.shown).toBe(true);
+});
+
+// The scroll that shows the whole tip takes the "?" from under a pointer that rests on it.
+async function openScrolledTips(page, testInfo, rowHeight) {
+  const tips = await openTipPage(page, testInfo, rowHeight);
+  await page.setViewportSize({ width: page.viewportSize().width, height: 330 });
+  const openScrolled = async (row) => {
+    const tip = await tips.openTipAt(row, 190);
+    await expect.poll(async () => (await tips.place(tip))?.shown).toBe(true);
+    // Past the scroll, when the browser looks again at what is under the pointer.
+    await page.waitForTimeout(400);
+    expect(Math.abs((await tip.boundingBox()).y - 190), 'how far the "?" went').toBeGreaterThan(24);
+    expect(await tips.isOpen(tip)).toBe(true);
+    expect((await tips.place(tip))?.shown).toBe(true);
+    return tip;
+  };
+  return { ...tips, openScrolled };
+}
+
+test('a help tip scrolled into view stays open until the pointer leaves', async ({ page }, testInfo) => {
+  test.skip(isPhone(testInfo), 'a phone has no pointer to rest');
+  // Nothing but the row is where the "?" was.
+  const { box, openScrolled, isOpen } = await openScrolledTips(page, testInfo, 200);
+  let tip = await openScrolled(10);
+  const at = await tip.boundingBox(), x = at.x + at.width / 2;
+  // A hand is never quite still, and it may click what it came for.
+  await page.mouse.move(x + 3, 203);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForTimeout(100);
+  expect(await isOpen(tip)).toBe(true);
+  await page.mouse.move(x + 40, 203);
+  await expect(box).toBeHidden();
+
+  // Scrolling on leaves the tip behind.
+  tip = await openScrolled(12);
+  await page.mouse.wheel(0, 30);
+  await expect(box).toBeHidden();
+});
+
+test('a "?" that comes under a resting pointer opens once the pointer moves on over it', async ({ page }, testInfo) => {
+  test.skip(isPhone(testInfo), 'a phone has no pointer to rest');
+  const { frame, openScrolled, isOpen } = await openScrolledTips(page, testInfo, 200);
+  const tip = await openScrolled(10), next = frame.locator('#next');
+  const at = await tip.boundingBox(), x = at.x + at.width / 2;
+  const frameAt = await page.locator('#tab-plugin-firewall iframe').boundingBox();
+  // A large one, so that the pointer enters it once only, while it rests.
+  await frame.locator('body').evaluate((body, [left, top]) => {
+    const el = window.VeerPluginHost.tip('The next one.');
+    el.id = 'next';
+    el.style.cssText = 'position:absolute;width:80px;height:80px;margin:0;transform:none;left:' + left + 'px;top:' + top + 'px';
+    body.append(el);
+  }, [x - frameAt.x - 40, 200 - frameAt.y - 40]);
+  await page.waitForTimeout(200);
+  expect([await isOpen(tip), await isOpen(next)]).toEqual([true, false]);
+  await page.mouse.move(x + 20, 200, { steps: 5 });
+  await expect.poll(async () => [await isOpen(tip), await isOpen(next)]).toEqual([false, true]);
+});
+
+test('a pointer that only passes over a "?" does not scroll the dashboard', async ({ page }, testInfo) => {
+  test.skip(isPhone(testInfo), 'a phone has no pointer to rest');
+  // Slowly, so that a busy machine passes over it in time.
+  await fastTime(page, 0.1);
+  const { box, openTipAt } = await openTipPage(page, testInfo, 200);
+  await page.setViewportSize({ width: page.viewportSize().width, height: 330 });
+  const tip = await openTipAt(10, 190), at = await tip.boundingBox();
+  await page.mouse.move(at.x + 60, 200);
+  await expect(box).toBeHidden();
+  await page.waitForTimeout(1500);
+  expect(Math.abs((await tip.boundingBox()).y - 190), 'how far the "?" went').toBeLessThan(2);
+});
+
+test('a redraw under a resting pointer gives the new "?" the tip', async ({ page }, testInfo) => {
+  test.skip(isPhone(testInfo), 'a phone has no pointer to rest');
+  const { frame, box, openTipAt, isOpen } = await openTipPage(page, testInfo);
+  const tip = await openTipAt(20, 300);
+  await tip.evaluate((el) => {
+    el.replaceWith(window.VeerPluginHost.tip('The text of the redrawn page.'));
+    document.getElementById('rows').append('One line more.');
+  });
+  await expect(box).toHaveText('The text of the redrawn page.');
+  await expect.poll(() => isOpen(frame.locator('.veer-tip').nth(20))).toBe(true);
+  await expect.poll(async () => Math.abs((await box.boundingBox()).y - 300)).toBeLessThan(60);
 });
 
 test('an open help tip leaves the dashboard where it was scrolled to', async ({ page }, testInfo) => {
   const { width } = page.viewportSize();
   await page.setViewportSize({ width, height: 800 });
-  const frame = await openFixturePage(page, testInfo, tipPage);
+  const frame = await openFixturePage(page, testInfo, tipPage(40));
   const tip = frame.locator('.veer-tip').nth(3);
   if (testInfo.project.name.startsWith('mobile')) await tip.tap(); else await tip.click();
   const box = frame.locator('#veer-tip-box');
