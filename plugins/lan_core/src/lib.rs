@@ -467,10 +467,12 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let mut raw = js::merge(&stored, source);
     // DHCPv4 goes with the address it was derived from. Router Wizard sends
     // the addresses alone: with others, devices would go on getting ones of a
-    // network that is gone.
-    let first_v4 = |profile: &Value| first_ipv4_cidr(&parse_validated_cidrs(g(profile, "addresses")).unwrap_or_default());
-    let (derived, now) = (js::text(g(&stored, "dhcpv4_cidr")), first_v4(&raw));
-    if g(source, "dhcpv4_cidr").is_null() && !derived.is_empty() && first_v4(&stored) == derived && now != derived {
+    // network that is gone. An earlier version may have left it on one.
+    let addresses = |profile: &Value| parse_validated_cidrs(g(profile, "addresses")).unwrap_or_default();
+    let (derived, now) = (js::text(g(&stored, "dhcpv4_cidr")), first_ipv4_cidr(&addresses(&raw)));
+    let followed = first_ipv4_cidr(&addresses(&stored)) == derived && now != derived;
+    let gone = || !now.is_empty() && !addresses(&raw).iter().any(|cidr| cidr.split('/').next() == derived.split('/').next());
+    if g(source, "dhcpv4_cidr").is_null() && !derived.is_empty() && (followed || gone()) {
         raw["dhcpv4_cidr"] = Value::Null;
         for field in ["dhcpv4_gateway", "dhcpv4_pool_start", "dhcpv4_pool_end"] {
             if g(source, field).is_null() && !reservations::in_subnet(&now, &js::text(g(&raw, field))) {

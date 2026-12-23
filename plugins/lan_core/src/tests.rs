@@ -149,6 +149,22 @@ fn dhcpv4_follows_the_address_it_was_derived_from() {
     // One that was chosen apart from the addresses stays.
     assert_eq!(apply(json!({"addresses": ["10.0.0.1/24", "10.9.0.1/24"], "dhcpv4_cidr": "10.9.0.1/24"}))[0], "10.9.0.1/24");
     assert_eq!(apply(json!({"addresses": ["10.0.0.2/24", "10.9.0.1/24"]}))[0], "10.9.0.1/24");
+    assert_eq!(apply(json!({"addresses": ["10.0.0.2/24"]}))[0], "10.0.0.2/24");
+
+    // Versions up to 1.7.2 left it on the address the LAN had before.
+    h.fake.edit_record("profiles", "default", |profile| {
+        profile["dhcpv4_cidr"] = json!("192.168.100.1/24");
+        profile["dhcpv4_pool_start"] = json!("192.168.100.100");
+    });
+    let mut apply = |payload: Value| {
+        h.action("apply_network", js::merge(&json!({"lan_id": "default"}), &payload)).unwrap();
+        let plan = h.fake.data("dhcpv4_plans", "default");
+        ["ipv4_cidr", "pool_start"].map(|field| js::text(&plan[field]))
+    };
+    assert_eq!(apply(json!({"addresses": ["10.0.0.2/24"]})), ["10.0.0.2/24", ""]);
+    // It may be all there is when something else gives the bridge its addresses.
+    assert_eq!(apply(json!({"addresses": [], "dhcpv4_cidr": "10.7.0.1/24"}))[0], "10.7.0.1/24");
+    assert_eq!(apply(json!({"addresses": []}))[0], "10.7.0.1/24");
 }
 
 #[test]

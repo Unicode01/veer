@@ -1976,6 +1976,65 @@ test('LAN page asks before an address leaves and says where the panel went', asy
   await expect(dirty).toBeHidden();
 });
 
+test('LAN page tells what became of a teardown and of the switch to its own DNS', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['eth1'], addresses: ['192.168.100.1/24'], dhcpv4_enabled: true, dns_mode: 'auto' } };
+  const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.100.1/24'], dns: { mode: 'auto', effective: ['192.0.2.53'] } } };
+  let stored = false;
+  const applied = [];
+  const { frame } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name, payload }) => {
+    if (plugin === 'wan_core') return { records: [] };
+    if (kind === 'resources' && method === 'GET') return { records: name === 'profiles' ? [profile] : name === 'status' ? [status] : [] };
+    if (name === 'traffic_stats') return { result: { available: false } };
+    if (name === 'dns_local_status') return { result: { provider: true, bridges: { 'br-lan': { available: true } } } };
+    if (name === 'check_network') return { result: { lan_id: 'default', leaving_addresses: [], stored: stored && applied.length > 0 } };
+    if (name === 'apply_network') {
+      applied.push(payload);
+      return { status: 500, json: { error: 'plugin action failed: netlink: device or resource busy' } };
+    }
+    if (name === 'teardown') {
+      status.data = { phase: 'delete_partial', lan_id: 'default', bridge: 'br-lan', last_error: 'eth1 could not be detached' };
+      return { status: 'ok' };
+    }
+    return undefined;
+  }, locale, ['wan_core']);
+  const mode = frame.getByRole('combobox', { name: text('DNS 下发', 'DNS Distribution'), exact: true });
+  const localDNS = frame.getByRole('button', { name: text('改用本机 DNS', 'Use this router as DNS'), exact: true });
+  const context = frame.locator('.veer-context');
+  const toasts = page.locator('#toastStack');
+  await expect(mode).toHaveValue('auto');
+
+  // A switch that was not stored is taken back in the form; one that was, for
+  // the plugin to try again, stays.
+  await localDNS.click();
+  await expect.poll(() => applied.length).toBe(1);
+  await expect(context).toContainText(text('应用失败', 'Apply failed'));
+  await expect(mode).toHaveValue('auto');
+  stored = true;
+  await localDNS.click();
+  await expect.poll(() => applied.length).toBe(2);
+  expect(applied[1].dns_mode).toBe('local');
+  await expect(localDNS).toBeEnabled();
+  await expect(mode).toHaveValue('local');
+
+  // What a teardown leaves behind is said.
+  const question = page.locator('#confirmMessage');
+  const teardown = frame.locator('.lan-actions').getByRole('button', { name: text('拆除', 'Teardown'), exact: true });
+  await teardown.click();
+  await expect(question).toContainText(text('就连不上了', 'out of reach'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(toasts).toContainText(text('没有全部清理干净', 'not everything could be removed'));
+  await expect(context).toContainText(text('已禁用，有残留', 'Disabled, with leftovers'));
+
+  // It may take the address of the panel along: no answer is no failure.
+  await page.route('**/api/plugins/lan_core/actions/teardown', (route) => route.abort());
+  await teardown.click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(toasts).toContainText(text('LAN 网络应该已经禁用', 'the LAN network has probably been disabled'));
+  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500|ERR_FAILED/.test(entry)));
+});
+
 test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ page }, testInfo) => {
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
   let items = [];

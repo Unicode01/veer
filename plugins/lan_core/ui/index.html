@@ -93,6 +93,8 @@
           'status.applyFailed': '应用失败',
           'status.disabling': '禁用中',
           'status.disabled': '已禁用',
+          'status.disabledPartial': '已禁用，有残留',
+          'status.noAnswer': '没有收到结果',
           'status.disableFailed': '禁用失败',
           'title': 'LAN Core',
           'desc': '管理 LAN 网桥、端口、出站 NAT 与 IPv6 前缀。',
@@ -198,7 +200,7 @@
           'confirm.addressMessage': '{{from}} 不再是这个 LAN 的地址，之后的地址是 {{to}}。LAN 里的设备重新连接、拿到新地址后才能继续上网。如果这个面板是用旧地址打开的，应用后它会断开，请改用新地址打开。',
           'confirm.addressGoneMessage': '{{from}} 会被移除，这个 LAN 不再有地址，LAN 里的设备会失去网关。如果这个面板是用这个地址打开的，应用后就连不上了。',
           'confirm.teardownTitle': '确认拆除 LAN 网络',
-          'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置，是否继续？',
+          'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置。如果这个面板是用这个 LAN 的地址打开的，之后就连不上了。是否继续？',
           'empty.status': '还没有已应用的 LAN 状态。',
           'empty.plan': '还没有生成出站 NAT 配置。',
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
@@ -215,6 +217,8 @@
           'toast.addressMoved': '没有收到应答：LAN 地址应该已经更换，请用 {{to}} 打开面板。',
           'toast.addressGone': '没有收到应答：打开面板用的地址应该已经移除。',
           'toast.disabled': 'LAN 网络已禁用。',
+          'toast.disabledPartial': 'LAN 网络已禁用，但没有全部清理干净：见“最后状态”。',
+          'toast.teardownNoAnswer': '没有收到应答：LAN 网络应该已经禁用，打开面板用的地址可能也一起移除了。',
           'stat.phase': '阶段',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': '实际成员',
@@ -292,6 +296,8 @@
           'status.applyFailed': 'Apply failed',
           'status.disabling': 'Disabling',
           'status.disabled': 'Disabled',
+          'status.disabledPartial': 'Disabled, with leftovers',
+          'status.noAnswer': 'No result arrived',
           'status.disableFailed': 'Disable failed',
           'title': 'LAN Core',
           'desc': 'LAN bridge, ports, outbound NAT and IPv6 prefixes.',
@@ -397,7 +403,7 @@
           'confirm.addressMessage': '{{from}} stops being an address of this LAN; from then on it is {{to}}. Devices on the LAN are back online once they reconnect and get a new address. If you opened this panel on the old address, it disconnects after the apply: open it on the new one.',
           'confirm.addressGoneMessage': '{{from}} is removed and this LAN is left without an address, so its devices lose their gateway. If you opened this panel on that address, it is out of reach after the apply.',
           'confirm.teardownTitle': 'Teardown LAN network?',
-          'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration.',
+          'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration. If you opened this panel on an address of this LAN, it is out of reach afterwards.',
           'empty.status': 'No applied LAN status yet.',
           'empty.plan': 'No generated outbound NAT config yet.',
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
@@ -414,6 +420,8 @@
           'toast.addressMoved': 'No answer arrived: the LAN address has probably changed. Open the panel on {{to}}.',
           'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
           'toast.disabled': 'LAN network disabled.',
+          'toast.disabledPartial': 'LAN network disabled, but not everything could be removed: see Last Status.',
+          'toast.teardownNoAnswer': 'No answer arrived: the LAN network has probably been disabled, perhaps along with the address this panel was open on.',
           'stat.phase': 'Phase',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': 'Actual Members',
@@ -1104,7 +1112,8 @@
 
       // Applying is what stores the form: the plugin applies every stored
       // profile again on its own (its repair timer, a link event), so a
-      // profile that is only saved would take effect minutes later.
+      // profile that is only saved would take effect minutes later. Answers
+      // whether the form is stored.
       async function apply(button) {
         if (readOnly() || pendingButton) return;
         let p;
@@ -1159,8 +1168,7 @@
           }
           setStatus('status.applyFailed');
           notifyError(e);
-          if (!answerLost(e)) await showFailedApply(p, lanId);
-          return false;
+          return !answerLost(e) && await showFailedApply(p, lanId);
         } finally {
           setBusy(button, false, T('action.apply'));
           F.requestResize();
@@ -1170,13 +1178,17 @@
       // An apply that fails halfway leaves the form stored, for the plugin's
       // own repair to try again, and the LAN in another state than before.
       async function showFailedApply(p, lanId) {
+        let stored = false;
         try {
-          if ((await checkNetwork(p)).stored) {
+          stored = (await checkNetwork(p)).stored === true;
+          if (stored) {
             await refreshRecords(lanId);
+            storedDNSMode = p.dns_mode === 'local' ? 'local' : '';
             formShown();
           }
           await loadStatus();
         } catch (e) { /* the failure itself has been told */ }
+        return stored;
       }
 
       async function teardown(button) {
@@ -1201,11 +1213,18 @@
         try {
           await F.action('teardown', { key: lanKey, lan_id: lanKey });
           await loadProfile({ key: lanKey, silent: true });
-          setStatus('status.disabled');
-          notify(T('toast.disabled'));
+          const partial = !!lastStatusData && lastStatusData.phase === 'delete_partial';
+          setStatus(partial ? 'status.disabledPartial' : 'status.disabled');
+          if (partial) notify(T('toast.disabledPartial'), 4200, 'warning');
+          else notify(T('toast.disabled'));
         } catch (e) {
-          setStatus('status.disableFailed');
-          notifyError(e);
+          if (answerLost(e)) {
+            setStatus('status.noAnswer');
+            notify(T('toast.teardownNoAnswer'), 10000, 'warning');
+          } else {
+            setStatus('status.disableFailed');
+            notifyError(e);
+          }
         } finally {
           setBusy(button, false, T('action.teardown'));
           F.requestResize();
@@ -1406,8 +1425,7 @@
         const previousMode = dnsMode.value;
         dnsMode.value = 'local';
         syncAddressServiceFields();
-        const ok = await apply(dnsLocalButton);
-        if (!ok) {
+        if (!await apply(dnsLocalButton)) {
           dnsMode.value = previousMode;
           syncAddressServiceFields();
         }
