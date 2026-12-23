@@ -477,16 +477,39 @@
   // Every refresh comes through here, also between the press and the release
   // of a click: the browser drops a click whose element was moved or rebuilt
   // in between, so only what differs is written.
-  function setNavContent(button, title, count) {
+  function setNavContent(button, title, count, failed) {
     app.patchChildren(button, [
       node('span', { className: 'nav-label', text: title }),
+      // A plugin that failed has no page, so this is all the sidebar shows of it.
+      failed.length ? node('span', { className: 'nav-alert', text: text('patchbay.nav.failed', { count: failed.length }), title: failed.map((plugin) => plugin.name || plugin.id).join(', ') }) : null,
       count === null ? null : node('span', { className: 'nav-count', text: Number(count).toLocaleString() })
     ]);
   }
 
+  // A sidebar taller than its window shows the entry of the current page when
+  // a page opens, and when the plugins' pages come in above it; `place` counts
+  // the entries down to it. Any other refresh leaves the sidebar where it is.
+  function showCurrentEntry(tab, place) {
+    const opened = shell.navTab !== tab, pushed = place > shell.navPlace;
+    if (!opened) shell.navPlace = place;
+    if (!opened && !pushed) return;
+    const nav = shell.sidebar.querySelector('nav'), button = app.$('tab-' + tab + '-button');
+    const view = nav.getBoundingClientRect(), box = button && button.getBoundingClientRect();
+    // Behind the sign-in form nothing has a size yet.
+    if (!view.height || !box) return;
+    shell.navTab = tab;
+    shell.navPlace = place;
+    // Nothing moves away under the pointer: a second click would open the next page.
+    if ((box.top >= view.top && box.bottom <= view.bottom) || (opened ? button : nav).matches(':hover')) return;
+    // With the entry next to it, so that the list is seen to go on.
+    nav.scrollTop += box.top < view.top ? box.top - view.top - box.height : box.bottom - view.bottom + box.height;
+  }
+
   function renderNav() {
     const tab = app.state.activeTab || 'rules';
-    document.querySelectorAll('.tabs .tab').forEach((button) => {
+    const buttons = document.querySelectorAll('.tabs .tab');
+    const failed = (app.state.plugins.data || []).filter((plugin) => plugin.status === 'error');
+    buttons.forEach((button) => {
       const id = button.dataset.tab;
       const resource = configForTab(id);
       button.setAttribute('aria-current', id === tab ? 'page' : 'false');
@@ -497,8 +520,9 @@
         const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
         button.dataset.pluginStatus = plugin ? plugin.status : '';
       }
-      setNavContent(button, button.dataset.pageTitle, navCount(id, resource));
+      setNavContent(button, button.dataset.pageTitle, navCount(id, resource), id === 'plugins' ? failed : []);
     });
+    showCurrentEntry(tab, Array.from(buttons).filter((button) => !button.hidden).findIndex((button) => button.dataset.tab === tab));
   }
   app.renderNavCounts = function renderNavCounts() { if (shell.heading) renderNav(); };
 

@@ -4,7 +4,8 @@
 
   app.storageKeys = Object.assign({
     activeTab: 'veer_active_tab',
-    startPage: 'veer_start_page'
+    startPage: 'veer_start_page',
+    pageSizes: 'veer_page_sizes'
   }, app.storageKeys || {});
   app.legacyStorageKeys = Object.assign({
     activeTab: 'forward_active_tab'
@@ -192,11 +193,36 @@
     }
   };
 
+  // How many rows a list shows on a page is kept for each list in this browser.
+  function storedPageSizes() {
+    try {
+      return Object.assign({}, JSON.parse(localStorage.getItem(app.storageKeys.pageSizes)));
+    } catch (e) {
+      return {};
+    }
+  }
+  // Only a size the list offers counts: the lists may offer others one day.
+  app.restorePageSize = function restorePageSize(table) {
+    const size = storedPageSizes()[table];
+    if (app.paginationConfig[table].pageSizes.includes(size)) app.state[table].pageSize = size;
+  };
+  function rememberPageSize(table, size) {
+    const sizes = storedPageSizes();
+    if (size === app.getDefaultPageSize(table)) delete sizes[table];
+    else sizes[table] = size;
+    try {
+      localStorage.setItem(app.storageKeys.pageSizes, JSON.stringify(sizes));
+    } catch (e) {
+      console.error('keep page size:', e);
+    }
+  }
+
   ['rules', 'sites', 'ranges', 'managedNetworks', 'managedNetworkReservationCandidates', 'managedNetworkReservations', 'egressNATs', 'ipv6Assignments', 'workers', 'plugins', 'ruleStats', 'siteStats', 'rangeStats', 'egressNATStats'].forEach((table) => {
     if (!app.state[table]) return;
     app.state[table].searchQuery = app.state[table].searchQuery || '';
     app.state[table].page = Math.max(1, parseInt(app.state[table].page, 10) || 1);
     app.state[table].pageSize = Math.max(1, parseInt(app.state[table].pageSize, 10) || ((table.indexOf('Stats') >= 0) ? 20 : 10));
+    app.restorePageSize(table);
     if (table === 'rules' && !(app.state.rules.selectedIds instanceof Set)) {
       app.state.rules.selectedIds = new Set(app.state.rules.selectedIds || []);
     }
@@ -648,13 +674,14 @@
     return state && state.pageSize ? state.pageSize : 10;
   };
 
+  // The page size is a setting of the list, not a part of the view that
+  // "Reset View" takes back.
   app.hasTableViewChanges = function hasTableViewChanges(table) {
     const state = app.state[table];
     if (!state) return false;
     return app.hasActiveFilters(state) ||
       !!state.sortKey ||
-      state.page !== 1 ||
-      state.pageSize !== app.getDefaultPageSize(table);
+      state.page !== 1;
   };
 
   app.resetTableView = function resetTableView(table) {
@@ -666,7 +693,6 @@
     state.sortKey = '';
     state.sortAsc = true;
     state.page = 1;
-    state.pageSize = app.getDefaultPageSize(table);
 
     if (state.selectedIds instanceof Set) state.selectedIds.clear();
 
@@ -933,6 +959,7 @@
     if (!config || !state || typeof config.render !== 'function') return;
     state.pageSize = Math.max(1, parseInt(pageSize, 10) || state.pageSize || 10);
     state.page = 1;
+    rememberPageSize(table, state.pageSize);
     if (typeof config.reload === 'function') {
       config.reload();
       return;

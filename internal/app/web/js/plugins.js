@@ -1110,6 +1110,18 @@
     }
   }
 
+  // The plugin pages in the sidebar, on the overview and in every list made
+  // from the sidebar: from the uplink to the clients, then what works on the
+  // traffic, then what looks at it. Other plugins follow, by page.
+  const pluginPageOrder = [
+    'router_wizard', 'wan_core', 'pppoe_client', 'multiwan', 'lan_core', 'dns_core', 'firewall',
+    'vpn_core', 'qos', 'upnp', 'ddns', 'vtolocal', 'packet_observer'
+  ];
+  function pluginPageRank(page) {
+    const rank = pluginPageOrder.indexOf(page.pluginID);
+    return rank < 0 ? pluginPageOrder.length : rank;
+  }
+
   function pluginPages() {
     const data = Array.isArray(app.state.plugins.data) ? app.state.plugins.data : [];
     const pages = [];
@@ -1120,7 +1132,7 @@
       seen.add(page.tabID);
       pages.push(page);
     });
-    pages.sort((a, b) => a.page < b.page ? -1 : a.page > b.page ? 1 : 0);
+    pages.sort((a, b) => pluginPageRank(a) - pluginPageRank(b) || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0));
     return pages;
   }
 
@@ -4079,8 +4091,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 
     const tabAnchor = document.querySelector('.tab[data-tab="diagnostics"]');
     const diagnosticsPanel = document.getElementById('tab-diagnostics');
-    pages.forEach((page) => {
-      let button = document.querySelector('.tab[data-tab="' + page.tabID + '"]');
+    const tabButton = (page) => document.querySelector('.tab[data-tab="' + page.tabID + '"]');
+    pages.forEach((page, index) => {
+      let button = tabButton(page);
       if (!button) {
         button = document.createElement('button');
         button.id = 'tab-' + page.tabID + '-button';
@@ -4092,7 +4105,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         button.setAttribute('aria-controls', 'tab-' + page.tabID);
         button.setAttribute('tabindex', '-1');
         button.textContent = page.title;
-        if (tabAnchor && tabAnchor.parentNode === tabs) tabs.insertBefore(button, tabAnchor);
+        // Before the next page that is there: a tab that is there never moves.
+        const next = pages.slice(index + 1).map(tabButton).find(Boolean) || tabAnchor;
+        if (next && next.parentNode === tabs) tabs.insertBefore(button, next);
         else tabs.appendChild(button);
       }
       // The sidebar draws the label from this (patchbay.js, renderNav). Writing
@@ -4648,6 +4663,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   };
 
   app.loadPlugins = async function loadPlugins() {
+    app.state.plugins.readAt = Date.now();
     try {
       const resp = await app.apiCall('GET', '/api/plugins');
       app.state.plugins.catalog = resp || {};
@@ -4791,6 +4807,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 
   if (app.__enablePluginTests) {
     app.__pluginLinkRowsForTest = pluginVirtualLinkItems;
+    app.__pluginPagesForTest = pluginPages;
+    app.__pluginHostThemeForTest = pluginHostTheme;
     app.__createPluginLinkCardForTest = createPluginVirtualLinkCard;
     app.__createPluginTabPanelForTest = createPluginTabPanel;
     app.__decoratePluginHTMLForTest = decoratePluginHTML;

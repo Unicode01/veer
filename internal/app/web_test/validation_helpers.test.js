@@ -3017,6 +3017,28 @@ test('retries of an automatic refresh carry its context, also in what they start
   assert.equal(app.state.pollRequestContext, null);
 });
 
+test('a refresh of a page without plugins reads the plugins once a minute', async () => {
+  const { app } = createHarness();
+  let reads = 0;
+  app.isAuthenticated = () => true;
+  app.refreshDashboard = async () => {};
+  app.state.plugins = { data: [] };
+  app.loadPlugins = async () => { reads += 1; };
+  const refresh = async (tab, age) => {
+    app.state.activeTab = tab;
+    app.state.plugins.readAt = Date.now() - age;
+    const before = reads;
+    await app.runAutoRefresh();
+    return reads - before;
+  };
+  assert.equal(await refresh('rules', 50000), 0);
+  assert.equal(await refresh('rules', 60000), 1);
+  assert.equal(await refresh('settings', 60000), 1);
+  // These read them with every refresh already.
+  assert.equal(await refresh('plugins', 60000), 0);
+  assert.equal(await refresh('plugin-wan', 60000), 0);
+});
+
 test('every list and state the panel reads has a loader that retries it', () => {
   const { app } = createHarness();
   const dir = path.join(__dirname, '..', 'web', 'js');

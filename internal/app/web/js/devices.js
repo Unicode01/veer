@@ -790,6 +790,7 @@
   }
   if (app.paginationConfig) {
     app.paginationConfig.devices = { container: app.el.devicesPagination, pageSizes: [25, 50, 100], render: () => app.renderDevicesTable() };
+    app.restorePageSize('devices');
   }
   if (app.el.clearDevicesFilter) {
     app.el.clearDevicesFilter.addEventListener('click', () => {

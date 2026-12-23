@@ -728,6 +728,32 @@ test('plugin catalog renders a pending addition as a table row', () => {
   assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox')).length, 0);
 });
 
+test('every bundled plugin has its place in the sidebar, other plugins follow by page', () => {
+  const app = createHarness();
+  const root = path.join(__dirname, '..', '..', '..', 'plugins');
+  const bundled = fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, 'plugin.json'))).map((name) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, name, 'plugin.json'), 'utf8'));
+    return { id: manifest.id, name: manifest.name, status: 'active', ui: manifest.control.register.ui, asset_base_path: '/x/' };
+  }).filter((plugin) => plugin.ui);
+  const other = (id, page) => ({ id, name: id, status: 'active', ui: { entry: 'index.html', page }, asset_base_path: '/x/' });
+  app.state.plugins.data = [other('second', 'b'), ...bundled, other('first', 'a')];
+  assert.deepEqual(Array.from(app.__pluginPagesForTest(), (page) => page.pluginID), [
+    'router_wizard', 'wan_core', 'pppoe_client', 'multiwan', 'lan_core', 'dns_core', 'firewall', 'vpn_core',
+    'qos', 'upnp', 'ddns', 'vtolocal', 'packet_observer', 'first', 'second'
+  ]);
+});
+
+test('reading the plugins notes when, also when it fails', async () => {
+  const app = createHarness();
+  app.noteListLoad = () => false;
+  for (const answer of [async () => ({ plugins: [] }), async () => { throw new Error('unauthorized'); }]) {
+    app.state.plugins.readAt = 0;
+    app.apiCall = answer;
+    await app.loadPlugins();
+    assert.ok(Date.now() - app.state.plugins.readAt < 5000, String(app.state.plugins.readAt));
+  }
+});
+
 test('plugin page panel creates its refresh control without row state dependencies', () => {
   const app = createHarness();
   const panel = app.__createPluginTabPanelForTest({

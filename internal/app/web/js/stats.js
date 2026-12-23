@@ -59,6 +59,9 @@
     });
   }
 
+  // Also tells whether somebody chose another page, size or order while an
+  // answer was on its way: their choice asked for itself, and the older answer
+  // would undo it.
   function buildStatsQuery(state) {
     const params = new URLSearchParams();
     params.set('page', String(state.page || 1));
@@ -2418,7 +2421,9 @@
   app.loadRuleStats = async function loadRuleStats() {
     try {
       const st = app.state.ruleStats;
-      const payload = await app.apiCall('GET', '/api/rules/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/rules/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;
@@ -2470,7 +2475,9 @@
   app.loadRangeStats = async function loadRangeStats() {
     try {
       const st = app.state.rangeStats;
-      const payload = await app.apiCall('GET', '/api/ranges/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/ranges/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;
@@ -2500,7 +2507,9 @@
   app.loadEgressNATStats = async function loadEgressNATStats() {
     try {
       const st = app.state.egressNATStats;
-      const payload = await app.apiCall('GET', '/api/egress-nats/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/egress-nats/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;

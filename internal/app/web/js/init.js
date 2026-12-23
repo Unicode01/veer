@@ -37,6 +37,7 @@
   const requestFailureRetryDelayMS = 4000;
   const requestFailureRetryLimit = 3;
   const autoRefreshResumeCheckMS = 100;
+  const pluginRefreshMS = 60000;
 
   function rerenderByType(type) {
     if (type === 'rule') app.renderRulesTable();
@@ -195,6 +196,15 @@
     }));
   };
 
+  // Only the plugin pages read the plugins with every refresh. The others do
+  // so once a minute, for the sidebar: which pages there are, and whether a
+  // plugin failed.
+  function readPluginsWhenDue() {
+    const target = String(app.state.activeTab || '');
+    if (target === 'plugins' || target.startsWith('plugin-') || typeof app.loadPlugins !== 'function') return null;
+    return Date.now() - Number(app.state.plugins.readAt || 0) >= pluginRefreshMS ? app.loadPlugins() : null;
+  }
+
   app.runAutoRefresh = function runAutoRefresh() {
     if (document.hidden || app.shouldPauseAutoRefresh()) return null;
     if (app.state.pollRefreshInFlight) return app.state.pollRefreshInFlight;
@@ -207,10 +217,10 @@
     app.state.pollRefreshCycle = context;
     let refresh;
     try {
-      refresh = Promise.resolve(runWithPollRequestContext(context, () => app.refreshDashboard({
+      refresh = Promise.all(runWithPollRequestContext(context, () => [app.refreshDashboard({
         activeTabOnly: true,
         activeTab: app.state.activeTab
-      })));
+      }), readPluginsWhenDue()]));
     } catch (e) {
       context.cancelled = true;
       if (app.state.pollRefreshCycle === context) app.state.pollRefreshCycle = null;

@@ -103,8 +103,12 @@ async function expectCleanLayout(page, frame, label) {
 
 // Long descriptions live behind a "?" whose text shows on hover, focus or tap.
 async function expectTip(page, frame, tip, text) {
+  const phone = page.viewportSize().width < 600;
+  // A phone has no pointer that stays where the last click was: after the
+  // scroll it could rest on another "?" and show that one's text instead.
+  if (phone) await page.mouse.move(0, 0);
   await tip.scrollIntoViewIfNeeded();
-  if (page.viewportSize().width < 600) await tip.tap(); else await tip.hover();
+  if (phone) await tip.tap(); else await tip.hover();
   const box = frame.locator('#veer-tip-box');
   await expect(box).toBeVisible();
   if (text) await expect(box).toContainText(text);

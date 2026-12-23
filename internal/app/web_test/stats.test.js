@@ -908,6 +908,30 @@ test('egress targets of plugins are rows of the egress NAT statistics with their
   assert.deepEqual(cells(rows[0]).slice(0, 8), ['stats.egressNATs.id.auto', 'vmbr1', 'any child', 'eno1', '-', 'TCP/UDP', 'symmetric', '1']);
 });
 
+test('a late answer does not undo the page, size or order chosen in the meantime', async () => {
+  const { app } = createHarness();
+  Object.assign(app, { noteListLoad: () => false });
+  ['renderRuleStatsTable', 'renderRangeStatsTable', 'renderEgressNATStatsTable'].forEach((name) => { app[name] = () => {}; });
+  for (const [table, load] of [['ruleStats', 'loadRuleStats'], ['rangeStats', 'loadRangeStats'], ['egressNATStats', 'loadEgressNATStats']]) {
+    for (const choice of [{ pageSize: 50, page: 1 }, { page: 3 }, { sortKey: 'total_conns', sortAsc: false }]) {
+      const st = app.state[table] = { data: ['old'], total: 1, page: 2, pageSize: 20 };
+      let answer;
+      app.apiCall = () => new Promise((resolve) => { answer = resolve; });
+      const late = app[load]();
+      Object.assign(st, choice);
+      const chosen = JSON.stringify(st);
+      answer({ page: 2, page_size: 20, total: 60, items: [{ remark: 'late' }] });
+      await late;
+      assert.equal(JSON.stringify(st), chosen, table);
+
+      const own = app[load]();
+      answer({ page: 1, page_size: st.pageSize, total: 60, items: [{ remark: 'own' }] });
+      await own;
+      assert.deepEqual([st.total, st.page, st.data.length, st.data[0].remark], [60, 1, 1, 'own'], table);
+    }
+  }
+});
+
 test('the memory view is only fetched for the diagnostics page', async () => {
   const { app } = createHarness();
   const calls = [];
