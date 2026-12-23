@@ -1356,12 +1356,14 @@ fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Re
                 json!({"dst": "0.0.0.0/0", "dev": local_interface, "src": ipv4, "metric": route_metric}),
             );
         }
-        if install_default_route_v6 {
+        // The route is asked for before the session is there. One that got no
+        // IPv6 network has nothing to route.
+        let source_prefix = ipv6_route_source_prefix(session);
+        if install_default_route_v6 && (!segmented || !source_prefix.is_empty()) {
             if segmented {
-                let source_prefix = ipv6_route_source_prefix(session);
                 let gateway = first_text(&[g(session, "ipv6_gateway"), g(session, "ipv6_peer_link_local")]);
-                if source_prefix.is_empty() || gateway.is_empty() || !truthy(g(session, "peer_mac")) {
-                    bail!("segmented IPv6 default route requires delegated/source prefix, IPv6 peer gateway and peer MAC");
+                if gateway.is_empty() || !truthy(g(session, "peer_mac")) {
+                    bail!("segmented IPv6 default route requires IPv6 peer gateway and peer MAC");
                 }
                 routes = append_route_unique(
                     routes,

@@ -557,6 +557,42 @@ fn a_skipped_session_keeps_what_it_installed_for_the_next_apply_to_clean_up() {
     assert!(!has(&f, "192.0.2.2"), "the address of the session before the skip is left behind");
 }
 
+/// Router Wizard asks for the IPv6 default route before it dials, for whatever
+/// the session gets.
+#[test]
+fn a_session_without_ipv6_is_applied_though_its_profile_asks_for_the_ipv6_route() {
+    let fake = FakeHost::new();
+    let k = kernel(&fake);
+    let mut h = Harness::<WanCore>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
+    let payload = json!({
+        "key": "default", "wan_id": "default", "profile_key": "default", "driver": "pppoe_client", "driver_plugin": "pppoe_client",
+        "state": "prepared", "usable": false, "real_interface": "eth0", "wan_interface": LOCAL, "local_interface": LOCAL, "mtu": 1492,
+        "handoff_mode": "segmented_veth", "install_default_route": true, "install_default_route_v6": true,
+    });
+    h.query("prepare_handoff", payload.clone());
+    // What PPPoE Client publishes of a session with IPv4 only.
+    let link = json!({
+        "wan_id": "default", "profile_key": "default", "driver": "pppoe", "driver_plugin": "pppoe_client", "state": "up", "usable": true,
+        "real_interface": "eth0", "wan_interface": LOCAL, "local_interface": LOCAL, "pipeline_interface": PIPE, "handoff_mode": "segmented_veth",
+        "peer_mac": "02:00:00:00:00:01", "mtu": 1492, "ipv4": "192.0.2.2", "ipv4_peer": "192.0.2.1", "ipv6": "", "ipv6_link_local": "",
+        "ipv6_gateway": "", "ipv6_prefix": "", "pd_prefix": "", "pd_prefixes": [], "install_default_route_v6": false,
+    });
+    for (link_local, prefix) in [("", ""), ("fe80::1", ""), ("fe80::1", "2001:db8:100::/56")] {
+        h.fake.put_record("sessions", "default", js::merge(&link, &json!({"ipv6_peer_link_local": link_local, "ipv6_gateway": link_local, "pd_prefix": prefix})), true);
+        h.reconcile().unwrap();
+        let status = h.fake.data("status", "default");
+        assert_eq!(status["phase"], "applied", "{status}");
+        let routed = js::array(&status["routes"]).iter().any(|route| route["dst"] == "::/0");
+        assert_eq!(routed, !prefix.is_empty(), "{link_local} {prefix}");
+    }
+
+    // Taking it away needs none of it either.
+    h.fake.put_record("sessions", "default", link, false);
+    h.action("teardown", js::merge(&payload, &json!({"state": "down"}))).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
+    assert!(k.lock().unwrap().links.is_empty());
+}
+
 #[test]
 fn each_session_backs_off_on_its_own() {
     let mut f = Fixture::new(session());
