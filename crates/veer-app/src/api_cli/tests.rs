@@ -207,8 +207,58 @@ fn enabled_among_the_fields_is_never_ignored() {
             assert!(!enabled(&f, noun), "{noun}");
         }
     }
-    let batch = err(run(&fixture(), &["rule", "batch", "--data", r#"{"create":[{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80,"enabled":false}]}"#]));
-    assert!(batch.starts_with("a rule is always added enabled"), "{batch}");
+    // The API takes the names in any case.
+    let f = fixture();
+    let add = r#"{"In_IP":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80,"Enabled":false}"#;
+    assert!(err(run(&f, &["rule", "add", "--data", add])).starts_with("a rule is always added enabled"));
+    assert_eq!(err(run(&f, &["rule", "add", "--data", r#"{"enabled":true,"ENABLED":false}"#])), "\"enabled\" is there twice");
+    run(&f, &["rule", "add", "--data", add, "--set", "enabled=true"]).unwrap();
+    run(&f, &["rule", "update", "1", "--data", r#"{"Enabled":false}"#]).unwrap();
+    assert!(!enabled(&f, "rule"));
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn a_rule_batch_does_what_enabled_says() {
+    let f = fixture();
+    let batch = |command: &str, body: &str| run(&f, &["rule", command, "--data", body]);
+    let rule = r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80"#;
+    for command in ["batch", "validate"] {
+        let refused = err(batch(command, &format!(r#"{{"create":[{rule},"enabled":false}}]}}"#)));
+        assert!(refused.starts_with("a rule is always added enabled"), "{refused}");
+    }
+    assert!(err(batch("validate", &format!(r#"{rule},"enabled":false}}"#))).starts_with("a rule is always added enabled"));
+    batch("batch", &format!(r#"{{"Create":[{rule},"enabled":true}}]}}"#)).unwrap();
+    assert!(enabled(&f, "rule"));
+
+    let update = |more: &str| format!(r#"{{"update":[{{"id":1,"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.11","out_port":80{more}}}]"#);
+    batch("validate", &format!("{}}}", update(r#","enabled":false"#))).unwrap();
+    assert!(enabled(&f, "rule"));
+    batch("batch", &format!("{}}}", update(r#","Enabled":false"#))).unwrap();
+    assert!(!enabled(&f, "rule"));
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1"]).unwrap()).unwrap();
+    assert_eq!(shown["out_ip"], "192.0.2.11");
+    // Without it the state stays; with the same in both places it is one switch.
+    batch("batch", &format!("{}}}", update(""))).unwrap();
+    assert!(!enabled(&f, "rule"));
+    batch("batch", &format!(r#"{},"set_enabled":[{{"id":1,"enabled":true}}]}}"#, update(r#","enabled":true"#))).unwrap();
+    assert!(enabled(&f, "rule"));
+
+    let refused = err(batch("batch", &format!(r#"{},"set_enabled":[{{"id":1,"enabled":true}}]}}"#, update(r#","enabled":false"#))));
+    assert_eq!(refused, "\"update\" and \"set_enabled\" disagree about rule 1");
+    assert_eq!(err(batch("batch", &format!("{}}}", update(r#","enabled":1"#)))), "enabled is true or false");
+    assert!(enabled(&f, "rule"));
+}
+
+#[test]
+fn a_switch_that_would_do_nothing_is_refused() {
+    let t = scripted(&[]);
+    for words in [["rule", "add", "--disabled"], ["ipv6", "add", "--disabled"], ["rule", "list", "--disabled"]] {
+        assert_eq!(err(run_on(&t, &words)), "flag --disabled does not apply here", "{words:?}");
+    }
+    let t = scripted(&[(200, "{}")]);
+    run_on(&t, &["plugin", "record-set", "ddns", "profiles", "home", "--data", "{}", "--disabled"]).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&t.calls.lock().unwrap()[0].2).unwrap(), json!({"data": {}, "enabled": false}));
 }
 
 #[test]
@@ -255,6 +305,13 @@ fn help_never_runs_a_command() {
     assert_eq!(cli(&["plugin", "disable", "upnp", "--help"]).lines().nth(1).unwrap().split("  ").nth(1), Some("veer plugin enable|disable ID"));
     assert!(cli(&["plugin", "install", "--help"]).contains("install or update from a .veerpkg"));
     assert!(!cli(&["plugin", "install", "--help"]).contains("uninstall"));
+    for sub in TOKEN_KEY_COMMANDS {
+        for word in ["help", "--help"] {
+            let (mut out, mut note) = (Vec::new(), Vec::new());
+            run_token_key_cli(sub, &strings(&[word, "--socket", "/nowhere/api.sock"]), &mut out, &mut note).unwrap();
+            assert!(String::from_utf8(out).unwrap().starts_with("Usage:"), "token {sub} {word}");
+        }
+    }
     for noun in KINDS.iter().map(|kind| kind.noun) {
         for words in [vec![noun, "help"], vec![noun, "delete", "1", "--help"], vec![noun, "add", "-h"]] {
             assert!(cli(&words).starts_with(&format!("Usage:\n  veer {noun} [list]\n")), "{words:?}");

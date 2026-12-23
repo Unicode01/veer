@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use veer_gocompat::fmt::quote;
+use veer_gocompat::strings::equal_fold;
 
 use crate::api_local::local_api_socket_path;
 use crate::api_read_only::{read_only_changed_by, read_read_only_file, record_active, unix_time_text, write_read_only_file, ReadOnlyRecord, ReadOnlyStatus, READ_ONLY_FILE_NAME, READ_ONLY_HEADER};
@@ -141,6 +142,11 @@ impl CliArgs {
             if !matches!(name.as_str(), "install-dir" | "socket") && !allowed.contains(&name.as_str()) {
                 bail!("flag --{name} does not apply here");
             }
+        }
+        // The other switches change nothing where they mean nothing; this
+        // one asks for something that would not happen.
+        if self.switch("disabled") && !allowed.contains(&"disabled") {
+            bail!("flag --disabled does not apply here");
         }
         Ok(())
     }
@@ -672,6 +678,68 @@ fn object_input(args: &CliArgs, stdin: &mut dyn Read) -> Result<Map<String, Valu
     }
 }
 
+/// `object` with `fields` in their own spelling. The API takes them in any
+/// case, so `Enabled` would get past what is done with `enabled` here.
+fn own_names(object: Map<String, Value>, fields: &[&str]) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    for (name, value) in object {
+        let name = fields.iter().chain(&["id"]).find(|field| equal_fold(field, &name)).map_or(name, |field| field.to_string());
+        if out.contains_key(&name) {
+            bail!("{} is there twice", quote(&name));
+        }
+        out.insert(name, value);
+    }
+    Ok(out)
+}
+
+const RULE_BATCH_FIELDS: &[&str] = &["create", "update", "delete_ids", "set_enabled"];
+
+/// A rule batch that does what it says: the API ignores `enabled` in a rule
+/// to create or to update. The first is refused; the second goes to
+/// `set_enabled`, which the API applies together with the rest.
+fn rule_batch(kind: &Kind, body: Map<String, Value>) -> Result<Value> {
+    let mut body = own_names(body, RULE_BATCH_FIELDS)?;
+    for rule in objects(body.get_mut("create")) {
+        *rule = own_names(std::mem::take(rule), kind.fields)?;
+        if enabled_input(kind, rule)? == Some(false) {
+            bail!("a rule is always added enabled: leave \"enabled\" out of \"create\", then run veer rule disable ID");
+        }
+    }
+    let mut switches = Vec::new();
+    for rule in objects(body.get_mut("update")) {
+        *rule = own_names(std::mem::take(rule), kind.fields)?;
+        if let Some(want) = enabled_input(kind, rule)? {
+            rule.remove("enabled");
+            switches.push((rule.get("id").cloned().unwrap_or_default(), want));
+        }
+    }
+    let mut given = Vec::new();
+    for switch in objects(body.get_mut("set_enabled")) {
+        *switch = own_names(std::mem::take(switch), &["enabled"])?;
+        given.push((switch.get("id").cloned().unwrap_or_default(), switch.get("enabled") == Some(&Value::Bool(true))));
+    }
+    for (id, want) in switches {
+        match given.iter().find(|(other, _)| *other == id) {
+            Some((_, same)) if *same == want => {}
+            Some(_) => bail!("\"update\" and \"set_enabled\" disagree about rule {id}"),
+            None => {
+                let list = body.entry("set_enabled").or_insert_with(|| json!([]));
+                if list.is_null() {
+                    *list = json!([]);
+                }
+                let Some(list) = list.as_array_mut() else { bail!("\"set_enabled\" must be a list") };
+                list.push(json!({"id": id, "enabled": want}));
+            }
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+/// The objects of a JSON list; what else is there is for the API to refuse.
+fn objects(list: Option<&mut Value>) -> impl Iterator<Item = &mut Map<String, Value>> {
+    list.and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
+}
+
 fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
     let sub = args.positional.first().map(String::as_str).unwrap_or("list");
     match sub {
@@ -694,7 +762,7 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
         "add" | "create" => {
             args.only(&["data", "file", "set"])?;
             args.no_more_args(1)?;
-            let mut object = object_input(args, stdin)?;
+            let mut object = own_names(object_input(args, stdin)?, kind.fields)?;
             object.remove("id");
             apply_sets(kind, &mut object, &args.values("set"))?;
             if object.is_empty() {
@@ -715,7 +783,7 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             args.no_more_args(2)?;
             let id = parse_id(args.arg(1, "the id")?, kind)?;
             let current = find_record(client, kind, id)?;
-            let mut changes = object_input(args, stdin)?;
+            let mut changes = own_names(object_input(args, stdin)?, kind.fields)?;
             changes.remove("id");
             apply_sets(kind, &mut changes, &args.values("set"))?;
             if changes.is_empty() {
@@ -778,29 +846,31 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
         "validate" if kind.noun == "rule" => {
             args.only(&["data", "file", "set"])?;
             args.no_more_args(1)?;
-            let mut object = object_input(args, stdin)?;
+            let object = object_input(args, stdin)?;
             // A batch as it is; one rule as a rule to create (or to update,
             // with an id).
-            let body = if ["create", "update", "delete_ids", "set_enabled"].iter().any(|k| object.contains_key(*k)) {
+            let body = if object.keys().any(|key| RULE_BATCH_FIELDS.iter().any(|field| equal_fold(field, key))) {
                 if !args.values("set").is_empty() {
                     bail!("--set goes with one rule, not a batch");
                 }
-                Value::Object(object)
+                object
             } else {
+                let mut object = own_names(object, kind.fields)?;
                 apply_sets(kind, &mut object, &args.values("set"))?;
                 let op = if object.contains_key("id") { "update" } else { "create" };
-                json!({ op: [Value::Object(object)] })
+                Map::from_iter([(op.to_string(), json!([object]))])
             };
+            let body = rule_batch(kind, body)?;
             print_json(out, &client.json("POST", "/api/rules/validate", Some(&body))?)
         }
         "batch" if kind.noun == "rule" => {
             args.only(&["data", "file"])?;
             args.no_more_args(1)?;
-            let Some(body) = input_json(args, stdin)? else { bail!("rule batch reads its operations from --file or --data") };
-            let created = body.get("create").and_then(Value::as_array).into_iter().flatten();
-            if created.filter_map(|rule| rule.get("enabled")).any(|enabled| *enabled == Value::Bool(false)) {
-                bail!("a rule is always added enabled: leave \"enabled\" out of \"create\", then run veer rule disable ID");
+            let body = object_input(args, stdin)?;
+            if body.is_empty() {
+                bail!("rule batch reads its operations from --file or --data");
             }
+            let body = rule_batch(kind, body)?;
             print_json(out, &client.json("POST", "/api/rules/batch", Some(&body))?)
         }
         "candidates" if kind.noun == "reservation" => {
@@ -1131,7 +1201,7 @@ fn run_plugin(sub: &str, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             print_json(out, &client.json("GET", &path, None)?)
         }
         "record-set" => {
-            args.only(&["data", "file"])?;
+            args.only(&["data", "file", "disabled"])?;
             args.no_more_args(3)?;
             let id = path_segment(args.arg(0, "the plugin id")?, "plugin id")?;
             let resource = path_segment(args.arg(1, "the resource id")?, "resource id")?;

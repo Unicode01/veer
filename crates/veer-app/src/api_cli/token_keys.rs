@@ -11,7 +11,7 @@ const KEYS_PATH: &str = "/api/settings/read-only-keys";
 /// `veer token <TOKEN_KEY_COMMANDS>`.
 pub fn run_token_key_cli(sub: &str, rest: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<()> {
     let parsed = CliArgs::parse(rest)?;
-    if parsed.switch("help") {
+    if parsed.switch("help") || rest.first().is_some_and(|word| word == "help") {
         crate::token_cli::write_token_cli_usage(stdout);
         return Ok(());
     }
