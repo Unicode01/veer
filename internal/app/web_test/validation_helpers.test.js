@@ -1063,6 +1063,7 @@ function createHarness() {
         if (pickerEl && opts.commitLabel !== false) pickerEl.value = this.interfaceOptionLabel(exact);
         return { value: exact.name, item: exact, items, text };
       }
+      if (text === hiddenEl.value) return { value: text, item: null, items, text };
       const matches = this.filterInterfaceItems(items, text);
       if (matches.length === 1) {
         hiddenEl.value = matches[0].name;
@@ -1076,7 +1077,7 @@ function createHarness() {
       const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
       const currentText = String(pickerEl && pickerEl.value || '').trim();
       if (!currentText) return currentValue;
-      const result = this.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: true }));
+      const result = this.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: false }));
       if (result && result.value) return result.value;
       return currentText;
     },

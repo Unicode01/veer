@@ -152,3 +152,64 @@ test('a new egress NAT does not start with the interfaces of the last one', asyn
   await page.locator('#createResourceBtn').click();
   for (const picker of pickers) await expect(picker).toHaveValue('');
 });
+
+test('an interface field takes a name that starts with the name of another interface', async ({ page }, testInfo) => {
+  test.slow();
+  await openDashboard(page, testInfo);
+  const host = [...interfaces, { name: 'br-lan2', kind: 'bridge', addrs: ['10.0.2.1', '2001:db8:2::1'] }];
+  await page.route('**/api/interfaces', (route) => route.fulfill({ json: host }));
+  await page.route('**/api/host-network', (route) => route.fulfill({ json: { host: {}, interfaces: host.map((iface) => ({
+    name: iface.name, kind: iface.kind, addresses: iface.addrs.map((ip) => (ip.includes(':') ? { family: 'ipv6', ip, cidr: ip.replace(/::1$/, '::/64'), prefix_len: 64 } : { family: 'ipv4', ip, cidr: ip + '/24', prefix_len: 24 }))
+  })) } }));
+  await page.evaluate(async () => { await window.VeerApp.loadInterfaces(); await window.VeerApp.loadHostNetwork(); });
+  await holdPolling(page);
+  const forms = {
+    rules: ['#inInterfacePicker', '#outInterfacePicker'],
+    sites: ['#siteListenIfacePicker'],
+    ranges: ['#rangeInInterfacePicker', '#rangeOutInterfacePicker'],
+    'egress-nats': ['#egressNATParentPicker', '#egressNATOutPicker'],
+    'ipv6-assignments': ['#ipv6ParentPicker', '#ipv6TargetPicker'],
+    'managed-networks': ['#managedNetworkUplinkPicker', '#managedNetworkIPv6ParentPicker']
+  };
+  for (const [tab, pickers] of Object.entries(forms)) {
+    await navigatePage(page, tab);
+    await page.locator('#createResourceBtn').click();
+    if (tab === 'managed-networks') await page.locator('#managedNetworkIPv6Enabled').dispatchEvent('click');
+    for (const id of pickers) {
+      const picker = page.locator(id);
+      await page.locator('#closeResourceDrawer').focus();
+      await picker.fill('');
+      await picker.pressSequentially('br-lan2');
+      await expect(picker, id).toHaveValue('br-lan2');
+      await picker.press('Backspace');
+      await expect(picker, id).toHaveValue('br-lan');
+      await picker.pressSequentially('29');
+      // No such interface: the text stays, to be corrected.
+      await page.locator('#closeResourceDrawer').focus();
+      await expect(picker, id).toHaveValue('br-lan29');
+      await picker.press('End');
+      await picker.press('Backspace');
+      await expect(picker, id).toHaveValue('br-lan2');
+      // Leaving the field writes the interface out.
+      await page.locator('#closeResourceDrawer').focus();
+      await expect(picker, id).toHaveValue(/^br-lan2 \[bridge\] \(10\.0\.2\.1/);
+    }
+    await page.locator('#closeResourceDrawer').click();
+    await page.locator('#confirmSubmitBtn').click();
+    await expect(page.locator('#resourceDrawer')).toBeHidden();
+  }
+});
+
+test('an interface the host does not have now is not replaced by one with a similar name', async ({ page }, testInfo) => {
+  for (const editor of editors) {
+    const ui = await openEditorPage(page, testInfo, editor, [editor.item(1, 'wan', '192.0.2.2')]);
+    await ui.edit(1);
+    const picker = page.locator(editor.pickers[0]);
+    await picker.focus();
+    await page.locator(editor.text).fill('renamed.test');
+    await expect(picker).toHaveValue('wan');
+    await ui.submit.click();
+    await expect(ui.drawer).toBeHidden();
+    expect(ui.writes[0].body).toMatchObject({ [editor.iface]: 'wan', [editor.listen]: '192.0.2.2' });
+  }
+});

@@ -449,7 +449,8 @@
       return typeof app.getManagedNetworkIPv6ParentItems === 'function' ? app.getManagedNetworkIPv6ParentItems() : [];
     },
     preserveSelected: true,
-    onSync() {
+    onSync(result, previousValue) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshManagedNetworkInterfaceSelectors === 'function') {
         app.refreshManagedNetworkInterfaceSelectors({ preservePrefix: false });
       }
@@ -499,7 +500,8 @@
         : [];
     },
     preserveSelected: true,
-    onSync() {
+    onSync(result, previousValue) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshIPv6AssignmentInterfaceSelectors === 'function') {
         app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: false });
       }

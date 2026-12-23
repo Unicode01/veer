@@ -650,6 +650,10 @@
       return { value: exact.name, item: exact, items: items, text: text };
     }
 
+    // The entry names an interface the host does not have now. Untouched, it
+    // is not a search for another one with a similar name.
+    if (text === hiddenEl.value) return { value: text, item: null, items: items, text: text };
+
     const matches = app.filterInterfaceItems(items, text);
     if (matches.length === 1) {
       hiddenEl.value = matches[0].name;
@@ -661,11 +665,13 @@
     return { value: '', item: null, items: items, text: text, matches: matches };
   };
 
+  // Also asked for the preview after every letter, so it leaves the text in the
+  // field alone: "br-lan" may still become "br-lan2".
   app.getInterfaceSubmissionValue = function getInterfaceSubmissionValue(hiddenEl, pickerEl, options) {
     const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
     const currentText = String(pickerEl && pickerEl.value || '').trim();
     if (!currentText) return currentValue;
-    const result = app.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: true }));
+    const result = app.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: false }));
     if (result && result.value) return result.value;
     return currentText;
   };
@@ -693,11 +699,14 @@
     }
     const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
     const currentInItems = currentValue ? app.findInterfaceByName(currentValue, items) : null;
+    // Typing into the field also brings its list up to date; the text stays
+    // as typed, whatever interface it matches so far.
+    const textEl = pickerEl === document.activeElement ? null : pickerEl;
     if (currentValue && (opts.preserveSelected || currentInItems)) {
-      app.setInterfacePickerValue(hiddenEl, pickerEl, currentValue, opts);
+      app.setInterfacePickerValue(hiddenEl, textEl, currentValue, opts);
     } else {
       if (hiddenEl && currentValue && !opts.preserveSelected) hiddenEl.value = '';
-      if (pickerEl && !opts.preserveText) pickerEl.value = '';
+      if (textEl && !opts.preserveText) textEl.value = '';
     }
     return items;
   };
