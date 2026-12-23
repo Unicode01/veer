@@ -1637,7 +1637,8 @@ test('PPPoE page keeps a long session readable, explains locked fields and guard
   ];
   const now = new Date().toISOString();
   let online = true;
-  const session = () => ({ profile_key: 'default', wan_id: 'default', session_id: 4660, session_id_hex: '1234', lcp_ready: true, phase: online ? 'session_ready' : 'disconnected', padt_sent: !online,
+  let givenUp = false;
+  const session = () => ({ profile_key: 'default', wan_id: 'default', session_id: 4660, session_id_hex: '1234', lcp_ready: !givenUp, phase: online ? 'session_ready' : 'disconnected', padt_sent: !online,
     interface: 'enp3s0f1np1.409', auth_sent: true, auth_method: 'chap', updated_at: now, ipcp: { address: '100.64.12.34' },
     ipv6cp: { phase: 'opened', link_local: 'fe80::1234:5678:9abc:def0', peer_link_local: 'fe80::ffff:eeee:dddd:cccc' },
     ipv6_ra: { router: 'fe80::ffff:eeee:dddd:cccc', prefix: fullV6Prefix, address: fullV6 },
@@ -1647,7 +1648,7 @@ test('PPPoE page keeps a long session readable, explains locked fields and guard
     tags: Array.from({ length: 12 }, (_, i) => ({ type: ['AC-Name', 'Service-Name', 'AC-Cookie', 'Host-Uniq'][i % 4], bytes: 64 + i, text: i % 2 ? longNode : longKey + '-' + longHost })) });
   const sessions = () => [
     { key: 'last', data: session() },
-    { key: 'keepalive', data: { session_id: 4660, profile_key: 'default', phase: 'keepalive_ok', keepalive_failures: 0, keepalive_failure_threshold: 3, updated_at: now } },
+    { key: 'keepalive', data: { session_id: 4660, profile_key: 'default', phase: givenUp ? 'keepalive_confirm_timeout' : 'keepalive_ok', keepalive_failures: 0, keepalive_failure_threshold: 3, updated_at: now } },
     { key: 'redial_last', data: { phase: 'redial_ok', trigger: 'keepalive_failure_threshold_reached_' + longKey, error: longError, updated_at: now } }
   ];
   const writes = [];
@@ -1689,6 +1690,12 @@ test('PPPoE page keeps a long session readable, explains locked fields and guard
   await header.getByRole('button', { name: text('断开', 'Disconnect'), exact: true }).click();
   await expect(page.locator('#confirmMessage')).toContainText('default');
   await page.locator('#confirmCancelBtn').click();
+
+  // A session that was given up on is offline, not one whose check failed.
+  givenUp = true;
+  await frame.getByRole('button', { name: text('刷新状态', 'Refresh State'), exact: true }).click();
+  await expect(frame.locator('.pppoe-runtime-status')).toHaveText(text('离线', 'Offline'));
+  givenUp = false;
 
   // Offline: the form opens up.
   online = false;

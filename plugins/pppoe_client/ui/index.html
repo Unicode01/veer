@@ -1100,10 +1100,11 @@
         if (!session || session.padt_sent === true || ['disconnected', 'deactivated', 'peer_terminated'].includes(sessionPhase)) return 'offline';
         if (['redial_wait', 'redialing', 'redial_retry'].includes(keepalivePhase)) return 'redialing';
         if (sessionPhase === 'handoff_error' || keepalivePhase === 'handoff_error') return 'error';
+        if (!hasActiveSession(session)) return 'offline';
         if (dhcpv6 && !hasDHCPv6Binding &&
           (dhcpv6Phase.includes('retry') || dhcpv6Phase.includes('error') || dhcpv6Phase.includes('timeout'))) return 'degraded';
         if (keepalive && keepalivePhase !== 'keepalive_ok' && keepalivePhase !== 'redial_ok') return 'degraded';
-        return hasActiveSession(session) ? 'online' : 'offline';
+        return 'online';
       }
 
       function runtimeDetail(session, keepalive) {

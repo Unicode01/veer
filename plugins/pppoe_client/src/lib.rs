@@ -516,7 +516,7 @@ impl<'a> Ctx<'a> {
                 }
                 self.persist_runtime_profile(&profile)?;
                 let session = self.probe_session(&mut profile)?;
-                let session = self.record_session(&profile, session)?.1;
+                let session = self.record_dialed_session(&profile, session)?;
                 require_installed_tunnel(&session)?;
                 self.arm_session_control(&profile, &session)?;
                 self.arm_keepalive(&profile, &session, 0.0, 0.0)?;
@@ -532,7 +532,7 @@ impl<'a> Ctx<'a> {
                 }
                 self.persist_runtime_profile(&profile)?;
                 let session = self.probe_session(&mut profile)?;
-                let session = self.record_session(&profile, session)?.1;
+                let session = self.record_dialed_session(&profile, session)?;
                 self.arm_session_control(&profile, &session)?;
                 self.arm_keepalive(&profile, &session, 0.0, 0.0)?;
                 self.arm_dhcpv6_lease(&profile, &session)?;
@@ -1485,6 +1485,18 @@ impl<'a> Ctx<'a> {
 
     // -------------------------------------------------------- WAN links
 
+    /// Records a session just dialed, and hangs up when that fails: the AC
+    /// would hold one that has no WAN.
+    fn record_dialed_session(&self, profile: &Value, session: Value) -> Result<Value> {
+        self.record_session(profile, session.clone()).map(|(_, session)| session).map_err(|err| {
+            let cleanup = self.cleanup_failed_redial_session(profile, &session);
+            if !cleanup.is_empty() {
+                self.info(&format!("PPPoE dial: {cleanup}"));
+            }
+            err
+        })
+    }
+
     /// Stores the session and publishes its WAN; returns (link, session).
     pub fn record_session(&self, profile: &Value, mut session: Value) -> Result<(Value, Value)> {
         if !session.is_object() {
@@ -1515,7 +1527,7 @@ impl<'a> Ctx<'a> {
         let sync = if truthy(g(&link, "wan_core_sync")) { link["wan_core_sync"].clone() } else { json!({"status": "missing"}) };
         let reason = js::string(js::first(&[g(&sync, "error"), g(&sync, "reason"), g(&sync, "status"), &json!("unknown error")]));
         let message = format!("required WAN core handoff failed: {reason}");
-        let failed = merge(&session, &json!({"phase": "handoff_error", "tunnel_installed": false, "handoff_error": message, "updated_at": iso_now()}));
+        let failed = merge(&session, &json!({"phase": "handoff_error", "lcp_ready": false, "tunnel_installed": false, "handoff_error": message, "updated_at": iso_now()}));
         self.res_set("sessions", "last", &failed)?;
         self.fail_close_wan_core_sync(profile, &link, &message)?;
         bail!("{message}")
@@ -1725,7 +1737,7 @@ impl<'a> Ctx<'a> {
 
 pub(crate) fn base_result(profile: &Value, phase: &str, extra: Value) -> Value {
     let out = json!({"phase": phase, "profile_key": profile.get("profile_key"), "interface": profile.get("interface"), "mac_mode": profile.get("mac_mode"),
-        "mac_address": js::or(g(profile, "mac_address"), &json!("")), "service": profile.get("service"), "auth": profile.get("auth"), "updated_at": iso_now()});
+        "mac_address": js::or(g(profile, "mac_address"), &json!("")), "username": profile.get("username"), "service": profile.get("service"), "auth": profile.get("auth"), "updated_at": iso_now()});
     merge(&out, &extra)
 }
 

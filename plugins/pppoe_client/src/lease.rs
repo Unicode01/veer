@@ -1105,7 +1105,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn cleanup_failed_redial_session(&self, profile: &Value, session: &Value) -> String {
+    pub(crate) fn cleanup_failed_redial_session(&self, profile: &Value, session: &Value) -> String {
         if !truthy(session) || !truthy(g(session, "session_id")) || !truthy(g(session, "ac_mac")) {
             return String::new();
         }

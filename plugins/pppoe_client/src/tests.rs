@@ -1212,11 +1212,12 @@ fn keepalive_redial_preserves_tunnel_preparation() {
 #[test]
 fn required_wan_core_sync_fails_closed() {
     let mut t = T::new(Opts { plugin_resource_error: "wan core apply failed", ..auth("none") });
-    let err = t.fails("traffic_probe", json!({
+    let profile = json!({
         "interface": "eth0", "auth": "none", "timeout_ms": 50, "control_ack_timeout_ms": 10, "control_idle_timeout_ms": 1, "max_frames": 4,
         "negotiate_ipv4": false, "negotiate_ipv6": false, "send_padt": false, "post_session_control_ms": 0, "local_interface": "veerlocal0",
         "pipeline_interface": PIPELINE, "wan_core_sync": true, "wan_core_required": true,
-    }));
+    });
+    let err = t.fails("traffic_probe", profile.clone());
     assert!(err.contains("required WAN core handoff failed: wan core apply failed"), "{err}");
     let session = t.data("sessions", "last");
     assert_eq!(session["phase"], "handoff_error");
@@ -1225,6 +1226,16 @@ fn required_wan_core_sync_fails_closed() {
     assert_eq!(link["state"], "down");
     assert_eq!(link["usable"], false);
     assert!(t.tunnel_puts().contains(&zero()), "required WAN core failure should clear the tunnel map");
+
+    // Nothing is left of the session, so the next dial is not told it is up.
+    assert_eq!((session["lcp_ready"].clone(), t.padts_sent()), (json!(false), 1));
+    assert!(t.fails("dial", profile.clone()).contains("required WAN core handoff failed"));
+    assert_eq!(t.padts_sent(), 2);
+    t.w().o.plugin_resource_error = "";
+    t.run("dial", profile);
+    let session = t.data("sessions", "last");
+    assert_eq!((session["phase"].clone(), session["lcp_ready"].clone()), (json!("session_probe"), json!(true)));
+    assert_eq!((t.data("wan_links", "default")["usable"].clone(), t.padts_sent()), (json!(true), 2));
 }
 
 // ------------------------------------------------------------ IPv6 and DHCPv6
@@ -1245,6 +1256,7 @@ fn pap_ipv6_pd_tunnel() {
     assert_eq!(session["session_id"], SESSION_ID);
     assert!(is_hex(&session["lcp_magic"], 8));
     assert_eq!(session["lcp_ack"], true);
+    assert_eq!(session["username"], "user", "whose session it is");
     assert_eq!(session["auth_sent"], true);
     assert_eq!(session["auth_method"], "pap");
     assert_eq!(session["auth_ok"], true);
