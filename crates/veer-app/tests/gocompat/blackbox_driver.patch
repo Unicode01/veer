@@ -102,6 +102,27 @@
  	d.waitPlugin("firewall", 15*time.Second, "removal", func(_ fwsPluginView, present bool) bool { return !present })
  	fwsWaitXDP(t, topo.WAN, false, 15*time.Second)
  	fwsExpect(t, topo.ClientNS, "removed", probes, open)
+@@ -1401,7 +1406,19 @@
+ 				d.fwPolicy("svc", []int{port}, fwsAllowed4+"/32")
+ 				code, out := d.fwActionRaw("apply")
+ 				t.Logf("apply with the broken object: HTTP %d: %.400s", code, out)
+-				view = d.waitPlugin("firewall", 30*time.Second, "a reported load failure", failed)
++				// RIIR black-box driver: since firewall 1.2.8 (f27066c) an apply
++				// that fails goes back to the rule set confirmed last, here none.
++				// The action names the load failure; with no interface bound the
++				// plugin has no runtime error after it, and nothing is pending.
++				if code < 400 || !strings.Contains(string(out), "load plugin firewall object") {
++					t.Fatalf("apply with the broken object does not name the load failure: HTTP %d: %s", code, out)
++				}
++				view = d.waitPlugin("firewall", 30*time.Second, "a runtime without the rules that failed", func(p fwsPluginView, present bool) bool {
++					return present && !failed(p, present)
++				})
++				if status := d.fwAction("status"); status["pending"] != nil || status["rollback_reason"] != "interrupted" {
++					t.Fatalf("the failed apply was not taken back: pending=%v rollback_reason=%v", status["pending"], status["rollback_reason"])
++				}
+ 			}
+ 			t.Logf("plugin after binding: %s", view)
+ 			if view.Runtime.Attached || view.Runtime.AttachmentCount != 0 {
 --- a/internal/app/plugin_vpn_linux_test.go
 +++ b/internal/app/plugin_vpn_linux_test.go
 @@ -883,7 +883,47 @@

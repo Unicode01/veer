@@ -341,7 +341,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 
 | 失败 | 结果 |
 |---|---|
-| object 加载或 verifier 拒绝 | 插件运行时报错（`runtime.error`，插件本身仍是启用状态），不挂载，流量不受影响；冷重启后同样（`TestFirewallSystemBrokenObjectFailsOpen`） |
+| object 加载或 verifier 拒绝 | 不挂载，流量不受影响。启动时已有生效规则的，插件运行时报错（`runtime.error`，插件本身仍是启用状态）；`apply` 时遇到的，动作报出这个错误并恢复上一次确认的规则，那份规则没有绑定接口时不再留下运行时错误（`TestFirewallSystemBrokenObjectFailsOpen`） |
 | 某个接口挂载失败 | `status.attachments` 按接口显示挂载状态、模式（driver / generic / tc）和错误；宿主报挂载错误时，`apply` 回滚到上一次确认的规则并报错，页面不会确认一份没生效的规则 |
 | 规则事务失败 | 不提交 selector，旧代继续生效 |
 | 应用后未确认 | 计时器到期后回滚到上一次已确认的规则集 |
@@ -364,7 +364,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
   - `TestFirewallSystemFlowCacheUnaffected`：防火墙未安装 / 安装未绑定 / 绑定三种情况下，TC 连接缓存命中率相同（透明转发约 76–77%，Full NAT 100%）。
   - `TestFirewallSystemXDPEnginePinning`：核心原本用 XDP 引擎服务规则；绑定后规则转到 TC、插件程序挂上、过滤生效；解绑后规则回到 XDP，转发立即恢复。
   - `TestFirewallSystemDisableDetaches`：停用插件后 XDP 卸载、流量恢复；重新启用后重新过滤；删除插件同样。
-  - `TestFirewallSystemBrokenObjectFailsOpen`：verifier 拒绝或不是 ELF 的 object，首次启动和冷重启两种情况都报错、不挂载、端口可达。
+  - `TestFirewallSystemBrokenObjectFailsOpen`：verifier 拒绝或不是 ELF 的 object，首次 `apply` 和冷重启两种情况都报错、不挂载、端口可达。
 - **多插件共存**：`TestFirewallCoexistVPNCore`（防火墙在 WAN 上，只放行 WireGuard 对端；vpn_core 的 WireGuard 出口照常工作，LAN 流量经出口出站，其他来源被挡）和 `TestFirewallCoexistPPPoE`（防火墙先绑在 PPPoE 客户端的物理口上再拨号：发现阶段和 LCP 照常，会话起来；PPPoE 会话帧里的 TCP 按策略放行和丢弃，改策略随即生效；LAN 经 PPPoE 出向 NAT 正常；Veer 自己的 LCP 保活一直是 keepalive_ok，会话不变；断开后重拨照常）都已通过。PPPoE 测试需要内核 PPP（测试机的 cloud 内核没有编进，用同版本源码单独编了 ppp_generic、ppp_async、slhc 模块）。PPPoE 服务端的 LCP 回显设置沿用 pppoe_client 黑盒测试：pppoe_client 只在自己收发控制帧时应答服务端的回显，服务端 1 秒一次、3 次不应答就断开的话，不绑防火墙也一样会断（已对照验证）。
 - **性能**（测试机：6.12 KVM 来宾，4 vCPU，EPYC 7763；结果是 3 轮相邻配对比值的中位数）：
   - 单包开销（`root_benchmark_firewall_program`，门禁上限每种情况 1000 ns）：空 XDP 程序 29 ns；未加载或端口不受保护 47–49 ns；信任来源 228 ns；放行 IPv4 363 ns、IPv6 315 ns；丢弃 IPv4 390 ns、IPv6 372 ns；带 SYN 限速的策略上已建立连接的包 327 ns、计数的 SYN 380 ns。受保护端口的开销主要是 LPM 查找（每次约 90–100 ns）；丢包路径比 P0 多约 75 ns，用于丢包日志的时间戳和限流判断。
