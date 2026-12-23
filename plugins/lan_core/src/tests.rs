@@ -131,6 +131,43 @@ fn apply_network_builds_the_bridge_and_its_plans() {
     assert_eq!(h.fake.timer(REPAIR_TIMER).unwrap()["delay_ms"], json!(SAFETY_REPAIR_MS));
 }
 
+/// Router Wizard sends the addresses alone.
+#[test]
+fn dhcpv4_follows_the_address_it_was_derived_from() {
+    let (_, mut h) = fixture(None);
+    let mut apply = |payload: Value| {
+        h.action("apply_network", js::merge(&json!({"lan_id": "default"}), &payload)).unwrap();
+        let plan = h.fake.data("dhcpv4_plans", "default");
+        ["ipv4_cidr", "gateway", "pool_start"].map(|field| js::text(&plan[field]))
+    };
+    let pool = json!({"addresses": ["192.168.100.1/24"], "dhcpv4_enabled": true, "dhcpv4_gateway": "192.168.100.254", "dhcpv4_pool_start": "192.168.100.100", "dhcpv4_pool_end": "192.168.100.200"});
+    assert_eq!(apply(pool), ["192.168.100.1/24", "192.168.100.254", "192.168.100.100"]);
+    // In the same network the pool still fits; also after it was written as text.
+    assert_eq!(apply(json!({"addresses": "192.168.100.1/24, fd00::1/64"})), ["192.168.100.1/24", "192.168.100.254", "192.168.100.100"]);
+    assert_eq!(apply(json!({"addresses": ["192.168.100.2/23"]})), ["192.168.100.2/23", "192.168.100.254", "192.168.100.100"]);
+    assert_eq!(apply(json!({"addresses": ["10.0.0.1/24"]})), ["10.0.0.1/24", "", ""]);
+    // One that was chosen apart from the addresses stays.
+    assert_eq!(apply(json!({"addresses": ["10.0.0.1/24", "10.9.0.1/24"], "dhcpv4_cidr": "10.9.0.1/24"}))[0], "10.9.0.1/24");
+    assert_eq!(apply(json!({"addresses": ["10.0.0.2/24", "10.9.0.1/24"]}))[0], "10.9.0.1/24");
+}
+
+#[test]
+fn check_network_says_what_an_apply_would_take_away() {
+    let (_, mut h) = fixture(None);
+    let guest = |addresses: Value| json!({"lan_id": " Guest", "bridge": "brguest", "addresses": addresses});
+    assert_eq!(h.query("check_network", guest(json!(["10.1.0.1/24"]))), json!({"lan_id": "guest", "leaving_addresses": [], "stored": false}));
+    assert!(h.fake.record("profiles", "guest").is_none() && h.fake.record("status", "guest").is_none(), "nothing is applied");
+    h.action("apply_network", guest(json!(["10.1.0.1/24", "fd00::1/64"]))).unwrap();
+    assert_eq!(h.query("check_network", guest(json!(["10.1.0.1/24", "fd00::1/64"])))["stored"], true);
+    // Another prefix length or spelling takes none away.
+    assert_eq!(h.query("check_network", guest(json!(["10.1.0.1/23", "FD00:0::1/64"])))["leaving_addresses"], json!([]));
+    assert_eq!(h.query("check_network", guest(json!(["10.1.0.2/24"])))["leaving_addresses"], json!(["10.1.0.1", "fd00::1"]));
+    let err = h.action("check_network", json!({"lan_id": "guest", "dns_mode": "manual"})).unwrap_err();
+    assert!(err.to_string().contains("manual DNS mode requires at least one DNS server"), "{err}");
+    h.action("teardown", json!({"lan_id": "guest"})).unwrap();
+    assert_eq!(h.query("check_network", guest(json!(["10.1.0.2/24"])))["leaving_addresses"], json!([]));
+}
+
 #[test]
 fn a_port_list_with_a_trailing_comma_or_blank_entries_is_accepted() {
     for ports in [json!("lanp0, lanp1,"), json!(" lanp0 ,, lanp1 "), json!(["lanp0", "", "  ", "lanp1"])] {

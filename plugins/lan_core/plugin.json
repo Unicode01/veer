@@ -252,6 +252,12 @@
           "max_payload_bytes": 32768
         },
         {
+          "id": "check_network",
+          "description": "What applying a LAN profile comes to, without applying it: refused like apply_network, or the key the profile gets, the addresses that LAN loses and whether the profile is stored like this already.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 32768
+        },
+        {
           "id": "teardown",
           "description": "Detach plugin-managed member ports, delete an unprotected configured bridge, preserve protected vmbr* bridges and pre-existing bridge members, and mark the LAN adapter down.",
           "runtime_update": "runtime_apply",
@@ -323,7 +329,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "57ac22d2c9427cb474f05b746849563b9739b0f53926f0e6e4b95590a977cc84",
+        "sha256": "94b131af965deeee195505b65415d046001c072af729909d941ef73c7eabaa32",
         "page": "lan",
         "page_title": "LAN",
         "resources": [
@@ -368,6 +374,7 @@
         ],
         "actions": [
           "apply_network",
+          "check_network",
           "delete_reservation",
           "dns_local_status",
           "set_reservation",

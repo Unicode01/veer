@@ -23,7 +23,7 @@ mod reservations;
 use std::collections::{BTreeMap, BTreeSet};
 
 use veer_plugin::js::{self, get as g, truthy};
-use veer_plugin::netconf::{cidr_list, cleanup_removed_addrs, current_records, events, merged_records, record_token, replace_addrs, arm_once};
+use veer_plugin::netconf::{cidr_list, cleanup_removed_addrs, current_records, events, leaving_addresses, merged_records, record_token, replace_addrs, arm_once};
 use veer_plugin::{bail, export_plugin, json, Error, Host, Message, Outcome, Plugin, Result, Value};
 
 const REPAIR_TIMER: &str = "lan_repair";
@@ -147,6 +147,7 @@ impl Plugin for LanCore {
                 }
                 match id.as_str() {
                     "traffic_stats" => Ok(Outcome::Value(read_traffic_stats(host, &payload)?)),
+                    "check_network" => Ok(Outcome::Value(check_network(host, &payload)?)),
                     "dns_local_status" => Ok(Outcome::Value(dns_local::status_action(host, &payload)?)),
                     "apply_network" => {
                         let plan = load_plan(host, &payload)?;
@@ -463,8 +464,32 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     ]));
     let stored = host.resources_data("profiles", &key)?;
     let source = if truthy(inline) { inline } else { payload };
-    let raw = js::merge(&stored, source);
+    let mut raw = js::merge(&stored, source);
+    // DHCPv4 goes with the address it was derived from. Router Wizard sends
+    // the addresses alone: with others, devices would go on getting ones of a
+    // network that is gone.
+    let first_v4 = |profile: &Value| first_ipv4_cidr(&parse_validated_cidrs(g(profile, "addresses")).unwrap_or_default());
+    let (derived, now) = (js::text(g(&stored, "dhcpv4_cidr")), first_v4(&raw));
+    if g(source, "dhcpv4_cidr").is_null() && !derived.is_empty() && first_v4(&stored) == derived && now != derived {
+        raw["dhcpv4_cidr"] = Value::Null;
+        for field in ["dhcpv4_gateway", "dhcpv4_pool_start", "dhcpv4_pool_end"] {
+            if g(source, field).is_null() && !reservations::in_subnet(&now, &js::text(g(&raw, field))) {
+                raw[field] = Value::Null;
+            }
+        }
+    }
     Ok(Plan { profile: normalize_profile(&key, &raw)?, key })
+}
+
+/// What applying a profile comes to, for the page to ask before it does:
+/// refused like the apply itself, or the key the profile gets, the addresses
+/// that LAN loses and whether the profile is stored like this already.
+fn check_network(host: &Host, payload: &Value) -> Result<Value> {
+    let plan = load_plan(host, payload)?;
+    let status = previous_status(host, &plan.key)?;
+    let held = if js::text(g(&status, "phase")) == "deleted" { &Value::Null } else { g(&status, "bridge_addresses") };
+    let stored = host.resources_get("profiles", &plan.key)?.is_some_and(|record| !js::is_false(g(&record, "enabled")) && record["data"] == plan.profile);
+    Ok(json!({"lan_id": plan.key, "leaving_addresses": leaving_addresses(held, &plan.profile["addresses"]), "stored": stored}))
 }
 
 fn apply_network(host: &Host, plan: &Plan) -> Result<()> {

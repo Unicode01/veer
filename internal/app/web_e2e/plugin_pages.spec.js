@@ -1836,31 +1836,40 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
 test('LAN page asks before an address leaves and says where the panel went', async ({ page }, testInfo) => {
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
   const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['eth1'], addresses: ['192.168.100.1/24', 'fd00::1/64'], dhcpv4_enabled: true, dns_mode: 'auto' } };
+  const profiles = [profile, { key: 'iot', enabled: true, data: { lan_id: 'iot', bridge: 'br-iot', addresses: ['10.0.8.1/24'] } }];
   const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.100.1/24', 'fd00::1/64'] } };
+  // What the plugin says an apply comes to.
+  let check = {};
+  let fail = '';
   const applied = [];
   const { frame, header } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name, payload }) => {
     if (plugin === 'wan_core') return { records: [] };
-    if (kind === 'resources' && method === 'GET') return { records: name === 'profiles' ? [profile] : name === 'status' ? [status] : [] };
+    if (kind === 'resources' && method === 'GET') return { records: name === 'profiles' ? profiles : name === 'status' ? [status] : [] };
     if (name === 'traffic_stats') return { result: { available: false } };
     if (name === 'dns_local_status') return { result: { provider: false, bridges: {} } };
+    if (name === 'check_network') return { result: { lan_id: 'default', leaving_addresses: [], stored: false, ...check } };
     if (name !== 'apply_network') return undefined;
     applied.push(payload);
-    profile.data = payload;
-    status.data.bridge_addresses = payload.addresses;
-    return { status: 'ok' };
+    if (check.lan_id) profiles.push({ key: check.lan_id, enabled: true, data: { ...payload, lan_id: check.lan_id } });
+    else profile.data = payload;
+    if (!fail) return { status: 'ok' };
+    check = { stored: true };
+    status.data = { ...status.data, phase: 'error', last_error: fail };
+    return { status: 500, json: { error: fail } };
   }, locale, ['wan_core']);
   const addresses = frame.getByRole('textbox', { name: text('网关 CIDR', 'Gateway CIDRs'), exact: true });
   const apply = header.getByRole('button');
   await expect(addresses).toHaveValue('192.168.100.1/24, fd00::1/64');
   await expect(apply).toHaveText([text('更新网络', 'Update Network')]);
 
-  // Another spelling or prefix length, or one address more, takes none away.
+  // An apply that takes no address away asks nothing.
   await addresses.fill('192.168.100.1/23, FD00:0::1/64, 10.9.0.1/24');
   await apply.click();
   await expect.poll(() => applied.length).toBe(1);
   await expect(page.locator('#toastStack')).toContainText(text('LAN bridge 已应用', 'LAN bridge applied'));
 
   // An address that leaves is named together with what stays; Cancel sends nothing.
+  check = { leaving_addresses: ['192.168.100.1', 'fd00::1', '10.9.0.1'] };
   await addresses.fill('192.168.60.1/24');
   await apply.click();
   const question = page.locator('#confirmMessage');
@@ -1887,6 +1896,7 @@ test('LAN page asks before an address leaves and says where the panel went', asy
   // Applied with a port missing is not simply applied.
   await frame.locator('.lan-actions').getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }).click();
   await addresses.fill('192.168.100.1/24, fd00::1/64, 10.9.0.1/24');
+  check = {};
   status.data.phase = 'partial';
   status.data.missing_ports = ['eth1'];
   await apply.click();
@@ -1894,6 +1904,34 @@ test('LAN page asks before an address leaves and says where the panel went', asy
   await expect(page.locator('#toastStack')).toContainText(text('已应用，但有问题', 'Applied, but not without problems'));
   await expect(frame.locator('.veer-context')).toContainText(text('部分应用', 'Partly applied'));
   await expectNoPageOverflow(page);
+
+  // An apply that fails halfway has stored the form and changed the LAN: the
+  // page shows both, not the state before.
+  const dirty = frame.locator('.lan-form-section .lan-title-row > .veer-status');
+  fail = 'plugin action failed: address already in use';
+  await addresses.fill('192.168.100.1/24');
+  await expect(dirty).toBeVisible();
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(4);
+  await expect(frame.locator('.lan-output-card').first()).toContainText('address already in use');
+  await expect(frame.locator('.veer-context')).toContainText(text('应用失败', 'Apply failed'));
+  await expect(dirty).toBeHidden();
+  await expect(addresses).toHaveValue('192.168.100.1/24');
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+
+  // A new LAN is shown under the key the plugin gave it.
+  fail = '';
+  check = { lan_id: 'guest' };
+  const picker = frame.locator('.veer-record-picker').first();
+  await picker.locator('select').selectOption('__veer_new_record__');
+  await picker.getByRole('textbox').fill('Guest');
+  await frame.getByRole('textbox', { name: 'Bridge', exact: true }).fill('br-guest');
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(5);
+  expect(applied[4].lan_id).toBe('Guest');
+  await expect(picker.locator('select')).toHaveValue('guest');
+  await expect(frame.getByRole('textbox', { name: 'Bridge', exact: true })).toHaveValue('br-guest');
+  await expect(dirty).toBeHidden();
 });
 
 test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ page }, testInfo) => {

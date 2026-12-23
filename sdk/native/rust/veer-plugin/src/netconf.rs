@@ -3,6 +3,7 @@
 //! resources. They match the helpers the JavaScript plugins each carried.
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 
 use serde_json::{json, Value};
 
@@ -233,6 +234,16 @@ pub fn neighbor_key(request: &Value) -> String {
 
 pub fn neighbor_set(default_dev: &str, neighbors: &Value) -> HashSet<String> {
     js::array(neighbors).iter().filter_map(|neighbor| neighbor_request(default_dev, neighbor)).map(|request| neighbor_key(&request)).collect()
+}
+
+/// The addresses of `held` that `next` no longer has, both lists of CIDRs:
+/// whoever reaches the host on one of them loses it. Link-local ones are the
+/// kernel's own.
+pub fn leaving_addresses(held: &Value, next: &Value) -> Vec<String> {
+    let addresses = |list: &Value| -> Vec<IpAddr> { cidr_list(list).iter().filter_map(|cidr| cidr.split('/').next()?.trim().parse().ok()).collect() };
+    let link_local = |ip: &IpAddr| matches!(ip, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80);
+    let next = addresses(next);
+    addresses(held).iter().filter(|ip| !link_local(ip) && !next.contains(ip)).map(IpAddr::to_string).collect()
 }
 
 pub fn replace_addrs(host: &Host, iface: &str, addrs: &[Value]) -> Result<()> {

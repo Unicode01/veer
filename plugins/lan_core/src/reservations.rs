@@ -83,6 +83,12 @@ impl Subnet {
     }
 }
 
+/// Whether an address lies in the network of a CIDR.
+pub(crate) fn in_subnet(cidr: &str, address: &str) -> bool {
+    let subnet = Subnet::of(&json!({ "dhcpv4_cidr": cidr }));
+    subnet.zip(address.trim().parse::<Ipv4Addr>().ok()).is_some_and(|(subnet, address)| u32::from(address) & subnet.mask == subnet.network)
+}
+
 /// The reservations the plan carries: those that fit the LAN's addressing.
 pub(crate) fn for_plan(profile: &Value, items: &[Reservation]) -> Vec<Value> {
     let Some(subnet) = Subnet::of(profile) else {

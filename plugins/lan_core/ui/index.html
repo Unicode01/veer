@@ -85,6 +85,7 @@
         'zh-CN': {
           'status.idle': '空闲',
           'status.saving': '保存中',
+          'status.checking': '检查中',
           'status.applying': '应用中',
           'status.applied': '已应用',
           'status.partial': '部分应用',
@@ -283,6 +284,7 @@
         'en-US': {
           'status.idle': 'Idle',
           'status.saving': 'Saving',
+          'status.checking': 'Checking',
           'status.applying': 'Applying',
           'status.applied': 'Applied',
           'status.partial': 'Partly applied',
@@ -1091,13 +1093,10 @@
         try { return new URL('http://[' + address + ']').hostname.slice(1, -1); } catch (e) { return address; }
       }
 
-      // The addresses the LAN has now that the form takes away. The panel may
-      // be open on one of them, and it is the gateway of the LAN's devices.
-      function leavingAddresses(next) {
-        const data = lastStatusData || {};
-        const held = data.phase !== 'deleted' && Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
-        const kept = next.map(hostPart);
-        return held.map(hostPart).filter(function (address) { return address && !/^fe[89ab]/.test(address) && !kept.includes(address); });
+      // What the plugin says applying a form comes to; it refuses what cannot work.
+      async function checkNetwork(p) {
+        const response = await F.action('check_network', p);
+        return (response && response.result ? response.result : response) || {};
       }
 
       // Nothing answered: neither the daemon nor a refusal of the panel.
@@ -1109,14 +1108,27 @@
       async function apply(button) {
         if (readOnly() || pendingButton) return;
         let p;
-        let leaving = [];
-        let to = '';
+        let check;
+        setBusy(button, true, T('status.checking'));
         try {
           p = payload();
-          leaving = leavingAddresses(p.addresses);
-          to = p.addresses.map(hostPart).join(', ');
+          check = await checkNetwork(p);
+        } catch (e) {
+          setStatus('status.applyFailed');
+          notifyError(e);
+          return false;
+        } finally {
+          setBusy(button, false);
+        }
+        // The key the plugin stores the form under: a typed one may be written otherwise.
+        const lanId = check.lan_id || p.lan_id;
+        // The panel may be open on an address that leaves, and it is the
+        // gateway of the LAN's devices.
+        const leaving = check.leaving_addresses || [];
+        const to = p.addresses.map(hostPart).join(', ');
+        try {
           if (leaving.length && !await F.confirm({
-            title: T('confirm.addressTitle', { lan: p.lan_id }),
+            title: T('confirm.addressTitle', { lan: lanId }),
             message: T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }),
             confirmText: T('action.apply'),
             cancelText: T('action.cancel'),
@@ -1132,7 +1144,7 @@
         setStatus('status.applying');
         try {
           await F.action('apply_network', p);
-          await loadProfile({ key: p.lan_id, silent: true });
+          await loadProfile({ key: lanId, silent: true });
           const partial = !!lastStatusData && lastStatusData.phase === 'partial';
           setStatus(partial ? 'status.partial' : 'status.applied');
           if (partial) notify(T('toast.partial'), 4200, 'warning');
@@ -1147,11 +1159,24 @@
           }
           setStatus('status.applyFailed');
           notifyError(e);
+          if (!answerLost(e)) await showFailedApply(p, lanId);
           return false;
         } finally {
           setBusy(button, false, T('action.apply'));
           F.requestResize();
         }
+      }
+
+      // An apply that fails halfway leaves the form stored, for the plugin's
+      // own repair to try again, and the LAN in another state than before.
+      async function showFailedApply(p, lanId) {
+        try {
+          if ((await checkNetwork(p)).stored) {
+            await refreshRecords(lanId);
+            formShown();
+          }
+          await loadStatus();
+        } catch (e) { /* the failure itself has been told */ }
       }
 
       async function teardown(button) {
