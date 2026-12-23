@@ -491,6 +491,10 @@
   app.exitEgressNATEditMode = function exitEgressNATEditMode() {
     app.setEgressNATFormAdd();
     app.el.egressNATForm.reset();
+    // A form reset leaves hidden inputs alone.
+    app.el.egressNATParentInterface.value = '';
+    app.el.egressNATChildInterface.value = '';
+    app.el.egressNATOutInterface.value = '';
     app.populateEgressNATInterfaceSelectors();
     app.setEgressNATProtocolValue('tcp+udp');
     if (app.el.egressNATNatType) app.el.egressNATNatType.value = 'symmetric';

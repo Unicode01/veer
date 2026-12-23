@@ -393,8 +393,8 @@
   }
 
   bindInterfacePicker(app.el.inInterface, app.el.inInterfacePicker, {
-    onSync() {
-      app.populateIPSelect(app.el.inInterface, app.el.inIP, app.el.inIP.value);
+    onSync(result, previousValue) {
+      app.populateIPSelect(app.el.inInterface, app.el.inIP, app.el.inIP.value, { interfaceChanged: result.value !== previousValue });
     }
   });
   bindInterfacePicker(app.el.outInterface, app.el.outInterfacePicker, {
@@ -405,14 +405,14 @@
     }
   });
   bindInterfacePicker(app.el.siteListenIface, app.el.siteListenIfacePicker, {
-    onSync() {
-      app.populateSiteListenIP(app.el.siteListenIface, app.el.siteListenIP, app.el.siteListenIP.value);
+    onSync(result, previousValue) {
+      app.populateSiteListenIP(app.el.siteListenIface, app.el.siteListenIP, app.el.siteListenIP.value, { interfaceChanged: result.value !== previousValue });
       app.updateSiteTransparentWarning();
     }
   });
   bindInterfacePicker(app.el.rangeInInterface, app.el.rangeInInterfacePicker, {
-    onSync() {
-      app.populateIPSelect(app.el.rangeInInterface, app.el.rangeInIP, app.el.rangeInIP.value);
+    onSync(result, previousValue) {
+      app.populateIPSelect(app.el.rangeInInterface, app.el.rangeInIP, app.el.rangeInIP.value, { interfaceChanged: result.value !== previousValue });
     }
   });
   bindInterfacePicker(app.el.rangeOutInterface, app.el.rangeOutInterfacePicker, {
@@ -964,6 +964,7 @@
 
     let valid = true;
     if (!app.validateRequiredField(app.$('siteDomain'))) valid = false;
+    if (!app.validateRequiredField(app.el.siteListenIP)) valid = false;
     if (!app.validateIPField(app.$('siteBackendIP'))) valid = false;
     if (!app.validateOptionalPortField(app.$('siteBackendHTTP'), true)) valid = false;
     if (!app.validateOptionalPortField(app.$('siteBackendHTTPS'), true)) valid = false;

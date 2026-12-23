@@ -657,6 +657,8 @@
       'form.outIP': '出 IP',
       'form.outSourceIP': '固定出站源 IP',
       'form.outPort': '出端口',
+      'form.chooseAddress': '请选择地址',
+      'form.addressNotOnHost': '{{address}}（当前不在本机）',
       'interface.picker.placeholder': '搜索或选择接口',
       'interface.search.placeholder': '筛选接口...',
       'interface.search.noResults': '没有匹配的接口',
@@ -2282,6 +2284,8 @@
       'form.outIP': 'Outbound IP',
       'form.outSourceIP': 'Fixed Source IP',
       'form.outPort': 'Outbound Port',
+      'form.chooseAddress': 'Pick an address',
+      'form.addressNotOnHost': '{{address}} (not on this host now)',
       'interface.picker.placeholder': 'Search…',
       'interface.search.placeholder': 'Filter interfaces...',
       'interface.search.noResults': 'No matching interfaces',
@@ -3685,32 +3689,47 @@
     sel.value = current || '';
   };
 
-  app.populateIPSelect = function populateIPSelect(ifaceSel, ipSel, selected) {
+  // The addresses a saved entry can listen on: those the host has now, on the
+  // interface chosen next to the list. An address that is set but not among
+  // them stays as an entry of its own; putting "all addresses" in its place
+  // would open the entry up to every address of the host. Only picking another
+  // interface takes it away, and then one has to be chosen. It comes back
+  // together with its interface: the list follows every letter typed there.
+  app.populateIPSelect = function populateIPSelect(ifaceSel, ipSel, selected, options) {
     if (!ipSel) return;
-    const current = selected == null ? ipSel.value : selected;
+    const picked = selected || ipSel.value;
+    const wanted = picked || ipSel.dataset.droppedAddress || '0.0.0.0';
     const ifaceName = ifaceSel ? ifaceSel.value : '';
+    const entries = [
+      ['0.0.0.0', app.t('common.allIPv4Addresses')],
+      ['::', app.t('common.allIPv6Addresses')]
+    ];
+    app.interfaces.forEach((iface) => {
+      if (ifaceName && iface.name !== ifaceName) return;
+      app.interfaceAddresses(iface).forEach((addr) => entries.push([addr, ifaceName ? addr : addr + ' (' + iface.name + ')']));
+    });
+    const offered = entries.some((entry) => entry[0] === wanted);
+    const drop = !offered && (!picked || !!(options && options.interfaceChanged));
+    if (!offered && !drop) entries.push([wanted, app.unofferedAddressLabel(wanted)]);
+
     app.clearNode(ipSel);
-    app.addOption(ipSel, '0.0.0.0', app.t('common.allIPv4Addresses'));
-    app.addOption(ipSel, '::', app.t('common.allIPv6Addresses'));
-
-    if (!ifaceName) {
-      app.interfaces.forEach((iface) => {
-        app.interfaceAddresses(iface).forEach((addr) => {
-          app.addOption(ipSel, addr, addr + ' (' + iface.name + ')');
-        });
-      });
-    } else {
-      const iface = app.interfaces.find((item) => item.name === ifaceName);
-      if (iface) {
-        app.interfaceAddresses(iface).forEach((addr) => app.addOption(ipSel, addr, addr));
-      }
-    }
-
-    ipSel.value = current || '0.0.0.0';
+    if (drop) app.addSelectPlaceholderOption(ipSel, app.t('form.chooseAddress'), { value: '', hidden: true });
+    entries.forEach((entry) => app.addOption(ipSel, entry[0], entry[1]));
+    ipSel.value = drop ? '' : wanted;
+    if (drop) ipSel.dataset.droppedAddress = wanted;
+    else delete ipSel.dataset.droppedAddress;
   };
 
-  app.populateSiteListenIP = function populateSiteListenIP(ifaceSel, ipSel, selected) {
-    app.populateIPSelect(ifaceSel, ipSel, selected);
+  app.unofferedAddressLabel = function unofferedAddressLabel(address) {
+    const holder = app.interfaces.find((iface) => app.interfaceAddresses(iface).indexOf(address) >= 0);
+    if (holder) return address + ' (' + holder.name + ')';
+    // Without a list, and for the addresses the host leaves out of it, nothing is known.
+    if (!app.interfaces.length || /^127\.|^::1$|^fe[89ab]/i.test(address)) return address;
+    return app.t('form.addressNotOnHost', { address: address });
+  };
+
+  app.populateSiteListenIP = function populateSiteListenIP(ifaceSel, ipSel, selected, options) {
+    app.populateIPSelect(ifaceSel, ipSel, selected, options);
   };
 
   app.populateSourceIPSelect = function populateSourceIPSelect(ifaceSel, inputEl, selected, legacy, options) {

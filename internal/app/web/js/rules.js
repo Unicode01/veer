@@ -2,7 +2,7 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.refreshRuleInterfaceSelectors = function refreshRuleInterfaceSelectors() {
+  app.refreshRuleInterfaceSelectors = function refreshRuleInterfaceSelectors(inIP) {
     const el = app.el;
     app.populateInterfacePicker(el.inInterface, el.inInterfacePicker, el.inInterfaceOptions, {
       preserveSelected: true
@@ -10,7 +10,7 @@
     app.populateInterfacePicker(el.outInterface, el.outInterfacePicker, el.outInterfaceOptions, {
       preserveSelected: true
     });
-    app.populateIPSelect(el.inInterface, el.inIP, el.inIP.value);
+    app.populateIPSelect(el.inInterface, el.inIP, inIP || el.inIP.value);
     app.refreshRuleSourceIPOptions(el.ruleOutSourceIP.value);
   };
 
@@ -62,12 +62,11 @@
     app.$('ruleRemark').value = rule.remark || '';
     app.populateTagSelect(app.$('ruleTag'), rule.tag);
     el.inInterface.value = rule.in_interface || '';
-    el.inIP.value = rule.in_ip || '';
     app.$('inPort').value = rule.in_port;
     el.outInterface.value = rule.out_interface || '';
     el.ruleOutSourceIP.value = rule.out_source_ip || '';
     app.$('outIP').value = rule.out_ip;
-    app.refreshRuleInterfaceSelectors();
+    app.refreshRuleInterfaceSelectors(rule.in_ip);
     app.$('outPort').value = rule.out_port;
     app.$('protocol').value = rule.protocol;
     app.$('ruleTransparent').checked = !!rule.transparent;
@@ -84,12 +83,11 @@
     app.$('ruleRemark').value = rule.remark || '';
     app.populateTagSelect(app.$('ruleTag'), rule.tag);
     el.inInterface.value = rule.in_interface || '';
-    el.inIP.value = rule.in_ip || '';
     app.$('inPort').value = rule.in_port;
     el.outInterface.value = rule.out_interface || '';
     el.ruleOutSourceIP.value = rule.out_source_ip || '';
     app.$('outIP').value = rule.out_ip;
-    app.refreshRuleInterfaceSelectors();
+    app.refreshRuleInterfaceSelectors(rule.in_ip);
     app.$('outPort').value = rule.out_port;
     app.$('protocol').value = rule.protocol;
     app.$('ruleTransparent').checked = !!rule.transparent;
@@ -100,7 +98,10 @@
   app.exitRuleEditMode = function exitRuleEditMode() {
     app.setRuleFormAdd();
     app.el.ruleForm.reset();
-    app.refreshRuleInterfaceSelectors();
+    // A form reset leaves hidden inputs alone.
+    app.el.inInterface.value = '';
+    app.el.outInterface.value = '';
+    app.refreshRuleInterfaceSelectors('0.0.0.0');
     app.updateRuleTransparentWarning();
   };
 

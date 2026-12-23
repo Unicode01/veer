@@ -2,12 +2,12 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.refreshSiteInterfaceSelectors = function refreshSiteInterfaceSelectors() {
+  app.refreshSiteInterfaceSelectors = function refreshSiteInterfaceSelectors(listenIP) {
     const el = app.el;
     app.populateInterfacePicker(el.siteListenIface, el.siteListenIfacePicker, el.siteListenIfaceOptions, {
       preserveSelected: true
     });
-    app.populateSiteListenIP(el.siteListenIface, el.siteListenIP, el.siteListenIP.value);
+    app.populateSiteListenIP(el.siteListenIface, el.siteListenIP, listenIP || el.siteListenIP.value);
   };
 
   app.refreshSiteBackendSourceIPOptions = function refreshSiteBackendSourceIPOptions(selected) {
@@ -57,8 +57,7 @@
     app.$('siteDomain').value = site.domain;
     app.populateTagSelect(app.$('siteTag'), site.tag);
     el.siteListenIface.value = site.listen_interface || '';
-    el.siteListenIP.value = site.listen_ip || '';
-    app.refreshSiteInterfaceSelectors();
+    app.refreshSiteInterfaceSelectors(site.listen_ip || '0.0.0.0');
     app.$('siteBackendIP').value = site.backend_ip;
     app.refreshSiteBackendSourceIPOptions(site.backend_source_ip);
     app.$('siteBackendHTTP').value = site.backend_http_port ?? '';
@@ -78,8 +77,7 @@
     app.$('siteDomain').value = site.domain;
     app.populateTagSelect(app.$('siteTag'), site.tag);
     el.siteListenIface.value = site.listen_interface || '';
-    el.siteListenIP.value = site.listen_ip || '';
-    app.refreshSiteInterfaceSelectors();
+    app.refreshSiteInterfaceSelectors(site.listen_ip || '0.0.0.0');
     app.$('siteBackendIP').value = site.backend_ip;
     app.refreshSiteBackendSourceIPOptions(site.backend_source_ip);
     app.$('siteBackendHTTP').value = site.backend_http_port ?? '';
@@ -93,7 +91,9 @@
   app.exitSiteEditMode = function exitSiteEditMode() {
     app.setSiteFormAdd();
     app.el.siteForm.reset();
-    app.refreshSiteInterfaceSelectors();
+    // A form reset leaves hidden inputs alone.
+    app.el.siteListenIface.value = '';
+    app.refreshSiteInterfaceSelectors('0.0.0.0');
     app.refreshSiteBackendSourceIPOptions('');
     app.updateSiteTransparentWarning();
   };
@@ -315,7 +315,7 @@
   app.buildSiteFromForm = function buildSiteFromForm() {
     return {
       domain: app.$('siteDomain').value.trim(),
-      listen_ip: app.el.siteListenIP.value || '0.0.0.0',
+      listen_ip: app.el.siteListenIP.value,
       listen_interface: app.getInterfaceSubmissionValue(app.el.siteListenIface, app.el.siteListenIfacePicker),
       backend_ip: app.$('siteBackendIP').value.trim(),
       backend_source_ip: app.$('siteTransparent').checked ? '' : app.el.siteBackendSourceIP.value,
