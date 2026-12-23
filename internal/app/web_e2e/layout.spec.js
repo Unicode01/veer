@@ -87,6 +87,8 @@ const WIDTHS = [680, 700, 720, 767, 768, 800, 859, 860, 880, 900, 939, 940, 980,
 
 for (const locale of ['zh-CN', 'en-US']) {
   test('every list keeps its row buttons in view at every width, ' + locale, async ({ page }, testInfo) => {
+    // Eight lists at 28 widths: near the usual limit on an idle machine already.
+    test.slow();
     await openLists(page, testInfo, locale);
     const widths = testInfo.project.name.startsWith('mobile') ? PHONE_WIDTHS : WIDTHS;
     for (const tab of Object.keys(LISTS)) {
