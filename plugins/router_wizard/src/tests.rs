@@ -169,7 +169,13 @@ fn orchestrated() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
         }
         // PPPoE Client answers a dial with a session up without dialing.
         match (provider.as_str(), action.as_str()) {
-            ("pppoe_client", "dial") => d.put("pppoe_client", "sessions", "last", session(true)),
+            ("pppoe_client", "dial") => {
+                let payload = &args[0]["payload"];
+                let dialed = json!({"profile_key": payload["profile_key"], "interface": payload["interface"], "username": payload["username"]});
+                d.put("pppoe_client", "sessions", "last", js::merge(&session(true), &dialed));
+            }
+            ("wan_core", "prepare_handoff") => d.put("wan_core", "status", "default", json!({"phase": "applied", "driver": "pppoe_client", "ipv4": "100.64.0.2", "dns_servers": ["192.0.2.53"]})),
+            ("wan_core", "teardown") => d.put("wan_core", "status", "default", json!({"phase": "deleted", "driver": "pppoe_client"})),
             ("pppoe_client", "disconnect") => d.put("pppoe_client", "sessions", "last", session(false)),
             ("lan_core", "apply_network") => {
                 let status = json!({"phase": "applied", "bridge": args[0]["payload"]["bridge"], "bridge_addresses": args[0]["payload"]["addresses"]});
@@ -265,6 +271,181 @@ fn settings_the_page_does_not_show_outlive_an_apply_from_it() {
     assert_eq!(now["lan"]["preserve_bridge"], false);
 }
 
+/// The fields may come flat; a stored configuration does not cover them up.
+#[test]
+fn flat_fields_change_a_stored_configuration() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("old", 1500));
+    d.lock().unwrap().take_calls();
+    h.query("apply_router", json!({"wan": {"mode": "pppoe", "pppoe_interface": "eth2", "username": "bob", "password": "new"}}));
+    {
+        let mut d = d.lock().unwrap();
+        let dial = d.calls[2].2.clone();
+        assert_eq!((dial["interface"].clone(), dial["username"].clone(), dial["password"].clone()), (json!("eth2"), json!("bob"), json!("new")));
+        assert_eq!(d.take_calls(), REDIAL);
+    }
+    h.query("apply_router", json!({"pppoe_username": "carol", "lan_mtu": 1400, "dns_mode": "disabled"}));
+    let stored = h.fake.data(CONFIG_RESOURCE, CONFIG_KEY);
+    assert_eq!((stored["wan"]["pppoe"]["username"].clone(), stored["wan"]["pppoe"]["password"].clone(), stored["wan"]["mtu"].clone()), (json!("carol"), json!("new"), json!(1492)));
+    assert_eq!((stored["lan"]["mtu"].clone(), stored["lan"]["dns_mode"].clone(), stored["lan"]["ports"].clone()), (json!(1400), json!("disabled"), json!(["eth1"])));
+    // An empty value takes one back; a field that is not there does not.
+    h.query("apply_router", json!({"lan": {"ports": []}}));
+    let stored = h.fake.data(CONFIG_RESOURCE, CONFIG_KEY);
+    assert_eq!((stored["lan"]["ports"].clone(), stored["lan"]["mtu"].clone()), (json!([]), json!(1400)));
+}
+
+fn existing_router(source_ip: &str) -> Value {
+    json!({"wan": {"mode": "existing", "egress_interface": "eth0", "source_ip": source_ip}, "lan": {"bridge": "br-lan", "ports": ["eth1"], "dns_mode": "disabled"}})
+}
+
+/// The interface and address of an existing WAN are no part of a PPPoE one.
+#[test]
+fn a_pppoe_wan_does_not_get_what_the_existing_one_had() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router("203.0.113.5"));
+    assert_eq!(d.lock().unwrap().calls[0].2["wan_egress_source_ip"], "203.0.113.5");
+    d.lock().unwrap().take_calls();
+    let status = h.query("apply_router", json!({"wan": {"mode": "pppoe", "pppoe": {"interface": "eth2", "username": "alice", "password": "pw"}}}));
+    let d = d.lock().unwrap();
+    assert_eq!(d.calls[0].2["real_interface"], "eth2");
+    assert_eq!((d.calls[2].2["wan_egress_interface"].clone(), d.calls[2].2["wan_egress_source_ip"].clone()), (json!(""), json!("")));
+    assert_ne!(status["wan_egress_interface"], "eth0");
+    assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["wan"]["source_ip"], "203.0.113.5", "kept for the way back");
+}
+
+#[test]
+fn a_change_to_an_existing_wan_ends_the_pppoe_session() {
+    const HANGUP: [&str; 3] = ["pppoe_client.disconnect", "wan_core.teardown", "lan_core.apply_network"];
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().take_calls();
+    // The servers the session was given leave with it.
+    let mut inherits = existing_router("");
+    inherits["lan"] = json!({"dhcpv4_enabled": true, "dns_mode": "auto"});
+    let err = h.action("check_router", inherits).unwrap_err();
+    assert!(err.to_string().contains("no DNS servers to inherit"), "{err}");
+
+    // It fails: the session comes back.
+    d.lock().unwrap().fail_action = Some(("lan_core".into(), "apply_network".into()));
+    let check = h.query("check_router", existing_router(""));
+    assert_eq!((check["hangup"].clone(), check["redial"].clone()), (json!(true), json!(false)));
+    h.action("apply_router", existing_router("")).unwrap_err();
+    {
+        let mut d = d.lock().unwrap();
+        assert_eq!(d.calls[0].2["interface"], "eth0");
+        let calls = d.take_calls();
+        assert_eq!(calls[..3], HANGUP);
+        assert_eq!(calls[3..7], ["lan_core.teardown", "wan_core.prepare_handoff", "pppoe_client.dial", "lan_core.apply_network"]);
+        d.fail_action = None;
+    }
+    h.query("apply_router", pppoe_router("__redacted__", 1500));
+    d.lock().unwrap().take_calls();
+
+    // One that waits to be dialed again ends as well.
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", json!({"profile_key": "default", "phase": "redial_wait", "desired_state": "up", "lcp_ready": false}));
+    h.query("apply_router", existing_router(""));
+    assert_eq!(d.lock().unwrap().take_calls(), HANGUP);
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_DIALED).is_none());
+    // One dialed on PPPoE Client's page since is not the wizard's.
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", session(true));
+    assert_eq!(h.query("check_router", existing_router(""))["hangup"], false);
+    h.query("apply_router", existing_router(""));
+    h.query("teardown_router", json!({}));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network", "lan_core.teardown"]);
+}
+
+/// PPPoE Client's page may have dialed the same profile with another account.
+#[test]
+fn a_session_of_another_account_is_not_taken_for_the_wizards() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().take_calls();
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", js::merge(&session(true), &json!({"username": "bob"})));
+    assert_eq!(h.query("check_router", pppoe_router("__redacted__", 1500))["redial"], true);
+    h.query("apply_router", pppoe_router("__redacted__", 1500));
+    assert_eq!(d.lock().unwrap().take_calls(), REDIAL);
+}
+
+/// A version that kept no configuration in force has it in the stored one.
+#[test]
+fn after_an_update_the_stored_configuration_is_the_one_in_force() {
+    let (d, mut h) = orchestrated();
+    let lan = |mtu: u64| json!({"dhcpv4_enabled": true, "dns_mode": "auto", "mtu": mtu});
+    let router = |mtu: u64| json!({"wan": {"mode": "existing", "egress_interface": "ppp0"}, "lan": lan(mtu)});
+    h.fake.put_record(CONFIG_RESOURCE, CONFIG_KEY, normalize_config(&router(1500)).unwrap(), true);
+    // ppp0 and its DNS servers are there only while the link is up.
+    h.query("apply_router", router(1400));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
+
+    let (d, mut h) = orchestrated();
+    h.fake.put_record(CONFIG_RESOURCE, CONFIG_KEY, normalize_config(&pppoe_router("pw", 1500)).unwrap(), true);
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", session(true));
+    assert_eq!(h.query("check_router", existing_router(""))["hangup"], true);
+}
+
+#[test]
+fn a_teardown_is_for_what_is_in_force_until_it_is_done() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().take_calls();
+    h.fake.edit_record(CONFIG_RESOURCE, CONFIG_KEY, |stored| {
+        stored["wan"]["mode"] = json!("existing");
+        stored["lan"]["id"] = json!("guest");
+    });
+    let all = ["lan_core.teardown", "pppoe_client.disconnect", "wan_core.teardown"];
+    d.lock().unwrap().fail_action = Some(("pppoe_client".into(), "disconnect".into()));
+    h.action("teardown_router", json!({})).unwrap_err();
+    d.lock().unwrap().fail_action = None;
+    assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "teardown_partial");
+    // What is half torn down is no session to keep and nothing to go back to.
+    let check = h.query("check_router", pppoe_router("pw", 1500));
+    assert_eq!((check["redial"].clone(), check["in_force"].clone()), (json!(true), json!(false)));
+    h.query("teardown_router", json!({}));
+    {
+        let mut d = d.lock().unwrap();
+        assert!(d.calls.iter().all(|(plugin, _, payload)| plugin != "lan_core" || payload["lan_id"] == "default"));
+        assert_eq!(d.take_calls(), [all, all].concat());
+    }
+    for run in [RUN_APPLIED, RUN_DIALED] {
+        assert!(h.fake.record(RUNS_RESOURCE, run).is_none(), "{run}");
+    }
+    let stored = h.fake.record(CONFIG_RESOURCE, CONFIG_KEY).unwrap();
+    assert_eq!((stored["enabled"].clone(), stored["data"]["lan"]["id"].clone(), stored["data"]["wan"]["pppoe"]["password"].clone()), (json!(false), json!("guest"), json!("pw")));
+    // Nothing of the wizard's is left for the plugin to take along when it stops.
+    h.deactivate().unwrap();
+    assert!(d.lock().unwrap().take_calls().is_empty());
+}
+
+/// The DHCPv4 range is set on LAN Core's page, and LAN Core gives it up with
+/// the address.
+#[test]
+fn a_failed_change_of_the_lan_address_brings_the_dhcpv4_range_back() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router(""));
+    let plan = |cidr: &str| json!({"phase": "applied", "bridge_addresses": [cidr], "dhcpv4_plan": {"enabled": true, "ipv4_cidr": cidr, "gateway": "", "pool_start": "192.168.100.100", "pool_end": "192.168.100.200"}});
+    let mut moved = existing_router("");
+    moved["lan"]["addresses"] = json!(["10.0.0.1/24"]);
+    d.lock().unwrap().fail_action = Some(("lan_core".into(), "apply_network".into()));
+    for (cidr, back) in [("192.168.100.1/24", json!("192.168.100.100")), ("192.168.7.1/24", Value::Null)] {
+        d.lock().unwrap().take_calls();
+        d.lock().unwrap().put("lan_core", "status", "default", plan(cidr));
+        h.action("apply_router", moved.clone()).unwrap_err();
+        let applies: Vec<Value> = d.lock().unwrap().calls.iter().filter(|(_, action, _)| action == "apply_network").map(|(_, _, payload)| payload.clone()).collect();
+        assert_eq!((applies[0]["addresses"].clone(), applies[0].get("dhcpv4_pool_start")), (json!(["10.0.0.1/24"]), None));
+        assert_eq!((applies[1]["addresses"].clone(), applies[1]["dhcpv4_pool_start"].clone()), (json!(["192.168.100.1/24"]), back), "{cidr}");
+    }
+}
+
+#[test]
+fn a_refresh_says_whether_an_apply_still_runs() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router(""));
+    assert_eq!(h.query("refresh_status", json!({}))["running"], false);
+    interrupted(&d, &h, existing_router(""), true);
+    assert_eq!(h.query("refresh_status", json!({}))["running"], true);
+    assert!(h.fake.data("status", CONFIG_KEY).get("running").is_none());
+}
+
 #[test]
 fn check_router_says_what_an_apply_comes_to() {
     let (d, mut h) = orchestrated();
@@ -272,14 +453,14 @@ fn check_router_says_what_an_apply_comes_to() {
     d.lock().unwrap().put("pppoe_client", "sessions", "last", session(true));
     let mut config = pppoe_router("old", 1500);
     config["lan"]["addresses"] = json!(["192.168.100.1/24", "fe80::1/64"]);
-    assert_eq!(h.query("check_router", config.clone()), json!({"redial": true, "leaving_addresses": [], "in_force": false}));
+    assert_eq!(h.query("check_router", config.clone()), json!({"redial": true, "hangup": false, "leaving_addresses": [], "in_force": false}));
     assert!(d.lock().unwrap().take_calls().is_empty() && h.fake.record(CONFIG_RESOURCE, CONFIG_KEY).is_none() && h.fake.record("status", CONFIG_KEY).is_none());
 
     h.query("apply_router", config.clone());
-    assert_eq!(h.query("check_router", config.clone()), json!({"redial": false, "leaving_addresses": [], "in_force": true}));
+    assert_eq!(h.query("check_router", config.clone()), json!({"redial": false, "hangup": false, "leaving_addresses": [], "in_force": true}));
     assert_eq!(h.query("check_router", pppoe_router("new", 1500))["redial"], true);
     config["lan"]["addresses"] = json!(["10.0.0.1/24"]);
-    assert_eq!(h.query("check_router", config.clone()), json!({"redial": false, "leaving_addresses": ["192.168.100.1"], "in_force": false}));
+    assert_eq!(h.query("check_router", config.clone()), json!({"redial": false, "hangup": false, "leaving_addresses": ["192.168.100.1"], "in_force": false}));
     // LAN Core's own page may have moved the LAN since.
     d.lock().unwrap().put("lan_core", "status", "default", json!({"phase": "applied", "bridge_addresses": ["10.9.0.1/24"]}));
     assert_eq!(h.query("check_router", config.clone())["leaving_addresses"], json!(["10.9.0.1"]));

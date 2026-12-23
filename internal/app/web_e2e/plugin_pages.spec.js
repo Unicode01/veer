@@ -1077,6 +1077,47 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   await refresh.click();
   await expect(context).toContainText(text('有未应用的更改', 'Changes not applied'));
   expect(checked).toHaveLength(asked);
+
+  // Leaving PPPoE hangs up, which is asked about like a redial.
+  await toasts.evaluate((el) => el.replaceChildren());
+  check = { hangup: true };
+  await apply.click();
+  await expect(question).toContainText(text('会话会断开', 'it disconnects'));
+  await page.locator('#confirmCancelBtn').click();
+  await expect(question).toBeHidden();
+  expect(applied).toHaveLength(3);
+
+  // An apply the host cut off at its time limit goes on there: no failure.
+  check = {};
+  status.data.running = true;
+  await page.unroute('**/api/plugins/router_wizard/actions/apply_router');
+  await page.route('**/api/plugins/router_wizard/actions/apply_router', (route) => { applied.push(route.request().postDataJSON().payload); return route.fulfill({ status: 500, json: { error: 'plugin action failed: worker call timed out' } }); });
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(4);
+  await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
+  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  await refresh.click();
+  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  status.data.running = false;
+  check = { in_force: true };
+  await refresh.click();
+  await expect(context).toContainText(text('已应用', 'Applied'));
+
+  // One that is over has failed.
+  check = {};
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(5);
+  await expect(toasts).toContainText('worker call timed out');
+  await expect(context).toContainText(text('失败', 'Failed'));
+
+  // A teardown takes the panel's address along: no answer is no failure.
+  await page.route('**/api/plugins/router_wizard/actions/teardown_router', (route) => route.abort());
+  await frame.getByRole('button', { name: text('拆除', 'Teardown'), exact: true }).click();
+  await expect(question).toContainText(text('就连不上了', 'out of reach'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(toasts).toContainText(text('路由器应该已经拆除', 'the router has probably been torn down'));
+  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  quiet();
 });
 
 test('DDNS page keeps many long profiles readable and guards unsaved edits when switching', async ({ page }, testInfo) => {

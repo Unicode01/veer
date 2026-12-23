@@ -190,10 +190,12 @@
           'hint.noRuntime': '当前路由器配置尚未应用，无需拆除。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除路由器',
-          'confirm.teardownMessage': '将按编排顺序停止 LAN、WAN 和关联转发配置，期间网络会中断，是否继续？',
+          'confirm.teardownMessage': '将按编排顺序停止 LAN、WAN 和关联转发配置，期间网络会中断。如果这个面板是用 LAN 的地址打开的，拆除后就连不上了。是否继续？',
           'confirm.addressTitle': '更换 LAN 的地址？',
           'confirm.addressMessage': '{{from}} 不再是 LAN 的地址，之后的地址是 {{to}}。LAN 里的设备重新连接、拿到新地址后才能继续上网。如果这个面板是用旧地址打开的，应用后它会断开，请改用新地址打开。',
           'confirm.addressGoneMessage': '{{from}} 会被移除，LAN 不再有地址，LAN 里的设备会失去网关。如果这个面板是用这个地址打开的，应用后就连不上了。',
+          'confirm.hangupTitle': '断开 PPPoE？',
+          'confirm.hangupMessage': '改用现在的 WAN 设置后，原来的 PPPoE 会话会断开，不再重拨。',
           'confirm.redialTitle': '重新拨号？',
           'confirm.redialMessage': 'PPPoE 会断开并按新设置重新拨号，期间外网中断。',
           'toast.loaded': '配置已加载。',
@@ -203,6 +205,7 @@
           'toast.addressGone': '没有收到应答：打开面板用的地址应该已经移除。',
           'toast.noAnswer': '没有收到结果，操作可能还在进行，稍后点“刷新”查看。',
           'toast.deleted': 'Router 编排已拆除。',
+          'toast.teardownNoAnswer': '没有收到应答：路由器应该已经拆除，打开面板用的地址可能也一起移除了。',
           'toast.defaultLoaded': '还没有保存配置，已使用默认值。',
           'empty.status': '还没有状态。点击刷新或应用。',
           'empty.steps': '还没有执行步骤。',
@@ -342,10 +345,12 @@
           'hint.noRuntime': 'The router configuration is not applied, so there is nothing to tear down.',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown router?',
-          'confirm.teardownMessage': 'This stops LAN, WAN, and related forwarding configuration in orchestration order and interrupts connectivity.',
+          'confirm.teardownMessage': 'This stops LAN, WAN, and related forwarding configuration in orchestration order and interrupts connectivity. If you opened this panel on an address of the LAN, it is out of reach afterwards.',
           'confirm.addressTitle': 'Change the address of the LAN?',
           'confirm.addressMessage': '{{from}} stops being an address of the LAN; from then on it is {{to}}. Devices on the LAN are back online once they reconnect and get a new address. If you opened this panel on the old address, it disconnects after the apply: open it on the new one.',
           'confirm.addressGoneMessage': '{{from}} is removed and the LAN is left without an address, so its devices lose their gateway. If you opened this panel on that address, it is out of reach after the apply.',
+          'confirm.hangupTitle': 'Disconnect PPPoE?',
+          'confirm.hangupMessage': 'The new WAN settings replace the PPPoE session: it disconnects and is not dialed again.',
           'confirm.redialTitle': 'Dial again?',
           'confirm.redialMessage': 'PPPoE disconnects and dials again with the new settings; the internet connection is down meanwhile.',
           'toast.loaded': 'Config loaded.',
@@ -355,6 +360,7 @@
           'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
           'toast.noAnswer': 'No result arrived; the apply may still be running. Click Refresh in a moment to see it.',
           'toast.deleted': 'Router orchestration torn down.',
+          'toast.teardownNoAnswer': 'No answer arrived: the router has probably been torn down, perhaps along with the address this panel was open on.',
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
           'empty.status': 'No status yet. Refresh or apply first.',
           'empty.steps': 'No executed steps yet.',
@@ -872,19 +878,24 @@
         renderTopology();
         F.requestResize();
       }
+      // Loads the status as it is now; answers whether an apply still runs.
+      async function loadLiveStatus() {
+        const live = resultOf(await F.action('refresh_status', {}));
+        if (live && typeof live === 'object' && live.phase) {
+          lastStatus = live;
+          renderStatus();
+          renderTopology();
+        } else {
+          await loadStatusOnly();
+        }
+        return !!live && live.running === true;
+      }
       async function refreshStatus() {
         setStatus('status.refreshing');
         try {
-          const response = await F.action('refresh_status', {});
-          const live = resultOf(response);
-          if (live && typeof live === 'object' && live.phase) {
-            lastStatus = live;
-            renderStatus();
-            renderTopology();
-          } else {
-            await loadStatusOnly();
-          }
-          if (awaiting && await inForce(awaiting)) formApplied(awaiting);
+          const running = await loadLiveStatus();
+          if (awaiting && running) setStatus('status.noAnswer');
+          else if (awaiting && await inForce(awaiting)) formApplied(awaiting);
           else {
             if (awaiting) dirty = true;
             setStatus(dirty ? 'status.unsaved' : 'status.idle');
@@ -947,6 +958,12 @@
         return known ? new Error(T(known[1])) : e;
       }
 
+      // An apply the host cut off at its time limit is taken up again there.
+      async function goesOn(e) {
+        if (refusal(e) !== e) return false;
+        try { return await loadLiveStatus(); } catch (failed) { return false; }
+      }
+
       async function applyRouter(button) {
         if (readOnly() || pendingButton) return;
         let body;
@@ -969,10 +986,11 @@
         const to = body.lan.addresses.map(hostPart).join(', ');
         const message = [];
         if (leaving.length) message.push(T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }));
+        if (check.hangup) message.push(T('confirm.hangupMessage'));
         if (check.redial) message.push(T('confirm.redialMessage'));
         try {
           if (message.length && !await F.confirm({
-            title: T(leaving.length ? 'confirm.addressTitle' : 'confirm.redialTitle'),
+            title: T(leaving.length ? 'confirm.addressTitle' : check.hangup ? 'confirm.hangupTitle' : 'confirm.redialTitle'),
             message: message.join(' '),
             confirmText: T('action.apply'),
             cancelText: T('action.cancel'),
@@ -994,13 +1012,14 @@
           if (formApplied(body)) notify(T('toast.partial'), 4200, 'warning');
           else notify(T('toast.applied'));
         } catch (e) {
-          if (!answerLost(e)) {
+          const lost = answerLost(e);
+          if (!lost && !await goesOn(e)) {
             setStatus('status.failed');
             notifyError(refusal(e));
             await loadStatusOnly();
           } else {
             awaiting = body;
-            if (leaving.length) {
+            if (lost && leaving.length) {
               dirty = false;
               setStatus('status.addressMoved');
               notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
@@ -1037,9 +1056,14 @@
           setStatus('status.deleted');
           notify(T('toast.deleted'));
         } catch (e) {
-          setStatus('status.failed');
-          notifyError(e);
-          await loadStatusOnly();
+          if (answerLost(e)) {
+            setStatus('status.noAnswer');
+            notify(T('toast.teardownNoAnswer'), 10000, 'warning');
+          } else {
+            setStatus('status.failed');
+            notifyError(e);
+            await loadStatusOnly();
+          }
         } finally {
           setBusy(button, false, T('action.teardown'));
           F.requestResize();
