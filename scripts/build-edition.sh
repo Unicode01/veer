@@ -39,7 +39,8 @@
 #
 # Needs cargo with the target <arch>-unknown-linux-musl, cargo-zigbuild and
 # zig (0.15.2, as release.sh), and clang for the eBPF objects.
-# VEER_EBPF_OBJECT_DIR: where veer's own objects are read from.
+# VEER_EBPF_OBJECT_DIR: where veer's own objects are read from (a relative
+# path counts from the directory this script is started in).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -115,6 +116,11 @@ for id in $plugins; do
     features+=("plugin-${id//_/-}")
 done
 
+# Cargo reads it from a crate's directory.
+case "${VEER_EBPF_OBJECT_DIR:-}" in
+    '' | /* | [A-Za-z]:[/\\]*) ;;
+    *) VEER_EBPF_OBJECT_DIR="$PWD/$VEER_EBPF_OBJECT_DIR" ;;
+esac
 cd "$ROOT"
 if [ "$ebpf" = 1 ]; then
     [ -n "${VEER_EBPF_OBJECT_DIR:-}" ] || sh scripts/build-ebpf.sh

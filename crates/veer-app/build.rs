@@ -1,8 +1,9 @@
 //! Embeds the eBPF objects the Go daemon embeds with //go:embed
 //! (internal/app/ebpf/*.o). They are build artifacts (scripts/build-ebpf.sh,
 //! release.sh), not in git. For a Linux target each object is copied from
-//! `VEER_EBPF_OBJECT_DIR` (default: the checkout's internal/app/ebpf) into
-//! OUT_DIR, where the code `include_bytes!`s it. A missing object is a
+//! `VEER_EBPF_OBJECT_DIR` (an absolute path; default: the checkout's
+//! internal/app/ebpf) into OUT_DIR, where the code `include_bytes!`s it. A
+//! relative path ends the build. A missing object is a
 //! build warning and embeds as empty, which the runtime reports the way Go
 //! does for an empty embed ("embedded tc eBPF object is empty; build ...").
 //! Other targets embed nothing.
@@ -124,6 +125,9 @@ fn main() {
     let dir = env::var_os("VEER_EBPF_OBJECT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("..").join("..").join("internal").join("app").join("ebpf"));
+    // Cargo runs this in the crate's directory, not in the caller's: every object would be
+    // missing there and be embedded empty, for a daemon without a kernel dataplane.
+    assert!(!linux || dir.is_absolute(), "VEER_EBPF_OBJECT_DIR must be an absolute path, not {}", dir.display());
     println!("cargo:rerun-if-env-changed=VEER_EBPF_LINE_INFO");
     let line_info = env::var("VEER_EBPF_LINE_INFO").map(|value| value != "0").unwrap_or(true);
     println!("cargo:rerun-if-env-changed=VEER_EBPF_GZIP");
