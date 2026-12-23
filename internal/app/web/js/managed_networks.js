@@ -1362,6 +1362,7 @@
     app.populateInterfacePicker(el.managedNetworkBridgeInterface, el.managedNetworkBridgePicker, el.managedNetworkBridgeOptions, {
       items: app.getManagedNetworkBridgeItems(),
       preserveSelected: true,
+      plainName: !managedNetworkUsesExistingBridge(),
       preserveText: !managedNetworkUsesExistingBridge(),
       placeholder: managedNetworkBridgePlaceholder()
     });
@@ -1531,7 +1532,8 @@
       bridge_mode: bridgeMode,
       bridge: app.getInterfaceSubmissionValue(el.managedNetworkBridgeInterface, el.managedNetworkBridgePicker, {
         items: app.getManagedNetworkBridgeItems(),
-        preserveSelected: !createMode
+        preserveSelected: !createMode,
+        plainName: createMode
       }),
       bridge_mtu: createMode ? parseManagedNetworkBridgeMTUValue() : 0,
       bridge_vlan_aware: createMode && !!(el.managedNetworkBridgeVLANAware && el.managedNetworkBridgeVLANAware.checked),

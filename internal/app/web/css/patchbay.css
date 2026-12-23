@@ -544,7 +544,7 @@
     .patchbay #devicesTable .device-interface { grid-column: 8 / -1; grid-row: 2; justify-self: end; text-align: right; }
     .device-more { white-space: nowrap; }
     #devicesTable .device-connections .device-sub { white-space: normal; text-wrap: balance; }
-    .patchbay .table-scroll > #devicesTable.is-uncounted thead { display: none; }
+    .patchbay .table-scroll > #devicesTable.is-uncounted th:nth-child(n+4) { display: none; }
 
     /* Leases and discovered devices of a network. */
     .patchbay .network-detail .data-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -115,10 +115,10 @@ test('devices are listed by address until a header is clicked', () => {
   const app = loadDevices();
   assert.deepEqual([app.state.devices.sortKey, app.state.devices.defaultSort, app.state.devices.sortAsc], ['address', 'address', true]);
   const compare = (a, b) => String(a).localeCompare(String(b), 'zh-CN', { numeric: true, sensitivity: 'base' });
-  const order = [['2a02::1'], ['192.168.1.10', 'fe80::a'], [], ['192.168.1.9'], ['fd00::2'], ['10.0.0.1']]
+  const order = [['2a02::1'], ['192.168.1.10', 'fe80::a'], [], ['fe80::1:0'], ['192.168.1.9'], ['fe80::1e5'], ['240e:1::1'], ['fe80::9'], ['2001:db8::1'], ['10.0.0.1'], ['fe80::a']]
     .map((addresses) => ({ addresses, first: addresses[0] || '-', value: app.getDeviceSortValue({ addresses }, 'address') }))
     .sort((a, b) => compare(a.value, b.value));
-  assert.deepEqual(order.map((item) => item.first), ['10.0.0.1', '192.168.1.9', '192.168.1.10', '2a02::1', 'fd00::2', '-']);
+  assert.deepEqual(order.map((item) => item.first), ['10.0.0.1', '192.168.1.9', '192.168.1.10', '2001:db8::1', '240e:1::1', '2a02::1', 'fe80::9', 'fe80::a', 'fe80::1e5', 'fe80::1:0', '-']);
 });
 
 test('device sort values leave uncounted devices last', () => {

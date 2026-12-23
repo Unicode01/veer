@@ -122,8 +122,9 @@
       form,
       followers: [addressSelect],
       onSync(result, previousValue, kept) {
-        const back = !addressSelect.value && kept ? kept[0] : '';
-        app.populateIPSelect(hiddenInput, addressSelect, back || addressSelect.value, { interfaceChanged: !back && result.value !== previousValue });
+        app.populateIPSelect(hiddenInput, addressSelect, addressSelect.value, { interfaceChanged: result.value !== previousValue });
+        // Also after an address of another interface was chosen in between.
+        if (!addressSelect.value && kept && kept[0]) app.populateIPSelect(hiddenInput, addressSelect, kept[0]);
         if (onSync) onSync();
       }
     });
@@ -450,6 +451,9 @@
     // the name it had.
     get preserveSelected() {
       return app.el.managedNetworkBridgeMode.value === 'existing';
+    },
+    get plainName() {
+      return app.el.managedNetworkBridgeMode.value !== 'existing';
     },
     onSync(result, previousValue) {
       const existingMode = String(app.el.managedNetworkBridgeMode && app.el.managedNetworkBridgeMode.value || '').trim().toLowerCase() === 'existing';

@@ -119,7 +119,8 @@ for (const editor of editors) {
     await ui.submit.click();
     await expect(ui.address).toHaveAttribute('aria-invalid', 'true');
     expect(ui.writes).toEqual([]);
-    // Back on its interface the address is there again.
+    // Back on its interface the address is there again, also after one of the other was chosen.
+    await ui.address.selectOption('10.0.0.1');
     await picker.fill('wan0');
     await page.locator(editor.text).focus();
     await expect(ui.address).toHaveValue('192.0.2.2');
@@ -151,6 +152,10 @@ test('a letter too many in the interface does not cost an entry its listen addre
     await picker.press('Backspace');
     await expect(ui.address).toHaveValue('198.51.100.7');
     await picker.press('Escape');
+    await picker.fill('wan0');
+    await expect(ui.address).toHaveValue('198.51.100.7');
+    await picker.fill('br-lan');
+    await ui.address.selectOption('10.0.0.1');
     await picker.fill('wan0');
     await expect(ui.address).toHaveValue('198.51.100.7');
     await ui.submit.click();
@@ -313,12 +318,14 @@ test('the IPv6 prefix and target stay while their parent is typed', async ({ pag
   await expect(prefix).toHaveValue('');
   await parent.press('Backspace');
   await expect(prefix).toHaveValue('2001:db8:5::/64');
-  // The name of a bridge to create may be part of the one it had.
+  // The name of a bridge to create stands in the field as it is, without the
+  // kind and address of the bridge, and may be part of the one it had.
   const bridge = page.locator('#managedNetworkBridgePicker');
-  await bridge.fill('vmbr10');
+  await expect(bridge).toHaveValue('vmbr10');
   await bridge.press('End');
   await bridge.press('Backspace');
   await page.locator('#closeResourceDrawer').focus();
+  await expect(bridge).toHaveValue('vmbr1');
   await page.locator('#managedNetworkSubmitBtn').click();
   await expect(drawer).toBeHidden();
   expect(writes.pop()).toMatchObject({ bridge_mode: 'create', bridge: 'vmbr1', ipv6_parent_interface: 'wan0', ipv6_parent_prefix: '2001:db8:5::/64' });

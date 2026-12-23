@@ -455,6 +455,7 @@
       'egress nat not found': app.t('validation.egressNATNotFound'),
       'must be one of create, existing': app.t('validation.managedNetworkBridgeMode'),
       'bridge interface does not exist on this host': app.t('validation.managedNetworkBridgeMissing'),
+      'must be an interface name of at most 15 characters without spaces, slashes or colons': app.t('validation.managedNetworkBridgeName'),
       'bridge name is already used by a non-bridge interface': app.t('validation.managedNetworkBridgeNameConflict'),
       'bridge_mtu must be between 0 and 65535': app.t('validation.managedNetworkBridgeMTU'),
       'must stay inside managed network ipv4_cidr': app.t('validation.managedNetworkReservationIPv4InsideCIDR'),

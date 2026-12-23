@@ -2970,6 +2970,16 @@ test('diagnostics frames how full each map is by level, and a click leaves no ri
     expect(item.back).not.toBe('rgba(0, 0, 0, 0)');
     expect(item.inset).toBeGreaterThanOrEqual(6);
   }
+  // Under the pointer, and while its popover is open, a badge has a ring in its own colour.
+  const ringed = () => badges.nth(0).evaluate((el) => getComputedStyle(el).borderTopColor === getComputedStyle(el).color);
+  expect(await ringed()).toBe(false);
+  await badges.nth(0).hover();
+  expect(await ringed()).toBe(true);
+  await badges.nth(0).click();
+  await page.mouse.move(0, 0);
+  await expect(badges.nth(0)).toHaveAttribute('aria-expanded', 'true');
+  expect(await ringed()).toBe(true);
+  await page.keyboard.press('Escape');
 
   const reconcile = page.locator('#kernelRuntimeTable .kernel-runtime-reconcile-badge');
   const ring = () => reconcile.evaluate((el) => (getComputedStyle(el).outlineStyle === 'none' ? 0 : parseFloat(getComputedStyle(el).outlineWidth)));
@@ -3309,7 +3319,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
     '02:00:00:00:00:0a': { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10', 'fe80::a'], interface: 'br-lan', port: 'lan0', online: true, lease: { interface: 'br-lan', address: '192.168.1.10', expires_at: '2027-01-15T08:00:00Z' }, sources: ['table', 'neighbour', 'lease'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 4 },
     '02:00:00:00:00:0b': { mac: '02:00:00:00:00:0b', hostname: 'printer', addresses: ['192.168.1.20'], interface: 'br-lan', port: 'lan1', online: true, reservation: { interface: 'br-lan', address: '192.168.1.20', remark: 'printer' }, sources: ['table', 'neighbour', 'reservation'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 0 },
     '02:00:00:00:00:0d': { mac: '02:00:00:00:00:0d', hostname: 'iot', addresses: ['10.10.0.5'], interface: 'br-guest', port: '', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 },
-    '02:00:00:00:00:0e': { mac: '02:00:00:00:00:0e', hostname: 'camera', addresses: ['192.168.50.7'], interface: 'br-home', port: 'lan3', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
+    '02:00:00:00:00:0e': { mac: '02:00:00:00:00:0e', name: 'Front door', hostname: 'camera', addresses: ['192.168.50.7'], interface: 'br-home', port: 'lan3', online: true, sources: ['table', 'neighbour'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, connections: 1 }
   };
   let readOnly = '0';
   let sample = 0;
@@ -3430,6 +3440,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await closeMenu();
 
   // On a LAN plugin's network the plugin takes it; a refusal is shown and changes nothing.
+  // The remark is the host name: the name given here can be taken back, a copy of it would stay.
   const camera = row('02:00:00:00:00:0e');
   for (const refused of [true, false]) {
     refuseReservation = refused;
@@ -4549,6 +4560,24 @@ test('a token saved by the previous panel becomes a session and leaves the brows
   expect(await page.evaluate(() => [localStorage.getItem('veer_token'), localStorage.getItem('forward_token')])).toEqual([null, null]);
 });
 
+test('a plugin switch after the session ended leaves the sign-in form alone', async ({ page }, testInfo) => {
+  const state = await openSignIn(page, testInfo);
+  await page.locator('#loginPassword').fill('correct horse');
+  await page.locator('#loginPassword').press('Enter');
+  await expect(page.locator('#app')).toBeVisible();
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [{ id: 'upnp', name: 'UPnP', version: '0.1.0', kind: 'control', status: 'disabled', enabled: false }] } }));
+  await page.route('**/api/plugins/*/state', (route) => route.fulfill({ status: 401, headers: { 'X-Veer-Auth-Reason': 'session_idle' }, body: 'unauthorized' }));
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await holdPolling(page);
+  await navigatePage(page, 'plugins');
+  state.signedIn = null;
+  await page.locator('.btn-toggle-plugin[data-plugin-id="upnp"]').click();
+  await expect(page.locator('#tokenModal')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.VeerApp.isRowPending('plugin', 'upnp'))).toBe(false);
+  await expect(page.locator('.toast-error')).toHaveCount(0);
+  allowUnauthorizedResponses(page);
+});
+
 test('signing out and an expired session return to the sign-in form', async ({ page }, testInfo) => {
   const state = await openSignIn(page, testInfo);
   await page.locator('#loginPassword').fill('correct horse');
@@ -5119,6 +5148,10 @@ test('a device gets a name and gives it back', async ({ page }, testInfo) => {
     await expect(input).toBeFocused();
   };
   await expect(camera.locator('.device-name')).toHaveText(L('未命名', 'Unnamed'));
+  // On a phone as well the header says what the list goes by; there are no figures to sort by.
+  await expect(page.locator('#devicesTable th[data-sort="address"]')).toBeVisible();
+  await expect(page.locator('#devicesTable th[data-sort="address"]')).toHaveClass(/sort-asc/);
+  for (const key of ['up', 'down', 'total', 'connections']) await expect(page.locator(`#devicesTable th[data-sort="${key}"]`)).toBeHidden();
 
   // The dialog says which device it is, by what does not change with the name.
   await open(camera);
@@ -5169,6 +5202,20 @@ test('a device gets a name and gives it back', async ({ page }, testInfo) => {
   expect(writes).toEqual([{ method: 'PUT', mac: '02:00:00:00:00:0b', body: { name: '' } }]);
   await expect(phone.locator('.device-name')).toHaveText('android-1f2e');
   await expect(page.locator('.toast-success').last()).toHaveText(L('已清除 02:00:00:00:00:0b 的名称', 'Removed the name of 02:00:00:00:00:0b'));
+
+  // The device leaves the list meanwhile: the dialog says so and keeps the name.
+  writes.length = 0;
+  await open(phone);
+  await input.fill('Bob');
+  devices.pop();
+  await page.evaluate(() => window.VeerApp.loadDevices());
+  await expect(phone).toHaveCount(0);
+  await input.press('Enter');
+  await expect(page.locator('#deviceNameError')).toHaveText(L('未保存：这台设备已不在列表里。', 'Not saved: this device is no longer on the list.'));
+  await expect(input).toHaveValue('Bob');
+  expect(writes).toEqual([]);
+  await input.press('Escape');
+  await expect(dialog).toBeHidden();
   allowMissingFixtures(page, /status of 503/);
 });
 

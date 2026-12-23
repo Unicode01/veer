@@ -161,11 +161,15 @@
     return app.state.devices.rates.rates.get(device.mac) || null;
   }
 
-  // IPv4 before IPv6, whose first digits would mix with those of the former,
-  // and none at the end.
+  // IPv4 before IPv6, both by number, and none at the end. The table compares
+  // runs of decimal digits, so the groups of an IPv6 address are written out
+  // as such.
   function addressSortValue(address) {
     if (!address) return '￿';
-    return (address.includes(':') ? '6 ' : '4 ') + address;
+    if (!address.includes(':')) return '4 ' + address;
+    const [head, tail] = address.split('::').map((part) => (part ? part.split(':') : []));
+    const groups = tail ? head.concat(Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), tail) : head;
+    return '6 ' + groups.map((group) => parseInt(group, 16)).join(':');
   }
 
   app.getDeviceSortValue = function getDeviceSortValue(device, key) {
@@ -636,7 +640,7 @@
       confirmText: app.t('devices.action.reserve')
     });
     if (!ok) return;
-    const reservation = { mac_address: device.mac, ipv4_address: address, remark: app.deviceDisplayName(device) };
+    const reservation = { mac_address: device.mac, ipv4_address: address, remark: device.hostname || '' };
     const done = await runRowAction(device, () => (network.plugin
       ? app.apiCall('POST', '/api/plugins/' + encodeURIComponent(network.plugin) + '/actions/set_reservation', { payload: Object.assign({ lan_id: network.lan }, reservation) })
       : app.apiCall('POST', '/api/managed-network-reservations', Object.assign({ managed_network_id: network.managedNetworkID }, reservation))
@@ -690,8 +694,9 @@
 
     async function save() {
       const dialog = current;
-      const device = dialog && findDevice(dialog.mac);
-      if (!device || app.state.readOnly === true) return close();
+      if (!dialog || app.state.readOnly === true) return close();
+      const device = findDevice(dialog.mac);
+      if (!device) return showError(app.t('devices.gone'));
       if (app.isRowPending('device', device.mac)) return undefined;
       const input = options.read();
       if (input.error) {

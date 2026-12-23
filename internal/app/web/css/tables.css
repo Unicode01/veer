@@ -1331,10 +1331,6 @@ tr.row-pending td {
     transition: none;
 }
 
-.kernel-runtime-map-badge:is(:hover, :focus-visible, [aria-expanded='true']) {
-    border-color: currentColor;
-}
-
 .kernel-runtime-map-badge.is-empty {
     background: var(--neutral-bg);
     border-color: var(--neutral-border);
@@ -1357,6 +1353,10 @@ tr.row-pending td {
     background: var(--danger-bg);
     border-color: var(--danger-border);
     color: var(--danger-text);
+}
+
+.kernel-runtime-map-badge:is(:hover, :focus-visible, [aria-expanded='true']) {
+    border-color: currentColor;
 }
 
 .kernel-runtime-map-badge-label {

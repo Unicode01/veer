@@ -744,6 +744,22 @@ fn handle_add_managed_network_rejects_invalid_bridge_mtu() {
 }
 
 #[test]
+fn a_managed_network_creates_no_bridge_the_kernel_refuses() {
+    let db = open_test_db();
+    let _hooks = ManagedHooks::set(Some(Vec::new()), None);
+    let add = |bridge: &str| {
+        let body = ManagedNetwork { bridge_mode: MANAGED_NETWORK_BRIDGE_MODE_CREATE.into(), ..network("lab", bridge, false) };
+        call(handle_add_managed_network, json_request("POST", "/api/managed-networks", Some(&body)), &db, None)
+    };
+    let message = "must be an interface name of at most 15 characters without spaces, slashes or colons";
+    for bridge in ["vmbr1 [bridge] (10.0.0.1)", "vmbr 1", "sixteen-bytes-br", "br/lan", "br:lan", ".."] {
+        assert_validation_issue(&add(bridge), 400, "create", "bridge", message);
+    }
+    let w = add("fifteen-byte-br");
+    assert_eq!(w.code(), 200, "{}", w.body_string());
+}
+
+#[test]
 fn handle_add_managed_network_queues_targeted_runtime_reload() {
     let db = open_test_db();
     let _hooks = ManagedHooks::set(Some(Vec::new()), None);

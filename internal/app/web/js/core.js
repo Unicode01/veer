@@ -597,6 +597,12 @@
     return list.find((iface) => iface && (iface.name === target || app.interfaceOptionLabel(iface) === target)) || null;
   };
 
+  // What stands in the field for an interface. With plainName the field holds a
+  // name to edit, and the rest of the label would become part of it.
+  function pickerText(iface, options) {
+    return options.plainName ? iface.name : app.interfaceOptionLabel(iface);
+  }
+
   app.getInterfacePickerItems = function getInterfacePickerItems(hiddenEl, options) {
     const opts = options || {};
     const baseItems = Array.isArray(opts.items)
@@ -631,7 +637,7 @@
     }
     const items = app.getInterfacePickerItems(hiddenEl, opts);
     const iface = app.findInterfaceByName(normalized, items) || app.findInterfaceByName(normalized);
-    pickerEl.value = iface ? app.interfaceOptionLabel(iface) : normalized;
+    pickerEl.value = iface ? pickerText(iface, opts) : normalized;
     return iface || null;
   };
 
@@ -648,7 +654,7 @@
     const exact = app.findInterfaceByDisplayText(text, items) || app.findInterfaceByDisplayText(text);
     if (exact) {
       hiddenEl.value = exact.name;
-      if (pickerEl && opts.commitLabel !== false) pickerEl.value = app.interfaceOptionLabel(exact);
+      if (pickerEl && opts.commitLabel !== false) pickerEl.value = pickerText(exact, opts);
       return { value: exact.name, item: exact, items: items, text: text };
     }
 
@@ -659,7 +665,7 @@
     const matches = app.filterInterfaceItems(items, text);
     if (matches.length === 1) {
       hiddenEl.value = matches[0].name;
-      if (pickerEl && opts.commitLabel) pickerEl.value = app.interfaceOptionLabel(matches[0]);
+      if (pickerEl && opts.commitLabel) pickerEl.value = pickerText(matches[0], opts);
       return { value: matches[0].name, item: matches[0], items: items, text: text, matches: matches };
     }
 
@@ -686,7 +692,7 @@
       app.clearNode(listEl);
       items.forEach((iface) => {
         const opt = document.createElement('option');
-        opt.value = app.interfaceOptionLabel(iface);
+        opt.value = pickerText(iface, opts);
         opt.label = iface.name;
         listEl.appendChild(opt);
       });

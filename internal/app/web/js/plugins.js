@@ -4727,7 +4727,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       app.notify('success', app.t(willEnable ? 'toast.enabled' : 'toast.disabled', { item: app.t('noun.plugin') }));
     } catch (e) {
       const message = e && e.message ? e.message : String(e);
-      app.notify('error', app.t('errors.operationFailed', { message: message }));
+      if (message !== 'unauthorized') app.notify('error', app.t('errors.operationFailed', { message: message }));
     } finally {
       if (app.setRowPending) app.setRowPending('plugin', id, false);
       app.renderPluginsTable();
