@@ -37,8 +37,11 @@ pub struct PluginControlVmNative {
     instance: Mutex<Option<Arc<PluginNativeInstance>>>,
     deferred: Mutex<Vec<PluginControlEvent>>,
     /// Set while a thread brings the plugin back after its dedicated worker
-    /// exited (see [`restart_plugin_after_worker_exit`]).
+    /// exited or a handler was cut off (see [`bring_plugin_back`]).
     restarting: AtomicBool,
+    /// A handler was running when its instance ended: the worker exited, or
+    /// the handler timed out or panicked.
+    cut_off: AtomicBool,
     /// When the plugin's dedicated worker last ended and the wait that
     /// followed (see [`PluginControlVmNative::restart_wait_after_exit`]).
     last_exit: Mutex<Option<(Instant, Duration)>>,
@@ -144,7 +147,20 @@ pub fn run_native_with_timeout(vm: &Arc<PluginControlVM>, rt: &PluginControlMana
     vm.native.deferred.lock().clear();
     host.set_execution_deadline(None);
     vm.set_executing(false);
+    let cut_off = vm.native.cut_off.swap(false, Ordering::SeqCst);
+    if let Some(err) = result.err.as_ref().filter(|_| cut_off && vm.mode == "control" && reconciled_after_cut_off(&req.event.kind)) {
+        bring_plugin_back(vm, &format!("{} handler was cut off, reconciling the plugin", req.event.kind), &format!("{err:#}"));
+    }
     result
+}
+
+/// Whether a handler of `event_kind` that was cut off is followed by the
+/// plugin's reconcile, whatever worker it ran in: what the handler had
+/// stored stays, the timers it set are lost with it, and nothing else would
+/// finish or undo the rest. A reconcile pass runs again by itself, and an
+/// upgrade or a migration is taken back by the host.
+pub fn reconciled_after_cut_off(event_kind: &str) -> bool {
+    matches!(event_kind, "action" | "timer" | "event" | "socket" | "wake" | "resource_apply")
 }
 
 /// Go `finishDeferredNativeEvent`.
@@ -208,7 +224,10 @@ fn native_handler(
     let instance = native_instance_for(vm, plugin, deadline).map_err(|err| (false, err))?;
     let payload = json::marshal(&request.context).map_err(|err| (false, anyhow!("encode handler context: {err}")))?;
     let mut calls = native_call_handler(host);
-    let (status, reply) = instance.exchange(kind, &request.handler, &payload, &mut calls, Some(deadline)).map_err(|err| (false, err))?;
+    let (status, reply) = instance.exchange(kind, &request.handler, &payload, &mut calls, Some(deadline)).map_err(|err| {
+        vm.native.cut_off.store(plugin_host_fatal_error(&err), Ordering::SeqCst);
+        (false, err)
+    })?;
     match status {
         PLUGIN_NATIVE_STATUS_OK => {
             if go_trim_space(&String::from_utf8_lossy(&reply)).is_empty() {
@@ -226,6 +245,7 @@ fn native_handler(
             // The instance is unusable (it panicked, or its worker is going
             // away): drop it so the next message starts a fresh one.
             drop_native_instance(vm);
+            vm.native.cut_off.store(true, Ordering::SeqCst);
             let message = bounded_plugin_host_error(&String::from_utf8_lossy(&reply));
             Err((true, plugin_host_process_error(Some(anyhow!("native plugin {}: {message}", plugin.id())))))
         }
@@ -316,14 +336,21 @@ pub fn drop_native_instance(vm: &PluginControlVM) {
 /// retiring it: it exited or was killed, or the host stopped it because the
 /// plugin misbehaved. A plugin that works on threads of its own (a DNS
 /// server) has no next handler to start a new instance, so a thread does
-/// it: [`note_plugin_worker_exit`], then [`restart_plugin_until_reconciled`].
+/// it ([`bring_plugin_back`]).
+pub fn restart_plugin_after_worker_exit(vm: &Arc<PluginControlVM>, reason: &str) {
+    bring_plugin_back(vm, WORKER_EXITED, reason);
+}
+
+const WORKER_EXITED: &str = "worker exited unexpectedly, restarting the plugin";
+
+/// [`note_plugin_end`], then [`restart_plugin_until_reconciled`] on a thread.
 /// While one thread does that for the VM, later ends (a new worker dying
 /// while it starts) are left to that thread.
-pub fn restart_plugin_after_worker_exit(vm: &Arc<PluginControlVM>, reason: &str) {
+fn bring_plugin_back(vm: &Arc<PluginControlVM>, what: &str, reason: &str) {
     if vm.stopped() || vm.native.restarting.swap(true, Ordering::SeqCst) {
         return;
     }
-    let mut wait = note_plugin_worker_exit(vm, reason);
+    let mut wait = note_plugin_end(vm, what, reason);
     let runner = vm.clone();
     let spawned = std::thread::Builder::new().name(format!("plugin-restart-{}", vm.plugin_id)).spawn(move || loop {
         restart_plugin_until_reconciled(&runner, wait);
@@ -335,7 +362,7 @@ pub fn restart_plugin_after_worker_exit(vm: &Arc<PluginControlVM>, reason: &str)
         if runner.stopped() || runner.native.restarting.swap(true, Ordering::SeqCst) {
             return;
         }
-        wait = note_plugin_worker_exit(&runner, &format!("{:#}", worker.failure()));
+        wait = note_plugin_end(&runner, WORKER_EXITED, &format!("{:#}", worker.failure()));
     });
     if let Err(err) = spawned {
         log::printf!("plugin {} could not be restarted: {}", vm.plugin_id, err);
@@ -343,10 +370,11 @@ pub fn restart_plugin_after_worker_exit(vm: &Arc<PluginControlVM>, reason: &str)
     }
 }
 
-/// Logs the end of a plugin's dedicated worker, counts it as a failure for
-/// the restart backoff, and returns the least wait before the restart.
-fn note_plugin_worker_exit(vm: &PluginControlVM, reason: &str) -> Duration {
-    log::printf!("plugin {} worker exited unexpectedly, restarting the plugin: {}", vm.plugin_id, reason);
+/// Logs the end of a plugin's dedicated worker or of a handler (`what`),
+/// counts it as a failure for the restart backoff, and returns the least
+/// wait before the restart.
+fn note_plugin_end(vm: &PluginControlVM, what: &str, reason: &str) -> Duration {
+    log::printf!("plugin {} {}: {}", vm.plugin_id, what, reason);
     vm.note_plugin_host_failure(Some(&anyhow!("{reason}")));
     vm.native.restart_wait_after_exit(Instant::now())
 }

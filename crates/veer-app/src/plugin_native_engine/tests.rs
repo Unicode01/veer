@@ -209,6 +209,18 @@ fn restart_waits_grow_while_worker_exits_follow_one_another() {
     assert_eq!(native.restart_wait_after_exit(now + Duration::from_secs(1)), Duration::from_millis(500));
 }
 
+/// What a cut-off handler leaves half done is reconciled; a reconcile, an
+/// upgrade and a migration have their own way back.
+#[test]
+fn only_handlers_nothing_else_repairs_are_followed_by_a_reconcile() {
+    for kind in ["action", "timer", "event", "socket", "wake", "resource_apply"] {
+        assert!(reconciled_after_cut_off(kind), "{kind}");
+    }
+    for kind in ["reconcile", "deactivate", "worker", "upgrade_snapshot", "upgrade_restore", "resource_migrate", "ebpf_state_migrate"] {
+        assert!(!reconciled_after_cut_off(kind), "{kind}");
+    }
+}
+
 /// A plugin for the restart thread (a JS one, so the test runs anywhere):
 /// its reconcile counts its runs in kv key `runs` and fails on purpose when
 /// `fail` is true. Returns the runtime with the plugin reconciled once.
@@ -930,6 +942,30 @@ mod linux {
         assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string());
         assert_eq!(h.rt.plugin_host_isolation_snapshot("native_echo").restart_count, 0);
         wait_for("a worker for the next handler", || h.query("echo", "{}").is_ok());
+    }
+
+    /// A handler cut off half way, by the end of the shared worker or by a
+    /// panic, is followed by the plugin's reconcile without another handler
+    /// asking for it, once.
+    #[test]
+    fn native_plugin_handler_cut_off_in_a_shared_worker_is_followed_by_a_reconcile() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let first_pid = wait_for_reconcile(&h).to_string();
+        // The first action may load the plugin anew, for the whole catalog.
+        h.query("echo", "{}").unwrap();
+        let starts = echo_starts(&h).len();
+        h.apply("panic", "{}").unwrap_err();
+        wait_for("an instance after the panic", || echo_starts(&h).len() > starts);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(echo_starts(&h).len(), starts + 1);
+        assert_eq!(h.kv("reconcile_pid"), first_pid, "a panic ends the instance, not the worker");
+
+        h.apply("crash", "{}").unwrap_err();
+        wait_for("the reconcile in a new worker", || h.kv("reconcile_pid") != first_pid);
+        assert_eq!(h.kv("reconcile_pid"), echo_worker_pid(&h).to_string());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(echo_starts(&h).len(), starts + 2);
+        h.query("echo", "{}").unwrap_or_else(|err| panic!("echo after the restart: {err:#}"));
     }
 
     /// A dedicated plugin disabled right after its worker was killed stays

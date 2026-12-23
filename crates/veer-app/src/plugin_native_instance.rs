@@ -348,7 +348,9 @@ impl PluginNativeWorker {
     /// now: a dedicated worker that ended by itself, or that the host
     /// stopped because a plugin in it misbehaved (`stop_broken`). The
     /// plugin in it may do its work on threads of its own, which no handler
-    /// restarts. Shared and group workers come back with the next handler,
+    /// restarts. Shared and group workers come back with the next handler
+    /// (at once for a plugin whose handler the end cut off, see
+    /// `reconciled_after_cut_off`),
     /// and a worker the host retired (reload, shutdown, a newer worker for
     /// the group) is the host's to replace.
     pub fn restarts_plugins_on_exit(&self) -> bool {
