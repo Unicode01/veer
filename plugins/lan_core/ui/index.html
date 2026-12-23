@@ -24,7 +24,7 @@
     .lan-field-label > span:first-child { min-width: 0; overflow-wrap: anywhere; }
     .lan-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; min-width: 0; }
     .lan-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-    /* Settings applied on save: checkbox and label, then the "?" outside the label. */
+    /* Settings applied with the form: checkbox and label, then the "?" outside the label. */
     .lan-check-field, .lan-protocols { display: flex; align-items: center; min-height: 32px; }
     .lan-check-field { gap: 2px; min-width: 0; }
     .lan-check-field label, .lan-protocols label {
@@ -85,10 +85,10 @@
         'zh-CN': {
           'status.idle': '空闲',
           'status.saving': '保存中',
-          'status.saved': '已保存',
-          'status.saveFailed': '保存失败',
           'status.applying': '应用中',
           'status.applied': '已应用',
+          'status.partial': '部分应用',
+          'status.addressMoved': '地址已更换',
           'status.applyFailed': '应用失败',
           'status.disabling': '禁用中',
           'status.disabled': '已禁用',
@@ -185,7 +185,6 @@
           'hint.egress': '可选覆盖。留空时按 WAN Ref 从 wan_core 状态解析。',
           'hint.sourceIP': '可选源 IP 覆盖。留空可继承 wan_core IPv4 metadata。',
           'hint.redirect': '留空使用普通 TC。prepared_l2 只用于已验证的宿主命名空间 veth handoff peer。',
-          'action.save': '保存配置',
           'action.load': '加载配置',
           'action.apply': '应用网络',
           'action.update': '更新网络',
@@ -194,6 +193,9 @@
           'action.refresh': '刷新状态',
           'hint.noRuntime': '当前 LAN 尚未应用，无需拆除。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
+          'confirm.addressTitle': '更换 LAN {{lan}} 的地址？',
+          'confirm.addressMessage': '{{from}} 不再是这个 LAN 的地址，之后的地址是 {{to}}。LAN 里的设备重新连接、拿到新地址后才能继续上网。如果这个面板是用旧地址打开的，应用后它会断开，请改用新地址打开。',
+          'confirm.addressGoneMessage': '{{from}} 会被移除，这个 LAN 不再有地址，LAN 里的设备会失去网关。如果这个面板是用这个地址打开的，应用后就连不上了。',
           'confirm.teardownTitle': '确认拆除 LAN 网络',
           'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置，是否继续？',
           'empty.status': '还没有已应用的 LAN 状态。',
@@ -206,9 +208,11 @@
           'error.subnetIdInvalid': 'IPv6 子网编号必须是 0 到 65535 之间的整数。',
           'error.portEqualsBridge': '成员端口不能与 Bridge 同名。',
           'error.manualDnsRequired': '手动 DNS 模式至少需要填写一个 DNS 服务器 IP。',
-          'toast.saved': 'LAN 配置已保存。',
           'toast.loaded': 'LAN 配置已加载。',
           'toast.applied': 'LAN bridge 已应用。',
+          'toast.partial': '已应用，但有问题：见“最后状态”。',
+          'toast.addressMoved': '没有收到应答：LAN 地址应该已经更换，请用 {{to}} 打开面板。',
+          'toast.addressGone': '没有收到应答：打开面板用的地址应该已经移除。',
           'toast.disabled': 'LAN 网络已禁用。',
           'stat.phase': '阶段',
           'stat.statusBridge': 'Bridge',
@@ -267,9 +271,9 @@
           'stat.dnsLocal': '本机 DNS',
           'status.dnsLocalAddresses': '下发的本机地址',
           'action.useLocalDNS': '改用本机 DNS',
-          'status.unsaved': '未保存',
-          'confirm.discardTitle': '放弃未保存的修改？',
-          'confirm.discardMessage': 'LAN {{lan}} 有未保存的修改，切换或重新加载会丢弃它们。',
+          'status.unsaved': '未应用',
+          'confirm.discardTitle': '放弃未应用的修改？',
+          'confirm.discardMessage': 'LAN {{lan}} 有还没应用的修改，切换或重新加载会丢弃它们。',
           'action.discard': '放弃修改',
           'action.keepEditing': '继续编辑',
           'note.missingPorts': '找不到这些端口：{{ports}}',
@@ -279,10 +283,10 @@
         'en-US': {
           'status.idle': 'Idle',
           'status.saving': 'Saving',
-          'status.saved': 'Saved',
-          'status.saveFailed': 'Save failed',
           'status.applying': 'Applying',
           'status.applied': 'Applied',
+          'status.partial': 'Partly applied',
+          'status.addressMoved': 'Address changed',
           'status.applyFailed': 'Apply failed',
           'status.disabling': 'Disabling',
           'status.disabled': 'Disabled',
@@ -379,7 +383,6 @@
           'hint.egress': 'Optional override. Leave blank to resolve from wan_core status by WAN Ref.',
           'hint.sourceIP': 'Optional source IP override. Blank can inherit wan_core IPv4 metadata.',
           'hint.redirect': 'Leave blank for normal TC. Use prepared_l2 only for verified veth handoff peers in the host namespace.',
-          'action.save': 'Save Profile',
           'action.load': 'Load Profile',
           'action.apply': 'Apply Network',
           'action.update': 'Update Network',
@@ -388,6 +391,9 @@
           'action.refresh': 'Refresh Status',
           'hint.noRuntime': 'This LAN is not applied, so there is nothing to tear down.',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
+          'confirm.addressTitle': 'Change the address of LAN {{lan}}?',
+          'confirm.addressMessage': '{{from}} stops being an address of this LAN; from then on it is {{to}}. Devices on the LAN are back online once they reconnect and get a new address. If you opened this panel on the old address, it disconnects after the apply: open it on the new one.',
+          'confirm.addressGoneMessage': '{{from}} is removed and this LAN is left without an address, so its devices lose their gateway. If you opened this panel on that address, it is out of reach after the apply.',
           'confirm.teardownTitle': 'Teardown LAN network?',
           'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration.',
           'empty.status': 'No applied LAN status yet.',
@@ -400,9 +406,11 @@
           'error.subnetIdInvalid': 'IPv6 subnet ID must be an integer between 0 and 65535.',
           'error.portEqualsBridge': 'Member ports must not include the bridge itself.',
           'error.manualDnsRequired': 'Manual DNS mode requires at least one DNS server IP.',
-          'toast.saved': 'LAN profile saved.',
           'toast.loaded': 'LAN profile loaded.',
           'toast.applied': 'LAN bridge applied.',
+          'toast.partial': 'Applied, but not without problems: see Last Status.',
+          'toast.addressMoved': 'No answer arrived: the LAN address has probably changed. Open the panel on {{to}}.',
+          'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
           'toast.disabled': 'LAN network disabled.',
           'stat.phase': 'Phase',
           'stat.statusBridge': 'Bridge',
@@ -461,9 +469,9 @@
           'stat.dnsLocal': 'Local DNS',
           'status.dnsLocalAddresses': 'Router addresses handed out',
           'action.useLocalDNS': 'Use this router as DNS',
-          'status.unsaved': 'Unsaved',
-          'confirm.discardTitle': 'Discard unsaved changes?',
-          'confirm.discardMessage': 'LAN {{lan}} has unsaved changes. Switching or reloading discards them.',
+          'status.unsaved': 'Not applied',
+          'confirm.discardTitle': 'Discard changes that are not applied?',
+          'confirm.discardMessage': 'LAN {{lan}} has changes that are not applied. Switching or reloading discards them.',
           'action.discard': 'Discard',
           'action.keepEditing': 'Keep Editing',
           'note.missingPorts': 'Ports not found: {{ports}}',
@@ -484,7 +492,6 @@
       let trafficRequestSerial = 0;
       let pendingButton = null;
       let pendingLabel = '';
-      let saveButton = null;
       let loadButton = null;
       let applyButton = null;
       let teardownButton = null;
@@ -501,7 +508,7 @@
       // The stored profile's mode: a profile already in local mode keeps
       // the option selectable whatever DNS Core says now.
       let storedDNSMode = '';
-      // Edits not saved or applied yet: switching LAN or reloading asks first.
+      // Edits not applied yet: switching LAN or reloading asks first.
       let formDirty = false;
       let dirtyPill = null;
       // The LAN the form shows, so a refused switch can put the picker back.
@@ -783,13 +790,11 @@
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
         const removable = !!lastStatusData && phase !== 'deleted';
-        [saveButton, loadButton, refreshButton].forEach(function (button) {
-          const writes = button === saveButton;
+        [loadButton, refreshButton].forEach(function (button) {
           F.setButtonState(button, {
-            label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
+            label: button === pendingButton ? pendingLabel : T(button === loadButton ? 'action.load' : 'action.refresh'),
             busy: button === pendingButton,
-            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
-            title: writes && readOnly() ? T('hint.readOnly') : ''
+            disabled: !!pendingButton && button !== pendingButton
           });
         });
         F.setButtonState(applyButton, {
@@ -1058,27 +1063,6 @@
         return lanPicker.value();
       }
 
-      async function saveProfile(options) {
-        if (readOnly()) return;
-        options = options || {};
-        setStatus('status.saving');
-        try {
-          const p = payload();
-          await F.data.upsert('profiles', p.lan_id, p, { enabled: true });
-          await refreshRecords(p.lan_id);
-          fillForm(p.lan_id);
-          setStatus('status.saved');
-          if (!options.silent) notify(T('toast.saved'));
-          return p;
-        } catch (e) {
-          setStatus('status.saveFailed');
-          if (!options.silent) notifyError(e);
-          throw e;
-        } finally {
-          F.requestResize();
-        }
-      }
-
       async function loadProfile(options) {
         options = options || {};
         try {
@@ -1100,18 +1084,67 @@
         }
       }
 
+      // The address of a CIDR, an IPv6 one in its one short form.
+      function hostPart(cidr) {
+        const address = String(cidr).split('/')[0].trim().toLowerCase();
+        if (!address.includes(':')) return address;
+        try { return new URL('http://[' + address + ']').hostname.slice(1, -1); } catch (e) { return address; }
+      }
+
+      // The addresses the LAN has now that the form takes away. The panel may
+      // be open on one of them, and it is the gateway of the LAN's devices.
+      function leavingAddresses(next) {
+        const data = lastStatusData || {};
+        const held = data.phase !== 'deleted' && Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
+        const kept = next.map(hostPart);
+        return held.map(hostPart).filter(function (address) { return address && !/^fe[89ab]/.test(address) && !kept.includes(address); });
+      }
+
+      // Nothing answered: neither the daemon nor a refusal of the panel.
+      function answerLost(e) { return !!e && !e.payload && (!e.status || e.status === 504); }
+
+      // Applying is what stores the form: the plugin applies every stored
+      // profile again on its own (its repair timer, a link event), so a
+      // profile that is only saved would take effect minutes later.
       async function apply(button) {
         if (readOnly() || pendingButton) return;
+        let p;
+        let leaving = [];
+        let to = '';
+        try {
+          p = payload();
+          leaving = leavingAddresses(p.addresses);
+          to = p.addresses.map(hostPart).join(', ');
+          if (leaving.length && !await F.confirm({
+            title: T('confirm.addressTitle', { lan: p.lan_id }),
+            message: T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }),
+            confirmText: T('action.apply'),
+            cancelText: T('action.cancel'),
+            danger: true
+          })) return false;
+        } catch (e) {
+          setStatus('status.applyFailed');
+          notifyError(e);
+          return false;
+        }
+        if (readOnly() || pendingButton) return false;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          const p = payload();
           await F.action('apply_network', p);
           await loadProfile({ key: p.lan_id, silent: true });
-          setStatus('status.applied');
-          notify(T('toast.applied'));
+          const partial = !!lastStatusData && lastStatusData.phase === 'partial';
+          setStatus(partial ? 'status.partial' : 'status.applied');
+          if (partial) notify(T('toast.partial'), 4200, 'warning');
+          else notify(T('toast.applied'));
           return true;
         } catch (e) {
+          if (leaving.length && answerLost(e)) {
+            setDirty(false);
+            setStatus('status.addressMoved');
+            notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
+            return true;
+          }
           setStatus('status.applyFailed');
           notifyError(e);
           return false;
@@ -1843,9 +1876,6 @@
         control.addEventListener('change', function () { setDirty(true); });
       });
 
-      saveButton = i18nButton('action.save', function () {
-        runButtonTask(saveButton, T('status.saving'), function () { return saveProfile(); }).catch(function () {});
-      }, true);
       loadButton = i18nButton('action.load', async function () {
         if (pendingButton || !(await discardOk())) return;
         runButtonTask(loadButton, T('action.load'), function () { return loadProfile({ silent: false }); }).catch(function () {});
@@ -1949,7 +1979,6 @@
               ], 'lan-service-section')
             ]),
             actions([
-              saveButton,
               loadButton,
               applyButton,
               teardownButton,
@@ -1978,7 +2007,7 @@
       ]);
 
       document.body.replaceChildren(page);
-      if (F.headerActions) F.headerActions([saveButton, applyButton]);
+      if (F.headerActions) F.headerActions([applyButton]);
       syncAddressServiceFields();
       loadProfile({ silent: true }).catch(function (e) { notifyError(e); }).finally(F.requestResize);
       const trafficTimer = window.setInterval(function () {

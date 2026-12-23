@@ -1702,7 +1702,7 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
 
   // Another LAN asks before the edits are dropped; Keep Editing keeps them.
   await ports.fill('eth9, eth10');
-  await expect(dirty).toHaveText(text('未保存', 'Unsaved'));
+  await expect(dirty).toHaveText(text('未应用', 'Not applied'));
   await picker.selectOption('iot');
   await expect(page.locator('#confirmMessage')).toContainText('default');
   await page.locator('#confirmCancelBtn').click();
@@ -1731,6 +1731,69 @@ test('LAN page keeps long status and plans readable and guards unsaved edits whe
   await expect(frame.getByRole('textbox', { name: 'Bridge', exact: true })).toHaveValue('br-lan');
   await expectCleanLayout(page, frame, 'lan after switching');
   expect(writes).toEqual([]);
+});
+
+test('LAN page asks before an address leaves and says where the panel went', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const profile = { key: 'default', enabled: true, data: { lan_id: 'default', bridge: 'br-lan', ports: ['eth1'], addresses: ['192.168.100.1/24', 'fd00::1/64'], dhcpv4_enabled: true, dns_mode: 'auto' } };
+  const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.100.1/24', 'fd00::1/64'] } };
+  const applied = [];
+  const { frame, header } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name, payload }) => {
+    if (plugin === 'wan_core') return { records: [] };
+    if (kind === 'resources' && method === 'GET') return { records: name === 'profiles' ? [profile] : name === 'status' ? [status] : [] };
+    if (name === 'traffic_stats') return { result: { available: false } };
+    if (name === 'dns_local_status') return { result: { provider: false, bridges: {} } };
+    if (name !== 'apply_network') return undefined;
+    applied.push(payload);
+    profile.data = payload;
+    status.data.bridge_addresses = payload.addresses;
+    return { status: 'ok' };
+  }, locale, ['wan_core']);
+  const addresses = frame.getByRole('textbox', { name: text('网关 CIDR', 'Gateway CIDRs'), exact: true });
+  const apply = header.getByRole('button');
+  await expect(addresses).toHaveValue('192.168.100.1/24, fd00::1/64');
+  await expect(apply).toHaveText([text('更新网络', 'Update Network')]);
+
+  // Another spelling or prefix length, or one address more, takes none away.
+  await addresses.fill('192.168.100.1/23, FD00:0::1/64, 10.9.0.1/24');
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(1);
+  await expect(page.locator('#toastStack')).toContainText(text('LAN bridge 已应用', 'LAN bridge applied'));
+
+  // An address that leaves is named together with what stays; Cancel sends nothing.
+  await addresses.fill('192.168.60.1/24');
+  await apply.click();
+  const question = page.locator('#confirmMessage');
+  await expect(question).toContainText('192.168.100.1, fd00::1, 10.9.0.1');
+  await expect(question).toContainText('192.168.60.1');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(question).toBeHidden();
+  await expect(addresses).toHaveValue('192.168.60.1/24');
+  expect(applied).toHaveLength(1);
+
+  // The answer to a panel on the old address never arrives: that is no failure.
+  const lost = '**/api/plugins/lan_core/actions/apply_network';
+  await page.route(lost, (route) => { applied.push(route.request().postDataJSON().payload); return route.abort(); });
+  await apply.click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => applied.length).toBe(2);
+  expect(applied[1].addresses).toEqual(['192.168.60.1/24']);
+  await expect(page.locator('#toastStack')).toContainText(text('请用 192.168.60.1 打开面板', 'Open the panel on 192.168.60.1'));
+  await expect(frame.locator('.veer-context')).toContainText(text('地址已更换', 'Address changed'));
+  await expect(frame.locator('body')).not.toContainText(text('应用失败', 'Apply failed'));
+  await page.unroute(lost);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/ERR_FAILED/.test(entry)));
+
+  // Applied with a port missing is not simply applied.
+  await frame.locator('.lan-actions').getByRole('button', { name: text('刷新状态', 'Refresh Status'), exact: true }).click();
+  await addresses.fill('192.168.100.1/24, fd00::1/64, 10.9.0.1/24');
+  status.data.phase = 'partial';
+  status.data.missing_ports = ['eth1'];
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(3);
+  await expect(page.locator('#toastStack')).toContainText(text('已应用，但有问题', 'Applied, but not without problems'));
+  await expect(frame.locator('.veer-context')).toContainText(text('部分应用', 'Partly applied'));
+  await expectNoPageOverflow(page);
 });
 
 test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ page }, testInfo) => {

@@ -1964,8 +1964,8 @@ test('LAN page offers this router as DNS only where DNS Core serves the bridge a
   expect(asked[asked.length - 1].bridges).toEqual(['br-guest', 'br-lan']);
   await expect(note).toContainText(/br-guest/);
 
-  // Once it does, the option can be picked and is saved as local, with the
-  // backup switch and the notes on renewal and bypassing.
+  // Once it does, the option can be picked, with the backup switch and the
+  // notes on renewal and bypassing.
   served = { available: true, managed: true, bound: true, code: '', reason: '', ipv4: ['192.168.50.1'], ipv6: ['2001:db8:60::1'] };
   await bridgeInput.fill('br-lan');
   await expect(option).toHaveJSProperty('disabled', false);
@@ -1978,10 +1978,9 @@ test('LAN page offers this router as DNS only where DNS Core serves the bridge a
   await expect(note).toContainText(/绕过|拦截和本地名称|blocking and local names/);
   await pacePluginFrameRequests(page);
   const header = page.locator('#tab-plugin-lan .plugin-header-actions button');
-  await header.filter({ hasText: /保存配置|Save Profile/ }).click();
-  await expect.poll(() => saved.length).toBe(1);
-  expect(saved[0].dns_mode).toBe('local');
-  expect(saved[0].dns_local_backup).toBe(true);
+  // A stored profile is applied by the plugin on its own, so the page only applies.
+  await expect(header).toHaveCount(1);
+  await expect(iframe.getByRole('button', { name: /保存配置|Save Profile/ })).toHaveCount(0);
 
   // Back to auto in the form; the card button applies local in one click.
   await dnsMode.selectOption('auto');
@@ -1990,7 +1989,9 @@ test('LAN page offers this router as DNS only where DNS Core serves the bridge a
   await cardButton.click();
   await expect.poll(() => applied.length).toBe(1);
   expect(applied[0].dns_mode).toBe('local');
+  expect(applied[0].dns_local_backup).toBe(true);
   expect(applied[0].bridge).toBe('br-lan');
+  expect(saved).toEqual([]);
   const card = iframe.locator('.lan-output-card').first();
   await expect(card.locator('.lan-dns-local-stat')).toContainText(/生效中|Active/);
   await expect(card).toContainText('2001:db8:60::1');
