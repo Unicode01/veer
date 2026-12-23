@@ -23,6 +23,7 @@ The panel is at `http://127.0.0.1:8080` by default. Sign in with the host's root
 | [Plugin development](docs/PLUGIN.md) | Control plane, dataplane, WebUI bridge and SDK |
 | [Optional kernel extension](docs/KERNEL.md) | Helper capabilities, building, deployment and life cycle |
 | [VPN plugin](docs/plugins/vpn_core/README.md) | WireGuard, Mihomo, sing-box and Xray exits and servers, steering per device |
+| [Source map](docs/README.md#source-map) | Where the panel, the eBPF programs, the daemon, the plugins and the SDK are |
 | [Security recommendations](docs/README.md#security-recommendations) | Trust model, deployment requirements and known limits |
 
 An example configuration is in [config.example.json](config.example.json).

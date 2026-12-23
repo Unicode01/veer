@@ -231,6 +231,26 @@ Authorization: Bearer <api_key>
 
 网页登录用 API Key，或在 `web_auth_realms` 加入 `system` 后用本机管理员账户（见下文“网页登录”）。
 
+### 源码目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `internal/app/web` | 面板：普通的 HTML、CSS 和 JavaScript，没有构建步骤，直接嵌入可执行文件。`js/plugins.js` 还包含与插件页面通信的 bridge |
+| `internal/app/web_test`、`internal/app/web_e2e` | 面板的测试：`npm run test:web`；在浏览器里配合模拟 API 运行的是 `npm run test:web:e2e` |
+| `internal/app/ebpf` | 核心数据面（TC、XDP）的 C 源码，以及 veer 嵌入的其他小型 eBPF 程序 |
+| `internal/app/pluginworker` | 构建输出：要嵌入的插件 worker |
+| `crates/veer`、`crates/veer-app` | 可执行文件，以及守护进程的绝大部分：配置、API 与登录、`veer` 命令、内核和用户态数据面、插件宿主 |
+| `crates/veer-*` | 守护进程依赖的基础库，例如 `veer-ebpf`（加载 eBPF 程序）、`veer-store`（数据库）、`veer-managednet`（托管网络）、`veer-netservice`（DHCP 与路由通告）和 `veer-sys`（netlink 等系统调用） |
+| `plugins/<id>` | 一个内置插件：manifest `plugin.json`、控制面 `src`、页面 `ui`，自带数据面的还有 `*.bpf.c` |
+| `sdk/` | 插件 SDK：Rust crate、C 头文件、插件 worker、API 契约和页面 bridge 的类型。见 [PLUGIN.md](PLUGIN.zh-CN.md) |
+| `kernel/veer_kfuncs` | 可选内核扩展，见 [KERNEL.md](KERNEL.zh-CN.md) |
+| `release.sh`、`bootstrap.sh`、`deploy.sh` | 发布构建、一键部署，以及它调用的安装脚本 |
+| `scripts/` | 构建的各个部分、打包和发布检查；`*-box` 目录是在 Linux 测试机上运行的测试 |
+| `third_party/` | 两个带有少量自有补丁的 Rust crate |
+| `whmcs/forward` | WHMCS addon 插件 |
+
+`internal/app` 以前存放 Go 版本的大部分代码，删除那些代码时，上面几个目录留在了原处。`ebpf` 目前不能移动：CI 还在运行 Go 版本的测试驱动，它按这个路径查找 eBPF 对象。Rust 代码的许多注释写着它移植自哪个 Go 文件，例如 `internal/app/api.go`；这些文件在历史里：`git show d136a63:internal/app/api.go`。
+
 ## 配置
 
 完整示例见 [config.example.json](../config.example.json)。使用指南不再复制整份 JSON，避免示例配置和实际默认值漂移。

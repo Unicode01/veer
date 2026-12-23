@@ -231,6 +231,26 @@ Authorization: Bearer <api_key>
 
 Sign in on the web page with the API Key, or with an administrator account of the host after adding `system` to `web_auth_realms` (see "Web sign-in" below).
 
+### Source map
+
+| Path | What is there |
+| --- | --- |
+| `internal/app/web` | The panel: plain HTML, CSS and JavaScript without a build step, embedded in the executable. `js/plugins.js` also holds the bridge to the pages of the plugins |
+| `internal/app/web_test`, `internal/app/web_e2e` | Tests of the panel: `npm run test:web`, and in a browser with a simulated API `npm run test:web:e2e` |
+| `internal/app/ebpf` | The C sources of the core dataplane (TC, XDP) and of the smaller eBPF programs veer embeds |
+| `internal/app/pluginworker` | Build output: the plugin workers to embed |
+| `crates/veer`, `crates/veer-app` | The executable, and nearly all of the daemon: configuration, API and sign-in, `veer` commands, kernel and userspace dataplane, plugin host |
+| `crates/veer-*` | What the daemon is built on, among others `veer-ebpf` (loads eBPF programs), `veer-store` (database), `veer-managednet` (managed networks), `veer-netservice` (DHCP and router advertisements) and `veer-sys` (netlink and other system calls) |
+| `plugins/<id>` | A bundled plugin: manifest `plugin.json`, control plane in `src`, page in `ui`, and `*.bpf.c` where it has a dataplane of its own |
+| `sdk/` | The plugin SDK: Rust crate, C header, plugin worker, API contract and types of the page bridge. See [PLUGIN.md](PLUGIN.md) |
+| `kernel/veer_kfuncs` | The optional kernel extension, see [KERNEL.md](KERNEL.md) |
+| `release.sh`, `bootstrap.sh`, `deploy.sh` | The release build, the one-command deployment, and the installation it runs |
+| `scripts/` | Parts of the build, packaging and release checks; the `*-box` directories hold tests for a Linux test machine |
+| `third_party/` | Two Rust crates with small patches of our own |
+| `whmcs/forward` | The WHMCS addon |
+
+`internal/app` held most of the code of the former Go version, and the directories above were left there when that code was removed. `ebpf` has to stay for now: CI still runs that version's test driver, which looks for the eBPF objects under this path. Many comments in the Rust code name the Go file they were ported from, such as `internal/app/api.go`; those files are in the history: `git show d136a63:internal/app/api.go`.
+
 ## Configuration
 
 The complete example is in [config.example.json](../config.example.json). This guide no longer repeats the whole JSON, so that the example and the actual defaults cannot drift apart.
