@@ -1,6 +1,6 @@
 //! `/api/settings/...` (not in Go): the panel's Settings page. Version and
-//! maintenance facts, config.json (settings/config.rs), the panel's
-//! certificate, and full backups (host_settings.rs). Whoever may use the API (a session or the API key)
+//! maintenance facts, config.json (settings/config.rs), the read-only API
+//! keys (settings/read_only_keys.rs), the panel's certificate, and full backups (host_settings.rs). Whoever may use the API (a session or the API key)
 //! may do all of it. Read-only mode refuses everything here but the GETs
 //! and an export.
 
@@ -97,7 +97,7 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
     };
     let path = r.url.path.clone();
     let parts: Vec<&str> = path.strip_prefix(SETTINGS_PREFIX).unwrap_or_default().split('/').collect();
-    if config::route(w, r, d, &settings, &parts) {
+    if config::route(w, r, d, &settings, &parts) || read_only_keys::route(w, r, d, &parts) {
         return;
     }
     // The panel's certificate is the network API's.
@@ -132,6 +132,7 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
 /// Whether a path exists, for 405 instead of 404.
 fn known(parts: &[&str]) -> bool {
     config::known(parts)
+        || read_only_keys::known(parts)
         || matches!(
         parts,
         ["system"]
@@ -361,6 +362,7 @@ fn restore(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>
 }
 
 mod config;
+mod read_only_keys;
 
 #[cfg(test)]
 mod tests;

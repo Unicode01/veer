@@ -348,11 +348,19 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 - 这只防止 `config.json` 单独外泄（贴出配置、截图、配置备份）时泄露密钥。同目录的 `auth/session.key` 是会话签名密钥，`*.veer-secrets.key` 是插件密文的加密密钥，它们必须能直接使用，不能换成哈希；整个安装目录的备份仍应按敏感数据保管。
 - 改名之前的版本只认识 `web_token` / `web_token_sha256`，v0.4.2 及以前只认识 `web_token`。降级前把 `api_key` 改回 `web_token`（或把 `api_key_sha256` 改回 `web_token_sha256`）；`deploy.sh` 的自动回滚会自己恢复旧配置。
 
+**只读 Key**
+
+只需要查看的监控和脚本不必使用 API Key。`veer token create 名称`（或面板的“设置 → 常规与访问”）会创建一个 Key，它只能读取状态、统计和配置列表（包括 `/metrics`）：不能更改任何内容，不能登录面板，也拿不到备份和插件记录。每个 Key 有自己的名称，用 `veer token revoke 名称` 单独吊销；`veer token list` 列出全部。
+
+- Key 只在创建时显示一次，主机上只在 `auth/read-only-keys.json` 保存它的 SHA-256。创建和吊销立即生效，不用重启，也与 API Key 无关。
+- 备份不包含只读 Key。迁移到其他主机后请重新创建。
+- 它读到的内容仍然能看出网络的情况（地址、终端、规则）。完整清单和返回值见 [API.md](API.zh-CN.md#只读-key)。
+
 **只读模式：** `veer readonly on` 让面板和经网络的 API 只能读、不能改（写操作返回 `423`，面板左下角显示“只读”），需要修改时 `veer readonly off`，或 `veer readonly off --for 30m` 临时放开、到时自动恢复。主机上的 `veer` 命令不受影响。详见 [API.md](API.zh-CN.md#只读模式)。
 
 **本机命令行：** daemon 在安装目录下提供只给 root 用的 `api.sock`，`veer rule|site|range|egress-nat|network|reservation|ipv6 list|show|add|update|delete|enable|disable`、`veer plugin list|enable|disable|action|logs|records`、`veer show ...`、`veer flows evict`、`veer drops` 和通用的 `veer api [METHOD] PATH` 都通过它工作，能做面板能做的大部分事情。详见 [API.md](API.zh-CN.md#本机-api-socket-与命令行)。
 
-**限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.zh-CN.md#日志)。
+**限速与日志：** 网页登录失败和错误的 Bearer Token 按客户端共用一组限速（每分钟 10 次；IPv4 按地址，IPv6 按 /64 前缀），在校验之前计数，并发请求也绕不过去；错误的只读 Key 另有自己的限速。成功、失败、登出都写入日志，格式便于 fail2ban 匹配（`auth: login failed client=<地址> ...`），日志不含密码，用户名里的空格、引号等字符会被替换。过滤规则示例见 [API.md](API.zh-CN.md#日志)。
 
 ## 备份与恢复
 
@@ -366,7 +374,7 @@ veer backup status                        # 是否有恢复在等待，上一次
 veer backup cancel                        # 取消等待中的恢复
 ```
 
-- **包含什么：** `config.json`、数据库的一致副本（daemon 运行中即可生成），以及插件的文件和状态。插件程序包、主程序和受信任的发布者列表不在里面：恢复不会安装任何程序。缺少的插件事后重新安装即可，数据已经在了。
+- **包含什么：** `config.json`、数据库的一致副本（daemon 运行中即可生成），以及插件的文件和状态。插件程序包、主程序和受信任的发布者列表不在里面：恢复不会安装任何程序。缺少的插件事后重新安装即可，数据已经在了。只读 Key 也从不包含在内，恢复时本机已有的只读 Key 保持不变。
 - **密钥需要主动勾选：** 默认会从 `config.json` 里去掉 API Key，不带面板证书和插件密码的加密密钥，插件保存的密码在别的主机上无法读出。使用 `--include-secrets`（面板上的勾选框）时，在新主机上恢复后不用重新输入任何内容。这样的文件要像密码一样保管。
 - **Veer 运行时不会替换任何东西。** 面板先显示这份备份会改变什么（规则、网络、插件及版本，以及来自其他主机或更新版本等提醒），并要求确认；然后把当前状态存到安装目录的 `backups/`（保留最近三份，含密钥，可在同一页面下载或恢复），检查并解包备份，再重启服务，在打开数据库之前换上新状态。如果 Veer 连续两次用它启动不了，会自动换回原来的状态。恢复属于冷重启，已建立的连接会中断。
 - **本机保持不变的内容：** 面板的地址、端口、登录方式、令牌和证书（可以选择一并恢复，命令行为 `--panel-access`），插件目录和插件安装策略，日志和审计日志。
@@ -795,7 +803,7 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 ### 保留风险与后续门禁
 
-1. 系统账户登录直接读 `/etc/shadow`，不经过 PAM：PAM 里的锁定、二次验证和访问控制策略对网页登录不生效，LDAP/SSSD 账户不能登录；网页登录目前没有二次验证，暴力破解依靠限速和 fail2ban。API Key 仍是一个长期共享凭据，暂不支持多个具名 API Key。
+1. 系统账户登录直接读 `/etc/shadow`，不经过 PAM：PAM 里的锁定、二次验证和访问控制策略对网页登录不生效，LDAP/SSSD 账户不能登录；网页登录目前没有二次验证，暴力破解依靠限速和 fail2ban。API Key 仍是一个长期共享、权限完整的凭据；可以逐个吊销的具名 Key 目前只有[只读 Key](API.zh-CN.md#只读-key)。
 2. 核心服务仍是高权限网络守护进程。systemd 已限制可写路径和 capability 集，但 `CAP_SYS_ADMIN` 等能力由插件命名空间与网络编排路径需要；应继续拆分可由低权限 broker 承担的操作。
 3. WHMCS 域名所有权和跨进程配额分别属于业务授权与并发边界。本次已修复配额竞态；域名验证需要结合实际域名资产来源设计，不能用 DNS 解析结果冒充所有权证明。
 4. 稳定性和性能测试需要 root Linux、真实内核能力和可重复的硬件基线，发布前应在专用测试机按发布风险运行 `sh scripts/verify-plugin-release.sh stability` 与 `performance`。`privileged`（插件特权集成与 PPPoE 黑盒）已在 GitHub CI 中以 root 运行，专用测试机上仍可手动复跑。

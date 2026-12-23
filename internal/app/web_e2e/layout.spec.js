@@ -142,7 +142,8 @@ test('a long name of the panel certificate breaks inside its card', async ({ pag
     system: { version: 'v0.7.0', platform: 'linux/amd64', hostname: 'pve-node-03', kernel_helper: {}, rollback: { present: false }, started_at: day(-1) },
     certificate: { enabled: true, origin: 'generated', path: '', certificate },
     config: { revision: '1', restart: { available: true, hot: true, requested: false, restore_pending: false }, pending_restart: [], fields: [] },
-    backup: { busy: null, restarting: false, pending: false, restarts_itself: true, directory: '/opt/veer/backups', upload_max_bytes: 1, counts: [], plugins: 0, saved: [], last_restore: null, free_bytes: 1 }
+    backup: { busy: null, restarting: false, pending: false, restarts_itself: true, directory: '/opt/veer/backups', upload_max_bytes: 1, counts: [], plugins: 0, saved: [], last_restore: null, free_bytes: 1 },
+    'read-only-keys': { keys: [], max: 64 }
   };
   await page.route('**/api/settings/*', (route) => route.fulfill({ json: parts[new URL(route.request().url()).pathname.split('/').pop()] }));
   await page.evaluate(() => window.VeerApp.activateTab('settings', { persist: false }));

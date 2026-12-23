@@ -1419,6 +1419,8 @@ pub const PLUGIN_API_USAGE: &str = "  veer plugin list                         i
 ";
 
 mod plugin_install;
+mod token_keys;
+pub use token_keys::{run_token_key_cli, run_token_key_command_with, TOKEN_KEY_COMMANDS};
 pub use plugin_install::{PLUGIN_INSTALL_COMMANDS, PLUGIN_INSTALL_USAGE};
 
 #[cfg(test)]

@@ -95,6 +95,7 @@ impl WebAuthFixture {
                 accounts: files.clone(),
                 now: Some(Arc::new(move || clock.lock().clone())),
                 logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+                read_only_keys: None,
             },
         ));
         let handler = build_api_handler_with_auth(cfg, Some(db.db.clone()), Some(Arc::new(crate::procmgr::ProcessManager::bare())), Arc::clone(&auth));

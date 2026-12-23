@@ -14,7 +14,8 @@ use crate::gohttp::mux::ServeMux;
 use crate::gohttp::{self, Request, ResponseWriter};
 use crate::model::{WebAuthMethodsView, WebIdentityView, WebLoginRequest, WebRealmView, WebSessionInfoView, WebSessionView, WebTransportView};
 use crate::system_accounts::{spend_system_login_decoy_hash, verify_system_password, SystemAccount};
-use crate::web_auth::{request_web_identity, sanitize_log_user, short_session_id, web_auth_state_from_request, write_web_auth_error, WebAuth, WebIdentity, WEB_SYSTEM_LOGIN_SLOT_WAIT};
+use crate::read_only_keys::{is_read_only_key, READ_ONLY_KEY_ERROR_CODE};
+use crate::web_auth::{request_web_identity, sanitize_log_user, short_session_id, web_auth_state_from_request, write_web_auth_error, WebAccess, WebAuth, WebIdentity, WEB_SYSTEM_LOGIN_SLOT_WAIT};
 
 pub const WEB_AUTH_SESSION_PATH: &str = "/api/auth/session";
 pub const WEB_AUTH_LOGIN_PATH: &str = "/api/auth/login";
@@ -75,7 +76,7 @@ impl WebAuth {
         }
         let Some(identity) = identity else { return view };
         view.authenticated = true;
-        view.read_only = crate::api_read_only::api_request_read_only(r);
+        view.read_only = identity.access != WebAccess::Full || crate::api_read_only::api_request_read_only(r);
         view.missing_parts = crate::edition::missing_panel_parts().into();
         view.refused = String::new();
         view.identity = Some(Box::new(WebIdentityView {
@@ -169,10 +170,17 @@ impl WebAuth {
         let mut user = String::new();
         let fingerprint;
         if realm == WEB_AUTH_REALM_TOKEN {
+            let token = go_trim_space(&req.token);
+            let matches = self.bearer_matches(token);
+            // Whether that key is valid is not said.
+            if !matches && is_read_only_key(token) {
+                write_web_auth_error(w, 403, READ_ONLY_KEY_ERROR_CODE, "a read-only key does not sign in to the panel: use the API key");
+                return;
+            }
             if !reserve_attempt(w) {
                 return;
             }
-            if !self.bearer_matches(go_trim_space(&req.token)) {
+            if !matches {
                 self.login_failed(w, &client, &realm, "", "bad_token");
                 return;
             }
@@ -219,7 +227,7 @@ impl WebAuth {
             sanitize_log_user(&user),
             short_session_id(&ticket.id)
         ));
-        let identity = WebIdentity { realm, user, via: "session".into(), ticket: Some(ticket) };
+        let identity = WebIdentity { realm, user, via: "session".into(), ticket: Some(ticket), access: WebAccess::Full };
         let view = self.session_view(r, Some(&identity));
         write_json(w, 200, &view);
     }

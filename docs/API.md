@@ -25,7 +25,8 @@ Veer's API is more than rule forwarding. It also covers:
 - Default port: `8080`
 - API prefix: `/api`
 - Authentication: `Authorization: Bearer <api_key>` (scripts and integrations); the WebUI uses the session cookie it gets by signing in, see [Web sign-in and sessions](#web-sign-in-and-sessions)
-- One key for everything: the API Key also covers plugin administration and backups with secrets; there is no second token
+- One key for everything: the API Key also covers plugin administration and backups with secrets; there is no second token of that kind
+- Read-only keys: up to 64 named keys for monitoring and scripts, each revoked on its own; they read a fixed list of endpoints and change nothing, see [Read-only keys](#read-only-keys)
 - Writes use `application/json` by default
 - Health endpoints: `/healthz` and `/readyz`, without the `/api` prefix
 - Prometheus endpoint: `/metrics`, without the `/api` prefix but still with a Bearer token
@@ -59,7 +60,7 @@ Note:
 
 All `/api/*` endpoints as well as `/metrics` and `/debug/pprof/` need a Bearer token or a valid web session; `/api/auth/session`, `/api/auth/login` and `/api/auth/logout` are the exceptions (see [Web sign-in and sessions](#web-sign-in-and-sessions)). `/healthz` and `/readyz` are for probes on the host or by a load balancer and need no Bearer token. Scripts and integrations use just the Bearer token as before, without cookies or a CSRF header.
 
-Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
+Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. [Read-only keys](#read-only-keys) are counted apart: wrong ones do not use up these attempts, and one that works clears nothing. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
 
 Example request headers:
 
@@ -79,7 +80,7 @@ Common status codes:
 - `200 OK`: success
 - `400 Bad Request`: wrong parameters or an invalid body
 - `401 Unauthorized`: the token is wrong or missing, or the session is no longer valid (the header `X-Veer-Auth-Reason` gives the reason)
-- `403 Forbidden`: a policy of the host refuses the operation (installing plugins over the network, for example); or a session request has no or a wrong `X-Veer-CSRF`, or comes from another origin (`code` is `csrf` / `cross_origin`)
+- `403 Forbidden`: a policy of the host refuses the operation (installing plugins over the network, for example); or a session request has no or a wrong `X-Veer-CSRF`, or comes from another origin (`code` is `csrf` / `cross_origin`); or a read-only key asks for something it may not (`code` is `read_only_key`)
 - `404 Not Found`: the resource does not exist
 - `405 Method Not Allowed`: the method is not supported
 - `423 Locked`: a write in read-only mode (`code` is `read_only`), see [Read-only mode](#read-only-mode)
@@ -125,6 +126,40 @@ Note that:
 - `401` and some `405` may still be plain text responses
 - The debugging fields of the kernel runtime grow with the versions; parse them by reading the fields you know and ignoring the rest
 
+### Read-only keys
+
+A read-only key is a second kind of Bearer token for whatever only has to look: Prometheus, a dashboard, a script. Every user of the API can have a key of its own, and each is revoked without touching the others or the API Key.
+
+```bash
+veer token create prometheus      # prints the key this one time: veer_ro_...
+veer token list
+veer token revoke prometheus      # by name or by id
+curl -H "Authorization: Bearer $VEER_READ_ONLY_KEY" http://127.0.0.1:8080/metrics
+```
+
+The panel does the same under "Settings → General & access", and so do the endpoints in [12.6](#126-read-only-keys).
+
+What such a key reads is a fixed list; anything else, any other method and any other spelling of a path gets `403` with `"code": "read_only_key"`. Endpoints of later versions are not readable until they are added to the list:
+
+- `GET /metrics`, `GET /api/auth/session`
+- `GET /api/workers`, `/api/rules`, `/api/rules/stats`, `/api/ranges`, `/api/ranges/stats`, `/api/sites`, `/api/sites/stats`, `/api/egress-nats`, `/api/egress-nats/stats`, `/api/stats/current-conns`
+- `GET /api/managed-networks`, `/api/managed-networks/runtime-status`, `/api/managed-network-reservations`, `/api/ipv6-assignments`, `/api/devices`
+- `GET /api/interfaces`, `/api/host-network`, `/api/egress-targets`, `/api/tags`, `/api/kernel/runtime`, `/api/kernel/memory`, `/api/dataplane/accounting`, `/api/dataplane/latency`
+- `GET /api/settings/system`, `/api/settings/certificate`
+
+Not on it, among others: backups and their files, `config.json`, the pages, records, logs, files and packages of plugins, profiling, and the list of read-only keys itself. In `/api/workers` the error texts of plugins (`last_error`) are left empty for these keys, because a plugin may have written anything there.
+
+What is readable still describes the network: interfaces, addresses, MAC addresses and names of devices, rules, the host name, the versions of Veer and of the kernel, the installed plugins with their versions and metrics, the installation directory and the path of the certificate. Give a key only to those who may know that.
+
+- **Stored:** only the SHA-256 of a key, with its name, id (the first 12 hexadecimal digits of that hash) and time, in `auth/read-only-keys.json` in the install directory (owned by root, `0600`). At most 64 keys; names have 1 to 64 characters and are unique without regard to case.
+- **Takes effect at once:** a new key works and a revoked one stops within 1 second, without a restart; connections that are kept open are checked at every request.
+- **Independent of the API Key:** `veer token reset` changes nothing for read-only keys. They are in no backup, with secrets or without, and a restore neither brings any back nor removes any: after moving to a new host, make new ones.
+- **Not a sign-in:** `POST /api/auth/login` refuses such a key with `403`, and it never becomes a session.
+- **Failures** have a limit of their own, 10 per minute and client: an unknown or revoked key gets `401` with `X-Veer-Auth-Reason: read_only_key_invalid`, then `429`. They are not counted with wrong API Keys, so that a monitoring system with a revoked key does not lock its address out of the panel. The log line (`auth: unknown or revoked read-only key client=...`) does not match the fail2ban example below for the same reason.
+- **With read-only mode on,** keys are neither made nor revoked over the network (`423`); `veer token` on the host still does both. `X-Veer-Read-Only` tells the mode of the host, for these keys as for everyone else.
+- **An unusable file** (wrong owner or mode, a link, unknown content) turns every read-only key off, is logged and is never overwritten. Repair it, or delete it to start over.
+- Versions before this one do not know these keys: they answer `401` and count the attempts as wrong API Keys.
+
 ## Web sign-in and sessions
 
 The WebUI does not store the API Key: signing in hands the credentials to the server and gets a session cookie in return. `web_auth_realms` in `config.json` sets the ways to sign in:
@@ -143,7 +178,7 @@ System accounts are checked by the daemon itself, which reads `/etc/passwd`, `/e
 - A session ends after `web_session_idle_minutes` (30 by default) minutes without user activity, or `web_session_max_hours` (12 by default) hours after signing in. Requests with `X-Veer-Background: 1` (the automatic refresh of the WebUI and of plugin pages) do not count as activity and do not extend the idle time; other requests refresh the cookie at most once per minute.
 - Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and API Key sessions when the key is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
 
-When a session is no longer valid, endpoints that need authentication return `401` with the reason in `X-Veer-Auth-Reason`: `session_idle`, `session_expired`, `session_revoked`, `session_credentials_changed`, `session_account_refused`, `session_realm_disabled`, `session_insecure_channel` or `session_invalid`.
+When a session is no longer valid, endpoints that need authentication return `401` with the reason in `X-Veer-Auth-Reason`: `session_idle`, `session_expired`, `session_revoked`, `session_credentials_changed`, `session_account_refused`, `session_realm_disabled`, `session_insecure_channel` or `session_invalid`. For a read-only key that is unknown or revoked it is `read_only_key_invalid`.
 
 ### CSRF
 
@@ -170,7 +205,7 @@ No credentials needed. Returns the current identity (if any), the ways to sign i
 
 - When not signed in, `authenticated` is `false` and there is no `identity`, `csrf_token` or `session`; with an invalid cookie, `refused` gives one of the reasons above.
 - When `methods.system.available` is `false`, `reason` is `disabled` (not enabled in `web_auth_realms`), `insecure_channel` (HTTPS or access from the host is needed) or `accounts_unreadable` (the account files cannot be read). `default_user` is empty when root may not sign in.
-- When called with a Bearer token, `identity.via` is `bearer` and there is no `csrf_token`.
+- When called with a Bearer token, `identity.via` is `bearer` and there is no `csrf_token`. With a [read-only key](#read-only-keys) `identity.realm` is `read_only_key` and `read_only` is always `true`.
 - When signed in and in [read-only mode](#read-only-mode), there is also `"read_only": true`; it is not returned when not signed in.
 - When signed in and this veer is [trimmed](EDITIONS.md), `missing_parts` lists what is missing of `userspace-forward`, `sites`, `managed-networks` and `ipv6-assignments` (the last two together, without managed networks), and the panel hides the pages concerned; when none is missing the field is left out.
 
@@ -193,6 +228,7 @@ On success it returns `200`, sets `veer_session`, and has the same body as `GET 
 | `400` | `bad_request` | The body is invalid or `realm` is unknown |
 | `401` | `invalid_credentials` | The user name, password or token is wrong. An account that does not exist, is not an administrator, is locked or has expired gives the same result; the reason is only written to the log |
 | `403` | `realm_disabled` | This way to sign in is not enabled in `web_auth_realms` |
+| `403` | `read_only_key` | A [read-only key](#read-only-keys) does not sign in to the panel. Not counted as a failure |
 | `403` | `insecure_channel` | Signing in with a system account needs TLS, loopback on the host, or HTTPS at a trusted proxy |
 | `403` | `cross_origin` | `Origin` does not match the panel |
 | `415` | `bad_request` | The body is not JSON |
@@ -308,6 +344,9 @@ Plugins are installed, updated, rolled back and removed only here. `veer plugin 
 - `POST /api/settings/backup/saved/{name}/download`
 - `POST /api/settings/backup/saved/{name}/open`
 - `DELETE /api/settings/backup/saved/{name}`
+- `GET /api/settings/read-only-keys`
+- `POST /api/settings/read-only-keys`
+- `DELETE /api/settings/read-only-keys/{id}`
 
 ### Discovery
 
@@ -1157,7 +1196,7 @@ After the process starts or hot-restarts it still returns `503` until the first 
 Purpose and limits:
 
 - prints the runtime metrics of plugins in the Prometheus text exposition format
-- supports only `GET` and needs `Authorization: Bearer <api_key>`
+- supports only `GET` and needs a Bearer token; for a monitoring system a [read-only key](#read-only-keys) is enough
 - the `Content-Type` of the response is `text/plain; version=0.0.4; charset=utf-8`
 - at present it has only the `veer_plugin_*` metrics of plugins; it is not an interface for metrics of core rules, ranges, egress NAT or whole forwarding paths
 
@@ -2272,7 +2311,7 @@ Every hour (the first time 10 minutes after it starts) the daemon deletes the re
 
 ## 12. Settings
 
-What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. Every route takes the API Key or a session; backups with keys need nothing more.
+What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. Every route takes the API Key or a session; backups with keys need nothing more. A [read-only key](#read-only-keys) reads 12.1 and the status of the certificate, and nothing else here.
 
 ### 12.1 Version and host
 
@@ -2367,6 +2406,24 @@ Refusals have `code` and, for one setting, `field`:
 | `409` | `lockout` | The change would turn the request's own way in away: its sign-in method, a system account under the new groups or root setting, the proxy it comes through, HTTPS for a system account from another host, or a panel that would listen only on this host for a request from another one. The local socket (`veer api`) is never refused |
 
 `POST /api/settings/restart` restarts Veer to apply what waits: a hot restart (`kind: hot`, forwarding keeps running) where one is possible, else the service restarts (`cold`). It needs a service manager (`409` `no_service_manager` without one). Then poll `GET /readyz`. A staged restore is applied by the same restart.
+
+### 12.6 Read-only keys
+
+What these keys may do is described under [Read-only keys](#read-only-keys). Managing them takes the API Key, a session or the local socket.
+
+- `GET /api/settings/read-only-keys` returns `{"keys": [{"id": "3f9a1c02be77", "name": "prometheus", "created_at": "2026-12-23T08:00:00Z"}], "max": 64}`.
+- `POST /api/settings/read-only-keys` with `{"name": "prometheus"}` makes a key and returns its `id`, `name`, `created_at` and, this one time, the `key`.
+- `DELETE /api/settings/read-only-keys/{id}` revokes one key and returns the list that is left.
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `400` | `key_name_invalid` | The name is empty, longer than 64 characters or holds control characters |
+| `409` | `key_name_taken`, `key_limit` | There is a key with this name, or there are 64 keys already |
+| `404` | `key_not_found` | No key has this id; someone else may have revoked it |
+| `423` | `read_only` | Read-only mode is on |
+| `500` | `keys_unusable` | `auth/read-only-keys.json` cannot be used, and no read-only key works; the error says why |
+| `500` | `failed` | the change could not be written, and the keys are as before; the error says why |
+| `501` | `no_network_api` | This edition serves the API on the local socket only and has no use for keys |
 
 ## Advice for integrations
 

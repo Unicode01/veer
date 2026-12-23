@@ -68,8 +68,9 @@ use crate::host_settings::{ApiHost, HostSettings};
 use crate::management_token::management_token_matches;
 use crate::model::Config;
 use crate::procmgr::ProcessManager;
+use crate::read_only_keys::ReadOnlyKeys;
 use crate::web_auth::{
-    go_fields, load_or_create_web_session_key, log_web_auth_startup, new_web_auth, web_auth_state_from_request, WebAuth,
+    go_fields, load_or_create_web_session_key, log_web_auth_startup, new_web_auth, web_auth_state_from_request, WebAccess, WebAuth,
     WebAuthOptions, WEB_AUTH_REASON_HEADER,
 };
 
@@ -264,7 +265,7 @@ pub fn start_api(cfg: Arc<Config>, db: Option<Db>, pm: Option<Arc<ProcessManager
         let pm = Arc::clone(pm);
         Arc::new(move || pm.panel_relay_forward()) as Arc<dyn Fn() -> String + Send + Sync>
     });
-    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), panel_relay.clone(), WebAuthOptions { key: session_key, ..Default::default() }));
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), db.clone(), panel_relay.clone(), WebAuthOptions { key: session_key, read_only_keys: Some(ReadOnlyKeys::in_dir(base_dir)), ..Default::default() }));
     log_web_auth_startup(&cfg, &auth);
     if let Some(pm) = &pm {
         let _ = pm.live_config.set(Arc::clone(&auth.live));
@@ -953,7 +954,9 @@ pub fn auth_static_middleware(cfg: &Arc<Config>, next: BoxHandler) -> BoxHandler
 pub fn authorized_api_request(cfg: Option<&Config>, r: Option<&Request>) -> bool {
     let (Some(cfg), Some(r)) = (cfg, r) else { return false };
     if let Some(state) = web_auth_state_from_request(r) {
-        return state.identity.is_some();
+        // The web auth middleware turns a read-only key away already; a route
+        // that asks here does not depend on that.
+        return state.identity.as_ref().is_some_and(|identity| identity.access == WebAccess::Full || crate::read_only_keys::read_only_key_allows(r));
     }
     let header = go_trim_space(r.header.get("Authorization"));
     let fields = go_fields(header);

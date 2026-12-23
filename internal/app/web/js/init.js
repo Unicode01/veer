@@ -30,7 +30,8 @@
     '/api/settings/system': 'loadSettings',
     '/api/settings/certificate': 'loadSettings',
     '/api/settings/backup': 'loadSettings',
-    '/api/settings/config': 'loadSettings'
+    '/api/settings/config': 'loadSettings',
+    '/api/settings/read-only-keys': 'loadSettings'
   });
   app.requestFailureLoaders = requestFailureLoaders;
   const requestFailureRetryDelayMS = 4000;

@@ -328,7 +328,7 @@ mod local_only {
 
         let socket = UnixSocketTransport { path: local_api_socket_path(&base) };
         assert_eq!(socket.call("GET", "/api/rules", None).unwrap().status, 200);
-        for (method, path) in [("GET", "/api/settings/certificate"), ("POST", "/api/settings/certificate/self-signed"), ("POST", "/api/settings/certificate/check")] {
+        for (method, path) in [("GET", "/api/settings/certificate"), ("POST", "/api/settings/certificate/self-signed"), ("POST", "/api/settings/certificate/check"), ("GET", "/api/settings/read-only-keys"), ("POST", "/api/settings/read-only-keys")] {
             let reply = socket.call(method, path, Some(b"{}")).unwrap();
             let body = String::from_utf8_lossy(&reply.body).into_owned();
             assert!(reply.status == 501 && body.contains(super::NO_NET_API), "{method} {path}: {} {body}", reply.status);

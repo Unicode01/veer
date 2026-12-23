@@ -154,6 +154,10 @@ async function installSettings(page, overrides) {
     afterRestart: { outcome: 'applied', backup_created_at: '2026-12-18T09:30:00Z' },
     config: configState({ web_port: 8443, web_tls: true, web_bind: '0.0.0.0', tags: ['edge'], kernel_flows_map_limit: 262144 }),
     configRefusal: null,
+    keys: [
+      { id: '3f9a1c02be77', name: 'Prometheus', created_at: '2026-12-20T09:00:00Z' },
+      { id: 'c41d20aa9e13', name: 'NOC display', created_at: '2026-12-21T10:30:00Z' }
+    ],
     ready: true,
     ...overrides
   };
@@ -187,6 +191,18 @@ async function installSettings(page, overrides) {
         if (server.configRefusal) return json(route, server.configRefusal, server.configRefusal.status);
         server.config = saveConfig(server.config, body().changes);
         return json(route, server.config);
+      }
+      case 'GET read-only-keys':
+        if (server.keysBroken) return refuse(500, 'keys_unusable', 'auth/read-only-keys.json is not owned by root');
+        return json(route, { keys: server.keys, max: 64 });
+      case 'POST read-only-keys': {
+        const name = body().name;
+        if (server.keysDelay) await new Promise((resolve) => setTimeout(resolve, server.keysDelay));
+        if (server.keys.some((item) => item.name.toLowerCase() === name.toLowerCase())) return refuse(409, 'key_name_taken');
+        const made = { id: 'a0b1c2d3e4f' + server.keys.length, name, created_at: '2026-12-23T08:00:00Z' };
+        server.keys = server.keys.concat(made);
+        if (server.keysLost) return route.abort('connectionreset');
+        return json(route, { ...made, key: 'veer_ro_' + 'Zx9'.repeat(10) + 'Qk' });
       }
       case 'POST restart':
         server.config = { ...server.config, restart: { ...server.config.restart, requested: true } };
@@ -222,6 +238,11 @@ async function installSettings(page, overrides) {
         if (key.endsWith('/open')) {
           server.backup = { ...server.backup, candidate: candidate({ file_name: decodeURIComponent(path.split('/')[2]), hostname: 'pve-node-03', warnings: [] }) };
           return json(route, server.backup);
+        }
+        if (method === 'DELETE' && path.startsWith('read-only-keys/')) {
+          if (!server.keys.some((item) => item.id === path.split('/')[1])) return refuse(404, 'key_not_found');
+          server.keys = server.keys.filter((item) => item.id !== path.split('/')[1]);
+          return json(route, { keys: server.keys, max: 64 });
         }
         if (method === 'DELETE' && path.startsWith('backup/saved/')) {
           server.backup = { ...server.backup, saved: server.backup.saved.filter((item) => item.name !== decodeURIComponent(path.split('/')[2])) };
@@ -345,20 +366,21 @@ test('cards and folded settings leave no empty columns', async ({ page }, testIn
   const phone = page.viewportSize().width < 860;
   const panel = await place(page, '#settingsPanel-general');
   const card = (id) => place(page, '.settings-card[aria-labelledby="settingsGroup-' + id + '"]');
-  const [address, signIn, tags, browser] = [await card('panel'), await card('signIn'), await card('tags'), await card('browser')];
+  const [address, signIn, tags, browser, keys] = [await card('panel'), await card('signIn'), await card('tags'), await card('browser'), await card('keys')];
   // The name is on top of the settings, which take the width of the card.
   const head = await place(page, '#settingsPanel-general .settings-card-head');
   const row = await place(page, '#settingsPanel-general .settings-option');
   expect(row.top).toBeGreaterThanOrEqual(head.bottom);
   expect(address.width - row.width).toBeLessThan(50);
   if (phone) {
-    for (const item of [address, signIn, tags, browser]) expect(item.width).toBe(panel.width);
+    for (const item of [address, signIn, tags, browser, keys]) expect(item.width).toBe(panel.width);
     expect(signIn.top).toBeGreaterThan(address.bottom);
   } else {
     // Panel address beside Sign-in, Host tags beside This browser.
     expect([signIn.top, signIn.bottom, signIn.right]).toEqual([address.top, address.bottom, panel.right]);
     expect([browser.top, browser.bottom, browser.left]).toEqual([tags.top, tags.bottom, signIn.left]);
     expect(signIn.left - address.right).toBeLessThan(24);
+    expect([keys.left, keys.right]).toEqual([address.left, panel.right]);
   }
 
   // Folded settings: the name and its number in one line, three to a row on
@@ -712,6 +734,98 @@ test('an uploaded certificate is checked before it is used', async ({ page }, te
   await page.locator('#confirmSubmitBtn').click();
   await expect(body).toContainText('Veer 生成的自签名证书');
   expect(JSON.parse(asked(server, 'POST certificate/self-signed')[0].body)).toEqual({ renew: false });
+});
+
+test('read-only keys are made, shown once and revoked one by one', async ({ page, context }, testInfo) => {
+  const server = await openSettings(page, testInfo);
+  const card = page.locator('.settings-card[aria-labelledby="settingsGroup-keys"]');
+  const names = card.locator('.settings-keys strong');
+  await expect(names).toHaveText(['Prometheus', 'NOC display']);
+  const modal = page.locator('#settingsKeyModal');
+  const submit = modal.locator('button[type="submit"]');
+
+  // A name is asked for; a refusal stays in the dialog with what was typed.
+  await page.locator('#settingsNewKey').click();
+  await expect(page.locator('#settingsKeyName')).toBeFocused();
+  await submit.click();
+  await expect(modal.locator('.settings-dialog-error')).toHaveText('请填写名称。');
+  await page.locator('#settingsKeyName').fill('prometheus');
+  await expect(modal.locator('.settings-dialog-error')).toBeHidden();
+  await submit.click();
+  await expect(modal.locator('.settings-dialog-error')).toHaveText('已经有同名的只读 Key。');
+  await expect(page.locator('#settingsKeyName')).toBeFocused();
+  await shots(page, testInfo, 'key-name', modal.locator('form'));
+  await page.locator('#settingsKeyName').fill('  Home Assistant ');
+  await submit.dblclick();
+
+  // The key is there this once: neither the second click of a double click,
+  // Escape nor a click beside the dialog takes it away before it is saved, and
+  // an Enter too many copies it.
+  const key = 'veer_ro_' + 'Zx9'.repeat(10) + 'Qk';
+  await expect(modal.locator('code')).toHaveText(key);
+  await expect(modal.locator('h2')).toHaveText('“Home Assistant”的只读 Key');
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+  await expect(modal.locator('.settings-copy')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(modal.locator('.settings-copy')).toHaveClass(/is-done/);
+  expect(JSON.parse(asked(server, 'POST read-only-keys').pop().body)).toEqual({ name: 'Home Assistant' });
+  await expectReadableThemes(page, modal.locator('form'));
+  await shots(page, testInfo, 'key-made', modal.locator('form'));
+  await page.keyboard.press('Escape');
+  await page.mouse.click(5, 5);
+  await expect(modal).toBeVisible();
+  await modal.getByRole('button', { name: '已保存' }).click();
+  await expect(modal).toHaveCount(0);
+  await expect(page.locator('#settingsNewKey')).toBeFocused();
+  await expect(names).toHaveText(['Prometheus', 'NOC display', 'Home Assistant']);
+  expect(await page.evaluate((key) => document.documentElement.outerHTML.includes(key) || JSON.stringify(window.VeerApp.state.settings).includes(key), key)).toBe(false);
+  await shots(page, testInfo, 'keys', card);
+
+  // Revoking asks first and ends that one alone.
+  const confirm = page.locator('#confirmModal');
+  await page.locator('#settingsRevokeKey-3f9a1c02be77').click();
+  await expect(confirm).toContainText('吊销“Prometheus”？');
+  await page.locator('#confirmCancelBtn').click();
+  await expect(names).toHaveCount(3);
+  expect(asked(server, 'DELETE read-only-keys/3f9a1c02be77')).toEqual([]);
+  await page.locator('#settingsRevokeKey-3f9a1c02be77').click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(names).toHaveText(['NOC display', 'Home Assistant']);
+  // One that someone else revoked meanwhile goes from the list too.
+  server.keys = server.keys.filter((item) => item.name !== 'NOC display');
+  await page.locator('#settingsRevokeKey-c41d20aa9e13').click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(names).toHaveText(['Home Assistant']);
+
+  // While the host makes a key nothing closes the dialog. When its answer is
+  // lost the key may exist: the dialog says so, and the list behind has it.
+  await page.locator('#settingsNewKey').click();
+  await page.locator('#settingsKeyName').fill('Wall panel');
+  Object.assign(server, { keysDelay: 400, keysLost: true });
+  await submit.click();
+  await expect(modal.getByRole('button', { name: '取消' })).toBeDisabled();
+  await expect(modal.locator('.settings-dialog-error')).toContainText('没有收到主机的答复');
+  await expect(names).toHaveText(['Home Assistant', 'Wall panel']);
+  await modal.getByRole('button', { name: '取消' }).click();
+  await expect(modal).toHaveCount(0);
+  Object.assign(server, { keysDelay: 0, keysLost: false });
+
+  // A file the host cannot use turns every key off: none is listed.
+  server.keysBroken = true;
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(card).toContainText('读不出保存的只读 Key，现在一个都不能使用');
+  await expect(names).toHaveCount(0);
+  server.keysBroken = false;
+  // The panel's own refresh may be quicker, and take the button away.
+  await page.evaluate(() => document.getElementById('settingsRetry-read-only-keys')?.click());
+  await expect(names).toHaveText(['Home Assistant', 'Wall panel']);
+
+  // Read-only mode shows them and changes none.
+  server.readOnly = true;
+  await page.evaluate(() => window.VeerApp.loadSettings());
+  await expect(page.locator('#settingsNewKey')).toBeDisabled();
+  await expect(page.locator('#settingsRevokeKey-a0b1c2d3e4f2')).toBeDisabled();
+  await expectNoPageOverflow(page);
 });
 
 test('read-only mode leaves looking and exporting', async ({ page }, testInfo) => {

@@ -63,7 +63,7 @@ cargo zigbuild --profile embedded --target x86_64-unknown-linux-musl -p veer \
 不带 `net-api` 的构建（`build-edition.sh --no-net-api`）只在所在目录的本机 socket `api.sock` 上提供管理 API，对端是本机的 root；`veer` 命令在所有构建里都走它。网络上没有任何途径管理这台设备，HTTPS、面板证书、登录和会话的代码也不在二进制里。
 
 - 启动日志会写明这一点，以及 `web_bind`、`web_port`、`web_tls` 不起作用。配置里留着这些项也仍然有效；配置仍然需要 API Key，这样同一份配置在各种构建里都能用，只是没有地方检查它。
-- 在 socket 上，`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 以及 `/api/settings/certificate` 和它下面的路径返回 `501`；`veer tls` 报错退出。其他接口与完整版相同。
+- 在 socket 上，`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 以及 `/api/settings/certificate`、`/api/settings/read-only-keys` 和它们下面的路径返回 `501`；`veer tls` 和 `veer token create`、`list`、`revoke` 报错退出。其他接口与完整版相同。
 - 插件的 `net.http` 不受影响：访问其他主机（包括 HTTPS）与这个开关无关。
 
 ## 没有站点

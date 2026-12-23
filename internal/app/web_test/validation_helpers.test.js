@@ -3026,7 +3026,9 @@ test('every list and state the panel reads has a loader that retries it', () => 
   fs.readdirSync(dir).filter((name) => name.endsWith('.js')).forEach((name) => {
     for (const match of read(name).matchAll(/apiCall\('GET', '([^'?]+)[^']*'/g)) if (!match[1].endsWith('/')) paths.add(match[1]);
   });
-  for (const match of read('settings.js').matchAll(/\bload\('([a-z]+)'\)/g)) paths.add('/api/settings/' + match[1]);
+  const parts = read('settings.js').match(/const PARTS = \[([^\]]+)\]/)[1];
+  for (const match of parts.matchAll(/'([a-z-]+)'/g)) paths.add('/api/settings/' + match[1]);
+  assert.ok(paths.has('/api/settings/system') && paths.has('/api/settings/read-only-keys'), parts);
   assert.ok(paths.size > 20, [...paths].join(' '));
   assert.deepEqual([...paths].filter((item) => !app.requestFailureLoaders[item]), []);
 });

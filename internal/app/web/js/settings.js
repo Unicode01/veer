@@ -2,7 +2,7 @@
   'use strict';
 
   // The Settings page, one sub-tab at a time: config.json (General & access,
-  // Dataplane & kernel, Plugins), the panel's certificate, full
+  // Dataplane & kernel, Plugins), the read-only API keys, the panel's certificate, full
   // backups and restores, and the version with its maintenance commands.
   // Diagnostics only looks; what changes the installation itself is here.
   // Settings are drafted on the page and saved together; those that need a
@@ -24,6 +24,7 @@
     certificate: null,
     backup: null,
     config: null,
+    'read-only-keys': null,
     draft: {},
     fieldErrors: {},
     customBind: false,
@@ -83,6 +84,9 @@
     }
   }
 
+  // What the page reads, each part from /api/settings/<part>.
+  const PARTS = ['system', 'certificate', 'backup', 'config', 'read-only-keys'];
+
   async function load(part) {
     const before = JSON.stringify([st[part], st.errors[part]]);
     try {
@@ -91,6 +95,8 @@
     } catch (error) {
       if (error.message === 'unauthorized') return;
       st.errors[part] = failure(error);
+      // None of the keys works then: no list that says they do.
+      if (part === 'read-only-keys' && error.payload && error.payload.code === 'keys_unusable') st[part] = null;
     }
     // While a restore waits this is read every 5 s: no news, no new buttons.
     if (JSON.stringify([st[part], st.errors[part]]) !== before) render();
@@ -99,10 +105,10 @@
   // The page changes only when someone does something here, so the 5 s
   // refresh reads it again only after a failure or while a restore waits.
   app.loadSettings = function loadSettings() {
-    const settled = st.system && st.certificate && st.backup && st.config && !Object.keys(st.errors).length;
+    const settled = PARTS.every((part) => st[part]) && !Object.keys(st.errors).length;
     if (app.state.pollRequestContext && (st.busy || (settled && !st.backup.pending))) return Promise.resolve();
     render();
-    return Promise.all(['system', 'certificate', 'backup', 'config'].map(load)).then(() => app.markDataFresh());
+    return Promise.all(PARTS.map(load)).then(() => app.markDataFresh());
   };
 
   // ---- small parts ----
@@ -838,6 +844,78 @@
     ]));
   }
 
+  // ---- read-only API keys ----
+
+  // A name, then the key itself, this one time: the dialog stays until it is
+  // said to be kept. That button waits a moment, since it takes the place of
+  // "Create": the second click of a double click would close the dialog.
+  const KEEP_MS = 800;
+  function newReadOnlyKey() {
+    const name = h('input', { attrs: { type: 'text', id: 'settingsKeyName', maxlength: '64', autocomplete: 'off', spellcheck: 'false', placeholder: 'Prometheus', 'aria-describedby': 'settingsKeyNameHint' } });
+    const error = errorLine();
+    let submit;
+    let cancel;
+    name.addEventListener('input', () => setError(error, ''));
+    return openDialog({
+      id: 'settingsKeyModal',
+      title: t('keys.newTitle'),
+      body: [h('div', 'settings-field', [h('label', { attrs: { for: 'settingsKeyName' } }, t('keys.name')), name, h('p', { attrs: { id: 'settingsKeyNameHint' } }, t('keys.nameHint')), error])],
+      open(self) {
+        submit = dialogButton(t('keys.create'), null, { submit: true });
+        cancel = dialogButton(app.t('common.cancel'), () => self.close(), { cancel: true });
+        self.setActions([cancel, submit]);
+      },
+      async submit(self) {
+        if (self.locked) return;
+        if (!name.value.trim()) { setError(error, t('keys.nameRequired')); name.focus(); return; }
+        self.locked = true;
+        submit.disabled = cancel.disabled = true;
+        try {
+          const made = await call('POST', 'read-only-keys', { name: name.value.trim() });
+          const done = dialogButton(t('keys.done'), () => self.close());
+          done.disabled = true;
+          window.setTimeout(() => { done.disabled = false; }, KEEP_MS);
+          self.title.textContent = t('keys.madeTitle', { name: made.name });
+          self.body.replaceChildren(h('p', {}, t('keys.madeMessage')), codeLine(made.key, t('copy.key')));
+          self.setActions([done]);
+          self.body.querySelector('.settings-copy').focus();
+          load('read-only-keys');
+        } catch (err) {
+          self.locked = false;
+          submit.disabled = cancel.disabled = false;
+          if (err.message === 'unauthorized') { self.close(); return; }
+          // Without an answer the key may exist all the same; and a name that
+          // is taken is one the list behind should show.
+          setError(error, err.payload ? failure(err) : t('keys.noAnswer'));
+          name.focus();
+          load('read-only-keys');
+        }
+      }
+    });
+  }
+
+  async function revokeReadOnlyKey(key) {
+    const confirmed = await app.confirmAction({ title: t('keys.revokeTitle', { name: key.name }), message: t('keys.revokeMessage'), confirmText: t('keys.revoke'), danger: true });
+    if (!confirmed) return;
+    const left = await run('keys', () => call('DELETE', 'read-only-keys/' + encodeURIComponent(key.id)));
+    // Someone else may have revoked it: show what there is.
+    if (!left) { load('read-only-keys'); return; }
+    st['read-only-keys'] = left;
+    render();
+    app.notify('success', t('keys.revoked', { name: key.name }));
+  }
+
+  function renderReadOnlyKeys(status) {
+    const keys = status.keys || [];
+    return [
+      block([line(t('keys.new'), t('keys.newHint'), button('settingsNewKey', t('keys.create'), newReadOnlyKey, { changes: true, disabled: keys.length >= status.max }))]),
+      keys.length ? block([h('ul', 'settings-list settings-keys', keys.map((key) => h('li', {}, [
+        h('div', 'settings-text', [h('strong', {}, key.name), h('p', {}, t('keys.created', { time: when(key.created_at) }))]),
+        h('div', 'settings-row-actions', button('settingsRevokeKey-' + key.id, t('keys.revoke'), () => revokeReadOnlyKey(key), { changes: true, danger: true }))
+      ])))]) : null
+    ];
+  }
+
   // ---- config.json ----
 
   // The settings of config.json each sub-tab draws: a few everyday ones in
@@ -854,6 +932,7 @@
       { id: 'signIn', keys: ['web_auth_realms', 'web_session_idle_minutes', 'web_session_max_hours'] },
       { id: 'tags', keys: ['tags'] },
       { id: 'browser', browser: true },
+      { id: 'keys', wide: true, keysCard: true },
       { id: 'accessMore', fold: 'advanced', grid: true, keys: ['web_root_login', 'web_admin_groups', 'web_trusted_proxies'] }
     ],
     dataplane: [
@@ -1110,6 +1189,7 @@
 
   function groupBlock(group) {
     if (group.browser) return groupCard(group, renderPreferences(), true);
+    if (group.keysCard) return groupCard(group, cardContent('read-only-keys', renderReadOnlyKeys));
     const fields = groupFields(group);
     if (!fields.length) return null;
     let body;
@@ -1132,7 +1212,7 @@
       const waiting = st.errors.config
         ? [line(t('loadFailed'), st.errors.config, button('settingsRetry-config', app.t('common.retry'), () => load('config')))]
         : [h('p', 'settings-hint', app.t('common.loading'))];
-      return [groupCard(GROUPS[section][0], waiting)].concat(GROUPS[section].filter((group) => group.browser).map((group) => groupBlock(group)));
+      return [groupCard(GROUPS[section][0], waiting)].concat(GROUPS[section].filter((group) => group.browser || group.keysCard).map((group) => groupBlock(group)));
     }
     const folds = [];
     const cards = [];

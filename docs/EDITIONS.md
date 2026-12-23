@@ -63,7 +63,7 @@ In the full edition, a userspace process takes over rules the kernel cannot forw
 A build without `net-api` (`build-edition.sh --no-net-api`) serves the management API on the local socket `api.sock` in its directory only, where the peer is root on the host; the `veer` commands use it in every build. Nothing on the network can manage the device, and the code of HTTPS, the panel's certificate, sign-in and sessions is not in the binary.
 
 - The start-up log says so, and that `web_bind`, `web_port` and `web_tls` are not used. A configuration that has them is still valid, and it still needs its API key, so that it works with every build; nothing checks the key.
-- On the socket, `/api/auth/session`, `/api/auth/login`, `/api/auth/logout` and `/api/settings/certificate` with everything under it return `501`; `veer tls` ends with an error. Everything else answers as in the full edition.
+- On the socket, `/api/auth/session`, `/api/auth/login`, `/api/auth/logout`, and `/api/settings/certificate` and `/api/settings/read-only-keys` with everything under them, return `501`; `veer tls` and `veer token create`, `list` and `revoke` end with an error. Everything else answers as in the full edition.
 - Plugins keep `net.http`: requests to other hosts, HTTPS included, do not depend on this switch.
 
 ## Without sites

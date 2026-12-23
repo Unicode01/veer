@@ -434,6 +434,7 @@ pub mod userspace_limits;
 pub mod userspace_listen_scope;
 #[cfg(any(feature = "userspace-forward", feature = "sites"))]
 pub mod userspace_transparent_dial;
+pub mod read_only_keys;
 pub mod web_auth;
 pub mod web_auth_api;
 pub mod worker;

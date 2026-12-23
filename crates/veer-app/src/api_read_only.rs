@@ -126,7 +126,7 @@ pub fn read_read_only_file(path: &str) -> std::result::Result<Option<ReadOnlyRec
 }
 
 #[cfg(target_os = "linux")]
-fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+pub(crate) fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let euid = rustix::process::geteuid().as_raw();
     if meta.uid() != euid {
@@ -139,7 +139,7 @@ fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_read_only_file_owner(_meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+pub(crate) fn check_read_only_file_owner(_meta: &std::fs::Metadata) -> std::result::Result<(), String> {
     Ok(())
 }
 
@@ -361,4 +361,4 @@ pub fn read_only_gate_middleware(mode: Arc<ReadOnlyMode>, next: BoxHandler) -> B
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

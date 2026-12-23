@@ -1,10 +1,12 @@
 //! `veer token hash` and `veer token reset`: keeping the config's API key
-//! as SHA-256 only (crate::management_token).
+//! as SHA-256 only (crate::management_token). `create`, `list` and `revoke`
+//! are about the read-only keys of the running daemon
+//! (crate::api_cli::run_token_key_cli).
 //!
-//! Both commands edit config.json in place: only the key's members change,
+//! The first two edit config.json in place: only the key's members change,
 //! every other byte (order, formatting, keys this binary does not know)
 //! stays, and the result must load (load_config_data) before it replaces
-//! the file. Both also write the key under its present name (`api_key`,
+//! the file. They also write the key under its present name (`api_key`,
 //! `api_key_sha256`) where the config has the former one (`web_token`),
 //! and drop the plugin administrator token configs from before the API key
 //! may still have. Neither talks to a running daemon: the service applies
@@ -17,6 +19,7 @@ use veer_gocompat::flag::FlagSet;
 use veer_gocompat::fmt::quote;
 use veer_gocompat::strings::equal_fold;
 
+use crate::api_cli::{run_token_key_cli, TOKEN_KEY_COMMANDS};
 use crate::cli_main::cli_flag_error;
 use crate::config::{
     load_config_data, API_KEY, API_KEY_SHA256, LEGACY_WEB_TOKEN, LEGACY_WEB_TOKEN_SHA256, RETIRED_PLUGIN_ADMIN_TOKEN, RETIRED_PLUGIN_ADMIN_TOKEN_SHA256,
@@ -43,6 +46,7 @@ pub fn run_token_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     match args[1].as_str() {
         "hash" => (true, run_token_hash_cli(&args[2..], stdout, stderr)),
         "reset" => (true, run_token_reset_cli(&args[2..], stdout, stderr)),
+        sub if TOKEN_KEY_COMMANDS.contains(&sub) => (true, run_token_key_cli(sub, &args[2..], stdout, stderr)),
         "help" | "-h" | "--help" => {
             write_token_cli_usage(stdout);
             (true, Ok(()))
@@ -59,6 +63,9 @@ pub fn write_token_cli_usage(w: &mut dyn Write) {
         b"Usage:
   veer token hash [--install-dir DIR] [--config FILE]
   veer token reset [--install-dir DIR] [--config FILE]
+  veer token create NAME                   make a read-only API key
+  veer token list                          the read-only API keys
+  veer token revoke NAME|ID                end one of them
 
 The API Key signs in to the panel and authorizes every API request,
 plugin administration included. The config keeps it in plaintext as
@@ -72,6 +79,14 @@ reset makes a new random key, keeps only its SHA-256 and prints the key
 once. Clients that use the old key need the new one.
 Restart the service to apply either. Web sessions signed in with the key
 sign in again.
+
+A read-only key is for monitoring and scripts: as a Bearer token it reads
+the status, the statistics and the lists of rules, networks and devices,
+and nothing else. It does not sign in to the panel, and it stays valid when
+the API key changes. create prints the key once; revoke ends that key alone,
+at once. create, list and revoke talk to the running daemon as root through
+api.sock in the install directory (--install-dir DIR or --socket PATH) and
+take --json.
 ",
     );
 }

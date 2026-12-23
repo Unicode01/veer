@@ -25,7 +25,8 @@ Veer 当前不只是规则转发 API，还包含：
 - 默认端口: `8080`
 - API 前缀: `/api`
 - 认证方式: `Authorization: Bearer <api_key>`（脚本与集成）；WebUI 用登录换来的会话 Cookie，见[网页登录与会话](#网页登录与会话)
-- 一个密钥管全部：API Key 也覆盖插件管理和带密钥的备份，没有第二个令牌
+- 一个密钥管全部：API Key 也覆盖插件管理和带密钥的备份，没有第二个这样的令牌
+- 只读 Key: 给监控和脚本用的具名 Key，最多 64 个，可单独吊销；只能读取固定的一组接口，不能更改任何内容，见[只读 Key](#只读-key)
 - 写操作默认使用 `application/json`
 - 探活端点: `/healthz`、`/readyz` 不使用 `/api` 前缀
 - Prometheus 端点: `/metrics` 不使用 `/api` 前缀，但仍需要 Bearer Token
@@ -59,7 +60,7 @@ API Key 来自 `config.json`：
 
 所有 `/api/*` 端点以及 `/metrics`、`/debug/pprof/` 都需要 Bearer Token 或有效的网页会话；`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 例外（见[网页登录与会话](#网页登录与会话)）。`/healthz` 和 `/readyz` 用于本机或负载均衡探活，不需要 Bearer Token。脚本和集成照旧只用 Bearer Token，不需要 Cookie，也不需要 CSRF 头。
 
-认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer 密钥和失败的网页登录（系统账户或 API Key）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
+认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer 密钥和失败的网页登录（系统账户或 API Key）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录。[只读 Key](#只读-key) 单独计数：错误的只读 Key 不占用这里的次数，有效的也不会清除任何记录。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
 
 请求头示例：
 
@@ -79,7 +80,7 @@ X-Veer-CSRF: <登录时下发的 csrf，用会话 Cookie 写入时需要>
 - `200 OK`: 成功
 - `400 Bad Request`: 参数错误或请求体非法
 - `401 Unauthorized`: Token 错误或缺失，或会话已失效（响应头 `X-Veer-Auth-Reason` 说明原因）
-- `403 Forbidden`: 主机策略不允许该操作（例如经网络安装插件）；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
+- `403 Forbidden`: 主机策略不允许该操作（例如经网络安装插件）；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）；只读 Key 请求了不允许它访问的内容（`code` 为 `read_only_key`）
 - `404 Not Found`: 资源不存在
 - `405 Method Not Allowed`: 请求方法不支持
 - `423 Locked`: 只读模式下的写操作（`code` 为 `read_only`），见[只读模式](#只读模式)
@@ -125,6 +126,40 @@ X-Veer-CSRF: <登录时下发的 csrf，用会话 Cookie 写入时需要>
 - `401` 和部分 `405` 仍可能是纯文本响应
 - `Kernel Runtime` 的调试字段会随版本演进增加，外部解析时应按“已知字段尽量读取，未知字段忽略”处理
 
+### 只读 Key
+
+只读 Key 是另一种 Bearer Token，给只需要查看的一方使用：Prometheus、大屏、脚本。每个使用方可以有自己的 Key，吊销其中一个不影响其他 Key，也不影响 API Key。
+
+```bash
+veer token create prometheus      # 只在这一次打印 Key：veer_ro_...
+veer token list
+veer token revoke prometheus      # 按名称或 id
+curl -H "Authorization: Bearer $VEER_READ_ONLY_KEY" http://127.0.0.1:8080/metrics
+```
+
+面板的“设置 → 常规与访问”和 [12.6](#126-只读-key) 的接口也能做同样的事。
+
+它能读取的是一份固定清单；其他接口、其他方法以及同一路径的其他写法都返回 `403`，`"code": "read_only_key"`。以后版本新增的接口在加入清单之前也不能读取：
+
+- `GET /metrics`、`GET /api/auth/session`
+- `GET /api/workers`、`/api/rules`、`/api/rules/stats`、`/api/ranges`、`/api/ranges/stats`、`/api/sites`、`/api/sites/stats`、`/api/egress-nats`、`/api/egress-nats/stats`、`/api/stats/current-conns`
+- `GET /api/managed-networks`、`/api/managed-networks/runtime-status`、`/api/managed-network-reservations`、`/api/ipv6-assignments`、`/api/devices`
+- `GET /api/interfaces`、`/api/host-network`、`/api/egress-targets`、`/api/tags`、`/api/kernel/runtime`、`/api/kernel/memory`、`/api/dataplane/accounting`、`/api/dataplane/latency`
+- `GET /api/settings/system`、`/api/settings/certificate`
+
+不在清单里的包括：备份及其文件、`config.json`、插件的页面、记录、日志、文件和程序包、性能剖析，以及只读 Key 列表本身。`/api/workers` 中插件的错误文字（`last_error`）对这类 Key 留空，因为插件可能在里面写入任何内容。
+
+能读到的内容仍然描述了整个网络：接口、地址、终端的 MAC 地址和名称、规则、主机名、Veer 和内核的版本、已安装的插件及其版本和指标、安装目录和证书路径。只把 Key 交给可以知道这些的人。
+
+- **保存方式：** 只保存 Key 的 SHA-256，以及名称、id（该哈希的前 12 位十六进制）和时间，位于安装目录的 `auth/read-only-keys.json`（归 root 所有，`0600`）。最多 64 个 Key；名称为 1 到 64 个字符，不区分大小写时不能重复。
+- **立即生效：** 新建的 Key 和吊销都在 1 秒内生效，不用重启；保持打开的连接也在每次请求时检查。
+- **与 API Key 无关：** `veer token reset` 不影响只读 Key。备份（无论是否带密钥）都不包含它们，恢复既不会带回也不会删除任何一个：迁移到新主机后请重新创建。
+- **不能用来登录：** `POST /api/auth/login` 对它返回 `403`，它也不会变成会话。
+- **失败次数** 单独限制，每个客户端每分钟 10 次：不存在或已吊销的 Key 返回 `401` 和 `X-Veer-Auth-Reason: read_only_key_invalid`，之后返回 `429`。它们不与错误的 API Key 计在一起，这样仍在使用已吊销 Key 的监控系统不会把自己的地址锁在面板外。日志（`auth: unknown or revoked read-only key client=...`）也因此不匹配下面的 fail2ban 示例。
+- **只读模式开启时，** 不能经网络创建或吊销 Key（`423`），主机上的 `veer token` 仍然可以。`X-Veer-Read-Only` 说明的是主机的模式，对这类 Key 和其他请求一样。
+- **文件不可用时**（所有者或权限不对、是链接、内容无法识别），所有只读 Key 都停用，写入日志，并且文件不会被覆盖。请修复它，或删除后重新开始。
+- 更早的版本不认识这类 Key：返回 `401`，并计为错误的 API Key。
+
 ## 网页登录与会话
 
 WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Cookie。登录方式由 `config.json` 的 `web_auth_realms` 决定：
@@ -143,7 +178,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 - 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 和插件页面的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
 - 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，API Key 会话在密钥轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
 
-会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。
+会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。只读 Key 不存在或已吊销时，原因为 `read_only_key_invalid`。
 
 ### CSRF
 
@@ -170,7 +205,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 
 - 未登录时 `authenticated` 为 `false`，没有 `identity`、`csrf_token`、`session`；带着失效 Cookie 访问时 `refused` 给出上面的原因。
 - `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
-- 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。
+- 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。用[只读 Key](#只读-key) 调用时 `identity.realm` 为 `read_only_key`，`read_only` 始终为 `true`。
 - 已登录且处于[只读模式](#只读模式)时多一项 `"read_only": true`；未登录时不返回。
 - 已登录且这个 veer 是[裁剪过的](EDITIONS.zh-CN.md)时，`missing_parts` 列出缺少的 `userspace-forward`、`sites`、`managed-networks`、`ipv6-assignments`（后两项在没有托管网络时一起出现），面板据此隐藏对应的页面；什么都不缺时没有这一项。
 
@@ -193,6 +228,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 | `400` | `bad_request` | 请求体不合法或 `realm` 未知 |
 | `401` | `invalid_credentials` | 用户名、密码或令牌不对。账户不存在、不是管理员、被锁定、已过期都返回同样的结果，原因只写进日志 |
 | `403` | `realm_disabled` | 该登录方式没有在 `web_auth_realms` 启用 |
+| `403` | `read_only_key` | [只读 Key](#只读-key) 不能登录面板，不计入失败次数 |
 | `403` | `insecure_channel` | 系统账户登录需要 TLS、本机回环或可信代理的 HTTPS |
 | `403` | `cross_origin` | `Origin` 与面板不一致 |
 | `415` | `bad_request` | 不是 JSON 请求体 |
@@ -308,6 +344,9 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/settings/backup/saved/{name}/download`
 - `POST /api/settings/backup/saved/{name}/open`
 - `DELETE /api/settings/backup/saved/{name}`
+- `GET /api/settings/read-only-keys`
+- `POST /api/settings/read-only-keys`
+- `DELETE /api/settings/read-only-keys/{id}`
 
 ### 基础发现
 
@@ -1157,7 +1196,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 用途与约束：
 
 - 以 Prometheus text exposition format 输出插件运行时指标
-- 只支持 `GET`，并需要 `Authorization: Bearer <api_key>`
+- 只支持 `GET`，并需要 Bearer Token；监控系统用[只读 Key](#只读-key) 就够了
 - 响应 `Content-Type` 为 `text/plain; version=0.0.4; charset=utf-8`
 - 当前只包含 `veer_plugin_*` 插件指标，不是核心规则、范围、Egress NAT 或完整转发链路的指标接口
 
@@ -2272,7 +2311,7 @@ daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多
 
 ## 12. 设置
 
-WebUI“设置”页使用的接口。拒绝时返回 `error` 文本，原因明确时还有 `code`。所有路由都接受 API Key 或会话；带密钥的备份也不需要别的凭据。
+WebUI“设置”页使用的接口。拒绝时返回 `error` 文本，原因明确时还有 `code`。所有路由都接受 API Key 或会话；带密钥的备份也不需要别的凭据。[只读 Key](#只读-key) 在这里只能读取 12.1 和证书状态。
 
 ### 12.1 版本与主机
 
@@ -2367,6 +2406,24 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 | `409` | `lockout` | 改后会挡住这个请求自己的进入方式：它的登录方式、新的管理员组或 root 设置下的系统账号、它经过的代理、系统账号从其他主机登录所需的 HTTPS，或者请求来自其他主机而面板将只在本机监听。本地套接字（`veer api`）从不被拒绝 |
 
 `POST /api/settings/restart` 重启 Veer，使等待中的设置生效：能热重启时热重启（`kind: hot`，转发不中断），否则重启服务（`cold`）。需要服务管理器（没有时返回 `409` `no_service_manager`）。之后轮询 `GET /readyz`。等待中的恢复也由这次重启完成。
+
+### 12.6 只读 Key
+
+这类 Key 能做什么见[只读 Key](#只读-key)。管理它们需要 API Key、会话或本机 socket。
+
+- `GET /api/settings/read-only-keys` 返回 `{"keys": [{"id": "3f9a1c02be77", "name": "prometheus", "created_at": "2026-12-23T08:00:00Z"}], "max": 64}`。
+- `POST /api/settings/read-only-keys`，内容为 `{"name": "prometheus"}`：创建一个 Key，返回 `id`、`name`、`created_at`，以及只在这一次给出的 `key`。
+- `DELETE /api/settings/read-only-keys/{id}` 吊销一个 Key，返回剩下的列表。
+
+| 状态码 | `code` | 含义 |
+| --- | --- | --- |
+| `400` | `key_name_invalid` | 名称为空、超过 64 个字符或含有控制字符 |
+| `409` | `key_name_taken`、`key_limit` | 已有同名的 Key，或已经有 64 个 Key |
+| `404` | `key_not_found` | 没有这个 id 的 Key，可能已被其他人吊销 |
+| `423` | `read_only` | 只读模式已开启 |
+| `500` | `keys_unusable` | `auth/read-only-keys.json` 无法使用，所有只读 Key 都不能用；错误信息说明原因 |
+| `500` | `failed` | 改动没能写入，Key 与之前一样；错误信息说明原因 |
+| `501` | `no_network_api` | 这个版本类型只在本机 socket 上提供 API，用不到这类 Key |
 
 ## 对接建议
 

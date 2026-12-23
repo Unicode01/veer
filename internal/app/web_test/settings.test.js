@@ -62,6 +62,7 @@ test('every config.json setting has a name in both languages', () => {
   for (const name of limits) assert.ok(spec.includes(`['${name}',`), `${name} in settings.spec.js`);
   translated('cfg.choice.default_engine', ['auto', 'kernel', 'userspace']);
   translated('cfg.realm', ['system', 'token']);
-  translated('error', ['changed', 'lockout', 'invalid_value', 'invalid_config', 'locked', 'unavailable', 'unknown_field', 'no_change', 'no_service_manager']);
+  translated('error', ['changed', 'lockout', 'invalid_value', 'invalid_config', 'locked', 'unavailable', 'unknown_field', 'no_change', 'no_service_manager',
+    'key_name_invalid', 'key_name_taken', 'key_limit', 'key_not_found', 'keys_unusable']);
   translated('lockout', ['web_auth_realms', 'web_bind', 'web_root_login', 'web_admin_groups', 'web_trusted_proxies', 'web_tls']);
 });

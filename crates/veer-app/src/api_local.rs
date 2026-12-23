@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::api_read_only::{ApiCallSource, ReadOnlyMode, READ_ONLY_HEADER};
 use crate::gohttp::server::{ServerParams, UnixPeer};
 use crate::gohttp::{BoxHandler, Request, ResponseWriter};
-use crate::web_auth::{WebAuthRequestState, WebIdentity};
+use crate::web_auth::{WebAccess, WebAuthRequestState, WebIdentity};
 
 /// The socket's file name in the install directory.
 pub const LOCAL_API_SOCKET_NAME: &str = "api.sock";
@@ -90,7 +90,7 @@ pub fn local_api_middleware(read_only: Option<Arc<ReadOnlyMode>>, next: BoxHandl
             w.header().set(READ_ONLY_HEADER, if mode.active() { "1" } else { "0" });
         }
         let state = WebAuthRequestState {
-            identity: Some(WebIdentity { realm: LOCAL_API_REALM.into(), user: user.clone(), via: "socket".into(), ticket: None }),
+            identity: Some(WebIdentity { realm: LOCAL_API_REALM.into(), user: user.clone(), via: "socket".into(), ticket: None, access: WebAccess::Full }),
             refused: String::new(),
         };
         r.ctx = r

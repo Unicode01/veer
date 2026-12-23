@@ -368,6 +368,7 @@
       return app.t('auth.error.rateLimited', { seconds });
     }
     if (code === 'invalid_credentials') return app.t(realm === 'system' ? 'auth.error.invalid' : 'auth.error.invalidToken');
+    if (code === 'read_only_key') return app.t('auth.error.readOnlyKey');
     if (code === 'insecure_channel') return app.t('auth.systemUnavailable.insecure_channel');
     if (code === 'realm_disabled') return app.t('auth.error.realmDisabled');
     if (code === 'unavailable') return app.t('auth.error.unavailable');

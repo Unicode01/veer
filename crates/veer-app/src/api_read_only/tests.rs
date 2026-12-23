@@ -373,7 +373,7 @@ fn every_route_has_been_reviewed_for_read_only_mode() {
     }
 }
 
-const REVIEWED_ROUTES: &[&str] = &[
+pub(crate) const REVIEWED_ROUTES: &[&str] = &[
     "/api/auth/session",
     "/api/auth/login",
     "/api/auth/logout",

@@ -155,6 +155,7 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
             accounts: files,
             now: Some(Arc::new(move || clock.lock().clone())),
             logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+            read_only_keys: None,
         },
     ));
     let handler = build_api_handler_with_auth(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)), Arc::clone(&auth));
@@ -1006,6 +1007,7 @@ fn riir_api_auth_interop() {
             accounts: files,
             now: Some(Arc::new(move || clock.lock().clone())),
             logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+            read_only_keys: None,
         },
     ));
     let handler = build_api_handler_with_auth(cfg, Some(db.clone()), Some(Arc::new(ProcessManager::bare())), auth);

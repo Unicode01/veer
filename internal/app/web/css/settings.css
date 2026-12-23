@@ -92,6 +92,8 @@
 .settings-plugins li:last-child { padding-bottom: 0; }
 .settings-list { margin-bottom: -8px; }
 .settings-list li:first-child { border-top: 0; }
+.settings-keys { margin-top: -8px; }
+.settings-keys .settings-text strong { overflow-wrap: anywhere; }
 .settings-plugins li > .mono { flex: none; color: var(--ink-2); font-size: var(--fs-sm); }
 .settings-candidate-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
 .settings-row-actions { display: flex; flex: none; flex-wrap: wrap; gap: 8px; }
