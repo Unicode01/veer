@@ -2907,6 +2907,46 @@ test('diagnostics shows kernel memory and the eBPF CPU line on the kernel assign
   await page.screenshot({ path: testInfo.outputPath('kernel-memory-panel-old-kernel.png') });
 });
 
+test('diagnostics frames how full each map is by level, and a click leaves no ring around the last reconcile', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const engine = {
+    name: 'tc', available: true, loaded: true, attachments_healthy: true, attachments: 8, active_entries: 2300, traffic_stats: true, last_reconcile_mode: 'steady', last_reconcile_ms: 12,
+    rules_map_entries: 2300, rules_map_capacity: 16384, flows_map_entries: 150000, flows_map_capacity: 262144, nat_map_entries: 245000, nat_map_capacity: 262144
+  };
+  const runtime = { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: true, kernel_tc_flow_cache: true, engines: [engine] };
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: { kernel_release: '6.12.0', accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0, maps: [], cpu: { bpf_stats_enabled: false } } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const badges = page.locator('#kernelRuntimeTable .kernel-runtime-map-badge');
+  await expect(badges).toHaveCount(3);
+  await expect(badges.nth(2)).toContainText('93.5%');
+  const look = await badges.evaluateAll((items) => items.map((item) => {
+    const style = getComputedStyle(item);
+    return { back: style.backgroundColor, text: getComputedStyle(item.querySelector('.kernel-runtime-map-badge-value')).color, inset: parseFloat(style.paddingLeft), left: item.getBoundingClientRect().left, right: item.getBoundingClientRect().right };
+  }));
+  expect(new Set(look.map((item) => item.back)).size, 'a colour for every level').toBe(3);
+  expect(new Set(look.map((item) => item.text)).size).toBe(3);
+  for (const item of look) {
+    expect(item.back).not.toBe('rgba(0, 0, 0, 0)');
+    expect(item.inset).toBeGreaterThanOrEqual(6);
+  }
+
+  const reconcile = page.locator('#kernelRuntimeTable .kernel-runtime-reconcile-badge');
+  const ring = () => reconcile.evaluate((el) => (getComputedStyle(el).outlineStyle === 'none' ? 0 : parseFloat(getComputedStyle(el).outlineWidth)));
+  await reconcile.click();
+  await expect(reconcile).toBeFocused();
+  expect(await ring()).toBe(0);
+  // The keyboard still shows where it is.
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  await expect(reconcile).toBeFocused();
+  expect(await ring()).toBeGreaterThan(0);
+  expect(await reconcile.evaluate((el) => parseFloat(getComputedStyle(el).borderRadius))).toBeLessThan(8);
+  await page.keyboard.press('Escape');
+  await expectNoPageOverflow(page);
+});
+
 test('diagnostics keeps the detail buttons at the bottom right of their cards', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const runtime = {
@@ -5390,6 +5430,15 @@ test('the traffic statistics say that they are loading or could not be read, and
     await page.locator('#' + cards[name][0]).getByRole('button', { name: zh ? '重试' : 'Retry' }).click();
     await expect(title(name), name).toHaveText(empty[name]);
     await expect(page.locator('#' + cards[name][0] + ' .empty-retry'), name).toBeHidden();
+  }
+  // Every empty card has the room of an empty list, the text below its heading.
+  for (const name of Object.keys(cards)) {
+    const room = await page.locator('#' + cards[name][0]).evaluate((el) => {
+      const card = el.closest('.rule-list');
+      return { card: card.getBoundingClientRect().height, below: el.querySelector('.empty-title').getBoundingClientRect().top - card.querySelector('h2').getBoundingClientRect().bottom };
+    });
+    expect(room.card, name).toBeGreaterThan(140);
+    expect(room.below, name).toBeGreaterThan(20);
   }
   await page.screenshot({ path: testInfo.outputPath('stats-empty.png'), fullPage: true });
 

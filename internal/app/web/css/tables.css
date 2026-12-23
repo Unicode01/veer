@@ -1331,9 +1331,8 @@ tr.row-pending td {
     transition: none;
 }
 
-.kernel-runtime-map-badge:hover,
-.kernel-runtime-map-badge:focus {
-    border-color: var(--primary);
+.kernel-runtime-map-badge:is(:hover, :focus-visible, [aria-expanded='true']) {
+    border-color: currentColor;
 }
 
 .kernel-runtime-map-badge.is-empty {
@@ -1447,11 +1446,6 @@ tr.row-pending td {
 
 .kernel-runtime-reconcile-badge {
     cursor: pointer;
-}
-
-.kernel-runtime-reconcile-badge:focus {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
 }
 
 .stat-muted,

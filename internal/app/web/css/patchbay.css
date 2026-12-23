@@ -457,16 +457,13 @@
     .patchbay #devicesTable :is(th, td) { padding-inline: 4px; }
 }
 
-/* A state is a dot and a word, as in the summary above; what opens a panel is underlined. */
+/* A state is a dot and a word, as in the summary above; what opens a panel is underlined. How full a
+   map is stays a pill in the colour of its level: names and figures in a row need the frame. */
 .kernel-runtime-table :is(.stat-pill, .badge), #workersTable .badge { display: inline-flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; padding: 0; border: 0; background: transparent; font-size: var(--fs-sm); font-weight: 500; line-height: 20px; vertical-align: top; }
 .kernel-runtime-table :is(.stat-pill, .badge)::before, #workersTable .badge::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: var(--r-pill); background: currentColor; }
 .kernel-runtime-table td:first-child .badge { color: var(--ink); font-weight: 600; }
 .kernel-runtime-table td:first-child .badge::before, .kernel-runtime-table .kernel-runtime-reconcile-badge::before { content: none; }
-.kernel-runtime-table .kernel-runtime-reconcile-badge { text-decoration: underline dotted; text-decoration-color: var(--off); text-underline-offset: 4px; }
-.kernel-runtime-map-list { flex-wrap: wrap; gap: 0 14px; }
-.patchbay .kernel-runtime-map-badge { min-height: 20px; padding: 0; border: 0; border-radius: var(--r-sm); background: transparent; cursor: help; }
-.patchbay .kernel-runtime-map-badge .kernel-runtime-map-badge-label { color: var(--ink-2); }
-.patchbay .kernel-runtime-map-badge:is(:hover, :focus-visible) .kernel-runtime-map-badge-label { color: var(--ink); text-decoration: underline dotted; text-underline-offset: 4px; }
+.kernel-runtime-table .kernel-runtime-reconcile-badge { border-radius: var(--r-sm); text-decoration: underline dotted; text-decoration-color: var(--off); text-underline-offset: 4px; }
 #kernelRuntimeTable :is(th, td):is(:nth-child(5), :nth-child(6)) { text-align: right; }
 #kernelRuntimeTable td:is(:nth-child(5), :nth-child(6)) { font: 400 var(--fs-sm)/20px var(--font-ui); font-variant-numeric: tabular-nums; }
 
@@ -508,12 +505,6 @@
 #tab-diagnostics > .rule-list > .table-toolbar .table-toolbar-main { flex-direction: row-reverse; }
 #tab-diagnostics > .rule-list > .table-toolbar .table-search { width: 280px; }
 #tab-diagnostics > .rule-list > .table-toolbar ~ * { flex: 1 0 100%; min-width: 0; }
-/* No figures yet: one line says so. */
-#tab-diagnostics > .rule-list:has(> .table-scroll > .stats-table):has(> .empty-hint[style*='block']) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 24px; padding-bottom: 16px; }
-#tab-diagnostics > .rule-list:has(> .table-scroll > .stats-table):has(> .empty-hint[style*='block']) > h2 { padding: 0; }
-#tab-diagnostics > .rule-list > .stats-empty { margin: 0; padding: 0; color: var(--ink-2); font-size: var(--fs-md); }
-#tab-diagnostics > .rule-list > .stats-empty[style*='block'] { display: flex !important; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-#tab-diagnostics > .rule-list > .stats-empty > .empty-retry { margin: 0; }
 
 /* On a phone every row of a data table is a card: what it is and its state first, then the figures,
    each under its column's name. */
