@@ -210,8 +210,6 @@ fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
     let m = k.clone();
     fake.adapter("net.link.delete", move |args| m.lock().unwrap().delete(args[0].as_str().unwrap_or("")).map(|_| Value::Null));
     let m = k.clone();
-    fake.adapter("net.link.owned", move |_| Ok(m.lock().unwrap().links.keys().map(|name| json!({"name": name, "namespace": "host"})).collect()));
-    let m = k.clone();
     fake.adapter("net.addr.replace", move |args| {
         let mut k = m.lock().unwrap();
         let cidr = args[0]["cidr"].as_str().unwrap_or("").to_string();
@@ -632,11 +630,14 @@ fn an_unfinished_teardown_keeps_naming_its_driver_so_the_driver_can_retry_it() {
     driven["profile_key"] = json!("default");
     let mut f = Fixture::new(driven.clone());
     f.k.lock().unwrap().fail_delete = true;
+    // Another plugin holds it in the host's books: WAN Core owns nothing then.
+    f.h.fake.adapter("net.link.owned", |_| Ok(json!([])));
     let mut down = driven.clone();
     down["state"] = json!("down");
     down["usable"] = json!(false);
     f.h.action("teardown", json!({"key": "default", "session": down})).unwrap();
     assert_eq!(f.status()["phase"], "delete_failed");
+    assert_eq!(f.status()["managed_link"], true, "the link is there, a retry has to look for it");
     assert_eq!(f.status()["driver_plugin"], "vpn_core");
     assert_eq!(f.status()["driver"], "wireguard");
     assert_eq!(f.status()["profile_key"], "default");
@@ -765,6 +766,13 @@ fn a_teardown_can_be_repeated_until_it_is_done() {
     f.h.action("teardown", json!({"key": "default"})).unwrap();
     let status = f.status();
     assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
+
+    // Not being able to look is not the same as a link that is gone.
+    let mut f = Fixture::new(session());
+    f.k.lock().unwrap().fail_delete = true;
+    f.h.fake.adapter("net.link.get", |_| Err("net.link.get: resolve link: too many open files".to_string()));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    assert_eq!((f.status()["phase"].clone(), f.status()["managed_link"].clone()), (json!("delete_failed"), json!(true)), "{}", f.status());
 
     // Somebody else deleted the link before.
     let mut f = Fixture::new(session());

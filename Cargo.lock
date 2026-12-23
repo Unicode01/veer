@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.7.3"
+version = "1.7.4"
 dependencies = [
  "veer-plugin",
 ]
@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-wan-core"
-version = "1.8.7"
+version = "1.8.8"
 dependencies = [
  "veer-plugin",
 ]

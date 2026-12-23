@@ -15,6 +15,13 @@ struct Net {
     undeletable: std::collections::BTreeSet<String>,
     /// Links the plugin created and did not release: it may delete no other.
     owned: std::collections::BTreeSet<String>,
+    /// Links the host's books give to another plugin.
+    disputed: std::collections::BTreeSet<String>,
+}
+
+fn link_get(fake: &FakeHost, net: &Arc<Mutex<Net>>) {
+    let m = net.clone();
+    fake.adapter("net.link.get", move |args| m.lock().unwrap().links.get(args[0].as_str().unwrap()).cloned().ok_or_else(|| "net.link.get: link not found".to_string()));
 }
 
 fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
@@ -27,8 +34,7 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         n.links.insert(port.to_string(), json!({"name": port, "ifindex": index, "kind": "veth", "up": false, "mtu": 1500}));
         n.gro.insert(port.to_string(), true);
     }
-    let m = net.clone();
-    fake.adapter("net.link.get", move |args| m.lock().unwrap().links.get(args[0].as_str().unwrap()).cloned().ok_or_else(|| "link not found".to_string()));
+    link_get(&fake, &net);
     let m = net.clone();
     fake.adapter("net.link.list", move |_| Ok(Value::Array(m.lock().unwrap().links.values().cloned().collect())));
     let m = net.clone();
@@ -73,6 +79,9 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         if n.undeletable.contains(name) {
             return Err(format!("delete {name}: device or resource busy"));
         }
+        if n.disputed.contains(name) {
+            return Err(format!("net.link.delete: link {name} is owned by plugin vpn_core"));
+        }
         if !n.owned.remove(name) {
             return Err("net.link.delete: only links created and owned by this plugin may be deleted".to_string());
         }
@@ -81,8 +90,6 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
     });
     let m = net.clone();
     fake.adapter("net.link.release", move |args| Ok(json!(m.lock().unwrap().owned.remove(args[0].as_str().unwrap()))));
-    let m = net.clone();
-    fake.adapter("net.link.owned", move |_| Ok(m.lock().unwrap().owned.iter().map(|name| json!({"name": name, "namespace": "host"})).collect()));
     let m = net.clone();
     fake.adapter("net.link.getOffloads", move |args| {
         let (n, name) = (m.lock().unwrap(), args[0].as_str().unwrap());
@@ -297,18 +304,32 @@ fn a_teardown_can_be_repeated_until_it_is_done() {
     let status = h.fake.data("status", "default");
     assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
 
-    // One that is still there and still its own is tried again.
-    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan2"})).unwrap();
-    net.lock().unwrap().undeletable.insert("brlan2".into());
-    for _ in 0..2 {
+    // One that is still there and was not released is tried again, also when
+    // the host's books name another owner or the host cannot look.
+    for case in ["busy", "disputed", "unreadable"] {
+        h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan2"})).unwrap();
+        if case == "disputed" {
+            net.lock().unwrap().disputed.insert("brlan2".into());
+        } else {
+            net.lock().unwrap().undeletable.insert("brlan2".into());
+        }
+        if case == "unreadable" {
+            h.fake.adapter("net.link.get", |_| Err("net.link.get: resolve link: too many open files".to_string()));
+        }
+        for _ in 0..2 {
+            h.action("teardown", json!({"lan_id": "default"})).unwrap();
+            let status = h.fake.data("status", "default");
+            assert_eq!((status["phase"].clone(), status["bridge_created"].clone()), (json!("delete_partial"), json!(true)), "{case}: {status}");
+        }
+        if case == "unreadable" {
+            link_get(&h.fake, &net);
+        }
+        net.lock().unwrap().undeletable.clear();
+        net.lock().unwrap().disputed.clear();
         h.action("teardown", json!({"lan_id": "default"})).unwrap();
-        let status = h.fake.data("status", "default");
-        assert_eq!((status["phase"].clone(), status["bridge_created"].clone()), (json!("delete_partial"), json!(true)), "{status}");
+        assert_eq!(h.fake.data("status", "default")["phase"], "deleted", "{case}");
+        assert!(!net.lock().unwrap().links.contains_key("brlan2"), "{case}");
     }
-    net.lock().unwrap().undeletable.clear();
-    h.action("teardown", json!({"lan_id": "default"})).unwrap();
-    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
-    assert!(!net.lock().unwrap().links.contains_key("brlan2"));
 }
 
 /// The page sends the range with every apply, as it is in the form.

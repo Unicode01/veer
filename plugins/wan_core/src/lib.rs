@@ -798,17 +798,18 @@ fn cleanup_managed_link_replacement(host: &Host, previous: &Value, profile: &Val
     result
 }
 
-/// Deletes a link WAN Core created. With one that is gone, or that is not its
-/// own any more, nothing is left to do.
+/// Deletes a link WAN Core created. With one that is gone nothing is left to
+/// do. One that is there stays an error, also when the host's books name
+/// another owner: WAN Core never gives a link up, and called done it would be
+/// left behind for good.
 fn delete_link(host: &Host, name: &str) -> Result<()> {
     let Err(err) = host.call("net.link.delete", json!([name])) else {
         return Ok(());
     };
-    let own = || host.call("net.link.owned", json!([])).map_or(true, |links| js::array(&links).iter().any(|link| js::text(g(link, "name")) == name));
-    if host.call("net.link.get", json!([name])).is_ok() && own() {
-        return Err(err);
+    match host.call("net.link.get", json!([name])) {
+        Err(missing) if missing.to_string().to_lowercase().contains("link not found") => Ok(()),
+        _ => Err(err),
     }
-    Ok(())
 }
 
 struct LinkReplacement {

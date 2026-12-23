@@ -764,17 +764,21 @@ fn delete_retired_bridges(host: &Host, key: &str, bridges: Vec<String>, errors: 
     left
 }
 
-/// Deletes a bridge LAN Core created. With one that is gone, or that is not
-/// its own any more (a preserved one is released), nothing is left to do.
+/// Deletes a bridge LAN Core created. With one that is gone, or that it gave
+/// up (a preserved one is released), nothing is left to do. One that the
+/// host's books give to another plugin stays an error: called done it would
+/// be left behind for good.
 fn delete_bridge(host: &Host, bridge: &str) -> Result<()> {
     let Err(err) = host.call("net.link.delete", json!([bridge])) else {
         return Ok(());
     };
-    let own = || host.call("net.link.owned", json!([])).map_or(true, |links| js::array(&links).iter().any(|link| js::text(g(link, "name")) == bridge));
-    if link_exists(host, bridge) && own() {
-        return Err(err);
+    if err.to_string().contains("only links created and owned by this plugin") {
+        return Ok(());
     }
-    Ok(())
+    match host.call("net.link.get", json!([bridge])) {
+        Err(missing) if missing.to_string().to_lowercase().contains("link not found") => Ok(()),
+        _ => Err(err),
+    }
 }
 
 fn cleanup_managed_bridge_state(host: &Host, previous: &Value, profile: &Value) -> Vec<String> {
