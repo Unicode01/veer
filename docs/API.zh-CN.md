@@ -286,13 +286,13 @@ daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 T
 
 ```bash
 veer rule list                                   # 也有 site、range、egress-nat、network、reservation、ipv6
-veer rule add --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
+veer rule add --set in_ip=0.0.0.0 --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
 veer rule update 3 --set remark=web              # 只改给出的字段
 veer rule disable 3                              # enable、toggle、delete、show 同理
 veer site add --file site.json                   # 或 --data '{...}'，- 读标准输入
 veer network repair                              # network status / reload / persist-bridge ID
 veer plugin list                                 # show、enable、disable、logs
-veer plugin action wan_core refresh --data '{}'
+veer plugin action dns_core lookup --data '{"name":"example.org"}'
 veer plugin records wan_core profiles            # record-set、record-delete
 veer plugin install vpn_core-0.24.0.veerpkg      # 列出插件包信息后询问；--yes 不再询问
 veer plugin updates                              # update ID、history ID、rollback ID HISTORY_ID、uninstall ID
@@ -303,7 +303,7 @@ veer drops --seconds 30                          # 内核丢掉了哪些包、�
 veer api POST /api/rules/toggle?id=3             # 任意路由
 ```
 
-`--set 字段=值` 对文本字段按原样取值，其他字段按 JSON 解析（`true`、`false`、数字）；`veer <命令> help` 列出每类对象的字段。错误信息和状态码来自服务端，与 API 一致。
+`--set 字段=值` 对文本字段按原样取值，其他字段按 JSON 解析（`true`、`false`、数字）；`veer <命令> help` 列出每类对象的字段和一个例子，任何命令后面加 `--help` 都只显示用法。对象新增后就是启用的，所以 `add` 拒绝 `enabled=false`（IPv6 分配可以直接按停用新增）；`update ID --set enabled=false` 与 `disable ID` 效果相同。错误信息和状态码来自服务端，与 API 一致。
 
 插件只能在这里安装、升级、回滚和卸载。`veer plugin install` 先暂存插件包，列出签名、权限（新增的会标出）和依赖，回答 `y`（或带 `--yes`）后应用；`--remember-publisher` 让首次见到的发布者在以后的升级中受信任。`veer plugin reload [ID...]` 应用插件源目录里的改动。受信任发布者和仓库策略没有专门命令：`veer api GET /api/plugin-trust`、`veer api PUT /api/plugin-repository-policies --data '{...}'`。
 

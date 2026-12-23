@@ -439,8 +439,12 @@ struct Kind {
     row: fn(&Value) -> Vec<String>,
     /// `POST <path>/enabled?id=&enabled=`.
     enabled_endpoint: bool,
-    /// `POST <path>/toggle?id=`.
+    /// `POST <path>/toggle?id=`. The API of such an object only turns it on
+    /// and off through these routes: it is created enabled, and an update
+    /// keeps the stored state whatever `enabled` says.
     toggle: bool,
+    /// The fields of a working `add`, for the usage.
+    example: &'static [&'static str],
 }
 
 const RULE: Kind = Kind {
@@ -463,6 +467,7 @@ const RULE: Kind = Kind {
     },
     enabled_endpoint: true,
     toggle: true,
+    example: &["in_ip=0.0.0.0", "in_port=8080", "out_ip=192.0.2.10", "out_port=80"],
 };
 
 const SITE: Kind = Kind {
@@ -486,6 +491,7 @@ const SITE: Kind = Kind {
     },
     enabled_endpoint: true,
     toggle: true,
+    example: &["domain=www.example.org", "backend_ip=192.0.2.10", "backend_http_port=80"],
 };
 
 const RANGE: Kind = Kind {
@@ -509,6 +515,7 @@ const RANGE: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["in_ip=0.0.0.0", "start_port=10000", "end_port=10010", "out_ip=192.0.2.10"],
 };
 
 const EGRESS_NAT: Kind = Kind {
@@ -532,6 +539,7 @@ const EGRESS_NAT: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["parent_interface=br-lan", "out_interface=eth0"],
 };
 
 const NETWORK: Kind = Kind {
@@ -582,6 +590,7 @@ const NETWORK: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["name=lab", "bridge=br-lab", "ipv4_enabled=true", "ipv4_cidr=192.0.2.1/24"],
 };
 
 const RESERVATION: Kind = Kind {
@@ -593,6 +602,7 @@ const RESERVATION: Kind = Kind {
     row: |v| vec![text(v, "id"), text(v, "managed_network_id"), text(v, "mac_address"), text(v, "ipv4_address"), text(v, "remark")],
     enabled_endpoint: false,
     toggle: false,
+    example: &["managed_network_id=1", "mac_address=02:00:00:00:00:01", "ipv4_address=192.0.2.10"],
 };
 
 const IPV6: Kind = Kind {
@@ -615,6 +625,7 @@ const IPV6: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: false,
+    example: &["parent_interface=eth0", "target_interface=br-lab", "parent_prefix=2001:db8::/56", "assigned_prefix=2001:db8:0:1::/64"],
 };
 
 const KINDS: &[&Kind] = &[&RULE, &SITE, &RANGE, &EGRESS_NAT, &NETWORK, &RESERVATION, &IPV6];
@@ -689,6 +700,13 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             if object.is_empty() {
                 bail!("nothing to add: give --set field=value or --file");
             }
+            match enabled_input(kind, &object)? {
+                Some(false) if kind.toggle => bail!("a {0} is always added enabled: leave \"enabled\" out, then run veer {0} disable ID", kind.noun),
+                None if !kind.toggle && kind.fields.contains(&"enabled") => {
+                    object.insert("enabled".into(), Value::Bool(true));
+                }
+                _ => {}
+            }
             let created = client.json("POST", kind.path, Some(&Value::Object(object)))?;
             report_change(out, args, &created, &format!("added {}", kind.noun))
         }
@@ -697,21 +715,43 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             args.no_more_args(2)?;
             let id = parse_id(args.arg(1, "the id")?, kind)?;
             let current = find_record(client, kind, id)?;
-            let mut object: Map<String, Value> = kind.fields.iter().filter_map(|f| current.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
-            let input = object_input(args, stdin)?;
-            let sets = args.values("set");
-            if input.is_empty() && sets.is_empty() {
+            let mut changes = object_input(args, stdin)?;
+            changes.remove("id");
+            apply_sets(kind, &mut changes, &args.values("set"))?;
+            if changes.is_empty() {
                 bail!("nothing to change: give --set field=value or --file");
             }
-            for (field, value) in input {
-                if field != "id" {
-                    object.insert(field, value);
-                }
+            let mut switch = enabled_input(kind, &changes)?;
+            if kind.toggle {
+                changes.remove("enabled");
+                switch = switch.filter(|want| current.get("enabled").and_then(Value::as_bool) != Some(*want));
+            } else {
+                switch = None;
             }
-            apply_sets(kind, &mut object, &sets)?;
-            object.insert("id".into(), Value::from(id));
-            let updated = client.json("PUT", kind.path, Some(&Value::Object(object)))?;
-            report_change(out, args, &updated, &format!("updated {} {id}", kind.noun))
+            // Off before the other changes and on after them: what is
+            // switched on or off never runs with half of an update.
+            if switch == Some(false) {
+                set_enabled(kind, client, id, false)?;
+            }
+            let mut answer = Value::Null;
+            if !changes.is_empty() {
+                let mut object: Map<String, Value> = kind.fields.iter().filter_map(|f| current.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
+                object.extend(changes);
+                object.insert("id".into(), Value::from(id));
+                answer = client.json("PUT", kind.path, Some(&Value::Object(object))).map_err(|err| match switch {
+                    Some(false) => anyhow!("{} {id} is disabled now, but its other fields did not change: {err:#}", kind.noun),
+                    _ => err,
+                })?;
+                if switch == Some(true) {
+                    set_enabled(kind, client, id, true).map_err(|err| anyhow!("{} {id} is updated, but still disabled: {err:#}", kind.noun))?;
+                }
+            } else if switch == Some(true) {
+                set_enabled(kind, client, id, true)?;
+            }
+            if args.switch("json") && (switch.is_some() || answer.is_null()) {
+                answer = find_record(client, kind, id)?;
+            }
+            report_change(out, args, &answer, &format!("updated {} {id}", kind.noun))
         }
         "delete" | "rm" | "remove" => {
             args.only(&[])?;
@@ -757,6 +797,10 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             args.only(&["data", "file"])?;
             args.no_more_args(1)?;
             let Some(body) = input_json(args, stdin)? else { bail!("rule batch reads its operations from --file or --data") };
+            let created = body.get("create").and_then(Value::as_array).into_iter().flatten();
+            if created.filter_map(|rule| rule.get("enabled")).any(|enabled| *enabled == Value::Bool(false)) {
+                bail!("a rule is always added enabled: leave \"enabled\" out of \"create\", then run veer rule disable ID");
+            }
             print_json(out, &client.json("POST", "/api/rules/batch", Some(&body))?)
         }
         "candidates" if kind.noun == "reservation" => {
@@ -782,6 +826,15 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             print_json(out, &client.json("POST", &format!("/api/managed-networks/persist-bridge?id={id}"), None)?)
         }
         other => bail!("unknown {} command {} (see veer {} help)", kind.noun, quote(other), kind.noun),
+    }
+}
+
+/// The `enabled` of an object to add or of the fields to change.
+fn enabled_input(kind: &Kind, object: &Map<String, Value>) -> Result<Option<bool>> {
+    match object.get("enabled") {
+        Some(Value::Bool(want)) if kind.fields.contains(&"enabled") => Ok(Some(*want)),
+        Some(_) if kind.fields.contains(&"enabled") => bail!("enabled is true or false"),
+        _ => Ok(None),
     }
 }
 
@@ -1297,11 +1350,35 @@ pub fn run_api_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
     (true, result)
 }
 
-/// `veer plugin <sub>` for [`PLUGIN_API_COMMANDS`].
+/// `veer plugin <sub>` for [`PLUGIN_API_COMMANDS`] and
+/// [`PLUGIN_INSTALL_COMMANDS`].
 pub fn run_plugin_api_cli(sub: &str, rest: &[String], stdout: &mut dyn Write) -> Result<()> {
+    if rest.first().map(String::as_str) == Some("help") {
+        return write_plugin_command_usage(sub, stdout);
+    }
     let parsed = CliArgs::parse(rest)?;
+    if parsed.switch("help") {
+        return write_plugin_command_usage(sub, stdout);
+    }
     let transport = socket_transport(&parsed)?;
     run_plugin_api_command_with(sub, &parsed, &transport, &mut std::io::stdin(), stdout)
+}
+
+/// The usage of one `veer plugin` command: its lines of the full usage.
+fn write_plugin_command_usage(sub: &str, w: &mut dyn Write) -> Result<()> {
+    writeln!(w, "Usage:")?;
+    let mut shown = false;
+    for line in PLUGIN_API_USAGE.lines().chain(PLUGIN_INSTALL_USAGE.lines()) {
+        // Lines that go on with a command are indented further.
+        if let Some(command) = line.strip_prefix("  veer plugin ") {
+            shown = command.split(' ').next().unwrap_or_default().split('|').any(|name| name == sub);
+        }
+        if shown {
+            writeln!(w, "{line}")?;
+        }
+    }
+    w.write_all(CONNECTION_USAGE.as_bytes())?;
+    Ok(())
 }
 
 pub fn write_api_cli_usage(command: &str, w: &mut dyn Write) {
@@ -1348,7 +1425,7 @@ prints the JSON answer. METHOD defaults to GET.
 Examples:
   veer api /api/rules
   veer api POST /api/rules/toggle?id=3
-  veer api PUT /api/plugins/wan_core/resources/settings/main --file settings.json
+  veer api PUT /api/plugins/dns_core/resources/settings/default --file settings.json
 ";
 
 const SHOW_USAGE: &str = "Usage:
@@ -1399,8 +1476,9 @@ fn kind_usage(noun: &str) -> String {
         "reservation" => text.push_str("  veer reservation candidates\n"),
         _ => {}
     }
+    let example: String = kind.example.iter().map(|set| format!(" --set {set}")).collect();
     text.push_str(&format!(
-        "\nFields: {}.\nupdate changes only the fields given. A --set value is text for text\nfields and JSON (true, false, a number) for the others.\n",
+        "\nExample:\n  veer {noun} add{example}\n\nFields: {}.\nupdate changes only the fields given. A --set value is text for text\nfields and JSON (true, false, a number) for the others.\n",
         kind.fields[1..].join(", ")
     ));
     text

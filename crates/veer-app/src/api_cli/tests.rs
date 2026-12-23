@@ -156,6 +156,129 @@ fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
     assert!(list.contains("0.0.0.0:10000-10010") && list.contains("192.0.2.20:20000"), "{list}");
 }
 
+/// `enabled` of the only object of a kind.
+fn enabled(f: &Fixture, noun: &str) -> bool {
+    serde_json::from_str::<Value>(&run(f, &[noun, "show", "1"]).unwrap()).unwrap()["enabled"].as_bool().unwrap()
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn enabled_among_the_fields_is_never_ignored() {
+    for (noun, add, other, port) in [
+        ("rule", r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#, r#"{"in_ip":"0.0.0.0","in_port":9090,"out_ip":"192.0.2.10","out_port":80}"#, "in_port"),
+        (
+            "range",
+            r#"{"in_ip":"0.0.0.0","start_port":10000,"end_port":10010,"out_ip":"192.0.2.20"}"#,
+            r#"{"in_ip":"0.0.0.0","start_port":20000,"end_port":20010,"out_ip":"192.0.2.20"}"#,
+            "start_port",
+        ),
+        ("site", r#"{"domain":"a.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, r#"{"domain":"b.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, ""),
+    ] {
+        let f = fixture();
+        // Added switched off would open the port until it is disabled.
+        let refused = err(run(&f, &[noun, "add", "--data", add, "--set", "enabled=false"]));
+        assert_eq!(refused, format!("a {noun} is always added enabled: leave \"enabled\" out, then run veer {noun} disable ID"));
+        assert_eq!(err(run(&f, &[noun, "add", "--data", add, "--set", "enabled=1"])), "enabled is true or false");
+        assert_eq!(run(&f, &[noun, "list"]).unwrap().lines().count(), 1, "{noun}");
+        run(&f, &[noun, "add", "--data", add, "--set", "enabled=true"]).unwrap();
+        run(&f, &[noun, "add", "--data", other]).unwrap();
+
+        assert_eq!(run(&f, &[noun, "update", "1", "--set", "enabled=false"]).unwrap(), format!("updated {noun} 1\n"));
+        assert!(!enabled(&f, noun), "{noun}");
+        // Other fields leave the state alone, also with the state it has.
+        run(&f, &[noun, "update", "1", "--set", "tag=x", "--set", "enabled=false"]).unwrap();
+        run(&f, &[noun, "update", "1", "--set", "tag=y"]).unwrap();
+        assert!(!enabled(&f, noun), "{noun}");
+        let shown: Value = serde_json::from_str(&run(&f, &[noun, "update", "1", "--data", r#"{"id":7,"enabled":true,"tag":"z"}"#, "--json"]).unwrap()).unwrap();
+        assert_eq!((shown["id"].as_i64(), shown["enabled"].as_bool(), shown["tag"].as_str()), (Some(1), Some(true), Some("z")), "{noun}");
+        assert!(enabled(&f, noun), "{noun}");
+        assert_eq!(err(run(&f, &[noun, "update", "1", "--data", r#"{"id":7}"#])), "nothing to change: give --set field=value or --file");
+
+        // Half an update is told apart from a refused one.
+        if !port.is_empty() {
+            let taken = format!("{port}={}", if noun == "rule" { "9090" } else { "20000" });
+            let end = if noun == "rule" { "tag=z" } else { "end_port=20010" };
+            let half = err(run(&f, &[noun, "update", "1", "--set", "protocol=icmp", "--set", "enabled=false"]));
+            assert!(half.starts_with(&format!("{noun} 1 is disabled now, but its other fields did not change: PUT ")), "{half}");
+            assert!(!enabled(&f, noun), "{noun}");
+            // Off, it may take the port of another one; it cannot be turned on there.
+            let half = err(run(&f, &[noun, "update", "1", "--set", &taken, "--set", end, "--set", "enabled=true"]));
+            assert!(half.starts_with(&format!("{noun} 1 is updated, but still disabled: POST ")), "{half}");
+            assert!(!enabled(&f, noun), "{noun}");
+        }
+    }
+    let batch = err(run(&fixture(), &["rule", "batch", "--data", r#"{"create":[{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80,"enabled":false}]}"#]));
+    assert!(batch.starts_with("a rule is always added enabled"), "{batch}");
+}
+
+#[test]
+fn an_ipv6_assignment_is_added_enabled_unless_told_otherwise() {
+    for (extra, want) in [(None, true), (Some("enabled=true"), true), (Some("enabled=false"), false)] {
+        let t = scripted(&[(200, r#"{"id":1}"#)]);
+        let mut words = vec!["ipv6", "add", "--set", "parent_interface=eth0"];
+        words.extend(extra.iter().flat_map(|set| ["--set", *set]));
+        assert_eq!(run_on(&t, &words).unwrap(), "added ipv6 1\n");
+        let body: Value = serde_json::from_str(&t.calls.lock().unwrap()[0].2).unwrap();
+        assert_eq!(body, json!({"parent_interface": "eth0", "enabled": want}));
+    }
+    // Its update takes the state with the other fields.
+    let t = scripted(&[(200, r#"[{"id":1,"parent_interface":"eth0","enabled":true}]"#), (200, r#"{"id":1}"#)]);
+    run_on(&t, &["ipv6", "update", "1", "--set", "enabled=false"]).unwrap();
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!((calls.len(), calls[1].0.as_str()), (2, "PUT"));
+    assert_eq!(serde_json::from_str::<Value>(&calls[1].2).unwrap(), json!({"id": 1, "parent_interface": "eth0", "enabled": false}));
+}
+
+#[test]
+fn help_never_runs_a_command() {
+    // Without a daemon: a command that ran would fail to connect.
+    let cli = |words: &[&str]| -> String {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let words = strings(words);
+        if words[0] == "plugin" {
+            let mut rest = words[2..].to_vec();
+            rest.extend(strings(&["--socket", "/nowhere/api.sock"]));
+            run_plugin_api_cli(&words[1], &rest, &mut out).unwrap();
+        } else {
+            let (handled, result) = run_api_cli(&words, &mut out, &mut err);
+            assert!(handled);
+            result.unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    };
+    for sub in PLUGIN_API_COMMANDS.iter().chain(PLUGIN_INSTALL_COMMANDS) {
+        for words in [vec!["plugin", *sub, "--help"], vec!["plugin", *sub, "upnp", "-h"], vec!["plugin", *sub, "help"]] {
+            let text = cli(&words);
+            assert!(text.starts_with("Usage:\n  veer plugin ") && text.contains(sub) && text.contains("--socket PATH"), "{words:?}: {text}");
+        }
+    }
+    assert_eq!(cli(&["plugin", "disable", "upnp", "--help"]).lines().nth(1).unwrap().split("  ").nth(1), Some("veer plugin enable|disable ID"));
+    assert!(cli(&["plugin", "install", "--help"]).contains("install or update from a .veerpkg"));
+    assert!(!cli(&["plugin", "install", "--help"]).contains("uninstall"));
+    for noun in KINDS.iter().map(|kind| kind.noun) {
+        for words in [vec![noun, "help"], vec![noun, "delete", "1", "--help"], vec![noun, "add", "-h"]] {
+            assert!(cli(&words).starts_with(&format!("Usage:\n  veer {noun} [list]\n")), "{words:?}");
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn the_examples_of_the_usage_work() {
+    for kind in KINDS {
+        let usage = kind_usage(kind.noun);
+        let mut object = Map::new();
+        apply_sets(kind, &mut object, kind.example).unwrap();
+        assert_eq!(object.len(), kind.example.len());
+        let line = usage.lines().find(|line| line.starts_with(&format!("  veer {} add --set {}", kind.noun, kind.example[0]))).unwrap();
+        // The others name interfaces, which this host does not have.
+        if ["rule", "site", "range"].contains(&kind.noun) {
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            assert_eq!(run(&fixture(), &words).unwrap(), format!("added {} 1\n", kind.noun));
+        }
+    }
+}
+
 #[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn api_calls_any_route_and_show_prints_views() {

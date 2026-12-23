@@ -286,13 +286,13 @@ The `veer` command calls the API through it (needs root; `--install-dir` and `--
 
 ```bash
 veer rule list                                   # also site, range, egress-nat, network, reservation, ipv6
-veer rule add --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
+veer rule add --set in_ip=0.0.0.0 --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
 veer rule update 3 --set remark=web              # changes only the fields given
 veer rule disable 3                              # enable, toggle, delete and show work the same way
 veer site add --file site.json                   # or --data '{...}'; - reads standard input
 veer network repair                              # network status / reload / persist-bridge ID
 veer plugin list                                 # show, enable, disable, logs
-veer plugin action wan_core refresh --data '{}'
+veer plugin action dns_core lookup --data '{"name":"example.org"}'
 veer plugin records wan_core profiles            # record-set, record-delete
 veer plugin install vpn_core-0.24.0.veerpkg      # shows the package and asks; --yes skips the question
 veer plugin updates                              # update ID, history ID, rollback ID HISTORY_ID, uninstall ID
@@ -303,7 +303,7 @@ veer drops --seconds 30                          # which packets the kernel drop
 veer api POST /api/rules/toggle?id=3             # any route
 ```
 
-`--set field=value` takes the value as it is for text fields and parses it as JSON for the others (`true`, `false`, numbers); `veer <command> help` lists the fields of each kind of object. Error messages and status codes come from the server and are the same as in the API.
+`--set field=value` takes the value as it is for text fields and parses it as JSON for the others (`true`, `false`, numbers); `veer <command> help` lists the fields of each kind of object with an example, and `--help` after any command only prints its usage. Objects are added enabled, so `add` refuses `enabled=false` (an IPv6 assignment can be added disabled); `update ID --set enabled=false` does the same as `disable ID`. Error messages and status codes come from the server and are the same as in the API.
 
 Plugins are installed, updated, rolled back and removed only here. `veer plugin install` stages the package, shows its signature, its permissions (new ones marked) and dependencies, and applies it after a `y` (or with `--yes`); `--remember-publisher` trusts a publisher seen for the first time for its later updates. `veer plugin reload [ID...]` applies changes in the plugin source directory. Trusted publishers and repository policies have no command of their own: `veer api GET /api/plugin-trust`, `veer api PUT /api/plugin-repository-policies --data '{...}'`.
 
