@@ -903,6 +903,7 @@ test('Router page keeps long status and steps readable, names its fields and gua
     if (kind === 'resources' && name === 'status' && method === 'GET') return status;
     if (kind === 'actions' && name === 'apply_router') { writes.push(payload); return { result: status.data }; }
     if (kind === 'actions' && name === 'refresh_status') return { result: status.data };
+    if (kind === 'actions' && name === 'check_router') return { result: { redial: false, leaving_addresses: [], in_force: false } };
     return undefined;
   }, locale);
   const user = frame.getByLabel(text('PPPoE 用户名', 'PPPoE Username'), { exact: true });
@@ -952,21 +953,26 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   let status = null;
   let refuse = '';
   let warnings = [];
+  // What the plugin says an apply comes to.
+  let check = {};
+  const checked = [];
   const applied = [];
-  const session = { phase: 'installed', desired_state: 'up', lcp_ready: true, padt_sent: false, session_id: 7, ac_mac: '02:00:00:00:00:fe' };
   const { frame, header } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name, payload }) => {
     if (kind === 'resources' && method === 'GET') {
       const record = name === 'config' ? config : status;
       return record || { status: 404, json: { error: 'record not found' } };
     }
+    if (name === 'refresh_status') return { result: status.data };
+    if (name === 'check_router') {
+      checked.push(payload);
+      return refuse ? { status: 500, json: { error: refuse } } : { result: { redial: false, leaving_addresses: [], in_force: false, ...check } };
+    }
     if (name !== 'apply_router') return undefined;
     applied.push(payload);
-    if (refuse) return { status: 500, json: { error: refuse } };
     const stored = JSON.parse(JSON.stringify(payload));
     if (stored.wan.pppoe) stored.wan.pppoe.password = '__redacted__';
-    config = { key: 'default', enabled: true, data: { ...stored, wan_applied: true } };
-    status = { key: 'default', enabled: true, data: { phase: warnings.length ? 'partial' : 'applied', warnings, wan_mode: payload.wan.mode, lan_id: 'default', lan_bridge: 'br-lan', steps: [{ name: 'pppoe_client.dial', ok: true, detail: 'unchanged' }],
-      downstream: { lan_core: { phase: 'applied', data: { bridge_addresses: payload.lan.addresses } }, pppoe_last: { phase: 'installed', data: payload.wan.mode === 'pppoe' ? session : {} } } } };
+    config = { key: 'default', enabled: true, data: stored };
+    status = { key: 'default', enabled: true, data: { phase: warnings.length ? 'partial' : 'applied', warnings, wan_mode: payload.wan.mode, lan_id: 'default', lan_bridge: 'br-lan', steps: [{ name: 'pppoe_client.dial', ok: true, detail: 'unchanged' }] } };
     return { result: status.data };
   }, locale);
   const field = (a, b) => frame.getByLabel(text(a, b), { exact: true });
@@ -982,7 +988,13 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   await expect(field('DNS 下发', 'DNS Distribution')).toHaveValue('auto');
   await expect(field('手动 DNS', 'Manual DNS')).toBeHidden();
 
-  // A refusal is told in the page's language.
+  // Servers typed in mean manual DNS, whatever the WAN is changed to.
+  await field('WAN 模式', 'WAN Mode').selectOption('existing');
+  await field('手动 DNS', 'Manual DNS').fill('192.0.2.53');
+  await field('WAN 模式', 'WAN Mode').selectOption('pppoe');
+  await expect(field('DNS 下发', 'DNS Distribution')).toHaveValue('manual');
+
+  // A refusal is told in the page's language, before anything is applied.
   await field('PPPoE 物理口', 'PPPoE Physical Interface').fill('eth9');
   await field('PPPoE 用户名', 'PPPoE Username').fill('alice');
   await field('PPPoE 密码', 'PPPoE Password').fill('first');
@@ -994,15 +1006,16 @@ test('Router page asks before it cuts something off and tells a partial apply fr
     await apply.click();
     await expect(toasts).toContainText(want);
   }
+  expect(applied).toHaveLength(0);
   refuse = '';
   quiet();
 
   // The first dial cuts nothing off.
   await field('PPPoE 物理口', 'PPPoE Physical Interface').fill('eth0');
-  applied.length = 0;
   await apply.click();
   await expect.poll(() => applied.length).toBe(1);
   expect(applied[0].wan.pppoe.password).toBe('first');
+  expect(checked.at(-1)).toEqual(applied[0]);
   await expect(toasts).toContainText(text('Router 编排已完成', 'Router orchestration completed'));
   await expect(frame.locator('.router-step-detail')).toHaveText([text('未变化', 'Unchanged')]);
 
@@ -1016,7 +1029,8 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   await expect(frame.locator('.veer-context')).toContainText(text('部分应用', 'Partly applied'));
   await expectCleanLayout(page, frame, 'router with a warning');
 
-  // New dial settings redial, also after a reload of the page's data.
+  // The plugin knows whether the settings in the form redial.
+  check = { redial: true };
   await frame.getByRole('button', { name: text('加载', 'Load'), exact: true }).click();
   await expect(field('PPPoE 密码', 'PPPoE Password')).toHaveValue('');
   await expect(toasts).toContainText(text('配置已加载', 'Config loaded'));
@@ -1031,6 +1045,7 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   // shows five notices at a time, and this test has been quick.
   await toasts.evaluate((el) => el.replaceChildren());
   await field('网关 CIDR', 'Gateway CIDRs').fill('192.168.60.1/24');
+  check = { redial: true, leaving_addresses: ['192.168.100.1'] };
   await page.route('**/api/plugins/router_wizard/actions/apply_router', (route) => { applied.push(route.request().postDataJSON().payload); return route.abort(); });
   await apply.click();
   await expect(question).toContainText('192.168.100.1');
@@ -1042,6 +1057,26 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   await expect(frame.locator('.veer-context')).toContainText(text('地址已更换', 'Address changed'));
   await expectNoPageOverflow(page);
   quiet();
+
+  // Whether that apply came into force shows once the panel answers again.
+  const context = frame.locator('.veer-context');
+  const refresh = frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true });
+  await refresh.click();
+  await expect(context).toContainText(text('有未应用的更改', 'Changes not applied'));
+  expect(checked.at(-1)).toEqual(applied[2]);
+  check = { in_force: true };
+  warnings = [];
+  status.data = { ...status.data, phase: 'applied', warnings };
+  await refresh.click();
+  await expect(context).toContainText(text('已应用', 'Applied'));
+  await expect(field('PPPoE 密码', 'PPPoE Password')).toHaveValue('');
+
+  // Nothing is asked about a form that has been changed since.
+  const asked = checked.length;
+  await field('网关 CIDR', 'Gateway CIDRs').fill('192.168.61.1/24');
+  await refresh.click();
+  await expect(context).toContainText(text('有未应用的更改', 'Changes not applied'));
+  expect(checked).toHaveLength(asked);
 });
 
 test('DDNS page keeps many long profiles readable and guards unsaved edits when switching', async ({ page }, testInfo) => {

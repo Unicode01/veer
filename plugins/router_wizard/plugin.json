@@ -186,6 +186,28 @@
           ]
         },
         {
+          "id": "runs",
+          "description": "Configurations the wizard keeps for itself: the one in force, the one the PPPoE session was dialed with and, while an apply runs, the one it puts in force.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 3,
+          "max_record_bytes": 32768,
+          "secret_fields": [
+            "password",
+            "pppoe_password"
+          ]
+        },
+        {
           "id": "status",
           "description": "Last orchestration result and compact downstream plugin status snapshot.",
           "methods": [
@@ -215,6 +237,12 @@
           "id": "teardown_router",
           "description": "Disable LAN and optional PPPoE/WAN handoff in safe order.",
           "runtime_update": "runtime_apply",
+          "max_payload_bytes": 32768
+        },
+        {
+          "id": "check_router",
+          "description": "What applying a WAN/LAN config comes to, without applying it: refused like apply_router, or whether PPPoE dials again, which addresses the LAN loses and whether the config is in force already.",
+          "runtime_update": "runtime_query",
           "max_payload_bytes": 32768
         },
         {
@@ -264,6 +292,7 @@
         ],
         "actions": [
           "apply_router",
+          "check_router",
           "teardown_router",
           "refresh_status"
         ]

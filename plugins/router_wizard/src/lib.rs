@@ -6,7 +6,7 @@
 #![recursion_limit = "256"]
 
 use veer_plugin::js::{self, get as g, truthy};
-use veer_plugin::netconf::{iface_name, set_record_if_changed};
+use veer_plugin::netconf::{iface_name, leaving_addresses, set_record_if_changed};
 use veer_plugin::{bail, export_plugin, json, Error, Host, Message, Outcome, Plugin, Result, Value};
 
 const CONFIG_RESOURCE: &str = "config";
@@ -15,10 +15,16 @@ const ROUTER_OPERATION_KEY: &str = "router_default";
 const ROUTER_APPLY_OPERATION: &str = "router.apply";
 const ROUTER_TEARDOWN_OPERATION: &str = "router.teardown";
 const ROUTER_RECOVERY_TIMER: &str = "router_operation_recovery";
-/// Set in the stored configuration by an apply only: its WAN settings are the
-/// ones the PPPoE session was dialed with. A configuration written any other
-/// way has not reached the session.
-const WAN_APPLIED: &str = "wan_applied";
+/// Configurations only the wizard writes; the API shows them without the
+/// password.
+const RUNS_RESOURCE: &str = "runs";
+/// The one of the apply under way. The operations journal has it without the
+/// password, which an apply that is resumed needs.
+const RUN_PENDING: &str = "pending";
+/// The one in force: what a failed apply goes back to.
+const RUN_APPLIED: &str = "applied";
+/// The one the PPPoE session was dialed with.
+const RUN_DIALED: &str = "dialed";
 
 fn service_for(plugin_id: &str) -> Option<&'static str> {
     match plugin_id {
@@ -77,6 +83,7 @@ impl Plugin for RouterWizard {
                 match action.as_str() {
                     "apply_router" => Ok(Outcome::Value(apply_router(host, &payload)?)),
                     "teardown_router" => Ok(Outcome::Value(teardown_router(host, &payload)?)),
+                    "check_router" => Ok(Outcome::Value(check_router(host, &payload)?)),
                     "refresh_status" => {
                         let cfg = load_config_from_payload(host, &payload)?;
                         let status = current_status(host, &cfg, "refreshed")?;
@@ -102,23 +109,43 @@ fn operations(host: &Host, method: &str, args: Value) -> Result<Value> {
 fn apply_router(host: &Host, payload: &Value) -> Result<Value> {
     let cfg = load_config_from_payload(host, payload)?;
     check_config(host, &cfg)?;
-    let previous = stored_config_record(host);
-    let journal_cfg = strip_config_password(&cfg);
-    let journal_previous = strip_record_password(&previous);
     let operation = operations(
         host,
         "begin",
-        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "input": {"config": journal_cfg, "previous": journal_previous},
+        json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "input": {"config": strip_config_password(&cfg)},
             "state": {"phase": "pending"}, "restart": true}]),
     )?;
+    set_record_if_changed(host, RUNS_RESOURCE, RUN_PENDING, &cfg, true)?;
     arm_router_operation_recovery(host)?;
-    run_router_operation_with_secret(host, &operation, Some(&cfg["wan"]["pppoe"]["password"]))
+    run_router_operation(host, &operation)
+}
+
+/// What applying a configuration comes to, for the page to ask before it does:
+/// refused like the apply itself, or whether PPPoE dials again and which
+/// addresses the LAN loses.
+fn check_router(host: &Host, payload: &Value) -> Result<Value> {
+    let cfg = load_config_from_payload(host, payload)?;
+    check_config(host, &cfg)?;
+    let pppoe = js::text(&cfg["wan"]["mode"]) == "pppoe";
+    let lan = read_plugin_record(host, "lan_core", "status", &js::text(&cfg["lan"]["id"]));
+    let lan = g(&lan, "data");
+    let held = if js::text(g(lan, "phase")) == "deleted" { &Value::Null } else { g(lan, "bridge_addresses") };
+    let phase = js::text(g(&previous_status(host), "phase"));
+    Ok(json!({
+        "redial": pppoe && pppoe_session(host, &js::text(&cfg["wan"]["ref"])).is_some() && !dialed_with(host, &cfg),
+        "leaving_addresses": leaving_addresses(held, &cfg["lan"]["addresses"]),
+        "in_force": matches!(phase.as_str(), "applied" | "partial") && run_config(host, RUN_APPLIED).as_ref() == Some(&cfg),
+    }))
 }
 
 /// What an apply needs, asked before it touches anything: found on the way,
-/// a mistake takes the running router down and sets it up again.
+/// a mistake takes the running router down and sets it up again. An existing
+/// WAN in force is not asked about again: its interface and DNS servers may be
+/// there only while its link is up, and that must not stop a change of the LAN.
 fn check_config(host: &Host, cfg: &Value) -> Result<()> {
     let (wan, lan) = (&cfg["wan"], &cfg["lan"]);
+    let applied = run_config(host, RUN_APPLIED).unwrap_or_default();
+    let same_wan = js::text(&wan["mode"]) == "existing" && ["mode", "ref", "egress_interface"].iter().all(|field| applied["wan"][field] == wan[field]);
     let pppoe = js::text(&wan["mode"]) == "pppoe";
     if pppoe {
         pppoe_payload(cfg)?;
@@ -126,17 +153,16 @@ fn check_config(host: &Host, cfg: &Value) -> Result<()> {
     lan_payload(cfg)?;
     let interface = js::text(if pppoe { &wan["pppoe"]["interface"] } else { &wan["egress_interface"] });
     let links = js::array(&host.call("net.link.list", json!([]))?);
-    if !links.iter().any(|link| js::text(g(link, "name")) == interface) {
+    if !same_wan && !links.iter().any(|link| js::text(g(link, "name")) == interface) {
         bail!("network interface {interface} does not exist on this host");
     }
-    if js::is_true(&lan["dhcpv4_enabled"]) {
-        match js::text(&lan["dns_mode"]).as_str() {
-            "manual" if js::array(&lan["dns_servers"]).is_empty() => bail!("manual DNS needs at least one DNS server"),
-            "auto" if !pppoe && !wan_publishes_dns(host, &js::text(&wan["ref"])) => {
-                bail!("the existing WAN has no DNS servers to inherit: choose manual DNS and enter the servers, or do not hand out DNS")
-            }
-            _ => {}
-        }
+    let dns_mode = js::text(&lan["dns_mode"]);
+    if dns_mode == "manual" && js::array(&lan["dns_servers"]).is_empty() {
+        bail!("manual DNS needs at least one DNS server");
+    }
+    let inherits = |lan: &Value| js::is_true(g(lan, "dhcpv4_enabled")) && js::text(g(lan, "dns_mode")) == "auto";
+    if inherits(lan) && !pppoe && !(same_wan && inherits(&applied["lan"])) && !wan_publishes_dns(host, &js::text(&wan["ref"])) {
+        bail!("the existing WAN has no DNS servers to inherit: choose manual DNS and enter the servers, or do not hand out DNS");
     }
     Ok(())
 }
@@ -159,7 +185,7 @@ fn teardown_router(host: &Host, payload: &Value) -> Result<Value> {
             "state": {"phase": "pending"}, "restart": true}]),
     )?;
     arm_router_operation_recovery(host)?;
-    run_router_operation_with_secret(host, &operation, None)
+    run_router_operation(host, &operation)
 }
 
 struct Compensation {
@@ -170,19 +196,26 @@ struct Compensation {
     payload: std::result::Result<Value, String>,
 }
 
-fn apply_router_attempt(host: &Host, cfg: &Value, previous: &Value) -> Result<Value> {
+/// `pending` is the configuration with its password. Without it the apply was
+/// cut off before it began, or was begun by an older version, and only the way
+/// back is left.
+fn apply_router_attempt(host: &Host, journaled: &Value, pending: Option<&Value>) -> Result<Value> {
+    let cfg = pending.unwrap_or(journaled);
     let secret = js::text(&cfg["wan"]["pppoe"]["password"]);
     let mut steps = Vec::new();
     let mut compensations = Vec::new();
-    let previous_config = enabled_config_from_record(previous);
-    let dialed = previous_config.as_ref().filter(|_| js::is_true(g(g(previous, "data"), WAN_APPLIED)));
-    match apply_router_config(host, cfg, dialed, &mut steps, &mut compensations) {
+    // Before the wizard kept the configuration in force, the stored one was it.
+    let previous_config = run_config(host, RUN_APPLIED).or_else(|| enabled_config_from_record(&stored_config_record(host)));
+    let attempt = match pending {
+        Some(cfg) => apply_router_config(host, cfg, &mut steps, &mut compensations),
+        None => Err(Error::msg("the apply was interrupted before it began: apply again")),
+    };
+    match attempt {
         Ok(()) => {
             let status = refresh_status(host, cfg, "applied", &steps)?;
             set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
-            let mut applied = cfg.clone();
-            applied[WAN_APPLIED] = json!(true);
-            set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, &applied, true)?;
+            set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, cfg, true)?;
+            set_record_if_changed(host, RUNS_RESOURCE, RUN_APPLIED, cfg, true)?;
             Ok(status)
         }
         Err(apply_error) => {
@@ -191,10 +224,7 @@ fn apply_router_attempt(host: &Host, cfg: &Value, previous: &Value) -> Result<Va
             let mut restore_rollback_steps = Vec::new();
             if let Some(previous_config) = &previous_config {
                 let mut restore_compensations = Vec::new();
-                // A session this attempt has touched is dialed again, also
-                // when taking it back failed.
-                let dialed = dialed.filter(|_| !compensations.iter().any(|item| item.plugin == "pppoe_client"));
-                if let Err(restore_error) = apply_router_config(host, previous_config, dialed, &mut restore_steps, &mut restore_compensations) {
+                if let Err(restore_error) = apply_router_config(host, previous_config, &mut restore_steps, &mut restore_compensations) {
                     restore_rollback_steps = run_compensations(host, &restore_compensations);
                     restore_steps.push(failed_step("restore.previous", &restore_error));
                 }
@@ -222,14 +252,13 @@ fn apply_router_attempt(host: &Host, cfg: &Value, previous: &Value) -> Result<Va
     }
 }
 
-/// `dialed` is the configuration the PPPoE session was dialed with, if known.
 /// PPPoE Client answers a dial of a session that is up without looking at the
 /// settings, so changed ones need a disconnect first; with the same ones the
 /// session, and what WAN Core publishes about it, stay as they are.
-fn apply_router_config(host: &Host, cfg: &Value, dialed: Option<&Value>, steps: &mut Vec<Value>, compensations: &mut Vec<Compensation>) -> Result<()> {
+fn apply_router_config(host: &Host, cfg: &Value, steps: &mut Vec<Value>, compensations: &mut Vec<Compensation>) -> Result<()> {
     if js::text(&cfg["wan"]["mode"]) == "pppoe" {
-        let online = pppoe_session_up(host, &js::text(&cfg["wan"]["ref"]));
-        if online && dialed.is_some_and(|dialed| dial_settings(dialed) == dial_settings(cfg)) {
+        let online = pppoe_session(host, &js::text(&cfg["wan"]["ref"]));
+        if online.is_some() && dialed_with(host, cfg) {
             run_required_step(steps, "pppoe_client.dial", || Ok(json!({"phase": "unchanged"})))?;
         } else {
             let pppoe = pppoe_payload(cfg);
@@ -239,16 +268,18 @@ fn apply_router_config(host: &Host, cfg: &Value, dialed: Option<&Value>, steps: 
                 action: "disconnect",
                 payload: Ok(pppoe_disconnect_payload(cfg)),
             };
+            host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
             compensations.push(Compensation { name: "wan_core.teardown", plugin: "wan_core", action: "teardown", payload: Ok(wan_core_payload(cfg)) });
-            if online {
+            if let Some(session) = &online {
                 compensations.push(hangup());
-                run_required_step(steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_hangup_payload(cfg)))?;
+                run_required_step(steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_hangup_payload(cfg, session)))?;
             }
             run_required_step(steps, "wan_core.prepare_handoff", || call_action(host, "wan_core", "prepare_handoff", &wan_core_prepare_payload(cfg)))?;
-            if !online {
+            if online.is_none() {
                 compensations.push(hangup());
             }
             run_required_step(steps, "pppoe_client.dial", || call_action(host, "pppoe_client", "dial", &pppoe?))?;
+            set_record_if_changed(host, RUNS_RESOURCE, RUN_DIALED, cfg, true)?;
         }
     } else {
         run_required_step(steps, "wan.existing", || {
@@ -272,6 +303,8 @@ fn apply_router_config(host: &Host, cfg: &Value, dialed: Option<&Value>, steps: 
 fn teardown_router_attempt(host: &Host, cfg: &Value) -> Result<Value> {
     let mut steps = Vec::new();
     set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, cfg, false)?;
+    host.resources_delete(RUNS_RESOURCE, RUN_APPLIED)?;
+    host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
     run_step(&mut steps, "lan_core.teardown", || call_action(host, "lan_core", "teardown", &lan_payload(cfg)?));
     if js::text(&cfg["wan"]["mode"]) == "pppoe" {
         run_step(&mut steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_disconnect_payload(cfg)));
@@ -287,10 +320,6 @@ fn teardown_router_attempt(host: &Host, cfg: &Value) -> Result<Value> {
 }
 
 fn run_router_operation(host: &Host, operation: &Value) -> Result<Value> {
-    run_router_operation_with_secret(host, operation, None)
-}
-
-fn run_router_operation_with_secret(host: &Host, operation: &Value, live_password: Option<&Value>) -> Result<Value> {
     if !truthy(g(operation, "id")) {
         bail!("router operation is unavailable");
     }
@@ -306,30 +335,15 @@ fn run_router_operation_with_secret(host: &Host, operation: &Value, live_passwor
         let input = js::or(g(&claimed, "input"), &json!({})).clone();
         let kind = js::text(g(&claimed, "kind"));
         let result = if kind == ROUTER_APPLY_OPERATION {
-            let mut cfg = normalize_config(js::or(g(&input, "config"), &json!({})))?;
-            let stored = stored_config(host)?;
-            if let Some(pw) = live_password.filter(|v| !v.is_null() && v.as_str() != Some("__redacted__")) {
-                cfg["wan"]["pppoe"]["password"] = pw.clone();
-            } else if cfg["wan"]["pppoe"]["password"].as_str() == Some("__redacted__") || js::text(&cfg["wan"]["pppoe"]["password"]).is_empty() {
-                if let Some(prev) = &stored {
-                    cfg["wan"]["pppoe"]["password"] = prev["wan"]["pppoe"]["password"].clone();
-                }
-            }
-            let mut prev_record = js::or(g(&input, "previous"), &Value::Null).clone();
-            if let Some(prev) = &stored {
-                if truthy(g(&prev_record, "data"))
-                    && prev_record["data"]["wan"]["pppoe"]["password"].as_str() == Some("__redacted__")
-                {
-                    prev_record["data"]["wan"]["pppoe"]["password"] = prev["wan"]["pppoe"]["password"].clone();
-                }
-            }
-            apply_router_attempt(host, &cfg, &prev_record)?
+            let journaled = normalize_config(js::or(g(&input, "config"), &json!({})))?;
+            apply_router_attempt(host, &journaled, run_config(host, RUN_PENDING).as_ref())?
         } else if kind == ROUTER_TEARDOWN_OPERATION {
             teardown_router_attempt(host, &normalize_config(js::or(g(&input, "config"), &json!({})))?)?
         } else {
             bail!("unsupported router operation kind {kind}");
         };
         let completed = operations(host, "complete", json!([claimed["id"], claimed["revision"], js::or(&result, &json!({}))]))?;
+        host.resources_delete(RUNS_RESOURCE, RUN_PENDING)?;
         settle_router_operation_recovery(host)?;
         Ok(if truthy(g(&completed, "result")) { completed["result"].clone() } else { result })
     })();
@@ -342,6 +356,7 @@ fn run_router_operation_with_secret(host: &Host, operation: &Value, live_passwor
                 if let Err(journal_error) = operations(host, "fail", json!([current["id"], current["revision"], failure])) {
                     bail!("{error}; persist router operation failure: {journal_error}");
                 }
+                host.resources_delete(RUNS_RESOURCE, RUN_PENDING)?;
             }
             settle_router_operation_recovery(host)?;
             Err(error)
@@ -394,8 +409,11 @@ fn cancel_active_router_operation(host: &Host, reason: &str) -> Result<()> {
             json!([claimed["id"], claimed["revision"], {"phase": "cancelled", "state": {"cancelled_at": js::iso_now()}, "error": reason}]),
         )
     });
-    if let Err(error) = cancelled {
-        host.call("log.warn", json!([format!("cancel router operation failed: {error}")]))?;
+    match cancelled {
+        Ok(_) => host.resources_delete(RUNS_RESOURCE, RUN_PENDING)?,
+        Err(error) => {
+            host.call("log.warn", json!([format!("cancel router operation failed: {error}")]))?;
+        }
     }
     settle_router_operation_recovery(host)
 }
@@ -474,17 +492,23 @@ fn first_failed_step_message(steps: &[Value]) -> String {
     "router wizard failed".to_string()
 }
 
-/// Whether PPPoE Client holds a session of this WAN: the sessions it answers
-/// a dial for without dialing.
-fn pppoe_session_up(host: &Host, wan_ref: &str) -> bool {
+/// The session PPPoE Client holds for this WAN: one it answers a dial for
+/// without dialing.
+fn pppoe_session(host: &Host, wan_ref: &str) -> Option<Value> {
     let record = read_plugin_record(host, "pppoe_client", "sessions", "last");
     let session = g(&record, "data");
-    js::text(g(session, "desired_state")) != "down"
+    let up = js::text(g(session, "desired_state")) != "down"
         && js::is_true(g(session, "lcp_ready"))
         && !js::is_true(g(session, "padt_sent"))
         && truthy(g(session, "session_id"))
         && truthy(g(session, "ac_mac"))
-        && js::token(js::first(&[g(session, "profile_key"), g(session, "wan_id"), &json!("default")])) == wan_ref
+        && js::token(js::first(&[g(session, "profile_key"), g(session, "wan_id"), &json!("default")])) == wan_ref;
+    up.then(|| session.clone())
+}
+
+/// Whether the session was dialed with the settings of this configuration.
+fn dialed_with(host: &Host, cfg: &Value) -> bool {
+    run_config(host, RUN_DIALED).is_some_and(|dialed| dial_settings(&dialed) == dial_settings(cfg))
 }
 
 /// The settings a PPPoE session is dialed with. The NAT source address in the
@@ -494,25 +518,34 @@ fn dial_settings(cfg: &Value) -> [&Value; 5] {
     [&wan["mode"], &wan["ref"], &wan["local_interface"], &wan["mtu"], &wan["pppoe"]]
 }
 
-/// What the LAN is left without although LAN Core applied it.
-fn lan_warnings(cfg: &Value, lan_status: &Value) -> Vec<Value> {
+/// What the LAN is left without although LAN Core applied it, or that it does
+/// not run although it is `expected` to.
+fn lan_warnings(cfg: &Value, lan_status: &Value, expected: bool) -> Vec<Value> {
     let data = g(lan_status, "data");
     let mut warnings = Vec::new();
-    if !matches!(js::text(g(data, "phase")).as_str(), "applied" | "partial") {
-        return warnings;
-    }
     let mut add = |code: &str, items: Vec<Value>| {
         if !items.is_empty() {
             warnings.push(json!({"code": code, "items": items}));
         }
     };
+    if !matches!(js::text(g(data, "phase")).as_str(), "applied" | "partial") {
+        if expected {
+            add("lan_down", vec![cfg["lan"]["bridge"].clone()]);
+        }
+        return warnings;
+    }
     add("lan_ports_missing", js::array(g(data, "missing_ports")));
     let failed = js::array(g(data, "failed_ports"));
     add("lan_ports_failed", failed.iter().map(|port| json!(format!("{}: {}", js::text(g(port, "name")), js::text(g(port, "error"))))).collect());
     add("lan_ports_offload", js::array(g(g(data, "member_gro"), "errors")));
     let dhcp = g(data, "dhcpv4_plan");
-    if js::is_true(g(dhcp, "enabled")) && js::text(g(dhcp, "dns_mode")) != "disabled" && js::array(g(dhcp, "dns_servers")).is_empty() {
-        add("lan_dns_missing", vec![g(data, "bridge").clone()]);
+    if js::is_true(g(dhcp, "enabled")) && js::array(g(dhcp, "dns_servers")).is_empty() {
+        match js::text(g(dhcp, "dns_mode")).as_str() {
+            "disabled" => {}
+            // DHCPv4 hands out IPv4 servers only.
+            "manual" => add("lan_dns_no_ipv4", vec![g(data, "bridge").clone()]),
+            _ => add("lan_dns_missing", vec![g(data, "bridge").clone()]),
+        }
     }
     let nat = g(data, "egress_nat_plan");
     if js::is_true(&cfg["lan"]["auto_egress_nat"]) && js::is_false(g(nat, "enabled")) {
@@ -544,10 +577,10 @@ fn refresh_status(host: &Host, cfg: &Value, phase: &str, steps: &[Value]) -> Res
     let egress_plan = read_plugin_record(host, "lan_core", "egress_nat_plans", &lan_id);
     let pppoe_link = if pppoe { read_plugin_record(host, "pppoe_client", "wan_links", &wan_ref) } else { not_used_record("pppoe disabled") };
     let pppoe_last = if pppoe { read_plugin_record(host, "pppoe_client", "sessions", "last") } else { not_used_record("pppoe disabled") };
-    let warnings = lan_warnings(cfg, &lan_status);
+    let warnings = lan_warnings(cfg, &lan_status, matches!(phase, "applied" | "partial"));
     let phase = match phase {
-        "applied" | "partial" if warnings.is_empty() => "applied",
-        "applied" | "partial" => "partial",
+        "partial" if warnings.is_empty() => "applied",
+        "applied" if !warnings.is_empty() => "partial",
         other => other,
     };
     Ok(json!({
@@ -659,7 +692,7 @@ fn require_service_endpoint(host: &Host, plugin_id: &str, endpoint_kind: &str, e
 
 fn load_config_from_payload(host: &Host, payload: &Value) -> Result<Value> {
     let previous = stored_config(host)?;
-    let mut cfg = normalize_config(&js::merge(previous.as_ref().unwrap_or(&json!({})), payload))?;
+    let mut cfg = normalize_config(&merge_config(previous.as_ref().unwrap_or(&json!({})), payload))?;
     let wan = if truthy(g(payload, "wan")) { g(payload, "wan") } else { payload };
     let pppoe = js::or(g(wan, "pppoe"), &json!({})).clone();
     let password = first_defined(&[g(&pppoe, "password"), g(wan, "password"), g(payload, "pppoe_password"), g(payload, "password")]);
@@ -672,6 +705,33 @@ fn load_config_from_payload(host: &Host, payload: &Value) -> Result<Value> {
         _ => {}
     }
     Ok(cfg)
+}
+
+/// The payload over the stored configuration, field by field: the page sends
+/// the fields it shows, and the others keep their values.
+fn merge_config(stored: &Value, payload: &Value) -> Value {
+    let mut merged = js::merge(stored, payload);
+    for part in ["wan", "lan"] {
+        if g(payload, part).is_object() {
+            merged[part] = js::merge(g(stored, part), g(payload, part));
+        }
+    }
+    let pppoe = g(g(payload, "wan"), "pppoe");
+    if pppoe.is_object() {
+        merged["wan"]["pppoe"] = js::merge(g(g(stored, "wan"), "pppoe"), pppoe);
+    }
+    // Whether a bridge is protected goes by its name, unless it was said.
+    if g(g(payload, "lan"), "preserve_bridge").is_null() && g(g(&merged, "lan"), "bridge") != g(g(stored, "lan"), "bridge") {
+        if let Some(lan) = merged.get_mut("lan").and_then(Value::as_object_mut) {
+            lan.remove("preserve_bridge");
+        }
+    }
+    merged
+}
+
+fn run_config(host: &Host, key: &str) -> Option<Value> {
+    let record = host.resources_get(RUNS_RESOURCE, key).ok().flatten()?;
+    normalize_config(&record["data"]).ok()
 }
 
 fn stored_config(host: &Host) -> Result<Option<Value>> {
@@ -917,13 +977,16 @@ fn pppoe_disconnect_payload(cfg: &Value) -> Value {
     })
 }
 
-/// Ends the session that is up: PPPoE Client knows the interface it runs on,
-/// the configuration at hand may name another one.
-fn pppoe_hangup_payload(cfg: &Value) -> Value {
+/// Ends the session that is up, on the interface it runs on: the configuration
+/// at hand and the profile stored in PPPoE Client may name another one.
+fn pppoe_hangup_payload(cfg: &Value, session: &Value) -> Value {
     let mut payload = pppoe_disconnect_payload(cfg);
     if let Some(fields) = payload.as_object_mut() {
-        fields.remove("interface");
         fields.remove("local_interface");
+        match js::text(g(session, "interface")).as_str() {
+            "" => fields.remove("interface"),
+            interface => fields.insert("interface".to_string(), json!(interface)),
+        };
     }
     payload
 }
@@ -934,14 +997,6 @@ fn strip_config_password(cfg: &Value) -> Value {
         if pppoe.get("password").and_then(Value::as_str).is_some_and(|pw| !pw.is_empty()) {
             pppoe.insert("password".to_string(), json!("__redacted__"));
         }
-    }
-    copy
-}
-
-fn strip_record_password(record: &Value) -> Value {
-    let mut copy = record.clone();
-    if let Some(data) = copy.get_mut("data") {
-        *data = strip_config_password(data);
     }
     copy
 }

@@ -112,6 +112,7 @@
         'zh-CN': {
           'status.idle': '空闲',
           'status.loading': '加载中',
+          'status.checking': '检查中',
           'status.applying': '应用中',
           'status.applied': '已应用',
           'status.partial': '部分应用',
@@ -216,10 +217,12 @@
           'error.usernameRequired': '请填写 PPPoE 用户名。',
           'error.dnsRequired': '手动指定 DNS 时至少填写一个服务器。',
           'error.noDNS': '系统已有 WAN 没有可继承的 DNS：请手动指定 DNS 服务器，或选择不下发。',
+          'warning.lan_down': 'LAN 没有在运行：Bridge {{items}} 在 LAN 页被停用，或上次应用失败。',
           'warning.lan_ports_missing': '找不到这些 LAN 端口：{{items}}。端口出现后会自动加入。',
           'warning.lan_ports_failed': '这些 LAN 端口没有加入 Bridge：{{items}}',
           'warning.lan_ports_offload': '有 LAN 端口的网卡卸载设置失败：{{items}}',
           'warning.lan_dns_missing': 'LAN 设备没有拿到 DNS：还不知道 WAN 的 DNS 服务器。',
+          'warning.lan_dns_no_ipv4': 'LAN 设备通过 DHCPv4 拿不到 DNS：手动填写的服务器里没有 IPv4 地址。',
           'warning.lan_nat_off': 'LAN 还不能上网：Egress NAT 没有启用，WAN 出口可能还没有就绪。',
           'stat.phase': '阶段',
           'stat.mode': 'WAN',
@@ -261,6 +264,7 @@
         'en-US': {
           'status.idle': 'Idle',
           'status.loading': 'Loading',
+          'status.checking': 'Checking',
           'status.applying': 'Applying',
           'status.applied': 'Applied',
           'status.partial': 'Partly applied',
@@ -365,10 +369,12 @@
           'error.usernameRequired': 'Enter the PPPoE username.',
           'error.dnsRequired': 'Manual DNS needs at least one server.',
           'error.noDNS': 'The existing system WAN has no DNS to inherit: enter DNS servers manually, or do not distribute DNS.',
+          'warning.lan_down': 'The LAN is not running: bridge {{items}} was turned off on the LAN page, or its last apply failed.',
           'warning.lan_ports_missing': 'LAN ports not found: {{items}}. They join once they appear.',
           'warning.lan_ports_failed': 'LAN ports that did not join the bridge: {{items}}',
           'warning.lan_ports_offload': 'Offload settings failed on LAN ports: {{items}}',
           'warning.lan_dns_missing': 'LAN devices get no DNS: the DNS servers of the WAN are not known yet.',
+          'warning.lan_dns_no_ipv4': 'LAN devices get no DNS over DHCPv4: none of the servers entered has an IPv4 address.',
           'warning.lan_nat_off': 'The LAN has no internet access yet: Egress NAT is off, the WAN egress may not be ready.',
           'stat.phase': 'Phase',
           'stat.mode': 'WAN',
@@ -753,10 +759,12 @@
       // Edits not applied yet: shown in the status; Reload asks before dropping them.
       let dirty = false;
       let dnsModeChosen = false;
-      // The WAN settings the last apply put in force, as far as the page knows.
-      let appliedWAN = null;
+      // What was sent with an apply whose answer got lost, until the form changes.
+      let awaiting = null;
       function markDirty(event) {
-        if (dirty || (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button'))) return;
+        if (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button')) return;
+        awaiting = null;
+        if (dirty) return;
         dirty = true;
         setStatus('status.unsaved');
       }
@@ -807,7 +815,6 @@
         const wan = data.wan || data;
         const pppoe = wan.pppoe || wan;
         const lan = data.lan || data;
-        appliedWAN = data.wan_applied === true ? data.wan : null;
         wanMode.value = wan.mode || data.wan_mode || 'existing';
         wanEgress.value = wan.egress_interface || data.wan_egress_interface || '';
         wanSource.value = wan.source_ip || data.wan_egress_source_ip || '';
@@ -841,6 +848,7 @@
         updateModeVisibility();
         updateLANAddressingVisibility();
         dirty = false;
+        awaiting = null;
       }
 
       // A new form starts with the DNS mode that works for its WAN: an existing
@@ -857,7 +865,8 @@
           const record = await F.data.get('status', CONFIG_KEY);
           lastStatus = record.data || null;
         } catch (e) {
-          lastStatus = null;
+          // Without an answer the page keeps showing what it knows.
+          if (e && e.status === 404) lastStatus = null;
         }
         renderStatus();
         renderTopology();
@@ -867,7 +876,7 @@
         setStatus('status.refreshing');
         try {
           const response = await F.action('refresh_status', {});
-          const live = response && response.result ? response.result : response;
+          const live = resultOf(response);
           if (live && typeof live === 'object' && live.phase) {
             lastStatus = live;
             renderStatus();
@@ -875,7 +884,11 @@
           } else {
             await loadStatusOnly();
           }
-          setStatus(dirty ? 'status.unsaved' : 'status.idle');
+          if (awaiting && await inForce(awaiting)) formApplied(awaiting);
+          else {
+            if (awaiting) dirty = true;
+            setStatus(dirty ? 'status.unsaved' : 'status.idle');
+          }
         } catch (e) {
           setStatus('status.failed');
           notifyError(e);
@@ -890,25 +903,30 @@
         try { return new URL('http://[' + address + ']').hostname.slice(1, -1); } catch (e) { return address; }
       }
 
-      // The addresses the LAN has now that the form takes away. The panel may
-      // be open on one of them, and it is the gateway of the LAN's devices.
-      function leavingAddresses(next) {
-        const lan = (lastStatus && lastStatus.downstream && lastStatus.downstream.lan_core) || {};
-        const data = lan.data || {};
-        const held = lan.phase !== 'deleted' && Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
-        const kept = next.map(hostPart);
-        return held.map(hostPart).filter(function (address) { return address && !/^fe[89ab]/.test(address) && !kept.includes(address); });
+      function resultOf(response) { return response && response.result ? response.result : response; }
+
+      // Whether an apply whose answer got lost has put its configuration in force.
+      async function inForce(body) {
+        try {
+          return (resultOf(await F.action('check_router', body)) || {}).in_force === true;
+        } catch (e) {
+          return false;
+        }
       }
 
-      // Whether the apply ends a PPPoE session that is up: the plugin does so
-      // for settings other than those the session was dialed with.
-      function redials(wan) {
-        const session = (lastStatus && lastStatus.downstream && lastStatus.downstream.pppoe_last && lastStatus.downstream.pppoe_last.data) || {};
-        const online = session.lcp_ready === true && !session.padt_sent && session.desired_state !== 'down' && !!session.session_id;
-        if (wan.mode !== 'pppoe' || !online) return false;
-        if (!appliedWAN || appliedWAN.mode !== 'pppoe') return true;
-        const before = appliedWAN.pppoe || {};
-        return Object.keys(wan.pppoe).some(function (name) { return String(wan.pppoe[name]) !== String(before[name] == null ? '' : before[name]); });
+      // The form shows what is in force now.
+      function formApplied(body) {
+        if (body.wan.pppoe) {
+          pppoePasswordStored = true;
+          pppoePassword.value = '';
+        }
+        syncPasswordPlaceholder();
+        dnsModeChosen = true;
+        dirty = false;
+        awaiting = null;
+        const partial = !!lastStatus && lastStatus.phase === 'partial';
+        setStatus(partial ? 'status.partial' : 'status.applied');
+        return partial;
       }
 
       // Nothing answered: neither the daemon nor a refusal of the panel.
@@ -932,16 +950,27 @@
       async function applyRouter(button) {
         if (readOnly() || pendingButton) return;
         let body;
-        let leaving = [];
-        let to = '';
+        let check;
+        setBusy(button, true, T('status.checking'));
         try {
           body = payload();
-          leaving = leavingAddresses(body.lan.addresses);
-          to = body.lan.addresses.map(hostPart).join(', ');
-          const redial = redials(body.wan);
-          const message = [];
-          if (leaving.length) message.push(T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }));
-          if (redial) message.push(T('confirm.redialMessage'));
+          // The plugin refuses what cannot work, and knows what the apply cuts off.
+          check = resultOf(await F.action('check_router', body)) || {};
+        } catch (e) {
+          setStatus('status.failed');
+          notifyError(refusal(e));
+          return;
+        } finally {
+          setBusy(button, false);
+        }
+        // The panel may be open on an address that leaves, and it is the
+        // gateway of the LAN's devices.
+        const leaving = check.leaving_addresses || [];
+        const to = body.lan.addresses.map(hostPart).join(', ');
+        const message = [];
+        if (leaving.length) message.push(T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }));
+        if (check.redial) message.push(T('confirm.redialMessage'));
+        try {
           if (message.length && !await F.confirm({
             title: T(leaving.length ? 'confirm.addressTitle' : 'confirm.redialTitle'),
             message: message.join(' '),
@@ -961,31 +990,24 @@
           // The plugin stores the configuration once it is in force; until then
           // the stored one is what a failed apply goes back to.
           await F.action('apply_router', body);
-          appliedWAN = body.wan;
-          if (body.wan.pppoe) {
-            pppoePasswordStored = true;
-            pppoePassword.value = '';
-            appliedWAN.pppoe.password = '__redacted__';
-          }
-          syncPasswordPlaceholder();
-          dirty = false;
           await loadStatusOnly();
-          const partial = !!lastStatus && lastStatus.phase === 'partial';
-          setStatus(partial ? 'status.partial' : 'status.applied');
-          if (partial) notify(T('toast.partial'), 4200, 'warning');
+          if (formApplied(body)) notify(T('toast.partial'), 4200, 'warning');
           else notify(T('toast.applied'));
         } catch (e) {
           if (!answerLost(e)) {
             setStatus('status.failed');
             notifyError(refusal(e));
             await loadStatusOnly();
-          } else if (leaving.length) {
-            dirty = false;
-            setStatus('status.addressMoved');
-            notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
           } else {
-            setStatus('status.noAnswer');
-            notify(T('toast.noAnswer'), 10000, 'warning');
+            awaiting = body;
+            if (leaving.length) {
+              dirty = false;
+              setStatus('status.addressMoved');
+              notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
+            } else {
+              setStatus('status.noAnswer');
+              notify(T('toast.noAnswer'), 10000, 'warning');
+            }
           }
         } finally {
           setBusy(button, false, T('action.apply'));
@@ -1148,6 +1170,7 @@
       });
       pppoeRandomMac.addEventListener('change', updateModeVisibility);
       [wanEgress, lanBridge].forEach((node) => node.addEventListener('input', renderTopology));
+      lanDNSServers.addEventListener('input', function () { dnsModeChosen = true; });
       lanDNSMode.addEventListener('change', function () {
         dnsModeChosen = true;
         updateLANAddressingVisibility();
