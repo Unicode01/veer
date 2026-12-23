@@ -984,7 +984,7 @@ fn whom_to_follow_changes_without_the_rest_of_the_configuration() {
     config.hosts.add("nas.lan", &["192.168.1.5".parse().unwrap()]).unwrap();
     let dns = serve(config);
     let follow = |client: &str| Follow { interfaces: vec![String::new()], prefixes: vec![(Prefix::parse(client).unwrap(), 2)], ..Follow::default() };
-    let change = |groups: Vec<Group>, follow: Follow| dns.service.request(WAIT, |reply| Control::Follow { configured: 2, groups, follow, reply }).unwrap();
+    let change = |groups: Vec<Group>, follow: Follow| assert!(dns.service.request(WAIT, |reply| Control::Follow { configured: 2, groups, follow, reply }).unwrap());
     let from = |last: u8, name: &str| ask_from(dns.udp, &format!("127.0.0.{last}"), name);
     assert_eq!(addresses(&from(2, "www.example")), ["192.0.2.1"]);
     change(vec![group("vpn:hk", &[hk.address])], follow("127.0.0.2"));
@@ -1227,4 +1227,316 @@ fn the_query_log_says_what_became_of_each_query() {
     dns.service.request(WAIT, |reply| Control::Configure(Box::new(Config { query_log: false, ..logged }), reply)).unwrap();
     dns.ask(&query(1, "nas.lan", TYPE_A, None));
     assert_eq!((log("")["total"].as_u64(), log("")["enabled"].as_bool()), (Some(0), Some(false)));
+}
+
+// ---- limits and turns ----------------------------------------------------
+
+#[test]
+fn a_query_over_tcp_that_is_refused_at_once_is_in_the_query_log() {
+    let upstream = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let mut config = config(&[]);
+    config.groups.push(group("office", &[upstream.address]));
+    config.rules = Arc::new(Rules::new(vec![rule_set("corp", Action::Forward, 1, &["corp.example"])]));
+    config.query_log = true;
+    let dns = serve(config);
+    let replies = dns.ask_tcp(&[query(1, "www.example", TYPE_A, None)]);
+    assert_eq!(rcode(&replies[0]), RCODE_SERVFAIL);
+    assert_eq!(addresses(&dns.ask_tcp(&[query(2, "git.corp.example", TYPE_A, None)])[0]), ["192.0.2.1"]);
+    let log = dns.service.request(WAIT, |reply| Control::Log(Wanted { limit: 50, ..Wanted::default() }, reply)).unwrap();
+    let lines: Vec<String> = log["entries"].as_array().unwrap().iter().map(|entry| ["client", "name", "source"].map(|name| entry[name].as_str().unwrap()).join(" ")).collect();
+    assert_eq!(lines, ["127.0.0.1 git.corp.example upstream", "127.0.0.1 www.example failed"]);
+}
+
+/// Asks for `count` names of their own from `address`, without waiting for
+/// the answers.
+fn ask_many(dns: &Dns, address: &str, label: &str, count: u16) -> StdUdpSocket {
+    let socket = StdUdpSocket::bind((address, 0)).unwrap();
+    let before = dns.stats()["udp"].as_u64().unwrap();
+    for n in 1..=count {
+        socket.send_to(&query(n, &format!("{label}{n}.example"), TYPE_A, None), dns.udp).unwrap();
+        // The socket's buffer does not have to hold them all.
+        if n % 100 == 0 || n == count {
+            eventually(|| dns.stats()["udp"] == before + n as u64);
+        }
+    }
+    socket
+}
+
+/// `default`, asking `main`, and two exits, of 127.0.0.2 and 127.0.0.3.
+fn exits_config(main: SocketAddr, hk: SocketAddr, us: SocketAddr) -> Config {
+    let mut config = config(&[main]);
+    config.query_deadline = Duration::from_secs(30);
+    config.stale_seconds = 60;
+    config.groups.extend([group("vpn:hk", &[hk]), group("vpn:us", &[us])]);
+    let prefixes = [("127.0.0.2", 1), ("127.0.0.3", 2)].map(|(client, group)| (Prefix::parse(client).unwrap(), group)).to_vec();
+    config.follow = Follow { interfaces: vec![String::new()], prefixes, ..Follow::default() };
+    config
+}
+
+#[test]
+fn an_exit_that_swallows_everything_leaves_the_other_names_alone() {
+    let main = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[192, 0, 2, 1]])]);
+    let silent = FakeUpstream::udp(|_, _| Vec::new());
+    let us = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[10, 9, 0, 2]])]);
+    let dns = serve(exits_config(main.address, silent.address, us.address));
+    let from = |last: u8, name: &str| ask_from(dns.udp, &format!("127.0.0.{last}"), name);
+    assert_eq!([1, 3].map(|client| addresses(&from(client, "kept.example"))), [["192.0.2.1"], ["10.9.0.2"]]);
+
+    let _waiting = ask_many(&dns, "127.0.0.2", "n", 600);
+    assert_eq!(dns.stats()["inflight"], MAX_INFLIGHT / 4);
+    assert_eq!(addresses(&from(1, "www.example")), ["192.0.2.1"]);
+    assert_eq!(addresses(&from(3, "www.example")), ["10.9.0.2"]);
+
+    // Nor does it keep answers past their TTL from being replaced.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!([1, 3].map(|client| answer_records(&from(client, "kept.example"))[0].ttl), [5, 5]);
+    eventually(|| asked(&main, "kept") == 2 && asked(&us, "kept") == 2);
+
+    // Without exits one group may have every place.
+    drop(dns);
+    let mut config = config(&[silent.address]);
+    config.query_deadline = Duration::from_secs(30);
+    let dns = serve(config);
+    let _waiting = ask_many(&dns, "127.0.0.1", "n", 300);
+    assert_eq!(dns.stats()["inflight"], 300);
+}
+
+#[test]
+fn the_exits_have_one_half_together_and_each_of_several_half_of_it() {
+    let main = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let silent = FakeUpstream::udp(|_, _| Vec::new());
+    let both = exits_config(main.address, silent.address, silent.address);
+    let inflight = |config: &Config, clients: &[&str]| {
+        let dns = serve(config.clone());
+        let _waiting: Vec<StdUdpSocket> = clients.iter().map(|client| ask_many(&dns, client, "n", 300)).collect();
+        assert_eq!(addresses(&ask_from(dns.udp, "127.0.0.1", "www.example")), ["192.0.2.1"]);
+        dns.stats()["inflight"].as_u64().unwrap() as usize
+    };
+    assert_eq!(inflight(&both, &["127.0.0.2"]), MAX_INFLIGHT / 4);
+    assert_eq!(inflight(&both, &["127.0.0.2", "127.0.0.3"]), MAX_INFLIGHT / 2);
+    // Two servers asked at once: each query has two sockets.
+    let mut pairs = both.clone();
+    pairs.groups[1] = group("vpn:hk", &[silent.address, silent.address]);
+    assert_eq!(inflight(&pairs, &["127.0.0.2"]), MAX_EXCHANGES / 4 / 2);
+    // The other exit is not applied and asks nobody.
+    let mut one = both;
+    one.groups[2] = group("vpn:us", &[]);
+    assert_eq!(inflight(&one, &["127.0.0.2"]), MAX_INFLIGHT / 2);
+}
+
+#[test]
+fn an_exit_that_went_silent_does_not_take_every_place_for_renewals() {
+    let main = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[192, 0, 2, 1]])]);
+    let us = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[10, 9, 0, 2]])]);
+    let names = MAX_REFRESHES + 8;
+    let hk = FakeUpstream::udp(move |query, before| if before < names { vec![a_response(query, 1, &[[10, 9, 0, 1]])] } else { Vec::new() });
+    let dns = serve(exits_config(main.address, hk.address, us.address));
+    let from = |last: u8, name: &str| addresses(&ask_from(dns.udp, &format!("127.0.0.{last}"), name));
+    let ask_all = || (0..names).for_each(|n| assert_eq!(from(2, &format!("n{n}.example")), ["10.9.0.1"]));
+    let ask_others = || [1, 3].map(|client| from(client, "kept.example"));
+    ask_others();
+    ask_all();
+    std::thread::sleep(Duration::from_millis(1100));
+    ask_all();
+    ask_others();
+    eventually(|| asked(&main, "kept") == 2 && asked(&us, "kept") == 2);
+    assert_eq!(dns.stats()["refreshes"], MAX_REFRESHES / 4 + 2);
+}
+
+fn framed(message: &[u8]) -> Vec<u8> {
+    [&(message.len() as u16).to_be_bytes()[..], message].concat()
+}
+
+/// Copies of a question under way get no answers, so no limit on those ends
+/// it.
+#[test]
+fn a_tcp_client_that_never_pauses_does_not_keep_the_others_waiting() {
+    let answers = answers_with([192, 0, 2, 1]);
+    let upstream = FakeUpstream::udp(move |query, before| if asks_for(query, "flood") { Vec::new() } else { answers(query, before) });
+    let dns = serve(config(&[upstream.address]));
+    let mut stream = StdTcpStream::connect(dns.tcp).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let flood = std::thread::spawn(move || {
+        let copies = framed(&query(1, "flood.example", TYPE_A, None)).repeat(4000);
+        while !stopping.load(Ordering::Acquire) && stream.write_all(&copies).is_ok() {}
+    });
+    eventually(|| dns.stats()["tcp"] != 0);
+    for id in 0..20 {
+        let started = Instant::now();
+        let reply = dns.try_ask(&query(id, &format!("n{id}.example"), TYPE_A, None), Duration::from_secs(2));
+        assert_eq!(addresses(&reply.expect("no answer")), ["192.0.2.1"], "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::Release);
+    flood.join().unwrap();
+}
+
+#[test]
+fn a_tcp_client_that_asks_faster_than_it_reads_gets_every_answer() {
+    let mut hosts = Hosts::default();
+    let many: Vec<IpAddr> = (1..=32).map(|n| [192, 168, 1, n].into()).collect();
+    hosts.add("many.lan", &many).unwrap();
+    let dns = serve(Config { hosts, ..config(&[]) });
+    let mut stream = StdTcpStream::connect(dns.tcp).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    // The answers are more than the buffers of both ends hold.
+    let total = 20_000u16;
+    let questions: Vec<u8> = (0..total).flat_map(|id| framed(&query(id, "many.lan", TYPE_A, None))).collect();
+    let mut writer = stream.try_clone().unwrap();
+    let written = std::thread::spawn(move || writer.write_all(&questions));
+    std::thread::sleep(Duration::from_millis(300));
+    for id in 0..total {
+        let reply = read_frame(&mut stream).unwrap_or_else(|| panic!("no answer to question {id}"));
+        assert_eq!((parse_response(&reply).unwrap().id, addresses(&reply).len()), (id, many.len()));
+    }
+    written.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_tcp_client_that_sends_nothing_more_still_gets_its_answers() {
+    let upstream = FakeUpstream::udp(answers_with([192, 0, 2, 1]));
+    let mut config = config(&[upstream.address]);
+    config.hosts.add("nas.lan", &[[192, 168, 1, 2].into()]).unwrap();
+    let dns = serve(config);
+    let mut stream = StdTcpStream::connect(dns.tcp).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let questions = ["nas.lan", "one.example", "two.example"].iter().zip(1..).flat_map(|(name, id)| framed(&query(id, name, TYPE_A, None)));
+    stream.write_all(&questions.collect::<Vec<u8>>()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut answered: Vec<u16> = std::iter::from_fn(|| read_frame(&mut stream)).map(|reply| parse_response(&reply).unwrap().id).collect();
+    answered.sort();
+    assert_eq!(answered, [1, 2, 3]);
+    eventually(|| dns.stats()["clients"] == 0);
+}
+
+/// The service without its thread: the test runs the rounds of its loop.
+fn by_hand(config: Config) -> Server {
+    let mut server = Server::new(Poll::new().unwrap(), MockHost::new().host());
+    let listeners = server.configure(config, Instant::now());
+    assert!(listeners[0].listening(), "{:?}", listeners[0]);
+    server
+}
+
+fn round(server: &mut Server) {
+    let mut events = Events::with_capacity(64);
+    server.poll.poll(&mut events, Some(Duration::from_millis(20))).unwrap();
+    let now = Instant::now();
+    for token in std::mem::take(&mut server.backlog) {
+        server.ready(token, now);
+    }
+    for event in events.iter() {
+        server.ready(event.token().0, now);
+    }
+}
+
+#[test]
+fn whom_to_follow_is_not_put_on_a_configuration_it_was_not_made_for() {
+    let mut server = by_hand(config(&[]));
+    let exit = || vec![group("vpn:hk", &[])];
+    let follow = |group: usize| Follow { interfaces: vec![String::new()], prefixes: vec![(Prefix::parse("127.0.0.2").unwrap(), group as u16)], ..Follow::default() };
+    let keys = |server: &Server| server.config.groups.iter().map(|group| group.key.clone()).collect::<Vec<_>>();
+    assert!(server.follow(1, exit(), follow(1), Instant::now()));
+    let before = keys(&server);
+    assert_eq!(before.last().unwrap(), "vpn:hk");
+    // Made for a second group of the user's own.
+    assert!(!server.follow(2, exit(), follow(2), Instant::now()));
+    assert_eq!(keys(&server), before);
+    assert!(server.follow(1, Vec::new(), Follow::default(), Instant::now()));
+    assert_eq!(keys(&server).len(), 1);
+}
+
+#[test]
+fn a_busy_socket_waits_for_its_next_turn_once() {
+    let mut server = by_hand(config(&[]));
+    let (udp, udp_address) = server.listeners[0].udp.unwrap();
+    let client = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..2 * UDP_BATCH + 10 {
+        client.send_to(&[0; 3], udp_address).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let now = Instant::now();
+    server.ready(udp, now);
+    assert_eq!((server.stats.udp, &server.backlog), (UDP_BATCH as u64, &vec![udp]));
+    server.ready(udp, now);
+    assert_eq!((server.stats.udp, &server.backlog), (2 * UDP_BATCH as u64, &vec![udp]));
+    eventually(|| {
+        round(&mut server);
+        server.stats.udp == 2 * UDP_BATCH as u64 + 10 && server.backlog.is_empty()
+    });
+}
+
+#[test]
+fn connections_and_what_comes_over_them_are_taken_a_part_at_a_time() {
+    let silent = FakeUpstream::udp(|_, _| Vec::new());
+    let mut server = by_hand(config(&[silent.address]));
+    let (tcp, tcp_address) = server.listeners[0].tcp.unwrap();
+    let mut streams: Vec<StdTcpStream> = (0..ACCEPT_BATCH + 3).map(|_| StdTcpStream::connect(tcp_address).unwrap()).collect();
+    server.ready(tcp, Instant::now());
+    assert_eq!((server.clients.len(), &server.backlog), (ACCEPT_BATCH, &vec![tcp]));
+    round(&mut server);
+    assert_eq!((server.clients.len(), server.backlog.len()), (streams.len(), 0));
+
+    let local = streams[0].local_addr().unwrap();
+    let client = *server.clients.iter().find(|(_, client)| client.stream.peer_addr().unwrap() == local).unwrap().0;
+    let question = framed(&query(1, "slow.example", TYPE_A, None));
+    let turn = CLIENT_BATCH * QUERY_BUFFER / question.len();
+    streams[0].write_all(&question.repeat(2 * turn + 10)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    server.ready(client, Instant::now());
+    assert_eq!((server.stats.tcp, &server.backlog), (turn as u64, &vec![client]));
+    server.ready(client, Instant::now());
+    assert_eq!(server.backlog, [client]);
+    eventually(|| {
+        round(&mut server);
+        server.stats.tcp == 2 * turn as u64 + 10 && server.backlog.is_empty()
+    });
+    assert_eq!((server.queries.len(), server.stats.coalesced), (1, 2 * turn as u64 + 9));
+
+    // One that is gone when its turn comes is nobody's trouble.
+    streams[0].write_all(&question.repeat(turn + 10)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    server.ready(client, Instant::now());
+    server.close_client(client);
+    round(&mut server);
+    assert!(server.backlog.is_empty());
+}
+
+#[test]
+fn the_loop_sleeps_without_a_timeout_once_nothing_is_under_way() {
+    let first = FakeUpstream::udp(|query, _| if asks_for(query, "slow") { Vec::new() } else { vec![a_response(query, 300, &[[192, 0, 2, 1]])] });
+    let mut server = by_hand(in_order(&[first.address, first.address], 200));
+    let (udp, tcp) = (server.listeners[0].udp.unwrap().1, server.listeners[0].tcp.unwrap().1);
+    let client = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(server.timeout(Instant::now()), None);
+
+    client.send_to(&query(1, "www.example", TYPE_A, None), udp).unwrap();
+    eventually(|| {
+        round(&mut server);
+        server.cache.len() == 1
+    });
+    assert_eq!(server.timeout(Instant::now()), None);
+
+    // A connection has its timer as long as it is open.
+    let stream = StdTcpStream::connect(tcp).unwrap();
+    eventually(|| {
+        round(&mut server);
+        server.clients.len() == 1
+    });
+    assert!(server.timeout(Instant::now()).is_some_and(|timeout| timeout > Duration::from_secs(5)));
+    // And so has a question, under one that is over.
+    client.send_to(&query(2, "slow.example", TYPE_A, None), udp).unwrap();
+    eventually(|| {
+        round(&mut server);
+        server.queries.len() == 1
+    });
+    assert!(server.timeout(Instant::now()).is_some_and(|timeout| timeout <= Duration::from_millis(200)));
+    server.fire_timers(Instant::now() + Duration::from_secs(4));
+    assert!(server.queries.is_empty());
+    drop(stream);
+    eventually(|| {
+        round(&mut server);
+        server.clients.is_empty()
+    });
+    assert_eq!(server.timeout(Instant::now()), None);
 }

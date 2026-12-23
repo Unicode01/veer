@@ -46,7 +46,7 @@ handler (main instance, serial)                 service thread (event loop, one 
 
 - The event loop uses `mio` (a dependency the workspace has already), which is epoll on Linux and runs on Windows as well, so the tests with real sockets run on both.
 - One thread: neither the cache nor the table of queries in flight needs a lock. On the test machine a cache hit is one `recvfrom`, one hash lookup and one `sendto`.
-- No periodic timers: the expiry of cache entries is checked when they are queried, and when the cache is full the least recently used entry goes; the event loop waits with a timeout only while upstream queries are in flight.
+- No periodic timers: the expiry of cache entries is checked when they are queried, and when the cache is full the least recently used entry goes; the event loop waits with a timeout only while an upstream query is in flight or a connection (of a TCP client, or to an upstream over TLS) is open. A socket with a lot to read gets a bounded turn, and then the others, the timers and the control messages have theirs.
 - F1: `veer_plugin::service::ServiceThread` (SDK) takes care of the thread's life cycle: starting it, sending control messages that wake it, stopping it and waiting for it when the plugin is unloaded or the instance destroyed, and telling the main instance through `host.post` when the thread panics. The UPnP plugin will share it later.
 
 ## 4. Handling a query
@@ -75,7 +75,7 @@ When an answer is larger than the UDP size the client can receive (the value dec
 - When an answer has TC, the same server is asked again over TCP.
 - The total time limit is 5 s, after which SERVFAIL is returned. `timeout_ms` only decides when the next server is asked and does not end the query early.
 - When a client repeats the same question after 800 ms, it is sent once more to the upstreams that have not answered (the first packet may have been lost).
-- Upper limits: 512 queries in flight, 512 upstream sockets open at the same time, at most 64 clients waiting for the same question; queries beyond these get SERVFAIL at once.
+- Upper limits: 512 queries in flight, 512 upstream sockets open at the same time, at most 64 clients waiting for the same question; queries beyond these get SERVFAIL at once. The groups of the followed VPN exits (16.3) together get at most half of the queries and half of the sockets, and each of several exits at most half of that.
 - An answer of SERVFAIL / REFUSED moves on to the next server with `order`; when all servers answer like this, the last answer is returned to the client unchanged.
 
 #### Servers that do not answer go to the back with `order`
@@ -101,7 +101,7 @@ When an answer is larger than the UDP size the client can receive (the value dec
 
 The plugin uses only three timers of the host, all one-shot and none of them set when idle: aligning after a change of addresses (250 ms), trying to bind again (2–60 s), and the restart after the service thread has ended (see section 7).
 
-TCP clients: a length prefix of two bytes, at most 64 connections, closed after 10 s of idling. The listening UDP sockets ask the kernel for a receive buffer of 1 MiB (in fact at most `net.core.rmem_max`), so that queries that arrive in the few milliseconds in which the service thread is not scheduled wait there instead of being dropped.
+TCP clients: a length prefix of two bytes, at most 64 connections, closed after 10 s of idling. A client that ends its sending side still gets the answers it waits for (since 0.7.1). While 128 KiB of answers wait for a client to take them, nothing more is read from it. The listening UDP sockets ask the kernel for a receive buffer of 1 MiB (in fact at most `net.core.rmem_max`), so that queries that arrive in the few milliseconds in which the service thread is not scheduled wait there instead of being dropped.
 
 ## 6. Resources and actions
 
@@ -622,7 +622,7 @@ A server in `servers` can be `tls://name[:port]` (port 853) or `https://name[:po
 - `stale_seconds` (0 = off, at most 604800): for so long after its TTL an answer in the cache is still given, with a TTL of 5 s, while a new one is asked for in the background. When the upstreams are down, names that were used before go on working for this time.
 - `prefetch` (off): an answer that was used at least twice and is asked for in the last tenth of its TTL is given as usual and renewed in the background, so names in constant use are not waited for.
 - Both happen only because of a query. There is no timer and no list of popular names, and a name that nobody asks for any more is not renewed.
-- Bounds: one answer is renewed at most every 5 s; at most 32 renewals run at once, and none is started while half of the 512 places for queries are taken. When a renewal fails, the old answer stays until `stale_seconds` are over. The memory is that of the cache, whose number of entries is limited as before.
+- Bounds: one answer is renewed at most every 5 s; at most 32 renewals run at once, and none is started while half of the 512 places for queries are taken; renewals for the groups of the followed VPN exits (16.3) get half of either limit, those for each of several exits at most half of that, and the queries of these groups keep neither those of the others nor those of another exit from starting. When a renewal fails, the old answer stays until `stale_seconds` are over. The memory is that of the cache, whose number of entries is limited as before.
 - For groups with `through_exit` (chapter 12) the addresses of an answer past its TTL are written to vpn_core's tables again before it is sent.
 - `status` counts `stale` (answers given past their TTL) and `refreshes`.
 
@@ -670,7 +670,7 @@ The order of 10.2 stays: a rule set that does not apply to the client does not e
 `settings.follow_exits` ("Follow the VPN exit of a client" on the page, off by default):
 
 - vpn_core writes the resource `steering_assignments` (key `current`, 4.15 of its [DESIGN-V2.md](../vpn_core/DESIGN-V2.md)): the interfaces it steers on, the client rules in the order of the plan (which of them decides is said below), and for every exit its local interface and its DNS servers (`resolvers` of its health check, by default 1.1.1.1, 8.8.8.8 and 9.9.9.9). dns_core reads it through `resource_access` and follows `resource.changed`; neither plugin calls the other.
-- Every exit named there becomes an upstream group `vpn:<exit>` that exists only in memory: strategy `order`, 1.5 s per server, bound to the interface of the exit. When the exit is the TUN of a proxy core that takes over DNS, the core answers. The group takes `through_exit` (chapter 12) from the group `default` that it stands in for.
+- Every exit named there becomes an upstream group `vpn:<exit>` that exists only in memory: strategy `order`, 1.5 s per server, bound to the interface of the exit. When the exit is the TUN of a proxy core that takes over DNS, the core answers. The group takes `through_exit` (chapter 12) from the group `default` that it stands in for. An exit that is applied but swallows what it is sent keeps its queries open for the full 5 s; since 0.7.1 all exits together get at most half of the limits in chapter 4, and when several exits have servers, each of them at most half of that. The names of clients without an exit therefore still resolve, and so do those of the other exits as long as only one of them is silent.
 - A client is assigned as in the steering program: its MAC address first, then the longest prefix, then the interface. "Direct" ends the search, and the client keeps the group `default`. For a query over IPv6 the address it comes from is looked up first, then the device's IPv4 addresses as the steering program would take their connections: when one of them is steered, by its prefix or by the interface, the names go there too. Over IPv4 the device's IPv6 addresses are looked at last, after the interface.
 - Before the exit come the local names, `block` and `allow`, and every forward rule set that applies. A name that a rule set sends elsewhere does not follow the exit.
 - **An exit that is not applied has no servers**: the names of its clients fail (SERVFAIL), as their connections do, instead of leaving by the default uplink. `problems` names the exit, and the state is `degraded`.
@@ -707,7 +707,7 @@ The query log and the statistics name the group, and so does `lookup`; with `cli
 
 ### 16.6 Tests
 
-`clients.rs` and `rules.rs` have unit tests; `server_tests.rs` runs clients with different views against real sockets (shared and separate cache entries, questions in flight, an exit without servers), `tests.rs` reading the assignments, the events and the states with a fake host; in vpn_core `tests/steer.rs` checks the record. `plugin_pages.spec.js` has a Playwright case at desktop and phone width.
+`clients.rs` and `rules.rs` have unit tests; `server_tests.rs` runs clients with different views against real sockets (shared and separate cache entries, questions in flight, an exit without servers, exits that never answer), `tests.rs` reading the assignments, the events and the states with a fake host; in vpn_core `tests/steer.rs` checks the record. `plugin_pages.spec.js` has a Playwright case at desktop and phone width.
 
 On the test machine `scripts/vpn-box/run.sh follow` runs both plugins with a WireGuard exit, two clients on a bridge and DNS servers that each answer with an address of their own.
 

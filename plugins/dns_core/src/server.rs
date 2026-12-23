@@ -29,6 +29,7 @@ use crate::cache::{Answer, Cache, Hit, Route};
 use crate::clients::{self, Follow, View, Views};
 use crate::config::{self, Config, Group, Listen, Strategy};
 use crate::exits::Exits;
+use crate::follow::GROUP_PREFIX;
 use crate::querylog::{QueryLog, Seen, Wanted};
 use crate::secure::Links;
 use crate::wire::{self, Asker, Edns, Query, Rejected, Response, FLAG_CD, FLAG_TC, HEADER_LEN, KEY_TAIL, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL};
@@ -59,8 +60,13 @@ const MAX_REFRESHES: usize = 32;
 pub const MAX_CLIENTS: usize = 64;
 const CLIENT_IDLE: Duration = Duration::from_secs(10);
 const CLIENT_OUTPUT_LIMIT: usize = 256 * 1024;
-/// Datagrams taken from one socket before the others get their turn.
+/// A client that has yet to take this much is not read from until it has.
+const CLIENT_OUTPUT_HIGH: usize = CLIENT_OUTPUT_LIMIT / 2;
+/// Datagrams taken from one socket, connections accepted on one, or reads of
+/// [`QUERY_BUFFER`] from one client, before the others get their turn.
 const UDP_BATCH: usize = 128;
+const ACCEPT_BATCH: usize = 32;
+const CLIENT_BATCH: usize = 4;
 const QUERY_BUFFER: usize = 4096;
 /// The most servers one query walks through in turn.
 const MAX_ORDER: usize = 16;
@@ -74,8 +80,8 @@ pub enum Control {
     /// Run on this configuration; answers with the state of every listener.
     Configure(Box<Config>, Reply<Vec<ListenStatus>>),
     /// Of the configuration it runs on, replace whom to follow, and the
-    /// groups after the `configured` ones.
-    Follow { configured: usize, groups: Vec<Group>, follow: Follow, reply: Reply<()> },
+    /// groups after the `configured` ones; answers whether it did.
+    Follow { configured: usize, groups: Vec<Group>, follow: Follow, reply: Reply<bool> },
     Stats(Reply<Value>),
     /// Resolve a question (in wire form) the way a client's would be: that
     /// of the one with this address on the interface with this index, or of
@@ -91,6 +97,9 @@ pub enum Control {
     /// Panic on the service thread, the way a bug would end it.
     #[cfg(test)]
     Panic,
+    /// Do nothing until the other end is gone, as when the thread is busy.
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
 }
 
 /// One address the service is asked to listen on.
@@ -193,6 +202,10 @@ struct Client {
     sent: usize,
     active: Instant,
     writing: bool,
+    /// Its last turn ended before everything it sent was read.
+    unread: bool,
+    /// It sends nothing more, but may still wait for answers.
+    ended: bool,
 }
 
 fn push_frame(output: &mut Vec<u8>, message: &[u8]) -> bool {
@@ -205,6 +218,11 @@ fn push_frame(output: &mut Vec<u8>, message: &[u8]) -> bool {
 }
 
 impl Client {
+    /// How much of its answers it has yet to take.
+    fn unsent(&self) -> usize {
+        self.output.len() - self.sent
+    }
+
     /// Writes what is queued. False when the connection must be closed.
     fn flush(&mut self, registry: &Registry, token: usize) -> bool {
         while self.sent < self.output.len() {
@@ -223,10 +241,10 @@ impl Client {
             self.output.drain(..self.sent);
             self.sent = 0;
         }
-        if self.output.len() - self.sent > CLIENT_OUTPUT_LIMIT {
+        if self.unsent() > CLIENT_OUTPUT_LIMIT {
             return false;
         }
-        let waiting = self.sent < self.output.len();
+        let waiting = self.unsent() > 0;
         if waiting != self.writing {
             let interest = if waiting { Interest::READABLE | Interest::WRITABLE } else { Interest::READABLE };
             if registry.reregister(&mut self.stream, Token(token), interest).is_err() {
@@ -276,7 +294,7 @@ enum Verdict {
 
 enum Origin {
     Udp { listener: usize, peer: SocketAddr },
-    Tcp { client: usize },
+    Tcp { client: usize, peer: IpAddr },
     Lookup { reply: Reply<Lookup> },
 }
 
@@ -304,7 +322,7 @@ impl Waiter {
         self.id == other.id
             && match (&self.origin, &other.origin) {
                 (Origin::Udp { listener: a, peer: b }, Origin::Udp { listener: c, peer: d }) => a == c && b == d,
-                (Origin::Tcp { client: a }, Origin::Tcp { client: b }) => a == b,
+                (Origin::Tcp { client: a, .. }, Origin::Tcp { client: b, .. }) => a == b,
                 _ => false,
             }
     }
@@ -372,6 +390,11 @@ fn server_order(servers: &[ServerStats], now: Instant) -> Order {
         }
     }
     order
+}
+
+/// Whether this is the group of a followed exit.
+fn is_exit(group: &Group) -> bool {
+    group.key.starts_with(GROUP_PREFIX)
 }
 
 /// How long a server is moved back after its `strikes`-th strike in a row.
@@ -508,7 +531,7 @@ struct Server {
     queries: HashMap<u64, Pending>,
     inflight: HashMap<Box<[u8]>, u64>,
     timers: BinaryHeap<Reverse<Timer>>,
-    /// Sockets with datagrams left after their batch.
+    /// Sockets with something left after their turn.
     backlog: Vec<usize>,
     last_token: usize,
     last_query: u64,
@@ -648,8 +671,7 @@ impl Server {
     fn run(mut self, inbox: Inbox<Control>) {
         let mut events = Events::with_capacity(256);
         while !inbox.stopping() {
-            let now = Instant::now();
-            let timeout = if self.backlog.is_empty() { self.timers.peek().map(|Reverse(timer)| timer.at.saturating_duration_since(now)) } else { Some(Duration::ZERO) };
+            let timeout = self.timeout(Instant::now());
             if let Err(err) = self.poll.poll(&mut events, timeout) {
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
@@ -659,21 +681,10 @@ impl Server {
             }
             let now = Instant::now();
             for token in std::mem::take(&mut self.backlog) {
-                self.udp_ready(token, now);
+                self.ready(token, now);
             }
-            for event in events.iter() {
-                let token = event.token();
-                if token == WAKE {
-                    continue;
-                }
-                match token.0 % KINDS {
-                    KIND_UDP => self.udp_ready(token.0, now),
-                    KIND_TCP => self.accept(token.0, now),
-                    KIND_CLIENT => self.client_ready(token.0, now),
-                    KIND_LINK => self.links.ready(self.poll.registry(), token.0, now),
-                    KIND_NAME => self.links.name_ready(self.poll.registry(), token.0, now),
-                    _ => self.exchange_ready(token.0, now),
-                }
+            for event in events.iter().filter(|event| event.token() != WAKE) {
+                self.ready(event.token().0, now);
             }
             self.take_secure(now);
             while let Some(control) = inbox.try_recv() {
@@ -683,6 +694,45 @@ impl Server {
             let now = Instant::now();
             self.fire_timers(now);
             self.take_secure(now);
+        }
+    }
+
+    /// How long the loop may sleep: until the next timer of something that is
+    /// still there.
+    fn timeout(&mut self, now: Instant) -> Option<Duration> {
+        if !self.backlog.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        while let Some(Reverse(timer)) = self.timers.peek() {
+            let live = match timer.kind {
+                TimerKind::Deadline(query) | TimerKind::NextServer(query) => self.queries.contains_key(&query),
+                TimerKind::ClientIdle(client) => self.clients.contains_key(&client),
+                TimerKind::Link(_) => true,
+            };
+            if live {
+                return Some(timer.at.saturating_duration_since(now));
+            }
+            self.timers.pop();
+        }
+        None
+    }
+
+    fn ready(&mut self, token: usize, now: Instant) {
+        match token % KINDS {
+            KIND_UDP => self.udp_ready(token, now),
+            KIND_TCP => self.accept(token, now),
+            KIND_CLIENT => self.client_ready(token, now),
+            KIND_LINK => self.links.ready(self.poll.registry(), token, now),
+            KIND_NAME => self.links.name_ready(self.poll.registry(), token, now),
+            _ => self.exchange_ready(token, now),
+        }
+    }
+
+    /// The socket gets another turn once the others had theirs. It says only
+    /// once that there is something to read.
+    fn again(&mut self, token: usize) {
+        if !self.backlog.contains(&token) {
+            self.backlog.push(token);
         }
     }
 
@@ -701,10 +751,7 @@ impl Server {
     fn control(&mut self, control: Control, now: Instant) {
         match control {
             Control::Configure(config, reply) => reply.send(self.configure(*config, now)),
-            Control::Follow { configured, groups, follow, reply } => {
-                self.follow(configured, groups, follow, now);
-                reply.send(())
-            }
+            Control::Follow { configured, groups, follow, reply } => reply.send(self.follow(configured, groups, follow, now)),
             Control::Stats(reply) => reply.send(self.stats_json(now)),
             Control::Flush(reply) => reply.send(self.cache.clear()),
             Control::Log(wanted, reply) => reply.send(self.log.page(&wanted)),
@@ -716,6 +763,8 @@ impl Server {
             Control::Lookup(question, client, reply) => self.lookup(&question, client, reply, now),
             #[cfg(test)]
             Control::Panic => panic!("told to panic"),
+            #[cfg(test)]
+            Control::Hold(until) => drop(until.recv()),
         }
     }
 
@@ -790,12 +839,18 @@ impl Server {
     }
 
     /// Replaces whom to follow, and the groups after the `configured` ones.
-    fn follow(&mut self, configured: usize, groups: Vec<Group>, follow: Follow, now: Instant) {
+    /// False, and without effect, on a configuration with another number of
+    /// those than it was made for.
+    fn follow(&mut self, configured: usize, groups: Vec<Group>, follow: Follow, now: Instant) -> bool {
+        if configured != self.config.groups.iter().filter(|group| !is_exit(group)).count() {
+            return false;
+        }
         let mut config = self.config.clone();
         config.groups.truncate(configured);
         config.groups.extend(groups);
         config.follow = follow;
         self.configure(config, now);
+        true
     }
 
     /// New maps have nothing of the answers given so far, and clients go on
@@ -1088,7 +1143,7 @@ impl Server {
         let (mut taken, mut errors) = (0, 0);
         loop {
             if taken == UDP_BATCH {
-                self.backlog.push(token);
+                self.again(token);
                 break;
             }
             match socket.recv_from(&mut buffer) {
@@ -1125,7 +1180,7 @@ impl Server {
 
     fn accept(&mut self, token: usize, now: Instant) {
         let interface = self.interface_of(token);
-        loop {
+        for _ in 0..ACCEPT_BATCH {
             let accepted = match self.tcp.get(&token) {
                 Some(listener) => listener.accept(),
                 None => return,
@@ -1140,45 +1195,57 @@ impl Server {
                     if self.poll.registry().register(&mut stream, Token(client), Interest::READABLE).is_err() {
                         continue;
                     }
-                    self.clients.insert(client, Client { stream, interface, peer: peer.ip(), input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false });
+                    self.clients.insert(client, Client { stream, interface, peer: peer.ip(), input: Vec::new(), output: Vec::new(), sent: 0, active: now, writing: false, unread: false, ended: false });
                     self.timer(now + CLIENT_IDLE, TimerKind::ClientIdle(client));
                     // The first query may have arrived with the connection.
                     self.client_ready(client, now);
                 }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                // The client gave up before its turn; those behind it did not.
+                Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => continue,
                 Err(_) => return,
             }
         }
+        self.again(token);
     }
 
     fn client_ready(&mut self, token: usize, now: Instant) {
         let Some(mut client) = self.clients.remove(&token) else {
             return;
         };
-        if self.client_read(&mut client, token, now) && client.flush(self.poll.registry(), token) {
+        let open = self.client_read(&mut client, token, now) && client.flush(self.poll.registry(), token);
+        if open && (!client.ended || client.unsent() > 0 || self.awaited(token)) {
             self.clients.insert(token, client);
+            self.client_again(token);
         } else {
             let _ = self.poll.registry().deregister(&mut client.stream);
         }
     }
 
-    /// Reads what the client sent and answers every whole query. False
-    /// when the connection must be closed.
+    /// Whether an answer from upstream is still to come for a client.
+    fn awaited(&self, token: usize) -> bool {
+        self.queries.values().flat_map(|pending| &pending.waiters).any(|waiter| matches!(waiter.origin, Origin::Tcp { client, .. } if client == token))
+    }
+
+    /// Another turn for a client with something left to read. While answers
+    /// wait to be written, its socket says when that goes on.
+    fn client_again(&mut self, token: usize) {
+        if self.clients.get(&token).is_some_and(|client| client.unread && !client.writing) {
+            self.again(token);
+        }
+    }
+
+    /// Answers every whole query in what the client sent, as much of it as
+    /// one turn takes. False when the connection must be closed.
     fn client_read(&mut self, client: &mut Client, token: usize, now: Instant) -> bool {
         let mut chunk = [0u8; QUERY_BUFFER];
+        let mut taken = 0;
+        client.unread = true;
         loop {
-            match client.stream.read(&mut chunk) {
-                Ok(0) => return false,
-                Ok(len) => {
-                    client.input.extend_from_slice(&chunk[..len]);
-                    client.active = now;
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
             let mut at = 0;
-            while let Some(header) = client.input.get(at..at + 2) {
+            while client.unsent() < CLIENT_OUTPUT_HIGH {
+                let Some(header) = client.input.get(at..at + 2) else {
+                    break;
+                };
                 let len = u16::from_be_bytes([header[0], header[1]]) as usize;
                 if len < HEADER_LEN {
                     return false;
@@ -1192,7 +1259,7 @@ impl Server {
                     Step::Answered(_) => true,
                     Step::Dropped => false,
                     Step::Forward(query, route) => {
-                        let waiter = Waiter::new(&query, Origin::Tcp { client: token }, now);
+                        let waiter = Waiter::new(&query, Origin::Tcp { client: token, peer: client.peer }, now);
                         self.forward(&query, route, waiter, now).is_some()
                     }
                 };
@@ -1200,11 +1267,28 @@ impl Server {
                     return false;
                 }
                 at += 2 + len;
-                if client.output.len() - client.sent > CLIENT_OUTPUT_LIMIT {
-                    return false;
-                }
             }
             client.input.drain(..at);
+            if taken == CLIENT_BATCH || client.unsent() >= CLIENT_OUTPUT_HIGH {
+                return true;
+            }
+            match client.stream.read(&mut chunk) {
+                Ok(0) => {
+                    (client.unread, client.ended) = (false, true);
+                    return true;
+                }
+                Ok(len) => {
+                    client.input.extend_from_slice(&chunk[..len]);
+                    client.active = now;
+                    taken += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    client.unread = false;
+                    return true;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
         }
     }
 
@@ -1215,7 +1299,11 @@ impl Server {
         };
         if !push_frame(&mut client.output, &self.out) || !client.flush(self.poll.registry(), token) {
             self.close_client(token);
+        } else if client.ended && !client.writing {
+            // Its next turn closes it, unless another answer is to come.
+            self.again(token);
         }
+        self.client_again(token);
     }
 
     fn close_client(&mut self, token: usize) {
@@ -1276,14 +1364,39 @@ impl Server {
         Some(refused)
     }
 
+    /// Whether `group` may have one more of what there is `limit` of; `taken`
+    /// has the group of each that is in use. An exit that swallows what it is
+    /// sent keeps all it gets until the deadline, so the groups of the exits
+    /// share one half, and what they use does not count for the others. Where
+    /// there are several, none gets more than half of that half.
+    fn has_room(&self, group: usize, limit: usize, taken: impl Iterator<Item = usize>) -> bool {
+        let groups = &self.config.groups;
+        let of_exit = |group: usize| groups.get(group).is_some_and(is_exit);
+        if !of_exit(group) {
+            return taken.filter(|other| !of_exit(*other)).count() < limit;
+        }
+        let (mut all, mut own) = (0, 0);
+        for other in taken.filter(|other| of_exit(*other)) {
+            all += 1;
+            own += usize::from(other == group);
+        }
+        let several = groups.iter().filter(|group| is_exit(group) && !group.upstream.servers.is_empty()).count() > 1;
+        all < limit / 2 && (!several || own < limit / 4)
+    }
+
+    /// Whether `group` may have one more exchange.
+    fn may_exchange(&self, group: usize) -> bool {
+        self.exchanges.len() < MAX_EXCHANGES && self.has_room(group, MAX_EXCHANGES, self.exchanges.values().map(|exchange| exchange.group))
+    }
+
     /// Puts a question upstream, with nobody waiting for it yet.
     fn start_query(&mut self, key: &[u8], question: &[u8], do_bit: bool, cd: bool, route: Route, now: Instant) -> Option<&mut Pending> {
-        if self.queries.len() >= MAX_INFLIGHT {
-            return None;
-        }
         // Not the default group in its place: a client whose group is not
         // known ([`clients::UNDECIDED`]) may be one that must not use it.
         let group = route.group as usize;
+        if self.queries.len() >= MAX_INFLIGHT || !self.has_room(group, MAX_INFLIGHT, self.queries.values().map(|pending| pending.group)) {
+            return None;
+        }
         let servers = self.config.groups.get(group)?.upstream.servers.len();
         let mut pending = Pending {
             key: key.into(),
@@ -1326,7 +1439,13 @@ impl Server {
     /// Asks for the cached answers that were found due.
     fn start_refreshes(&mut self, now: Instant) {
         for Refresh { key, question, do_bit, cd, route } in std::mem::take(&mut self.refreshes) {
-            let room = self.refreshing < MAX_REFRESHES && self.queries.len() < MAX_INFLIGHT / 2;
+            let group = route.group as usize;
+            let refreshing = self.queries.values().filter(|pending| pending.waiters.is_empty()).map(|pending| pending.group);
+            // An exit with all its places taken leaves the others theirs:
+            // start_query sees to what they have together.
+            let exit = self.config.groups.get(group).is_some_and(is_exit);
+            let queries = self.queries.values().map(|pending| pending.group).filter(|other| !exit || *other == group);
+            let room = self.refreshing < MAX_REFRESHES && self.has_room(group, MAX_REFRESHES, refreshing) && self.has_room(group, MAX_INFLIGHT / 2, queries);
             if room && !self.inflight.contains_key(&key) && self.start_query(&key, &question, do_bit, cd, route, now).is_some() {
                 self.refreshing += 1;
                 self.stats.refreshes += 1;
@@ -1342,7 +1461,7 @@ impl Server {
     }
 
     fn start_secure_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
-        if self.exchanges.len() >= MAX_EXCHANGES {
+        if !self.may_exchange(pending.group) {
             return false;
         }
         let group = pending.group;
@@ -1392,7 +1511,7 @@ impl Server {
     }
 
     fn start_udp_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
-        if self.exchanges.len() >= MAX_EXCHANGES {
+        if !self.may_exchange(pending.group) {
             return false;
         }
         let group = pending.group;
@@ -1417,7 +1536,7 @@ impl Server {
     }
 
     fn start_tcp_exchange(&mut self, pending: &mut Pending, query: u64, server: usize, now: Instant) -> bool {
-        if self.exchanges.len() >= MAX_EXCHANGES {
+        if !self.may_exchange(pending.group) {
             return false;
         }
         let token = self.token(KIND_UPSTREAM);
@@ -1682,10 +1801,7 @@ impl Server {
         }
         let client = match waiter.origin {
             Origin::Udp { peer, .. } => peer.ip(),
-            Origin::Tcp { client } => match self.clients.get(&client) {
-                Some(client) => client.peer,
-                None => return,
-            },
+            Origin::Tcp { peer, .. } => peer,
             Origin::Lookup { .. } => return,
         };
         let qtype = waiter.question.len().checked_sub(4).map_or(0, |at| u16::from_be_bytes([waiter.question[at], waiter.question[at + 1]]));
@@ -1721,7 +1837,7 @@ impl Server {
                         self.stats.dropped += 1;
                     }
                 }
-                Origin::Tcp { client } => self.client_send(client),
+                Origin::Tcp { client, .. } => self.client_send(client),
                 Origin::Lookup { reply } => {
                     reply.send(Lookup {
                         source,

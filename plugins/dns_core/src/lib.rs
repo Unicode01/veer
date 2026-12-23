@@ -635,7 +635,7 @@ impl DnsCore {
     /// Settings that cannot be used, or be applied just now, leave the
     /// service on the last ones that could. Whom vpn_core steers is not to
     /// wait for them: a client steered since would go on asking over the
-    /// default uplink. False when that could not be read.
+    /// default uplink. False when that could not be read or applied.
     fn follow_on(&mut self, host: &Host, refused: &Error) -> Result<bool> {
         if !self.follow || self.service.as_ref().is_none_or(|service| !service.is_running()) {
             return Ok(true);
@@ -644,20 +644,26 @@ impl DnsCore {
         let server = follow::Server { interfaces: &interfaces, listen: &listen, groups: self.groups, through_exit: self.default_through_exit };
         let (followed, read) = self.followed(host, &server);
         let (configured, groups, follow) = (self.groups, followed.groups.clone(), followed.follow.clone());
-        if let Some(service) = &self.service {
-            service.request(CONTROL_TIMEOUT, |reply| Control::Follow { configured, groups, follow, reply })?;
-        }
+        let applied = match &self.service {
+            Some(service) => service.request(CONTROL_TIMEOUT, |reply| Control::Follow { configured, groups, follow, reply })?,
+            None => false,
+        };
         let mut status = host.resources_data("status", RECORD_KEY)?;
         status["state"] = json!("degraded");
-        status["follow"] = followed.to_json();
+        let problems = if applied {
+            status["follow"] = followed.to_json();
+            followed.problems
+        } else {
+            vec!["which clients use a VPN exit could not be brought up to date, which is tried again soon".to_string()]
+        };
         let refused = match self.unusable {
             true => format!("the saved settings cannot be used, so the last ones that could stay in force: {refused}"),
             false => format!("the settings could not be applied, which is tried again soon: {refused}"),
         };
-        status["problems"] = std::iter::once(refused).chain(followed.problems).collect();
+        status["problems"] = std::iter::once(refused).chain(problems).collect();
         self.elsewhere = followed.elsewhere;
         set_record_if_changed(host, "status", RECORD_KEY, &status, true)?;
-        Ok(read)
+        Ok(read && applied)
     }
 
     /// Applies the records again shortly, and slowly once that keeps
@@ -809,7 +815,8 @@ impl DnsCore {
             Some(service) => service,
             None => self.service.insert(server::start(host)?),
         };
-        let listeners = service.request(CONTROL_TIMEOUT, |reply| Control::Configure(Box::new(config), reply))?;
+        // In force from here on: the service takes it before whatever it is
+        // sent next, also when its answer does not come in time.
         self.follow = settings.follow_exits;
         if !self.follow {
             // Nobody tells of changes from now on.
@@ -819,6 +826,7 @@ impl DnsCore {
         self.elsewhere = std::mem::take(&mut followed.elsewhere);
         (self.listen, self.groups, self.default_through_exit) = (listen, groups.len(), through_exit);
         self.through_exit = groups.iter().any(|group| group.upstream.through_exit);
+        let listeners = service.request(CONTROL_TIMEOUT, |reply| Control::Configure(Box::new(config), reply))?;
         self.sync_exits(host);
 
         let unbound = listeners.iter().any(|listener| !listener.listening());

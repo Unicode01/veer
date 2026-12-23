@@ -25,6 +25,7 @@
     .dns-lookup-stats .veer-stat-value, .dns-lookup-exit .veer-status { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .dns-editor > div:empty { display: none; }
+    .dns-editor[inert] > .dns-form-grid, .dns-editor[inert] .dns-check { opacity: .6; }
     /* An editor ends in one row: its switch on the left, its buttons on the right. */
     .dns-editor-foot { justify-content: space-between; align-items: center; gap: 12px 16px; padding-top: 16px; border-top: 1px solid var(--veer-border); }
     .dns-editor-foot > .dns-row-actions { margin-left: auto; }
@@ -258,6 +259,8 @@
           'empty.rules': '还没有规则集。',
           'error.domainsOrUrl': '请写域名、给一个列表，或者写明只对哪些终端。',
           'error.groupRequired': '请选择上游组。',
+          'error.groupMissing': '上游组 {{name}} 不在了，请选择另一个。',
+          'value.groupMissing': '{{name}}（组不在了）',
           'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
           'error.category': 'geosite 分类写成 cn 或 google@ads 这样，逗号分隔，最多 16 个。',
           'error.domainsMax': '最多 2000 个域名。',
@@ -599,6 +602,8 @@
           'empty.rules': 'No rule sets yet.',
           'error.domainsOrUrl': 'Enter domains, give a list, or name the clients it is for.',
           'error.groupRequired': 'Choose an upstream group.',
+          'error.groupMissing': 'The upstream group {{name}} is missing; choose another one.',
+          'value.groupMissing': '{{name}} (missing)',
           'error.url': 'The subscription URL must start with http:// or https://.',
           'error.category': 'Write geosite categories like cn or google@ads, separated by commas, at most 16.',
           'error.domainsMax': 'At most 2000 domains.',
@@ -825,6 +830,8 @@
       let pendingLabel = '';
       // Edits not saved yet, per form: a reload or another record asks first.
       const dirty = { settings: false, upstreams: false, host: false, group: false, rule: false };
+      // Counts every edit, so that a save knows whether the form changed meanwhile.
+      const edits = { settings: 0, upstreams: 0, host: 0, group: 0, rule: 0 };
       const dirtyPills = {};
       const tipBindings = [];
       let labelSeq = 0;
@@ -909,9 +916,13 @@
         F.requestResize();
       }
       function trackDirty(form, controls) {
+        const edited = function () {
+          edits[form]++;
+          setDirty(form, true);
+        };
         controls.forEach(function (control) {
-          control.addEventListener('input', function () { setDirty(form, true); });
-          control.addEventListener('change', function () { setDirty(form, true); });
+          control.addEventListener('input', edited);
+          control.addEventListener('change', edited);
         });
       }
       async function discardOk(name) {
@@ -942,6 +953,15 @@
         const className = 'dns-note' + (error ? ' is-error' : '');
         if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className, remember: !onClose, onClose });
         return F.h('p', { className, text });
+      }
+      // An error the page finds itself: a note that shows it says it in the
+      // language of the moment. `label` is the field it is about.
+      function pageError(key, params) {
+        const say = function () { return T(key, params && params.label ? Object.assign({ field: T(params.label) }, params) : params); };
+        return Object.assign(new Error(say()), { say });
+      }
+      function errorNote(error, onClose) {
+        return note(error.say ? error.say() : F.errorText(error), true, onClose);
       }
       // A status pill whose tone comes from the value, not from its text.
       function pill(text, tone) {
@@ -1164,11 +1184,11 @@
             const name = url ? user.value.trim() : '';
             const typed = url ? password.value : '';
             data.bootstrap = words(bootstrap.value);
-            if (data.bootstrap.length > 4) throw new Error(T('error.maxBootstrap'));
-            if (url && !validProxy(url)) throw new Error(T('error.upstreamProxy'));
+            if (data.bootstrap.length > 4) throw pageError('error.maxBootstrap');
+            if (url && !validProxy(url)) throw pageError('error.upstreamProxy');
             const plain = list.find(function (server) { return !encryptedServer(server); });
-            if (url && plain) throw new Error(T('error.proxyPlain', { server: plain }));
-            if (typed && !name) throw new Error(T('error.proxyUser'));
+            if (url && plain) throw pageError('error.proxyPlain', { server: plain });
+            if (typed && !name) throw pageError('error.proxyUser');
             data.proxy = url;
             data.proxy_username = name;
             keepPassword(data, typed, name, saved);
@@ -1344,6 +1364,8 @@
       function setBusy(button, busy, text) {
         pendingButton = busy ? button : null;
         pendingLabel = busy && text ? text : '';
+        // An editor closes once it is saved: until then nothing is typed into it.
+        [[editor, hostSaveButton], [groupEditor, groupSaveButton], [ruleEditor, ruleSaveButton]].forEach(function (item) { item[0].inert = item[1] === pendingButton; });
         syncButtons();
       }
       async function runTask(button, busyText, task) {
@@ -1418,6 +1440,7 @@
         syncButtons();
         renderHosts();
         renderGroups();
+        syncRuleForm();
         renderRules();
         renderLog();
       }
@@ -1446,13 +1469,13 @@
         const spec = numberFields[name];
         const el = numberInputs[name];
         if (el.validity && el.validity.badInput) {
-          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+          throw pageError('error.range', { label: spec.label, min: spec.min, max: spec.max });
         }
         const text = el.value.trim();
         if (text === '') return spec.fallback;
         const value = Number(text);
         if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
-          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+          throw pageError('error.range', { label: spec.label, min: spec.min, max: spec.max });
         }
         return value;
       }
@@ -1460,9 +1483,11 @@
         if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.saving'));
         setStatus('status.saving');
+        const sent = edits[resource];
         try {
           await F.data.upsert(resource, RECORD_KEY, data, { enabled: true });
-          setDirty(resource, false);
+          // Edits made meanwhile are not saved yet: the form keeps them.
+          if (edits[resource] === sent) setDirty(resource, false);
           await loadRecords();
           setStatus('status.saved');
           notify(T(toastKey));
@@ -1604,8 +1629,8 @@
         if (!file || !area || readOnly() || pendingButton || uploading) return;
         const name = listFileName(file.name);
         ruleError = '';
-        if (!name) ruleError = T('error.fileName');
-        else if (area.max_bytes && file.size > area.max_bytes) ruleError = T('error.fileSize', { max: bytes(area.max_bytes) });
+        if (!name) ruleError = pageError('error.fileName');
+        else if (area.max_bytes && file.size > area.max_bytes) ruleError = pageError('error.fileSize', { max: bytes(area.max_bytes) });
         if (ruleError) {
           renderRuleEditor();
           return;
@@ -1638,7 +1663,7 @@
           notify(T(replaces ? 'toast.fileReplaced' : 'toast.fileUploaded', { name }));
           if (fileUsers(name).length) loadStatus();
         } catch (e) {
-          ruleError = F.errorText(e);
+          ruleError = e;
         } finally {
           uploading = null;
           ruleFileProgress.hidden = true;
@@ -1702,17 +1727,17 @@
       function renderEditor() {
         editor.hidden = !editing;
         editorTitle.textContent = editing ? (editing.key ? T('hosts.edit', { name: editing.name }) : T('hosts.new')) : '';
-        redraw(editorErrorBody, editorError ? [note(editorError, true, function () { editorError = ''; })] : []);
+        redraw(editorErrorBody, editorError ? [errorNote(editorError, function () { editorError = ''; })] : []);
         F.requestResize();
       }
       async function saveHost() {
         if (readOnly() || !editing || pendingButton) return;
         const name = hostNameInput.value.trim();
         const addresses = words(hostAddressesInput.value);
-        editorError = !name ? T('error.nameRequired') : (!addresses.length ? T('error.addressesRequired') : '');
+        editorError = !name ? pageError('error.nameRequired') : (!addresses.length ? pageError('error.addressesRequired') : '');
         const key = hostKey(name);
         const taken = hostRecords.find(function (record) { return record.key === key && record.key !== editing.key; });
-        if (!editorError && taken) editorError = T('error.nameTaken', { name, other: hostName(taken) });
+        if (!editorError && taken) editorError = pageError('error.nameTaken', { name, other: hostName(taken) });
         if (editorError) {
           renderEditor();
           return;
@@ -1731,7 +1756,7 @@
           setStatus('status.saved');
           notify(T('toast.hostSaved'));
         } catch (e) {
-          editorError = F.errorText(e);
+          editorError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(hostSaveButton, false);
@@ -1872,7 +1897,7 @@
       function renderGroupEditor() {
         groupEditor.hidden = !groupEditing;
         groupEditorTitle.textContent = groupEditing ? (groupEditing.key ? T('groups.edit', { name: groupEditing.key }) : T('groups.new')) : '';
-        redraw(groupErrorBody, groupError ? [note(groupError, true, function () { groupError = ''; })] : []);
+        redraw(groupErrorBody, groupError ? [errorNote(groupError, function () { groupError = ''; })] : []);
         F.requestResize();
       }
       async function saveGroup() {
@@ -1884,12 +1909,12 @@
           timeout = wholeNumber('group_timeout_ms');
           groupError = '';
         } catch (e) {
-          groupError = F.errorText(e);
+          groupError = e;
         }
-        if (!groupError && !validGroupKey(key)) groupError = T('error.groupKey');
-        if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = T('error.groupTaken', { name: key });
-        if (!groupError && !servers.length) groupError = T('error.serversRequired');
-        if (!groupError && servers.length > 4) groupError = T('error.maxServers');
+        if (!groupError && !validGroupKey(key)) groupError = pageError('error.groupKey');
+        if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = pageError('error.groupTaken', { name: key });
+        if (!groupError && !servers.length) groupError = pageError('error.serversRequired');
+        if (!groupError && servers.length > 4) groupError = pageError('error.maxServers');
         const previous = groupRecords.find(function (record) { return record.key === key; });
         const data = Object.assign({}, previous && previous.data || {}, {
           servers,
@@ -1901,7 +1926,7 @@
         try {
           if (!groupError) groupEncrypted.save(data);
         } catch (e) {
-          groupError = F.errorText(e);
+          groupError = e;
         }
         if (groupError) {
           renderGroupEditor();
@@ -1916,7 +1941,7 @@
           setStatus('status.saved');
           notify(T('toast.groupSaved'));
         } catch (e) {
-          groupError = F.errorText(e);
+          groupError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(groupSaveButton, false);
@@ -1956,6 +1981,7 @@
           notifyError(e);
         }
         renderGroups();
+        syncRuleForm();
         renderRules();
         renderLog();
       }
@@ -1995,6 +2021,11 @@
 
       function ruleData(record) { return Object.assign({}, RULE_DEFAULTS, record && record.data || {}); }
       function ruleName(record) { return String(record && record.data && record.data.name || record && record.key || ''); }
+      // A rule set by its key: its name, or the key when it is gone.
+      function ruleNamed(key) {
+        const set = ruleRecords.find(function (record) { return record.key === key; });
+        return set ? ruleName(set) : String(key);
+      }
       function ruleEnabled(record) { return record.enabled !== false && !(record.data && record.data.enabled === false); }
       function ruleClients(record) {
         const clients = ruleData(record).clients;
@@ -2004,11 +2035,16 @@
       function clientsText(clients) {
         return clients.length > 3 ? T('value.moreClients', { clients: clients.slice(0, 2).join(', '), count: count(clients.length) }) : clients.join(', ');
       }
-      function syncRuleForm() {
+      // `chosen` is the group of the rule set just opened. A group that is gone
+      // stays in the list, marked, so that no other one takes its place.
+      function syncRuleForm(chosen) {
         const keys = groupRecords.map(function (record) { return record.key; }).sort();
-        const current = ruleGroupSelect.value;
-        redraw(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
-        if (keys.includes(current)) ruleGroupSelect.value = current;
+        const current = chosen == null ? ruleGroupSelect.value : chosen;
+        const options = keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); });
+        if (current && !keys.includes(current)) options.unshift(F.h('option', { text: T('value.groupMissing', { name: current }), attrs: { value: current } }));
+        redraw(ruleGroupSelect, options);
+        if (current) ruleGroupSelect.value = current;
+        else ruleGroupSelect.selectedIndex = 0;
         groupField.hidden = ruleActionSelect.value !== 'forward';
         actionField.classList.toggle('dns-wide', groupField.hidden);
         const noGroups = ruleActionSelect.value === 'forward' && keys.length === 0;
@@ -2045,11 +2081,7 @@
         const data = ruleData(record);
         ruleNameInput.value = record ? ruleName(record) : '';
         ruleActionSelect.value = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
-        syncRuleForm();
-        if (data.upstream) {
-          if (!groupRecords.some(function (group) { return group.key === data.upstream; })) ruleGroupSelect.appendChild(F.h('option', { text: data.upstream, attrs: { value: data.upstream } }));
-          ruleGroupSelect.value = data.upstream;
-        }
+        syncRuleForm(String(data.upstream || ''));
         ruleClientsInput.value = record ? ruleClients(record).join('\n') : '';
         ruleDomainsInput.value = Array.isArray(data.domains) ? data.domains.join('\n') : '';
         ruleSourceSelect.value = data.file ? 'file' : 'url';
@@ -2080,7 +2112,7 @@
       function renderRuleEditor() {
         ruleEditor.hidden = !ruleEditing;
         ruleEditorTitle.textContent = ruleEditing ? (ruleEditing.key ? T('rules.edit', { name: ruleEditing.name }) : T('rules.new')) : '';
-        redraw(ruleErrorBody, ruleError ? [note(ruleError, true, function () { ruleError = ''; })] : []);
+        redraw(ruleErrorBody, ruleError ? [errorNote(ruleError, function () { ruleError = ''; })] : []);
         F.requestResize();
       }
       async function saveRule() {
@@ -2102,19 +2134,21 @@
           interval = wholeNumber('interval_hours');
           ruleError = '';
         } catch (e) {
-          ruleError = F.errorText(e);
+          ruleError = e;
         }
-        if (!ruleError && !name) ruleError = T('error.nameRequired');
-        if (!ruleError && fromFile && !file) ruleError = T('error.fileRequired');
-        if (!ruleError && badClient) ruleError = T('error.client', { value: badClient });
-        if (!ruleError && clients.length > MAX_CLIENTS) ruleError = T('error.maxClients');
-        if (!ruleError && !domains.length && !url && !file && !clients.length) ruleError = T('error.domainsOrUrl');
-        if (!ruleError && domains.length > MAX_DOMAINS) ruleError = T('error.domainsMax');
-        if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = T('error.url');
-        if (!ruleError && !categories) ruleError = T('error.category');
-        if (!ruleError && proxy && !validProxy(proxy)) ruleError = T('error.proxy');
-        if (!ruleError && typedPassword && !proxyUser) ruleError = T('error.proxyUser');
-        if (!ruleError && action === 'forward' && !ruleGroupSelect.value) ruleError = T('error.groupRequired');
+        if (!ruleError && !name) ruleError = pageError('error.nameRequired');
+        if (!ruleError && fromFile && !file) ruleError = pageError('error.fileRequired');
+        if (!ruleError && badClient) ruleError = pageError('error.client', { value: badClient });
+        if (!ruleError && clients.length > MAX_CLIENTS) ruleError = pageError('error.maxClients');
+        if (!ruleError && !domains.length && !url && !file && !clients.length) ruleError = pageError('error.domainsOrUrl');
+        if (!ruleError && domains.length > MAX_DOMAINS) ruleError = pageError('error.domainsMax');
+        if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = pageError('error.url');
+        if (!ruleError && !categories) ruleError = pageError('error.category');
+        if (!ruleError && proxy && !validProxy(proxy)) ruleError = pageError('error.proxy');
+        if (!ruleError && typedPassword && !proxyUser) ruleError = pageError('error.proxyUser');
+        const upstream = ruleGroupSelect.value;
+        if (!ruleError && action === 'forward' && !upstream) ruleError = pageError('error.groupRequired');
+        if (!ruleError && action === 'forward' && !groupRecords.some(function (group) { return group.key === upstream; })) ruleError = pageError('error.groupMissing', { name: upstream });
         if (ruleError) {
           renderRuleEditor();
           return;
@@ -2134,7 +2168,7 @@
           setStatus('status.saved');
           notify(T('toast.ruleSaved'));
         } catch (e) {
-          ruleError = F.errorText(e);
+          ruleError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(ruleSaveButton, false);
@@ -2493,7 +2527,7 @@
         const name = lookupNameInput.value.trim();
         const client = lookupClientInput.value.trim();
         lookupResult = null;
-        lookupError = name ? '' : T('error.lookupName');
+        lookupError = name ? '' : pageError('error.lookupName');
         if (!name) {
           renderLookup();
           return;
@@ -2503,7 +2537,7 @@
             const response = await F.action('lookup', Object.assign({ name, type: lookupTypeSelect.value }, client ? { client } : {}));
             lookupResult = response && response.result && typeof response.result === 'object' ? response.result : {};
           } catch (e) {
-            lookupError = F.errorText(e);
+            lookupError = e;
           }
         });
         renderLookup();
@@ -2525,7 +2559,7 @@
       }
       function renderLookup() {
         const parts = [];
-        if (lookupError) parts.push(note(lookupError, true, function () { lookupError = ''; }));
+        if (lookupError) parts.push(errorNote(lookupError, function () { lookupError = ''; }));
         const result = lookupResult;
         if (!result) {
           redraw(lookupBody, parts);
@@ -2533,7 +2567,7 @@
           return;
         }
         let source = result.source ? T('source.' + result.source) : '—';
-        if (result.rule) source += ' · ' + result.rule;
+        if (result.rule) source += ' · ' + ruleNamed(result.rule);
         if (result.server) source += ' · ' + result.server;
         if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + groupName(result.upstream);
         const exit = result.through_exit && typeof result.through_exit === 'object' ? exitResult(result.through_exit) : null;
@@ -2567,7 +2601,8 @@
       // ---- query log ----------------------------------------------------
 
       function logOn() { return !!(settingsRecord && settingsRecord.data && settingsRecord.data.query_log === true); }
-      // Reads the newest part of the log, or with `more` the one after it.
+      // Reads the newest part of the log, or with `more` the one after it. For
+      // another filter than that of the rows shown there is none after it.
       async function loadLog(more) {
         if (!logOn()) {
           logPage = null;
@@ -2581,7 +2616,8 @@
         const text = search.toLowerCase();
         // The log knows rule sets by key, the reader by name.
         if (text) payload.rules = ruleRecords.filter(function (record) { return ruleName(record).toLowerCase().includes(text); }).map(function (record) { return record.key; });
-        if (more && logPage && logPage.next) payload.before = logPage.next;
+        const filter = payload.result + ' ' + search;
+        if (more && logPage && logPage.next && logPage.filter === filter) payload.before = logPage.next;
         else more = false;
         try {
           const response = await F.action('query_log', payload);
@@ -2590,6 +2626,7 @@
           const entries = Array.isArray(result.entries) ? result.entries : [];
           result.entries = more ? logPage.entries.concat(entries) : entries;
           result.filtered = !!search || payload.result !== 'all';
+          result.filter = filter;
           logPage = result;
           logError = '';
         } catch (e) {
@@ -2665,7 +2702,6 @@
         return allowing.find(function (record) { return !ruleClients(record).length; }) || allowing[0];
       }
       async function quickRule(name, action) {
-        if (readOnly() || pendingButton) return;
         try {
           ruleRecords = (await listResource('rules', MAX_RULE_SETS)).filter(function (record) { return record && record.key; });
           const set = quickSet(action);
@@ -2698,6 +2734,12 @@
         await reloadGroupsAndRules();
         loadStatus();
       }
+      // One after the other: each reads the rule sets the one before has written.
+      let quickRules = Promise.resolve();
+      function queueQuickRule(name, action) {
+        quickRules = quickRules.then(function () { return quickRule(name, action); });
+        return quickRules;
+      }
       // A record read from the host shows a placeholder for its password;
       // left out, the host keeps the password.
       function withoutPassword(data) {
@@ -2712,7 +2754,6 @@
       }
       function below(text) { return F.h('span', { className: 'dns-log-below', text }); }
       function logRow(entry) {
-        const set = entry.rule ? ruleRecords.find(function (record) { return record.key === entry.rule; }) : null;
         const upstream = [];
         if (entry.upstream && entry.upstream !== RECORD_KEY) upstream.push(exitOfGroup(entry.upstream) ? F.h('span', { text: groupName(entry.upstream) }) : mono(F.h('span', { text: String(entry.upstream) })));
         if (entry.server) upstream.push(mono(below(String(entry.server))));
@@ -2726,7 +2767,7 @@
         let button = null;
         if (action) {
           const target = quickSet(action);
-          button = rowButton('action.' + action + 'Name', function () { return quickRule(String(entry.name), action); }, action === 'block');
+          button = rowButton('action.' + action + 'Name', function () { return queueQuickRule(String(entry.name), action); }, action === 'block');
           if (!readOnly()) button.title = T('hint.quick', { name: entry.name, rule: target ? ruleName(target) : T('quick.' + action) });
         }
         return [
@@ -2736,7 +2777,7 @@
           F.h('span', { className: 'dns-server' }, [
             pill(T('source.' + entry.source), SOURCE_TONES[entry.source] || 'off'),
             entry.rcode && entry.rcode !== 'NOERROR' ? mono(F.h('span', { text: String(entry.rcode) })) : null,
-            entry.rule ? below(set ? ruleName(set) : String(entry.rule)) : null
+            entry.rule ? below(ruleNamed(entry.rule)) : null
           ]),
           upstream.length ? F.h('span', { className: 'dns-server' }, upstream) : '—',
           Number(entry.elapsed_ms) < 0.1 ? T('unit.instant') : ms(entry.elapsed_ms),

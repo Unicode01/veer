@@ -2342,7 +2342,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await lookup.getByLabel(text('名字', 'Name'), { exact: true }).fill('ads.example');
   await lookup.getByLabel(text('类型', 'Type')).selectOption('A');
   await lookup.getByRole('button', { name: text('解析', 'Look Up'), exact: true }).click();
-  await expect(lookup).toContainText(text('已拦截 · ads', 'Blocked · ads'));
+  await expect(lookup).toContainText(text('已拦截 · Ads', 'Blocked · Ads'));
   await expect(lookup.locator('tbody')).toContainText('0.0.0.0');
   expect(actions.filter((action) => action.id === 'lookup').map((action) => action.payload)).toEqual([{ name: 'nas.lan', type: 'A' }, { name: 'example.com', type: 'AAAA' }, { name: 'ads.example', type: 'A' }]);
   // A viewport as tall as the page paints all of the frame at once.

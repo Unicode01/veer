@@ -204,7 +204,7 @@ test('DNS page checks the clients of a rule set like the plugin and names a list
   const { validClient } = pageFunctions('const RECORD_KEY', '// ---- elements', ['validClient']);
   ['192.168.1.20', '192.168.2.0/24', '0.0.0.0/0', '10.0.0.1/32', 'fd00::20', 'fd00:1::/64', '::/0', '::ffff:192.0.2.1', '::ffff:192.0.2.0/120', '::ffff:0:0/96', '::ffff:1/64', 'aa:bb:cc:dd:ee:ff', 'AA-BB-CC-DD-EE-FF', '00:11:22:33:44:55'].forEach((client) => assert.ok(validClient(client), client));
   ['', 'nas.lan', '192.168.1', '192.168.1.20.1', '192.168.1.256', '192.168.1.', '192.168.1.0/33', '192.168.1.0/', '192.168.1.0/24/1', '192.168.1.10-20', '01.2.3.4', 'fd00::/129', '::ffff:192.0.2.0/95', '0:0:0:0:0:ffff:c000:201/64', 'fd00:::1', '1:2:3', '[fd00::1]', 'fe80::1%br-lan', 'aa:bb:cc:dd:ee', 'aa:bb-cc:dd:ee:ff', '01:00:5e:00:00:01', '00:00:00:00:00:00', 'aabb.ccdd.eeff'].forEach((client) => assert.ok(!validClient(client), client));
-  const { clientsText } = pageFunctions('function clientsText(clients) {', 'function syncRuleForm() {', ['clientsText: ((global) => { global.T = (key, params) => key + JSON.stringify(params); global.count = String; return clientsText; })(globalThis)']);
+  const { clientsText } = pageFunctions('function clientsText(clients) {', 'function syncRuleForm(', ['clientsText: ((global) => { global.T = (key, params) => key + JSON.stringify(params); global.count = String; return clientsText; })(globalThis)']);
   assert.equal(clientsText(['a', 'b', 'c']), 'a, b, c');
   assert.equal(clientsText(['a', 'b', 'c', 'd']), 'value.moreClients{"clients":"a, b","count":"4"}');
   // The one-click rules of the log are for everyone, whatever limited sets there are.

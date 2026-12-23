@@ -681,8 +681,12 @@ fn followed() -> (Fixture, Assignments) {
 
 impl Fixture {
     fn steering_changed(&mut self) {
+        assert_eq!(self.try_steering_changed().unwrap(), 1);
+    }
+
+    fn try_steering_changed(&mut self) -> Result<usize> {
         let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
-        assert_eq!(self.h.emit("resource.changed", change).unwrap(), 1);
+        self.h.emit("resource.changed", change)
     }
 }
 
@@ -777,8 +781,7 @@ fn settings_that_cannot_be_used_do_not_hold_up_the_steering() {
         (found["rcode"].clone(), found["upstream"].clone())
     };
     *published.lock().unwrap() = Some(assigned("127.0.0.9"));
-    let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
-    f.h.emit("resource.changed", change).unwrap_err();
+    f.try_steering_changed().unwrap_err();
     assert_eq!(group(&mut f), (json!("SERVFAIL"), json!("vpn:hk")));
     assert_eq!(f.status()["follow"]["exits"][0]["key"], "hk");
 
@@ -786,6 +789,69 @@ fn settings_that_cannot_be_used_do_not_hold_up_the_steering() {
     f.write("upstreams", json!({"servers": [UNUSED_UPSTREAM]})).unwrap();
     assert_eq!(f.status()["problems"], json!([exit]));
     assert_eq!(group(&mut f).1, "vpn:hk");
+}
+
+/// 127.0.0.`last` uses an exit that is not applied.
+fn steered(last: u8) -> Option<Value> {
+    Some(json!({
+        "interfaces": ["lo"],
+        "clients": [{"match": "source", "value": format!("127.0.0.{last}"), "exit": "hk"}],
+        "exits": [{"key": "hk", "interface": "", "dns": []}],
+    }))
+}
+
+/// The settings that took too long are those in force once the service has
+/// time for them: steering goes on from there while newer ones cannot be
+/// used.
+#[test]
+fn steering_goes_on_from_settings_that_were_not_answered_in_time() {
+    let (mut f, published) = followed();
+    *published.lock().unwrap() = steered(8);
+    f.steering_changed();
+    // The service is held up until the steering is read for the second time:
+    // after the settings were given up on.
+    let (first, held) = std::sync::mpsc::channel();
+    let reads = Mutex::new(vec![first.clone(), first]);
+    let record = published.clone();
+    f.h.fake.adapter("plugins.resources.list", move |_| {
+        reads.lock().unwrap().pop();
+        Ok(json!([{"key": "current", "enabled": true, "data": &*record.lock().unwrap()}]))
+    });
+    f.h.plugin.service.as_ref().unwrap().send(Control::Hold(held)).unwrap();
+    f.h.fake.put_record("upstreams", "office", json!({"servers": [UNUSED_UPSTREAM]}), true);
+    let late = f.apply("upstreams").unwrap_err().to_string();
+    assert!(late.contains("did not answer"), "{late}");
+    assert!(f.h.fake.timer(RETRY_TIMER).is_some());
+
+    f.write("upstreams", json!({"servers": [f.address().to_string()]})).unwrap_err();
+    *published.lock().unwrap() = steered(9);
+    f.try_steering_changed().unwrap_err();
+    let found = f.h.query("lookup", json!({"name": "a.example", "client": "127.0.0.9"}));
+    assert_eq!((&found["rcode"], &found["upstream"]), (&json!("SERVFAIL"), &json!("vpn:hk")));
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+}
+
+#[test]
+fn steering_the_service_did_not_take_is_not_reported_and_tried_again() {
+    let (mut f, published) = followed();
+    f.write("upstreams", json!({"servers": [f.address().to_string()]})).unwrap_err();
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
+    let two = ["default", "office"].map(|key| Group { key: key.into(), upstream: Upstream::default() });
+    let config = Config { groups: two.to_vec(), ..Config::default() };
+    f.h.plugin.service.as_ref().unwrap().request(CONTROL_TIMEOUT, |reply| Control::Configure(Box::new(config), reply)).unwrap();
+    *published.lock().unwrap() = steered(9);
+    f.try_steering_changed().unwrap_err();
+    for delay in [2000, 4000] {
+        let status = f.status();
+        assert_eq!((&status["state"], &status["follow"]["state"]), (&json!("degraded"), &json!("waiting")));
+        assert!(js::text(&status["problems"][1]).starts_with("which clients use a VPN exit could not be brought up to date"), "{status}");
+        assert_eq!(f.h.fake.timer(RETRY_TIMER).unwrap()["delay_ms"], delay);
+        f.h.fire_timer(RETRY_TIMER).unwrap_err();
+    }
+    f.h.fake.put_record("upstreams", RECORD_KEY, json!({"servers": [UNUSED_UPSTREAM]}), true);
+    f.h.fire_timer(RETRY_TIMER).unwrap();
+    assert_eq!(f.status()["follow"]["exits"][0]["key"], "hk");
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none());
 }
 
 #[test]
@@ -852,8 +918,7 @@ fn a_host_that_fails_for_a_moment_is_asked_again() {
         let failing = Arc::new(Mutex::new(true));
         let (what, fake) = (failing.clone(), f.h.fake.clone());
         f.h.fake.adapter(method, move |args| if *what.lock().unwrap() { Err("database is locked".into()) } else { fake.call_builtin(method, args) });
-        let change = json!({"plugin_id": "vpn_core", "resource_id": "steering_assignments", "operation": "set", "key": "current"});
-        f.h.emit("resource.changed", change).unwrap_err();
+        f.try_steering_changed().unwrap_err();
         assert!(f.h.fake.timer(RETRY_TIMER).is_some(), "{method}");
         *failing.lock().unwrap() = false;
         if method == "resources.list" {

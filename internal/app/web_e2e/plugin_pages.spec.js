@@ -2173,6 +2173,229 @@ test('DNS page limits rule sets to clients, follows their VPN exits and looks na
   await expectCleanLayout(page, frame, 'dns log with exits');
 });
 
+// The DNS page over records that are kept as they are written. `rig.hold` is
+// waited for before a write is done; `rig.speak` changes the language.
+async function openDns(page, testInfo, records, answers = {}) {
+  let locale = localeOf(testInfo);
+  const text = (a, b) => locale === 'zh-CN' ? a : b;
+  records = { settings: [{ key: 'default', enabled: true, data: { enabled: true, listen_interfaces: ['br-lan'], port: 53, query_log: !!answers.query_log } }],
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } }], rules: [], hosts: [], ...records };
+  const rig = { records, hold: null, writes: [], text };
+  const opened = await openPlugin(page, testInfo, 'dns_core', async ({ method, kind, name, key, body, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records: records[name] || [] };
+    if (kind === 'resources') {
+      const recordKey = key || body.key;
+      rig.writes.push({ method, resource: name, key: recordKey, data: body && body.data });
+      if (rig.hold) await rig.hold;
+      records[name] = records[name].filter((record) => record.key !== recordKey);
+      if (method !== 'DELETE') records[name].push({ key: recordKey, enabled: true, data: body.data });
+      return {};
+    }
+    if (kind === 'files') return { area: 'rulesets', files: [] };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: [], restarts: 0 }, stats: null, exits: { state: 'active', error: '' }, updating: {}, lists: {} } };
+    if (name === 'interfaces') return { result: { interfaces: [] } };
+    return answers[name] ? { result: answers[name](payload) } : undefined;
+  }, locale);
+  const { frame } = opened;
+  rig.button = (scope, zhName, enName) => scope.getByRole('button', { name: text(zhName, enName), exact: true });
+  rig.box = (scope, zhName, enName) => scope.getByRole('textbox', { name: text(zhName, enName), exact: true });
+  rig.card = (zhName, enName) => frame.locator('section').filter({ has: rig.button(frame, zhName, enName) });
+  rig.row = (card, name) => card.locator('tbody tr').filter({ hasText: name });
+  rig.wait = () => {
+    let release;
+    rig.hold = new Promise((resolve) => { release = () => { rig.hold = null; resolve(); }; });
+    return release;
+  };
+  rig.speak = async (other) => {
+    locale = other;
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+  };
+  return Object.assign(rig, opened);
+}
+const otherLocale = (testInfo) => localeOf(testInfo) === 'zh-CN' ? 'en-US' : 'zh-CN';
+const dnsRule = (key, data) => ({ key, enabled: true, data: { domains: [], enabled: true, ...data } });
+
+test('DNS page names the rule set of an answer and says its own errors in the language of the moment', async ({ page }, testInfo) => {
+  const rig = await openDns(page, testInfo, { rules: [dnsRule('rules-0a1b2c3d', { name: '广告 Ads', action: 'block', domains: ['ads.example'] })] }, {
+    lookup: (payload) => payload.name === 'gone.example' ? { name: payload.name, type: 'A', source: 'blocked', rule: 'deleted-set', rcode: 'NOERROR', elapsed_ms: 0, answers: [] }
+      : { name: payload.name, type: 'A', source: 'blocked', rule: 'rules-0a1b2c3d', rcode: 'NOERROR', elapsed_ms: 0, answers: [] }
+  });
+  const { text } = rig;
+  const lookup = rig.card('解析', 'Look Up'), hosts = rig.card('添加名称', 'Add Name'), groups = rig.card('添加上游组', 'Add Group'), rules = rig.card('添加规则集', 'Add Rule Set');
+  const ask = async (name) => {
+    await rig.box(lookup, '名字', 'Name').fill(name);
+    await rig.button(lookup, '解析', 'Look Up').click();
+  };
+  await ask('x.ads.example');
+  await expect(lookup.locator('.dns-lookup-stats')).toContainText('广告 Ads');
+  await expect(lookup.locator('.dns-lookup-stats')).not.toContainText('rules-0a1b2c3d');
+  await ask('gone.example');
+  await expect(lookup.locator('.dns-lookup-stats')).toContainText('deleted-set');
+
+  // One error in each form, one of them about a field with a name of its own.
+  await ask('');
+  await rig.button(hosts, '添加名称', 'Add Name').click();
+  await rig.button(hosts.locator('.dns-editor'), '保存', 'Save').click();
+  await rig.button(groups, '添加上游组', 'Add Group').click();
+  await groups.locator('.dns-editor input[type="number"]').fill('9999');
+  await rig.button(groups.locator('.dns-editor'), '保存', 'Save').click();
+  await rig.button(rules, '添加规则集', 'Add Rule Set').click();
+  await rig.button(rules.locator('.dns-editor'), '保存', 'Save').click();
+  const expectErrors = async () => {
+    const error = (zhName, enName) => rig.card(zhName, enName).locator('.dns-note.is-error');
+    await expect(error('解析', 'Look Up')).toContainText(text('请输入要解析的名字。', 'Enter a name to look up.'));
+    await expect(error('添加名称', 'Add Name')).toContainText(text('请输入名称。', 'Enter a name.'));
+    await expect(error('添加规则集', 'Add Rule Set')).toContainText(text('请输入名称。', 'Enter a name.'));
+    await expect(error('添加上游组', 'Add Group')).toContainText(text('单台超时（毫秒）必须是 200 到 5000 之间的整数。', 'Per-server Timeout (ms) must be a whole number from 200 to 5000.'));
+  };
+  await expectErrors();
+  await rig.speak(otherLocale(testInfo));
+  await expectErrors();
+  expect(rig.writes).toEqual([]);
+});
+
+test('DNS rule editor follows the upstream groups and keeps the one it had', async ({ page }, testInfo) => {
+  const rig = await openDns(page, testInfo, {
+    upstreams: [{ key: 'default', enabled: true, data: { servers: ['223.5.5.5'] } }, ...['abroad', 'work'].map((key) => ({ key, enabled: true, data: { servers: ['1.1.1.1'] } }))],
+    rules: [dnsRule('corp', { name: 'Corp', action: 'forward', upstream: 'work', domains: ['corp.example'] }), dnsRule('lost', { name: 'Lost', action: 'forward', upstream: 'deleted', domains: ['lost.example'] }),
+      dnsRule('ads', { name: 'Ads', action: 'block', domains: ['ads.example'] })]
+  });
+  const { text } = rig;
+  const groups = rig.card('添加上游组', 'Add Group'), rules = rig.card('添加规则集', 'Add Rule Set'), editor = rules.locator('.dns-editor');
+  const group = editor.getByRole('combobox', { name: text('上游组', 'Upstream Group'), exact: true });
+  const options = group.locator('option');
+  const edit = async (name) => {
+    await rig.button(rig.row(rules, name), '编辑', 'Edit').click();
+    await expect(rig.box(editor, '名称', 'Name')).toHaveValue(name);
+  };
+  const missing = (name) => text(name + '（组不在了）', name + ' (missing)');
+  await edit('Corp');
+  await expect(options).toHaveText(['abroad', 'work']);
+  await expect(group).toHaveValue('work');
+
+  // A group added meanwhile is offered at once.
+  await rig.button(groups, '添加上游组', 'Add Group').click();
+  await rig.box(groups, '组名', 'Group Key').fill('lab');
+  await rig.box(groups, '服务器（每行一个）', 'Servers (one per line)').fill('9.9.9.9');
+  await rig.button(groups.locator('.dns-editor'), '保存', 'Save').click();
+  await expect(options).toHaveText(['abroad', 'lab', 'work']);
+  await expect(group).toHaveValue('work');
+
+  // The group in use goes: no other one takes its place, whatever is drawn again.
+  await clickFar(rig.button(rig.row(groups, 'work'), '删除', 'Delete'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(options).toHaveText([missing('work'), 'abroad', 'lab']);
+  await expect(group).toHaveValue('work');
+  await rig.speak(otherLocale(testInfo));
+  await expect(rig.frame.locator('.dns-editor option[value="work"]')).toHaveText(missing('work'));
+  await rig.speak(localeOf(testInfo));
+  await expect(group).toHaveValue('work');
+  rig.writes.length = 0;
+  await rig.button(editor, '保存', 'Save').click();
+  await expect(editor.locator('.dns-note.is-error')).toContainText(text('上游组 work 不在了', 'The upstream group work is missing'));
+  expect(rig.writes).toEqual([]);
+  await expectCleanLayout(page, rig.frame, 'dns rule editor without its group');
+  await editor.screenshot({ path: testInfo.outputPath('dns-rule-group-missing.png') });
+  await group.selectOption('lab');
+  await rig.button(editor, '保存', 'Save').click();
+  await expect(editor).toBeHidden();
+  expect(rig.writes).toEqual([{ method: 'PUT', resource: 'rules', key: 'corp', data: expect.objectContaining({ action: 'forward', upstream: 'lab' }) }]);
+
+  // Another rule set starts from its own group, or from none.
+  await edit('Lost');
+  await expect(options).toHaveText([missing('deleted'), 'abroad', 'lab']);
+  await expect(group).toHaveValue('deleted');
+  await edit('Ads');
+  await editor.getByRole('combobox', { name: text('动作', 'Action'), exact: true }).selectOption('forward');
+  await expect(options).toHaveText(['abroad', 'lab']);
+  await expect(group).toHaveValue('abroad');
+});
+
+test('DNS page keeps what is typed while a save runs', async ({ page }, testInfo) => {
+  const rig = await openDns(page, testInfo, { rules: [dnsRule('ads', { name: 'Ads', action: 'block', domains: ['ads.example'] })], hosts: [{ key: 'nas_lan', enabled: true, data: { name: 'nas.lan', addresses: ['192.168.1.5'], enabled: true } }] });
+  const { frame, text } = rig;
+  const port = frame.getByRole('spinbutton', { name: text('端口', 'Port'), exact: true });
+  const unsaved = frame.locator('section').filter({ has: port }).getByText(text('未保存', 'Unsaved'), { exact: true });
+  const saveSettings = rig.button(rig.header, '保存设置', 'Save Settings');
+  let release = rig.wait();
+  await port.fill('5353');
+  await saveSettings.click();
+  await expect.poll(() => rig.writes.length).toBe(1);
+  await port.fill('5454');
+  release();
+  await expect(saveSettings).toBeEnabled();
+  await expect(port).toHaveValue('5454');
+  await expect(unsaved).toBeVisible();
+  await saveSettings.click();
+  await expect(unsaved).toBeHidden();
+  await expect(port).toHaveValue('5454');
+  expect(rig.writes.map((write) => write.data.port)).toEqual([5353, 5454]);
+
+  // An editor closes after its save, so it takes nothing until then.
+  const rules = rig.card('添加规则集', 'Add Rule Set'), hosts = rig.card('添加名称', 'Add Name');
+  for (const [card, name, field] of [[hosts, 'nas.lan', rig.box(hosts, '地址（逗号或空格分隔）', 'Addresses (comma or space separated)')], [rules, 'Ads', rig.box(rules, '域名（每行一个）', 'Domains (one per line)')]]) {
+    rig.writes.length = 0;
+    release = rig.wait();
+    await clickFar(rig.button(rig.row(card, name), '编辑', 'Edit'));
+    await field.fill('192.168.1.6');
+    await rig.button(card.locator('.dns-editor'), '保存', 'Save').click();
+    await expect.poll(() => rig.writes.length).toBe(1);
+    await expect(field.click({ timeout: 500 }).then(() => 'clicked', () => 'refused')).resolves.toBe('refused');
+    await page.keyboard.type('lost');
+    await expect(field).toHaveValue('192.168.1.6');
+    release();
+    await expect(card.locator('.dns-editor')).toBeHidden();
+    await clickFar(rig.button(rig.row(card, name), '编辑', 'Edit'));
+    await field.fill('192.168.1.7');
+    await rig.button(card.locator('.dns-editor'), '取消', 'Cancel').click();
+  }
+});
+
+test('DNS query log blocks two names clicked at once and never mixes two filters', async ({ page }, testInfo) => {
+  const now = Date.now(), asked = [];
+  const log = Array.from({ length: 12 }, (_, i) => ({ sequence: 12 - i, time: now - i * 1000, client: '192.168.1.9', name: (i % 2 ? 'odd' : 'even') + i + '.example', type: 'A', rcode: 'NOERROR', source: 'upstream', rule: null, upstream: 'default', server: '223.5.5.5:53', elapsed_ms: 8, exit: null }));
+  const rig = await openDns(page, testInfo, {}, { query_log: (payload) => {
+    asked.push(payload);
+    const found = log.filter((item) => item.name.includes(payload.search) && (!payload.before || item.sequence < payload.before));
+    return { enabled: true, capacity: 1000, total: log.length, entries: found.slice(0, 4), next: found.length > 4 ? found[3].sequence : null };
+  } });
+  const { frame, text } = rig;
+  const card = frame.locator('section').filter({ has: frame.getByRole('heading', { name: text('查询日志', 'Query Log'), exact: true }) });
+  const lines = card.locator('tbody tr');
+  await expect(lines).toHaveCount(4);
+
+  // The second click comes while the first rule set is still being written.
+  const release = rig.wait();
+  const block = (name) => rig.button(rig.row(card, name), '拦截', 'Block');
+  await clickFar(block('even0.example'));
+  await expect.poll(() => rig.writes.length).toBe(1);
+  await block('odd1.example').click();
+  await page.waitForTimeout(300);
+  release();
+  await expect.poll(() => rig.writes.length).toBe(2);
+  await expect.poll(() => rig.records.rules.map((record) => record.data.domains)).toEqual([['even0.example', 'odd1.example']]);
+  await expect(page.locator('#toastStack')).toContainText('odd1.example');
+
+  // Another search, and the button for earlier queries before it has been asked:
+  // the rows of the first filter stay out of the second.
+  asked.length = 0;
+  const more = rig.button(card, '更早的查询', 'Earlier Queries');
+  await more.scrollIntoViewIfNeeded();
+  await more.evaluate((button, input) => {
+    input.value = 'odd';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    button.click();
+  }, await rig.box(card, '搜索', 'Search').elementHandle());
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  await expect(lines).toHaveCount(4);
+  expect(await lines.allInnerTexts()).toEqual(Array(4).fill(expect.stringContaining('odd')));
+  expect(asked[0]).not.toHaveProperty('before');
+  // With the filter of the rows shown it goes on where they end.
+  await more.click();
+  await expect(lines).toHaveCount(6);
+  expect(asked.at(-1)).toMatchObject({ search: 'odd', before: 5 });
+});
+
 test('DNS page keeps long names, servers, rule sets and answers readable and guards unsaved edits', async ({ page }, testInfo) => {
   test.setTimeout(150000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
