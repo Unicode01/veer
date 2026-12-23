@@ -24,8 +24,20 @@ const RUN_PENDING: &str = "pending";
 /// The one in force: what a failed apply goes back to. A teardown turns this
 /// one and the next off, and deletes them once all of it is down.
 const RUN_APPLIED: &str = "applied";
-/// The one the PPPoE session was dialed with.
+/// The one PPPoE Client was last told to dial.
 const RUN_DIALED: &str = "dialed";
+
+/// The host stops a handler after 20 seconds, and an operation that was cut
+/// off starts over. An apply does so once; after that, and once it has failed,
+/// it only goes back, and gives up when that is cut off as often as this. A
+/// teardown has one number.
+const APPLY_ATTEMPTS: f64 = 2.0;
+const ROLLBACK_ATTEMPTS: f64 = 3.0;
+const TEARDOWN_ATTEMPTS: f64 = 3.0;
+/// The phases the journal has an apply in: from the first one on the LAN may
+/// have changed, from the second one on there is only the way back.
+const PHASE_LAN: &str = "applying_lan";
+const PHASE_ROLLBACK: &str = "rolling_back";
 
 /// The fields of the WAN and the LAN part, with the names they also go by at
 /// the top level of a configuration.
@@ -100,8 +112,10 @@ impl Plugin for RouterWizard {
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             "onReconcile" => {
-                resume_router_operations(host)?;
+                watch_router_operation(host)?;
                 match stored_config(host)? {
+                    // How a first apply failed is told until the next one.
+                    None if truthy(g(&previous_status(host), "last_error")) => {}
                     None => {
                         let status = refresh_status(host, &default_config()?, "not_configured", &[])?;
                         set_record_if_changed(host, "status", CONFIG_KEY, &status, false)?;
@@ -114,9 +128,20 @@ impl Plugin for RouterWizard {
                 Ok(Outcome::Done)
             }
             "onDeactivate" => {
-                cancel_active_router_operation(host, "router wizard deactivated")?;
+                let pending = run_config(host, RUN_PENDING);
+                let unfinished = cancel_active_router_operation(host, "router wizard deactivated")?;
                 if let Some(cfg) = config_to_tear_down(host) {
+                    if let (Some(pending), Some(operation)) = (&pending, &unfinished) {
+                        spare_the_users_session(host, pending, operation, &mut Vec::new())?;
+                    }
                     teardown_router_attempt(host, &cfg)?;
+                } else if let (Some(cfg), Some(operation)) = (pending, unfinished) {
+                    let mut undo = undo_of(host, &cfg, lan_touched(&operation));
+                    spare_the_users_session(host, &cfg, &operation, &mut undo)?;
+                    let steps = run_compensations(host, &undo);
+                    if has_failed_step(&steps) {
+                        bail!("{}", first_failed_step_message(&steps));
+                    }
                 }
                 Ok(Outcome::Done)
             }
@@ -145,6 +170,12 @@ impl Plugin for RouterWizard {
                         }
                         Ok(Outcome::Value(status))
                     }
+                    // The same for a page that may write nothing: only a query
+                    // hands its answer to the caller.
+                    "read_status" => {
+                        let cfg = load_config_from_payload(host, &payload)?;
+                        Ok(Outcome::Value(current_status(host, &cfg, "refreshed")?))
+                    }
                     other => bail!("unsupported action {other}"),
                 }
             }
@@ -155,6 +186,8 @@ impl Plugin for RouterWizard {
 
 export_plugin!(RouterWizard, "router_wizard");
 
+const REPLACED: &str = "replaced by a new request";
+
 fn operations(host: &Host, method: &str, args: Value) -> Result<Value> {
     host.call(&format!("operations.{method}"), args)
 }
@@ -162,11 +195,24 @@ fn operations(host: &Host, method: &str, args: Value) -> Result<Value> {
 fn apply_router(host: &Host, payload: &Value) -> Result<Value> {
     let cfg = load_config_from_payload(host, payload)?;
     check_config(host, &cfg)?;
+    // An older version did not keep it, and what tells it then, the state of
+    // the LAN, is gone once this apply has begun.
+    if let Some(applied) = config_in_force(host) {
+        set_record_if_changed(host, RUNS_RESOURCE, RUN_APPLIED, &applied, true)?;
+    }
+    let unfinished = cancel_active_router_operation(host, REPLACED)?.unwrap_or_default();
+    // One that was cut off may have taken the settings away already, and what
+    // it set up goes with this one if this one fails.
+    let lan_dhcpv4 = match g(g(&unfinished, "state"), "lan_dhcpv4") {
+        noted if truthy(noted) => noted.clone(),
+        _ => config_in_force(host).map(|cfg| lan_dhcpv4(host, &cfg)).unwrap_or_default(),
+    };
+    let state = json!({"lan_dhcpv4": lan_dhcpv4, "lan": lan_touched(&unfinished), "users_session": found_waiting(host, &cfg, &unfinished)});
     let operation = operations(
         host,
         "begin",
         json!([{"key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "input": {"config": strip_config_password(&cfg)},
-            "state": {"phase": "pending"}, "restart": true}]),
+            "state": state, "restart": true}]),
     )?;
     set_record_if_changed(host, RUNS_RESOURCE, RUN_PENDING, &cfg, true)?;
     arm_router_operation_recovery(host)?;
@@ -185,7 +231,7 @@ fn check_router(host: &Host, payload: &Value) -> Result<Value> {
     let held = if js::text(g(lan, "phase")) == "deleted" { &Value::Null } else { g(lan, "bridge_addresses") };
     let phase = js::text(g(&previous_status(host), "phase"));
     Ok(json!({
-        "redial": pppoe && pppoe_session(host, &js::text(&cfg["wan"]["ref"])).is_some_and(|session| !dialed_with(host, &cfg, &session)),
+        "redial": pppoe && held_session(host, &js::text(&cfg["wan"]["ref"])).is_some_and(|session| session_is_up(&session) && !dialed_with(host, &cfg, &session)),
         "hangup": abandoned_wan(host, &cfg).is_some_and(|old| held_session(host, &js::text(&old["wan"]["ref"])).is_some()),
         "leaving_addresses": leaving_addresses(held, &cfg["lan"]["addresses"]),
         "in_force": matches!(phase.as_str(), "applied" | "partial") && run_config(host, RUN_APPLIED).as_ref() == Some(&cfg),
@@ -193,19 +239,20 @@ fn check_router(host: &Host, payload: &Value) -> Result<Value> {
 }
 
 /// What an apply needs, asked before it touches anything: found on the way,
-/// a mistake takes the running router down and sets it up again. An existing
-/// WAN in force is not asked about again: its interface and DNS servers may be
-/// there only while its link is up, and that must not stop a change of the LAN.
+/// a mistake takes the running router down and sets it up again. A WAN in force
+/// that stays as it is is not asked about again: its interface and DNS servers
+/// may be there only while its link is up, and that must not stop a change of
+/// the LAN.
 fn check_config(host: &Host, cfg: &Value) -> Result<()> {
     let (wan, lan) = (&cfg["wan"], &cfg["lan"]);
     let applied = config_in_force(host).unwrap_or_default();
     // LAN Core would go on with the LAN of the other id, and no teardown here
     // would be for it.
-    if config_to_tear_down(host).is_some_and(|old| old["lan"]["id"] != lan["id"]) {
+    if config_to_tear_down(host).or_else(|| run_config(host, RUN_PENDING)).is_some_and(|old| old["lan"]["id"] != lan["id"]) {
         bail!("the LAN id cannot change while the router is set up: tear it down first");
     }
-    let same_wan = js::text(&wan["mode"]) == "existing" && ["mode", "ref", "egress_interface"].iter().all(|field| applied["wan"][field] == wan[field]);
     let pppoe = js::text(&wan["mode"]) == "pppoe";
+    let same_wan = if pppoe { dial_settings(&applied) == dial_settings(cfg) } else { ["mode", "ref", "egress_interface"].iter().all(|field| applied["wan"][field] == wan[field]) };
     if pppoe {
         pppoe_payload(cfg)?;
     }
@@ -236,14 +283,22 @@ fn wan_publishes_dns(host: &Host, wan_ref: &str) -> bool {
     !js::is_false(g(&record, "enabled")) && [g(data, "dns_servers"), g(g(data, "veer_core"), "dns_servers")].iter().any(|servers| !js::array(servers).is_empty())
 }
 
-/// Without a payload the teardown is for what is in force: the stored
-/// configuration may have been changed since.
+/// Without a payload the teardown is for what is in force, or what the first
+/// apply left when it was cut off: the stored configuration may have been
+/// changed since.
 fn teardown_router(host: &Host, payload: &Value) -> Result<Value> {
-    let in_force = if payload.as_object().is_none_or(|fields| fields.is_empty()) { config_to_tear_down(host) } else { None };
-    let cfg = match in_force {
+    let nothing_given = payload.as_object().is_none_or(|fields| fields.is_empty());
+    let set_up = if nothing_given { config_to_tear_down(host).or_else(|| run_config(host, RUN_PENDING)) } else { None };
+    let cfg = match set_up {
         Some(cfg) => cfg,
         None => load_config_from_payload(host, payload)?,
     };
+    let pending = run_config(host, RUN_PENDING);
+    let unfinished = cancel_active_router_operation(host, REPLACED)?;
+    // Not for one that is itself to be torn down.
+    if let (Some(pending), Some(operation), "existing") = (&pending, &unfinished, js::text(&cfg["wan"]["mode"]).as_str()) {
+        spare_the_users_session(host, pending, operation, &mut Vec::new())?;
+    }
     let journal_cfg = strip_config_password(&cfg);
     let operation = operations(
         host,
@@ -266,70 +321,181 @@ struct Compensation {
 /// `pending` is the configuration with its password. Without it the apply was
 /// cut off before it began, or was begun by an older version, and only the way
 /// back is left.
-fn apply_router_attempt(host: &Host, journaled: &Value, pending: Option<&Value>) -> Result<Value> {
+fn apply_router_attempt(host: &Host, operation: &mut Value, journaled: &Value, pending: Option<&Value>) -> Result<Value> {
     let cfg = pending.unwrap_or(journaled);
     let secret = js::text(&cfg["wan"]["pppoe"]["password"]);
+    let attempts = operation_attempts(operation);
+    let previous_config = config_in_force(host);
+    let previous_dhcpv4 = match g(g(operation, "state"), "lan_dhcpv4") {
+        noted if truthy(noted) => noted.clone(),
+        _ => previous_config.as_ref().map(|cfg| lan_dhcpv4(host, cfg)).unwrap_or_default(),
+    };
     let mut steps = Vec::new();
     let mut compensations = Vec::new();
-    let previous_config = config_in_force(host);
-    let previous_dhcpv4 = previous_config.as_ref().map(|cfg| lan_dhcpv4(host, cfg)).unwrap_or_default();
-    let attempt = match pending {
-        Some(cfg) => apply_router_config(host, cfg, &Value::Null, &mut steps, &mut compensations),
-        None => Err(Error::msg("the apply was interrupted before it began: apply again")),
-    };
-    match attempt {
-        Ok(()) => {
-            let status = refresh_status(host, cfg, "applied", &steps)?;
-            set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
-            set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, cfg, true)?;
-            set_record_if_changed(host, RUNS_RESOURCE, RUN_APPLIED, cfg, true)?;
-            Ok(status)
-        }
-        Err(apply_error) => {
-            let rollback_steps = run_compensations(host, &compensations);
-            let mut restore_steps = Vec::new();
-            let mut restore_rollback_steps = Vec::new();
-            if let Some(previous_config) = &previous_config {
-                let mut restore_compensations = Vec::new();
-                if let Err(restore_error) = apply_router_config(host, previous_config, &previous_dhcpv4, &mut restore_steps, &mut restore_compensations) {
-                    restore_rollback_steps = run_compensations(host, &restore_compensations);
-                    restore_steps.push(failed_step("restore.previous", &restore_error));
-                }
+    let going_back = js::text(g(operation, "phase")) == PHASE_ROLLBACK;
+    let apply_error = if going_back {
+        js::text(g(g(operation, "state"), "error"))
+    } else if pending.is_none() {
+        "the apply was interrupted before it began: apply again".to_string()
+    } else if attempts > APPLY_ATTEMPTS {
+        "the apply took too long and was cut off".to_string()
+    } else {
+        let users_session = users_session(operation);
+        let applied = apply_wan(host, cfg, users_session, &mut steps, &mut compensations).and_then(|_| {
+            note_progress(host, operation, PHASE_LAN, &json!({"lan": true}));
+            apply_lan(host, cfg, &Value::Null, &mut steps, &mut compensations)?;
+            if users_session {
+                let wan = wan_core_payload(cfg, "");
+                let routes = json!({"key": wan["key"], "install_default_route": wan["install_default_route"], "install_default_route_v6": wan["install_default_route_v6"]});
+                run_required_step(&mut steps, "wan_core.apply_session", || call_action(host, "wan_core", "apply_session", &routes))?;
             }
-            let rollback_failed = has_failed_step(&rollback_steps) || has_failed_step(&restore_steps) || has_failed_step(&restore_rollback_steps);
-            let redacted_err = redact_secret(&apply_error.to_string(), &secret);
-            let redacted_steps = redact_steps(&steps, &secret);
-            let redacted_rollback = redact_steps(&rollback_steps, &secret);
-            let redacted_restore = redact_steps(&restore_steps, &secret);
-            let redacted_restore_rollback = redact_steps(&restore_rollback_steps, &secret);
-            let mut failure_status = refresh_status(host, cfg, if rollback_failed { "rollback_partial" } else { "rolled_back" }, &redacted_steps)?;
-            failure_status["last_error"] = json!(redacted_err);
-            failure_status["rollback_steps"] = json!(redacted_rollback);
-            failure_status["restore_steps"] = json!(redacted_restore);
-            failure_status["restore_rollback_steps"] = json!(redacted_restore_rollback);
-            set_record_if_changed(host, "status", CONFIG_KEY, &failure_status, false)?;
-            bail!(
-                "{}",
-                redact_secret(
-                    &router_apply_failure_message(&apply_error, &[&rollback_steps, &restore_steps, &restore_rollback_steps]),
-                    &secret
-                )
-            )
+            Ok(())
+        });
+        match applied {
+            Ok(()) => {
+                let status = refresh_status(host, cfg, "applied", &redact_steps(&steps, &secret))?;
+                set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
+                set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, cfg, true)?;
+                set_record_if_changed(host, RUNS_RESOURCE, RUN_APPLIED, cfg, true)?;
+                return Ok(status);
+            }
+            Err(error) => redact_secret(&error.to_string(), &secret),
+        }
+    };
+    let failure = |phase: &str, groups: [&[Value]; 3]| -> Result<()> {
+        let mut status = refresh_status(host, cfg, phase, &redact_steps(&steps, &secret))?;
+        status["last_error"] = json!(apply_error);
+        for (field, steps) in ["rollback_steps", "restore_steps", "restore_rollback_steps"].into_iter().zip(groups) {
+            status[field] = json!(redact_steps(steps, &secret));
+        }
+        set_record_if_changed(host, "status", CONFIG_KEY, &status, false)?;
+        Ok(())
+    };
+    if going_back && attempts >= js::number(g(g(operation, "state"), "since")) + ROLLBACK_ATTEMPTS {
+        failure("rollback_partial", [&[], &[], &[]])?;
+        bail!("{apply_error}; rollback: cut off as well");
+    }
+    // Which of its steps an apply that was cut off got done, nobody knows; the
+    // configuration before it, if there is one, is applied over them. Without
+    // the pending one it got none done, or is an older version's, which did
+    // not note the LAN.
+    if previous_config.is_none() && pending.is_some() && (steps.is_empty() || attempts > 1.0 || lan_touched(operation)) {
+        compensations = undo_of(host, cfg, lan_touched(operation));
+    }
+    spare_the_users_session(host, cfg, operation, &mut compensations)?;
+    if !going_back {
+        note_progress(host, operation, PHASE_ROLLBACK, &json!({"error": apply_error, "since": attempts}));
+    }
+    let rollback_steps = run_compensations(host, &compensations);
+    let mut restore_steps = Vec::new();
+    let mut restore_rollback_steps = Vec::new();
+    if let Some(previous) = &previous_config {
+        let mut compensations = Vec::new();
+        let restored = apply_wan(host, previous, false, &mut restore_steps, &mut compensations)
+            .and_then(|_| apply_lan(host, previous, &previous_dhcpv4, &mut restore_steps, &mut compensations));
+        if let Err(restore_error) = restored {
+            restore_rollback_steps = run_compensations(host, &compensations);
+            restore_steps.push(failed_step("restore.previous", &restore_error));
+        }
+    }
+    let groups: [&[Value]; 3] = [&rollback_steps, &restore_steps, &restore_rollback_steps];
+    failure(if groups.iter().any(|steps| has_failed_step(steps)) { "rollback_partial" } else { "rolled_back" }, groups)?;
+    bail!("{}", redact_secret(&router_apply_failure_message(&apply_error, &groups), &secret))
+}
+
+fn operation_attempts(operation: &Value) -> f64 {
+    js::number(js::or(g(operation, "attempts"), &json!(1)))
+}
+
+/// Notes in the journal how far the operation has come, for when it is cut off.
+/// It goes on without the note as well.
+fn note_progress(host: &Host, operation: &mut Value, phase: &str, note: &Value) {
+    let state = js::merge(js::or(g(operation, "state"), &json!({})), note);
+    match operations(host, "checkpoint", json!([operation["id"], operation["revision"], {"phase": phase, "state": state}])) {
+        Ok(noted) => *operation = noted,
+        Err(error) => {
+            let _ = host.call("log.warn", json!([format!("router operation progress was not noted: {error}")]));
         }
     }
 }
 
+fn lan_touched(operation: &Value) -> bool {
+    js::is_true(g(g(operation, "state"), "lan"))
+}
+
+fn users_session(operation: &Value) -> bool {
+    js::is_true(g(g(operation, "state"), "users_session"))
+}
+
+/// Whether an apply finds PPPoE Client waiting to dial this account again for a
+/// user who dialed it there: no PPPoE is in force that would have. `unfinished`
+/// is the apply that it replaces.
+fn found_waiting(host: &Host, cfg: &Value, unfinished: &Value) -> bool {
+    js::text(&cfg["wan"]["mode"]) == "pppoe"
+        && config_in_force(host).is_none_or(|old| js::text(&old["wan"]["mode"]) != "pppoe")
+        && held_session(host, &js::text(&cfg["wan"]["ref"])).is_some_and(|session| {
+            names_of(&session, cfg) && (users_session(unfinished) || waits_for_redial(&session) && run_config(host, RUN_DIALED).is_none())
+        })
+}
+
+/// That session is not the apply's to end when it fails: it goes on, or waits
+/// for the provider as before, which PPPoE Client sees to.
+fn spare_the_users_session(host: &Host, cfg: &Value, operation: &Value, undo: &mut Vec<Compensation>) -> Result<()> {
+    if users_session(operation) && held_session(host, &js::text(&cfg["wan"]["ref"])).is_some() {
+        undo.retain(|step| step.plugin == "lan_core");
+        host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
+    }
+    Ok(())
+}
+
+/// Takes down what an apply of this configuration may have set up when there
+/// was nothing before it. A LAN it did not come to is not its own.
+fn undo_of(host: &Host, cfg: &Value, lan: bool) -> Vec<Compensation> {
+    let mut undo = Vec::new();
+    if js::text(&cfg["wan"]["mode"]) == "pppoe" {
+        undo.push(Compensation { name: "wan_core.teardown", plugin: "wan_core", action: "teardown", payload: Ok(wan_core_payload(cfg, "down")) });
+        undo.push(hang_up(host, cfg));
+    }
+    if lan {
+        undo.push(Compensation {
+            name: "lan_core.teardown",
+            plugin: "lan_core",
+            action: "teardown",
+            payload: lan_payload(cfg).map_err(|err| err.to_string()),
+        });
+    }
+    undo
+}
+
+fn hang_up(host: &Host, cfg: &Value) -> Compensation {
+    let payload = match held_session(host, &js::text(&cfg["wan"]["ref"])) {
+        Some(session) => pppoe_hangup_payload(cfg, &session),
+        None => pppoe_disconnect_payload(cfg),
+    };
+    Compensation { name: "pppoe_client.disconnect", plugin: "pppoe_client", action: "disconnect", payload: Ok(payload) }
+}
+
 /// PPPoE Client answers a dial of a session that is up without looking at the
 /// settings, so changed ones need a disconnect first; with the same ones the
-/// session, and what WAN Core publishes about it, stay as they are. A session
+/// session, and what WAN Core publishes about it, stay as they are. So does one
+/// that waits to be dialed again: the provider may be out for a while. A session
 /// of another WAN ends first: it would keep its default route and dial again.
-/// On the way back it is the configuration in force that dials it.
-/// `lan_dhcpv4` is what LAN Core gets besides the wizard's own settings.
-fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut Vec<Value>, compensations: &mut Vec<Compensation>) -> Result<()> {
+/// Settings that are in force already, on the way back or for a change of the
+/// LAN, go on being dialed when the provider does not answer now, and the LAN
+/// does not wait for that. A session that the user dialed gets the default
+/// routes last, when nothing can fail any more: WAN Core keeps that setting
+/// for it, and the session goes on after a failed apply.
+fn apply_wan(host: &Host, cfg: &Value, users_session: bool, steps: &mut Vec<Value>, compensations: &mut Vec<Compensation>) -> Result<()> {
     if let Some(old) = abandoned_wan(host, cfg) {
         let wan_ref = js::text(&old["wan"]["ref"]);
         if let Some(session) = held_session(host, &wan_ref) {
             run_required_step(steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_hangup_payload(&old, &session)))?;
+        } else if run_config(host, RUN_DIALED).is_some() {
+            // A dial that brought no session up may have left the interface set
+            // up for it. Nothing here depends on that.
+            if let Err(error) = call_action(host, "pppoe_client", "disconnect", &pppoe_disconnect_payload(&old)) {
+                host.call("log.warn", json!([format!("PPPoE {wan_ref} was not released: {error}")]))?;
+            }
         }
         let handoff = read_plugin_record(host, "wan_core", "status", &wan_ref);
         let handoff = g(&handoff, "data");
@@ -339,9 +505,25 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
         host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
     }
     if js::text(&cfg["wan"]["mode"]) == "pppoe" {
-        let online = pppoe_session(host, &js::text(&cfg["wan"]["ref"]));
-        if online.as_ref().is_some_and(|session| dialed_with(host, cfg, session)) {
-            run_required_step(steps, "pppoe_client.dial", || Ok(json!({"phase": "unchanged"})))?;
+        let wan_ref = js::text(&cfg["wan"]["ref"]);
+        let held = held_session(host, &wan_ref);
+        let in_force = config_in_force(host).is_some_and(|old| dial_settings(&old) == dial_settings(cfg));
+        let kept = held.as_ref().filter(|session| dialed_with(host, cfg, session)).and_then(|session| {
+            if session_is_up(session) {
+                Some("unchanged")
+            } else {
+                // With settings that are not in force, a dial of this apply
+                // was cut off: the provider has not taken them yet.
+                (in_force && waits_for_redial(session)).then_some("redial_wait")
+            }
+        });
+        if let Some(detail) = kept {
+            // Dialed by this apply before it was cut off, it is not what the
+            // way back goes to.
+            if !in_force {
+                compensations.extend(undo_of(host, cfg, false));
+            }
+            run_required_step(steps, "pppoe_client.dial", || Ok(json!({"phase": detail})))?;
         } else {
             let pppoe = pppoe_payload(cfg);
             let hangup = || Compensation {
@@ -350,18 +532,36 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
                 action: "disconnect",
                 payload: Ok(pppoe_disconnect_payload(cfg)),
             };
+            let online = held.filter(session_is_up);
             host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
             compensations.push(Compensation { name: "wan_core.teardown", plugin: "wan_core", action: "teardown", payload: Ok(wan_core_payload(cfg, "down")) });
             if let Some(session) = &online {
                 compensations.push(hangup());
                 run_required_step(steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_hangup_payload(cfg, session)))?;
             }
-            run_required_step(steps, "wan_core.prepare_handoff", || call_action(host, "wan_core", "prepare_handoff", &wan_core_payload(cfg, "prepared")))?;
+            let mut handoff = wan_core_payload(cfg, "prepared");
+            if users_session {
+                handoff.as_object_mut().unwrap().retain(|field, _| !field.starts_with("install_default_route"));
+            }
+            run_required_step(steps, "wan_core.prepare_handoff", || call_action(host, "wan_core", "prepare_handoff", &handoff))?;
             if online.is_none() {
                 compensations.push(hangup());
             }
-            run_required_step(steps, "pppoe_client.dial", || call_action(host, "pppoe_client", "dial", &pppoe?))?;
-            set_record_if_changed(host, RUNS_RESOURCE, RUN_DIALED, cfg, true)?;
+            let dialed = run_required_step(steps, "pppoe_client.dial", || {
+                let mut pppoe = pppoe?;
+                // The redial may bring up the session of before just now, which
+                // is not one with these settings.
+                pppoe[if in_force { "redial_on_failure" } else { "replace" }] = json!(true);
+                // Before the dial: PPPoE Client gets it done also when the
+                // wizard is cut off meanwhile.
+                set_record_if_changed(host, RUNS_RESOURCE, RUN_DIALED, cfg, true)?;
+                let result = call_action(host, "pppoe_client", "dial", &pppoe)?;
+                let waits = held_session(host, &wan_ref).is_some_and(|session| waits_for_redial(&session));
+                Ok(if waits { json!({"phase": "redial_wait"}) } else { result })
+            });
+            if !in_force {
+                dialed?;
+            }
         }
     } else {
         run_required_step(steps, "wan.existing", || {
@@ -371,6 +571,11 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
             Ok(json!({"phase": "ok"}))
         })?;
     }
+    Ok(())
+}
+
+/// `lan_dhcpv4` is what LAN Core gets besides the wizard's own settings.
+fn apply_lan(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut Vec<Value>, compensations: &mut Vec<Compensation>) -> Result<()> {
     let lan = lan_payload(cfg).map(|lan| js::merge(&lan, lan_dhcpv4));
     compensations.push(Compensation {
         name: "lan_core.teardown",
@@ -440,15 +645,23 @@ fn run_router_operation(host: &Host, operation: &Value) -> Result<Value> {
         let phase = js::text(js::or(g(operation, "status"), &json!("idle")));
         return refresh_status(host, &default_config()?, &phase, &[]);
     }
-    let claimed = operations(host, "claim", json!([operation["id"], operation["revision"]]))?;
+    let mut claimed = operations(host, "claim", json!([operation["id"], operation["revision"]]))?;
     let attempt = (|| -> Result<Value> {
         let input = js::or(g(&claimed, "input"), &json!({})).clone();
         let kind = js::text(g(&claimed, "kind"));
         let result = if kind == ROUTER_APPLY_OPERATION {
             let journaled = normalize_config(js::or(g(&input, "config"), &json!({})))?;
-            apply_router_attempt(host, &journaled, run_config(host, RUN_PENDING).as_ref())?
+            apply_router_attempt(host, &mut claimed, &journaled, run_config(host, RUN_PENDING).as_ref())?
         } else if kind == ROUTER_TEARDOWN_OPERATION {
-            teardown_router_attempt(host, &normalize_config(js::or(g(&input, "config"), &json!({})))?)?
+            let cfg = normalize_config(js::or(g(&input, "config"), &json!({})))?;
+            if operation_attempts(&claimed) > TEARDOWN_ATTEMPTS {
+                let error = "the teardown took too long and was cut off";
+                let mut status = refresh_status(host, &cfg, "teardown_partial", &[])?;
+                status["last_error"] = json!(error);
+                set_record_if_changed(host, "status", CONFIG_KEY, &status, false)?;
+                bail!("{error}");
+            }
+            teardown_router_attempt(host, &cfg)?
         } else {
             bail!("unsupported router operation kind {kind}");
         };
@@ -472,6 +685,16 @@ fn run_router_operation(host: &Host, operation: &Value) -> Result<Value> {
             Err(error)
         }
     }
+}
+
+/// An operation that was cut off goes on from the timer. Cut off again within
+/// the start of the plugin, it would keep the plugin from starting, and a new
+/// request from taking its place.
+fn watch_router_operation(host: &Host) -> Result<()> {
+    if js::array(&operations(host, "list", json!([{"resumable": true, "limit": 8}]))?).is_empty() {
+        return settle_router_operation_recovery(host);
+    }
+    arm_router_operation_recovery(host)
 }
 
 fn resume_router_operations(host: &Host) -> Result<()> {
@@ -506,11 +729,13 @@ fn settle_router_operation_recovery(host: &Host) -> Result<()> {
     Ok(())
 }
 
-fn cancel_active_router_operation(host: &Host, reason: &str) -> Result<()> {
+/// Ends an operation that was cut off and would go on; returns it as it was.
+/// Handlers of a plugin run one at a time: none is under way now.
+fn cancel_active_router_operation(host: &Host, reason: &str) -> Result<Option<Value>> {
     let operation = operations(host, "getByKey", json!([ROUTER_OPERATION_KEY]))?;
     let status = js::text(g(&operation, "status"));
     if !truthy(&operation) || (status != "pending" && status != "running") {
-        return Ok(());
+        return Ok(None);
     }
     let cancelled = operations(host, "claim", json!([operation["id"], operation["revision"]])).and_then(|claimed| {
         operations(
@@ -525,7 +750,8 @@ fn cancel_active_router_operation(host: &Host, reason: &str) -> Result<()> {
             host.call("log.warn", json!([format!("cancel router operation failed: {error}")]))?;
         }
     }
-    settle_router_operation_recovery(host)
+    settle_router_operation_recovery(host)?;
+    Ok(Some(operation))
 }
 
 fn success_step(name: &str, result: &Value) -> Value {
@@ -558,7 +784,7 @@ fn run_required_step(steps: &mut Vec<Value>, name: &str, step: impl FnOnce() -> 
 }
 
 fn run_compensations(host: &Host, compensations: &[Compensation]) -> Vec<Value> {
-    compensations
+    let steps: Vec<Value> = compensations
         .iter()
         .rev()
         .map(|item| {
@@ -567,23 +793,23 @@ fn run_compensations(host: &Host, compensations: &[Compensation]) -> Vec<Value> 
                 Err(message) => Err(Error::msg(message.clone())),
             };
             match result {
-                Ok(result) => {
-                    if item.action == "disconnect" {
-                        let _ = host.resources_delete(RUNS_RESOURCE, RUN_DIALED);
-                    }
-                    success_step(item.name, &result)
-                }
+                Ok(result) => success_step(item.name, &result),
                 Err(error) => failed_step(item.name, &error),
             }
         })
-        .collect()
+        .collect();
+    // Last: cut off before, this is what the way back finds the WAN by.
+    if steps.iter().any(|step| g(step, "name") == "pppoe_client.disconnect" && js::is_true(g(step, "ok"))) {
+        let _ = host.resources_delete(RUNS_RESOURCE, RUN_DIALED);
+    }
+    steps
 }
 
 fn has_failed_step(steps: &[Value]) -> bool {
     steps.iter().any(|step| js::is_false(g(step, "ok")))
 }
 
-fn router_apply_failure_message(error: &Error, groups: &[&[Value]]) -> String {
+fn router_apply_failure_message(error: &str, groups: &[&[Value]]) -> String {
     let failures: Vec<String> = groups
         .iter()
         .flat_map(|steps| steps.iter())
@@ -621,24 +847,32 @@ fn held_session(host: &Host, wan_ref: &str) -> Option<Value> {
     (held && of_wan).then(|| session.clone())
 }
 
-/// The same when it is up: one PPPoE Client answers a dial for without dialing.
-fn pppoe_session(host: &Host, wan_ref: &str) -> Option<Value> {
-    held_session(host, wan_ref).filter(|session| {
-        js::is_true(g(session, "lcp_ready")) && !js::is_true(g(session, "padt_sent")) && truthy(g(session, "session_id")) && truthy(g(session, "ac_mac"))
+/// One that is up PPPoE Client answers a dial for without dialing.
+fn session_is_up(session: &Value) -> bool {
+    js::is_true(g(session, "lcp_ready")) && !js::is_true(g(session, "padt_sent")) && truthy(g(session, "session_id")) && truthy(g(session, "ac_mac"))
+}
+
+/// PPPoE Client dials this one again on its own.
+fn waits_for_redial(session: &Value) -> bool {
+    matches!(js::text(g(session, "phase")).as_str(), "redial_wait" | "redial_retry" | "redialing")
+}
+
+/// Whether the session is of this account on this interface; an older PPPoE
+/// Client does not name the account.
+fn names_of(session: &Value, cfg: &Value) -> bool {
+    ["username", "interface"].iter().all(|field| {
+        let of_session = js::text(g(session, field));
+        of_session.is_empty() || of_session == js::text(&cfg["wan"]["pppoe"][field])
     })
 }
 
 /// Whether the session was dialed with the settings of this configuration. One
-/// dialed since on PPPoE Client's page may have another account or interface;
-/// an older PPPoE Client does not name the account.
+/// dialed since on PPPoE Client's page may have another account or interface.
 fn dialed_with(host: &Host, cfg: &Value, session: &Value) -> bool {
-    let names = |field: &str| {
-        let of_session = js::text(g(session, field));
-        of_session.is_empty() || of_session == js::text(&cfg["wan"]["pppoe"][field])
-    };
     let dialed = host.resources_get(RUNS_RESOURCE, RUN_DIALED).ok().flatten().and_then(|record| enabled_config_from_record(&record));
-    names("username") && names("interface") && dialed.is_some_and(|dialed| dial_settings(&dialed) == dial_settings(cfg))
+    names_of(session, cfg) && dialed.is_some_and(|dialed| dial_settings(&dialed) == dial_settings(cfg))
 }
+
 
 /// The configuration a PPPoE session was dialed for that `cfg` has no use for.
 fn abandoned_wan(host: &Host, cfg: &Value) -> Option<Value> {
@@ -704,7 +938,7 @@ fn lan_warnings(cfg: &Value, lan_status: &Value, expected: bool) -> Vec<Value> {
 }
 
 /// How the last operation ended, with a fresh look at what runs now; `phase`
-/// when there was none.
+/// when there was none. One that was cut off and goes on is `running`.
 fn current_status(host: &Host, cfg: &Value, phase: &str) -> Result<Value> {
     let previous = previous_status(host);
     let phase = js::text(js::or(g(&previous, "phase"), &json!(phase)));
@@ -713,6 +947,10 @@ fn current_status(host: &Host, cfg: &Value, phase: &str) -> Result<Value> {
         if truthy(g(&previous, field)) {
             status[field] = previous[field].clone();
         }
+    }
+    let operation = operations(host, "getByKey", json!([ROUTER_OPERATION_KEY]))?;
+    if matches!(js::text(g(&operation, "status")).as_str(), "pending" | "running") {
+        status["running"] = json!(if js::text(g(&operation, "kind")) == ROUTER_TEARDOWN_OPERATION { "teardown" } else { "apply" });
     }
     Ok(status)
 }
@@ -726,7 +964,11 @@ fn refresh_status(host: &Host, cfg: &Value, phase: &str, steps: &[Value]) -> Res
     let egress_plan = read_plugin_record(host, "lan_core", "egress_nat_plans", &lan_id);
     let pppoe_link = if pppoe { read_plugin_record(host, "pppoe_client", "wan_links", &wan_ref) } else { not_used_record("pppoe disabled") };
     let pppoe_last = if pppoe { read_plugin_record(host, "pppoe_client", "sessions", "last") } else { not_used_record("pppoe disabled") };
-    let warnings = lan_warnings(cfg, &lan_status, matches!(phase, "applied" | "partial"));
+    let in_force = matches!(phase, "applied" | "partial");
+    let mut warnings = lan_warnings(cfg, &lan_status, in_force);
+    if pppoe && in_force && !held_session(host, &wan_ref).is_some_and(|session| session_is_up(&session) || waits_for_redial(&session)) {
+        warnings.push(json!({"code": "wan_offline", "items": [cfg["wan"]["pppoe"]["interface"]]}));
+    }
     let phase = match phase {
         "partial" if warnings.is_empty() => "applied",
         "applied" if !warnings.is_empty() => "partial",
@@ -1221,12 +1463,30 @@ fn strip_passwords_recursive(value: &mut Value) {
     }
 }
 
+/// Fixed words of the errors that the pages know. A password can be one of
+/// them, and taken out of these it would only show that it is.
+const FIXED_WORDS: [&str; 9] = [
+    "PPPoE authentication failed: the provider refused the user name or password",
+    "PPPoE authentication failed: the provider ended the session",
+    "PPPoE authentication failed: no answer from the provider, or it ended the session",
+    "PPPoE link negotiation failed: the provider ended the session",
+    "PPPoE link negotiation failed: no answer from the provider, or it ended the session",
+    " authentication but profile auth is ",
+    "PADO timeout",
+    "PADS timeout",
+    "link not found: ",
+];
+
 fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.len() >= 4 && secret != "__redacted__" {
-        text.replace(secret, "[redacted]")
-    } else {
-        text.to_string()
+    if secret.len() < 4 || secret == "__redacted__" {
+        return text.to_string();
     }
+    for words in FIXED_WORDS {
+        if let Some((before, after)) = text.split_once(words) {
+            return format!("{}{words}{}", redact_secret(before, secret), redact_secret(after, secret));
+        }
+    }
+    text.replace(secret, "[redacted]")
 }
 
 fn redact_steps(steps: &[Value], secret: &str) -> Vec<Value> {

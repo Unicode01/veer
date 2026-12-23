@@ -77,10 +77,23 @@ fn a_saved_password_stays_out_of_the_form_and_survives_apply() {
 }
 
 /// Models the durable operations journal and the downstream plugin services.
+#[derive(Default)]
 struct Downstream {
     operations: Vec<Value>,
     calls: Vec<(String, String, Value)>,
     fail_action: Option<(String, String)>,
+    /// The action fails this time only.
+    fail_once: bool,
+    /// The provider answers no dial.
+    outage: bool,
+    /// The provider is back at this call: PPPoE Client's redial succeeds.
+    back_at: Option<(String, String)>,
+    /// And gone once more right after that.
+    out_again: bool,
+    /// The host stops the handler during this call: the other plugin gets it
+    /// done, and nothing the handler asks for is heard until a restart.
+    cut_at: Option<(String, String)>,
+    cut: bool,
     /// What a teardown of a plugin leaves in its status, by (plugin, key).
     leftovers: Vec<(&'static str, &'static str, Value)>,
     /// Records by (plugin, resource, key).
@@ -100,49 +113,91 @@ impl Downstream {
 
 fn orchestrated() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
     let fake = FakeHost::new();
-    let d = Arc::new(Mutex::new(Downstream { operations: Vec::new(), calls: Vec::new(), fail_action: None, leftovers: Vec::new(), records: Default::default() }));
+    let d = Arc::new(Mutex::new(Downstream::default()));
+    // The journal as the host keeps it, except that one begun again under its
+    // key is another one here: the tests look at those before it.
+    for method in ["resources.set", "resources.delete"] {
+        let m = d.clone();
+        let builtin = Arc::downgrade(&fake);
+        fake.adapter(method, move |args| {
+            if m.lock().unwrap().cut {
+                return Err("cut off".into());
+            }
+            builtin.upgrade().unwrap().call_builtin(method, args)
+        });
+    }
     let m = d.clone();
     fake.adapter("operations.begin", move |args| {
         let mut d = m.lock().unwrap();
+        if let Some(open) = d.operations.iter().find(|op| op["key"] == args[0]["key"] && op["resumable"] == true) {
+            if open["kind"] != args[0]["kind"] || open["input"] != args[0]["input"] {
+                return Err(format!("operations.begin: operation key {} already belongs to a different request", args[0]["key"]));
+            }
+            return Ok(open.clone());
+        }
         let id = format!("op{}", d.operations.len() + 1);
         let mut op = args[0].clone();
         op["id"] = json!(id);
         op["revision"] = json!(1);
+        op["attempts"] = json!(0);
+        op["phase"] = json!("");
         op["status"] = json!("pending");
         op["resumable"] = json!(true);
         d.operations.push(op.clone());
         Ok(op)
     });
-    let update = |d: &mut Downstream, id: &Value, edit: &dyn Fn(&mut Value)| -> Result<Value, String> {
-        let op = d.operations.iter_mut().find(|op| op["id"] == *id).ok_or("no such operation")?;
+    let update = |d: &mut Downstream, args: &[Value], from: &[&str], edit: &dyn Fn(&mut Value)| -> Result<Value, String> {
+        if d.cut {
+            return Err("cut off".into());
+        }
+        let op = d.operations.iter_mut().find(|op| op["id"] == args[0]).ok_or("no such operation")?;
+        if op["revision"] != args[1] || !from.iter().any(|status| op["status"] == *status) {
+            return Err(format!("operation is stale or not running: {op}"));
+        }
         edit(op);
         op["revision"] = json!(op["revision"].as_i64().unwrap() + 1);
         Ok(op.clone())
     };
     let m = d.clone();
     fake.adapter("operations.claim", move |args| {
-        update(&mut m.lock().unwrap(), &args[0], &|op| {
+        update(&mut m.lock().unwrap(), args, &["pending", "running"], &|op| {
             op["status"] = json!("running");
+            op["attempts"] = json!(op["attempts"].as_i64().unwrap() + 1);
+        })
+    });
+    let m = d.clone();
+    fake.adapter("operations.checkpoint", move |args| {
+        update(&mut m.lock().unwrap(), args, &["running"], &|op| {
+            op["phase"] = args[2]["phase"].clone();
+            op["state"] = args[2]["state"].clone();
         })
     });
     let m = d.clone();
     fake.adapter("operations.complete", move |args| {
-        let result = args[2].clone();
-        update(&mut m.lock().unwrap(), &args[0], &move |op| {
+        update(&mut m.lock().unwrap(), args, &["running"], &|op| {
             op["status"] = json!("completed");
             op["resumable"] = json!(false);
-            op["result"] = result.clone();
+            op["result"] = args[2].clone();
         })
     });
+    for (method, status) in [("operations.fail", "failed"), ("operations.cancel", "cancelled")] {
+        let m = d.clone();
+        fake.adapter(method, move |args| {
+            update(&mut m.lock().unwrap(), args, &["running"], &|op| {
+                op["status"] = json!(status);
+                op["resumable"] = json!(false);
+                op["error"] = args[2]["error"].clone();
+            })
+        });
+    }
     let m = d.clone();
-    fake.adapter("operations.fail", move |args| {
-        update(&mut m.lock().unwrap(), &args[0], &|op| {
-            op["status"] = json!("failed");
-            op["resumable"] = json!(false);
-        })
+    fake.adapter("operations.get", move |args| {
+        let d = m.lock().unwrap();
+        if d.cut {
+            return Err("cut off".into());
+        }
+        Ok(d.operations.iter().find(|op| op["id"] == args[0]).cloned().unwrap_or(Value::Null))
     });
-    let m = d.clone();
-    fake.adapter("operations.get", move |args| Ok(m.lock().unwrap().operations.iter().find(|op| op["id"] == args[0]).cloned().unwrap_or(Value::Null)));
     let m = d.clone();
     fake.adapter("operations.list", move |args| {
         let resumable_only = args[0]["resumable"] == true;
@@ -165,17 +220,52 @@ fn orchestrated() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
         let mut d = m.lock().unwrap();
         let provider = args[0]["provider"].as_str().unwrap().to_string();
         let action = args[0]["action"].as_str().unwrap().to_string();
+        if d.cut {
+            return Err("cut off".into());
+        }
         d.calls.push((provider.clone(), action.clone(), args[0]["payload"].clone()));
+        d.cut = d.cut_at.as_ref() == Some(&(provider.clone(), action.clone()));
+        if d.back_at.as_ref() == Some(&(provider.clone(), action.clone())) {
+            (d.back_at, d.outage) = (None, d.out_again);
+            let last = d.records[&("pppoe_client".into(), "sessions".into(), "last".into())].clone();
+            d.put("pppoe_client", "sessions", "last", js::merge(&last, &session(true)));
+        }
         if d.fail_action.as_ref() == Some(&(provider.clone(), action.clone())) {
+            if d.fail_once {
+                (d.fail_action, d.fail_once) = (None, false);
+            }
             return Err(format!("{provider}.{action} failed"));
         }
         // Records as the plugins write them: WAN Core has the driver of the
         // session PPPoE Client publishes, which is "pppoe".
         let payload = &args[0]["payload"];
         let handoff = |phase: &str, driver: &str| json!({"phase": phase, "driver": driver, "driver_plugin": "pppoe_client", "local_interface": "veerlocal0"});
+        if provider == "wan_core" && action != "teardown" {
+            for (field, value) in payload.as_object().unwrap().iter().filter(|(field, _)| field.starts_with("install_default_route")) {
+                d.put("wan_core", "profiles", field, value.clone());
+            }
+        }
         match (provider.as_str(), action.as_str()) {
             ("pppoe_client", "dial") => {
-                let dialed = json!({"profile_key": payload["profile_key"], "interface": payload["interface"], "username": payload["username"]});
+                let dialed = json!({"profile_key": payload["profile_key"], "interface": payload["interface"], "username": payload["username"],
+                    "dialed_password": payload["password"]});
+                let last = d.records.get(&("pppoe_client".into(), "sessions".into(), "last".into())).cloned().unwrap_or_default();
+                if session_is_up(&last) && payload["replace"] != true {
+                    return Ok(json!({"phase": "applied"}));
+                }
+                if d.outage {
+                    // One that waits, or was up a moment ago, goes on as it was.
+                    let asked = payload["redial_on_failure"] == true && payload["auto_redial"] != false;
+                    if session_is_up(&last) {
+                        d.put("pppoe_client", "sessions", "last", js::merge(&last, &waiting()));
+                        return Err("PADO timeout".into());
+                    }
+                    if asked || last["phase"] != "redial_wait" {
+                        let last = if asked { waiting() } else { js::merge(&session(false), &json!({"phase": "timeout", "desired_state": ""})) };
+                        d.put("pppoe_client", "sessions", "last", js::merge(&last, &dialed));
+                    }
+                    return if asked { Ok(json!({"phase": "applied"})) } else { Err("PADO timeout".into()) };
+                }
                 d.put("pppoe_client", "sessions", "last", js::merge(&session(true), &dialed));
                 let published = js::merge(&handoff("applied", "pppoe"), &json!({"ipv4": "100.64.0.2", "dns_servers": ["192.0.2.53"]}));
                 d.put("wan_core", "status", &js::text(&payload["wan_id"]), published);
@@ -212,6 +302,9 @@ fn orchestrated() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
                 d.put(plugin, "status", key, over);
             }
         }
+        if d.cut {
+            return Err("cut off".into());
+        }
         Ok(json!({"phase": "applied"}))
     });
     let m = d.clone();
@@ -228,6 +321,11 @@ fn orchestrated() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
 fn session(up: bool) -> Value {
     json!({"profile_key": "default", "phase": if up { "installed" } else { "disconnected" }, "desired_state": if up { "up" } else { "down" },
         "lcp_ready": up, "padt_sent": !up, "session_id": 7, "ac_mac": "02:00:00:00:00:fe", "interface": "eth0"})
+}
+
+/// One that was up and waits to be dialed again.
+fn waiting() -> Value {
+    js::merge(&session(true), &json!({"phase": "redial_wait", "lcp_ready": false}))
 }
 
 fn pppoe_router(password: &str, mtu: u64) -> Value {
@@ -568,7 +666,13 @@ fn interrupted(d: &Arc<Mutex<Downstream>>, h: &Harness<RouterWizard>, payload: V
     let mut d = d.lock().unwrap();
     let id = format!("cut-{}", d.operations.len());
     d.operations.push(json!({"id": id, "revision": 1, "key": ROUTER_OPERATION_KEY, "kind": ROUTER_APPLY_OPERATION, "status": "running", "resumable": true,
-        "input": {"config": strip_config_password(&cfg)}}));
+        "attempts": 1, "phase": "", "state": {}, "input": {"config": strip_config_password(&cfg)}}));
+}
+
+/// The plugin starts again, and its timer takes the operation up.
+fn resumed(h: &mut Harness<RouterWizard>) {
+    h.reconcile().unwrap();
+    h.fire_timer(ROUTER_RECOVERY_TIMER).unwrap();
 }
 
 #[test]
@@ -578,7 +682,7 @@ fn an_interrupted_apply_goes_on_with_its_new_password() {
     assert!(h.fake.record(RUNS_RESOURCE, RUN_PENDING).is_none());
     d.lock().unwrap().take_calls();
     interrupted(&d, &h, pppoe_router("new", 1500), true);
-    h.reconcile().unwrap();
+    resumed(&mut h);
     {
         let mut d = d.lock().unwrap();
         assert_eq!(d.calls[2].2["password"], "new");
@@ -592,19 +696,588 @@ fn an_interrupted_apply_goes_on_with_its_new_password() {
     let cfg = pppoe_router("newer", 1500);
     h.fake.put_record(RUNS_RESOURCE, RUN_DIALED, normalize_config(&cfg).unwrap(), true);
     interrupted(&d, &h, cfg, true);
-    h.reconcile().unwrap();
+    resumed(&mut h);
     assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
     assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["wan"]["pppoe"]["password"], "newer");
 
     // Without the password it goes back to what was in force.
     interrupted(&d, &h, pppoe_router("newest", 1400), false);
-    h.reconcile().unwrap();
+    resumed(&mut h);
     let mut d = d.lock().unwrap();
     assert_eq!(d.calls[0].2["mtu"], 1500);
     assert_eq!((d.take_calls(), d.operations.last().unwrap()["status"].clone()), (vec!["lan_core.apply_network".to_string()], json!("failed")));
     let status = h.fake.data("status", CONFIG_KEY);
     assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("rolled_back"), json!("the apply was interrupted before it began: apply again")));
     assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["wan"]["pppoe"]["password"], "newer");
+}
+
+/// Runs an action that the host stops during this call.
+fn cut_off(d: &Arc<Mutex<Downstream>>, h: &mut Harness<RouterWizard>, during: (&str, &str), action: &str, payload: Value) {
+    d.lock().unwrap().cut_at = Some((during.0.into(), during.1.into()));
+    h.action(action, payload).unwrap_err();
+    assert!(d.lock().unwrap().cut, "it did not come to {}.{}", during.0, during.1);
+}
+
+/// The plugin starts again after that, as often as the operation goes on.
+/// Returns how often it was taken up.
+fn restart_until_settled(d: &Arc<Mutex<Downstream>>, h: &mut Harness<RouterWizard>) -> usize {
+    for round in 0.. {
+        d.lock().unwrap().cut = false;
+        h.reconcile().unwrap();
+        if h.fake.timer(ROUTER_RECOVERY_TIMER).is_none() {
+            return round;
+        }
+        assert!(round < 10, "it never ends");
+        // A stopped timer handler has no result either.
+        let _ = h.fire_timer(ROUTER_RECOVERY_TIMER);
+    }
+    unreachable!()
+}
+
+fn outcome(d: &Arc<Mutex<Downstream>>, h: &Harness<RouterWizard>) -> (String, String, String) {
+    let status = h.fake.data("status", CONFIG_KEY);
+    let journal = js::text(&d.lock().unwrap().operations.last().unwrap()["status"]);
+    (journal, js::text(&status["phase"]), js::text(g(&status, "last_error")))
+}
+
+const TOO_LONG: &str = "the apply took too long and was cut off";
+
+#[test]
+fn an_apply_that_was_cut_off_once_goes_on_with_the_session_it_dialed() {
+    let (d, mut h) = orchestrated();
+    // During the dial: PPPoE Client got it done.
+    cut_off(&d, &mut h, ("pppoe_client", "dial"), "apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().cut_at = None;
+    assert_eq!(d.lock().unwrap().take_calls(), ["wan_core.prepare_handoff", "pppoe_client.dial"]);
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
+    assert_eq!(outcome(&d, &h), ("completed".into(), "applied".into(), String::new()));
+    assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["wan"]["pppoe"]["password"], "pw");
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_PENDING).is_none());
+}
+
+#[test]
+fn the_start_of_the_plugin_does_not_wait_for_a_cut_off_operation() {
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", existing_router(""));
+    d.lock().unwrap().take_calls();
+    d.lock().unwrap().cut = false;
+    h.reconcile().unwrap();
+    assert!(d.lock().unwrap().take_calls().is_empty());
+    assert!(h.fake.timer(ROUTER_RECOVERY_TIMER).is_some());
+    assert_eq!(h.query("refresh_status", json!({}))["running"], "apply", "it is not over yet");
+    d.lock().unwrap().cut_at = None;
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    assert_eq!(h.query("refresh_status", json!({})).get("running"), None);
+}
+
+#[test]
+fn an_apply_that_always_takes_too_long_ends_with_the_previous_router() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("old", 1500));
+    d.lock().unwrap().put("lan_core", "status", "default", json!({"phase": "applied", "bridge": "br-lan", "bridge_addresses": ["192.168.1.1/24"],
+        "dhcpv4_plan": {"ipv4_cidr": "192.168.1.1/24", "gateway": "192.168.1.1", "pool_start": "192.168.1.50", "pool_end": "192.168.1.99"}}));
+    h.fake.edit_record(RUNS_RESOURCE, RUN_APPLIED, |cfg| cfg["lan"]["addresses"] = json!(["192.168.1.1/24"]));
+    d.lock().unwrap().take_calls();
+
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("new", 1400));
+    // What LAN Core has of the new one, without the range of the old one.
+    d.lock().unwrap().put("lan_core", "status", "default", json!({"phase": "applied", "bridge": "br-lan", "bridge_addresses": []}));
+    d.lock().unwrap().cut = false;
+    h.reconcile().unwrap();
+    let _ = h.fire_timer(ROUTER_RECOVERY_TIMER);
+    assert_eq!(d.lock().unwrap().take_calls(), [&REDIAL[..], &["lan_core.apply_network"]].concat(), "it starts over once");
+    d.lock().unwrap().cut_at = None;
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    {
+        let mut d = d.lock().unwrap();
+        let dial = d.calls.iter().find(|(_, action, _)| action == "dial").unwrap().2.clone();
+        assert_eq!((dial["password"].clone(), dial["redial_on_failure"].clone()), (json!("old"), json!(true)));
+        let lan = d.calls.last().unwrap().2.clone();
+        assert_eq!((lan["dhcpv4_pool_start"].clone(), lan["dhcpv4_pool_end"].clone()), (json!("192.168.1.50"), json!("192.168.1.99")), "the range it had when the apply began");
+        assert_eq!(d.take_calls(), REDIAL, "straight back, with what it has of the new one replaced");
+    }
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), TOO_LONG.into()));
+    assert_eq!(h.fake.data(RUNS_RESOURCE, RUN_DIALED)["wan"]["pppoe"]["password"], "old");
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_PENDING).is_none());
+}
+
+#[test]
+fn an_apply_whose_way_back_takes_too_long_as_well_is_given_up() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("old", 1500));
+    d.lock().unwrap().take_calls();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("new", 1400));
+    // Twice on the way there, three times on the way back, and the last time
+    // it only says so.
+    assert_eq!(restart_until_settled(&d, &mut h), 5);
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rollback_partial".into(), TOO_LONG.into()));
+    let dials: Vec<Value> = d.lock().unwrap().calls.iter().filter(|(_, action, _)| action == "dial").map(|(_, _, payload)| payload["password"].clone()).collect();
+    assert_eq!(dials, ["new", "old"], "a session that is there is not dialed again");
+
+    // Nothing is in the way of the next one.
+    {
+        let mut d = d.lock().unwrap();
+        d.cut_at = None;
+        d.cut = false;
+        d.take_calls();
+    }
+    h.query("apply_router", pppoe_router("new", 1400));
+    assert_eq!(d.lock().unwrap().take_calls(), REDIAL);
+}
+
+#[test]
+fn a_failure_whose_way_back_was_cut_off_keeps_its_reason() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("old", 1500));
+    d.lock().unwrap().take_calls();
+    d.lock().unwrap().fail_action = Some(("lan_core".into(), "apply_network".into()));
+    cut_off(&d, &mut h, ("lan_core", "teardown"), "apply_router", pppoe_router("new", 1400));
+    {
+        let mut d = d.lock().unwrap();
+        (d.fail_action, d.cut_at) = (None, None);
+        assert_eq!(d.take_calls(), [&REDIAL[..], &["lan_core.teardown"]].concat());
+    }
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    {
+        let mut d = d.lock().unwrap();
+        assert_eq!(d.calls.iter().find(|(_, action, _)| action == "dial").unwrap().2["password"], "old", "it does not try the new one again");
+        assert_eq!(d.take_calls(), REDIAL);
+    }
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), "lan_core.apply_network failed".into()));
+}
+
+#[test]
+fn a_first_apply_that_takes_too_long_takes_down_its_own_things_only() {
+    // It never came to the LAN, which may be one the user set up on LAN
+    // Core's page and is connected through.
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("wan_core", "prepare_handoff"), "apply_router", pppoe_router("pw", 1500));
+    assert_eq!(restart_until_settled(&d, &mut h), 2);
+    assert_eq!(d.lock().unwrap().take_calls(), ["wan_core.prepare_handoff", "wan_core.prepare_handoff", "pppoe_client.disconnect", "wan_core.teardown"]);
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), TOO_LONG.into()));
+
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+    assert_eq!(restart_until_settled(&d, &mut h), 2);
+    let undone = ["lan_core.teardown", "pppoe_client.disconnect", "wan_core.teardown"];
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..], &["lan_core.apply_network"], &undone].concat());
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_DIALED).is_none());
+
+    // The second round fails before it comes to the LAN again.
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+    {
+        let mut d = d.lock().unwrap();
+        d.cut_at = None;
+        d.put("pppoe_client", "sessions", "last", session(false));
+        d.outage = true;
+        d.take_calls();
+    }
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..2], &undone].concat());
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), "PADO timeout".into()));
+}
+
+#[test]
+fn what_a_replaced_first_apply_set_up_goes_with_the_one_that_replaces_it() {
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+    {
+        let mut d = d.lock().unwrap();
+        (d.cut, d.cut_at, d.outage) = (false, None, true);
+        d.take_calls();
+    }
+    h.reconcile().unwrap();
+    h.action("apply_router", pppoe_router("new", 1500)).unwrap_err();
+    let calls = d.lock().unwrap().take_calls();
+    assert_eq!(calls[calls.len() - 3..], ["lan_core.teardown", "pppoe_client.disconnect", "wan_core.teardown"]);
+    assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "rolled_back");
+}
+
+/// v0.7.0 noted neither its configuration nor how far it came.
+#[test]
+fn a_first_apply_of_an_older_version_is_not_taken_down_by_halves() {
+    let (d, mut h) = orchestrated();
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", session(true));
+    interrupted(&d, &h, pppoe_router("pw", 1500), false);
+    resumed(&mut h);
+    assert!(d.lock().unwrap().take_calls().is_empty());
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), "the apply was interrupted before it began: apply again".into()));
+}
+
+/// PPPoE Client has the interface set up for a dial, with or without a session.
+#[test]
+fn the_way_back_from_pppoe_lets_the_interface_go() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router(""));
+    d.lock().unwrap().outage = true;
+    d.lock().unwrap().take_calls();
+    cut_off(&d, &mut h, ("pppoe_client", "dial"), "apply_router", pppoe_router("pw", 1500));
+    assert_eq!(restart_until_settled(&d, &mut h), 2);
+    let calls = d.lock().unwrap().take_calls();
+    assert_eq!(calls[4..], ["pppoe_client.disconnect", "wan_core.teardown", "lan_core.apply_network"]);
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), TOO_LONG.into()));
+
+    // It is no reason to stay, though.
+    h.fake.put_record(RUNS_RESOURCE, RUN_DIALED, normalize_config(&pppoe_router("pw", 1500)).unwrap(), true);
+    d.lock().unwrap().fail_action = Some(("pppoe_client".into(), "disconnect".into()));
+    h.query("apply_router", existing_router(""));
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_DIALED).is_none());
+}
+
+#[test]
+fn a_new_request_takes_the_place_of_one_that_was_cut_off() {
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+    let restart = |d: &Arc<Mutex<Downstream>>, h: &mut Harness<RouterWizard>| {
+        {
+            let mut d = d.lock().unwrap();
+            (d.cut, d.cut_at) = (false, None);
+            d.take_calls();
+        }
+        h.reconcile().unwrap();
+    };
+    restart(&d, &mut h);
+    // Its LAN is there, and LAN Core would not take one of another id for it.
+    let mut other = pppoe_router("pw", 1500);
+    other["lan"]["id"] = json!("guest");
+    let err = h.action("check_router", other).unwrap_err();
+    assert!(err.to_string().contains("tear it down first"), "{err}");
+    assert_eq!(h.query("apply_router", pppoe_router("pw", 1400))["phase"], "applied");
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"], "the session is the one that is asked for");
+    let ended: Vec<Value> = d.lock().unwrap().operations.iter().map(|op| op["status"].clone()).collect();
+    assert_eq!(ended, ["cancelled", "completed"]);
+    assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["lan"]["mtu"], 1400);
+    assert_eq!(restart_until_settled(&d, &mut h), 0);
+
+    // The same one again is a new one as well: it starts to count anew.
+    for _ in 0..4 {
+        cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1300));
+        restart(&d, &mut h);
+        assert_eq!(d.lock().unwrap().operations.last().unwrap()["attempts"], 1);
+    }
+    h.query("teardown_router", json!({}));
+    assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "deleted");
+    assert_eq!(restart_until_settled(&d, &mut h), 0);
+
+    // A teardown of a first one: what is stored is another configuration.
+    h.fake.edit_record(CONFIG_RESOURCE, CONFIG_KEY, |stored| stored["wan"]["ref"] = json!("other"));
+    let mut backup = pppoe_router("pw", 1500);
+    backup["wan"]["ref"] = json!("backup");
+    cut_off(&d, &mut h, ("wan_core", "prepare_handoff"), "apply_router", backup);
+    restart(&d, &mut h);
+    h.query("teardown_router", json!({}));
+    let d = d.lock().unwrap();
+    assert_eq!(d.calls.iter().find(|(_, action, _)| action == "disconnect").unwrap().2["profile_key"], "backup");
+}
+
+#[test]
+fn a_teardown_that_always_takes_too_long_is_given_up_and_can_be_repeated() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().take_calls();
+    cut_off(&d, &mut h, ("wan_core", "teardown"), "teardown_router", json!({}));
+    assert_eq!(restart_until_settled(&d, &mut h), 3);
+    assert_eq!(outcome(&d, &h), ("failed".into(), "teardown_partial".into(), "the teardown took too long and was cut off".into()));
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_APPLIED).is_some(), "it is still what a teardown is for");
+    d.lock().unwrap().cut_at = None;
+    assert_eq!(h.query("teardown_router", json!({}))["phase"], "deleted");
+}
+
+#[test]
+fn a_plugin_that_is_turned_off_takes_an_unfinished_first_apply_along() {
+    let (d, mut h) = orchestrated();
+    cut_off(&d, &mut h, ("pppoe_client", "dial"), "apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().cut = false;
+    d.lock().unwrap().take_calls();
+    h.deactivate().unwrap();
+    assert_eq!(d.lock().unwrap().take_calls(), ["pppoe_client.disconnect", "wan_core.teardown"]);
+    assert_eq!(d.lock().unwrap().operations.last().unwrap()["status"], "cancelled");
+}
+
+/// A session that is up when the provider goes away, and PPPoE Client's wait
+/// for it to come back.
+fn in_an_outage() -> (Arc<Mutex<Downstream>>, Harness<RouterWizard>) {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", pppoe_router("old", 1500));
+    {
+        let mut d = d.lock().unwrap();
+        d.outage = true;
+        d.put("pppoe_client", "sessions", "last", js::merge(&waiting(), &json!({"username": "alice"})));
+        d.take_calls();
+    }
+    (d, h)
+}
+
+/// What WAN Core was told of the default routes, of IPv4 and of IPv6.
+fn default_routes(d: &Arc<Mutex<Downstream>>) -> Vec<bool> {
+    d.lock().unwrap().records.iter().filter(|((plugin, resource, _), _)| plugin == "wan_core" && resource == "profiles").map(|(_, on)| js::is_true(on)).collect()
+}
+
+fn last_session(d: &Arc<Mutex<Downstream>>) -> Value {
+    d.lock().unwrap().records[&("pppoe_client".into(), "sessions".into(), "last".into())].clone()
+}
+
+#[test]
+fn a_lan_change_goes_through_while_pppoe_waits_to_be_dialed_again() {
+    let (d, mut h) = in_an_outage();
+    assert_eq!(h.query("check_router", pppoe_router("__redacted__", 1400))["redial"], false);
+    let status = h.query("apply_router", pppoe_router("__redacted__", 1400));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
+    assert_eq!((status["phase"].clone(), status["steps"][0]["detail"].clone()), (json!("applied"), json!("redial_wait")));
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+
+    // One that fails leaves the wait alone as well.
+    d.lock().unwrap().fail_action = Some(("lan_core".into(), "apply_network".into()));
+    h.action("apply_router", pppoe_router("__redacted__", 1300)).unwrap_err();
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network", "lan_core.teardown", "lan_core.apply_network", "lan_core.teardown"]);
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+}
+
+/// The settings are in force, so nothing about the provider is new: what a
+/// dial of them comes to is told, and does not stop the LAN.
+#[test]
+fn a_lan_change_does_not_wait_for_a_provider_that_is_out() {
+    // Hung up on PPPoE Client's page.
+    let (d, mut h) = in_an_outage();
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", js::merge(&session(false), &json!({"desired_state": "down"})));
+    let status = h.query("apply_router", pppoe_router("__redacted__", 1400));
+    assert_eq!(d.lock().unwrap().take_calls(), FULL_DIAL);
+    assert_eq!((status["phase"].clone(), status["steps"][1]["detail"].clone()), (json!("applied"), json!("redial_wait")));
+
+    // Without automatic redial nobody waits for the provider.
+    let (d, mut h) = orchestrated();
+    let router = |mtu: u64| {
+        let mut router = pppoe_router("pw", mtu);
+        router["wan"]["pppoe"]["auto_redial"] = json!(false);
+        router
+    };
+    h.query("apply_router", router(1500));
+    {
+        let mut d = d.lock().unwrap();
+        d.outage = true;
+        d.put("pppoe_client", "sessions", "last", js::merge(&session(false), &json!({"phase": "peer_terminated", "desired_state": "up", "username": "alice"})));
+        d.take_calls();
+    }
+    let warned = |status: &Value| (status["phase"].clone(), status["warnings"].clone());
+    let offline = (json!("partial"), json!([{"code": "wan_offline", "items": ["eth0"]}]));
+    assert_eq!(warned(&h.query("refresh_status", json!({}))), offline);
+    let status = h.query("apply_router", router(1400));
+    assert_eq!(d.lock().unwrap().take_calls(), FULL_DIAL);
+    assert_eq!(warned(&status), offline);
+    assert_eq!((status["steps"][1]["ok"].clone(), status["steps"][1]["error"].clone()), (json!(false), json!("PADO timeout")));
+    assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["lan"]["mtu"], 1400);
+    // New PPPoE settings are another matter.
+    let mut other = router(1400);
+    other["wan"]["pppoe"]["password"] = json!("new");
+    h.action("apply_router", other).unwrap_err();
+
+    // Dialed since, it is all right again.
+    d.lock().unwrap().put("pppoe_client", "sessions", "last", js::merge(&session(true), &json!({"username": "alice"})));
+    h.query("apply_router", router(1400));
+    assert_eq!(warned(&h.query("refresh_status", json!({}))), (json!("applied"), json!([])));
+}
+
+/// Up to v0.7.0 nothing says what the session was dialed with.
+#[test]
+fn after_an_update_a_lan_change_goes_through_in_an_outage() {
+    let (d, mut h) = in_an_outage();
+    for run in [RUN_APPLIED, RUN_DIALED] {
+        h.fake.delete_record(RUNS_RESOURCE, run);
+    }
+    h.query("apply_router", pppoe_router("__redacted__", 1400));
+    {
+        let mut d = d.lock().unwrap();
+        assert_eq!(d.calls[1].2["redial_on_failure"], true);
+        assert_eq!(d.take_calls(), FULL_DIAL);
+    }
+    h.query("apply_router", pppoe_router("__redacted__", 1300));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
+}
+
+/// And what was in force goes by the state of the LAN, which is gone by the
+/// time of the way back.
+#[test]
+fn after_an_update_a_failed_lan_change_brings_the_router_back_in_an_outage() {
+    for cut in [false, true] {
+        let (d, mut h) = in_an_outage();
+        for run in [RUN_APPLIED, RUN_DIALED] {
+            h.fake.delete_record(RUNS_RESOURCE, run);
+        }
+        h.fake.put_record("status", CONFIG_KEY, json!({"phase": "refreshed"}), true);
+        {
+            let mut d = d.lock().unwrap();
+            d.fail_action = Some(("lan_core".into(), "apply_network".into()));
+            d.fail_once = true;
+        }
+        if cut {
+            cut_off(&d, &mut h, ("lan_core", "teardown"), "apply_router", pppoe_router("__redacted__", 1400));
+            d.lock().unwrap().cut_at = None;
+            restart_until_settled(&d, &mut h);
+        } else {
+            h.action("apply_router", pppoe_router("__redacted__", 1400)).unwrap_err();
+        }
+        let d = d.lock().unwrap();
+        let (_, action, payload) = d.calls.last().unwrap();
+        assert_eq!((action.as_str(), &payload["mtu"]), ("apply_network", &json!(1500)), "cut off: {cut}");
+        let dial = d.calls.iter().rev().find(|(_, action, _)| action == "dial").unwrap();
+        assert_eq!(dial.2["redial_on_failure"], true, "cut off: {cut}");
+        assert_eq!(d.records[&("pppoe_client".into(), "sessions".into(), "last".into())]["phase"], "redial_wait", "cut off: {cut}");
+        assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "rolled_back", "cut off: {cut}");
+    }
+}
+
+/// The redial of the settings in force succeeds while the new ones are on
+/// their way: those are what the provider has to take.
+#[test]
+fn new_settings_are_dialed_although_the_redial_was_faster() {
+    let (d, mut h) = in_an_outage();
+    d.lock().unwrap().back_at = Some(("wan_core".into(), "prepare_handoff".into()));
+    h.query("apply_router", pppoe_router("new", 1500));
+    let last = last_session(&d);
+    assert_eq!((&last["lcp_ready"], &last["dialed_password"]), (&json!(true), &json!("new")));
+}
+
+#[test]
+fn a_lan_change_goes_through_while_the_pppoe_interface_is_gone() {
+    let (d, mut h) = in_an_outage();
+    h.fake.adapter("net.link.list", |_| Ok(json!([{"name": "eth1"}])));
+    h.query("apply_router", pppoe_router("__redacted__", 1400));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
+    let err = h.action("apply_router", pppoe_router("new", 1400)).unwrap_err();
+    assert!(err.to_string().contains("network interface eth0 does not exist"), "{err}");
+}
+
+#[test]
+fn settings_whose_dial_was_cut_off_in_an_outage_are_not_taken_for_accepted() {
+    let (d, mut h) = in_an_outage();
+    // PPPoE Client goes on with them, as its session waited before.
+    cut_off(&d, &mut h, ("pppoe_client", "dial"), "apply_router", pppoe_router("new", 1500));
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+    d.lock().unwrap().cut_at = None;
+    assert_eq!(restart_until_settled(&d, &mut h), 1);
+    assert_eq!(outcome(&d, &h), ("failed".into(), "rolled_back".into(), "PADO timeout".into()));
+    let dials: Vec<Value> = d.lock().unwrap().calls.iter().filter(|(_, action, _)| action == "dial").map(|(_, _, payload)| payload["password"].clone()).collect();
+    assert_eq!(dials, ["new", "new", "old"]);
+    assert_eq!(h.fake.data(RUNS_RESOURCE, RUN_DIALED)["wan"]["pppoe"]["password"], "old");
+    assert_eq!(h.fake.data(CONFIG_RESOURCE, CONFIG_KEY)["wan"]["pppoe"]["password"], "old");
+}
+
+/// Dialed on PPPoE Client's page, and waiting for the provider when the wizard
+/// is used for the first time.
+#[test]
+fn a_first_apply_that_fails_in_an_outage_leaves_the_users_redial_alone() {
+    let waits = |d: &Arc<Mutex<Downstream>>, username: &str| {
+        let mut d = d.lock().unwrap();
+        d.outage = true;
+        d.put("pppoe_client", "sessions", "last", js::merge(&waiting(), &json!({"username": username, "interface": "eth0"})));
+    };
+    let (d, mut h) = orchestrated();
+    waits(&d, "alice");
+    let err = h.action("apply_router", pppoe_router("pw", 1500)).unwrap_err();
+    assert_eq!(err.to_string(), "PADO timeout");
+    assert_eq!(d.lock().unwrap().take_calls(), FULL_DIAL[..2]);
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_DIALED).is_none(), "it is not the wizard's");
+
+    // The same when it is cut off, and when it had come to the LAN.
+    cut_off(&d, &mut h, ("pppoe_client", "dial"), "apply_router", pppoe_router("pw", 1500));
+    assert_eq!(restart_until_settled(&d, &mut h), 2);
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..2], &FULL_DIAL[..2]].concat());
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+    d.lock().unwrap().outage = false;
+    cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+    d.lock().unwrap().cut = false;
+    d.lock().unwrap().take_calls();
+    h.deactivate().unwrap();
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.teardown"]);
+    assert_eq!(last_session(&d)["lcp_ready"], true);
+    assert!(default_routes(&d).is_empty(), "WAN Core gives that session what it did before");
+
+    // Up again just before the wizard's dial, which then fails.
+    let (d, mut h) = orchestrated();
+    waits(&d, "alice");
+    d.lock().unwrap().back_at = Some(("wan_core".into(), "prepare_handoff".into()));
+    d.lock().unwrap().out_again = true;
+    h.action("apply_router", pppoe_router("pw", 1500)).unwrap_err();
+    assert_eq!(d.lock().unwrap().take_calls(), FULL_DIAL[..2]);
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+
+    // Neither does it matter to that session that the wizard has a system
+    // interface in force, which may be this very session's.
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router(""));
+    waits(&d, "alice");
+    d.lock().unwrap().take_calls();
+    h.action("apply_router", pppoe_router("pw", 1500)).unwrap_err();
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..2], &["lan_core.apply_network"]].concat());
+    assert_eq!(last_session(&d)["phase"], "redial_wait");
+    assert!(h.fake.record(RUNS_RESOURCE, RUN_DIALED).is_none());
+    assert_eq!(h.fake.data("status", CONFIG_KEY)["phase"], "rolled_back");
+    assert!(default_routes(&d).is_empty(), "they stay on the system interface");
+    // Turned off, or torn down, in the middle of one that dials it.
+    for teardown in [false, true] {
+        waits(&d, "alice");
+        d.lock().unwrap().outage = false;
+        cut_off(&d, &mut h, ("lan_core", "apply_network"), "apply_router", pppoe_router("pw", 1500));
+        {
+            let mut d = d.lock().unwrap();
+            (d.cut, d.cut_at) = (false, None);
+            d.take_calls();
+        }
+        if teardown {
+            h.action("teardown_router", json!({})).unwrap();
+        } else {
+            h.deactivate().unwrap();
+        }
+        assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.teardown"], "{teardown}");
+        assert_eq!(last_session(&d)["lcp_ready"], true, "{teardown}");
+        h.query("apply_router", existing_router(""));
+    }
+    // One that succeeds has them, last.
+    waits(&d, "alice");
+    d.lock().unwrap().outage = false;
+    d.lock().unwrap().take_calls();
+    h.query("apply_router", pppoe_router("pw", 1500));
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..], &["wan_core.apply_session"]].concat());
+    assert_eq!(default_routes(&d), [true, false]);
+
+    // With another account it is a dial of the wizard's like any other.
+    let (d, mut h) = orchestrated();
+    waits(&d, "bob");
+    h.action("apply_router", pppoe_router("pw", 1500)).unwrap_err();
+    assert_eq!(d.lock().unwrap().take_calls(), [&FULL_DIAL[..2], &["pppoe_client.disconnect", "wan_core.teardown"]].concat());
+}
+
+#[test]
+fn new_pppoe_settings_that_fail_in_an_outage_leave_the_old_ones_waiting() {
+    let (d, mut h) = in_an_outage();
+    let err = h.action("apply_router", pppoe_router("new", 1500)).unwrap_err();
+    assert_eq!(err.to_string(), "PADO timeout");
+    {
+        let d = d.lock().unwrap();
+        let dials: Vec<(Value, bool)> = d.calls.iter().filter(|(_, action, _)| action == "dial").map(|(_, _, payload)| (payload["password"].clone(), payload["redial_on_failure"] == true)).collect();
+        assert_eq!(dials, [(json!("new"), false), (json!("old"), true)]);
+        assert_eq!(d.calls.last().unwrap().1, "apply_network", "the LAN is there without the provider");
+    }
+    let status = h.fake.data("status", CONFIG_KEY);
+    assert_eq!(status["phase"], "rolled_back");
+    let dial = status["restore_steps"].as_array().unwrap().iter().find(|step| step["name"] == "pppoe_client.dial").unwrap().clone();
+    assert_eq!(dial["detail"], "redial_wait");
+    let last = last_session(&d);
+    assert_eq!((last["phase"].clone(), last["desired_state"].clone()), (json!("redial_wait"), json!("up")));
+    assert_eq!(h.fake.data(RUNS_RESOURCE, RUN_DIALED)["wan"]["pppoe"]["password"], "old");
+
+    // With the provider back the session is the old one, and is kept.
+    {
+        let mut d = d.lock().unwrap();
+        d.outage = false;
+        d.put("pppoe_client", "sessions", "last", js::merge(&session(true), &json!({"username": "alice"})));
+        d.take_calls();
+    }
+    h.query("apply_router", pppoe_router("old", 1400));
+    assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
 }
 
 #[test]
@@ -829,6 +1502,36 @@ fn read_only_mode_blocks_mutations_and_allows_refresh_status_without_writing() {
         other => panic!("expected refreshed status value, got {other:?}"),
     }
     assert!(h.fake.data("status", CONFIG_KEY).is_null(), "read-only refresh_status must not write status record");
+}
+
+/// Only a query hands its answer to the page, and in read-only mode the record
+/// stays as it was.
+#[test]
+fn a_page_that_may_write_nothing_reads_the_status_as_it_is_now() {
+    let (d, mut h) = orchestrated();
+    h.query("apply_router", existing_router(""));
+    let stored = h.fake.data("status", CONFIG_KEY);
+    d.lock().unwrap().put("lan_core", "status", "default", json!({"phase": "disabled"}));
+    let ctx = json!({"kind": "action", "action": {"id": "read_status"}, "payload": {}, "request": {"source": "api", "read_only": true}});
+    let Outcome::Value(status) = h.run(veer_plugin::MsgKind::Action, "onAction", ctx).unwrap() else { panic!("no answer") };
+    assert_eq!((status["phase"].clone(), status["warnings"][0]["code"].clone()), (json!("partial"), json!("lan_down")));
+    assert_eq!(status["downstream"]["lan_core"]["phase"], "disabled");
+    assert_eq!(h.fake.data("status", CONFIG_KEY), stored);
+
+    let manifest: Value = include_str!("../plugin.json").parse().unwrap();
+    let action = manifest["control"]["register"]["actions"].as_array().unwrap().iter().find(|action| action["id"] == "read_status").expect("read_status is not declared");
+    assert_eq!(action["runtime_update"], "runtime_query");
+}
+
+#[test]
+fn a_password_that_is_a_word_of_the_error_leaves_the_error_readable() {
+    let refused = "PPPoE authentication failed: the provider refused the user name or password";
+    for secret in ["password", "provider", "name"] {
+        let text = format!("control handler onAction failed: {refused} (\"wrong {secret}\"); rollback: {refused}");
+        assert_eq!(redact_secret(&text, secret), text.replace(&format!("wrong {secret}"), "wrong [redacted]"));
+    }
+    assert_eq!(redact_secret("PADO timeout: timeout", "timeout"), "PADO timeout: [redacted]");
+    assert_eq!(redact_secret("password", "password"), "[redacted]");
 }
 
 #[test]

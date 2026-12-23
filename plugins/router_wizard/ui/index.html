@@ -221,6 +221,21 @@
           'error.usernameRequired': '请填写 PPPoE 用户名。',
           'error.dnsRequired': '手动指定 DNS 时至少填写一个服务器。',
           'error.noDNS': '系统已有 WAN 没有可继承的 DNS：请手动指定 DNS 服务器，或选择不下发。',
+          'failure.refused': '运营商拒绝了 PPPoE 用户名或密码。',
+          'failure.refusedWhy': '运营商拒绝了 PPPoE 用户名或密码，说明是：{{reason}}',
+          'failure.loginSilent': 'PPPoE 登录没有得到运营商的答复，或会话被它断开，请检查用户名和密码。',
+          'failure.loginEnded': 'PPPoE 登录时运营商断开了会话，请检查用户名和密码。',
+          'failure.linkSilent': '找到了 PPPoE 服务器，但链路协商没有得到应答，或会话被它断开。',
+          'failure.linkEnded': '找到了 PPPoE 服务器，但它在链路协商时断开了会话。',
+          'failure.authMethod': '运营商要求用 {{reason}} 认证，与所设的认证方式不同。',
+          'failure.noServer': '没有找到 PPPoE 服务器：请检查网线、光猫和所选的网卡。',
+          'failure.noSession': 'PPPoE 服务器没有应答会话请求。',
+          'failure.interfaceGone': '这台主机上没有网卡 {{reason}}。',
+          'failure.applyTooLong': '应用用时太长，没有完成。',
+          'failure.applyInterrupted': '应用还没开始就被中断了，请再应用一次。',
+          'failure.teardownTooLong': '拆除用时太长，没有完成，请再拆除一次。',
+          'failure.rollback': '恢复原配置时也有问题，见“状态摘要”。',
+          'warning.wan_offline': 'PPPoE 没有连接，也没有在自动重拨：请到 PPPoE 页拨号。',
           'warning.lan_down': 'LAN 没有在运行：Bridge {{items}} 在 LAN 页被停用，或上次应用失败。',
           'warning.lan_ports_missing': '找不到这些 LAN 端口：{{items}}。端口出现后会自动加入。',
           'warning.lan_ports_failed': '这些 LAN 端口没有加入 Bridge：{{items}}',
@@ -260,6 +275,8 @@
           'phase.disabled': '已停用',
           'phase.established': '已连接',
           'phase.idle': '空闲',
+          'phase.redial_wait': '等待重拨',
+          'phase.tearing': '拆除中',
           'plugin.wan': 'wan_core',
           'plugin.lan': 'lan_core',
           'plugin.egress': 'egress_nat',
@@ -377,6 +394,21 @@
           'error.usernameRequired': 'Enter the PPPoE username.',
           'error.dnsRequired': 'Manual DNS needs at least one server.',
           'error.noDNS': 'The existing system WAN has no DNS to inherit: enter DNS servers manually, or do not distribute DNS.',
+          'failure.refused': 'The provider refused the PPPoE user name or password.',
+          'failure.refusedWhy': 'The provider refused the PPPoE user name or password and says: {{reason}}',
+          'failure.loginSilent': 'The provider did not answer the PPPoE login or ended the session. Check the user name and password.',
+          'failure.loginEnded': 'The provider ended the session at the PPPoE login. Check the user name and password.',
+          'failure.linkSilent': 'A PPPoE server was found, but it did not answer the link negotiation or ended the session.',
+          'failure.linkEnded': 'A PPPoE server was found, but it ended the session during the link negotiation.',
+          'failure.authMethod': 'The provider asks for {{reason}} authentication, but another method is set.',
+          'failure.noServer': 'No PPPoE server was found. Check the cable, the modem and the network interface.',
+          'failure.noSession': 'The PPPoE server did not answer the request for a session.',
+          'failure.interfaceGone': 'This host has no network interface {{reason}}.',
+          'failure.applyTooLong': 'The apply took too long and did not finish.',
+          'failure.applyInterrupted': 'The apply was interrupted before it began. Apply once more.',
+          'failure.teardownTooLong': 'The teardown took too long and did not finish. Tear down once more.',
+          'failure.rollback': 'Going back to the previous config had problems as well: see Status Summary.',
+          'warning.wan_offline': 'PPPoE is not connected and does not redial by itself: dial it on the PPPoE page.',
           'warning.lan_down': 'The LAN is not running: bridge {{items}} was turned off on the LAN page, or its last apply failed.',
           'warning.lan_ports_missing': 'LAN ports not found: {{items}}. They join once they appear.',
           'warning.lan_ports_failed': 'LAN ports that did not join the bridge: {{items}}',
@@ -416,6 +448,8 @@
           'phase.disabled': 'Disabled',
           'phase.established': 'Connected',
           'phase.idle': 'Idle',
+          'phase.redial_wait': 'Waiting to redial',
+          'phase.tearing': 'Tearing down',
           'plugin.wan': 'wan_core',
           'plugin.lan': 'lan_core',
           'plugin.egress': 'egress_nat',
@@ -516,7 +550,7 @@
         const node = F.status(phaseText(phase).replace(/_/g, ' '));
         if (phase === 'error' || phase === 'failed') node.dataset.tone = 'error';
         else if (phase === 'not_configured' || phase === 'not_used' || phase === 'disabled' || phase === 'idle') node.dataset.tone = 'off';
-        else if (phase === 'pending' || phase === 'applying' || phase === 'partial') node.dataset.tone = 'warn';
+        else if (phase === 'pending' || phase === 'applying' || phase === 'partial' || phase === 'redial_wait') node.dataset.tone = 'warn';
         return node;
       }
       function input(value, placeholder, type) {
@@ -889,9 +923,22 @@
       async function refreshStatus() {
         setStatus('status.refreshing');
         try {
-          await F.action('refresh_status', {});
+          if (readOnly()) {
+            // Nothing is stored then: the answer has it.
+            lastStatus = resultOf(await F.action('read_status', {})) || lastStatus;
+            renderStatus();
+            renderTopology();
+          } else {
+            await F.action('refresh_status', {});
+            await loadStatusOnly();
+          }
+          // One that was cut off and goes on.
+          const running = lastStatus && lastStatus.running;
+          if (running) {
+            setStatus(running === 'teardown' ? 'status.tearing' : 'status.applying');
+            return;
+          }
           unanswered = false;
-          await loadStatusOnly();
           if (awaiting && await inForce(awaiting)) formApplied(awaiting);
           else {
             if (awaiting) dirty = true;
@@ -955,7 +1002,35 @@
         return /^plugin (process exited|control execution timed out|restart backoff active)/.test(String((e && e.message) || ''));
       }
 
-      // What the plugin refuses before it touches anything, in the page's language.
+      // Why a dial failed, as PPPoE Client puts it, and the page's words for it.
+      const failures = [
+        [/PPPoE authentication failed: the provider refused the user name or password(?: \("(.+?)"\))?/, 'failure.refused', 'failure.refusedWhy'],
+        [/PPPoE authentication failed: no answer from the provider/, 'failure.loginSilent'],
+        [/PPPoE authentication failed: the provider ended the session/, 'failure.loginEnded'],
+        [/PPPoE link negotiation failed: no answer from the provider/, 'failure.linkSilent'],
+        [/PPPoE link negotiation failed: the provider ended the session/, 'failure.linkEnded'],
+        [/peer requires (\S+) authentication but profile auth is/, 'failure.authMethod', 'failure.authMethod'],
+        [/PADO timeout/, 'failure.noServer'],
+        [/PADS timeout/, 'failure.noSession'],
+        [/link not found: ([^\s;,]+)/, 'failure.interfaceGone', 'failure.interfaceGone'],
+        [/the apply took too long and was cut off/, 'failure.applyTooLong'],
+        [/the apply was interrupted before it began/, 'failure.applyInterrupted'],
+        [/the teardown took too long and was cut off/, 'failure.teardownTooLong']
+      ];
+      // The reason only: how the way back went is in the status.
+      function failureText(text) {
+        const parts = String(text || '').split('; rollback: ');
+        for (const item of failures) {
+          const found = item[0].exec(parts[0]);
+          if (!found) continue;
+          const words = T(found[1] ? item[2] : item[1], { reason: found[1] || '' });
+          return parts.length > 1 ? words + ' ' + T('failure.rollback') : words;
+        }
+        return String(text || '');
+      }
+
+      // What the plugin refuses before it touches anything, and why an apply
+      // failed, in the page's language.
       function refusal(e) {
         const text = String((e && e.message) || e);
         const missing = /network interface (\S+) does not exist on this host/.exec(text);
@@ -967,7 +1042,9 @@
           ['manual DNS needs at least one DNS server', 'error.dnsRequired'],
           ['the existing WAN has no DNS servers to inherit', 'error.noDNS']
         ].find(function (item) { return text.includes(item[0]); });
-        return known ? new Error(T(known[1])) : e;
+        if (known) return new Error(T(known[1]));
+        const words = failureText(text);
+        return words === text ? e : new Error(words);
       }
 
       async function applyRouter(button) {
@@ -1075,7 +1152,7 @@
             notify(T(lost ? 'toast.teardownNoAnswer' : 'toast.noAnswer'), 10000, 'warning');
           } else {
             setStatus('status.failed');
-            notifyError(e);
+            notifyError(refusal(e));
             await loadStatusOnly();
           }
         } finally {
@@ -1117,7 +1194,7 @@
         const status = [];
         const steps = [];
         status.push(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), phaseText(lastStatus.phase) || '—'),
+          F.stat(T('stat.phase'), phaseText(lastStatus.running === 'teardown' ? 'tearing' : lastStatus.running ? 'applying' : lastStatus.phase) || '—'),
           F.stat(T('stat.mode'), lastStatus.wan_mode || '—'),
           F.stat(T('stat.lan'), [lastStatus.lan_id, lastStatus.lan_bridge].filter(Boolean).join(' / ') || '—'),
           F.stat(T('stat.egress'), lastStatus.wan_egress_interface || '—'),
@@ -1126,7 +1203,7 @@
         if (lastStatus.last_error) {
           // A notice (F.notice) that closes with its own button and stays closed while the
           // error is the same; an older host shows the text.
-          const errorText = T('error.lastError') + ': ' + lastStatus.last_error;
+          const errorText = T('error.lastError') + ': ' + failureText(lastStatus.last_error);
           status.push(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
         }
         (Array.isArray(lastStatus.warnings) ? lastStatus.warnings : []).forEach(function (warning) {
@@ -1167,7 +1244,7 @@
           item.parent_interface ? 'parent=' + item.parent_interface : '',
           item.out_interface ? 'out=' + item.out_interface : '',
           item.source_ip ? 'src=' + item.source_ip : '',
-          item.last_error || item.note || ''
+          failureText(item.last_error) || item.note || ''
         ].filter(Boolean).join(' | ');
         return F.h('div', { className: 'router-plugin-row' }, [
           F.h('div', { className: 'router-plugin-main', text: label || '—' }),
@@ -1179,11 +1256,11 @@
         const steps = Array.isArray(values) ? values : [];
         if (!steps.length) return false;
         const rows = steps.map(function (step) {
-          const detail = step.ok === false ? (step.error || '—') : (phaseText(step.detail) || T('value.ok'));
+          const detail = step.ok === false ? (failureText(step.error) || '—') : (phaseText(step.detail) || T('value.ok'));
           return F.h('div', { className: 'router-step' }, [
             F.h('div', { className: 'router-step-main', text: step.name || '—' }),
             F.h('div', { className: 'router-step-detail', text: detail, attrs: { title: step.error || step.detail || '' } }),
-            phasePill(step.ok === false ? 'error' : 'ok')
+            phasePill(step.ok === false ? 'error' : step.detail === 'redial_wait' ? 'redial_wait' : 'ok')
           ]);
         });
         into.push(F.h('section', { className: 'router-step-group' }, [

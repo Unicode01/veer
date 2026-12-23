@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "router_wizard",
   "name": "Router Wizard",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "kind": "control",
   "stability": "lab",
   "description": "Single WAN/LAN router configuration page. It owns no dataplane program, reads which interfaces the host has and otherwise only calls explicitly granted plugin resources/actions.",
@@ -251,6 +251,12 @@
           "runtime_update": "runtime_apply",
           "read_only": "plugin",
           "max_payload_bytes": 8192
+        },
+        {
+          "id": "read_status",
+          "description": "The same snapshot as an answer, stored nowhere: for a page in read-only mode.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 8192
         }
       ],
       "services": [
@@ -294,7 +300,8 @@
           "apply_router",
           "check_router",
           "teardown_router",
-          "refresh_status"
+          "refresh_status",
+          "read_status"
         ]
       }
     }
