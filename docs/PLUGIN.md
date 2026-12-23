@@ -560,6 +560,8 @@ A plugin UI exposes its entry through `control.register.ui` of the manifest (the
 
 `resources` and `actions` are the least permissions of this plugin that the iframe page can call; what is left out is refused. They must be a subset of the registered resources/actions. `resource_access` allows only `list/get` across plugins and must also be a subset of `control.resource_access` of the manifest. This contract corresponds to `ui.capabilities.v1`.
 
+In the sidebar the pages of the plugins in this repository stand in a fixed order, from the uplink to the clients; the pages of other plugins follow, sorted by `page`. A plugin whose status is `error` or `disabled` has no page. The entry "Plugins" says how many failed.
+
 The publisher gives the contract version in the third argument:
 
 ```rust
@@ -666,6 +668,32 @@ Disclosures (`<details>`): the host gives a default style, a thin line above, a 
 The height of the iframe follows its contents (up to 20000 px, longer pages scroll inside the frame), so the page itself usually does not scroll, and the `scrollIntoView()` of an element does not move the outer page. A page loaded again (the Refresh button of the panel) keeps the old height until it is as tall, or for 2 s, so a reload does not pull the outer page up; a part that is emptied and filled after a request does, which `patch` avoids. `scrollIntoView(element, {block})` first synchronizes the height once and then asks the host to scroll the panel by the smallest distance that shows the element below the top bar; when the element is taller than the visible area, or with `block: "start"`, its top is aligned; when the page exceeds the height limit, the element is first scrolled into view inside the frame. Only the plugin page that is currently visible scrolls. These two methods do not exist on older hosts, so a plugin should check before calling them (and fall back, for example, to a "?" with a `title` and the element's own `scrollIntoView`).
 
 `headerActions([saveButton, applyButton])` mirrors at most two local buttons into the header of the host page, at most one of them a primary button; the secondary one uses `.secondary`. The text, disabled and hidden state and tooltip (`title`, at most 300 characters) of the buttons are synchronized automatically, and clicks are still handled by the original button in the plugin. An empty array releases the binding. Keep the local buttons for the case that the host does not offer this; unloading the iframe frees observers and callbacks. Header and notifications go through the same RPC source checks and limits, and only the plugin page currently visible can update the host's UI. They do not open up the host's DOM, credentials or any further control.
+
+#### Colours, fonts and sizes (`--veer-*`)
+
+The host sets the variables below on every plugin page before it is drawn, with the values the panel itself uses, and sets them again without a reload when somebody changes the theme. A page that takes all its colours from them follows light and dark by itself:
+
+| Variables | For |
+|---|---|
+| `--veer-text`, `--veer-muted` | main and secondary text (`--veer-soft` is the same as `--veer-muted`, for old pages) |
+| `--veer-surface`, `--veer-surface-soft`, `--veer-surface-tint` | the ground of cards and fields, of quieter areas and rows that are pointed at, and of selected rows |
+| `--veer-border`, `--veer-border-strong` | hairlines between things, the edge of fields and buttons |
+| `--veer-primary`, `--veer-primary-hover`, `--veer-on-primary` | the main button, the same under the pointer, the text on it |
+| `--veer-primary-soft`, `--veer-focus` | the quiet ground of a chosen item, the halo of the field in use |
+| `--veer-live`, `--veer-live-soft` | runs, connected: text or dot, and the ground under it (`--veer-success-text`, `--veer-success-bg` and `--veer-success-border` are older names) |
+| `--veer-warn`, `--veer-warn-bg` | needs a look: text or dot, and ground |
+| `--veer-danger`, `--veer-danger-hover`, `--veer-danger-soft` | failed, deletes: text, dot or button, the button under the pointer, and ground |
+| `--veer-off`, `--veer-off-bg` | stopped, disabled: dot and ground (too faint for text, which is `--veer-muted`) |
+| `--veer-f-blue`, `--veer-f-violet`, `--veer-f-green`, `--veer-f-brown`, `--veer-f-slate`, `--veer-f-rose` | telling lines, exits or networks apart; they never stand for a state |
+| `--veer-sans`, `--veer-mono` | the typefaces; `--veer-mono` for addresses, ports, interface names and MACs |
+| `--veer-fs-xs`, `--veer-fs-sm`, `--veer-fs-md`, `--veer-fs-base`, `--veer-fs-lg`, `--veer-fs-xl`, `--veer-fs-2xl`, `--veer-fs-kpi` | font sizes from small to large, and that of a key figure |
+| `--veer-radius-sm`, `--veer-radius`, `--veer-radius-lg`, `--veer-radius-pill` | rounded corners |
+| `--veer-bg`, `--veer-shadow` | `transparent` and `none`: the panel's own ground shows through the page, and cards cast no shadow |
+
+- Do not write colours of your own; a hexadecimal colour that reads well in the light theme is often unreadable in the dark one. The exception is what has to keep its colours, such as a QR code.
+- Colours of a state (live, warn, danger, off) only say how something is. Do not use them as decoration, and do not say it with the colour alone.
+- A name that is not in the table is not set. A property that uses it takes its inherited or initial value, without an error and even if an earlier rule sets it. Give a name that older hosts may lack a fallback they have, for example `var(--veer-name, var(--veer-text))`.
+- The page's `<html>` has `data-theme="light"` or `data-theme="dark"`, for a picture that needs two versions and for a canvas, which has to be drawn again when it changes. Do not rely on `prefers-color-scheme`: depending on the browser it tells the theme of the system or the one chosen in the panel.
 
 #### File areas (`VeerPluginHost.files`)
 

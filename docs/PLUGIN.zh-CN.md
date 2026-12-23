@@ -560,6 +560,8 @@ for op in js::array(&host.call("operations.list", json!([{"resumable": true, "li
 
 `resources` 和 `actions` 是 iframe 页面可调用的本插件最小权限；省略即拒绝对应 RPC。声明必须是已注册 resource/action 的子集。`resource_access` 只允许跨插件 `list/get`，并且还必须是 manifest `control.resource_access` 的子集。该契约对应 `ui.capabilities.v1`。
 
+侧栏里，本仓库插件的页面按固定顺序排列，从上联线路到终端；其他插件的页面排在后面，按 `page` 排序。状态为 `error` 或 `disabled` 的插件没有页面；“插件”菜单项会显示有几个插件异常。
+
 发布方用第三个参数携带契约版本：
 
 ```rust
@@ -666,6 +668,32 @@ async function saveProfile() {
 iframe 的高度跟随内容（最高 20000 px，更长的页面在框内滚动），页面自己通常不滚动，元素的 `scrollIntoView()` 带不动外层页面。重新加载的页面（面板上的刷新按钮）在长到原来的高度之前（最多 2 s）保持原来的高度，所以重新加载不会把外层页面拉回顶部；请求之后先清空再填充的部分会，`patch` 可以避免。`scrollIntoView(element, {block})` 先同步一次高度，再请宿主滚动面板，以最小距离让该元素露出在顶栏下方；元素比可视区高或 `block: "start"` 时对齐顶部；页面超过高度上限时先在框内把元素滚到可见处。只有当前可见的插件页面会滚动。这两个方法在旧宿主上不存在，插件应先判断再调用（例如退回带 `title` 的“?”和元素自身的 `scrollIntoView`）。
 
 `headerActions([saveButton, applyButton])` 把最多两个本地按钮镜像到宿主页头，其中最多一个主按钮；次按钮使用 `.secondary`。按钮的文字、禁用、隐藏状态和提示（`title`，最多 300 字符）自动同步，点击仍由插件内原按钮处理。传入空数组可解除绑定。宿主不可用时保留本地按钮；卸载 iframe 会释放观察器和回调。页头与通知均走原 RPC 来源校验和限额，只有当前可见插件页面可以更新宿主 UI。它们不开放宿主 DOM、认证信息或额外控制权限。
+
+#### 颜色、字体和尺寸（`--veer-*`）
+
+宿主在每个插件页面绘制之前设置下面这些变量，取值就是面板自己用的值；用户切换主题时会重新设置，页面不用重新加载。颜色全部取自这些变量的页面，会自动跟随浅色和深色：
+
+| 变量 | 用途 |
+|---|---|
+| `--veer-text`、`--veer-muted` | 正文和次要文字（`--veer-soft` 与 `--veer-muted` 相同，留给旧页面） |
+| `--veer-surface`、`--veer-surface-soft`、`--veer-surface-tint` | 卡片和输入框的底色、较安静区域和悬停行的底色、选中行的底色 |
+| `--veer-border`、`--veer-border-strong` | 分隔细线、输入框和按钮的边框 |
+| `--veer-primary`、`--veer-primary-hover`、`--veer-on-primary` | 主按钮、悬停时的主按钮、主按钮上的文字 |
+| `--veer-primary-soft`、`--veer-focus` | 已选项的浅底、正在使用的输入框的光晕 |
+| `--veer-live`、`--veer-live-soft` | 运行中、已连接：文字或圆点，以及它下面的底色（`--veer-success-text`、`--veer-success-bg`、`--veer-success-border` 是旧名字） |
+| `--veer-warn`、`--veer-warn-bg` | 需要留意：文字或圆点，以及底色 |
+| `--veer-danger`、`--veer-danger-hover`、`--veer-danger-soft` | 失败、删除：文字、圆点或按钮，悬停时的按钮，以及底色 |
+| `--veer-off`、`--veer-off-bg` | 已停止、已停用：圆点和底色（颜色太浅，不能用于文字，文字用 `--veer-muted`） |
+| `--veer-f-blue`、`--veer-f-violet`、`--veer-f-green`、`--veer-f-brown`、`--veer-f-slate`、`--veer-f-rose` | 区分不同的线路、出口或网络；从不表示状态 |
+| `--veer-sans`、`--veer-mono` | 字体；地址、端口、接口名和 MAC 用 `--veer-mono` |
+| `--veer-fs-xs`、`--veer-fs-sm`、`--veer-fs-md`、`--veer-fs-base`、`--veer-fs-lg`、`--veer-fs-xl`、`--veer-fs-2xl`、`--veer-fs-kpi` | 从小到大的字号，以及关键数字的字号 |
+| `--veer-radius-sm`、`--veer-radius`、`--veer-radius-lg`、`--veer-radius-pill` | 圆角 |
+| `--veer-bg`、`--veer-shadow` | `transparent` 和 `none`：页面透出面板自己的底色，卡片没有阴影 |
+
+- 不要自己写颜色；在浅色主题下清楚的十六进制颜色，到深色主题下常常看不清。例外是必须保持原色的内容，例如二维码。
+- 状态色（live、warn、danger、off）只说明某样东西的状态。不要拿来做装饰，也不要只靠颜色表达状态。
+- 表里没有的名字不会被设置。用到它的属性会取继承值或初始值，不报错，前面的规则设过也不算数。旧宿主可能没有的名字，要用旧宿主有的变量作后备，例如 `var(--veer-name, var(--veer-text))`。
+- 页面的 `<html>` 带有 `data-theme="light"` 或 `data-theme="dark"`，供需要两个版本的图片使用；canvas 要在它变化时重画。不要依赖 `prefers-color-scheme`：不同浏览器里，它可能是系统的主题，也可能是面板里选的主题。
 
 #### 文件区（`VeerPluginHost.files`）
 

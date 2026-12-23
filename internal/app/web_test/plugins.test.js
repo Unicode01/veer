@@ -754,6 +754,20 @@ test('reading the plugins notes when, also when it fails', async () => {
   }
 });
 
+test('PLUGIN.md lists exactly the style variables a plugin page gets', () => {
+  const app = createHarness();
+  app.__context.window.getComputedStyle = () => ({ getPropertyValue: () => 'x' });
+  app.__context.document.documentElement = {};
+  const given = Object.keys(app.__pluginHostThemeForTest().variables).sort();
+  assert.ok(given.length > 40, String(given.length));
+  for (const file of ['PLUGIN.md', 'PLUGIN.zh-CN.md']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'docs', file), 'utf8');
+    const rows = text.split(/^#### /m).find((part) => part.split('\n')[0].includes('`--veer-*`')).split('\n').filter((line) => line.startsWith('| `'));
+    const listed = new Set(Array.from(rows.join('\n').matchAll(/`(--veer-[a-z0-9-]+)`/g), (match) => match[1]));
+    assert.deepEqual(Array.from(listed).sort(), given, file);
+  }
+});
+
 test('plugin page panel creates its refresh control without row state dependencies', () => {
   const app = createHarness();
   const panel = app.__createPluginTabPanelForTest({
