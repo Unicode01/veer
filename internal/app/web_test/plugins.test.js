@@ -768,6 +768,16 @@ test('PLUGIN.md lists exactly the style variables a plugin page gets', () => {
   }
 });
 
+test('webui.d.ts has every member of the page bridge', () => {
+  const app = createHarness();
+  const script = extractVeerPluginHostScript(app.__decoratePluginHTMLForTest({ id: 'demo', ui: {} }, '<main></main>'));
+  const members = Array.from(new Set(Array.from(script.matchAll(/^\s*host\.([A-Za-z]\w*) = /gm), (match) => match[1])));
+  assert.ok(members.includes('patch') && members.length > 20, members.join(' '));
+  const types = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'sdk', 'plugin', 'webui.d.ts'), 'utf8');
+  const bridge = types.slice(types.indexOf('interface VeerPluginHostBridge {'));
+  assert.deepEqual(members.filter((name) => !new RegExp('^    (readonly )?' + name + '\\??[(:<]', 'm').test(bridge)), []);
+});
+
 test('plugin page panel creates its refresh control without row state dependencies', () => {
   const app = createHarness();
   const panel = app.__createPluginTabPanelForTest({
