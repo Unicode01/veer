@@ -879,6 +879,8 @@ test('egress targets of plugins are rows of the egress NAT statistics with their
   Object.assign(app, {
     updateSortIndicators() {},
     renderPagination() {},
+    hideEmptyState() {},
+    noteListLoad: () => false,
     formatSpeed: (value) => value + '/s',
     formatEgressNATStatsChildScope: () => 'any child',
     formatEgressNATNatType: (value) => value || 'symmetric'

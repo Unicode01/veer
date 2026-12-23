@@ -108,6 +108,8 @@
     .patchbay .resource-table td, .patchbay .resource-table .cell-select { padding: 0; }
     .patchbay .resource-table .cell-select input { margin-top: 6px; }
     .patchbay .resource-table .resource-name { padding-top: 4px; }
+    /* No tooltip under a finger: the reason has up to four lines here. */
+    .resource-reason { display: -webkit-box; overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
     .patchbay .resource-table tbody tr:hover:not(:has(input:checked)) { background: transparent; }
     .patchbay .resource-table tbody tr:has(input:checked) { box-shadow: -8px 0 var(--accent-soft), 8px 0 var(--accent-soft); }
     /* The card's own edge closes a list that has no pager. */
@@ -164,6 +166,7 @@
 @media (min-width: 680px) and (max-width: 1279px) {
     .resource-table .resource-route .patch-route { grid-template-columns: 20px max-content; }
     .resource-table .resource-traffic { width: auto; }
+    .patchbay .resource-table th { letter-spacing: 0; }
     .patchbay .resource-table th.resource-traffic { text-align: right; }
     .traffic .sparkline { display: none; }
     .traffic-rate { min-width: 0; }
@@ -417,6 +420,8 @@
 }
 @media (min-width: 680px) and (max-width: 1459px) {
     .patchbay #devicesTable :is(th, td) { padding-inline: 8px; letter-spacing: 0; }
+    /* The menu's column is as wide as the menu, not as its title. */
+    #devicesTable th:last-child { font-size: 0; }
 }
 @media (min-width: 680px) and (max-width: 1399px) {
     .device-status { flex-wrap: wrap; }
@@ -429,6 +434,25 @@
 }
 @media (min-width: 680px) and (max-width: 1119px) {
     #devicesTable :is(th, td):nth-child(7) { display: none; }
+}
+
+/* A list is narrowest just above a phone and again where the sidebar takes its place beside it: the live
+   traffic steps aside, a tag that has no room goes under its name, and a device's name is as wide as its MAC. */
+@media (min-width: 680px) and (max-width: 767px), (min-width: 860px) and (max-width: 1023px) {
+    .patchbay .resource-table .resource-traffic { display: none; }
+    .resource-name-line { flex-wrap: wrap; }
+    .patchbay #devicesTable :is(th, td) { padding-inline: 6px; }
+    #devicesTable .device-name { max-width: 112px; }
+    #devicesTable .device-addresses > span:first-child { max-width: 15ch; }
+}
+/* The first windows with a sidebar have the least room of all: smaller gutters too. */
+@media (min-width: 860px) and (max-width: 939px) {
+    .page-content, .topbar { padding-inline: 16px; }
+    .patchbay :is(.resource-table, #pluginsTable) :is(th, td) { padding-inline: 6px; }
+    .resource-table .resource-name:has(.tag-badge) { min-width: 100px; }
+    .patchbay #pluginsTable { min-width: 0; }
+    #devicesTable .device-more { display: none; }
+    #devicesTable .device-status .badge { white-space: normal; }
 }
 
 /* A state is a dot and a word, as in the summary above; what opens a panel is underlined. */
@@ -486,6 +510,8 @@
 #tab-diagnostics > .rule-list:has(> .table-scroll > .stats-table):has(> .empty-hint[style*='block']) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 24px; padding-bottom: 16px; }
 #tab-diagnostics > .rule-list:has(> .table-scroll > .stats-table):has(> .empty-hint[style*='block']) > h2 { padding: 0; }
 #tab-diagnostics > .rule-list > .stats-empty { margin: 0; padding: 0; color: var(--ink-2); font-size: var(--fs-md); }
+#tab-diagnostics > .rule-list > .stats-empty[style*='block'] { display: flex !important; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+#tab-diagnostics > .rule-list > .stats-empty > .empty-retry { margin: 0; }
 
 /* On a phone every row of a data table is a card: what it is and its state first, then the figures,
    each under its column's name. */

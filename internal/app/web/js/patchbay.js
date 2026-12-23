@@ -1074,6 +1074,7 @@
     openDrawer(cfg, field);
   };
   wrap('renderPluginsTable', () => {
+    if (app.state.plugins.catalog) app.clearStoppedPluginFailures(app.state.plugins.data);
     const group = document.querySelector('.nav-group-runtime');
     // A new page's tab goes above this group; the others are there already.
     document.querySelectorAll('.plugin-page-tab').forEach((button) => {

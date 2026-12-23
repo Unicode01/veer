@@ -145,9 +145,9 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .popover-state.is-unknown { color: var(--ink-2); }
 .popover-state.is-unknown::before { background: var(--off); }
 
-/* Device names and other short identifiers wrap as small mono tags. */
+/* Device names and other identifiers wrap as small mono tags; one longer than its line breaks inside. */
 .popover-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.popover-chip { padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; }
+.popover-chip { padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; max-width: 100%; overflow-wrap: anywhere; }
 
 /* Alert list inside a popover (warnings, failed requests): a tone mark beside each message. */
 .popover-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }

@@ -1994,6 +1994,10 @@ tr.row-pending td {
     text-align: left;
 }
 
+.device-limit-dialog:focus {
+    outline: none;
+}
+
 .device-limit-dialog .device-limit-target {
     margin-bottom: 14px;
     color: var(--ink-2);

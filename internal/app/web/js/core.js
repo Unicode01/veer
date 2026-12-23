@@ -402,19 +402,13 @@
     );
   };
 
-  // apiCall sends a JSON request with the session (see auth.js). GET requests
-  // made by the auto refresh are marked as background polls, which do not
-  // keep an idle session alive.
-  app.apiCall = async function apiCall(method, path, body) {
-    const pollContext = String(method || '').toUpperCase() === 'GET'
-      ? app.state.pollRequestContext || null
-      : null;
+  async function requestJSON(method, path, body, background) {
     const opts = {
       method,
       headers: { 'Content-Type': 'application/json' }
     };
     if (body) opts.body = JSON.stringify(body);
-    const resp = await app.authFetch(path, opts, { background: !!pollContext });
+    const resp = await app.authFetch(path, opts, { background });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ error: resp.statusText }));
       const error = new Error(err.error || resp.statusText);
@@ -422,11 +416,35 @@
       error.status = resp.status;
       throw error;
     }
-    const payload = await resp.json();
-    if (pollContext && typeof app.awaitAutoRefreshResume === 'function') {
-      await app.awaitAutoRefreshResume(pollContext);
+    return resp.json();
+  }
+
+  // Writes that ended, well or not. The answer to a poll sent before one may
+  // be from before it, and would put the old values back on the page.
+  let endedWrites = 0;
+
+  // apiCall sends a JSON request with the session (see auth.js). GET requests
+  // made by the auto refresh, and what a caller says works in the background,
+  // are marked as background polls, which do not keep an idle session alive.
+  app.apiCall = async function apiCall(method, path, body, options) {
+    const reads = String(method || '').toUpperCase() === 'GET';
+    const background = !!(options && options.background);
+    const pollContext = reads ? app.state.pollRequestContext || null : null;
+    if (!pollContext) {
+      try {
+        return await requestJSON(method, path, body, background);
+      } finally {
+        // What a page sends by itself only asks something.
+        if (!reads && !background) endedWrites += 1;
+      }
     }
-    return payload;
+    for (;;) {
+      const before = endedWrites;
+      const payload = await requestJSON(method, path, body, true);
+      if (typeof app.awaitAutoRefreshResume === 'function') await app.awaitAutoRefreshResume(pollContext);
+      // A stopped refresh still draws its answer, but signed out nobody asks.
+      if (endedWrites === before || (pollContext.cancelled && !app.isAuthenticated())) return payload;
+    }
   };
 
   app.compareValues = function compareValues(a, b) {

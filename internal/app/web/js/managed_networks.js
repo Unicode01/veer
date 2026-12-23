@@ -1749,6 +1749,7 @@
 
   app.loadManagedNetworks = async function loadManagedNetworks() {
     if (!app.hasPart('managed-networks')) return;
+    const inSameRefresh = app.keepPollRequestContext();
     const runtimeStatusPromise = typeof app.loadManagedNetworkRuntimeStatus === 'function'
       ? app.loadManagedNetworkRuntimeStatus({ silent: true })
       : Promise.resolve();
@@ -1764,7 +1765,7 @@
         app.renderManagedNetworkReservationsTable();
       }
       if (typeof app.loadManagedNetworkReservationCandidates === 'function') {
-        await app.loadManagedNetworkReservationCandidates();
+        await inSameRefresh(() => app.loadManagedNetworkReservationCandidates());
       }
       await runtimeStatusPromise;
     } catch (e) {
@@ -2339,6 +2340,8 @@
       if (typeof app.refreshManagedNetworkReservationNetworkOptions === 'function') {
         app.refreshManagedNetworkReservationNetworkOptions();
       }
+      app.renderManagedNetworksTable();
+      app.renderManagedNetworkReservationsTable();
       if (typeof app.renderManagedNetworkReservationCandidatesTable === 'function') {
         app.renderManagedNetworkReservationCandidatesTable();
       }

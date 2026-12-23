@@ -140,7 +140,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 
 - Cookie `veer_session`：HttpOnly、SameSite=Strict、`Path=/`，TLS 下（含可信代理声明的 HTTPS）带 Secure；不设过期时间，关闭浏览器即丢弃。
 - 内容是用 `auth/session.key`（安装目录下，0600，首次启动生成）签名的票据，所以重启和热重启后会话仍然有效。删除该文件并重启会让所有会话失效。
-- 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
+- 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 和插件页面的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
 - 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，API Key 会话在密钥轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
 
 会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。

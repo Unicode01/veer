@@ -22,12 +22,13 @@
   // Rates from two consecutive lists, by MAC, in bytes per second. The
   // divisor is the daemon's sample time (sampled_at_ms), not the browser's
   // receive time. A counter that went down gives no rate this time; the
-  // first sample of a device gives none either.
+  // first sample of a device gives none either, nor does a sample from
+  // before the last one (the router's clock was set back).
   app.nextDeviceRates = function nextDeviceRates(previous, list) {
     const prev = previous && previous.samples instanceof Map ? previous : emptyRates();
     const at = Number(list && list.sampled_at_ms) || 0;
     if (!at) return emptyRates();
-    if (prev.at && at < prev.at + MIN_RATE_INTERVAL_MS) return prev;
+    if (prev.at && Math.abs(at - prev.at) < MIN_RATE_INTERVAL_MS) return prev;
     const samples = new Map();
     const rates = new Map();
     const seconds = prev.at ? (at - prev.at) / 1000 : 0;
@@ -440,23 +441,31 @@
     return app.managedReservationNetworks(await app.apiCall('GET', '/api/managed-networks'));
   }
 
+  // The plugin list is read anew: the one the panel has may be hours old,
+  // and a plugin turned off since then answers no request.
   async function loadPluginReservationNetworks() {
-    const known = app.state.plugins && app.state.plugins.catalog;
-    const catalog = known || await app.apiCall('GET', '/api/plugins');
-    const lists = await Promise.all(app.reservationPlugins(catalog && catalog.plugins).map(async (id) => {
+    const inSameRefresh = app.keepPollRequestContext();
+    const catalog = await app.apiCall('GET', '/api/plugins');
+    const plugins = catalog && catalog.plugins;
+    app.clearStoppedPluginFailures(plugins);
+    const lists = await inSameRefresh(() => Promise.all(app.reservationPlugins(plugins).map(async (id) => {
       const page = await app.apiCall('GET', '/api/plugins/' + encodeURIComponent(id) + '/resources/dhcpv4_plans?limit=100');
       return app.pluginReservationNetworks(id, page && page.records);
-    }));
+    })));
     return lists.flat();
   }
 
+  let listRequests = 0;
+  let listShown = 0;
+
   app.loadDevices = async function loadDevices() {
     const st = app.state.devices;
+    const request = ++listRequests;
     try {
       const [list] = await Promise.all([app.apiCall('GET', '/api/devices?connections=1'), refreshReservationNetworks()]);
-      const at = Number(list && list.sampled_at_ms) || 0;
       // A late answer to an older request: keep the newer list.
-      if (at && st.rates.at && at < st.rates.at) return;
+      if (request < listShown) return;
+      listShown = request;
       st.data = Array.isArray(list && list.devices) ? list.devices : [];
       app.noteListLoad(app.el.noDevices);
       st.enabled = !!(list && list.enabled);
@@ -637,15 +646,15 @@
     if (done) app.notify('success', app.t('toast.created', { item: app.t('noun.managedNetworkReservation') }));
   }
 
-  // The limit dialog.
-  let limitDevice = null;
-  let limitFocusReturn = null;
+  // The limit dialog while it is open: { mac, focusReturn }. Each opening is
+  // an object of its own, so that a save knows whether its dialog is still
+  // the one on the page.
+  let limitDialog = null;
 
   function openLimitDialog(device) {
     const el = app.el;
     if (!el.deviceLimitModal) return;
-    limitDevice = device.mac;
-    limitFocusReturn = document.activeElement;
+    limitDialog = { mac: device.mac, focusReturn: document.activeElement };
     el.deviceLimitTarget.textContent = deviceLabel(device);
     el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
     el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';
@@ -658,12 +667,12 @@
 
   function closeLimitDialog() {
     const el = app.el;
-    if (!el.deviceLimitModal || !el.deviceLimitModal.classList.contains('active')) return;
+    if (!limitDialog) return;
+    const focusReturn = limitDialog.focusReturn;
+    limitDialog = null;
     el.deviceLimitModal.classList.remove('active');
     el.deviceLimitModal.setAttribute('aria-hidden', 'true');
-    limitDevice = null;
-    if (limitFocusReturn && typeof limitFocusReturn.focus === 'function') limitFocusReturn.focus();
-    limitFocusReturn = null;
+    if (focusReturn && typeof focusReturn.focus === 'function') focusReturn.focus();
   }
 
   function showLimitError(message) {
@@ -673,7 +682,8 @@
 
   async function submitLimit() {
     const el = app.el;
-    const device = limitDevice && findDevice(limitDevice);
+    const dialog = limitDialog;
+    const device = dialog && findDevice(dialog.mac);
     if (!device || app.state.readOnly === true) return closeLimitDialog();
     if (app.isRowPending('device', device.mac)) return undefined;
     const up = app.parseDeviceLimitMbit(el.deviceLimitUpload.value);
@@ -684,19 +694,25 @@
       (up.error ? el.deviceLimitUpload : el.deviceLimitDownload).focus();
       return;
     }
+    // A button turned off loses the focus to the page, and the dialog its keys.
+    if (document.activeElement === el.deviceLimitSubmitBtn) el.deviceLimitForm.focus();
     el.deviceLimitSubmitBtn.disabled = true;
-    let failed = false;
     const done = await putPolicy(device, { upload_kbps: up.kbps, download_kbps: down.kbps }, (e) => {
-      failed = true;
-      showLimitError(app.t('errors.saveFailed', { message: errorMessage(e, 'update') }));
+      const message = errorMessage(e, 'update');
+      if (limitDialog === dialog) showLimitError(app.t('errors.saveFailed', { message }));
+      else app.notify('error', app.t('devices.toast.limitFailed', { name: deviceLabel(device), message }));
     });
-    el.deviceLimitSubmitBtn.disabled = false;
-    if (failed || !done) return;
-    closeLimitDialog();
-    app.notify('success', app.t('devices.toast.limited', { name: deviceLabel(device) }));
+    if (limitDialog === dialog) {
+      el.deviceLimitSubmitBtn.disabled = false;
+      if (done) closeLimitDialog();
+      else if (document.activeElement === el.deviceLimitForm) el.deviceLimitSubmitBtn.focus();
+    }
+    if (done) app.notify('success', app.t('devices.toast.limited', { name: deviceLabel(device) }));
   }
 
   function runDeviceAction(button) {
+    // First of all, so that a dialog finds the focus on the menu's button.
+    app.closeDropdowns();
     const device = findDevice(button.dataset.mac);
     if (!device || app.state.readOnly === true || app.isRowPending('device', device.mac)) return;
     switch (button.dataset.deviceAction) {
@@ -762,6 +778,14 @@
         e.stopPropagation();
         closeLimitDialog();
       }
+      // A repeat comes from the press that opened the dialog.
+      if (e.key === 'Enter' && e.repeat) e.preventDefault();
+      if (e.key !== 'Tab') return;
+      const items = [app.el.deviceLimitUpload, app.el.deviceLimitDownload, app.el.deviceLimitCancelBtn, app.el.deviceLimitSubmitBtn].filter((item) => !item.disabled);
+      const [first, last] = e.shiftKey ? [items[items.length - 1], items[0]] : [items[0], items[items.length - 1]];
+      if (document.activeElement !== last && items.includes(document.activeElement)) return;
+      e.preventDefault();
+      first.focus();
     });
   }
   if (app.paginationConfig) {
@@ -776,7 +800,7 @@
   app.refreshLocalizedUI = (function wrapRefreshLocalizedUI(original) {
     return function refreshLocalizedUIWithDevices() {
       if (typeof original === 'function') original();
-      if (app.state.activeTab === 'devices') app.renderDevicesTable();
+      app.renderDevicesTable();
     };
   })(app.refreshLocalizedUI);
 })();

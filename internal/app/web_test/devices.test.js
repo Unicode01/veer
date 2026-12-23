@@ -53,8 +53,45 @@ test('device rates hold over a list closer than a second and skip a counter that
   const reset = app.nextDeviceRates(second, list(14_000, [device('02:00:00:00:00:0a', 10, 5000)]));
   assert.deepEqual({ ...reset.rates.get('02:00:00:00:00:0a') }, { up: null, down: 1000 });
 
-  const older = app.nextDeviceRates(second, list(11_000, [device('02:00:00:00:00:0a', 1, 1)]));
-  assert.equal(older, second, 'an older list changes nothing');
+  const jitter = app.nextDeviceRates(second, list(11_600, [device('02:00:00:00:00:0a', 1, 1)]));
+  assert.equal(jitter, second, 'a list 0.4 s earlier keeps the last rates too');
+});
+
+test('device rates start anew when the clock of the router was set back', () => {
+  const app = loadDevices();
+  const mac = '02:00:00:00:00:0a';
+  const first = app.nextDeviceRates(null, list(3_600_000, [device(mac, 1000, 1000)]));
+  const back = app.nextDeviceRates(first, list(5000, [device(mac, 6000, 6000)]));
+  assert.equal(back.at, 5000);
+  assert.equal(back.rates.size, 0, 'no rate over a negative time');
+  const next = app.nextDeviceRates(back, list(10_000, [device(mac, 11_000, 16_000)]));
+  assert.deepEqual({ ...next.rates.get(mac) }, { up: 1000, down: 2000 });
+});
+
+test('the device list follows the order of the requests, not the clock of the router', async () => {
+  const app = loadDevices();
+  const answers = [];
+  Object.assign(app, {
+    apiCall: () => new Promise((resolve) => answers.push(resolve)),
+    noteListLoad: () => false,
+    markDataFresh() {},
+    renderDevicesTable() {}
+  });
+  app.state.devices.reservationNetworksAt = Date.now();
+  const shown = () => app.state.devices.data.map((item) => item.mac);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  const loads = [app.loadDevices(), app.loadDevices(), app.loadDevices()];
+  answers[1](list(20_000, [device('02:00:00:00:00:02', 1, 1)]));
+  await settle();
+  assert.deepEqual([...shown()], ['02:00:00:00:00:02']);
+  answers[0](list(30_000, [device('02:00:00:00:00:01', 1, 1)]));
+  await settle();
+  assert.deepEqual([...shown()], ['02:00:00:00:00:02'], 'a late answer to an older request');
+  answers[2](list(5000, [device('02:00:00:00:00:03', 1, 1)]));
+  await Promise.all(loads);
+  assert.deepEqual([...shown()], ['02:00:00:00:00:03'], 'the newest answer counts, whatever its clock says');
+  assert.equal(app.state.devices.count, 1);
 });
 
 test('device rates reset when the table is off', () => {

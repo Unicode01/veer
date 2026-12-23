@@ -520,6 +520,9 @@
       const trigger = dropdown.querySelector('.action-dropdown-trigger');
       const menu = dropdown.querySelector('.action-dropdown-menu');
       if (trigger) trigger.setAttribute('aria-expanded', 'false');
+      // The focus does not stay on an item nobody sees: a dialog that opens
+      // next returns it to the button of the menu.
+      if (trigger && menu && menu.contains(document.activeElement)) trigger.focus({ preventScroll: true });
       if (menu) {
         menu.style.left = '';
         menu.style.top = '';
@@ -1134,6 +1137,16 @@
     app.renderOverview();
   };
 
+  // A plugin that does not run answers no reads and is not asked again: with
+  // a newly read plugin list its failed reads are no failures any more.
+  app.clearStoppedPluginFailures = function clearStoppedPluginFailures(plugins) {
+    const running = new Set((Array.isArray(plugins) ? plugins : []).filter((plugin) => plugin && plugin.status === 'active').map((plugin) => encodeURIComponent(plugin.id)));
+    requestFailureEntries().forEach((failure) => {
+      const read = /^\/api\/plugins\/([^/]+)\/resources\//.exec(failure.path);
+      if (read && !running.has(read[1])) app.clearRequestFailure('GET', failure.path);
+    });
+  };
+
   app.renderOverview = function renderOverview() {
     app.setText(app.el.overviewRulesValue, (app.state.rules.data || []).length);
     app.setText(app.el.overviewSitesValue, (app.state.sites.data || []).length);
@@ -1265,6 +1278,7 @@
 
     app.state.activeTab = tabId;
     app.updateOverviewVisibility(tabId);
+    if (typeof app.syncPluginVisibility === 'function') app.syncPluginVisibility();
     if (opts.persist !== false || opts.remember) app.rememberTab(tabId);
     if (opts.focus) nextTab.focus();
     app.closeDropdowns();
@@ -1422,6 +1436,10 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (app.el.confirmModal && app.el.confirmModal.classList.contains('active')) {
+        // Only the question closes: the drawer or the dialog under it would
+        // take the same key press for itself.
+        e.preventDefault();
+        e.stopImmediatePropagation();
         app.closeConfirmModal(false);
         return;
       }
@@ -1431,7 +1449,8 @@
     if (app.el.confirmModal && app.el.confirmModal.classList.contains('active')) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        app.closeConfirmModal(true);
+        // A repeat comes from the press that opened the dialog.
+        if (!e.repeat) app.closeConfirmModal(document.activeElement !== app.el.confirmCancelBtn);
         return;
       }
 
@@ -1474,14 +1493,14 @@
   document.addEventListener('scroll', app.scheduleDropdownPosition, true);
 
   app.apiCall = (function wrapApiCall(original) {
-    return async function apiCall(method, path, body) {
-      // The 5 s refresh works in the background: it must not switch buttons
-      // off and on under someone's finger.
-      const shown = app.state.pollRequestContext ? 0 : 1;
+    return async function apiCall(method, path, body, options) {
+      // The 5 s refresh and the pages' own polls work in the background: they
+      // must not switch buttons off and on under someone's finger.
+      const shown = app.state.pollRequestContext || (options && options.background) ? 0 : 1;
       app.state.activeRequests += shown;
       if (shown) app.renderOverview();
       try {
-        const result = await original(method, path, body);
+        const result = await original(method, path, body, options);
         app.clearRequestFailure(method, path);
         return result;
       } catch (error) {

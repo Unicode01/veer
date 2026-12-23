@@ -7,6 +7,10 @@
   const pluginUIRPCMaxPendingBytes = 4 * 1024 * 1024;
   const pluginUIRPCRateWindowMs = 10 * 1000;
   const pluginUIRPCRateLimit = 120;
+  // What a page asks this soon after input, after it was opened or after one
+  // of its changes was answered belongs to that; later requests without new
+  // input are the page's own refresh.
+  const pluginUIActivityMs = 10 * 1000;
   const pluginUIAssetTextMaxBytes = 1024 * 1024;
   const pluginUIAssetDataMaxBytes = 4 * 1024 * 1024;
   const pluginFrameRPCStates = new WeakMap();
@@ -1871,6 +1875,20 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   var navigationListeners = [];
   var currentReadOnly = host.readOnly === true;
   var readOnlyListeners = [];
+  // The browser tells the frame about its own tab only. A page in a panel tab that is not
+  // open is as hidden as one in another browser tab, so the document answers for both.
+  var hiddenInPanel = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: function () {
+    return hiddenInPanel || Reflect.get(Document.prototype, 'hidden', document);
+  } });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () {
+    return document.hidden ? 'hidden' : 'visible';
+  } });
+  function updateVisibility(visible) {
+    var before = document.hidden;
+    hiddenInPanel = visible === false;
+    if (document.hidden !== before) document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  }
   function updateReadOnly(value) {
     var next = value === true;
     if (next === currentReadOnly) return;
@@ -2006,6 +2024,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   // Help tips: a "?" button whose aria-label shows in one box on hover, focus or tap, kept inside the page.
   var tipBox = null;
   var tipFor = null;
+  // The part of the page the window shows, or null until it is known.
+  var tipView = null;
   function tipButton(text) {
     var el = document.createElement('button');
     el.type = 'button';
@@ -2018,7 +2038,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (!tipFor || !tipBox) return;
     var root = document.documentElement;
     var width = root.clientWidth;
-    var height = Math.max(root.clientHeight, root.scrollHeight);
     tipBox.style.maxWidth = Math.max(160, Math.min(320, width - 16)) + 'px';
     tipBox.style.left = '0px';
     tipBox.style.top = '0px';
@@ -2026,10 +2045,31 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     var box = tipBox.getBoundingClientRect();
     var y = window.scrollY || 0;
     var left = Math.max(8, Math.min(at.left + at.width / 2 - box.width / 2, width - box.width - 8));
-    var top = at.bottom + 6 + y;
-    if (top + box.height > height - 4 && at.top + y - box.height - 6 >= 4) top = at.top + y - box.height - 6;
+    var below = at.bottom + 6;
+    var above = at.top - box.height - 6;
+    function side(view) {
+      if (below + box.height <= view.bottom - 12) return below;
+      return above >= view.top + 4 ? above : null;
+    }
+    var top = tipView ? side(tipView) : null;
+    if (top === null) top = side({ top: -y, bottom: Math.max(root.clientHeight, root.scrollHeight) - y });
+    if (top === null) top = below;
     tipBox.style.left = Math.round(left + (window.scrollX || 0)) + 'px';
-    tipBox.style.top = Math.round(top) + 'px';
+    tipBox.style.top = Math.round(top + y) + 'px';
+  }
+  // The frame is as tall as its page, so only the browser knows which part of it the window
+  // shows. A tip that opens and fits on neither side is scrolled into view; an open one
+  // leaves the scroll position to the person.
+  function fitTip(opens) {
+    var el = tipFor;
+    if (!el || !window.IntersectionObserver) return;
+    new IntersectionObserver(function (entries, observer) {
+      observer.disconnect();
+      if (tipFor !== el || !entries[0].isIntersecting) return;
+      tipView = entries[0].intersectionRect;
+      placeTip();
+      if (opens) revealElement(tipBox);
+    }).observe(document.documentElement);
   }
   function showTip(el) {
     var text = el.getAttribute('aria-label') || '';
@@ -2046,7 +2086,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     tipBox.textContent = text;
     tipBox.hidden = false;
     el.setAttribute('aria-describedby', tipBox.id);
+    tipView = null;
     placeTip();
+    fitTip(true);
   }
   function hideTip() {
     if (tipFor) tipFor.removeAttribute('aria-describedby');
@@ -2107,7 +2149,27 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     hideTip();
     if (el.blur) el.blur();
   });
-  window.addEventListener('resize', placeTip);
+  window.addEventListener('resize', function () {
+    placeTip();
+    fitTip(false);
+  });
+  // The panel does not see input inside the frame, so a request says when it follows none:
+  // that is the page's own refresh, which does not keep a session alive.
+  var inputAt = 0;
+  var newInput = false;
+  ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart'].forEach(function (type) {
+    document.addEventListener(type, function (event) {
+      if (!event.isTrusted) return;
+      inputAt = Date.now();
+      newInput = true;
+    }, { capture: true, passive: true });
+  });
+  function followsNoInput(op) {
+    var none = !newInput && Date.now() - inputAt >= ${pluginUIActivityMs};
+    // The ui calls end at the panel and leave the input to the next real request.
+    if (op.indexOf('ui.') !== 0) newInput = false;
+    return none;
+  }
   var rpcSeq = 0;
   var rpcEpoch = Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
   var pendingRPC = Object.create(null);
@@ -2185,7 +2247,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
     var id = host.pluginId + ':' + rpcEpoch + ':' + (++rpcSeq);
     // A long request (a file upload) waits as long as the host reports
-    // progress; any other has 30 seconds.
+    // progress, a question for as long as a person takes to answer it; any
+    // other has 30 seconds.
     var waitMs = options.idleTimeoutMs > 0 ? options.idleTimeoutMs : 30000;
     return new Promise(function (resolve, reject) {
       function arm() {
@@ -2204,7 +2267,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           pluginId: host.pluginId,
           id: id,
           op: op,
-          payload: payload
+          payload: payload,
+          background: followsNoInput(op)
         }, '*');
       } catch (error) {
         releasePendingRPC(id);
@@ -2220,6 +2284,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       applyHostTheme(data.theme);
       if (typeof data.readOnly === 'boolean') updateReadOnly(data.readOnly);
       if (headerButtons.length) syncHeaderActions();
+      return;
+    }
+    if (data && data.type === 'veer-plugin-visibility' && data.pluginId === host.pluginId) {
+      updateVisibility(data.visible);
       return;
     }
     if (data && data.type === 'veer-plugin-navigate' && data.pluginId === host.pluginId) {
@@ -2786,7 +2854,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       confirmText: options.confirmText,
       cancelText: options.cancelText,
       danger: options.danger === true
-    }).then(function (confirmed) { return confirmed === true; });
+    }, { idleTimeoutMs: 24 * 3600 * 1000 }).then(function (confirmed) { return confirmed === true; });
   };
   host.requestResize = scheduleHeight;
   host.scrollIntoView = revealElement;
@@ -3002,6 +3070,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
     iframe.onload = function () {
       postPluginFrameLocale(iframe);
+      postPluginFrameVisibility(iframe);
     };
   }
 
@@ -3084,10 +3153,14 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return null;
   }
 
+  // Neither in a panel tab that is not open nor behind the sign-in form.
+  function pluginFrameDrawn(frame) {
+    return typeof frame.getClientRects !== 'function' || frame.getClientRects().length > 0;
+  }
+
   function pluginFrameCanPrompt(frame) {
-    if (!frame) return false;
     // An inline plugin panel may remain open inside an inactive ancestor tab.
-    if (typeof frame.getClientRects === 'function' && frame.getClientRects().length === 0) return false;
+    if (!frame || !pluginFrameDrawn(frame)) return false;
     if (frame === app.el.pluginUIFrame) {
       return !!(app.el.pluginUIPanel && !app.el.pluginUIPanel.hidden);
     }
@@ -3129,6 +3202,16 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   }
 
   app.syncPluginTheme = postAllPluginFrameLocales;
+
+  // Pages rest while nobody can see them and refresh when they are shown again.
+  function postPluginFrameVisibility(iframe) {
+    const pluginId = iframe && iframe.contentWindow && iframe.dataset && iframe.dataset.pluginId || '';
+    if (pluginId) iframe.contentWindow.postMessage({ type: 'veer-plugin-visibility', pluginId, visible: pluginFrameDrawn(iframe) }, '*');
+  }
+
+  app.syncPluginVisibility = function syncPluginVisibility() {
+    document.querySelectorAll('iframe[data-plugin-frame="1"]').forEach(postPluginFrameVisibility);
+  };
 
   function postPluginRPCResult(source, pluginId, id, ok, result, error, errorPayload, status) {
     if (!source || !id) return;
@@ -3223,7 +3306,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   function pluginFrameRPCState(frame) {
     let state = pluginFrameRPCStates.get(frame);
     if (!state) {
-      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [], reads: new Map() };
+      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [], reads: new Map(), workAt: Date.now() };
       pluginFrameRPCStates.set(frame, state);
     }
     return state;
@@ -3266,6 +3349,21 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     };
   }
 
+  // Whether an RPC may change what is stored or running, as against reading it.
+  function pluginRPCChanges(pluginId, data) {
+    if (data.op !== 'action') return /^(data\.(create|update|delete)|files\.(put|delete))$/.test(data.op);
+    const plugin = pluginUIByID(pluginId);
+    const action = (Array.isArray(plugin && plugin.actions) ? plugin.actions : []).find((item) => item && item.id === (data.payload && data.payload.action));
+    return !!action && action.runtime_update !== 'runtime_query';
+  }
+
+  // The page's word can only make a request a background one, never the other
+  // way, and a change always counts as activity.
+  function pluginRPCInBackground(state, data, changes) {
+    return data.background === true && !changes &&
+      Date.now() - Math.max(state.workAt, app.state.lastActivityAt) >= pluginUIActivityMs;
+  }
+
   // A page fills its form from its own records. Until the first read of a
   // resource has an answer the form shows defaults, and saving those would
   // replace what is stored, so the panel refuses the write whatever the page
@@ -3293,15 +3391,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (notice) notice.hidden = !(state && Array.from(state.reads.values()).includes('failed'));
   }
 
-  function requirePluginFrameReads(pluginId, state, data) {
+  function requirePluginFrameReads(state, data, changes) {
     const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
     let reads = [];
     if (data.op === 'data.create' || data.op === 'data.update' || data.op === 'data.delete') {
       reads = [state.reads.get(String(payload.resource || ''))];
-    } else if (data.op === 'action') {
-      const plugin = pluginUIByID(pluginId);
-      const action = (Array.isArray(plugin && plugin.actions) ? plugin.actions : []).find((item) => item && item.id === payload.action);
-      if (action && action.runtime_update !== 'runtime_query') reads = Array.from(state.reads.values());
+    } else if (data.op === 'action' && changes) {
+      reads = Array.from(state.reads.values());
     }
     if (reads.includes('failed')) throw pluginRPCFailure(app.t('plugins.page.notLoaded'), 409, 'plugin_ui_not_loaded');
     if (reads.includes('pending')) throw pluginRPCFailure(app.t('plugins.page.stillLoading'), 409, 'plugin_ui_not_loaded');
@@ -3505,21 +3601,21 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     });
   }
 
-  async function callPluginFileRPC(pluginId, op, payload, progress) {
+  async function callPluginFileRPC(pluginId, op, payload, progress, options) {
     const id = encodeURIComponent(pluginId);
     if (op === 'files.list') {
       if (payload.area != null && payload.area !== '') {
         const area = pluginUIFileArea(pluginId, pluginRPCString(payload.area, 'file area'), 'list');
-        return app.apiCall('GET', '/api/plugins/' + id + '/files/' + encodeURIComponent(area.area));
+        return app.apiCall('GET', '/api/plugins/' + id + '/files/' + encodeURIComponent(area.area), undefined, options);
       }
-      const listed = await app.apiCall('GET', '/api/plugins/' + id + '/files');
+      const listed = await app.apiCall('GET', '/api/plugins/' + id + '/files', undefined, options);
       const allowed = new Set(pluginUIFileAreas(pluginUIByID(pluginId)).filter((area) => Array.isArray(area.ui) && area.ui.includes('list')).map((area) => area.area));
       if (listed && Array.isArray(listed.areas)) listed.areas = listed.areas.filter((area) => area && allowed.has(area.area));
       return listed;
     }
     if (op === 'files.text' || op === 'files.blob' || op === 'files.download') {
       const target = pluginFilePath(pluginId, payload, 'get');
-      const resp = await app.authFetch(target.path, { method: 'GET' });
+      const resp = await app.authFetch(target.path, { method: 'GET' }, options);
       if (!resp.ok) throw await pluginFileResponseError(resp);
       const sha256 = resp.headers.get('X-Veer-File-Sha256') || '';
       const bytes = Number(resp.headers.get('Content-Length')) || 0;
@@ -3649,10 +3745,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return true;
   }
 
-  async function callPluginRPCAPI(pluginId, op, payload, frame, progress) {
+  async function callPluginRPCAPI(pluginId, op, payload, frame, progress, options) {
     payload = payload && typeof payload === 'object' ? payload : {};
     const id = encodeURIComponent(pluginRPCString(pluginId, 'plugin id'));
-    if (op.startsWith('files.')) return callPluginFileRPC(pluginId, op, payload, progress);
+    if (op.startsWith('files.')) return callPluginFileRPC(pluginId, op, payload, progress, options);
     if (op === 'ui.confirm') return showPluginUIConfirm(pluginId, frame, payload);
     if (op === 'ui.navigate') return navigatePluginUI(pluginId, frame, payload);
     if (op === 'ui.toast' || op === 'ui.header') {
@@ -3700,14 +3796,14 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const query = [];
       if (payload.limit != null && payload.limit !== '') query.push('limit=' + encodeURIComponent(String(payload.limit)));
       if (payload.offset != null && payload.offset !== '') query.push('offset=' + encodeURIComponent(String(payload.offset)));
-      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + (query.length ? '?' + query.join('&') : ''));
+      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + (query.length ? '?' + query.join('&') : ''), undefined, options);
     }
     if (op === 'data.get') {
       if (!pluginUIOwnResourceAccessAllowed(pluginId, resourceText, 'get')) {
         throw pluginRPCFailure('plugin UI resource capability denied', 403, 'plugin_ui_capability_denied');
       }
       if (!key) throw new Error('key is required');
-      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + '/' + key);
+      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + '/' + key, undefined, options);
     }
     if (op === 'data.create') {
       if (!pluginUIOwnResourceAccessAllowed(pluginId, resourceText, 'create')) {
@@ -3747,10 +3843,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         const query = [];
         if (payload.limit != null && payload.limit !== '') query.push('limit=' + encodeURIComponent(String(payload.limit)));
         if (payload.offset != null && payload.offset !== '') query.push('offset=' + encodeURIComponent(String(payload.offset)));
-        return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + (query.length ? '?' + query.join('&') : ''));
+        return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + (query.length ? '?' + query.join('&') : ''), undefined, options);
       }
       const targetKey = encodeURIComponent(pluginRPCString(payload.key, 'target resource key'));
-      return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + '/' + targetKey);
+      return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + '/' + targetKey, undefined, options);
     }
     if (op === 'action') {
       const actionText = pluginRPCString(payload.action, 'action');
@@ -3758,7 +3854,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         throw pluginRPCFailure('plugin UI action capability denied', 403, 'plugin_ui_capability_denied');
       }
       const action = encodeURIComponent(actionText);
-      return app.apiCall('POST', '/api/plugins/' + id + '/actions/' + action, { payload: payload.payload || {} });
+      return app.apiCall('POST', '/api/plugins/' + id + '/actions/' + action, { payload: payload.payload || {} }, options);
     }
     throw new Error('unsupported plugin operation');
   }
@@ -3771,9 +3867,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     let release;
     const state = pluginFrameRPCState(frame);
     const read = pluginFrameReadResource(data);
+    const changes = pluginRPCChanges(pluginId, data);
     try {
       release = admitPluginFrameRPC(frame, data);
-      requirePluginFrameReads(pluginId, state, data);
+      requirePluginFrameReads(state, data, changes);
       if (read && !state.reads.has(read)) state.reads.set(read, 'pending');
       let lastProgress = 0;
       const progress = (loaded, total) => {
@@ -3786,7 +3883,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           // The page went away; the upload finishes or fails on its own.
         }
       };
-      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress);
+      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress, { background: pluginRPCInBackground(state, data, changes) });
       notePluginFrameRead(frame, state, read, 'loaded');
       postPluginRPCResult(event.source, pluginId, data.id, true, result, '');
     } catch (e) {
@@ -3794,6 +3891,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       postPluginRPCResult(event.source, pluginId, data.id, false, null, e.message || String(e), e.payload || null, e.status || 0);
     } finally {
       if (release) release();
+      if (changes) state.workAt = Date.now();
     }
   }
 
@@ -4033,16 +4131,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     pluginWidgetStates.set(item.key, state);
     const source = item.widget.source;
     const id = encodeURIComponent(item.page.pluginID);
+    const options = { background: true };
     try {
       let data;
       if (source.action) {
         const actions = Array.isArray(item.page.plugin && item.page.plugin.actions) ? item.page.plugin.actions : [];
         const action = actions.find((entry) => entry && entry.id === source.action);
         if (!action || action.runtime_update !== 'runtime_query') throw new Error('action ' + source.action + ' is not a runtime query');
-        const resp = await app.apiCall('POST', '/api/plugins/' + id + '/actions/' + encodeURIComponent(source.action), { payload: {} });
+        const resp = await app.apiCall('POST', '/api/plugins/' + id + '/actions/' + encodeURIComponent(source.action), { payload: {} }, options);
         data = resp && resp.result;
       } else {
-        const resp = await app.apiCall('GET', '/api/plugins/' + id + '/resources/' + encodeURIComponent(String(source.resource || '')) + '/' + encodeURIComponent(String(source.key || '')));
+        const resp = await app.apiCall('GET', '/api/plugins/' + id + '/resources/' + encodeURIComponent(String(source.resource || '')) + '/' + encodeURIComponent(String(source.key || '')), undefined, options);
         data = resp && resp.data;
       }
       state.data = normalizePluginWidgetData(data);

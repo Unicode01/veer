@@ -470,9 +470,9 @@ function attachPluginHostChildFrame(app) {
       const handlers = childListeners.message || [];
       handlers.forEach((handler) => handler({ source: parentWindow, data: message }));
     },
-    setTimeout(fn) {
+    setTimeout(fn, delay) {
       timerID += 1;
-      timers.set(timerID, fn);
+      timers.set(timerID, { fn, delay: delay || 0 });
       return timerID;
     },
     clearTimeout(id) {
@@ -495,9 +495,16 @@ function attachPluginHostChildFrame(app) {
   childDocumentElement.offsetHeight = 0;
 
   const childDocumentListeners = {};
+  // What the browser says about its own tab.
+  const browserTab = { hidden: false };
   const childContext = vm.createContext({
     window: childWindow,
+    Document: { prototype: { get hidden() { return browserTab.hidden; } } },
+    Event: class TestEvent { constructor(type) { this.type = type; } },
     document: {
+      dispatchEvent(event) {
+        (childDocumentListeners[event.type] || []).forEach((handler) => handler(event));
+      },
       head: childHead,
       body: childBody,
       documentElement: childDocumentElement,
@@ -527,13 +534,16 @@ function attachPluginHostChildFrame(app) {
   vm.runInContext(extractVeerPluginHostScript(app.el.pluginUIFrame.srcdoc), childContext, { filename: 'veer-plugin-host.js' });
   app.__child = {
     document: childContext.document,
-    fire(type) {
-      (childDocumentListeners[type] || []).forEach((handler) => handler({ target: childContext.document.activeElement }));
+    Date: vm.runInContext('Date', childContext),
+    browserTab,
+    fire(type, trusted = true) {
+      (childDocumentListeners[type] || []).forEach((handler) => handler({ isTrusted: trusted, target: childContext.document.activeElement }));
     },
-    runTimers() {
-      const due = Array.from(timers.entries());
-      timers.clear();
-      due.forEach(([, fn]) => fn());
+    // Runs the timers set for at most this long.
+    runTimers(within = Infinity) {
+      const due = Array.from(timers.entries()).filter(([, timer]) => timer.delay <= within);
+      due.forEach(([id]) => timers.delete(id));
+      due.forEach(([, timer]) => timer.fn());
     }
   };
   return childContext.window.VeerPluginHost;
@@ -1389,6 +1399,131 @@ test('plugin host delegates bounded confirmations to the visible parent modal', 
   );
 });
 
+test('a plugin confirmation waits for the answer, other requests give up after 30 seconds', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{
+    id: 'sample',
+    name: 'Sample',
+    asset_base_path: '/api/plugins/sample/assets/',
+    resources: [{ id: 'rows', methods: ['list'] }],
+    ui: { entry: 'index.html', resources: [{ resource: 'rows', methods: ['list'] }] }
+  }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  let answer;
+  app.confirmAction = () => new Promise((resolve) => { answer = resolve; });
+  app.apiCall = () => new Promise(() => {});
+  await app.openPluginUI('sample');
+  const host = attachPluginHostChildFrame(app);
+
+  const confirmed = host.confirm({ message: 'Delete it?' });
+  const listed = host.data.list('rows');
+  await new Promise((resolve) => setImmediate(resolve));
+  app.__child.runTimers(3600 * 1000);
+  await assert.rejects(listed, (error) => error.status === 504);
+  answer(true);
+  assert.equal(await confirmed, true);
+});
+
+test('a plugin page is hidden while its panel tab is, and says so when that changes', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{ id: 'sample', name: 'Sample', asset_base_path: '/api/plugins/sample/assets/', ui: { entry: 'index.html' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('sample');
+  attachPluginHostChildFrame(app);
+  const { document, browserTab } = app.__child;
+  const frame = app.el.pluginUIFrame;
+  let drawn = true;
+  frame.getClientRects = () => (drawn ? [{}] : []);
+  const seen = [];
+  document.addEventListener('visibilitychange', () => seen.push(document.visibilityState));
+
+  assert.equal(document.visibilityState, 'visible');
+  assert.equal(document.hidden, false);
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, [], 'nothing changed');
+  drawn = false;
+  app.syncPluginVisibility();
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, ['hidden']);
+  assert.equal(document.hidden, true);
+  // Back in the panel, but the browser shows another tab.
+  browserTab.hidden = true;
+  drawn = true;
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, ['hidden']);
+  assert.equal(document.visibilityState, 'hidden');
+  browserTab.hidden = false;
+  assert.equal(document.visibilityState, 'visible');
+
+  // A page that finished loading after its tab was left learns it then.
+  drawn = false;
+  frame.onload();
+  assert.deepEqual(seen, ['hidden', 'hidden']);
+});
+
+test('what a plugin page reads by itself is a background request, what follows input or a change is not', async () => {
+  const app = createHarness();
+  app.state.lastActivityAt = 0;
+  app.state.plugins.data = [{
+    id: 'sample',
+    name: 'Sample',
+    asset_base_path: '/api/plugins/sample/assets/',
+    resources: [{ id: 'rows', methods: ['list', 'update'] }],
+    actions: [{ id: 'status', runtime_update: 'runtime_query' }, { id: 'apply', runtime_update: 'runtime_apply' }],
+    control: { files: [{ area: 'lists', ui: ['list'] }] },
+    ui: { entry: 'index.html', actions: ['status', 'apply'], resources: [{ resource: 'rows', methods: ['list', 'update'] }] }
+  }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  const calls = [];
+  app.apiCall = async (method, url, body, options) => {
+    calls.push(method + ' ' + url.replace('/api/plugins/sample/', '') + (options && options.background ? ' background' : ''));
+    return {};
+  };
+  await app.openPluginUI('sample');
+  const host = attachPluginHostChildFrame(app);
+  const child = app.__child;
+  let now = 5000000;
+  vm.runInContext('Date', app.__context).now = () => now;
+  child.Date.now = () => now;
+  const ask = async (promise) => { await promise; return calls.pop(); };
+  const status = () => ask(host.action('status'));
+
+  assert.equal(await status(), 'POST actions/status', 'the page was just opened');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+  assert.equal(await ask(host.data.list('rows')), 'GET resources/rows background');
+  assert.equal(await ask(host.files.list('lists')), 'GET files/lists background');
+
+  // A key press covers the requests of the next seconds, and the first one
+  // after it whenever that comes. A panel toast between them is none.
+  child.fire('keydown');
+  assert.equal(await status(), 'POST actions/status');
+  now += 9000;
+  assert.equal(await status(), 'POST actions/status');
+  now += 2000;
+  assert.equal(await status(), 'POST actions/status background');
+  child.fire('wheel');
+  now += 60000;
+  await host.notify('Done');
+  assert.equal(await status(), 'POST actions/status');
+  assert.equal(await status(), 'POST actions/status background');
+  child.fire('input', false);
+  assert.equal(await status(), 'POST actions/status background', 'an event the page made itself is no input');
+
+  // A change is always activity, and so is what the page reads after it.
+  assert.equal(await ask(host.data.update('rows', 'a', {})), 'PUT resources/rows/a');
+  assert.equal(await status(), 'POST actions/status');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+  assert.equal(await ask(host.action('apply')), 'POST actions/apply');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+
+  // Input the panel saw itself: the answer to a dialog, a header button.
+  app.state.lastActivityAt = now;
+  assert.equal(await status(), 'POST actions/status');
+});
+
 test('host notifications require a visible registered frame and bounded plain text', async () => {
   const app = createHarness();
   app.state.plugins.data = [{ id: 'sample', name: 'Sample', asset_base_path: '/api/plugins/sample/assets/', ui: { entry: 'index.html' } }];
@@ -2167,8 +2302,9 @@ test('overview widgets show active plugin summaries as text and refresh on their
     }
   ];
   const calls = [];
-  app.apiCall = async (method, url) => {
+  app.apiCall = async (method, url, body, options) => {
     calls.push(method + ' ' + url);
+    assert.equal(options && options.background, true, 'the refresh of the widgets is no activity');
     if (url === '/api/plugins/steer/resources/status/summary') {
       return { key: 'summary', data: { items: [{ label: 'Online', value: '2/3', tone: 'ok' }, { label: '<b>WAN</b>', value: 5, tone: 'weird' }], note: 'all good' } };
     }

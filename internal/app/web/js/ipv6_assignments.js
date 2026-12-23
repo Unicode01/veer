@@ -823,6 +823,7 @@
         app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: true });
       }
       if (typeof app.updateIPv6AssignmentModeHint === 'function') app.updateIPv6AssignmentModeHint();
+      app.renderIPv6AssignmentsTable();
     };
   })(app.refreshLocalizedUI);
 })();

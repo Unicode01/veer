@@ -496,6 +496,7 @@ The page remembers the previous counters and `sampled_at_ms` by MAC:
 
 - when the times are less than 1 second apart (two requests close together) the rate is not updated and keeps its value;
 - when a counter went down (the daemon changed the base) there is no rate this time;
+- when the sampling time is before the last one (the clock of the router was set back) the rates start anew, and there is none this time;
 - the first time there is only one sample, the rate shows "—" and appears after the next refresh.
 
 The page follows the panel's existing refresh every 5 seconds (only the current page is refreshed, and it stops while the tab is hidden), so the rates are averages over 5 seconds.
@@ -587,7 +588,7 @@ Later packets (not SYN) of a TCP connection whose entries were deleted cannot cr
 ### 8.3 The page
 
 - A last column, "Actions", in every row with the panel's existing action menu: "Limit…", "Block" ("Unblock" when the device is blocked), "Clear policy" (only with a limit or a block) and "Reserve IP…" (see 8.4).
-- Limit: two number fields in a dialog, upload and download, in Mbit/s, decimals allowed, empty or 0 for no limit, at most 10000 (the limit of the API is 10,000,000 kbit/s). When submitted, the values are multiplied by 1000 and rounded to kbit/s (`upload_kbps`, `download_kbps`), and the current block is sent along (the API replaces the policy as a whole). Errors from the API are shown in the dialog.
+- Limit: two number fields in a dialog, upload and download, in Mbit/s, decimals allowed, empty or 0 for no limit, at most 10000 (the limit of the API is 10,000,000 kbit/s). When submitted, the values are multiplied by 1000 and rounded to kbit/s (`upload_kbps`, `download_kbps`), and the current block is sent along (the API replaces the policy as a whole). Errors from the API are shown in the dialog; when the dialog was closed before the answer, a notification names the device.
 - Block: a confirmation first (stating the scope of 8.1), then `blocked: true` with the current limits. When it succeeds, a message says how many connections were evicted. Unblocking needs no confirmation and writes `blocked: false`, keeping the limits.
 - Clear policy: `DELETE /api/devices/{mac}/policy`, without a confirmation.
 - State column: besides online and offline, a device with a policy has one more mark: "Blocked" or "Limited ↑x ↓y" (in Mbit/s; a direction without a limit is left out).

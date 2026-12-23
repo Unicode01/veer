@@ -2,6 +2,8 @@
   const app = window.VeerApp;
   if (!app) return;
   const itemToggleTypes = new Set(['rule', 'site', 'range']);
+  // What asks a failed path again, whatever page is open: only an answer takes
+  // the failure back.
   const requestFailureLoaders = Object.freeze({
     '/api/interfaces': 'loadInterfaces',
     '/api/host-network': 'loadHostNetwork',
@@ -15,15 +17,20 @@
     '/api/managed-network-reservations': 'loadManagedNetworkReservations',
     '/api/egress-nats': 'loadEgressNATs',
     '/api/ipv6-assignments': 'loadIPv6Assignments',
+    '/api/devices': 'loadDeviceCount',
     '/api/plugins': 'loadPlugins',
     '/api/workers': 'loadWorkers',
     '/api/kernel/runtime': 'loadKernelRuntime',
-    '/api/kernel/memory': 'loadKernelRuntime',
+    '/api/kernel/memory': 'loadKernelMemory',
     '/api/rules/stats': 'loadRuleStats',
     '/api/sites/stats': 'loadSiteStats',
     '/api/ranges/stats': 'loadRangeStats',
     '/api/egress-nats/stats': 'loadEgressNATStats',
-    '/api/stats/current-conns': 'loadCurrentConns'
+    '/api/stats/current-conns': 'loadCurrentConns',
+    '/api/settings/system': 'loadSettings',
+    '/api/settings/certificate': 'loadSettings',
+    '/api/settings/backup': 'loadSettings',
+    '/api/settings/config': 'loadSettings'
   });
   app.requestFailureLoaders = requestFailureLoaders;
   const requestFailureRetryDelayMS = 4000;
@@ -140,13 +147,21 @@
   };
 
   function runWithPollRequestContext(context, callback) {
+    const previous = app.state.pollRequestContext || null;
     app.state.pollRequestContext = context;
     try {
       return callback();
     } finally {
-      if (app.state.pollRequestContext === context) app.state.pollRequestContext = null;
+      app.state.pollRequestContext = previous;
     }
   }
+
+  // The context is set only until a loader first waits. One that sends another
+  // request after an answer takes this before, and starts that request with it.
+  app.keepPollRequestContext = function keepPollRequestContext() {
+    const context = app.state.pollRequestContext || null;
+    return (callback) => runWithPollRequestContext(context, callback);
+  };
 
   app.retryFailedDataLoads = function retryFailedDataLoads(options) {
     const opts = options || {};
@@ -169,9 +184,14 @@
       return loaderNames.length >= limit;
     });
 
-    return Promise.all(loaderNames.map((loaderName) => Promise.resolve()
-      .then(() => app[loaderName]())
-      .catch((error) => console.error('retry failed data load:', error))));
+    // Each loader starts at once, while the context of the refresh is set.
+    return Promise.all(loaderNames.map(async (loaderName) => {
+      try {
+        await app[loaderName]();
+      } catch (error) {
+        console.error('retry failed data load:', error);
+      }
+    }));
   };
 
   app.runAutoRefresh = function runAutoRefresh() {
@@ -579,8 +599,9 @@
     }
 
     if (!app.isAuthenticated()) return;
-    app.runAutoRefresh();
+    // In this order: starting the timer stops the refresh that runs.
     app.startPolling();
+    app.runAutoRefresh();
   });
 
   document.addEventListener('change', (e) => {

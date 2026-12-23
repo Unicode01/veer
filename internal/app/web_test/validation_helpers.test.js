@@ -2840,6 +2840,113 @@ test('awaitAutoRefreshResume holds an in-flight response until interaction ends'
   assert.equal(resumed, true);
 });
 
+// core.js alone; the test answers each request and ends each hold itself.
+function createRequestHarness() {
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'js', 'core.js'), 'utf8'), {
+    window, document: { getElementById: () => null }, console
+  });
+  const app = window.VeerApp;
+  const requests = [];
+  const holds = [];
+  app.authFetch = (url, init, options) => new Promise((resolve, reject) => requests.push({
+    call: init.method + ' ' + url,
+    background: options.background,
+    answer: (body) => resolve({ ok: true, json: async () => body }),
+    fail: () => reject(new Error('network'))
+  }));
+  app.awaitAutoRefreshResume = () => new Promise((resolve) => holds.push(resolve));
+  app.isAuthenticated = () => !!app.state.session;
+  app.state.session = {};
+  const context = { id: 1, cancelled: false };
+  const poll = (url) => {
+    app.state.pollRequestContext = context;
+    const answer = app.apiCall('GET', url);
+    app.state.pollRequestContext = null;
+    return answer;
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return { app, requests, holds, context, poll, settle };
+}
+
+test('an automatic refresh that a write overtook asks again', async () => {
+  const { app, requests, holds, poll, settle } = createRequestHarness();
+  const list = poll('/api/rules');
+  requests[0].answer(['old']);
+  await settle();
+  // Saved while the answer is held.
+  const save = app.apiCall('POST', '/api/rules', { id: 1 });
+  requests[1].answer({});
+  await save;
+  holds[0]();
+  await settle();
+  assert.deepEqual(requests.map((request) => request.call), ['GET /api/rules', 'POST /api/rules', 'GET /api/rules']);
+  assert.equal(requests[2].background, true);
+  requests[2].answer(['new']);
+  await settle();
+  holds[1]();
+  assert.deepEqual(await list, ['new']);
+
+  // Saved before the answer came, by a write that ended without one.
+  const late = poll('/api/rules');
+  const lost = app.apiCall('DELETE', '/api/rules?id=1');
+  requests[4].fail();
+  await assert.rejects(lost);
+  requests[3].answer(['old']);
+  await settle();
+  holds[2]();
+  await settle();
+  assert.equal(requests.length, 6);
+  requests[5].answer([]);
+  await settle();
+  holds[3]();
+  assert.deepEqual(await late, []);
+});
+
+test('an automatic refresh asks once when nothing was written, or nobody is signed in any more', async () => {
+  const { app, requests, holds, context, poll, settle } = createRequestHarness();
+  const list = poll('/api/plugins');
+  requests[0].answer(['same']);
+  await settle();
+  // A read, and what a plugin's page asks by itself, change nothing.
+  const read = app.apiCall('GET', '/api/rules');
+  const query = app.apiCall('POST', '/api/plugins/dns_core/actions/status', { payload: {} }, { background: true });
+  requests[1].answer([]);
+  requests[2].answer({});
+  await Promise.all([read, query]);
+  holds[0]();
+  assert.deepEqual(await list, ['same']);
+
+  const overtaken = async () => {
+    const at = requests.length;
+    const answer = poll('/api/plugins');
+    requests[at].answer(['old']);
+    await settle();
+    const save = app.apiCall('PUT', '/api/plugins/dns_core/resources/server/main', {});
+    requests[at + 1].answer({});
+    await save;
+    context.cancelled = true;
+    return answer;
+  };
+  // Stopped, as when the browser's tab is hidden, its answer still shows.
+  const stopped = overtaken();
+  await settle();
+  holds[1]();
+  await settle();
+  assert.equal(requests.length, 6);
+  requests[5].answer(['new']);
+  await settle();
+  holds[2]();
+  assert.deepEqual(await stopped, ['new']);
+
+  const signedOut = overtaken();
+  await settle();
+  app.state.session = null;
+  holds[3]();
+  assert.deepEqual(await signedOut, ['old']);
+  assert.equal(requests.length, 8);
+});
+
 test('retryFailedDataLoads retries only stale known failures and deduplicates loaders', async () => {
   const { app } = createHarness();
   const calls = [];
@@ -2874,6 +2981,54 @@ test('retryFailedDataLoads can immediately retry all known failures on demand', 
   await app.retryFailedDataLoads({ force: true, limit: 16 });
 
   assert.deepEqual(calls.sort(), ['ranges', 'rules', 'sites']);
+});
+
+test('retries of an automatic refresh carry its context, also in what they start later', async () => {
+  const { app } = createHarness();
+  const stale = Date.now() - 5000;
+  const seen = [];
+  const note = (name) => seen.push([name, app.state.pollRequestContext && app.state.pollRequestContext.id]);
+  app.isAuthenticated = () => true;
+  app.refreshDashboard = async () => note('refresh');
+  app.state.requestFailures = {
+    'GET /api/rules': { path: '/api/rules', at: stale },
+    'GET /api/sites': { path: '/api/sites', at: stale }
+  };
+  app.loadRules = async () => {
+    note('rules');
+    throw new Error('still down');
+  };
+  app.loadSites = async () => {
+    const inSameRefresh = app.keepPollRequestContext();
+    note('sites');
+    await Promise.resolve();
+    note('after an answer');
+    await inSameRefresh(async () => note('second request'));
+  };
+  const consoleError = console.error;
+  console.error = () => {};
+  try {
+    await app.runAutoRefresh();
+  } finally {
+    console.error = consoleError;
+  }
+  const id = app.state.pollRefreshSequence;
+  assert.deepEqual(seen, [['refresh', id], ['rules', id], ['sites', id], ['after an answer', null], ['second request', id]]);
+  assert.equal(app.state.pollRequestContext, null);
+});
+
+test('every list and state the panel reads has a loader that retries it', () => {
+  const { app } = createHarness();
+  const dir = path.join(__dirname, '..', 'web', 'js');
+  const read = (name) => fs.readFileSync(path.join(dir, name), 'utf8');
+  const paths = new Set();
+  // A path that ends in a slash goes on with an id: whoever opened that page asks again.
+  fs.readdirSync(dir).filter((name) => name.endsWith('.js')).forEach((name) => {
+    for (const match of read(name).matchAll(/apiCall\('GET', '([^'?]+)[^']*'/g)) if (!match[1].endsWith('/')) paths.add(match[1]);
+  });
+  for (const match of read('settings.js').matchAll(/\bload\('([a-z]+)'\)/g)) paths.add('/api/settings/' + match[1]);
+  assert.ok(paths.size > 20, [...paths].join(' '));
+  assert.deepEqual([...paths].filter((item) => !app.requestFailureLoaders[item]), []);
 });
 
 test('polling refreshes only the active tab and skips overlapping ticks', async () => {

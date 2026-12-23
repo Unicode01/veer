@@ -301,6 +301,7 @@
     if (typeof app.stopPolling === 'function') app.stopPolling();
     if (typeof app.closeDropdowns === 'function') app.closeDropdowns();
     app.el.appRoot.style.display = 'none';
+    if (typeof app.syncPluginVisibility === 'function') app.syncPluginVisibility();
     // Signed out there is no page to name; the host stays, so a tab whose
     // session ended still says which Veer it belongs to.
     app.documentTitlePage = '';

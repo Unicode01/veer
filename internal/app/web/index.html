@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261222-5">
+    <link rel="stylesheet" href="style.css?v=20261222-6">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -87,7 +87,7 @@
     </div>
 
     <div id="deviceLimitModal" class="modal device-limit-modal" aria-hidden="true">
-        <form id="deviceLimitForm" class="modal-content device-limit-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceLimitTitle" aria-describedby="deviceLimitHint" novalidate>
+        <form id="deviceLimitForm" class="modal-content device-limit-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceLimitTitle" aria-describedby="deviceLimitHint" tabindex="-1" novalidate>
             <h2 id="deviceLimitTitle" data-i18n="devices.limit.title">Rate limit</h2>
             <p id="deviceLimitTarget" class="device-limit-target mono"></p>
             <label class="device-limit-field" for="deviceLimitUpload">
@@ -1167,7 +1167,9 @@
                     </table>
                 </div>
                 <div id="ruleStatsPagination" class="table-pagination" hidden></div>
-                <p id="noRuleStats" class="empty-hint stats-empty" data-i18n="stats.rules.empty">No rule statistics yet.</p>
+                <div id="noRuleStats" class="empty-hint stats-empty" data-load="loadRuleStats">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                </div>
             </section>
 
             <section class="rule-list" data-part="sites">
@@ -1191,7 +1193,9 @@
                     </table>
                 </div>
                 <div id="siteStatsPagination" class="table-pagination" hidden></div>
-                <p id="noSiteStats" class="empty-hint stats-empty" data-i18n="stats.sites.empty">No site statistics yet.</p>
+                <div id="noSiteStats" class="empty-hint stats-empty" data-load="loadSiteStats">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                </div>
             </section>
 
             <section class="rule-list">
@@ -1216,7 +1220,9 @@
                     </table>
                 </div>
                 <div id="rangeStatsPagination" class="table-pagination" hidden></div>
-                <p id="noRangeStats" class="empty-hint stats-empty" data-i18n="stats.ranges.empty">No range statistics yet.</p>
+                <div id="noRangeStats" class="empty-hint stats-empty" data-load="loadRangeStats">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                </div>
             </section>
 
             <section id="egressNATStatsSection" class="rule-list">
@@ -1244,7 +1250,9 @@
                     </table>
                 </div>
                 <div id="egressNATStatsPagination" class="table-pagination" hidden></div>
-                <p id="noEgressNATStats" class="empty-hint stats-empty" data-i18n="stats.egressNATs.empty">No egress NAT statistics yet.</p>
+                <div id="noEgressNATStats" class="empty-hint stats-empty" data-load="loadEgressNATStats">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                </div>
             </section>
 
             <section class="rule-list">
@@ -1328,24 +1336,24 @@
         </div>
     </div>
 
-    <script defer src="js/core.js?v=20261222-3"></script>
+    <script defer src="js/core.js?v=20261222-4"></script>
     <script defer src="js/dom.js?v=20261220-3"></script>
-    <script defer src="js/i18n.js?v=20261222-6"></script>
-    <script defer src="js/ui.js?v=20261222-3"></script>
+    <script defer src="js/i18n.js?v=20261222-7"></script>
+    <script defer src="js/ui.js?v=20261222-4"></script>
     <script defer src="js/rules.js?v=20261220-3"></script>
     <script defer src="js/sites.js?v=20261220-3"></script>
     <script defer src="js/ranges.js?v=20261220-3"></script>
     <script defer src="js/egress_nats.js?v=20261222-1"></script>
-    <script defer src="js/ipv6_assignments.js?v=20261220-3"></script>
-    <script defer src="js/devices.js?v=20261222-2"></script>
-    <script defer src="js/managed_networks.js?v=20261220-3"></script>
+    <script defer src="js/ipv6_assignments.js?v=20261222-1"></script>
+    <script defer src="js/devices.js?v=20261222-3"></script>
+    <script defer src="js/managed_networks.js?v=20261222-1"></script>
     <script defer src="js/workers.js?v=20261222-1"></script>
-    <script defer src="js/plugins.js?v=20261222-1"></script>
+    <script defer src="js/plugins.js?v=20261222-2"></script>
     <script defer src="js/plugin_manager.js?v=20261221-1"></script>
-    <script defer src="js/stats.js?v=20261222-1"></script>
+    <script defer src="js/stats.js?v=20261222-2"></script>
     <script defer src="js/settings.js?v=20261222-3"></script>
-    <script defer src="js/patchbay.js?v=20261222-1"></script>
-    <script defer src="js/auth.js?v=20261221-1"></script>
-    <script defer src="js/init.js?v=20261222-1"></script>
+    <script defer src="js/patchbay.js?v=20261222-2"></script>
+    <script defer src="js/auth.js?v=20261222-1"></script>
+    <script defer src="js/init.js?v=20261222-2"></script>
 </body>
 </html>

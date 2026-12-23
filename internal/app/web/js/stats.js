@@ -1541,13 +1541,18 @@
     st.data = data || null;
   };
 
-  async function loadKernelMemory() {
+  async function readKernelMemory() {
     try {
       app.applyKernelMemory(await app.apiCall('GET', '/api/kernel/memory'));
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load kernel memory:', e);
     }
   }
+
+  app.loadKernelMemory = async function loadKernelMemory() {
+    await readKernelMemory();
+    app.renderKernelRuntime();
+  };
 
   function kernelCompactCount(value) {
     const number = Number(value || 0);
@@ -2191,12 +2196,12 @@
     app.renderPagination('ruleStats', total);
 
     if (!list.length) {
-      el.noRuleStats.style.display = 'block';
+      app.updateEmptyState(el.noRuleStats, { message: app.t('stats.rules.empty') });
       app.renderRows('ruleStats', el.ruleStatsBody, []);
       app.toggleTableVisibility('ruleStatsTable', false);
       return;
     }
-    el.noRuleStats.style.display = 'none';
+    app.hideEmptyState(el.noRuleStats);
     app.toggleTableVisibility('ruleStatsTable', true);
 
     const rows = list.map((s) => {
@@ -2227,12 +2232,12 @@
     app.renderPagination('siteStats', sortedList.length);
 
     if (!sortedList.length) {
-      el.noSiteStats.style.display = 'block';
+      app.updateEmptyState(el.noSiteStats, { message: app.t('stats.sites.empty') });
       app.renderRows('siteStats', el.siteStatsBody, []);
       app.toggleTableVisibility('siteStatsTable', false);
       return;
     }
-    el.noSiteStats.style.display = 'none';
+    app.hideEmptyState(el.noSiteStats);
     app.toggleTableVisibility('siteStatsTable', true);
 
     const rows = list.map((s) => {
@@ -2262,12 +2267,12 @@
     app.renderPagination('rangeStats', total);
 
     if (!list.length) {
-      el.noRangeStats.style.display = 'block';
+      app.updateEmptyState(el.noRangeStats, { message: app.t('stats.ranges.empty') });
       app.renderRows('rangeStats', el.rangeStatsBody, []);
       app.toggleTableVisibility('rangeStatsTable', false);
       return;
     }
-    el.noRangeStats.style.display = 'none';
+    app.hideEmptyState(el.noRangeStats);
     app.toggleTableVisibility('rangeStatsTable', true);
 
     const rows = list.map((s) => {
@@ -2298,12 +2303,12 @@
     app.renderPagination('egressNATStats', total);
 
     if (!list.length) {
-      el.noEgressNATStats.style.display = 'block';
+      app.updateEmptyState(el.noEgressNATStats, { message: app.t('stats.egressNATs.empty') });
       app.renderRows('egressNATStats', el.egressNATStatsBody, []);
       app.toggleTableVisibility('egressNATStatsTable', false);
       return;
     }
-    el.noEgressNATStats.style.display = 'none';
+    app.hideEmptyState(el.noEgressNATStats);
     app.toggleTableVisibility('egressNATStatsTable', true);
 
     const rows = list.map((s) => {
@@ -2398,7 +2403,7 @@
 
   app.loadKernelRuntime = async function loadKernelRuntime() {
     // The memory view is only read for the diagnostics page, in step with the runtime view.
-    const memoryLoad = app.state.activeTab === 'diagnostics' ? loadKernelMemory() : Promise.resolve();
+    const memoryLoad = app.state.activeTab === 'diagnostics' ? readKernelMemory() : Promise.resolve();
     try {
       app.state.kernelRuntime.data = await app.apiCall('GET', '/api/kernel/runtime');
       await memoryLoad;
@@ -2432,9 +2437,11 @@
         };
       });
 
+      app.noteListLoad(app.el.noRuleStats);
       app.renderRuleStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load rule stats:', e);
+      if (app.noteListLoad(app.el.noRuleStats, e)) app.renderRuleStatsTable();
     }
   };
 
@@ -2452,9 +2459,11 @@
         bytes_in: s.bytes_in || 0,
         bytes_out: s.bytes_out || 0
       }));
+      app.noteListLoad(app.el.noSiteStats);
       app.renderSiteStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load site stats:', e);
+      if (app.noteListLoad(app.el.noSiteStats, e)) app.renderSiteStatsTable();
     }
   };
 
@@ -2480,9 +2489,11 @@
         };
       });
 
+      app.noteListLoad(app.el.noRangeStats);
       app.renderRangeStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load range stats:', e);
+      if (app.noteListLoad(app.el.noRangeStats, e)) app.renderRangeStatsTable();
     }
   };
 
@@ -2515,9 +2526,11 @@
         };
       });
 
+      app.noteListLoad(app.el.noEgressNATStats);
       app.renderEgressNATStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load egress nat stats:', e);
+      if (app.noteListLoad(app.el.noEgressNATStats, e)) app.renderEgressNATStatsTable();
     }
   };
 

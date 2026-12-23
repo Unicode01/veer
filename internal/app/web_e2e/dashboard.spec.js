@@ -3675,8 +3675,7 @@ test('lists keep even rows and whole headers, fit a phone and show no idle contr
         }
         return { over: scroll.scrollWidth - scroll.clientWidth, cross };
       });
-      // Beside the sidebar the narrowest lists may scroll in their card, but nothing is printed over another.
-      expect(cut, tab + ' at ' + width).toEqual({ over: width === 860 ? cut.over : 0, cross: [] });
+      expect(cut, tab + ' at ' + width).toEqual({ over: 0, cross: [] });
       await expectNoPageOverflow(page);
     }
   }
@@ -4685,6 +4684,12 @@ test('lists say that they are loading or could not be read, never that they are 
   await expect(hint.locator('.empty-title')).toHaveText(zh ? '正在加载…' : 'Loading…');
   await expect(hint.getByRole('button')).toHaveCount(0);
   await expect(page.locator('.kpi:not(.kpi-hero) .kpi-value').filter({ hasText: /0/ })).toHaveCount(0);
+  for (const [tab, id] of Object.entries({ 'managed-networks': 'noManagedNetworks', 'ipv6-assignments': 'noIPv6Assignments', devices: 'noDevices', rules: 'noRules' })) {
+    await navigatePage(page, tab);
+    await expect(page.locator('#' + id + ' .empty-title'), tab).toBeVisible();
+    await expect(page.locator('#' + id + ' .empty-title'), tab).toHaveText(zh ? '正在加载…' : 'Loading…');
+    await expect(page.locator('#tab-' + tab + ' table').first(), tab).toBeHidden();
+  }
 
   answer = 'fail';
   held.splice(0).forEach((resolve) => resolve());
@@ -4743,4 +4748,618 @@ test('rows with IPv6 addresses, long remarks and long tags stay inside the list'
     }
     if (tab === 'rules') await page.screenshot({ path: testInfo.outputPath('ipv6-rows.png') });
   }
+});
+
+// ---- dialogs by keyboard ----
+
+const keyboardRule = { id: 1, remark: 'web-production', in_interface: 'eth0', in_ip: '203.0.113.10', in_port: 443, out_interface: 'br0', out_ip: '10.0.0.12', out_port: 8443, protocol: 'tcp', enabled: true, status: 'running' };
+
+test('a confirmation follows the focused button, and a held key does not answer it', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const deletes = [];
+  await page.route(/\/api\/rules(\?|$)/, (route) => {
+    if (route.request().method() === 'DELETE') { deletes.push(route.request().url()); return route.fulfill({ json: {} }); }
+    return route.fulfill({ json: deletes.length ? [] : [keyboardRule] });
+  });
+  await page.evaluate(() => window.VeerApp.loadRules());
+  await holdPolling(page);
+  const confirm = page.locator('#confirmModal');
+  const trigger = page.locator('#rulesBody .action-dropdown-trigger');
+  const menu = page.locator('#rulesBody .action-dropdown-menu');
+  const openMenu = async () => {
+    await trigger.focus();
+    await page.keyboard.press('Enter');
+    await expect(menu).toBeVisible();
+    await menu.locator('.btn-delete').focus();
+  };
+
+  // Enter held down on the menu item opens the dialog and nothing more.
+  await openMenu();
+  await page.keyboard.down('Enter');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(confirm).toBeVisible();
+  expect(deletes).toEqual([]);
+
+  // On Cancel, Enter cancels; the focus is back where the menu was opened.
+  await expect(page.locator('#confirmSubmitBtn')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#confirmCancelBtn')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(deletes).toEqual([]);
+
+  await openMenu();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(deletes).toEqual([]);
+
+  // Enter as the dialog opened confirms.
+  await openMenu();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeHidden();
+  await expect.poll(() => deletes.length).toBe(1);
+  await expect(page.locator('#noRules')).toBeVisible();
+});
+
+test('Escape closes a menu and gives the focus back only when the menu had it', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.route(/\/api\/rules(\?|$)/, (route) => route.fulfill({ json: [keyboardRule] }));
+  await page.evaluate(() => window.VeerApp.loadRules());
+  await holdPolling(page);
+  const trigger = page.locator('#rulesBody .action-dropdown-trigger');
+  const menu = page.locator('#rulesBody .action-dropdown-menu');
+  await trigger.click();
+  await menu.locator('.btn-delete').focus();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  await expect(menu).toBeVisible();
+  await page.locator('#rulesSearchInput').focus();
+  await page.evaluate(() => window.VeerApp.closeDropdowns());
+  await expect(menu).toBeHidden();
+  await expect(page.locator('#rulesSearchInput')).toBeFocused();
+});
+
+test('Escape in a confirmation closes only the confirmation', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.route(/\/api\/rules(\?|$)/, (route) => route.fulfill({ json: [keyboardRule] }));
+  const catalog = JSON.parse(JSON.stringify(pluginCatalog));
+  catalog.runtime.remote_install_enabled = true;
+  catalog.runtime.exec_enabled = false;
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: catalog }));
+  await page.evaluate(async () => { await window.VeerApp.loadRules(); await window.VeerApp.loadPlugins(); });
+  await holdPolling(page);
+  const confirm = page.locator('#confirmModal');
+
+  // Unsaved edits in the drawer.
+  await page.locator('#rulesBody .quick-edit').click();
+  const drawer = page.locator('#resourceDrawer');
+  await expect(drawer).toBeVisible();
+  await page.locator('#ruleRemark').fill('web-updated');
+  for (let round = 0; round < 2; round += 1) {
+    await page.keyboard.press('Escape');
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(confirm).toBeHidden();
+    await expect(drawer).toBeVisible();
+    await expect(page.locator('#ruleRemark')).toHaveValue('web-updated');
+  }
+  // "Keep editing" by keyboard keeps them too; Enter as the question opened discards.
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeHidden();
+  await expect(page.locator('#ruleRemark')).toHaveValue('web-updated');
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeHidden();
+  await expect(drawer).toBeHidden();
+
+  // A question over the plugin manager.
+  await navigatePage(page, 'plugins');
+  await page.locator('#managePluginsAdvancedBtn').click();
+  const manager = page.locator('#pluginManagerModal');
+  await expect(manager).toBeVisible();
+  await page.evaluate(() => { window.VeerApp.confirmAction({ title: 'Rotate', message: 'Rotate the key?' }).then((answer) => { window.confirmAnswer = answer; }); });
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  await expect(manager).toBeVisible();
+  expect(await page.evaluate(() => window.confirmAnswer)).toBe(false);
+  await page.keyboard.press('Escape');
+  await expect(manager).toBeHidden();
+});
+
+test('the rate limit dialog keeps the focus and returns it to the row', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const device = { mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10'], interface: 'br-lan', port: 'lan0', online: true, sources: ['table'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false };
+  let sample = 0;
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000 + 5000 * sample++, devices: [device] } }));
+  await navigatePage(page, 'devices');
+  await holdPolling(page);
+  const dialog = page.locator('#deviceLimitModal');
+  const trigger = page.locator('#devicesBody .action-dropdown-trigger');
+  const open = async (action) => {
+    await trigger.focus();
+    await page.keyboard.press('Enter');
+    await page.locator('#devicesBody [data-device-action="' + action + '"]').focus();
+    await page.keyboard.press('Enter');
+  };
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  const order = ['deviceLimitUpload', 'deviceLimitDownload', 'deviceLimitCancelBtn', 'deviceLimitSubmitBtn'];
+
+  await open('limit');
+  await expect(dialog).toBeVisible();
+  const seen = [];
+  for (let i = 0; i < 6; i += 1) {
+    seen.push(await focused());
+    await page.keyboard.press('Tab');
+  }
+  expect(seen).toEqual([...order, ...order.slice(0, 2)]);
+  await page.locator('#deviceLimitUpload').focus();
+  await page.keyboard.press('Shift+Tab');
+  expect(await focused()).toBe('deviceLimitSubmitBtn');
+  await page.keyboard.press('Shift+Tab');
+  expect(await focused()).toBe('deviceLimitCancelBtn');
+
+  // A click on the text of the dialog takes the focus off the fields, not out of the dialog.
+  await page.locator('#deviceLimitHint').click();
+  await page.keyboard.press('Tab');
+  expect(order).toContain(await focused());
+  await page.locator('#deviceLimitHint').click();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await open('block');
+  await expect(page.locator('#confirmModal')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#confirmModal')).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
+
+test('a rate limit save keeps to the dialog it came from, also when it fails', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const L = (cn, en) => (testInfo.project.name.startsWith('desktop') ? cn : en);
+  const base = { interface: 'br-lan', port: 'lan0', online: true, sources: ['table'], upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false };
+  const devices = [
+    { ...base, mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10'] },
+    { ...base, mac: '02:00:00:00:00:0b', hostname: 'printer', addresses: ['192.168.1.20'] }
+  ];
+  let sample = 0;
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000 + 5000 * sample++, devices } }));
+  // Every save waits for the test to answer it.
+  const saves = [];
+  await page.route(/\/api\/devices\/[^/]+\/policy$/, (route) => { saves.push(route); });
+  const answer = async (ok) => {
+    await expect.poll(() => saves.length).toBe(1);
+    await saves.pop().fulfill(ok ? { json: {} } : { status: 503, json: { error: 'store is busy' } });
+  };
+  await navigatePage(page, 'devices');
+  await holdPolling(page);
+  const dialog = page.locator('#deviceLimitModal');
+  const upload = page.locator('#deviceLimitUpload');
+  const submit = page.locator('#deviceLimitSubmitBtn');
+  const error = page.locator('#deviceLimitError');
+  const open = async (name) => {
+    const row = page.locator('#devicesBody tr', { hasText: name });
+    await row.locator('.action-dropdown-trigger').click();
+    await row.locator('[data-device-action="limit"]').click();
+    await expect(upload).toBeFocused();
+  };
+
+  // Enter held down on the menu item opens the dialog and nothing more.
+  const laptop = page.locator('#devicesBody tr', { hasText: 'laptop' });
+  await laptop.locator('.action-dropdown-trigger').click();
+  await laptop.locator('[data-device-action="limit"]').focus();
+  await page.keyboard.down('Enter');
+  await expect(dialog).toBeVisible();
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(dialog).toBeVisible();
+  await expect(submit).toBeEnabled();
+  expect(saves).toHaveLength(0);
+
+  // The dialog keeps the keyboard while the save runs and after it failed.
+  await submit.focus();
+  await page.keyboard.press('Enter');
+  await expect(submit).toBeDisabled();
+  await page.keyboard.press('Tab');
+  await expect(upload).toBeFocused();
+  await answer(false);
+  await expect(error).toContainText('store is busy');
+  await expect(submit).toBeEnabled();
+  await expect(upload).toBeFocused();
+  await submit.focus();
+  await page.keyboard.press('Enter');
+  await answer(false);
+  await expect(submit).toBeFocused();
+  await expect(error).toContainText('store is busy');
+  await expect(page.locator('.toast-error')).toHaveCount(0);
+
+  // Closed before the answer: a failure is told as a toast that names the device.
+  await page.keyboard.press('Enter');
+  await expect(submit).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await answer(false);
+  await expect(page.locator('.toast-error')).toHaveText(L('未能保存 laptop 的限速：store is busy', 'The limit of laptop was not saved: store is busy'));
+  await expect(dialog).toBeHidden();
+
+  // By then the dialog of another device is open: it keeps what was typed.
+  for (const ok of [false, true]) {
+    await open('laptop');
+    await page.keyboard.press('Enter');
+    await expect(submit).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await open('printer');
+    await upload.fill('5');
+    await answer(ok);
+    await expect(page.locator(ok ? '.toast-success' : '.toast-error').last()).toContainText('laptop');
+    await expect(laptop.locator('.action-dropdown-trigger')).toBeEnabled();
+    await expect(dialog).toBeVisible();
+    await expect(page.locator('#deviceLimitTarget')).toHaveText('printer');
+    await expect(upload).toHaveValue('5');
+    await expect(error).toBeHidden();
+    await expect(submit).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+  }
+  allowMissingFixtures(page, /status of 503/);
+});
+
+// ---- the automatic refresh ----
+
+// A LAN plugin whose DHCPv4 takes reservations: the devices page asks it.
+const lanCorePlugin = { id: 'lan_core', name: 'LAN Core', version: '1.7.0', kind: 'control', status: 'active', enabled: true, resources: [], actions: [], services: [{ id: 'lan.adapter', version: '1.1.0', actions: ['set_reservation'], resources: ['dhcpv4_plans'] }] };
+const lanCorePlans = '/api/plugins/lan_core/resources/dhcpv4_plans';
+
+// What a refresh meets that has no fixture: the browser logs the status.
+function allowMissingFixtures(page, pattern) {
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !pattern.test(entry)));
+}
+
+test('every request of an automatic refresh is marked as one, on every page', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: pluginCatalog.plugins.concat(lanCorePlugin) } }));
+  await page.route('**' + lanCorePlans + '?*', (route) => route.fulfill({ json: { records: [] } }));
+  await page.route('**/api/kernel/**', (route) => route.fulfill({ json: {} }));
+  const requests = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/')) requests.push({ path, background: request.headers()['x-veer-background'] === '1' });
+  });
+  await page.evaluate(() => {
+    window.__busy = 0;
+    new MutationObserver(() => { window.__busy += 1; }).observe(document.getElementById('refreshNowBtn'), { attributes: true, attributeFilter: ['disabled'] });
+  });
+  const wanted = {
+    rules: '/api/rules', sites: '/api/sites', ranges: '/api/ranges', 'managed-networks': '/api/managed-network-reservation-candidates', 'egress-nats': '/api/egress-nats',
+    'ipv6-assignments': '/api/ipv6-assignments', devices: lanCorePlans, plugins: '/api/plugins', 'plugin-firewall': '/api/plugins', diagnostics: '/api/rules/stats', settings: '/api/settings/system'
+  };
+  const pages = await page.evaluate(() => Array.from(document.querySelectorAll('.tab')).map((tab) => tab.dataset.tab));
+  expect(Object.keys(wanted).sort()).toEqual(pages.sort());
+
+  for (const [tab, path] of Object.entries(wanted)) {
+    if (tab !== 'rules') await navigatePage(page, tab);
+    await holdPolling(page);
+    await expect.poll(() => page.evaluate(() => window.VeerApp.state.activeRequests)).toBe(0);
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    requests.length = 0;
+    const busy = await page.evaluate(async () => {
+      const app = window.VeerApp;
+      // Nobody touched the page since its last request, the networks of the
+      // devices page are due, and a load that failed elsewhere is retried.
+      app.state.activityReportedAt = Date.now() + 1000;
+      app.state.devices.reservationNetworksAt = 0;
+      app.recordRequestFailure('GET', '/api/host-network', new Error('fixture failure'));
+      app.state.requestFailures['GET /api/host-network'].at -= 5000;
+      window.__busy = 0;
+      const refresh = app.runAutoRefresh();
+      if (!refresh) return 'paused';
+      await refresh;
+      return window.__busy;
+    });
+    expect(busy, tab + ': the refresh button stays as it is').toBe(0);
+    expect(requests.map((request) => request.path), tab).toEqual(expect.arrayContaining([path, '/api/host-network']));
+    expect(requests.filter((request) => !request.background).map((request) => request.path), tab + ': sent as activity').toEqual([]);
+  }
+
+  // A refresh that a person asks for is activity.
+  requests.length = 0;
+  await navigatePage(page, 'managed-networks');
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.activeRequests)).toBe(0);
+  requests.length = 0;
+  await page.evaluate(() => window.VeerApp.loadManagedNetworks());
+  expect(requests.map((request) => request.path)).toContain('/api/managed-network-reservation-candidates');
+  expect(requests.filter((request) => request.background)).toEqual([]);
+  allowMissingFixtures(page, /status of 404/);
+});
+
+test('a refresh sent before a save does not bring the old values back', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await holdPolling(page);
+  // Both lists answer with what they had when they were asked; the gate keeps that answer back.
+  let gate = null;
+  let rule = { ...keyboardRule };
+  let days = 30;
+  const asked = [];
+  const answer = async (route, name, json) => {
+    asked.push(name);
+    if (gate) await gate.opens;
+    await route.fulfill({ json });
+  };
+  await page.route(/\/api\/rules(\?|$)/, (route) => answer(route, 'rules', [rule]));
+  await page.route(/\/api\/rules\/toggle/, (route) => {
+    rule = { ...rule, enabled: !rule.enabled };
+    return route.fulfill({ json: rule });
+  });
+  await page.route(/\/api\/devices(\?|$)/, (route) => answer(route, 'devices', { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, devices: [], cleanup: { auto_cleanup_days: days, removable: 0 } }));
+  await page.route('**/api/devices/settings', (route) => {
+    days = route.request().postDataJSON().auto_cleanup_days;
+    return route.fulfill({ json: { auto_cleanup_days: days } });
+  });
+  const startRefresh = async (name) => {
+    asked.length = 0;
+    gate = {};
+    gate.opens = new Promise((resolve) => { gate.open = resolve; });
+    await page.evaluate(() => { window.VeerApp.runAutoRefresh(); });
+    await expect.poll(() => asked).toEqual([name]);
+    const { open } = gate;
+    gate = null;
+    return open;
+  };
+  const refreshEnds = () => expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+
+  // On the way during the save, and held back by the search field until after it.
+  await page.evaluate(() => window.VeerApp.loadRules());
+  const shown = () => page.evaluate(() => window.VeerApp.state.rules.data.map((item) => item.enabled));
+  for (const held of [false, true]) {
+    const before = rule.enabled;
+    const open = await startRefresh('rules');
+    if (held) {
+      await page.locator('#rulesSearchInput').focus();
+      const answered = page.waitForResponse(/\/api\/rules(\?|$)/);
+      open();
+      await answered;
+    }
+    await page.evaluate(() => window.VeerApp.toggleItem('rule', 1));
+    await expect.poll(shown).toEqual([!before]);
+    if (held) await page.locator('#rulesSearchInput').blur();
+    else open();
+    await refreshEnds();
+    expect(await shown()).toEqual([!before]);
+    expect(asked).toEqual(['rules', 'rules', 'rules']);
+  }
+
+  // The setting of the devices page starts no request for the list.
+  await navigatePage(page, 'devices');
+  const setting = page.locator('#devicesAutoCleanup');
+  await expect(setting).toHaveValue('30');
+  await holdPolling(page);
+  // The second time the browser's tab is hidden before the field is left.
+  for (const [value, hidden] of [['7', false], ['14', true]]) {
+    const open = await startRefresh('devices');
+    await setting.focus();
+    const answered = page.waitForResponse(/\/api\/devices(\?|$)/);
+    open();
+    await answered;
+    await setting.selectOption(value);
+    await expect(page.locator('.toast-success').last()).toContainText(value);
+    if (hidden) await page.evaluate(() => window.VeerApp.stopPolling());
+    else await setting.blur();
+    await refreshEnds();
+    await expect(setting).toHaveValue(value);
+    expect(asked).toEqual(['devices', 'devices']);
+  }
+
+  // The refresh on coming back is not stopped by the timer that starts with it.
+  asked.length = 0;
+  await setting.blur();
+  const running = await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    const { state } = window.VeerApp;
+    clearInterval(state.pollerId);
+    return !!state.pollRefreshCycle && !state.pollRefreshCycle.cancelled;
+  });
+  expect(running).toBe(true);
+});
+
+test('a failed load is retried on any page until it works', async ({ page }, testInfo) => {
+  const zh = !testInfo.project.name.startsWith('mobile');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await installDashboardFixtures(page, zh ? 'zh-CN' : 'en-US');
+  let failing = true;
+  await page.route(/\/api\/devices(\?|$)/, (route) => failing
+    ? route.fulfill({ status: 503, json: { error: 'restarting' } })
+    : route.fulfill({ json: { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, devices: [{ mac: '02:00:00:00:00:0a' }, { mac: '02:00:00:00:00:0b' }] } }));
+  await page.route('**/api/kernel/**', (route) => route.fulfill({ json: {} }));
+  await page.goto('/');
+  const label = page.locator('#lastSyncLabel');
+  await expect(label).toHaveClass(/is-error/);
+  await holdPolling(page);
+  // It keeps failing: the notice stays.
+  const refresh = () => page.evaluate(async () => {
+    const app = window.VeerApp;
+    Object.values(app.state.requestFailures).forEach((failure) => { failure.at -= 5000; });
+    await app.runAutoRefresh();
+  });
+  await refresh();
+  await expect(label).toHaveClass(/is-error/);
+  failing = false;
+  await refresh();
+  await expect(label).not.toHaveClass(/is-error/);
+  await expect(page.locator('#tab-devices-button .nav-count')).toHaveText('2');
+  allowMissingFixtures(page, /status of 503|restarting/);
+
+  // Each loader asks the path it stands for again, whatever page is open:
+  // otherwise that failure could never go away.
+  const requests = [];
+  page.on('request', (request) => requests.push(new URL(request.url()).pathname));
+  const loaders = await page.evaluate(() => Object.entries(window.VeerApp.requestFailureLoaders));
+  for (const [path, loader] of loaders) {
+    requests.length = 0;
+    await page.evaluate((name) => window.VeerApp[name](), loader);
+    expect(requests, path).toContain(path);
+  }
+  allowMissingFixtures(page, /status of 404|missing E2E fixture/);
+});
+
+test('a failed plugin request goes away once the plugin is off, and stays while it runs', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  let listed = true;
+  let answer = { status: 200, json: { records: [{ key: 'home', enabled: true, data: { bridge: 'br-home', enabled: true } }] } };
+  const asked = [];
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: pluginCatalog.plugins.concat(listed ? lanCorePlugin : { ...lanCorePlugin, status: 'disabled', enabled: false }) } }));
+  await page.route('**' + lanCorePlans + '?*', (route) => { asked.push(route.request().url()); return route.fulfill(answer); });
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await navigatePage(page, 'devices');
+  await holdPolling(page);
+  await expect.poll(() => asked.length).toBe(1);
+  const label = page.locator('#lastSyncLabel');
+  const refresh = () => page.evaluate(async () => {
+    window.VeerApp.state.devices.reservationNetworksAt = 0;
+    await window.VeerApp.runAutoRefresh();
+  });
+  await expect(label).not.toHaveClass(/is-error/);
+
+  // It is listed as running and does not answer.
+  answer = { status: 503, json: { error: 'plugin data store is unavailable' } };
+  await refresh();
+  await expect(label).toHaveClass(/is-error/);
+  await refresh();
+  await expect(label).toHaveClass(/is-error/);
+
+  // Turned off elsewhere: it is not asked again, and its failure is gone.
+  listed = false;
+  answer = { status: 404, json: { error: 'plugin not found' } };
+  asked.length = 0;
+  await refresh();
+  expect(asked).toEqual([]);
+  await expect(label).not.toHaveClass(/is-error/);
+
+  // The same for a request of its own page, with the next plugin list.
+  await page.evaluate((path) => window.VeerApp.apiCall('GET', path + '?limit=1').catch(() => {}), lanCorePlans);
+  await expect(label).toHaveClass(/is-error/);
+  await page.evaluate(() => window.VeerApp.loadPlugins());
+  await expect(label).not.toHaveClass(/is-error/);
+  allowMissingFixtures(page, /status of (404|503)|plugin data store is unavailable/);
+});
+
+// ---- lists before their first answer and in another language ----
+
+test('every list follows a language switch at once', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const network = { id: 3, name: 'office', bridge: 'br-lan', bridge_mode: 'create', uplink_interface: 'eth0', enabled: true, ipv4_enabled: true, ipv4_cidr: '192.168.1.1/24', ipv4_runtime_status: 'running', ipv6_enabled: true, ipv6_parent_interface: 'eth0', ipv6_parent_prefix: '2001:db8::/48', ipv6_assignment_mode: 'prefix_64', ipv6_runtime_status: 'running', auto_egress_nat: true, child_interfaces: ['lan0'], child_interface_count: 1, remark: '' };
+  const lists = {
+    '**/api/managed-networks': [network, { ...network, id: 4, name: 'guest', bridge: 'br-guest', enabled: false }],
+    '**/api/managed-network-reservations': [{ id: 1, managed_network_id: 3, managed_network_name: 'office', mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.1.10', remark: '' }],
+    '**/api/ipv6-assignments': [{ id: 1, parent_interface: 'eth0', target_interface: 'lan0', parent_prefix: '2001:db8::/48', assigned_prefix: '2001:db8:0:1::/64', enabled: true, runtime_status: 'running', remark: '' }, { id: 2, parent_interface: 'eth0', target_interface: 'lan1', parent_prefix: '2001:db8::/48', assigned_prefix: '2001:db8:0:2::1/128', enabled: false, remark: '' }],
+    '**/api/devices**': { enabled: true, capacity: 4095, sampled_at_ms: 1765000000000, devices: [{ mac: '02:00:00:00:00:0a', hostname: 'laptop', addresses: ['192.168.1.10'], interface: 'br-lan', online: true, sources: ['table'], upload_bytes: 0, download_bytes: 0, connections: 2 }, { mac: '02:00:00:00:00:0b', hostname: 'tv', addresses: [], interface: 'br-lan', online: false, sources: ['table'], upload_bytes: 0, download_bytes: 0, blocked: true }] }
+  };
+  for (const [path, json] of Object.entries(lists)) await page.route(path, (route) => route.fulfill({ json }));
+  const tabs = { 'managed-networks': '#managedNetworksBody tr', 'ipv6-assignments': '#ipv6AssignmentsBody tr', devices: '#devicesBody tr' };
+  for (const [tab, rows] of Object.entries(tabs)) {
+    await navigatePage(page, tab);
+    await expect(page.locator(rows)).toHaveCount(2);
+  }
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.activeRequests)).toBe(0);
+  await holdPolling(page);
+  const other = testInfo.project.name.startsWith('mobile') ? 'zh-CN' : 'en-US';
+  const own = other === 'zh-CN' ? 'en-US' : 'zh-CN';
+
+  // On the page itself, without another answer.
+  for (const tab of Object.keys(tabs)) {
+    await navigatePage(page, tab);
+    await expect.poll(() => page.evaluate(() => window.VeerApp.state.activeRequests)).toBe(0);
+    for (const locale of [other, own]) {
+      await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+      expect(await staleLocaleStrings(page), tab + ' in ' + locale).toEqual([]);
+    }
+  }
+
+  // Switched elsewhere: the page opens in the new language while its answers are still on the way.
+  await navigatePage(page, 'rules');
+  for (const path of Object.keys(lists)) await page.route(path, () => {});
+  await page.evaluate((locale) => window.VeerApp.setLocale(locale), other);
+  for (const [tab, rows] of Object.entries(tabs)) {
+    await navigatePage(page, tab);
+    await expect(page.locator(rows)).toHaveCount(2);
+    expect(await staleLocaleStrings(page), tab + ' opened in ' + other).toEqual([]);
+  }
+});
+
+test('the traffic statistics say that they are loading or could not be read, and keep what was read', async ({ page }, testInfo) => {
+  const zh = !testInfo.project.name.startsWith('mobile');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await installDashboardFixtures(page, zh ? 'zh-CN' : 'en-US');
+  await page.route('**/api/kernel/**', (route) => route.fulfill({ json: { available: true, engines: [] } }));
+  const items = {
+    rules: [{ rule_id: 1, remark: 'web', total_conns: 7, speed_in: 1000, speed_out: 0, bytes_in: 4096, bytes_out: 0 }],
+    sites: [{ site_id: 1, domain: 'example.com', total_conns: 7, speed_in: 1000, speed_out: 0, bytes_in: 4096, bytes_out: 0 }],
+    ranges: [{ range_id: 1, remark: 'games', total_conns: 7, speed_in: 1000, speed_out: 0, bytes_in: 4096, bytes_out: 0 }],
+    'egress-nats': [{ egress_nat_id: 1, parent_interface: 'br0', out_interface: 'eth0', total_conns: 7, speed_in: 1000, speed_out: 0, bytes_in: 4096, bytes_out: 0 }]
+  };
+  const cards = { rules: ['noRuleStats', 'ruleStatsBody'], sites: ['noSiteStats', 'siteStatsBody'], ranges: ['noRangeStats', 'rangeStatsBody'], 'egress-nats': ['noEgressNATStats', 'egressNATStatsBody'] };
+  let answer = 'hold';
+  const held = [];
+  for (const name of Object.keys(items)) {
+    await page.route('**/api/' + name + '/stats**', async (route) => {
+      if (answer === 'hold') await new Promise((resolve) => held.push(resolve));
+      if (answer === 'fail') return route.fulfill({ status: 500, json: { error: 'statistics are down' } });
+      const list = answer === 'rows' ? items[name] : [];
+      return route.fulfill({ json: name === 'sites' ? list : { items: list, page: 1, page_size: 20, total: list.length } });
+    });
+  }
+  await page.goto('/#diagnostics');
+  const empty = await page.evaluate(() => Object.fromEntries([['rules', 'rules'], ['sites', 'sites'], ['ranges', 'ranges'], ['egress-nats', 'egressNATs']].map(([name, key]) => [name, window.VeerApp.t('stats.' + key + '.empty')])));
+  const title = (name) => page.locator('#' + cards[name][0] + ' .empty-title');
+  for (const name of Object.keys(cards)) {
+    await expect(title(name), name).toBeVisible();
+    await expect(title(name), name).toHaveText(zh ? '正在加载…' : 'Loading…');
+  }
+  await holdPolling(page);
+
+  answer = 'fail';
+  held.splice(0).forEach((resolve) => resolve());
+  for (const name of Object.keys(cards)) {
+    await expect(title(name), name).toHaveText(zh ? /没有读取成功/ : /could not be read/);
+    await expect(page.locator('#' + cards[name][0]).getByRole('button', { name: zh ? '重试' : 'Retry' }), name).toBeVisible();
+  }
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('stats-failed.png'), fullPage: true });
+
+  // Nothing to show is said once the list was read; each card asks for itself.
+  answer = 'empty';
+  for (const name of Object.keys(cards)) {
+    await page.locator('#' + cards[name][0]).getByRole('button', { name: zh ? '重试' : 'Retry' }).click();
+    await expect(title(name), name).toHaveText(empty[name]);
+    await expect(page.locator('#' + cards[name][0] + ' .empty-retry'), name).toBeHidden();
+  }
+  await page.screenshot({ path: testInfo.outputPath('stats-empty.png'), fullPage: true });
+
+  // A failure later leaves the figures.
+  answer = 'rows';
+  await page.evaluate(() => window.VeerApp.loadAllStats());
+  answer = 'fail';
+  await page.evaluate(() => window.VeerApp.loadAllStats());
+  for (const [hint, body] of Object.values(cards)) {
+    await expect(page.locator('#' + body + ' tr')).toHaveCount(1);
+    await expect(page.locator('#' + hint)).toBeHidden();
+  }
+  allowMissingFixtures(page, /status of 500|statistics are down/);
 });
