@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-firewall"
-version = "1.2.7"
+version = "1.2.8"
 dependencies = [
  "serde_json",
  "veer-plugin",

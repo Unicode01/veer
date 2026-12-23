@@ -88,9 +88,10 @@
       applyUnsaved: '页面上还有未保存的编辑，应用只包含已保存的草稿。', andMore: '等另外 {{count}} 项', pendingDisabled: '上一次应用还在等待确认。', missing: '不存在',
       apply: '应用', confirm: '确认保留', rollback: '立即回滚', refresh: '刷新',
       pendingTitle: '已应用，等待确认', pendingBody: '剩余 {{seconds}} 秒；不确认会回滚到上一次确认的规则。',
+      undoTitle: '正在回到上一次确认的规则', undoBody: '上一次应用没有完成，或者回滚没有成功。每 10 秒重试一次，也可以现在手动回滚。',
       draftChanged: '草稿与已应用的规则不同', draftSame: '草稿已应用',
       rolledBack: '上一次应用在 {{time}} 回滚（{{reason}}）。',
-      reason_deadline: '确认超时', reason_manual: '手动', reason_restart: 'Veer 重启时未确认', reason_attach_failed: '挂载失败',
+      reason_deadline: '确认超时', reason_manual: '手动', reason_restart: 'Veer 重启时未确认', reason_attach_failed: '挂载失败', reason_interrupted: '应用没有完成',
       settings: '设置', interfaces: '挂载接口', interfacesHint: '支持原生 XDP 的物理网卡在驱动收包、分配 skb 之前就丢包；网桥、VLAN 以及 r8169、e1000e 这类没有原生 XDP 的接口改在 TC 入口过滤，排在 Veer 核心之前，不复制数据包。首次启用和全部停用时，部分网卡会短暂断流。',
       trusted: '信任来源', trustedHint: '每行一个，始终放行，也不受黑名单和基线检查影响。', timeout: '确认超时（秒）', timeoutHint: '应用后在这段时间内没有确认，就回滚到上一次确认的规则（30–600 秒）。', saveSettings: '保存设置',
       policies: '策略', newPolicy: '新建策略', edit: '编辑', remove: '删除', save: '保存', cancel: '取消',
@@ -152,9 +153,10 @@
       applyUnsaved: 'Some edits on this page are not saved; the apply takes only the saved draft.', andMore: 'and {{count}} more', pendingDisabled: 'The last apply is still waiting for confirmation.', missing: 'not present',
       apply: 'Apply', confirm: 'Keep', rollback: 'Roll back now', refresh: 'Refresh',
       pendingTitle: 'Applied, waiting for confirmation', pendingBody: '{{seconds}} s left; without confirmation the last confirmed rules come back.',
+      undoTitle: 'Going back to the last confirmed rules', undoBody: 'The last apply did not complete, or its rollback failed. It is tried again every 10 seconds; you can also roll back now.',
       draftChanged: 'The draft differs from the applied rules', draftSame: 'Draft applied',
       rolledBack: 'The last apply was rolled back at {{time}} ({{reason}}).',
-      reason_deadline: 'not confirmed in time', reason_manual: 'manual', reason_restart: 'unconfirmed when Veer restarted', reason_attach_failed: 'attaching failed',
+      reason_deadline: 'not confirmed in time', reason_manual: 'manual', reason_restart: 'unconfirmed when Veer restarted', reason_attach_failed: 'attaching failed', reason_interrupted: 'the apply did not complete',
       settings: 'Settings', interfaces: 'Interfaces', interfacesHint: 'Physical NICs with native XDP drop packets in the driver, before any skb exists. Bridges, VLANs and NICs without native XDP (r8169, e1000e and the like) filter at TC ingress instead, ahead of the Veer core and without copying packets. Some NICs drop the link briefly when the first hook attaches or the last one leaves.',
       trusted: 'Trusted sources', trustedHint: 'One per line; they always pass and skip blocklists and baseline checks.', timeout: 'Confirmation timeout (s)', timeoutHint: 'Without confirmation within this time after an apply, the last confirmed rules come back (30–600 s).', saveSettings: 'Save settings',
       policies: 'Policies', newPolicy: 'New policy', edit: 'Edit', remove: 'Delete', save: 'Save', cancel: 'Cancel',
@@ -518,7 +520,14 @@
         F.badge(st.draft_changed ? t('draftChanged') : t('draftSame'))
       ]);
       children.push(badges);
-      if (st.pending) {
+      if (st.pending && st.pending.installing) {
+        // Neither rule set is known to be in place: nothing to keep.
+        children.push(notice([
+          F.h('strong', {text: t('undoTitle')}),
+          F.h('p', {text: t('undoBody')}),
+          F.h('div', {className: 'fw-row'}, [writeButton(t('rollback'), rollbackNow, true)])
+        ], 'danger', 'fw-banner fw-pending', false));
+      } else if (st.pending) {
         // A decision with a deadline: no close button, the change rolls back unless it is kept.
         children.push(notice([
           F.h('strong', {text: t('pendingTitle')}),

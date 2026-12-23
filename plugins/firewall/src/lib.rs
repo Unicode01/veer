@@ -40,12 +40,18 @@ const CONFIRM_TIMER: &str = "confirm_deadline";
 const SYNC_TIMER: &str = "sync_retry";
 const PRUNE_TIMER: &str = "set_prune";
 const STATE_KEY: &str = "state";
+/// In `pending` while an apply or a rollback is not complete: it is stored
+/// before either changes anything. Whoever finds it later (Veer went down in
+/// between, or a step failed) goes back to the confirmed rule set.
+const INSTALLING: &str = "installing";
 const GEN_ARRAYS_KEY: &str = "gen_arrays";
 const IFACES_KEY: &str = "ifaces";
 const DYN_KEY: &str = "dyn_sets";
 const DEFAULT_CONFIRM_SECONDS: f64 = 120.0;
 const SYNC_RETRY_MS: u64 = 3000;
 const SYNC_RETRY_LIMIT: i64 = 20;
+/// The wait before a rollback that failed is tried again.
+const UNDO_RETRY_MS: u64 = 10000;
 /// The shortest gap between prunes.
 const PRUNE_MS: f64 = 60000.0;
 /// The longest timer the host takes.
@@ -74,6 +80,22 @@ fn array_zero(map: &str) -> String {
         "fw_pext" => compile::pext_value_zero(),
         _ => compile::gcfg_value_zero(),
     }
+}
+
+/// Why a pending apply is taken back: what an undo that failed was for, or
+/// `otherwise`.
+fn undo_reason(pending: &Value, otherwise: &str) -> String {
+    match g(pending, "reason").as_str() {
+        Some(reason) if !reason.is_empty() => reason.to_string(),
+        _ if js::is_true(g(pending, INSTALLING)) => "interrupted".to_string(),
+        _ => otherwise.to_string(),
+    }
+}
+
+/// The confirmation time of an applied snapshot in milliseconds.
+fn confirm_ms_of(applied: &Value) -> f64 {
+    let settings = normalize_settings(js::or(g(applied, "settings"), &json!({})));
+    settings.map(|settings| settings.confirm_seconds as f64).unwrap_or(DEFAULT_CONFIRM_SECONDS) * 1000.0
 }
 
 fn array_size(map: &str) -> u32 {
@@ -121,7 +143,7 @@ impl Plugin for Firewall {
             }
             "onTimer" => {
                 match js::text(g(g(ctx, "timer"), "name")).as_str() {
-                    CONFIRM_TIMER => fw.rollback("deadline")?,
+                    CONFIRM_TIMER => fw.deadline()?,
                     SYNC_TIMER => fw.sync()?,
                     PRUNE_TIMER => {
                         self.prune_due.set(None);
@@ -648,6 +670,13 @@ impl<'a> Fw<'a> {
             tracked = json!({});
         }
         let previous = tracked.get(generation.to_string()).cloned().unwrap_or(Value::Null);
+        // Until all is written this record is not true any more. A write cut
+        // off here must not hide its entries from the next one, which would
+        // then make packets read them.
+        if !previous.is_null() {
+            tracked.as_object_mut().unwrap().remove(&generation.to_string());
+            self.host.kv_set(GEN_ARRAYS_KEY, &tracked)?;
+        }
         let mut written = Map::new();
         for map in compile::ARRAY_MAPS {
             let desired = &compiled.arrays[map];
@@ -752,6 +781,15 @@ impl<'a> Fw<'a> {
             return Ok((0, 0));
         }
         Ok((compile::hex_u32le(&hex, 0), compile::hex_u32le(&hex, 8)))
+    }
+
+    /// The generation packets do not read. fw_cfg says so: an apply may have
+    /// been cut off between its flip and the state that records it.
+    fn free_generation(&self, st: &Value) -> i64 {
+        match self.read_config() {
+            Ok((generation, flags)) if flags & CFG_LOADED != 0 => 1 - generation.min(1) as i64,
+            _ => 1 - js::number(g(st, "generation")) as i64,
+        }
     }
 
     /// fw_sets holds both what apply writes (static elements, the bogon
@@ -867,7 +905,14 @@ impl<'a> Fw<'a> {
         st["sync_attempts"] = json!(attempts);
         st["last_error"] = json!(error.to_string());
         if attempts <= SYNC_RETRY_LIMIT {
-            self.host.timer_set_timeout(SYNC_TIMER, SYNC_RETRY_MS, &json!({}))?;
+            return self.host.timer_set_timeout(SYNC_TIMER, SYNC_RETRY_MS, &json!({}));
+        }
+        // Without a loaded object there is nothing to wait for. While packets
+        // go by another rule set, as after a rollback that could not write
+        // the maps, there is.
+        let loaded = self.read_config().ok().filter(|(_, flags)| flags & CFG_LOADED != 0);
+        if loaded.is_some_and(|(generation, _)| generation as f64 != js::number(g(st, "generation"))) {
+            self.host.timer_set_timeout(SYNC_TIMER, UNDO_RETRY_MS, &json!({}))?;
         }
         Ok(())
     }
@@ -940,7 +985,7 @@ impl<'a> Fw<'a> {
         let host = self.host;
         let applied = confirmed.clone();
         self.install(&confirmed, |st| {
-            st["generation"] = json!(1 - js::number(g(st, "generation")) as i64);
+            st["generation"] = json!(self.free_generation(st));
             st["pending"] = Value::Null;
             st["rolled_back_at"] = js::num(now());
             st["rollback_reason"] = json!(reason);
@@ -986,14 +1031,26 @@ impl<'a> Fw<'a> {
         let settings = normalize_settings(js::or(g(&snapshot, "settings"), &json!({})))?;
         let host = self.host;
         let confirm_ms = settings.confirm_seconds as u64 * 1000;
+        // The way back comes first: `applied` is stored on its own and is what
+        // the next start installs, so without this mark a power cut before the
+        // state is saved would leave the unconfirmed rules in place for good.
+        let mut st = self.load_state()?;
+        st["pending"] = json!({"deadline_ms": js::num(now() + confirm_ms as f64), INSTALLING: true});
+        self.save_state(&st)?;
         let applied = snapshot.clone();
-        self.install(&snapshot, |st| {
-            st["generation"] = json!(1 - js::number(g(st, "generation")) as i64);
+        let installed = self.install(&snapshot, |st| {
+            st["generation"] = json!(self.free_generation(st));
             st["pending"] = json!({"deadline_ms": js::num(now() + confirm_ms as f64)});
             st["applied_at"] = js::num(now());
             host.call("resources.set", json!(["snapshots", "applied", applied, true, false]))?;
             host.timer_set_timeout(CONFIRM_TIMER, confirm_ms, &json!({}))
-        })?;
+        });
+        if let Err(err) = installed {
+            if let Err(undo) = self.undo("interrupted") {
+                bail!("应用没有完成：{err}；回到上一次确认的规则也失败，稍后会重试：{undo}");
+            }
+            bail!("应用没有完成，已回到上一次确认的规则：{err}");
+        }
         // The binding's dataplane reconcile has run by now. A hook the host
         // could not attach filters nothing, and the page would confirm it:
         // undo instead. With connection tracking the egress program must be
@@ -1015,7 +1072,7 @@ impl<'a> Fw<'a> {
             Vec::new()
         };
         if !error.is_empty() || !missing.is_empty() {
-            self.restore_confirmed("attach_failed")?;
+            self.undo("attach_failed")?;
             let reason = if !error.is_empty() { error } else { format!("连接跟踪的出向程序没挂上 {}", missing.join("、")) };
             bail!("防火墙没能挂载到接口，已回到上一次确认的规则：{reason}");
         }
@@ -1026,6 +1083,9 @@ impl<'a> Fw<'a> {
         let mut st = self.load_state()?;
         if !truthy(g(&st, "pending")) {
             return Ok(());
+        }
+        if js::is_true(g(g(&st, "pending"), INSTALLING)) {
+            bail!("上一次应用没有完成，不能确认：请回滚");
         }
         let applied = self.read_snapshot("applied")?.unwrap_or_else(|| snapshot_of(&[], &json!({}), &[]));
         let settings = normalize_settings(js::or(g(&applied, "settings"), &json!({})))?;
@@ -1052,38 +1112,120 @@ impl<'a> Fw<'a> {
         if !truthy(g(&self.load_state()?, "pending")) {
             return Ok(());
         }
-        self.restore_confirmed(reason)
+        self.undo(reason)
+    }
+
+    /// The confirmation deadline, or the next try of a rollback that failed.
+    fn deadline(&self) -> Result<()> {
+        let reason = match self.load_state() {
+            Ok(st) if !truthy(g(&st, "pending")) => return Ok(()),
+            Ok(st) => undo_reason(g(&st, "pending"), "deadline"),
+            // The timer is used up: undo() sets it again if it fails as well.
+            Err(_) => "deadline".to_string(),
+        };
+        self.undo(&reason)
+    }
+
+    /// Goes back to the confirmed rule set. When that fails, the apply is
+    /// still pending and the timer tries again: unconfirmed rules must not
+    /// stay because one write went wrong. The mark comes first, as in
+    /// apply(): from here on neither rule set is known to be in place, so
+    /// the change cannot be confirmed any more, and a rollback that is cut
+    /// off is finished by the next sync.
+    fn undo(&self, reason: &str) -> Result<()> {
+        // Without the mark going back is still better than not going back.
+        let _ = self.mark_undo(reason);
+        let undone = self.restore_confirmed(reason);
+        if undone.is_err() {
+            self.host.timer_set_timeout(CONFIRM_TIMER, UNDO_RETRY_MS, &json!({}))?;
+        }
+        undone
+    }
+
+    fn mark_undo(&self, reason: &str) -> Result<()> {
+        let mut st = self.load_state()?;
+        let deadline = js::number(g(g(&st, "pending"), "deadline_ms"));
+        let marked = json!({"deadline_ms": js::num(if deadline.is_finite() { deadline } else { now() }), INSTALLING: true, "reason": reason});
+        if same_json(g(&st, "pending"), &marked) {
+            return Ok(());
+        }
+        st["pending"] = marked;
+        self.save_state(&st)
+    }
+
+    /// An undo inside a reconcile pass. The host takes back what this plugin
+    /// stored in the pass when another plugin fails in it, while the maps
+    /// keep the confirmed rules: another sync looks once more outside of the
+    /// pass, and finds nothing to undo when this one was kept. The timer of
+    /// the deadline is not for that: by then it may be needed for the next
+    /// apply, whose time it would cut short.
+    fn undo_in_pass(&self, reason: &str) -> Result<()> {
+        let before = self.load_state()?;
+        self.undo(reason)?;
+        // The state that comes back must not name the generation packets now
+        // read, or the change would seem to be in place and to wait. That is
+        // so when this undo had been taken back once already; the mark of an
+        // apply that was cut off tells by itself.
+        let marked = js::is_true(g(g(&before, "pending"), INSTALLING));
+        if !marked && js::number(g(&self.load_state()?, "generation")) == js::number(g(&before, "generation")) {
+            if let Some(applied) = self.read_snapshot("applied")? {
+                self.install(&applied, |st| {
+                    st["generation"] = json!(self.free_generation(st));
+                    Ok(())
+                })?;
+            }
+        }
+        // Maps that could not be written yet are tried again sooner. The
+        // host lists timers as they were before this handler, so whether
+        // the undo has set this one is read from the state.
+        let dirty = self.load_state().is_ok_and(|st| truthy(g(&st, "dirty")));
+        self.host.timer_set_timeout(SYNC_TIMER, if dirty { SYNC_RETRY_MS } else { UNDO_RETRY_MS }, &json!({}))
     }
 
     /// Brings the maps in line with the state: after a Veer restart (empty
     /// maps), after a write that failed, or when a deadline passed while Veer
     /// was down.
     fn sync(&self) -> Result<()> {
-        let st = self.load_state()?;
+        let mut st = self.load_state()?;
+        // Before `applied` is read: the first apply ever may have stopped
+        // before it stored one.
+        if js::is_true(g(g(&st, "pending"), INSTALLING)) {
+            return self.undo_in_pass(&undo_reason(g(&st, "pending"), "interrupted"));
+        }
         let Some(applied) = self.read_snapshot("applied")? else {
             return Ok(());
         };
-        let pending = g(&st, "pending");
-        if truthy(pending) && now() >= js::number(g(pending, "deadline_ms")) {
-            return self.restore_confirmed("deadline");
+        let pending = truthy(g(&st, "pending"));
+        let left = js::number(g(g(&st, "pending"), "deadline_ms")) - now();
+        if pending && left <= 0.0 {
+            return self.undo_in_pass("deadline");
         }
-        if truthy(pending) {
-            // Timers do not outlive the Veer process; a new one arms the
-            // deadline again for the time that is left.
-            let left = (js::number(g(pending, "deadline_ms")) - now()).max(1000.0);
-            self.host.timer_set_timeout(CONFIRM_TIMER, left as u64, &json!({}))?;
+        // Timers do not outlive the Veer process; a new one arms the deadline
+        // again for the time that is left.
+        if pending && !self.host.timer_pending(CONFIRM_TIMER)? {
+            // Never longer than a whole one: without a clock that runs on,
+            // the time after a power cut can be years before the deadline.
+            let whole = confirm_ms_of(&applied);
+            if left > whole {
+                st["pending"]["deadline_ms"] = js::num(now() + whole);
+                self.save_state(&st)?;
+            }
+            self.host.timer_set_timeout(CONFIRM_TIMER, left.clamp(1000.0, whole) as u64, &json!({}))?;
         }
         let config = self.read_config().ok();
         let fresh = config.map(|(_, flags)| flags & CFG_LOADED == 0).unwrap_or(true);
         let dirty = truthy(g(&st, "dirty"));
-        if fresh && truthy(pending) && !dirty {
+        let stored = js::number(g(&st, "generation"));
+        if pending && !dirty && config.is_none_or(|(generation, _)| fresh || generation as f64 != stored) {
             // Maps written once and now empty: a new Veer process that could
             // not keep them. The unconfirmed rule set is not restored, the
-            // confirmed one is.
-            return self.restore_confirmed("restart");
+            // confirmed one is. Or maps that went back to the other rule set
+            // while the state did not: this very undo, in a pass the host
+            // took back.
+            return self.undo_in_pass("restart");
         }
         if let Some((generation, _)) = config {
-            if !fresh && !dirty && generation as f64 == js::number(g(&st, "generation")) {
+            if !fresh && !dirty && generation as f64 == stored {
                 // A binding written by 1.0 has no tc_egress, which the host
                 // takes as on, and one from before 1.2.6, or from a host
                 // without the feature, no idle_maps: add the fields.
@@ -1108,7 +1250,12 @@ impl<'a> Fw<'a> {
                 return Ok(());
             }
         }
-        self.install(&applied, |_| Ok(()))
+        self.install(&applied, |st| {
+            if !fresh {
+                st["generation"] = json!(self.free_generation(st));
+            }
+            Ok(())
+        })
     }
 
     fn status(&self) -> Result<Value> {
@@ -1197,8 +1344,13 @@ impl<'a> Fw<'a> {
             "generation": st["generation"],
             "loaded": loaded,
             "pending": if truthy(pending) {
-                let deadline = js::number(g(pending, "deadline_ms"));
-                json!({"deadline_ms": pending["deadline_ms"], "remaining_seconds": js::num(((deadline - now()) / 1000.0).round().max(0.0))})
+                // A clock set back while the timer runs makes no longer one.
+                let left = (js::number(g(pending, "deadline_ms")) - now()).min(applied.as_ref().map_or(f64::MAX, confirm_ms_of));
+                json!({
+                    "deadline_ms": pending["deadline_ms"],
+                    "remaining_seconds": js::num((left / 1000.0).round().max(0.0)),
+                    INSTALLING: js::is_true(g(pending, INSTALLING)),
+                })
             } else { Value::Null },
             "applied_at": js::or(g(&st, "applied_at"), &Value::Null),
             "confirmed_at": js::or(g(&st, "confirmed_at"), &Value::Null),

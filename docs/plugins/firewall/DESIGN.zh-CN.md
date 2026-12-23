@@ -263,7 +263,7 @@ TCP SYN 且无 ACK 且策略有限速：窗口计数 +1，超限写封禁 ... DR
 
 宿主不把调用者地址传给动作处理函数，插件无法判断"这次修改会不会挡住自己"。因此采用两层保护：
 
-1. **应用后限时确认**：`apply` 之后用 `timer.setTimeout` 计时（默认 120 秒）。界面在应用成功后自动调用 `confirm`；如果新规则挡住了管理员，浏览器就发不出 `confirm`，计时器到期后回滚到上一次已确认的规则集。等待确认时 Veer 重启（新进程的 map 是空的），恢复的是上一次已确认的规则集，不是未确认的那份；截止时间在 Veer 停机期间过去的，下次 reconcile 时回滚。
+1. **应用后限时确认**：`apply` 之后用 `timer.setTimeout` 计时（默认 120 秒）。界面在应用成功后自动调用 `confirm`；如果新规则挡住了管理员，浏览器就发不出 `confirm`，计时器到期后回滚到上一次已确认的规则集。等待确认时 Veer 重启（新进程的 map 是空的），恢复的是上一次已确认的规则集，不是未确认的那份；截止时间在 Veer 停机期间过去的，下次 reconcile 时回滚。应用会先存下“已开始”的标记，再写绑定、规则集和 map（1.2.8 起）：应用完成之前断电、插件进程被杀或某一步失败，恢复的都是已确认的规则集，不会留下只应用了一半的规则。插件进程被杀时，由宿主对插件做的 reconcile 来恢复：会在 handler 被中断后立即 reconcile 的宿主上（见 [PLUGIN.md](../../PLUGIN.zh-CN.md) 的 `control.worker`）几秒内就恢复，否则在下一次 reconcile 时恢复。回滚开始前也先存下同样的标记：从这时起不能再确认这次改动，界面只提供“立即回滚”。回滚失败时每 10 秒重试一次；map 写不进去时同样重试，只要数据包还在按未确认的规则判断就不停止。应用和回滚总是写入数据包没有在读的那一代，以 `fw_cfg` 为准，而不是以存下的状态为准。
 2. **应用前提示**：默认丢弃的 TCP 策略覆盖 22（SSH）、8006（Proxmox VE）或 8080（Veer 默认 `web_port`），且没有配置 `trusted_sources` 时，`check` 给出提示。插件读不到 Veer 实际的 `web_port`，改过端口的只有第 1 层保护。提示连同第 5.4 节的回包提示一起算出 token；`apply` 只在 `accept_warnings` 等于当前 token 时执行，所以直接调用 API 也绕不过去；`check` 之后草稿又变了，token 就对不上，要重新 `check`。界面把提示列在页面上方，应用时确认框写明提示条数。
 
 ### 5.4 校验规则
@@ -345,6 +345,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 | 某个接口挂载失败 | `status.attachments` 按接口显示挂载状态、模式（driver / generic / tc）和错误；宿主报挂载错误时，`apply` 回滚到上一次确认的规则并报错，页面不会确认一份没生效的规则 |
 | 规则事务失败 | 不提交 selector，旧代继续生效 |
 | 应用后未确认 | 计时器到期后回滚到上一次已确认的规则集 |
+| 应用过程中断电或某一步失败 | 回滚到上一次已确认的规则集：断电的在下次启动时回滚，失败的立即回滚并在错误里说明原因（见 5.3） |
 | 插件停用或卸载 | Dispatcher 卸载（可能引发驱动重建队列，见 6.3）；重新启用后约 3–5 秒内恢复过滤（同步重试），`TestFirewallSystemDisableDetaches` 覆盖 |
 | Veer 热重启 | Dispatcher 交接期间旧链生效，新链沿用同一份 map；宿主不能接管 map 时，新链接管到规则写完之间可能短暂不过滤（见 6.2） |
 | ring 满 / worker 慢 | 只丢日志，不影响过滤 |
@@ -353,7 +354,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 
 已实现的测试（Linux 测试都要求 root，并在 `scripts/verify-plugin-release.sh` 里出现 skip 即失败）：
 
-- **控制面单元测试**（Rust，`plugins/firewall/src/tests.rs`，50 个，`cargo test -p veer-plugin-firewall`）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚。
+- **控制面单元测试**（Rust，`plugins/firewall/src/tests.rs`，69 个，`cargo test -p veer-plugin-firewall`）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚；应用和回滚在每一次写入处断电、进程被杀或写入失败，并把生效的那一代的全部条目与已确认的规则集比较，且从不写入生效的那一代；reconcile 整轮被宿主撤销时的回滚。
 - **BPF 单元测试**（`BPF_PROG_TEST_RUN`，`crates/veer-app/src/plugin_firewall_prog_linux_tests/`）：`root_firewall_program_verdicts`（IPv4/IPv6、单层和两层 VLAN、PPPoE 会话、发现帧与 LCP、IPv4/IPv6 首片和非首片、扩展头与过多扩展头、截断包、L3 接口、最长前缀、信任来源、带目标的策略）、`root_firewall_program_without_config_passes`、`firewall_map_keys_match_compiler`（宿主测试的 key 编码与插件 `src/compile.rs` 的字节一致）、`root_firewall_program_syn_limit`（窗口内放行、超限丢弃并封禁、封禁对已建立连接生效、其他策略不受影响、ACK 与 SYN-ACK 不计数、信任来源不受限、规则丢弃不计入限速、IPv6 按 /64 聚合、过期封禁失效、`ban_seconds` 为 0 只丢不封、日志事件内容、日志限流与关闭）。以上对 clang 14、18、21 编出的 object 都跑过。 每个程序测试都对 `xdp_firewall` 和 `tc_firewall` 各跑一遍；TC 下 30 字节截断帧跳过（`BPF_PROG_RUN` 拒收 34 字节以下、IP 头不完整的 TC 帧），线性区之外的头部也测不了（`BPF_PROG_RUN` 只造线性 skb），拉取路径由性能测试里的 GSO 聚合包间接覆盖（受保护端口的包全部按策略放行计数）。
 - **宿主 TC 兜底**：`root_kernel_xdp_plugin_tc_fallback_runs_ahead_of_core`（tcx 和 cls_bpf 两种挂法：兜底排在一个模拟核心的程序之前，丢弃的包核心收不到；同接口排在后面的 Hook 没有兜底时整体改用 generic；排在前面时 XDP 和 TC 同时挂，前面的 Hook 在 generic Dispatcher 里、防火墙在 TC，各只执行一次；去掉后回到纯 TC，没有残留）、`root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place`（旧进程退出后兜底继续丢包；新进程接管同一个 tcx link 或 cls_bpf 位置并换上自己的程序，pin 被清理），以及字段校验、同 object 规则和特性要求的单元测试。
 - **verifier 矩阵**：clang 14 / 18 / 21 × 6.12（原生）/ 5.10.0-32 / 5.15.0-25（QEMU），数字见 4.9。CI 的 kernel-load-matrix 用 `root_load_bundled_plugin_objects_smoke` 在各 runner 内核（含 7.x）和来宾内核里加载 `firewall.o`。

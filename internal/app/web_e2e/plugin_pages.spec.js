@@ -2985,9 +2985,9 @@ test('DNS status polls update rule hits in place and keep the rule buttons', asy
 test('Firewall confirmation countdown ticks without replacing the Keep and Roll back buttons', async ({ page }, testInfo) => {
   test.setTimeout(60000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
-  let polls = 0, fail = false;
+  let polls = 0, fail = false, installing = false;
   const policies = [{ key: 'ssh', enabled: true, data: { name: 'ssh', protocol: 'tcp', ports: ['22'], default_action: 'drop', sources: [] } }];
-  const status = () => ({ generation: 7, loaded: true, draft_changed: false, pending: { remaining_seconds: 120 - polls }, interfaces: ['eth0'],
+  const status = () => ({ generation: 7, loaded: true, draft_changed: false, pending: { remaining_seconds: 120 - polls, installing }, interfaces: ['eth0'],
     policies: [{ key: 'ssh', counters: { pass: 100 + polls, drop: 5, trusted: 0 } }], sets: [], global: { established: 1000 + polls },
     connection_tracking: { available: true, enabled: true }, attachments: { interfaces: [{ interface: 'eth0', attached: true, mode: 'tc', egress: true }] } });
   const { frame } = await openPlugin(page, testInfo, 'firewall', ({ method, kind, name }) => {
@@ -3020,6 +3020,14 @@ test('Firewall confirmation countdown ticks without replacing the Keep and Roll 
   await expect(frame.getByRole('button', { name: text('确认保留', 'Keep'), exact: true })).toBeVisible();
   fail = false;
   await expect(frame.locator('.fw-status-error')).toHaveCount(0, { timeout: 8000 });
+  // While an apply is taken back there is nothing to keep, and no countdown.
+  installing = true;
+  await expect(frame.locator('.fw-pending')).toContainText(text('正在回到上一次确认的规则', 'Going back to the last confirmed rules'), { timeout: 8000 });
+  await expect(frame.getByRole('button', { name: text('确认保留', 'Keep'), exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: text('立即回滚', 'Roll back now'), exact: true })).toBeEnabled();
+  await expect(frame.locator('.fw-countdown')).toHaveCount(0);
+  await expectCleanLayout(page, frame, 'firewall going back');
+  await page.screenshot({ path: testInfo.outputPath('firewall-undo.png') });
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
 });
 

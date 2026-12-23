@@ -1566,3 +1566,449 @@ fn rollback_preserves_dynamic_set_kv_entries_and_confirm_blocks_dirty_state() {
     let err = env.act_err("confirm", json!({}));
     assert!(err.contains("尚未同步"), "{err}");
 }
+
+/// Every host call that changes something, and so can be the one that fails.
+const WRITES: [&str; 7] = ["kv.set", "resources.set", "timer.setTimeout", "timer.clear", "ebpf.mapPut", "ebpf.mapDelete", "ebpf.mapTransaction"];
+
+/// What happens at one write of an apply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// Power is lost: neither this write nor any later one happens, and the
+    /// next process starts with empty maps and no timers.
+    PowerCut,
+    /// The worker is killed: as above, but the maps keep what they had.
+    Killed,
+    /// This one write fails, the ones after it work.
+    OneError,
+}
+
+/// A confirmed rule set (SSH on eth0), applied twice so that both generations
+/// hold it, and a draft that adds a policy, one for all the rest, a source
+/// check and an interface. Write number `at` of what follows hits
+/// `fault`; the counter says how many writes there were.
+fn faulty(first_apply: bool, fault: Fault, at: usize) -> (Env, Arc<Mutex<(bool, usize)>>) {
+    let mut env = basic();
+    if !first_apply {
+        for _ in 0..2 {
+            env.act("apply", json!({}));
+            env.act("confirm", json!({}));
+        }
+    }
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    env.set_policy("rest", json!({"name": "rest", "protocol": "any", "default_action": "allow"}));
+    env.set_settings(with(settings_data(), json!({"interfaces": ["eth0", "eth1"], "baseline": {"urpf": "loose"}})));
+    let armed = Arc::new(Mutex::new((true, 0usize)));
+    for method in WRITES {
+        let (fake, maps, armed) = (env.h.fake.clone(), env.maps.clone(), armed.clone());
+        env.fake().adapter(method, move |args| {
+            let mut state = armed.lock().unwrap();
+            if state.0 {
+                let number = state.1;
+                state.1 += 1;
+                if number == at || (number > at && fault != Fault::OneError) {
+                    return Err(format!("write {number} ({method}) lost"));
+                }
+            }
+            drop(state);
+            let mut maps = maps.lock().unwrap();
+            let live = maps.get("fw_cfg").and_then(|cfg| cfg.values().next()).filter(|cfg| !cfg[8..].starts_with("00")).map(|cfg| c::hex_u32le(cfg, 0));
+            let mut change = |op: &str, map: String, key: String, value: String| {
+                // Packets never read a rule set that is being written.
+                let generation = if c::LPM_MAPS.contains(&map.as_str()) {
+                    Some(c::key_generation(&key) as u64)
+                } else {
+                    c::ARRAY_MAPS.contains(&map.as_str()).then(|| c::hex_u32le(&key, 0) / (super::array_size(&map) as u64 / 2))
+                };
+                assert!(generation.is_none() || generation != live, "{method} of {map} {key} in the live generation");
+                let map = maps.entry(map).or_default();
+                if op == "put" {
+                    map.insert(key, value);
+                } else {
+                    map.remove(&key);
+                }
+            };
+            match method {
+                "ebpf.mapPut" => change("put", arg(args, 1), arg(args, 2), arg(args, 3)),
+                "ebpf.mapDelete" => change("delete", arg(args, 1), arg(args, 2), String::new()),
+                "ebpf.mapTransaction" => {
+                    for op in js::array(&args[0]["operations"]) {
+                        let field = |name: &str| js::string(&op[name]).to_lowercase();
+                        change(&field("op"), js::string(&op["map"]), field("key"), field("value"));
+                    }
+                }
+                _ => {
+                    drop(maps);
+                    return fake.call_builtin(method, args);
+                }
+            }
+            Ok(Value::Null)
+        });
+    }
+    (env, armed)
+}
+
+/// What the program reads: every entry of the live generation that is not
+/// zero, by map, with the generation taken out of the keys.
+fn live_rules(env: &Env) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some((live, _)) = env.cfg() else { return BTreeMap::new() };
+    let mut out = BTreeMap::new();
+    for map in c::LPM_MAPS {
+        let entries = env.map(map).into_iter().filter(|(key, _)| c::key_generation(key) as u64 == live);
+        out.insert(map.to_string(), entries.map(|(key, value)| (key[..8].to_string() + &key[10..], value)).collect::<BTreeMap<_, _>>());
+    }
+    for map in c::ARRAY_MAPS {
+        let per = super::array_size(map) as u64 / 2;
+        let entries = env.map(map).into_iter().map(|(key, value)| (c::hex_u32le(&key, 0), value));
+        let live = entries.filter(|(index, value)| index / per == live && value.contains(|digit| digit != '0'));
+        out.insert(map.to_string(), live.map(|(index, value)| ((index % per).to_string(), value)).collect());
+    }
+    out.retain(|_, entries: &mut BTreeMap<String, String>| !entries.is_empty());
+    out
+}
+
+/// Packets are judged by the confirmed rules, all of them and nothing else.
+fn assert_live_confirmed(env: &Env, first_apply: bool, what: &str) {
+    static CONFIRMED: std::sync::OnceLock<BTreeMap<String, BTreeMap<String, String>>> = std::sync::OnceLock::new();
+    let confirmed = CONFIRMED.get_or_init(|| {
+        let mut env = basic();
+        env.act("apply", json!({}));
+        live_rules(&env)
+    });
+    assert_eq!(live_rules(env), if first_apply { BTreeMap::new() } else { confirmed.clone() }, "{what}: what the program reads");
+}
+
+/// The same, and the stored state agrees.
+fn assert_confirmed(env: &Env, first_apply: bool, what: &str) {
+    let st = env.state();
+    assert!(!js::truthy(&st["pending"]), "{what}: {st}");
+    assert_live_confirmed(env, first_apply, what);
+    if first_apply {
+        // Nothing was confirmed: no rules, and nothing they are bound to.
+        assert_eq!(js::array(&env.snapshot("applied")["policies"]).len(), 0, "{what}");
+        assert!(env.binding().is_null() || env.binding()["enabled"] == json!(false), "{what}: {}", env.binding());
+    } else {
+        assert_eq!(env.snapshot("applied"), env.snapshot("confirmed"), "{what}");
+        assert_eq!(env.binding()["data"]["interfaces"], json!(["eth0"]), "{what}");
+    }
+}
+
+/// How many writes an apply makes when nothing goes wrong.
+fn writes_of_an_apply(first_apply: bool) -> usize {
+    let (mut env, armed) = faulty(first_apply, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    let writes = armed.lock().unwrap().1;
+    assert!(writes > 8, "{writes}");
+    writes
+}
+
+/// Cuts an apply off at every write it makes, starts the next process over
+/// what was stored, and expects the confirmed rules.
+fn cut_off_at_every_write(first_apply: bool, fault: Fault) {
+    let writes = writes_of_an_apply(first_apply);
+    for at in 0..writes {
+        let what = format!("{fault:?} at write {at} of {writes}");
+        let (mut env, armed) = faulty(first_apply, fault, at);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.fake().clear_timers();
+        if fault == Fault::PowerCut {
+            env.clear_maps();
+        }
+        env.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), env.h.fake.clone());
+        env.reconcile();
+        assert_confirmed(&env, first_apply, &what);
+        if at % 5 == 0 {
+            // It stays that way over another restart, and the draft can be
+            // applied and confirmed after it.
+            env.clear_maps();
+            env.reconcile();
+            assert_confirmed(&env, first_apply, &format!("{what}, restarted again"));
+            env.act("apply", json!({}));
+            env.act("confirm", json!({}));
+            assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2, "{what}");
+            assert!(live_rules(&env).contains_key("fw_gcfg"), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_at_any_write_of_an_apply_leaves_the_confirmed_rules() {
+    cut_off_at_every_write(false, Fault::PowerCut);
+}
+
+#[test]
+fn a_power_cut_at_any_write_of_the_first_apply_leaves_no_rules() {
+    cut_off_at_every_write(true, Fault::PowerCut);
+}
+
+#[test]
+fn a_killed_worker_at_any_write_of_an_apply_leaves_the_confirmed_rules() {
+    cut_off_at_every_write(false, Fault::Killed);
+}
+
+#[test]
+fn a_killed_worker_at_any_write_of_the_first_apply_leaves_no_rules() {
+    cut_off_at_every_write(true, Fault::Killed);
+}
+
+/// The same for a rollback: whatever it had done, the next process ends it.
+#[test]
+fn a_rollback_cut_off_at_any_write_is_finished_by_the_next_process() {
+    let applied = writes_of_an_apply(false);
+    let count = {
+        let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+        env.act("apply", json!({}));
+        env.act("rollback", json!({}));
+        let writes = armed.lock().unwrap().1;
+        writes - applied
+    };
+    assert!(count > 8, "{count}");
+    for fault in [Fault::PowerCut, Fault::Killed] {
+        for at in 0..count {
+            let what = format!("{fault:?} at write {at} of {count} of a rollback");
+            let (mut env, armed) = faulty(false, fault, applied + at);
+            env.act("apply", json!({}));
+            let _ = env.h.action("rollback", json!({}));
+            armed.lock().unwrap().0 = false;
+            env.fake().clear_timers();
+            if fault == Fault::PowerCut {
+                env.clear_maps();
+            }
+            env.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), env.h.fake.clone());
+            if at > 0 {
+                // Not to be kept any more, and the page is told so.
+                assert!(env.act_err("confirm", json!({})).contains("没有完成"), "{what}");
+                assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(true), "{what}");
+            }
+            env.reconcile();
+            if fault == Fault::Killed && at == 0 {
+                // Nothing of the rollback was stored: the change still waits.
+                assert!(js::truthy(&env.state()["pending"]), "{what}");
+                env.fire("confirm_deadline");
+            } else if at > 0 {
+                assert_eq!(env.state()["rollback_reason"], json!("manual"), "{what}");
+            }
+            assert_confirmed(&env, false, &what);
+        }
+    }
+}
+
+/// The host takes back what the plugin stored in a reconcile pass when
+/// another plugin fails in it, and runs the pass again; the maps stay.
+#[test]
+fn an_undo_the_host_takes_back_with_its_pass_does_not_bring_the_unconfirmed_rules() {
+    for installing in [false, true] {
+        let what = format!("installing={installing}");
+        // Cut off at its last write, or complete and waiting.
+        let at = if installing { writes_of_an_apply(false) - 1 } else { usize::MAX };
+        let (mut env, armed) = faulty(false, Fault::PowerCut, at);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.clear_maps();
+        env.fake().clear_timers();
+        let stored = env.state();
+        let records: Vec<(&str, &str, Value)> = [("snapshots", "applied"), ("hook_bindings", "wan-filter")]
+            .map(|(resource, key)| (resource, key, env.fake().record(resource, key).unwrap()["data"].clone()))
+            .to_vec();
+        for pass in 0..5 {
+            env.reconcile();
+            assert_live_confirmed(&env, false, &format!("{what}, pass {pass}"));
+            // It looks once more outside of the pass.
+            assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 10000, "{what}");
+            assert!(env.timer("confirm_deadline").is_none(), "{what}, pass {pass}: {:?} {}", env.timer("confirm_deadline"), env.state());
+            env.h.fake.host().kv_set("state", &stored).unwrap();
+            for (resource, key, data) in &records {
+                env.fake().put_record(resource, key, data.clone(), true);
+            }
+        }
+        env.fire("sync_retry");
+        assert_confirmed(&env, false, &format!("{what}, after the timer"));
+    }
+}
+
+/// The look after an undo comes while the next apply waits for its
+/// confirmation, one whose own timer was lost with its worker included: that
+/// one keeps its whole time.
+#[test]
+fn the_look_after_an_undo_leaves_the_next_apply_its_time() {
+    for cut_off in [false, true] {
+        let last = writes_of_an_apply(false) - 1;
+        let (mut env, armed) = faulty(false, Fault::PowerCut, last);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.reconcile();
+        assert_confirmed(&env, false, "after the undo");
+        assert!(env.timer("sync_retry").is_some());
+
+        env.act("apply", json!({}));
+        if cut_off {
+            env.h.fake.host().timer_clear("confirm_deadline").unwrap();
+            env.reconcile();
+        }
+        env.h.fake.host().timer_set_timeout("sync_retry", 10, &json!({})).unwrap();
+        env.fire("sync_retry");
+        let delay = env.timer("confirm_deadline").unwrap()["delay_ms"].as_f64().unwrap();
+        assert!(delay > 55000.0, "cut_off={cut_off}: {delay}");
+        assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(false), "cut_off={cut_off}");
+        env.act("confirm", json!({}));
+        assert!(!js::truthy(&env.state()["pending"]));
+    }
+}
+
+#[test]
+fn a_write_that_fails_during_an_apply_takes_it_back_or_leaves_its_deadline() {
+    for first_apply in [false, true] {
+        for at in 0..writes_of_an_apply(first_apply) {
+            let what = format!("first_apply={first_apply} error at write {at}");
+            let (mut env, _armed) = faulty(first_apply, Fault::OneError, at);
+            match env.h.action("apply", json!({})) {
+                // Undone at once, with the reason in the error.
+                Err(err) if at > 0 => assert!(err.to_string().contains("已回到上一次确认的规则"), "{what}: {err}"),
+                // The very first write is the mark itself: nothing changed.
+                Err(_) => assert!(!js::truthy(&env.state()["pending"]), "{what}"),
+                // A map write is retried, with the deadline running.
+                Ok(_) => {
+                    assert!(js::truthy(&env.state()["pending"]), "{what}");
+                    env.fire("confirm_deadline");
+                }
+            }
+            if at == 0 && first_apply {
+                continue;
+            }
+            assert_confirmed(&env, first_apply, &what);
+        }
+    }
+}
+
+#[test]
+fn a_rollback_that_fails_is_tried_again_and_cannot_be_confirmed_meanwhile() {
+    // The state cannot be written from the second write on: the apply fails,
+    // and so does taking it back.
+    let (mut env, armed) = faulty(false, Fault::Killed, 1);
+    let err = env.act_err("apply", json!({}));
+    assert!(err.contains("应用没有完成"), "{err}");
+    armed.lock().unwrap().0 = false;
+    assert!(env.act_err("confirm", json!({})).contains("没有完成"));
+    // A deadline whose rollback fails sets its timer again.
+    armed.lock().unwrap().0 = true;
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 1000, &json!({})).unwrap_err();
+    armed.lock().unwrap().0 = false;
+    env.act("rollback", json!({}));
+    assert_confirmed(&env, false, "after the manual rollback");
+
+    // One failing write at the deadline: the timer is armed again and does it.
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let fake = env.h.fake.clone();
+    let mut left = 1;
+    env.fake().adapter("resources.set", move |args| {
+        if left > 0 {
+            left -= 1;
+            return Err("disk full".to_string());
+        }
+        fake.call_builtin("resources.set", args)
+    });
+    assert!(env.h.fire_timer("confirm_deadline").is_err());
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 10000);
+    // Neither rule set is known to be in place: nothing to keep.
+    assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(true));
+    assert!(env.act_err("confirm", json!({})).contains("没有完成"));
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the second try");
+    assert_eq!(env.state()["rollback_reason"], json!("deadline"));
+
+    // An apply whose undo failed too keeps its reason for the next try.
+    let (mut env, armed) = faulty(false, Fault::Killed, 3);
+    env.act_err("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 10000, &json!({})).unwrap();
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the retry");
+    assert_eq!(env.state()["rollback_reason"], json!("interrupted"));
+}
+
+/// The one-shot timer is used up when the handler runs: a state that cannot
+/// be read then must not end the rollback.
+#[test]
+fn a_deadline_that_cannot_read_the_state_is_tried_again() {
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let (fake, broken) = (env.h.fake.clone(), Arc::new(Mutex::new(true)));
+    let failing = broken.clone();
+    env.fake().adapter("kv.get", move |args| if *failing.lock().unwrap() { Err("database is locked".to_string()) } else { fake.call_builtin("kv.get", args) });
+    assert!(env.h.fire_timer("confirm_deadline").is_err());
+    *broken.lock().unwrap() = false;
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 10000);
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the second try");
+}
+
+/// A rollback that cannot write the maps goes on trying for as long as
+/// packets are judged by the unconfirmed rules; a hook without an object
+/// stops after its tries.
+#[test]
+fn a_rollback_that_cannot_write_the_maps_does_not_give_up() {
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let (fake, broken, maps) = (env.h.fake.clone(), Arc::new(Mutex::new(true)), env.maps.clone());
+    let failing = broken.clone();
+    env.fake().adapter("ebpf.mapTransaction", move |args| {
+        if *failing.lock().unwrap() {
+            return Err("cannot allocate memory".to_string());
+        }
+        for op in js::array(&args[0]["operations"]) {
+            let mut maps = maps.lock().unwrap();
+            let map = maps.entry(js::string(&op["map"])).or_default();
+            if op["op"] == json!("put") {
+                map.insert(js::string(&op["key"]), js::string(&op["value"]));
+            } else {
+                map.remove(&js::string(&op["key"]));
+            }
+        }
+        let _ = &fake;
+        Ok(Value::Null)
+    });
+    env.fire("confirm_deadline");
+    for attempt in 1..=30 {
+        let delay = env.timer("sync_retry").unwrap_or_else(|| panic!("no retry after attempt {attempt}"))["delay_ms"].clone();
+        assert_eq!(delay, json!(if attempt <= 20 { 3000 } else { 10000 }), "attempt {attempt}");
+        env.fire("sync_retry");
+    }
+    *broken.lock().unwrap() = false;
+    env.fire("sync_retry");
+    assert_confirmed(&env, false, "once the maps can be written");
+    assert!(env.timer("sync_retry").is_none());
+}
+
+#[test]
+fn a_clock_set_back_by_a_power_cut_does_not_stretch_the_deadline() {
+    let mut env = basic();
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    env.act("apply", json!({}));
+    // The deadline as a clock that starts years earlier sees it, with maps
+    // that were not in line yet.
+    let mut st = env.state();
+    st["pending"]["deadline_ms"] = json!(js::number(&st["pending"]["deadline_ms"]) + 3.0e11);
+    st["dirty"] = json!(true);
+    env.h.fake.host().kv_set("state", &st).unwrap();
+    env.clear_maps();
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 60000);
+    // The page counts down from there, and another pass does not start over.
+    let left = js::number(&env.act("status", json!({}))["pending"]["remaining_seconds"]);
+    assert!((59.0..=60.0).contains(&left), "{left}");
+    let deadline = env.state()["pending"]["deadline_ms"].clone();
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 5000, &json!({})).unwrap();
+    env.reconcile();
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 5000);
+    assert_eq!(env.state()["pending"]["deadline_ms"], deadline);
+    env.fire("confirm_deadline");
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
+}
