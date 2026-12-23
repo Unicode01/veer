@@ -1492,7 +1492,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
     if (endpoint === 'actions/core_status') return route.fulfill({json:{result:{versions:[]}}});
     if (endpoint === 'actions/steering_get') return route.fulfill({json:{result:{plan:{interfaces:['br-lan'], bypass:[], rules:[{id:'r1', match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', exit:'home', ipv6:'block', enabled:true, group:1}]},
       exits:[{key:'home', egress_id:64001, interface:'veerwg1'}], targets:[{egress_id:64001, record_key:'home', status:'pending', bytes_in:0, bytes_out:0, active_flows:0}],
-      interfaces:[{name:'br-lan', kind:'bridge', up:true}], missing:['lan9'], active:true, steer_interfaces:['br-lan']}}});
+      interfaces:[{name:'br-lan', kind:'bridge', up:true}], missing:['lan9'], unsteered:['tap300', 'tap301'], active:true, steer_interfaces:['br-lan']}}});
     if (endpoint === 'actions/steering_stats') return route.fulfill({json:{result:{rules:[{id:'r1', group:1, forward_packets:2, forward_bytes:100, reply_packets:1, reply_bytes:60}], targets:[], at:Date.now()}}});
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
@@ -1566,6 +1566,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   expect(await chinese()).toEqual([]);
   await clickFar(frame.getByRole('tab', {name:'Steering', exact:true}));
   await expect(frame.locator('.vpn-flow').first()).toContainText('These interfaces do not exist: lan9');
+  await expect(frame.locator('.vpn-flow').first()).toContainText('devices without a rule of their own use the default uplink: tap300, tap301');
   await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 packets');
   expect(await chinese()).toEqual([]);
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));

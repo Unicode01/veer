@@ -16,7 +16,9 @@
 //! Egress NAT at the ports, so IPv4 bound for the uplink never reaches the
 //! bridge itself. steer_ports gives each such port the bridge's MAC; the hook
 //! steers there only frames addressed to the router, never those the bridge
-//! switches between two LAN devices.
+//! switches between two LAN devices. The same goes for a port that a rule
+//! names itself, unless its bridge has no address: the router is then behind
+//! another port of it, with another MAC.
 //!
 //! steer_own_v6 holds the router's own global IPv6 addresses there: what a
 //! client sends to them, such as its DNS queries, is not dropped where its
@@ -30,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use veer_plugin::js::{self, get as g, truthy};
-use veer_plugin::{json, Result, Value};
+use veer_plugin::{json, Map, Result, Value};
 
 use crate::direct;
 use crate::{fail, flag, iface, is_legacy, own_link_name, prefix, profile_key, text, u32hex, Ctx, Leases};
@@ -52,26 +54,41 @@ pub(crate) const ASSIGNED: &str = "current";
 /// Core drops its packets.
 pub(crate) const EGRESS_BASE: u64 = 64000;
 pub(crate) const BLACKHOLE: u64 = 64999;
-pub(crate) const MAX_RULES: usize = 256;
+/// One less than steer_src_v4 and steer_src_v6 hold: before Linux 6.13 and its
+/// stable backports a full LPM trie refuses to change even an entry it has.
+pub(crate) const MAX_RULES: usize = 255;
 pub(crate) const MAX_BYPASS: usize = 64;
 pub(crate) const MAX_INTERFACES: usize = 8;
 const F_DIRECT: u64 = 1;
 const F_BLOCK_V6: u64 = 2;
 const F_ROUTE_V6: u64 = 4;
-const MAPS: [&str; 6] = ["steer_ifaces", "steer_macs", "steer_src_v4", "steer_src_v6", "steer_ports", OWN_V6];
+const LINKS: &str = "steer_links";
+/// The first entries of steer_links once more, in the only map of interfaces
+/// that versions up to 0.24.0 have. An update or a step back keeps it, and the
+/// hook looks here for what steer_links does not have yet.
+const IFACES: &str = "steer_ifaces";
+const PORTS: &str = "steer_ports";
 const OWN_V6: &str = "steer_own_v6";
-/// What steer_own_v6 holds at most.
-const MAX_OWN_V6: usize = 256;
+/// The maps a sync writes, and the entries vpn_steer.bpf.c has room for.
+/// steer_ifaces is before steer_links, so that what goes from both never
+/// comes back in between.
+pub(crate) const MAPS: [(&str, usize); 7] = [(IFACES, 64), (LINKS, 1024), ("steer_macs", 256), ("steer_src_v4", 256), ("steer_src_v6", 256), (PORTS, 256), (OWN_V6, 256)];
 pub(crate) const CONFIG_MAP: &str = "steer_config";
 const STATE_KEY: &str = "steer_state";
 pub(crate) const TX_LIMIT: usize = 256;
 /// More changed clients than this are evicted per steered interface: one
 /// flow-table walk each instead of one per client.
 const EVICT_EACH_MAX: usize = 32;
+/// The most interfaces one eviction names.
+const EVICT_LIST_MAX: usize = 4096;
 /// The place of the MAC and source rules, next to "if:<name>" of each
 /// interface rule.
 const SCOPE: &str = "scope";
 const REMARK_MAX: usize = 64;
+
+fn capacity(map: &str) -> usize {
+    MAPS.iter().find(|(name, _)| *name == map).map_or(0, |(_, size)| *size)
+}
 
 fn invalid(message: &str) -> veer_plugin::Error {
     fail("steer_invalid", message)
@@ -306,8 +323,12 @@ pub(crate) type Place = BTreeMap<String, u64>;
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Lan {
     pub ifindex: u64,
-    /// A bridge's MAC, as 12 hex digits, when it has ports.
+    /// The MAC the router has there, as 12 hex digits, when the interface is
+    /// a bridge with ports or a port of a bridge with an address.
     pub mac: String,
+    /// The bridge it is a port of, when that has no address: its clients may
+    /// have their router behind another port of it.
+    pub switch: Option<String>,
     /// A bridge's ports (name, ifindex), by name.
     pub ports: Vec<(String, u64)>,
     /// Who has the router's addresses there, the interface or the bridge it
@@ -326,6 +347,15 @@ impl Lan {
         }
     }
 
+    /// The bridge ports among the interfaces the hook runs on.
+    fn bridge_ports(&self) -> Vec<u64> {
+        match self.ports.as_slice() {
+            _ if self.mac.is_empty() => Vec::new(),
+            [] => vec![self.ifindex],
+            ports => ports.iter().map(|port| port.1).collect(),
+        }
+    }
+
     /// The interface and its ports: a flow records the port it entered by.
     fn place(&self, name: &str) -> Place {
         std::iter::once((name.to_string(), self.ifindex)).chain(self.ports.iter().cloned()).collect()
@@ -336,6 +366,8 @@ impl Lan {
 #[derive(Default, Debug)]
 pub(crate) struct Compiled {
     pub entries: BTreeMap<(String, String), String>,
+    /// The selector whose choice an entry holds.
+    clients: BTreeMap<(String, String), String>,
     pub steer: Vec<String>,
     /// Evict selector ("mac:…", "ip:…", "if:…") -> signature of the choice.
     pub selectors: BTreeMap<String, String>,
@@ -350,6 +382,102 @@ pub(crate) struct Compiled {
     pub missing_exits: Vec<String>,
     /// The interfaces whose addresses are in steer_own_v6.
     pub holders: BTreeSet<String>,
+    /// The bridges without an address of ports that the plan names.
+    pub switches: BTreeSet<String>,
+    /// Interfaces steer_links has no room for: a client there that has no
+    /// rule of its own leaves by the default uplink.
+    pub unsteered: Vec<String>,
+    /// Ports steer_ports has no room for: the hook takes what the bridge
+    /// switches there for the router's, too.
+    pub crowded: Vec<String>,
+}
+
+impl Compiled {
+    /// Writes the choice of `selector` under `key`.
+    fn choose(&mut self, map: &str, key: String, choice: &str, selector: &str) {
+        let entry = (map.to_string(), key);
+        self.entries.insert(entry.clone(), choice.to_string());
+        self.clients.insert(entry, selector.to_string());
+    }
+
+    /// Leaves out the interfaces the maps have no room for, so that the rest
+    /// can be written: the newest ones, but first those of direct rules, which
+    /// are treated the same without an entry. The first of steer_links go into
+    /// steer_ifaces as well.
+    fn fit(&mut self) {
+        let names: BTreeMap<u64, String> = self.places.values().flatten().map(|(name, index)| (*index, name.clone())).collect();
+        let excluded = choice(0, F_DIRECT);
+        for map in [LINKS, PORTS] {
+            let mut held: Vec<(bool, u64, String)> =
+                self.entries.iter().filter(|((m, _), _)| m == map).map(|((_, key), value)| (*value == excluded, ifindex(key), key.clone())).collect();
+            held.sort();
+            for (direct, index, key) in held.drain(held.len().min(capacity(map))..) {
+                self.entries.remove(&(map.to_string(), key));
+                let name = names.get(&index).cloned().unwrap_or_default();
+                if map == PORTS {
+                    self.crowded.push(name);
+                    continue;
+                }
+                // Its flows move once it gets an entry after all.
+                for (_, place) in self.places.iter_mut().filter(|(group, _)| *group != SCOPE) {
+                    place.retain(|_, i| *i != index);
+                }
+                if !direct {
+                    self.unsteered.push(name);
+                }
+            }
+            if map == LINKS {
+                for (_, _, key) in held.into_iter().take(capacity(IFACES)) {
+                    let value = self.entries[&(map.to_string(), key.clone())].clone();
+                    self.entries.insert((IFACES.to_string(), key), value);
+                }
+            }
+        }
+    }
+
+    /// Whether this leaves out an interface or a port that `other` does not.
+    fn overflows_past(&self, other: &Compiled) -> bool {
+        let past = |names: &[String], others: &[String]| names.iter().any(|name| !others.contains(name));
+        past(&self.unsteered, &other.unsteered) || past(&self.crowded, &other.crowded)
+    }
+
+    /// What the maps have no room for, in words.
+    fn overflow(&self) -> Option<String> {
+        let list = |names: &[String]| match names.len().checked_sub(8) {
+            Some(more) if more > 0 => format!("{} and {more} more", names[..8].join(", ")),
+            _ => names.join(", "),
+        };
+        let mut parts = Vec::new();
+        if !self.unsteered.is_empty() {
+            let max = capacity(LINKS);
+            parts.push(format!("interface rules cover at most {max} interfaces and bridge ports; past that, clients use the default uplink: {}", list(&self.unsteered)));
+        }
+        if !self.crowded.is_empty() {
+            let max = capacity(PORTS);
+            parts.push(format!("at most {max} bridge ports can be steered; past that, blocked IPv6 is blocked between LAN devices as well: {}", list(&self.crowded)));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// A map value: the egress target of a client and what to do with it.
+fn choice(egress: u64, flags: u64) -> String {
+    format!("{}{}{}{}", u32hex(egress), u32hex(0), u32hex(flags), u32hex(0))
+}
+
+/// The interface index of a steer_links or steer_ports key.
+fn ifindex(key: &str) -> u64 {
+    u32::from_str_radix(key, 16).unwrap_or(0).swap_bytes().into()
+}
+
+/// Whether an address makes its interface a router for the clients there: any
+/// but a link-local one.
+fn routes(address: &str) -> bool {
+    match address.split('/').next().unwrap_or_default().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => !v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.segments()[0] & 0xffc0 != 0xfe80,
+        Err(_) => false,
+    }
 }
 
 /// The steer_own_v6 key of an address the hook would drop packets to: a
@@ -365,17 +493,18 @@ fn lpm_key(p: &crate::Prefix) -> String {
 
 pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn(&str) -> Option<Lan>) -> Compiled {
     let mut out = Compiled::default();
-    // One lookup per name; a bridge's ports get its MAC in steer_ports.
+    // One lookup per name; bridge ports get the bridge's MAC in steer_ports.
     let mut seen: BTreeMap<String, Option<Lan>> = BTreeMap::new();
     let mut resolve = |out: &mut Compiled, name: &str| -> Option<Lan> {
         let found = seen.entry(name.to_string()).or_insert_with(|| lan(name)).clone();
         if let Some(l) = &found {
-            for (_, index) in &l.ports {
-                out.entries.insert(("steer_ports".to_string(), u32hex(*index)), format!("{}0000", l.mac));
+            for index in l.bridge_ports() {
+                out.entries.insert((PORTS.to_string(), u32hex(index)), format!("{}0000", l.mac));
             }
+            out.switches.extend(l.switch.clone());
             if out.holders.insert(name.to_string()) {
                 out.holders.extend(l.holders.iter().cloned());
-                let room = MAX_OWN_V6.saturating_sub(out.entries.keys().filter(|(map, _)| map == OWN_V6).count());
+                let room = capacity(OWN_V6).saturating_sub(out.entries.keys().filter(|(map, _)| map == OWN_V6).count());
                 out.entries.extend(l.own_v6.iter().take(room).map(|key| ((OWN_V6.to_string(), key.clone()), u32hex(1))));
             }
         }
@@ -399,6 +528,9 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
             }
         }
     }
+    // A rule that names a port goes before the one of its bridge.
+    let named: BTreeSet<u64> =
+        rules.iter().filter(|r| text(r, "match") == "interface").filter_map(|r| resolve(&mut out, text(r, "value"))).map(|l| l.ifindex).collect();
     let scope = scope_bound.iter().cloned().collect::<Vec<_>>().join(",");
     let bypass_sig = direct::of(plan).signature();
     for r in &rules {
@@ -419,7 +551,7 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
             };
             (exit.map(|e| e.egress_id).unwrap_or(BLACKHOLE), v6_flag)
         };
-        let choice = format!("{}{}{}{}", u32hex(egress), u32hex(0), u32hex(flags), u32hex(0));
+        let choice = choice(egress, flags);
         let value = text(r, "value");
         let (map, key, selector, rule_scope) = match text(r, "match") {
             "interface" => {
@@ -430,11 +562,14 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
                     continue;
                 };
                 steer.extend(l.bound(value));
-                for (_, index) in &l.ports {
-                    out.entries.insert(("steer_ifaces".to_string(), u32hex(*index)), choice.clone());
+                let selector = format!("if:{value}");
+                let mut place = l.place(value);
+                place.retain(|_, index| *index == l.ifindex || !named.contains(index));
+                for index in place.values() {
+                    out.choose(LINKS, u32hex(*index), &choice, &selector);
                 }
-                out.places.insert(format!("if:{value}"), l.place(value));
-                ("steer_ifaces", u32hex(l.ifindex), format!("if:{value}"), l.bound(value).join(","))
+                out.places.insert(selector.clone(), place);
+                (LINKS, u32hex(l.ifindex), selector, l.bound(value).join(","))
             }
             "mac" => ("steer_macs", format!("{}0000", value.replace(':', "")), format!("mac:{value}"), scope.clone()),
             _ => {
@@ -445,7 +580,7 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
                 (map, lpm_key(&p), format!("ip:{value}"), scope.clone())
             }
         };
-        out.entries.insert((map.to_string(), key), choice.clone());
+        out.choose(map, key, &choice, &selector);
         // The choice alone: the interfaces it is taken at are the rule's
         // place, so a port that comes or goes moves only its own flows.
         let bypass = if flags & F_DIRECT != 0 { String::new() } else { format!("|{bypass_sig}") };
@@ -455,7 +590,13 @@ pub(crate) fn compile(plan: &Value, exits: &BTreeMap<String, Exit>, lan: &dyn Fn
     if rules.iter().any(|r| text(r, "match") != "interface") {
         steer.extend(scope_bound);
     }
+    // A bridge that only switches does not say which MAC the router has, even
+    // when the plan names it next to its port.
+    for port in seen.values().flatten().filter(|l| l.switch.is_some()) {
+        out.entries.remove(&(PORTS.to_string(), u32hex(port.ifindex)));
+    }
     out.steer = steer.into_iter().collect();
+    out.fit();
     out
 }
 
@@ -500,8 +641,26 @@ fn steers(record: &Value) -> bool {
 struct Saved {
     generation: u64,
     selectors: BTreeMap<String, String>,
-    /// None in a state of a version up to 0.22.2.
-    places: Option<BTreeMap<String, Place>>,
+    /// The interfaces of each place. None in a state of a version up to
+    /// 0.22.2.
+    places: Option<Entered>,
+}
+
+type Entered = BTreeMap<String, BTreeSet<u64>>;
+
+fn entered(places: &BTreeMap<String, Place>) -> Entered {
+    places.iter().map(|(group, place)| (group.clone(), place.values().copied().collect())).collect()
+}
+
+/// The state a sync leaves for the next. Versions up to 0.24.0 have the names
+/// of the interfaces as the keys of a place, and read only the indexes; with a
+/// number instead the places of the largest bridges fit in the record.
+pub(crate) fn state(generation: u64, c: &Compiled) -> Value {
+    let places: Map<String, Value> = entered(&c.places)
+        .into_iter()
+        .map(|(group, place)| (group, place.into_iter().enumerate().map(|(n, index)| (n.to_string(), json!(index))).collect::<Map<_, _>>().into()))
+        .collect();
+    json!({"generation": generation, "selectors": c.selectors, "places": places})
 }
 
 impl Saved {
@@ -509,7 +668,7 @@ impl Saved {
         let state = ctx.host.kv_get(STATE_KEY)?.map(|r| g(&r, "data").clone()).unwrap_or(Value::Null);
         let generation = js::number(g(&state, "generation"));
         let fields = |value: &Value| value.as_object().cloned().unwrap_or_default();
-        let place = |value: &Value| fields(value).iter().filter_map(|(name, index)| Some((name.clone(), index.as_u64()?))).collect();
+        let place = |value: &Value| fields(value).values().filter_map(Value::as_u64).collect();
         Ok(Saved {
             generation: if generation.is_finite() && generation > 0.0 { generation as u64 } else { 0 },
             selectors: fields(g(&state, "selectors")).iter().map(|(k, v)| (k.clone(), js::string(v))).collect(),
@@ -527,9 +686,17 @@ impl Saved {
                     *sig = c.selectors[selector].clone();
                 }
             }
-            self.places = Some(c.places.clone());
+            self.places = Some(entered(&c.places));
         }
         self
+    }
+
+    /// Whether the maps had the entry `key` of `selector` when this was
+    /// saved, with the choice it has now.
+    fn wrote(&self, c: &Compiled, selector: &str, key: &str) -> bool {
+        let place = || self.places.as_ref().and_then(|places| places.get(selector));
+        self.selectors.get(selector).is_some_and(|sig| c.selectors.get(selector) == Some(sig))
+            && (!selector.starts_with("if:") || place().is_some_and(|place| place.contains(&ifindex(key))))
     }
 }
 
@@ -551,17 +718,31 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let mut lan = Lan { ifindex: index as u64, holders: vec![name.to_string()], ..Lan::default() };
-        let own = |link: &Value| -> Vec<String> { js::array(g(link, "addresses")).iter().filter_map(|address| own_v6_key(&js::string(address))).collect() };
+        let addresses = |link: &Value| -> Vec<String> { js::array(g(link, "addresses")).iter().map(js::string).collect() };
+        let own = |link: &Value| -> Vec<String> { addresses(link).iter().filter_map(|address| own_v6_key(address)).collect() };
         lan.own_v6 = own(&info);
+        let bridge_mac = |link: &Value| -> Option<String> {
+            let mac = js::string(js::or(g(link, "mac"), &json!(""))).to_lowercase().replace(':', "");
+            (text(link, "kind") == "bridge" && mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit())).then_some(mac)
+        };
         let master = text(&info, "master_name");
         if !master.is_empty() {
-            lan.own_v6.extend(self.host.call("net.link.get", json!([master])).map(|link| own(&link)).unwrap_or_default());
+            if let Ok(link) = self.host.call("net.link.get", json!([master])) {
+                lan.own_v6.extend(own(&link));
+                // Behind a bridge that only switches, such as the one Proxmox
+                // VE puts before a guest with a firewall, the router has
+                // another MAC: the hook takes all that enters.
+                match bridge_mac(&link) {
+                    Some(mac) if addresses(&link).iter().any(|address| routes(address)) => lan.mac = mac,
+                    Some(_) => lan.switch = Some(master.to_string()),
+                    None => {}
+                }
+            }
             lan.holders.push(master.to_string());
         }
-        let mac = js::string(js::or(g(&info, "mac"), &json!(""))).to_lowercase().replace(':', "");
-        if text(&info, "kind") != "bridge" || mac.len() != 12 || !mac.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(mac) = bridge_mac(&info) else {
             return Some(lan);
-        }
+        };
         let Ok(list) = links.get_or_init(|| Ok(js::array(&self.host.call("net.link.list", json!([]))?))) else {
             return Some(lan);
         };
@@ -665,7 +846,11 @@ impl<'a> Ctx<'a> {
 
     /// Writes the difference between the maps and the plan: puts first, then
     /// deletes, then the generation, at most 256 operations per transaction.
-    fn write_steer_maps(&mut self, c: &Compiled, generation: u64) -> Result<u64> {
+    /// A map without room for the new entries next to the old ones, and one
+    /// more, loses the old ones first. Notes the clients whose entries were
+    /// lost.
+    fn write_steer_maps(&mut self, c: &Compiled, saved: &Saved) -> Result<u64> {
+        let generation = saved.generation;
         // Nothing was ever written and nothing is wanted: a plugin that does
         // not steer never touches the object.
         if c.entries.is_empty() && generation == 0 {
@@ -676,26 +861,45 @@ impl<'a> Ctx<'a> {
         if generation > 0 && self.st.steer_written.as_ref() == Some(&c.entries) && self.sentinel().ok() == Some(generation) {
             return Ok(generation);
         }
-        let mut puts = Vec::new();
+        let mut ops = Vec::new();
+        let mut full = Vec::new();
         let mut deletes = Vec::new();
-        for map in MAPS {
+        let mut ifaces = BTreeMap::new();
+        for (map, size) in MAPS {
             let current = self.scan(map)?;
-            for ((m, key), value) in c.entries.range((map.to_string(), String::new())..) {
+            let mut added = 0;
+            let mut puts = Vec::new();
+            for (entry, value) in c.entries.range((map.to_string(), String::new())..) {
+                let (m, key) = entry;
                 if m != map {
                     break;
                 }
                 if current.get(key) != Some(value) {
+                    added += usize::from(!current.contains_key(key));
                     puts.push(json!({"op": "put", "object": OBJECT, "map": map, "key": key, "value": value}));
+                    // The hook found it in the other map until now.
+                    let steered = map == LINKS && ifaces.get(key) == Some(value);
+                    if let Some(selector) = c.clients.get(entry).filter(|selector| !steered && saved.wrote(c, selector, key)) {
+                        self.st.steer_lost.insert(selector.clone());
+                    }
                 }
             }
-            for key in current.keys() {
-                if !c.entries.contains_key(&(map.to_string(), key.clone())) {
-                    deletes.push(json!({"op": "delete", "object": OBJECT, "map": map, "key": key}));
-                }
+            let gone = current.keys().filter(|key| !c.entries.contains_key(&(map.to_string(), key.to_string())));
+            let gone = gone.map(|key| json!({"op": "delete", "object": OBJECT, "map": map, "key": key}));
+            if current.len() + added >= size {
+                full.extend(gone.chain(puts));
+            } else {
+                ops.extend(puts);
+                deletes.extend(gone);
+            }
+            if map == IFACES {
+                ifaces = current;
             }
         }
+        ops.extend(full);
+        ops.extend(deletes);
         let current = self.sentinel().unwrap_or(0);
-        if puts.is_empty() && deletes.is_empty() && current == generation {
+        if ops.is_empty() && current == generation {
             // A new worker instance found the maps as they were left.
             self.st.steer_written = Some(c.entries.clone());
             self.st.steer_generation = generation;
@@ -703,8 +907,6 @@ impl<'a> Ctx<'a> {
         }
         // An empty plan goes back to generation 0: nothing left to check.
         let next = if c.entries.is_empty() { 0 } else { generation.max(current) + 1 };
-        let mut ops = puts;
-        ops.extend(deletes);
         ops.push(json!({"op": "put", "object": OBJECT, "map": CONFIG_MAP, "key": u32hex(0), "value": u64hex(next)}));
         for chunk in ops.chunks(TX_LIMIT) {
             self.host.call("ebpf.mapTransaction", json!([{"operations": chunk}]))?;
@@ -732,17 +934,20 @@ impl<'a> Ctx<'a> {
         let plan = self.steer_plan()?;
         let applied = exits(&leases, self.ipv6_route);
         let compiled = self.compile_plan(&plan, &applied)?;
+        self.report_overflow(&compiled);
         let saved = Saved::load(self)?;
-        let generation = saved.generation;
+        let (generation, dated) = (saved.generation, saved.places.is_none());
+        let mut saved = saved.upgraded(&compiled);
         let active = !compiled.steer.is_empty();
         // Maps before hooks, so a hook never runs on maps of an older plan;
         // an object that is not loaded yet gets its maps after the hooks.
-        let written = match self.write_steer_maps(&compiled, generation) {
+        let written = match self.write_steer_maps(&compiled, &saved) {
             Ok(n) => Some(n),
             Err(err) if not_loaded(&err) => None,
             Err(err) => return Err(err),
         };
         self.st.steer_holders = compiled.holders.clone();
+        self.st.steer_switches = compiled.switches.clone();
         // The hook that runs has the new maps now, whatever fails below.
         if written.is_some() {
             self.publish_assignments(&plan, &applied);
@@ -754,7 +959,7 @@ impl<'a> Ctx<'a> {
         self.steer_bindings(&compiled)?;
         let next = match written {
             Some(n) => n,
-            None if active => self.write_steer_maps(&compiled, generation)?,
+            None if active => self.write_steer_maps(&compiled, &saved)?,
             None => {
                 // No hook and no object: the next sync that turns a hook on
                 // writes the maps.
@@ -769,12 +974,37 @@ impl<'a> Ctx<'a> {
         self.proxy_share(active, &destinations);
         self.publish_assignments(&plan, &applied);
         let egress: Vec<u64> = applied.values().map(|e| e.egress_id).collect();
-        let current = next == generation && saved.selectors == compiled.selectors && saved.places.as_ref() == Some(&compiled.places);
-        self.steer_evict(&saved.upgraded(&compiled), &compiled, &egress);
+        let current = !dated && next == generation && saved.selectors == compiled.selectors && saved.places.as_ref() == Some(&entered(&compiled.places));
+        // Without its entry a client had no choice, or another one: whatever
+        // the plan says about it now, that is new.
+        for selector in std::mem::take(&mut self.st.steer_lost) {
+            if let Some(sig) = saved.selectors.get_mut(&selector) {
+                sig.clear();
+            }
+        }
+        self.steer_evict(&saved, &compiled, &egress);
         if !current {
-            self.host.kv_set(STATE_KEY, &json!({"generation": next, "selectors": compiled.selectors, "places": compiled.places}))?;
+            self.host.kv_set(STATE_KEY, &state(next, &compiled))?;
         }
         direct.map(|_| ())
+    }
+
+    /// Says once which interfaces the maps have no room for.
+    fn report_overflow(&mut self, c: &Compiled) {
+        let overflow = c.overflow();
+        if self.st.steer_overflow != overflow {
+            if let Some(problem) = &overflow {
+                self.host.error(&format!("Steering is incomplete: {problem}"));
+            }
+            self.st.steer_overflow = overflow;
+        }
+    }
+
+    /// Whether clients may be going past their exits because the maps lost
+    /// what was written to them, as in a cold start, or because an update
+    /// brought a map that nobody has filled yet.
+    pub(crate) fn steer_maps_unsure(&self) -> bool {
+        Saved::load(self).is_ok_and(|saved| saved.generation > 0) && (self.st.steer_written.is_none() || self.sentinel().ok() == Some(0))
     }
 
     /// Writes the assignments when they changed. Steering works without, so a
@@ -878,13 +1108,16 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Whether an address event changes what steer_own_v6 has to hold. Most
-    /// only renew the lifetime of an address.
-    pub(crate) fn own_v6_changes(&self, event: &Value) -> bool {
+    /// Whether an address event changes what steer_own_v6 or steer_ports has to
+    /// hold. Most only renew the lifetime of an address.
+    pub(crate) fn addresses_change(&self, event: &Value) -> bool {
         let payload = g(event, "payload");
         let operation = text(payload, "operation");
         if operation == "resync" {
             return self.st.steer_active;
+        }
+        if operation != "delete" && self.st.steer_switches.contains(text(payload, "interface")) && routes(text(payload, "address")) {
+            return true;
         }
         if !self.st.steer_holders.contains(text(payload, "interface")) {
             return false;
@@ -902,9 +1135,9 @@ impl<'a> Ctx<'a> {
     /// entered by those that came or went and leaves the others alone. A
     /// large change evicts per interface and per VPN egress target instead.
     fn steer_evict(&self, old: &Saved, c: &Compiled, egress: &[u64]) {
-        let nowhere = BTreeMap::new();
+        let (nowhere, after) = (Entered::new(), entered(&c.places));
         let before = old.places.as_ref().unwrap_or(&nowhere);
-        let entered = |places: &BTreeMap<String, Place>, group: &str| -> BTreeSet<u64> { places.get(group).into_iter().flat_map(|place| place.values().copied()).collect() };
+        let entered = |places: &Entered, group: &str| places.get(group).cloned().unwrap_or_default();
         let (changed, kept): (BTreeSet<&String>, BTreeSet<&String>) =
             old.selectors.keys().chain(c.selectors.keys()).partition(|selector| old.selectors.get(*selector) != c.selectors.get(*selector));
         let many = changed.len() > EVICT_EACH_MAX;
@@ -920,36 +1153,47 @@ impl<'a> Ctx<'a> {
             match client(selector) {
                 Some(filter) if !many => filters.push(filter),
                 Some(_) => {}
-                None => interfaces.extend(entered(before, selector).union(&entered(&c.places, selector))),
+                None => interfaces.extend(entered(before, selector).union(&entered(&after, selector))),
             }
         }
         if many {
-            interfaces.extend(before.values().chain(c.places.values()).flat_map(|place| place.values()));
+            interfaces.extend(before.values().chain(after.values()).flatten());
             // Flows of clients no rule steers any more, wherever they entered.
             filters.extend(egress.iter().map(|id| json!({"egress_id": id})));
         }
         for selector in kept.iter().filter(|selector| client(selector).is_none()) {
-            interfaces.extend(entered(before, selector).symmetric_difference(&entered(&c.places, selector)));
+            interfaces.extend(entered(before, selector).symmetric_difference(&entered(&after, selector)));
         }
         let clients: Vec<Value> = kept.iter().filter_map(|selector| client(selector)).collect();
-        let moved: Vec<u64> = entered(before, SCOPE).symmetric_difference(&entered(&c.places, SCOPE)).filter(|index| !interfaces.contains(index)).copied().collect();
-        if clients.len() * moved.len() > EVICT_EACH_MAX {
+        let moved: BTreeSet<u64> = entered(before, SCOPE).symmetric_difference(&entered(&after, SCOPE)).filter(|index| !interfaces.contains(index)).copied().collect();
+        let there = self.any_ifindex(&moved);
+        if clients.len() * there.len() > EVICT_EACH_MAX {
             interfaces.extend(moved);
         } else {
-            for index in &moved {
+            for indexes in &there {
                 filters.extend(clients.iter().cloned().map(|mut filter| {
-                    filter["in_ifindex"] = json!(index);
+                    filter["in_ifindex"] = indexes.clone();
                     filter
                 }));
             }
         }
-        // By index: an interface may be gone by now, and its name with it.
-        filters.extend(interfaces.iter().map(|index| json!({"in_ifindex": index})));
+        filters.extend(self.any_ifindex(&interfaces).into_iter().map(|indexes| json!({"in_ifindex": indexes})));
         for filter in filters {
             if let Err(err) = self.host.call("dataplane.flows.evict", json!([filter])) {
                 self.host.warn(&format!("Steering flow eviction failed: {err}"));
             }
         }
+    }
+
+    /// The `in_ifindex` conditions for flows that entered by any of these: each
+    /// is a walk over the flow table, and a host that takes a list needs one.
+    /// By index, since an interface may be gone by now, and its name with it.
+    fn any_ifindex(&self, indexes: &BTreeSet<u64>) -> Vec<Value> {
+        if self.evict_lists && indexes.len() > 1 {
+            let indexes: Vec<u64> = indexes.iter().copied().collect();
+            return indexes.chunks(EVICT_LIST_MAX).map(|some| json!(some)).collect();
+        }
+        indexes.iter().map(|index| json!(index)).collect()
     }
 
     // ------------------------------------------------------------ actions
@@ -971,7 +1215,7 @@ impl<'a> Ctx<'a> {
         let exit_list: Vec<Value> =
             exits.iter().map(|(key, e)| json!({"key": key, "egress_id": e.egress_id, "interface": e.local, "ipv6_route": e.route_v6})).collect();
         Ok(json!({"plan": plan, "exits": exit_list, "targets": targets, "interfaces": candidates, "missing": compiled.missing,
-            "missing_exits": compiled.missing_exits, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer,
+            "missing_exits": compiled.missing_exits, "unsteered": compiled.unsteered, "active": !compiled.steer.is_empty(), "steer_interfaces": compiled.steer,
             "flow_cache": FLOW_CACHE_MODE, "ipv6_route_supported": self.ipv6_route, "direct": self.direct_view(&plan)?}))
     }
 
@@ -984,6 +1228,14 @@ impl<'a> Ctx<'a> {
         let previous = self.steer_plan()?;
         let profiles = self.host.resources_list("profiles")?;
         let plan = normalize(js::or(g(payload, "plan"), payload), &previous, &exit_keys(&profiles))?;
+        let exits = exits(&self.all_leases()?, self.ipv6_route);
+        let compiled = self.compile_plan(&plan, &exits)?;
+        if let Some(problem) = compiled.overflow() {
+            // A bridge that outgrew the maps does not lock the plan in force.
+            if compiled.overflows_past(&self.compile_plan(&previous, &exits)?) {
+                return Err(fail("steer_too_many_ports", &problem));
+            }
+        }
         self.direct_check_plan(&plan, &previous)?;
         if js::stable_json(&plan) != js::stable_json(&previous) {
             self.host.resources_set(RESOURCE, PLAN, &plan, true)?;

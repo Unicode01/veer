@@ -59,12 +59,16 @@ const MAP: &str = "tunnel_links";
 const REPAIR_TIMER: &str = "tunnel_repair";
 const EVENT_TIMER: &str = "tunnel_event";
 const RETRY_TIMER: &str = "tunnel_retry";
+const STEER_TIMER: &str = "steer_retry";
 const MAP_TIMER: &str = "tunnel_maps";
 const HOOK_IN: &str = "tunnel-links";
 const HOOK_DIRECT_OUT: &str = "tunnel-direct-out";
 const SAFETY_REPAIR_MS: u64 = 300000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 const PENDING_RETRY_MS: u64 = 1000;
+/// How often a failed steering sync is tried again after that time; then it
+/// is left to the map check.
+const STEER_RETRIES: u32 = 10;
 const MAP_CHECK_MS: u64 = 5000;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60000;
@@ -77,6 +81,8 @@ const LOGS_CURSOR_FEATURE: &str = "control.process.logs_cursor.v1";
 const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
 /// `tcp_listener_port` of egress targets.
 const TCP_LISTENER_FEATURE: &str = "dataplane.egress_targets.tcp_listener.v1";
+/// A list for the `in_ifindex` of dataplane.flows.evict.
+const EVICT_LISTS_FEATURE: &str = "dataplane.flow_evict.interfaces.v1";
 const BINARY_INTERFACE_FEATURE: &str = "control.process_binaries.interface.v1";
 /// `resolvers` lists of net.http.request and process.binaryInstall.
 const DNS_RESOLVERS_FEATURE: &str = "control.dns_resolvers.v1";
@@ -92,6 +98,7 @@ struct HostFeatures {
     logs_cursor: bool,
     ipv6_route: bool,
     tcp_listener: bool,
+    evict_lists: bool,
     files: bool,
     dns_resolvers: bool,
     /// The host downloads through HTTP and SOCKS5 proxies.
@@ -132,6 +139,16 @@ pub struct VpnCore {
     steer_failed: Option<String>,
     /// The interfaces whose addresses the hook knows as the router's own.
     steer_holders: BTreeSet<String>,
+    /// The bridges that only switch, as far as is known: with an address one
+    /// is the router of its ports.
+    steer_switches: BTreeSet<String>,
+    /// How often the sync was tried again at once.
+    steer_retries: u32,
+    /// Clients whose entries were not in the maps; their flows still have to
+    /// move.
+    steer_lost: BTreeSet<String>,
+    /// What the maps have no room for, as last logged.
+    steer_overflow: Option<String>,
     /// The proxied-address maps shared with dns_core, by kernel ID.
     proxy_shared: Option<(u64, u64)>,
     /// The steering assignments as last written; None until then.
@@ -183,6 +200,10 @@ impl Plugin for VpnCore {
             steer_active: false,
             steer_failed: None,
             steer_holders: BTreeSet::new(),
+            steer_switches: BTreeSet::new(),
+            steer_retries: 0,
+            steer_lost: BTreeSet::new(),
+            steer_overflow: None,
             proxy_shared: None,
             steer_published: None,
             steer_unverified: false,
@@ -211,6 +232,7 @@ impl Plugin for VpnCore {
                 logs_cursor: has(LOGS_CURSOR_FEATURE),
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
                 tcp_listener: has(TCP_LISTENER_FEATURE),
+                evict_lists: has(EVICT_LISTS_FEATURE),
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
                 http_proxy: has(webproxy::FEATURE),
@@ -229,6 +251,7 @@ impl Plugin for VpnCore {
             logs_cursor: f.logs_cursor,
             ipv6_route: f.ipv6_route,
             tcp_listener: f.tcp_listener,
+            evict_lists: f.evict_lists,
             files: f.files,
             dns_resolvers: f.dns_resolvers,
             http_proxy: f.http_proxy,
@@ -255,7 +278,7 @@ impl Plugin for VpnCore {
                 Ok(Outcome::Done)
             }
             "onAddrEvent" => {
-                if veer_plugin::netconf::events(c).iter().any(|event| ctx.own_v6_changes(event)) {
+                if veer_plugin::netconf::events(c).iter().any(|event| ctx.addresses_change(event)) {
                     ctx.arm_event_check()?;
                 }
                 Ok(Outcome::Done)
@@ -294,6 +317,7 @@ pub struct Ctx<'a> {
     logs_cursor: bool,
     ipv6_route: bool,
     tcp_listener: bool,
+    evict_lists: bool,
     files: bool,
     dns_resolvers: bool,
     /// The host downloads through HTTP and SOCKS5 proxies.
@@ -1074,14 +1098,31 @@ impl<'a> Ctx<'a> {
         if self.st.changing {
             return Ok(());
         }
+        // First, because the exits take a while and their clients leave by the
+        // default uplink meanwhile.
+        if self.steer_maps_unsure() {
+            self.sync_steering();
+        }
         self.st.steer_batch = true;
         let outcome = self.reconcile_exits();
         self.st.steer_batch = false;
         self.sync_steering();
         self.arm_steer_check()?;
+        self.st.steer_retries = 0;
+        self.arm_steer_retry()?;
         self.arm_subscriptions()?;
         self.arm_rule_sources()?;
         outcome
+    }
+
+    /// In an update the host loads the new object, and the maps that come with
+    /// it, only after the reconcile pass.
+    fn arm_steer_retry(&mut self) -> Result<()> {
+        if self.st.steer_failed.is_some() && self.st.steer_retries < STEER_RETRIES {
+            self.st.steer_retries += 1;
+            self.host.timer_set_timeout(STEER_TIMER, PENDING_RETRY_MS, &json!({}))?;
+        }
+        Ok(())
     }
 
     /// Steering without an applied exit still blackholes its devices, so its
@@ -1147,8 +1188,11 @@ impl<'a> Ctx<'a> {
         if self.st.steer_batch {
             return;
         }
+        let before = self.st.steer_failed.take();
         if let Err(err) = self.steer_sync() {
-            self.host.error(&format!("Steering sync failed: {err}"));
+            if before != Some(err.to_string()) {
+                self.host.error(&format!("Steering sync failed: {err}"));
+            }
         }
     }
 
@@ -1171,12 +1215,22 @@ impl<'a> Ctx<'a> {
             self.steer_check()?;
             return self.rest_map_timer();
         }
+        if name == STEER_TIMER {
+            if self.st.steer_failed.is_some() {
+                self.sync_steering();
+            }
+            return self.arm_steer_retry();
+        }
         // Stop timers this version no longer arms, such as wg_repair from 0.9.0.
         if name != REPAIR_TIMER && name != EVENT_TIMER && name != RETRY_TIMER {
             if !name.is_empty() {
                 self.host.timer_clear(name)?;
             }
             return Ok(());
+        }
+        // As in on_reconcile.
+        if self.steer_maps_unsure() {
+            self.sync_steering();
         }
         self.st.steer_batch = true;
         let outcome = self.repair_exits();
@@ -1304,7 +1358,7 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, STEER_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
             self.host.timer_clear(name)?;
         }
         self.clear_map_timer()?;

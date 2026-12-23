@@ -909,13 +909,23 @@
     const key='health.reason.'+result.reason;
     return result.reason && Object.prototype.hasOwnProperty.call(I.messages['zh-CN'],key)?T(key,{code:result.status_code}):result.message;
   }
+  // A refresh that comes due while nobody sees the page is made up for once
+  // when it is shown again.
+  const unseen=new Set();
+  function later(refresh,ms) { return setTimeout(()=>{if(document.hidden)unseen.add(refresh);else refresh();},ms); }
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)return;const due=[...unseen];unseen.clear();due.forEach(refresh=>refresh());});
+  const pollHealth=()=>{refreshHealth().catch(failed);};
+  // A background poll stays quiet on failure; the next one or a reload reports it.
+  const pollRuntime=()=>{refreshRuntime().catch(scheduleRuntime);};
+  const pollStatus=()=>{reload().catch(failed);};
+  const pollCore=()=>{refreshCore().catch(failed);};
   async function refreshHealth() {
     clearTimeout(healthPoll);
     const response=await F.action('health_status',{});
     healthStates={};((response.result || {}).items || []).forEach(value=>{healthStates[value.key]=value;});
     records.forEach(r=>fillState(r.key));
     const values=Object.values(healthStates), checking=values.some(v=>v.state==='checking');
-    if(checking || values.some(v=>v.settings.enabled))healthPoll=setTimeout(()=>refreshHealth().catch(failed),checking?1000:5000);
+    if(checking || values.some(v=>v.settings.enabled))healthPoll=later(pollHealth,checking?1000:5000);
     F.requestResize();
   }
   function statusError(status) {
@@ -1043,8 +1053,7 @@
   }
   function scheduleRuntime() {
     clearTimeout(runtimePoll);
-    // A background poll stays quiet on failure; the next one or a reload reports it.
-    runtimePoll=setTimeout(()=>{if(document.hidden)scheduleRuntime();else refreshRuntime().catch(()=>scheduleRuntime());},15000);
+    runtimePoll=later(pollRuntime,15000);
   }
   const nodeText=n=>M.nodeLabel(n,T);
   function detailRows(rows) {
@@ -1260,17 +1269,16 @@
   const API_POLL_MS=2000, API_POLL_MAX_MS=60000, API_POLL_PAUSE_AFTER=6, API_CONN_LIMIT=50, API_RULE_LIMIT=100, API_CHIPS=64;
   let apiView=null, apiPollFailures=0, apiPollPaused=false, apiSort='traffic', apiFilterTimer=0, apiConnSeq=0, apiRuleSeq=0;
   const apiPollWait=() => Math.min(API_POLL_MAX_MS,API_POLL_MS*2**apiPollFailures);
-  function stopApiPoll() { clearTimeout(apiPoll); apiPoll=null; }
+  function stopApiPoll() { clearTimeout(apiPoll); unseen.delete(pollApiOnce); apiPoll=null; }
   function scheduleApiPoll() {
     stopApiPoll();
     if (!apiAuto || apiPollPaused || !apiState || apiPanel.hidden) return;
-    apiPoll=setTimeout(pollApiOnce,apiPollWait());
+    apiPoll=later(pollApiOnce,apiPollWait());
   }
   async function pollApiOnce() {
     apiPoll=null;
     const key=apiState && apiState.key;
     if (!key || apiPanel.hidden) return;
-    if (document.visibilityState==='hidden') {scheduleApiPoll();return;}
     const ok=await refreshApiConnections(key).catch(()=>false);
     if (!apiState || apiState.key!==key) return;
     if (ok) apiPollFailures=0;
@@ -1733,7 +1741,7 @@
     const shape=JSON.stringify([records,statuses]);
     if(shape!==listShape || !list.querySelector('.vpn-outlet, .vpn-empty')){listShape=shape;renderList();}
     clearTimeout(statusPoll);
-    if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=setTimeout(()=>reload().catch(failed),2500);
+    if(state.some(r=>r.data && r.data.phase==='starting'))statusPoll=later(pollStatus,2500);
     await Promise.all([refreshHealth(),refreshRuntime(),refreshTargets()]);
     settled('outlets');F.requestResize();
   }
@@ -1818,13 +1826,14 @@
       h('div',{className:'vpn-heading'},[titleRow('h2',T('steer.title'),T('steer.intro'),' '),pill(T(s.active?'steer.on':'steer.off'),s.active?'live':'off')]),
       s.active?node('p','vpn-status-line',T('steer.active',{interfaces:(s.steer_interfaces || []).join(', ') || '—'})):null,
       (s.missing || []).length?node('p','vpn-pending',T('steer.missingList',{names:s.missing.join(', ')})):null,
+      (s.unsteered || []).length?node('p','vpn-pending',T('steer.unsteeredList',{names:s.unsteered.join(', ')})):null,
       titleRow('h3',T('steer.interfaces'),T('steer.interfaces.help')),
       names.size?ifaces:node('p','vpn-subtle',T('steer.noInterfaces')),
       node('h3','vpn-section-title veer-section-title',T('steer.rules')),
       exits.length?null:node('p','vpn-pending',T('steer.noExits')),
       steerRules.length?h('div',{className:'vpn-steer-rules'},steerRules.map((rule,i)=>steerRow(rule,i,exits,applied))):node('p','vpn-subtle',T('steer.noRules')),steerIfaces,
       actions([button(T('steer.addRule'),async()=>{
-        if (steerRules.length>=256) throw new Error(T('steer.maxRules'));
+        if (steerRules.length>=255) throw new Error(T('steer.maxRules'));
         steerRules.push({match:'mac',value:'',action:'exit',exit:exits[0] || '',ipv6:'block',enabled:true,remark:''});renderSteering();
       },true)]),
       field(T('steer.bypass'),bypassInput,T('steer.bypass.help'),true),
@@ -1998,7 +2007,7 @@
     const response=await F.action('core_status',{driver});
     if(sequence!==coreSequence || driver!==coreDriver)return;
     if(!response || !response.result)throw new Error(T('error.coreStatus'));
-    if(setCoreStatus(response.result))corePoll=setTimeout(()=>refreshCore().catch(failed),1500);
+    if(setCoreStatus(response.result))corePoll=later(pollCore,1500);
   }
   function focusCore(id) {
     coreDriver=id;coreName.textContent=M.drivers[id].name;

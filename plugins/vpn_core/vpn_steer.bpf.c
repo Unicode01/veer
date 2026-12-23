@@ -77,6 +77,18 @@ struct steer_port {
 	__u16 pad;
 };
 
+/* The interfaces of interface rules, and the ports of those that are bridges.
+ * src/steer.rs knows the sizes of the maps it writes. */
+struct bpf_map_def SEC("maps") steer_links = {
+	.type = BPF_MAP_TYPE_HASH,
+	.key_size = sizeof(__u32),
+	.value_size = sizeof(struct steer_choice),
+	.max_entries = 1024,
+};
+
+/* The first entries of steer_links once more, looked at for what that does not
+ * have. Versions up to 0.24.0 know only this map: an update brings it filled,
+ * next to an empty steer_links, and a step back finds it filled. */
 struct bpf_map_def SEC("maps") steer_ifaces = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(__u32),
@@ -107,7 +119,8 @@ struct bpf_map_def SEC("maps") steer_src_v6 = {
 	.map_flags = BPF_F_NO_PREALLOC,
 };
 
-/* Port ifindex of a steered bridge -> the bridge's MAC. */
+/* Port ifindex of a bridge, steered as a whole or at this port -> the bridge's
+ * MAC. */
 struct bpf_map_def SEC("maps") steer_ports = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(__u32),
@@ -238,6 +251,8 @@ static __always_inline void steer_v4(struct __sk_buff *skb, const struct veer_pa
 		choice = veer_bpf_map_lookup_elem(&steer_src_v4, &key);
 	}
 	if (!choice)
+		choice = veer_bpf_map_lookup_elem(&steer_links, &ifindex);
+	if (!choice)
 		choice = veer_bpf_map_lookup_elem(&steer_ifaces, &ifindex);
 	if (!choice || (choice->flags & STEER_F_DIRECT) || !choice->egress_id)
 		return;
@@ -268,6 +283,8 @@ static __always_inline int steer_v6(struct __sk_buff *skb, const struct veer_pac
 		__builtin_memcpy(key.addr, ip->saddr, 16);
 		choice = veer_bpf_map_lookup_elem(&steer_src_v6, &key);
 	}
+	if (!choice)
+		choice = veer_bpf_map_lookup_elem(&steer_links, &ifindex);
 	if (!choice)
 		choice = veer_bpf_map_lookup_elem(&steer_ifaces, &ifindex);
 	if (!choice || (choice->flags & STEER_F_DIRECT))

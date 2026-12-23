@@ -62,9 +62,57 @@ impl Env {
         self.st().inventory.retain(|l| l["name"] != name);
     }
 
+    /// Maps with the room they have in the kernel: as the host, it takes a
+    /// transaction back that has an entry too many.
+    fn full_size_maps(&self) {
+        let w = self.w.clone();
+        self.fake().adapter("ebpf.mapTransaction", move |args| {
+            let mut st = w.lock().unwrap();
+            let ops = js::array(&args[0]["operations"]);
+            assert!(ops.len() <= 256);
+            let before = st.steer.clone();
+            for op in &ops {
+                let (name, key) = (js::string(&op["map"]), js::string(&op["key"]));
+                if op["object"] != "vpn_steer" {
+                    assert_eq!(op["op"], "put");
+                    st.map.insert(key, js::string(&op["value"]));
+                    continue;
+                }
+                let map = st.steer.entry(name.clone()).or_default();
+                if op["op"] == "put" {
+                    map.insert(key, js::string(&op["value"]));
+                } else {
+                    map.remove(&key);
+                }
+                if map.len() > max_entries(&name) {
+                    st.steer = before;
+                    return Err(format!("ebpf.mapTransaction: put map {name}: argument list too long"));
+                }
+                st.steer_writes += 1;
+            }
+            Ok(json!({}))
+        });
+    }
+
+    /// Another worker instance takes over, as after a restart of the daemon.
+    fn new_worker(&mut self) {
+        self.h = Harness::<VpnCore>::load(MANIFEST, self.h.fake.clone());
+    }
+
+    fn errors(&self) -> Vec<String> {
+        self.fake().logs().into_iter().filter(|(level, _)| matches!(level, veer_plugin::LogLevel::Error)).map(|(_, text)| text).collect()
+    }
+
     fn generation(&self) -> String {
         self.steer_map("steer_config").get("00000000").cloned().unwrap_or_default()
     }
+}
+
+/// The entries a map of vpn_steer.bpf.c has room for.
+fn max_entries(map: &str) -> usize {
+    let source = include_str!("../../vpn_steer.bpf.c");
+    let definition = source.split_once(&format!("SEC(\"maps\") {map} = {{")).unwrap_or_else(|| panic!("no map {map}")).1;
+    definition.split_once(".max_entries = ").unwrap().1.split(',').next().unwrap().parse().unwrap()
 }
 
 fn plan(rules: Value) -> Value {
@@ -126,7 +174,7 @@ fn rules_compile_into_the_steering_maps_and_bind_only_new_flows_steer_hook() {
         h.steer_map("steer_src_v4"),
         BTreeMap::from([("1b000000c0a80140".to_string(), choice(64001, 0)), ("20000000c0a80109".to_string(), choice(0, 1))])
     );
-    assert_eq!(h.steer_map("steer_ifaces"), BTreeMap::from([("32000000".to_string(), choice(64001, 2))]));
+    assert_eq!(h.steer_map("steer_links"), BTreeMap::from([("32000000".to_string(), choice(64001, 2))]));
     assert_eq!(h.steer_map("steer_bypass_v4"), BTreeMap::from([("080000000a000000".to_string(), "01000000".to_string())]));
     assert_eq!(h.generation(), "0100000000000000");
 
@@ -252,6 +300,8 @@ fn a_reloaded_object_gets_its_maps_back_from_the_map_check() {
     assert_eq!(h.st().steer_writes, writes, "an intact object is only read");
     h.st().steer.clear();
     h.timer("tunnel_maps");
+    // What was opened on empty maps took the default uplink.
+    assert_eq!(h.evictions(), [json!({"client_mac": MAC}), json!({"in_ifindex": 50})]);
     let mut restored = h.st().steer.clone();
     assert_eq!(restored["steer_config"]["00000000"], "0200000000000000");
     // The direct table (entry 1 is what it was built from) is back as well.
@@ -265,7 +315,198 @@ fn a_reloaded_object_gets_its_maps_back_from_the_map_check() {
     h.h.plugin.steer_written = None;
     h.timer("tunnel_maps");
     assert_eq!(h.st().steer_writes, writes);
-    assert!(h.evictions().is_empty(), "restoring maps moves no flows");
+    assert!(h.evictions().is_empty(), "intact maps move no flows");
+}
+
+/// The place of the first call of `method` whose arguments mention `what`.
+fn first_call(h: &Env, method: &str, what: &str) -> usize {
+    h.fake().calls().iter().position(|(name, args)| name == method && args.to_string().contains(what)).unwrap_or_else(|| panic!("no {method} with {what}"))
+}
+
+#[test]
+fn a_cold_start_fills_the_maps_before_it_applies_the_exits() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([
+        {"match": "mac", "value": MAC, "exit": "default"},
+        {"match": "source", "value": "192.168.1.9", "action": "direct"},
+        {"match": "interface", "value": "br-lan", "exit": "default"}
+    ])));
+    h.evictions();
+    let maps = |h: &Env| -> BTreeMap<_, _> { h.st().steer.clone().into_iter().filter(|(name, _)| name != "steer_config").collect() };
+    let expected = maps(&h);
+    h.st().steer.clear();
+    h.new_worker();
+    h.fake().clear_calls();
+    h.reconcile();
+    assert_eq!(maps(&h), expected);
+    assert!(first_call(&h, "ebpf.mapTransaction", "vpn_steer") < first_call(&h, "plugins.services.resolve", "wan.adapter"));
+    // The hook ran on empty maps until then: every client starts over.
+    let all = [json!({"client_ip": "192.168.1.9/32"}), json!({"client_mac": MAC}), json!({"in_ifindex": 50}), json!({"in_ifindex": 60}), json!({"in_ifindex": 62})];
+    assert_eq!(h.evictions(), all);
+
+    // The maps outlive a hot restart: nothing is written and nobody moves.
+    let writes = h.st().steer_writes;
+    h.new_worker();
+    h.fake().clear_calls();
+    h.reconcile();
+    h.timer("tunnel_maps");
+    assert_eq!(h.st().steer_writes, writes);
+    assert!(h.evictions().is_empty());
+    assert!(!h.fake().calls_to("kv.set").iter().any(|args| args[0] == "steer_state"));
+
+    // An object that is not there yet does not keep the exits from starting.
+    h.st().steer.clear();
+    h.st().steer_unloaded = true;
+    h.new_worker();
+    h.fake().clear_calls();
+    h.reconcile();
+    first_call(&h, "plugins.services.resolve", "wan.adapter");
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.errors().len(), 1, "{:?}", h.errors());
+    // It is about to be loaded: the next try is not left to the map check.
+    // It takes the host more than a second, and nothing else is repaired.
+    h.fake().clear_calls();
+    for _ in 0..2 {
+        assert_eq!(h.timers()["steer_retry"]["delay_ms"], 1000);
+        h.fake().clear_timers();
+        h.timer("steer_retry");
+    }
+    assert!(h.fake().calls_to("plugins.services.resolve").is_empty());
+    assert_eq!(h.errors().len(), 1, "{:?}", h.errors());
+    h.st().steer_unloaded = false;
+    h.fake().clear_timers();
+    h.timer("steer_retry");
+    assert_eq!(maps(&h), expected);
+    assert_eq!(h.evictions(), all);
+    assert!(!h.timers().contains_key("steer_retry"));
+
+    // What never loads is left to the map check after a while.
+    h.st().steer.clear();
+    h.st().steer_unloaded = true;
+    h.new_worker();
+    h.reconcile();
+    let mut tries = 0;
+    while h.timers().contains_key("steer_retry") {
+        tries += 1;
+        h.fake().clear_timers();
+        h.timer("steer_retry");
+    }
+    assert_eq!(tries, 10);
+
+    // A repair in the meantime does not let the clients wait either.
+    h.st().steer_unloaded = false;
+    h.fake().clear_calls();
+    h.timer("tunnel_event");
+    assert_eq!(maps(&h), expected);
+    assert!(first_call(&h, "ebpf.mapTransaction", "vpn_steer") < first_call(&h, "net.link.get", "veerwg1"));
+}
+
+/// An update keeps the maps both versions know. After one from 0.24.0 or
+/// before steer_links is new, and the hook steers by steer_ifaces until it is
+/// filled.
+#[test]
+fn a_map_an_update_brings_is_filled_at_once() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([{"match": "mac", "value": MAC, "exit": "default"}, {"match": "interface", "value": "br-lan", "exit": "default"}])));
+    h.evictions();
+    let links = h.st().steer.remove("steer_links").unwrap();
+    assert_eq!(h.steer_map("steer_ifaces"), links);
+    let writes = h.st().steer_writes;
+    h.new_worker();
+    h.fake().clear_calls();
+    h.reconcile();
+    assert_eq!(h.steer_map("steer_links"), links);
+    assert_eq!(h.st().steer_writes, writes + links.len() + 1, "that map and the generation");
+    assert!(first_call(&h, "ebpf.mapTransaction", "vpn_steer") < first_call(&h, "plugins.services.resolve", "wan.adapter"));
+    assert!(h.evictions().is_empty(), "the rules were in force all along");
+
+    // An interface that was in neither map does move.
+    h.st().steer.get_mut("steer_ifaces").unwrap().remove("3c000000");
+    h.st().steer.remove("steer_links");
+    h.new_worker();
+    h.reconcile();
+    assert_eq!((h.steer_map("steer_ifaces"), h.steer_map("steer_links")), (links.clone(), links));
+    assert_eq!(h.evictions(), [50, 60, 62].map(|index| json!({"in_ifindex": index})));
+}
+
+/// Versions up to 0.24.0 look for the interfaces in steer_ifaces alone, and
+/// what they leave there is what the hook goes by before the next sync.
+#[test]
+fn the_map_of_older_versions_follows_the_interfaces() {
+    let mut h = bridge_exit();
+    h.full_size_maps();
+    let same = |h: &Env| h.steer_map("steer_ifaces") == h.steer_map("steer_links");
+    h.steer_apply(bridge_plan());
+    assert!(same(&h) && h.steer_map("steer_ifaces").len() == 3);
+    h.unplug("lan2");
+    h.timer("tunnel_event");
+    assert!(same(&h) && h.steer_map("steer_ifaces").len() == 2);
+    h.act("teardown", json!({}));
+    assert!(same(&h));
+    // Past its size it has the interfaces that came first.
+    (0..90).for_each(|i| h.port(&format!("tap{i}"), 100 + i));
+    h.timer("tunnel_event");
+    let (ifaces, links) = (h.steer_map("steer_ifaces"), h.steer_map("steer_links"));
+    assert_eq!((ifaces.len(), links.len()), (64, 92));
+    assert!(ifaces.iter().all(|(key, value)| links[key] == *value));
+    assert!(ifaces.contains_key("a1000000") && !ifaces.contains_key("a2000000"));
+    // Nothing goes from steer_links while the hook would still find it there.
+    h.fake().clear_calls();
+    h.steer_apply(plan(json!([])));
+    assert!(h.steer_map("steer_ifaces").is_empty() && h.steer_map("steer_links").is_empty());
+    let deletes: Vec<String> =
+        h.fake().calls_to("ebpf.mapTransaction").iter().flat_map(|args| js::array(&args[0]["operations"])).filter(|op| op["op"] == "delete").map(|op| js::string(&op["map"])).collect();
+    assert!(deletes.iter().rposition(|map| map == "steer_ifaces") < deletes.iter().position(|map| map == "steer_links"), "{deletes:?}");
+}
+
+#[test]
+fn clients_of_lost_maps_still_move_when_the_sync_fails_after_writing_them() {
+    let mut h = bridge_exit();
+    h.steer_apply(plan(json!([{"match": "mac", "value": MAC, "exit": "default"}, {"match": "interface", "value": "br-lan", "exit": "default"}])));
+    h.evictions();
+    let broken = Arc::new(Mutex::new(true));
+    let (what, fake) = (broken.clone(), h.h.fake.clone());
+    h.fake().adapter("resources.set", move |args| {
+        if *what.lock().unwrap() && args[0] == "hook_bindings" { Err("resources.set: attach failed".into()) } else { fake.call_builtin("resources.set", args) }
+    });
+    h.st().steer.clear();
+    h.port("veth_dp0", 29);
+    h.timer("tunnel_maps");
+    assert_eq!(h.steer_map("steer_links").len(), 4);
+    assert!(h.evictions().is_empty());
+    *broken.lock().unwrap() = false;
+    h.timer("tunnel_maps");
+    assert_eq!(h.evictions(), [json!({"client_mac": MAC}), json!({"in_ifindex": 29}), json!({"in_ifindex": 50}), json!({"in_ifindex": 60}), json!({"in_ifindex": 62})]);
+
+    // Also when their rule is gone by then: the entries that were written
+    // moved them to the exit.
+    *broken.lock().unwrap() = true;
+    h.st().steer.clear();
+    h.port("veth_dp1", 30);
+    h.timer("tunnel_maps");
+    assert!(h.evictions().is_empty());
+    *broken.lock().unwrap() = false;
+    h.steer_apply(plan(json!([{"match": "interface", "value": "br-lan", "exit": "default"}])));
+    let evictions = h.evictions();
+    assert!(evictions.contains(&json!({"client_mac": MAC})) && evictions.contains(&json!({"in_ifindex": 60})), "{evictions:?}");
+}
+
+/// The plugin and its program have to agree on the maps.
+#[test]
+fn the_plugin_knows_the_maps_of_its_program() {
+    let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
+    let object = js::array(&manifest["control"]["register"]["ebpf_objects"]).into_iter().find(|o| o["id"] == "vpn_steer").unwrap();
+    let kept: BTreeMap<String, Value> = js::array(&object["state_maps"]).into_iter().map(|map| (js::string(&map["name"]), map)).collect();
+    for (map, size) in crate::steer::MAPS {
+        assert_eq!(size, max_entries(map), "{map}");
+        assert_eq!(kept[map]["policy"], "preserve", "{map}");
+    }
+    // As versions up to 0.24.0 have it: an update from them and a step back
+    // keep it.
+    assert_eq!(kept["steer_ifaces"], json!({"name": "steer_ifaces", "policy": "preserve", "schema_version": 1}));
+    assert_eq!(max_entries("steer_ifaces"), 64);
+    // Below that a full trie takes no change on older kernels.
+    assert!(crate::steer::MAX_RULES < max_entries("steer_src_v4") && crate::steer::MAX_RULES < max_entries("steer_src_v6"));
 }
 
 /// A host with the files `cn.txt` (text), `cn.srs` and `GeoIP.dat`, and
@@ -449,10 +690,10 @@ fn a_recreated_lan_interface_is_steered_by_its_new_ifindex() {
     h.steer_apply(plan(json!([{"match": "interface", "value": "br-lan", "exit": "default"}])));
     h.link_mut("br-lan", |l| l["ifindex"] = json!(77));
     h.timer("tunnel_event");
-    assert_eq!(h.steer_map("steer_ifaces").keys().cloned().collect::<Vec<_>>(), ["4d000000"]);
+    assert_eq!(h.steer_map("steer_links").keys().cloned().collect::<Vec<_>>(), ["4d000000"]);
     h.drop_link("br-lan");
     h.timer("tunnel_event");
-    assert!(h.steer_map("steer_ifaces").is_empty());
+    assert!(h.steer_map("steer_links").is_empty());
     assert!(h.binding("steer")["enabled"] == false);
     let view = h.act("steering_get", json!({}));
     assert_eq!(view["missing"], json!(["br-lan"]));
@@ -476,7 +717,7 @@ fn a_bridge_with_ports_is_steered_at_its_ports() {
     assert_eq!(h.binding("steer")["data"], json!({"hook_id": "steer", "interfaces": ["lan0", "lan1"]}));
     let router = "0200000000320000".to_string();
     assert_eq!(h.steer_map("steer_ports"), BTreeMap::from([("3c000000".to_string(), router.clone()), ("3d000000".to_string(), router)]));
-    assert_eq!(h.steer_map("steer_ifaces").keys().cloned().collect::<Vec<_>>(), ["32000000", "3c000000", "3d000000"]);
+    assert_eq!(h.steer_map("steer_links").keys().cloned().collect::<Vec<_>>(), ["32000000", "3c000000", "3d000000"]);
     let mut evicted: Vec<String> = h.evictions().iter().map(|e| e.to_string()).collect();
     evicted.sort();
     assert_eq!(
@@ -508,6 +749,287 @@ fn bridge_exit() -> Env {
     h
 }
 
+/// A plan that sends br-lan, but not MAC, through the exit.
+fn bridge_plan() -> Value {
+    plan(json!([{"match": "interface", "value": "br-lan", "exit": "default"}, {"match": "mac", "value": MAC, "action": "direct"}]))
+}
+
+#[test]
+fn a_rule_for_a_port_goes_before_the_one_of_its_bridge() {
+    let port = json!({"match": "interface", "value": "lan0", "exit": "default"});
+    let bridge = json!({"match": "interface", "value": "br-lan", "action": "direct"});
+    for rules in [json!([port, bridge]), json!([bridge, port])] {
+        let mut h = bridge_exit();
+        h.steer_apply(plan(rules.clone()));
+        let entries = |own: String| BTreeMap::from([("32000000", choice(0, 1)), ("3c000000", own), ("3e000000", choice(0, 1))].map(|(key, value)| (key.to_string(), value)));
+        assert_eq!(h.steer_map("steer_links"), entries(choice(64001, 2)), "{rules}");
+        assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0", "lan2"]));
+        assert_eq!(h.evictions(), [50, 60, 62].map(|index| json!({"in_ifindex": index})));
+        // Another choice for the bridge is none of the port's business.
+        let mut changed = rules.clone();
+        for rule in changed.as_array_mut().unwrap().iter_mut().filter(|rule| rule["value"] == "br-lan") {
+            *rule = json!({"match": "interface", "value": "br-lan", "exit": "default", "ipv6": "allow"});
+        }
+        h.steer_apply(plan(changed));
+        assert_eq!(h.evictions(), [50, 62].map(|index| json!({"in_ifindex": index})));
+        // Without its own rule the port follows its bridge.
+        h.steer_apply(plan(json!([bridge, port])));
+        h.evictions();
+        h.steer_apply(plan(json!([bridge, {"match": "mac", "value": MAC, "exit": "default"}])));
+        assert_eq!(h.steer_map("steer_links"), entries(choice(0, 1)));
+        assert_eq!(h.evictions(), [json!({"client_mac": MAC}), json!({"in_ifindex": 60})]);
+    }
+}
+
+/// What the bridge switches between two LAN devices is not the router's, also
+/// where only one of its ports is steered.
+#[test]
+fn a_port_steered_by_its_own_name_knows_its_bridge() {
+    let mut h = wg_exit();
+    let bridge = Arc::new(Mutex::new(("bridge", json!(["192.168.1.1/24", "fe80::32/64"]))));
+    let master = bridge.clone();
+    h.fake().adapter("net.link.get", move |args| {
+        let (kind, addresses) = master.lock().unwrap().clone();
+        Ok(match args[0].as_str().unwrap() {
+            "lan0" => json!({"name": "lan0", "ifindex": 60, "kind": "device", "mac": "02:00:00:00:00:60", "master_name": "br-lan"}),
+            name => json!({"name": name, "ifindex": 50, "kind": kind, "mac": "02:00:00:00:00:32", "addresses": addresses}),
+        })
+    });
+    let p = plan(json!([{"match": "interface", "value": "lan0", "exit": "default"}]));
+    h.steer_apply(p.clone());
+    assert_eq!(h.steer_map("steer_ports"), BTreeMap::from([("3c000000".to_string(), "0200000000320000".to_string())]));
+    assert_eq!(h.steer_map("steer_links").keys().cloned().collect::<Vec<_>>(), ["3c000000"]);
+    assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0"]));
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 60})]);
+    // A bond takes everything for itself.
+    *bridge.lock().unwrap() = ("bond", json!(["192.168.1.1/24"]));
+    h.steer_apply(p.clone());
+    assert!(h.steer_map("steer_ports").is_empty());
+
+    // Through a bridge that only switches, as the one before a guest with a
+    // firewall, the router is one behind another port, with another MAC.
+    let event = |h: &mut Env, address: &str| {
+        h.fake().clear_timers();
+        h.h.emit("net.addr", json!({"operation": "update", "interface": "br-lan", "address": address})).unwrap();
+        h.fake().timer("tunnel_event").is_some()
+    };
+    for (addresses, address) in [(json!([]), "192.168.1.1/24"), (json!(["fe80::32/64", "169.254.3.2/16"]), "fd00:1::1/64")] {
+        *bridge.lock().unwrap() = ("bridge", addresses);
+        h.steer_apply(p.clone());
+        assert!(h.steer_map("steer_ports").is_empty());
+        assert_eq!(h.steer_map("steer_links").len(), 1);
+        // Until it gets an address.
+        assert!(!event(&mut h, "fe80::33/64"));
+        assert!(event(&mut h, address));
+        *bridge.lock().unwrap() = ("bridge", json!([address]));
+        h.timer("tunnel_event");
+        assert_eq!(h.steer_map("steer_ports").len(), 1);
+        assert!(!event(&mut h, address));
+    }
+
+    // The port's own rule counts when its bridge is named as well.
+    let lan = |routed: bool| {
+        move |name: &str| {
+            let bridge = name == "fwbr0";
+            Some(crate::steer::Lan {
+                ifindex: if bridge { 70 } else { 71 },
+                mac: if bridge || routed { "020000000046".into() } else { String::new() },
+                switch: (!bridge && !routed).then(|| "fwbr0".to_string()),
+                ports: if bridge { vec![("fwln0".into(), 72), ("tap0".into(), 71)] } else { Vec::new() },
+                ..Default::default()
+            })
+        }
+    };
+    let both = json!({"interfaces": ["fwbr0"], "rules": [
+        {"match": "interface", "value": "tap0", "action": "exit", "exit": "hk", "enabled": true},
+        {"match": "mac", "value": MAC, "action": "exit", "exit": "hk", "enabled": true}
+    ]});
+    let ports = |routed: bool| -> Vec<String> {
+        crate::steer::compile(&both, &BTreeMap::new(), &lan(routed)).entries.into_keys().filter(|(map, _)| map == "steer_ports").map(|(_, key)| key).collect()
+    };
+    assert_eq!(ports(true), ["47000000", "48000000"]);
+    assert_eq!(ports(false), ["48000000"]);
+}
+
+#[test]
+fn a_bridge_with_many_ports_is_steered_at_each_of_them() {
+    let mut h = bridge_exit();
+    h.full_size_maps();
+    (0..68).for_each(|i| h.port(&format!("tap{i}"), 100 + i));
+    h.steer_apply(bridge_plan());
+    assert_eq!(h.steer_map("steer_links").len(), 71);
+    h.evictions();
+    h.port("tap68", 168);
+    h.timer("tunnel_event");
+    assert_eq!(h.steer_map("steer_links").get("a8000000"), Some(&choice(64001, 2)));
+    assert_eq!(js::array(&h.binding("steer")["data"]["interfaces"]).len(), 71);
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 168})]);
+}
+
+#[test]
+fn a_plan_with_more_ports_than_the_maps_hold_is_refused_before_it_is_saved() {
+    let mut h = bridge_exit();
+    h.full_size_maps();
+    lan(&h, "br-guest", 51);
+    h.steer_apply(json!({"interfaces": ["br-guest"], "rules": [{"match": "mac", "value": MAC, "exit": "default"}]}));
+    let (stored, maps) = (h.fake().record("steering", "plan"), h.st().steer.clone());
+    (0..255).for_each(|i| h.port(&format!("tap{i}"), 100 + i));
+    let err = h.steer_err(bridge_plan());
+    assert_eq!(
+        err,
+        "[steer_too_many_ports] at most 256 bridge ports can be steered; past that, blocked IPv6 is blocked between LAN devices as well: tap254"
+    );
+    assert_eq!(h.fake().record("steering", "plan"), stored);
+    assert_eq!(h.st().steer, maps);
+    h.unplug("tap254");
+    h.steer_apply(bridge_plan());
+    assert_eq!((h.steer_map("steer_ports").len(), h.steer_map("steer_links").len()), (256, 257));
+}
+
+/// The plan is in force when its bridge grows past the maps: whatever fits
+/// goes on, and what does not is said once.
+#[test]
+fn a_bridge_that_outgrows_the_maps_is_steered_as_far_as_they_go() {
+    let mut h = bridge_exit();
+    h.full_size_maps();
+    h.steer_apply(bridge_plan());
+    h.evictions();
+    (0..1100).for_each(|i| h.port(&format!("tap{i:04}"), 100 + i));
+    h.timer("tunnel_event");
+    assert_eq!(js::array(&h.binding("steer")["data"]["interfaces"]).len(), 1102, "rules for devices work at every port");
+    // br-lan, lan0, lan2 and the 1021 ports that came first.
+    let links = h.steer_map("steer_links");
+    assert_eq!(links.len(), 1024);
+    let key = |index: u32| index.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert!(links.contains_key(&key(100 + 1020)) && !links.contains_key(&key(100 + 1021)));
+    assert_eq!(h.steer_map("steer_ports").len(), 256);
+    let view = h.act("steering_get", json!({}));
+    assert_eq!(view["unsteered"], json!((1021..1100).map(|i| format!("tap{i}")).collect::<Vec<_>>()));
+    let errors = h.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("Steering is incomplete: interface rules cover at most 1024 "), "{}", errors[0]);
+    assert!(errors[0].contains("the default uplink: tap1021, ") && errors[0].contains(" and 71 more; at most 256 bridge ports "), "{}", errors[0]);
+
+    // It is no failure to try again.
+    h.evictions();
+    let writes = h.st().steer_writes;
+    h.timer("tunnel_maps");
+    h.timer("tunnel_event");
+    h.new_worker();
+    h.reconcile();
+    assert_eq!(h.st().steer_writes, writes);
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.errors().len(), 2, "once per worker");
+
+    // The plan can still be edited, as long as nothing more is left out.
+    let mut rules = bridge_plan()["rules"].clone();
+    rules[1] = json!({"match": "mac", "value": MAC, "exit": "default"});
+    h.steer_apply(plan(rules.clone()));
+    assert_eq!(h.steer_map("steer_macs").len(), 1);
+    lan(&h, "br-guest", 51);
+    rules.as_array_mut().unwrap().push(json!({"match": "interface", "value": "br-guest", "exit": "default"}));
+    assert!(h.steer_err(plan(rules)).starts_with("[steer_too_many_ports] interface rules cover at most 1024 "));
+    h.steer_apply(bridge_plan());
+
+    // The rest of the plan still follows its exit.
+    h.act("teardown", json!({}));
+    assert_eq!(h.steer_map("steer_links")[&key(50)], choice(64999, 2));
+
+    // A port that gets its entry after all moves its flows.
+    h.evictions();
+    h.unplug("tap0000");
+    h.timer("tunnel_event");
+    assert!(h.steer_map("steer_links").contains_key(&key(100 + 1021)));
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 100}), json!({"in_ifindex": 1121})]);
+}
+
+/// An interface of a direct rule is treated the same with and without its
+/// entry.
+#[test]
+fn direct_interfaces_make_room_in_a_full_map() {
+    let exits = BTreeMap::from([("hk".to_string(), crate::steer::Exit { egress_id: 64001, local: "veervpn1".into(), route_v6: false })]);
+    let lan = |name: &str| {
+        let (from, count) = if name == "br-hk" { (2000, 1020) } else { (100, 10) };
+        let ports = (0..count).map(|i| (format!("{name}{i}"), from + i)).collect();
+        Some(crate::steer::Lan { ifindex: from - 1, ports, ..Default::default() })
+    };
+    let rule = |name: &str, action: &str| json!({"match": "interface", "value": name, "action": action, "exit": "hk", "enabled": true});
+    let compiled = crate::steer::compile(&json!({"rules": [rule("br-direct", "direct"), rule("br-hk", "exit")]}), &exits, &lan);
+    let count = |map: &str, choice: String| compiled.entries.iter().filter(|((name, _), value)| name == map && **value == choice).count();
+    assert_eq!((count("steer_links", choice(64001, 2)), count("steer_links", choice(0, 1))), (1021, 3));
+    assert_eq!((count("steer_ifaces", choice(64001, 2)), compiled.entries.len()), (64, 1024 + 64));
+    assert!(compiled.unsteered.is_empty());
+}
+
+/// A state that is too large for the store would fail every sync after it
+/// moved the flows.
+#[test]
+fn the_state_of_the_largest_plan_fits_in_the_store() {
+    let exits = BTreeMap::from([("hk".to_string(), crate::steer::Exit { egress_id: 64001, local: "veervpn1".into(), route_v6: false })]);
+    // The host binds a hook to at most 2,048 interfaces, a bridge has at most
+    // 1,024 ports, and the rules cover as many interfaces.
+    let lan = |name: &str| {
+        let from = if name == "br-a" { 90_000 } else { 95_000 };
+        let ports = (0..1023).map(|i| (format!("{name}-port{i:04}"), from + i)).collect();
+        Some(crate::steer::Lan { ifindex: from - 1, ports, ..Default::default() })
+    };
+    let mut rules: Vec<Value> = (2..crate::steer::MAX_RULES)
+        .map(|i| json!({"match": "source", "value": format!("2001:db8:aaaa:bbbb:cccc:dddd:eeee:{i:04x}/128"), "action": "exit", "exit": "hk", "enabled": true}))
+        .collect();
+    rules.extend(["br-a", "br-b"].map(|name| json!({"match": "interface", "value": name, "action": "exit", "exit": "hk", "enabled": true})));
+    let compiled = crate::steer::compile(&json!({"interfaces": ["br-a", "br-b"], "rules": rules}), &exits, &lan);
+    let state = crate::steer::state(1 << 40, &compiled);
+    let count = |place: &str| state["places"][place].as_object().unwrap().len();
+    assert_eq!((count("scope"), count("if:br-a") + count("if:br-b"), state["selectors"].as_object().unwrap().len()), (2048, 1024, 255));
+    assert!(state.to_string().len() < 64 * 1024, "{}", state.to_string().len());
+}
+
+#[test]
+fn the_binding_of_the_largest_bridges_fits_its_record() {
+    let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
+    let resource = js::array(&manifest["control"]["register"]["resources"]).into_iter().find(|r| r["id"] == "hook_bindings").unwrap();
+    // The kernel gives a bridge at most 1,024 ports.
+    let names: Vec<String> = (0..crate::steer::MAX_INTERFACES * 1024).map(|i| format!("tap-of-guest{i:04}")).collect();
+    let record = json!({"hook_id": "steer", "interfaces": names}).to_string();
+    assert!(record.len() < resource["max_record_bytes"].as_u64().unwrap() as usize, "{}", record.len());
+}
+
+/// Two sets of MAC rules that do not fit in the map together.
+#[test]
+fn a_full_map_makes_room_before_it_takes_new_clients() {
+    let mut h = wg_exit();
+    h.full_size_maps();
+    let device = |i: usize| format!("aa:bb:cc:dd:{:02x}:{:02x}", i >> 8, i & 255);
+    let rules = |devices: std::ops::Range<usize>| plan(devices.map(|i| json!({"match": "mac", "value": device(i), "exit": "default"})).collect());
+    let key = |i: usize| format!("{}0000", device(i).replace(':', ""));
+    let keys = |h: &Env| h.steer_map("steer_macs").keys().cloned().collect::<Vec<_>>();
+    let written = |h: &Env| -> Vec<String> {
+        let calls = h.fake().calls_to("ebpf.mapTransaction");
+        h.fake().clear_calls();
+        calls.iter().flat_map(|args| js::array(&args[0]["operations"])).map(|op| format!("{} {}", js::string(&op["op"]), js::string(&op["map"]))).collect()
+    };
+    h.steer_apply(rules(0..255));
+    written(&h);
+    h.steer_apply(rules(200..455));
+    assert_eq!(keys(&h), (200..455).map(key).collect::<Vec<_>>());
+    let ops = written(&h);
+    assert!(ops[..200].iter().all(|op| op == "delete steer_macs") && ops[200..400].iter().all(|op| op == "put steer_macs"), "{ops:?}");
+    assert_eq!(ops[400..], ["put steer_config"]);
+    // Nor is it full in between: older kernels then change no source rule.
+    h.steer_apply(rules(200..454));
+    written(&h);
+    h.steer_apply(rules(201..456));
+    assert_eq!(written(&h)[..2], ["delete steer_macs", "put steer_macs"]);
+
+    // Where there is room a client is never without its entry.
+    h.steer_apply(rules(200..210));
+    written(&h);
+    h.steer_apply(rules(209..211));
+    let ops = written(&h);
+    assert_eq!((ops[0].as_str(), ops[1].as_str(), ops.last().unwrap().as_str()), ("put steer_macs", "delete steer_macs", "put steer_config"));
+    assert_eq!(ops.len(), 11);
+}
+
 #[test]
 fn a_port_joining_or_leaving_a_bridge_moves_no_flows_of_its_siblings() {
     let mut h = bridge_exit();
@@ -516,7 +1038,7 @@ fn a_port_joining_or_leaving_a_bridge_moves_no_flows_of_its_siblings() {
     h.port("veth_dp0", 29);
     h.timer("tunnel_event");
     assert_eq!(h.binding("steer")["data"]["interfaces"], json!(["lan0", "lan2", "veth_dp0"]), "the new port is steered");
-    assert!(h.steer_map("steer_ifaces").contains_key("1d000000"));
+    assert!(h.steer_map("steer_links").contains_key("1d000000"));
     // What entered there before the hook did took the default WAN.
     assert_eq!(h.evictions(), [json!({"in_ifindex": 29})]);
     // Nothing is left to move when the links are looked at again.
@@ -542,6 +1064,28 @@ fn a_port_joining_or_leaving_a_bridge_moves_no_flows_of_its_siblings() {
         h.evictions(),
         [31, 50, 60, 62].map(|index| json!({"in_ifindex": index}))
     );
+}
+
+/// Each eviction is a walk over the flow table.
+#[test]
+fn a_host_that_takes_lists_walks_its_flows_once() {
+    let mut h = any_fixture("wireguard", Opts { features: Some(vec!["dataplane.flow_evict.interfaces.v1"]), ..Opts::default() });
+    lan(&h, "br-lan", 50);
+    h.link_mut("br-lan", |l| l["address"] = json!("02:00:00:00:00:32"));
+    h.apply();
+    h.port("lan0", 60);
+    h.port("lan2", 62);
+    h.steer_apply(bridge_plan());
+    assert_eq!(h.evictions(), [json!({"client_mac": MAC}), json!({"in_ifindex": [50, 60, 62]})]);
+    // One interface is named as ever, and clients at those that changed.
+    h.port("lan3", 63);
+    h.timer("tunnel_event");
+    assert_eq!(h.evictions(), [json!({"in_ifindex": 63})]);
+    h.steer_apply(plan(json!([{"match": "mac", "value": MAC, "exit": "default"}])));
+    h.evictions();
+    (0..40).for_each(|i| h.port(&format!("tap{i}"), 100 + i));
+    h.timer("tunnel_event");
+    assert_eq!(h.evictions(), [json!({"client_mac": MAC, "in_ifindex": (100..140).collect::<Vec<_>>()})]);
 }
 
 #[test]
@@ -608,6 +1152,14 @@ fn the_state_of_an_older_version_is_taken_over_without_moving_flows() {
     h.reconcile();
     assert!(h.evictions().is_empty());
     assert_eq!(h.state(), current, "kept in the new form");
+    // Versions up to 0.24.0 had the names of the interfaces in it.
+    let mut named = current.clone();
+    named["places"] = json!({"if:br-lan": {"br-lan": 50, "lan0": 60, "lan2": 62}, "scope": {"br-lan": 50, "lan0": 60, "lan2": 62}});
+    h.put_state(&named);
+    h.reconcile();
+    assert!(h.evictions().is_empty());
+    assert_eq!(h.state(), named, "nothing to write");
+    assert_eq!(current["places"]["scope"], json!({"0": 50, "1": 60, "2": 62}));
     // A choice that changed meanwhile still moves its clients.
     let mut changed = old;
     changed["selectors"]["mac:aa:bb:cc:dd:ee:01"] = json!("0000000000000000");
@@ -702,13 +1254,13 @@ fn many_changed_clients_are_evicted_per_interface_and_exit() {
 #[test]
 fn a_large_plan_is_written_in_bounded_transactions() {
     let mut h = wg_exit();
-    let rules: Vec<Value> = (0..256).map(|i| json!({"match": "source", "value": format!("192.168.{}.{}", i / 200, i % 200 + 1), "exit": "default"})).collect();
+    let rules: Vec<Value> = (0..255).map(|i| json!({"match": "source", "value": format!("192.168.{}.{}", i / 200, i % 200 + 1), "exit": "default"})).collect();
     let mut p = plan(json!(rules));
     p["bypass"] = json!((0..64).map(|i| format!("10.{i}.0.0/16")).collect::<Vec<_>>());
     h.steer_apply(p);
-    assert_eq!(h.steer_map("steer_src_v4").len(), 256);
+    assert_eq!(h.steer_map("steer_src_v4").len(), 255);
     assert_eq!(h.steer_map("steer_bypass_v4").len(), 64);
-    let err = h.steer_err(plan(json!((0..257).map(|i| json!({"match": "source", "value": format!("192.168.{}.{}", i / 200, i % 200 + 1), "exit": "default"})).collect::<Vec<_>>())));
+    let err = h.steer_err(plan(json!((0..256).map(|i| json!({"match": "source", "value": format!("192.168.{}.{}", i / 200, i % 200 + 1), "exit": "default"})).collect::<Vec<_>>())));
     assert!(err.starts_with("[steer_limit]"), "{err}");
 }
 

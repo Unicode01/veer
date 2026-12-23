@@ -69,8 +69,8 @@
 ```
 
 - `match`：`interface`（整个入口接口）、`mac`（源 MAC）、`source`（源 IPv4/IPv6 地址或 CIDR）。`action`：`exit`（拉入 `exit` 指定的出口）或 `direct`（排除，走原本的出向 NAT，用作绕过名单里的设备）。
-- 优先级：MAC > 源地址（最长前缀）> 接口。命中 `direct` 即停止。
-- `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个成员口各写一条；成员口在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
+- 优先级：MAC > 源地址（最长前缀）> 接口。命中 `direct` 即停止。接口规则之间，网桥成员口自己的规则先于网桥的规则，与先后顺序无关。
+- `interfaces`：MAC / 源地址规则生效的入口接口（通常是 LAN 网桥）；接口规则的接口自动加入。有成员口的网桥在成员口上分流：网桥上的出向 NAT 由 Veer Core 展开到成员口，IPv4 在成员口就被 NAT 转发，到不了网桥本身。插件读宿主的链路列表（`master_name`）展开网桥，Hook 绑在成员口，接口规则为网桥和每个没有自己规则的成员口各写一条；成员口（包括规则或 `interfaces` 直接写明的成员口）在 `steer_ports` 里记着网桥的 MAC，Hook 只处理发往路由器（网桥 MAC）的帧，网桥在两个 LAN 设备之间交换的帧不分流、不计数、不丢 IPv6。例外是直接写明的成员口，它的网桥除链路本地地址外没有别的地址，例如 Proxmox VE 放在带防火墙的客户机前面的那个：这时路由器在网桥的另一个口后面，MAC 也不同，所以在网桥得到地址之前，Hook 处理那里的每一个帧，方案同时写了这个网桥时也一样。针对这种网桥本身的规则什么都匹配不到，应该写客户机所在的口。成员口变化触发 `net.link` 事件，下一次同步重新绑定。
 - `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
 - `bypass_sets`（`0.20.0`）：内容也进绕过名单的规则集文件，例如 geoip cn，见 4.11。没有规则集时不存这个字段。
 - `ipv6`：支持三种模式：
@@ -79,9 +79,10 @@
   - `allow`：不阻断、不换出口，照常走主路由 IPv6。
   ND、链路本地、ULA 和发往本机的 IPv6 不受影响（本机自己的全局地址，从 `0.24.0` 起，在分流接口上的才是这样，见 4.15）。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
 - 旧版 `group` / `next_group` 字段在升级到 `flow_cache: "new_flows"` 后不再分配（输入时兼容忽略、保存时省去），避免阻断 TC 连接缓存。
-- 上限 256 条规则、64 个 bypass 前缀、16 个直连规则集、8 个入口接口。
+- 上限 255 条规则（比源地址 map 的容量少一条：Linux 6.13 以前，满了的 LPM trie 不接受任何修改）、64 个 bypass 前缀、16 个直连规则集、8 个入口接口、256 个网桥成员口、1024 个带接口规则的接口和成员口。新方案会漏掉现行方案没有漏掉的端口时，保存前就被拒绝（`steer_too_many_ports`）。
+- 方案生效期间网桥可能长到 map 放不下。这时 Hook 仍在每个口上运行，MAC 和源地址规则到处有效，索引最小的口得到条目。在 `steer_links` 里没有条目的口，没有自己规则的客户端走默认上联；在 `steer_ports` 里没有条目的口仍然分流，但被阻断的 IPv6 在 LAN 设备之间也会被阻断。插件把这种情况记为错误日志，内容不变时只记一次；`steering_get` 列出前一种口。
 
-动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态、`flow_cache: "new_flows"`，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，返回 `flow_cache: "new_flows"` 及按出口目标汇总的双向计数）。只读模式下宿主拒绝 `steering_apply`。
+动作：`steering_get`（runtime_query，返回 plan、可选接口、各出口目标状态、`flow_cache: "new_flows"`，`missing` 为不存在的接口、`missing_exits` 为规则指向但未应用的出口，`unsteered` 为接口规则在 map 里放不下的接口和成员口）、`steering_apply`（runtime_apply，校验并保存、写 map、驱逐受影响 flow）、`steering_stats`（runtime_query，返回 `flow_cache: "new_flows"` 及按出口目标汇总的双向计数）。只读模式下宿主拒绝 `steering_apply`。
 
 #### 2.1.3 数据面：`vpn_steer` 对象（3a `flow_cache: "new_flows"`）
 
@@ -97,7 +98,8 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 
 | map | 类型 | 键 → 值 |
 | --- | --- | --- |
-| `steer_ifaces` | HASH 64 | ifindex → choice |
+| `steer_links`（`0.24.1`） | HASH 1024 | 接口或网桥成员口的 ifindex → choice |
+| `steer_ifaces` | HASH 64 | `steer_links` 前面若干条的副本。`0.24.0` 及以前的版本只认识这个 map；`steer_links` 里查不到的接口，Hook 再查这里 |
 | `steer_ports` | HASH 256 | 网桥成员口 ifindex → 网桥 MAC |
 | `steer_macs` | HASH 256 | MAC → choice |
 | `steer_src_v4` / `steer_src_v6` | LPM_TRIE 256 | 源前缀 → choice |
@@ -106,20 +108,21 @@ eBPF 对象 `vpn_steer.o`（与 `tunnel_adapter` 分开，kfuncs 变体无关）
 | `steer_own_v6`（`0.24.0`） | HASH 256 | 路由器在分流接口上的全局 IPv6 地址 → 1，见 4.15 |
 | `steer_config` | ARRAY 2 | 0：控制面最后写的代数；1：直连表的指纹 |
 
-这些 map 都声明了 `state_maps`（`preserve`）：对象重新加载和守护进程热重启时保留内容，不用重写几万条，中间也没有空表的时候。
+这些 map 都在 `state_maps` 里声明为 `preserve`：对象重新加载和守护进程热重启时保留内容，不用重写几万条，中间也没有空表的时候。从 `0.24.0` 更新时 `steer_links` 是空的，插件要等对象加载后才能写它；在那之前接口规则都在 `steer_ifaces` 里，所以没有客户端绕过出口。回退到 `0.24.0` 之后，前 64 个接口和成员口同样如此；那个版本放不下更多，其余口上没有自己规则的客户端走默认上联，直到再次更新插件。`scripts/vpn-box/run.sh update` 在测试机上用一个旧版本检查更新、回退和重启。
 
 `choice = {egress_id, reserved0, flags, reserved1}`，`flags` 有 `DIRECT`（`0x1`）、`BLOCK_V6`（`0x2`）、`ROUTE_V6`（`0x4`）。规则指向的出口不存在（被删、未应用）时，`egress_id` 写黑洞 `64999`：IPv4 由 Core 找不到目标直接丢弃，IPv6 在 `ROUTE_V6` 下由 `tc_steer` 直接返回 `TC_ACT_SHOT`，双向均不回落。
 
-成本：没有启用的规则时 `steer` 绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在**新连接首包**（以及规则变更触发 `dataplane.flows.evict` 后的重建首包）执行一次 tail call 和至多三次 map 查找；已建立连接直接走 Veer Core 的 TC `flow_cache` 快路径，开启 VPN 分流的 LAN 口不再让出连接缓存。与 `multiwan`（priority 110、`flow_cache: "new_flows"`）共用 LAN 口时，`vpn_steer` 排在 priority 150，按后写优先覆盖指定设备的出口，且两者共同保持该 LAN 口的 TC `flow_cache` 开启。
+成本：没有启用的规则时 `steer` 绑定记录为禁用，Hook 不挂载，数据路径零变化。有规则时只在**新连接首包**（以及规则变更触发 `dataplane.flows.evict` 后的重建首包）执行一次 tail call 和几次 map 查找（没有规则匹配的客户端五次，最多八次）；已建立连接直接走 Veer Core 的 TC `flow_cache` 快路径，开启 VPN 分流的 LAN 口不再让出连接缓存。与 `multiwan`（priority 110、`flow_cache: "new_flows"`）共用 LAN 口时，`vpn_steer` 排在 priority 150，按后写优先覆盖指定设备的出口，且两者共同保持该 LAN 口的 TC `flow_cache` 开启。
 
 #### 2.1.4 生效、驱逐与 fail-closed
 
 `steering_apply` 与出口变化时：
 
-1. 规则编译成 map 条目，与当前 map 对比后一个事务写入（先写新、后删旧）。
-2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_ifindex}`（网桥连同各成员口：flow 记的是进入的成员口）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
+1. 规则编译成 map 条目，与当前 map 对比后写入，每个事务最多 256 个操作：先写新、后删旧，最后写代数。新旧两份放进去后不剩空位的 map 先删旧。
+2. 计算受影响的客户端：新增、删除或改变了出口 / 动作 / IPv6 策略的规则。按规则类型调用 `dataplane.flows.evict`：MAC → `{client_mac}`，源地址 → `{client_ip}`，接口 → `{in_ifindex}`（网桥连同各成员口：flow 记的是进入的成员口；`0.24.1` 起，宿主支持列表时（`dataplane.flow_evict.interfaces.v1`）全部放在一次调用里，因为每次调用都要遍历整张 flow 表）。`bypass` 变化时驱逐所有启用的 `exit` 规则的客户端。下一包按新策略重新建 flow。
    `bypass_sets` 变化和 `bypass` 一样处理；同一个规则集的内容更新不驱逐，已有连接留在原来的路上，新连接按新表走。
-   分流网桥增减一个成员口时，规则的选择没有变，只驱逐这个口的 flow（`0.22.3` 起；之前会连同其他成员口一起驱逐）：新加入的口要驱逐，因为 Hook 挂上之前从这里进来的连接走了默认 WAN；离开的口也要驱逐。过滤条件一律用 `{in_ifindex}`（`0.24.0` 起）：驱逐时这个口的名字可能已经不在。MAC 和源地址规则的过滤条件还带上客户端。为此插件的 KV 记录 `steer_state` 把各规则的选择（`selectors`）和它们生效的接口（`places`，名称 → ifindex）分开保存。`scripts/vpn-box/ports.py` 在测试机上用保持打开的连接检查这一点。
+   分流网桥增减一个成员口时，规则的选择没有变，只驱逐这个口的 flow（`0.22.3` 起；之前会连同其他成员口一起驱逐）：新加入的口要驱逐，因为 Hook 挂上之前从这里进来的连接走了默认 WAN；离开的口也要驱逐。过滤条件一律用 `{in_ifindex}`（`0.24.0` 起）：驱逐时这个口的名字可能已经不在。MAC 和源地址规则的过滤条件还带上客户端。为此插件的 KV 记录 `steer_state` 把各规则的选择（`selectors`）和它们生效的接口（`places`，序号 → ifindex；`0.24.0` 及以前是名称 → ifindex）分开保存。`scripts/vpn-box/ports.py` 在测试机上用保持打开的连接检查这一点。
+   以前写过的条目不见了时，它们的客户端也要驱逐，因为这段时间里流量绕过了出口。冷启动会清空 map，就属于这种情况。所以插件接手时，或者发现 map 是空的，先同步分流、再恢复或修复出口：出口还没起来时，它的客户端先丢包。map 完好时（例如热重启之后）只读不写，也不驱逐。
 3. 出口删除、重建（目标内容变化）由宿主清理该目标的 flow；出口暂停时 flow 保留但丢包，恢复后继续。
 
 fail-closed 汇总：出口不存在 → 黑洞；出口暂停 → 适配器丢包；边界消失 → 目标 `down` 丢包；被拉入出口设备的公网 IPv6 → Hook 丢弃。已知边界：没有命中任何出向 NAT 的包，Core 不处理、交给内核，出口选择不起作用（宿主 ABI 只在命中出向 NAT 时换出口）——设备要能上网本来就需要出向 NAT；插件停用时 Hook 随之卸下，流量回到默认 WAN（这是停用的本意）。路由器自身的 DNS（设备把路由器当 DNS）仍经路由器自己的上联解析，除非 dns_core 打开了跟随出口（4.15）。
