@@ -57,10 +57,10 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
     let m = net.clone();
     fake.adapter("net.link.clearMaster", move |args| {
         let mut n = m.lock().unwrap();
-        if let Some(link) = n.links.get_mut(args[0].as_str().unwrap()) {
-            link.as_object_mut().unwrap().remove("master_name");
-            link.as_object_mut().unwrap().remove("master_ifindex");
-        }
+        let name = args[0].as_str().unwrap();
+        let link = n.links.get_mut(name).ok_or_else(|| format!("net.link.clearMaster: inspect current state: link not found: {name}"))?;
+        link.as_object_mut().unwrap().remove("master_name");
+        link.as_object_mut().unwrap().remove("master_ifindex");
         Ok(Value::Null)
     });
     let m = net.clone();
@@ -74,7 +74,13 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         Ok(Value::Null)
     });
     let m = net.clone();
-    fake.adapter("net.link.getOffloads", move |args| Ok(json!({"gro": m.lock().unwrap().gro.get(args[0].as_str().unwrap()).copied().unwrap_or(true)})));
+    fake.adapter("net.link.getOffloads", move |args| {
+        let (n, name) = (m.lock().unwrap(), args[0].as_str().unwrap());
+        if !n.links.contains_key(name) {
+            return Err(format!("net.link.getOffloads: link not found: {name}"));
+        }
+        Ok(json!({"gro": n.gro.get(name).copied().unwrap_or(true)}))
+    });
     let m = net.clone();
     fake.adapter("net.link.setOffloads", move |args| {
         if let Some(gro) = args[1]["gro"].as_bool() {
@@ -83,7 +89,11 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         Ok(Value::Null)
     });
     fake.adapter("net.addr.replace", |_| Ok(Value::Null));
-    fake.adapter("net.addr.delete", |_| Ok(Value::Null));
+    let m = net.clone();
+    fake.adapter("net.addr.delete", move |args| {
+        let name = args[0]["interface"].as_str().unwrap();
+        m.lock().unwrap().links.get(name).map(|_| Value::Null).ok_or_else(|| format!("net.addr.delete: inspect current state: link not found: {name}"))
+    });
     fake.adapter("net.prefix.subnet", |args| Ok(json!(format!("{}#{}", args[0]["prefix"].as_str().unwrap(), args[0]["index"]))));
     fake.adapter("plugins.services.resolve", |_| Ok(json!({"service": {"id": "wan.adapter", "resources": ["profiles", "sessions", "status"]}})));
     fake.adapter("plugins.resources.get", move |_| Ok(wan_status.clone().unwrap_or(Value::Null)));
@@ -140,11 +150,15 @@ fn dhcpv4_follows_the_address_it_was_derived_from() {
         let plan = h.fake.data("dhcpv4_plans", "default");
         ["ipv4_cidr", "gateway", "pool_start"].map(|field| js::text(&plan[field]))
     };
-    let pool = json!({"addresses": ["192.168.100.1/24"], "dhcpv4_enabled": true, "dhcpv4_gateway": "192.168.100.254", "dhcpv4_pool_start": "192.168.100.100", "dhcpv4_pool_end": "192.168.100.200"});
-    assert_eq!(apply(pool), ["192.168.100.1/24", "192.168.100.254", "192.168.100.100"]);
-    // In the same network the pool still fits; also after it was written as text.
-    assert_eq!(apply(json!({"addresses": "192.168.100.1/24, fd00::1/64"})), ["192.168.100.1/24", "192.168.100.254", "192.168.100.100"]);
-    assert_eq!(apply(json!({"addresses": ["192.168.100.2/23"]})), ["192.168.100.2/23", "192.168.100.254", "192.168.100.100"]);
+    let pool = json!({"addresses": ["192.168.100.1/24"], "dhcpv4_enabled": true, "dhcpv4_gateway": "192.168.100.1", "dhcpv4_pool_start": "192.168.100.100", "dhcpv4_pool_end": "192.168.100.200"});
+    assert_eq!(apply(pool.clone()), ["192.168.100.1/24", "192.168.100.1", "192.168.100.100"]);
+    // In the same network the pool still fits; also after it was written as
+    // text. The gateway is the address before, and the host wants the new one.
+    assert_eq!(apply(json!({"addresses": "192.168.100.1/24, fd00::1/64"})), ["192.168.100.1/24", "192.168.100.1", "192.168.100.100"]);
+    assert_eq!(apply(json!({"addresses": ["192.168.100.2/23"]})), ["192.168.100.2/23", "", "192.168.100.100"]);
+    // Not with the router's own address in it.
+    assert_eq!(apply(pool), ["192.168.100.1/24", "192.168.100.1", "192.168.100.100"]);
+    assert_eq!(apply(json!({"addresses": ["192.168.100.150/24"]})), ["192.168.100.150/24", "", ""]);
     assert_eq!(apply(json!({"addresses": ["10.0.0.1/24"]})), ["10.0.0.1/24", "", ""]);
     // One that was chosen apart from the addresses stays.
     assert_eq!(apply(json!({"addresses": ["10.0.0.1/24", "10.9.0.1/24"], "dhcpv4_cidr": "10.9.0.1/24"}))[0], "10.9.0.1/24");
@@ -165,6 +179,72 @@ fn dhcpv4_follows_the_address_it_was_derived_from() {
     // It may be all there is when something else gives the bridge its addresses.
     assert_eq!(apply(json!({"addresses": [], "dhcpv4_cidr": "10.7.0.1/24"}))[0], "10.7.0.1/24");
     assert_eq!(apply(json!({"addresses": []}))[0], "10.7.0.1/24");
+}
+
+/// A DHCPv4 network chosen for an address something else gave the bridge.
+#[test]
+fn dhcpv4_stays_on_an_address_that_is_not_lan_cores() {
+    let (net, mut h) = fixture(None);
+    let on_bridge = |addresses: Value| net.lock().unwrap().links.get_mut("brlan0").unwrap()["addresses"] = addresses;
+    let cidr = |h: &Harness<LanCore>| h.fake.data("dhcpv4_plans", "default")["ipv4_cidr"].clone();
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "addresses": ["10.0.0.1/24"], "dhcpv4_enabled": true, "dhcpv4_cidr": "192.168.1.1/24"})).unwrap();
+    on_bridge(json!(["10.0.0.1/24", "192.168.1.1/24"]));
+    let dns = json!({"lan_id": "default", "dns_mode": "manual", "dns_servers": ["9.9.9.9"]});
+    h.action("apply_network", dns.clone()).unwrap();
+    assert_eq!(cidr(&h), "192.168.1.1/24");
+    // Its own leave with the apply that gives them up.
+    h.action("apply_network", json!({"lan_id": "default", "addresses": ["10.0.0.1/24", "192.168.1.1/24"]})).unwrap();
+    h.action("apply_network", json!({"lan_id": "default", "addresses": ["10.0.0.1/24"]})).unwrap();
+    assert_eq!(cidr(&h), "10.0.0.1/24");
+    h.fake.edit_record("profiles", "default", |profile| profile["dhcpv4_cidr"] = json!("192.168.1.1/24"));
+    on_bridge(json!(["10.0.0.1/24"]));
+    h.action("apply_network", dns).unwrap();
+    assert_eq!(cidr(&h), "10.0.0.1/24");
+}
+
+/// Go by what the host refuses (veer-managednet, reservation_ipv4.rs).
+#[test]
+fn a_dhcpv4_range_fits_when_the_host_takes_it() {
+    for (cidr, start, end, fits) in [
+        ("192.168.1.1/24", "192.168.1.100", "192.168.1.200", true),
+        ("192.168.1.1/24", "", "", true),
+        ("192.168.1.2/24", "192.168.1.100", "", true),
+        ("192.168.1.254/24", "", "192.168.1.200", true),
+        ("192.168.1.254/24", "192.168.1.2", "192.168.1.254", false),
+        ("192.168.1.150/24", "192.168.1.100", "192.168.1.200", false),
+        ("192.168.1.150/24", "192.168.1.100", "", false),
+        ("192.168.1.100/24", "", "192.168.1.50", false),
+        // One end of a /23's range is left in the /24, on the wrong side.
+        ("10.0.1.100/24", "10.0.0.50", "10.0.1.50", false),
+        ("192.168.1.1/24", "192.168.1.200", "192.168.1.255", false),
+        ("192.168.1.1/24", "192.168.1.200", "192.168.1.100", false),
+        ("192.168.1.1/30", "", "", true),
+        ("192.168.1.1/31", "", "", false),
+        ("192.168.1.1/24", "x", "", false),
+        ("", "", "", false),
+    ] {
+        assert_eq!(reservations::pool_fits(cidr, start, end), fits, "{cidr} {start}-{end}");
+    }
+}
+
+/// A port that was unplugged, or a bridge somebody deleted, is nothing left
+/// to take away: a teardown would never get done with it.
+#[test]
+fn a_teardown_gets_done_without_the_links_that_are_gone() {
+    let wan = json!({"enabled": true, "data": {"phase": "applied", "egress_nat_parent_interface": "veerlocal0", "mtu": 1492, "ipv4": "198.51.100.2"}});
+    let (net, mut h) = fixture(Some(wan));
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0", "lanp1"]})).unwrap();
+    assert_eq!(h.fake.data("status", "default")["member_gro"]["members"].as_array().unwrap().len(), 2, "GRO to put back");
+    net.lock().unwrap().links.remove("lanp1");
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status["failed_ports"].clone(), status["cleanup_errors"].clone()), (json!("deleted"), json!([]), json!([])));
+
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"]})).unwrap();
+    net.lock().unwrap().links.remove("brlan0");
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status["cleanup_errors"].clone()), (json!("deleted"), json!([])), "{status}");
 }
 
 #[test]

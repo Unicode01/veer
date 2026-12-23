@@ -471,16 +471,35 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let addresses = |profile: &Value| parse_validated_cidrs(g(profile, "addresses")).unwrap_or_default();
     let (derived, now) = (js::text(g(&stored, "dhcpv4_cidr")), first_ipv4_cidr(&addresses(&raw)));
     let followed = first_ipv4_cidr(&addresses(&stored)) == derived && now != derived;
-    let gone = || !now.is_empty() && !addresses(&raw).iter().any(|cidr| cidr.split('/').next() == derived.split('/').next());
+    let gone = || !now.is_empty() && !addresses(&raw).iter().any(|cidr| host_part(cidr) == host_part(&derived)) && !on_bridge_by_others(host, &key, &raw, &derived);
     if g(source, "dhcpv4_cidr").is_null() && !derived.is_empty() && (followed || gone()) {
         raw["dhcpv4_cidr"] = Value::Null;
-        for field in ["dhcpv4_gateway", "dhcpv4_pool_start", "dhcpv4_pool_end"] {
-            if g(source, field).is_null() && !reservations::in_subnet(&now, &js::text(g(&raw, field))) {
+        // The gateway is the LAN's address, which is what none means. The host
+        // refuses another one, and a range the address lies in.
+        let mut left = vec!["dhcpv4_gateway"];
+        if !reservations::pool_fits(&now, &js::text(g(&raw, "dhcpv4_pool_start")), &js::text(g(&raw, "dhcpv4_pool_end"))) {
+            left.extend(["dhcpv4_pool_start", "dhcpv4_pool_end"]);
+        }
+        for field in left {
+            if g(source, field).is_null() {
                 raw[field] = Value::Null;
             }
         }
     }
     Ok(Plan { profile: normalize_profile(&key, &raw)?, key })
+}
+
+fn host_part(cidr: &str) -> &str {
+    cidr.split('/').next().unwrap_or_default()
+}
+
+/// Whether the LAN's bridge has this address from something else than LAN
+/// Core: DHCPv4 may be meant to serve that network.
+fn on_bridge_by_others(host: &Host, key: &str, profile: &Value, cidr: &str) -> bool {
+    let holds = |addresses: &Value| js::array(addresses).iter().any(|address| host_part(&js::text(address)) == host_part(cidr));
+    let bridge = safe_iface_name(g(profile, "bridge"));
+    let own = previous_status(host, key).is_ok_and(|status| js::text(g(&status, "phase")) != "deleted" && holds(g(&status, "bridge_addresses")));
+    !own && !bridge.is_empty() && host.call("net.link.get", json!([bridge])).is_ok_and(|link| holds(g(&link, "addresses")))
 }
 
 /// What applying a profile comes to, for the page to ask before it does:
@@ -729,6 +748,10 @@ fn cleanup_managed_bridge_state(host: &Host, previous: &Value, profile: &Value) 
         return errors;
     }
     cleanup_removed_addrs(host, g(previous, "bridge"), g(previous, "bridge_addresses"), &profile["bridge"], &profile["addresses"], &mut errors);
+    // Those of a bridge that is gone went with it.
+    if !errors.is_empty() && !link_exists(host, &js::text(g(previous, "bridge"))) {
+        errors.clear();
+    }
     errors
 }
 
@@ -743,9 +766,17 @@ fn cleanup_managed_ports(host: &Host, previous: &Value, profile: &Value, errors:
         if previous_bridge == next_bridge && next_ports.contains(&port) {
             continue;
         }
-        if let Err(err) = host.call("net.link.clearMaster", json!([port])) {
+        if let Err(err) = detach_port(host, &port) {
             errors.push(format!("port {port}: {err}"));
         }
+    }
+}
+
+/// Takes a port out of its bridge. One that is gone is in none.
+fn detach_port(host: &Host, port: &str) -> Result<()> {
+    match host.call("net.link.clearMaster", json!([port])) {
+        Err(err) if link_exists(host, port) => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -794,7 +825,7 @@ fn teardown_network(host: &Host, plan: &Plan) -> Result<()> {
     let bridge_was_plugin_created = js::is_true(g(&previous, "bridge_created"));
     let mut failed_ports = Vec::new();
     for port in &managed_ports {
-        if let Err(err) = host.call("net.link.clearMaster", json!([port])) {
+        if let Err(err) = detach_port(host, port) {
             failed_ports.push(json!({"name": port, "error": err.to_string()}));
         }
     }
@@ -1033,6 +1064,7 @@ fn restore_member_gro(host: &Host, entry: &Value, errors: &mut Vec<String>) -> b
     })();
     match result {
         Ok(()) => true,
+        Err(_) if !link_exists(host, &name) => true,
         Err(err) => {
             errors.push(format!("restore GRO {name}: {err}"));
             false

@@ -83,10 +83,23 @@ impl Subnet {
     }
 }
 
-/// Whether an address lies in the network of a CIDR.
-pub(crate) fn in_subnet(cidr: &str, address: &str) -> bool {
-    let subnet = Subnet::of(&json!({ "dhcpv4_cidr": cidr }));
-    subnet.zip(address.trim().parse::<Ipv4Addr>().ok()).is_some_and(|(subnet, address)| u32::from(address) & subnet.mask == subnet.network)
+/// Whether the host takes this DHCPv4 range for a router at this address. An
+/// end that is not set is the host's own choice: the range above the router,
+/// or below one that has the last address.
+pub(crate) fn pool_fits(cidr: &str, start: &str, end: &str) -> bool {
+    let Some(subnet) = Subnet::of(&json!({ "dhcpv4_cidr": cidr })).filter(|subnet| !subnet.mask >= 3) else {
+        return false;
+    };
+    let (router, last) = (u32::from(subnet.taken[0]), (subnet.network | !subnet.mask) - 1);
+    let (default_start, default_end) = if router == last { (subnet.network + 1, last - 1) } else { (router + 1, last) };
+    let bound = |text: &str, default: u32| match text.trim() {
+        "" => Some(default),
+        text => text.parse::<Ipv4Addr>().ok().filter(|address| subnet.refuses(*address).is_none()).map(u32::from),
+    };
+    let (Some(start), Some(end)) = (bound(start, default_start), bound(end, default_end)) else {
+        return false;
+    };
+    start <= end && !(start..=end).contains(&router)
 }
 
 /// The reservations the plan carries: those that fit the LAN's addressing.
