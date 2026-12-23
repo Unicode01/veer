@@ -189,6 +189,9 @@ fn enabled_among_the_fields_is_never_ignored() {
         ),
         ("site", r#"{"domain":"a.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, r#"{"domain":"b.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, ""),
     ] {
+        if noun == "site" && !crate::edition::SITES {
+            continue;
+        }
         let f = fixture();
         // Added switched off would open the port until it is disabled.
         let refused = err(run(&f, &[noun, "add", "--data", add, "--set", "enabled=false"]));
@@ -344,7 +347,7 @@ fn the_examples_of_the_usage_work() {
         assert_eq!(object.len(), kind.example.len());
         let line = usage.lines().find(|line| line.starts_with(&format!("  veer {} add --set {}", kind.noun, kind.example[0]))).unwrap();
         // The others name interfaces, which this host does not have.
-        if ["rule", "site", "range"].contains(&kind.noun) {
+        if ["rule", "range"].contains(&kind.noun) || (kind.noun == "site" && crate::edition::SITES) {
             let words: Vec<&str> = line.split_whitespace().skip(1).collect();
             assert_eq!(run(&fixture(), &words).unwrap(), format!("added {} 1\n", kind.noun));
         }
