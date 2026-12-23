@@ -355,6 +355,7 @@ async function openPlugin(page, testInfo, id, handler, locale, providers) {
   if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
   const plugin = bundledPluginEntry(id);
   const calls = [];
+  const queries = new Set((plugin.actions || []).filter((action) => action.runtime_update === 'runtime_query').map((action) => action.id));
   const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
   // The catalog fixture's nf_counter page is also called firewall.
   const others = pluginCatalog.plugins.filter((item) => !(item.ui && item.ui.page === plugin.ui.page));
@@ -381,6 +382,8 @@ async function openPlugin(page, testInfo, id, handler, locale, providers) {
       return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + pid + '/' + endpoint } });
     }
     if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
+    // The daemon hands on the result of a query only.
+    if (pid === id && call.kind === 'actions' && !queries.has(call.name)) return route.fulfill({ json: { ...out, result: undefined } });
     return route.fulfill({ json: out });
   });
   await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });

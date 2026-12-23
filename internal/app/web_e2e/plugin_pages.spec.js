@@ -1088,35 +1088,50 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   expect(applied).toHaveLength(3);
 
   // An apply the host cut off at its time limit goes on there: no failure.
+  // Its texts are the daemon's (plugin_native_instance.rs, vm.rs).
+  const cutOff = 'plugin process exited: native plugin router_wizard handler onAction timed out';
+  let failure = cutOff;
   check = {};
-  status.data.running = true;
   await page.unroute('**/api/plugins/router_wizard/actions/apply_router');
-  await page.route('**/api/plugins/router_wizard/actions/apply_router', (route) => { applied.push(route.request().postDataJSON().payload); return route.fulfill({ status: 500, json: { error: 'plugin action failed: worker call timed out' } }); });
+  await page.route('**/api/plugins/router_wizard/actions/apply_router', (route) => { applied.push(route.request().postDataJSON().payload); return route.fulfill({ status: 500, json: { status: 'error', error: failure, runtime_error: failure } }); });
   await apply.click();
   await expect.poll(() => applied.length).toBe(4);
   await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
   await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  // A refresh waits for it there, and may get no answer in time either.
+  const noAnswer = (route) => route.abort();
+  await page.route('**/api/plugins/router_wizard/actions/refresh_status', noAnswer);
+  await toasts.evaluate((el) => el.replaceChildren());
   await refresh.click();
+  await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
   await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
-  status.data.running = false;
+  await page.unroute('**/api/plugins/router_wizard/actions/refresh_status', noAnswer);
   check = { in_force: true };
   await refresh.click();
   await expect(context).toContainText(text('已应用', 'Applied'));
 
-  // One that is over has failed.
+  // The plugin's own failure is one, whatever it was about.
   check = {};
+  failure = 'control handler onAction failed: plugins.services.call: pppoe_client.dial: ' + cutOff;
   await apply.click();
   await expect.poll(() => applied.length).toBe(5);
-  await expect(toasts).toContainText('worker call timed out');
+  await expect(toasts).toContainText('pppoe_client.dial');
   await expect(context).toContainText(text('失败', 'Failed'));
 
-  // A teardown takes the panel's address along: no answer is no failure.
-  await page.route('**/api/plugins/router_wizard/actions/teardown_router', (route) => route.abort());
-  await frame.getByRole('button', { name: text('拆除', 'Teardown'), exact: true }).click();
-  await expect(question).toContainText(text('就连不上了', 'out of reach'));
-  await page.locator('#confirmSubmitBtn').click();
-  await expect(toasts).toContainText(text('路由器应该已经拆除', 'the router has probably been torn down'));
-  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+  // A teardown takes the panel's address along: no answer is no failure, and
+  // neither is one the host cut off.
+  const teardown = frame.getByRole('button', { name: text('拆除', 'Teardown'), exact: true });
+  let answer = (route) => route.abort();
+  await page.route('**/api/plugins/router_wizard/actions/teardown_router', (route) => answer(route));
+  for (const want of [text('路由器应该已经拆除', 'the router has probably been torn down'), text('操作可能还在进行', 'may still be running')]) {
+    await toasts.evaluate((el) => el.replaceChildren());
+    await teardown.click();
+    await expect(question).toContainText(text('就连不上了', 'out of reach'));
+    await page.locator('#confirmSubmitBtn').click();
+    await expect(toasts).toContainText(want);
+    await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+    answer = (route) => route.fulfill({ status: 500, json: { status: 'error', error: cutOff } });
+  }
   quiet();
 });
 
@@ -3473,9 +3488,13 @@ test('VPN cards are not rebuilt by the starting poll while nothing changes', asy
 for (const id of ['qos', 'vtolocal', 'wan_core', 'router_wizard', 'multiwan', 'dns_core', 'lan_core']) {
   test('The ' + id + ' page saves nothing while its configuration could not be read', async ({ page }, testInfo) => {
     let failing = true;
+    // Veer may be back when the button is pressed: a query made for the
+    // defaults in the form must not get in the way either.
+    let back = false;
     const queries = new Set(bundledPluginEntry(id).actions.filter((action) => action.runtime_update === 'runtime_query').map((action) => action.id));
     const { frame, panel, calls } = await openPlugin(page, testInfo, id, (call) => {
-      if (failing && (call.method === 'GET' || queries.has(call.name))) return { status: 503, json: { error: 'Veer is restarting' } };
+      if (failing && (call.method === 'GET' || (queries.has(call.name) && !back))) return { status: 503, json: { error: 'Veer is restarting' } };
+      if (failing && back && /^check_/.test(call.name)) return { status: 500, json: { error: 'control handler onAction failed: a check of the defaults' } };
       return call.method === 'GET' && !call.key ? { records: [] } : call.method === 'GET' ? { status: 404, json: { error: 'record not found' } } : { ok: true, result: {} };
     }, undefined, ['wan_core', 'lan_core'].filter((item) => item !== id));
     const writes = () => calls.filter((call) => call.method !== 'GET' && !queries.has(call.name)).map((call) => call.method + ' ' + call.endpoint);
@@ -3495,7 +3514,13 @@ for (const id of ['qos', 'vtolocal', 'wan_core', 'router_wizard', 'multiwan', 'd
     // The panel's notice can come before the page has drawn its buttons or let go of them.
     await expect.poll(async () => (await usable()).length, { message: 'a save or apply button can be used' }).toBeGreaterThan(0);
     for (const button of await usable()) await button.click({ timeout: 3000 });
-    await expect(page.locator('#toastStack')).toContainText(localeOf(testInfo) === 'zh-CN' ? '不能保存' : 'Nothing can be saved');
+    const refused = localeOf(testInfo) === 'zh-CN' ? '不能保存' : 'Nothing can be saved';
+    await expect(page.locator('#toastStack')).toContainText(refused);
+    back = true;
+    await page.locator('#toastStack').evaluate((el) => el.replaceChildren());
+    await expect.poll(async () => (await usable()).length).toBeGreaterThan(0);
+    for (const button of await usable()) await button.click({ timeout: 3000 });
+    await expect(page.locator('#toastStack')).toContainText(refused);
     expect(writes()).toEqual([]);
     await expectNoPageOverflow(page);
     await page.screenshot({ path: testInfo.outputPath('not-loaded.png') });
@@ -3505,6 +3530,6 @@ for (const id of ['qos', 'vtolocal', 'wan_core', 'router_wizard', 'multiwan', 'd
     await expect(notice).toBeHidden();
     await expect(frame.locator('main')).toBeVisible();
     expect(writes()).toEqual([]);
-    browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of (503|404)/.test(entry)));
+    browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of (50[03]|404)/.test(entry)));
   });
 }
