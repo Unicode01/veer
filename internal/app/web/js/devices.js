@@ -158,17 +158,18 @@
     return app.state.devices.rates.rates.get(device.mac) || null;
   }
 
-  function rateSum(device) {
-    const rate = rateOf(device);
-    if (!rate || (rate.up == null && rate.down == null)) return -1;
-    return (rate.up || 0) + (rate.down || 0);
+  // IPv4 before IPv6, whose first digits would mix with those of the former,
+  // and none at the end.
+  function addressSortValue(address) {
+    if (!address) return '￿';
+    return (address.includes(':') ? '6 ' : '4 ') + address;
   }
 
   app.getDeviceSortValue = function getDeviceSortValue(device, key) {
     const rate = rateOf(device);
     switch (key) {
       case 'name': return app.deviceDisplayName(device) || '￿';
-      case 'address': return (device.addresses || [])[0] || '￿';
+      case 'address': return addressSortValue((device.addresses || [])[0]);
       case 'interface': return [device.interface || '', device.port || ''].join(' ');
       case 'up': return rate && rate.up != null ? rate.up : -1;
       case 'down': return rate && rate.down != null ? rate.down : -1;
@@ -178,15 +179,6 @@
       default: return '';
     }
   };
-
-  // With no sort picked: fastest first, then online, then by name and MAC.
-  function defaultOrder(list) {
-    return list.slice().sort((a, b) =>
-      (rateSum(b) - rateSum(a)) ||
-      ((b.online ? 1 : 0) - (a.online ? 1 : 0)) ||
-      app.compareValues(app.deviceDisplayName(a) || '￿', app.deviceDisplayName(b) || '￿') ||
-      app.compareValues(a.mac, b.mac));
-  }
 
   function dash() {
     return app.emptyCellNode();
@@ -383,7 +375,7 @@
         device.port
       ].concat(device.addresses || [])));
     }
-    filtered = st.sortKey ? app.sortByState(filtered, st, app.getDeviceSortValue) : defaultOrder(filtered);
+    filtered = app.sortByState(filtered, st, app.getDeviceSortValue);
     const page = app.paginateList(st, filtered).items;
 
     app.updateSortIndicators('devicesTable', st);
@@ -727,7 +719,9 @@
     }
   }
 
-  app.state.devices = Object.assign({ data: [], sortKey: '', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), reservationNetworks: [], reservationNetworksAt: 0, cleanup: null }, app.state.devices || {});
+  // By address until a header is clicked: rows keep their places while the
+  // rates change, and offline devices, which have no address, come last.
+  app.state.devices = Object.assign({ data: [], defaultSort: 'address', sortKey: 'address', sortAsc: true, page: 1, pageSize: 25, searchQuery: '', enabled: null, count: null, rates: emptyRates(), reservationNetworks: [], reservationNetworksAt: 0, cleanup: null }, app.state.devices || {});
   Object.assign(app.el, {
     devicesBody: app.$('devicesBody'),
     devicesKpis: app.$('devicesKpis'),

@@ -680,7 +680,8 @@
     const state = app.state[table];
     if (!state) return false;
     return app.hasActiveFilters(state) ||
-      !!state.sortKey ||
+      (state.sortKey || '') !== (state.defaultSort || '') ||
+      state.sortAsc === false ||
       state.page !== 1;
   };
 
@@ -690,7 +691,7 @@
 
     if (Object.prototype.hasOwnProperty.call(state, 'filterTag')) state.filterTag = '';
     state.searchQuery = '';
-    state.sortKey = '';
+    state.sortKey = state.defaultSort || '';
     state.sortAsc = true;
     state.page = 1;
 

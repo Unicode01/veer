@@ -464,11 +464,13 @@
     return out;
   };
 
+  // Ascending, descending, then the table's own order: defaultSort, a column
+  // that shows it like any other, or the order the list came in.
   app.toggleSort = function toggleSort(st, key) {
     if (st.sortKey === key) {
       if (st.sortAsc) st.sortAsc = false;
       else {
-        st.sortKey = '';
+        st.sortKey = st.defaultSort || '';
         st.sortAsc = true;
       }
     } else {

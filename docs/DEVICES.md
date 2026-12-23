@@ -474,7 +474,7 @@ Not run: the plugin gates; the list under the XDP engine (the list does not read
 
 ### 7.1 Goal
 
-A "Devices" page in the panel shows the list of section 6: name, addresses, MAC, interface and port, live upload and download rates, totals, active connections and online state of every device, sorted by rate from high to low by default. It only reads; limits, blocking and fixed IPs are 4c.
+A "Devices" page in the panel shows the list of section 6: name, addresses, MAC, interface and port, live upload and download rates, totals, active connections and online state of every device. It only reads; limits, blocking and fixed IPs are 4c.
 
 Criteria: the rates of 3 devices differ from the actual traffic by ≤ 2%; the connection counts are right; Playwright tests; the additional CPU of the router while the page is open is stated.
 
@@ -515,10 +515,10 @@ With `GET /api/devices?connections=1`, every device in the device table has `con
 - Place: the last item of the "Network" group in the navigation on the left, address `#devices`.
 - A row of numbers at the top: online / all devices, total upload and download rate, total connections.
 - Columns of the table: device (the host name, or the remark of the reservation, or "—"; the MAC in the line below), addresses (the first one, the others folded into "+N", all of them on hover), interface (interface · port), upload, download, total (↑ / ↓), connections (with the time its TCP connections take to open in the line below, while `tcp_latency` is on), state (online / offline).
-- Sorted by the sum of upload and download rate from high to low by default; clicking a column header changes the order. Search by name, MAC, address, interface or port. 25 devices per page.
+- Sorted by address by default, with the arrow in the header of that column; clicking a column header changes the order. Search by name, MAC, address, interface or port. 25 devices per page.
 - The host name is what the device says about itself (section 6.5); the page puts it into the DOM only as text (`textContent`) and never into HTML; when it is too long it is cut, with the full text on hover.
 - Devices that are not in the device table (seen only in leases, reservations or the neighbour table, and not yet through egress NAT) have no counters; their rates, totals and connections show "—" too, and they sort after the devices with numbers.
-- The order while no column header has been clicked: by the sum of the rates from high to low, then online first, then by name and MAC. Clicking a header sorts by that column, and the third click goes back to the default order.
+- The default order: by the first address (IPv4 before IPv6, by number), so the rows keep their places while the rates change; offline devices have no address and come last, by MAC. The cards on a phone have that header among the ones above them. Clicking a header sorts by that column, clicking it again turns the order around, and the third click goes back to the default order, as does "Reset View". An earlier version sorted by the sum of the rates, which no header showed and which moved the rows at every refresh.
 
 ### 7.6 Changes to the API
 

@@ -513,11 +513,12 @@
     .patchbay .data-table, .patchbay .data-table tbody { display: block !important; width: 100%; min-width: 0; }
     .patchbay .data-table[style*='none'] { display: none !important; }
     .patchbay .data-table thead { display: none; }
-    /* Devices and traffic sort by their figures here too: those headers stand in one line above the cards. */
+    /* Devices and traffic sort here too, by their figures and, devices, by address, their default:
+       those headers stand above the cards. */
     .patchbay :is(#devicesTable, .stats-table):has(tbody tr:nth-child(2)) thead { display: block; }
     .patchbay :is(#devicesTable, .stats-table) thead tr { display: flex; flex-wrap: wrap; gap: 0 14px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
     .patchbay .data-table.data-table th { display: none; width: auto; height: auto; padding: 0; border: 0; color: var(--ink-2); font-weight: 400; letter-spacing: 0; line-height: 26px; text-transform: none; }
-    .patchbay :is(#devicesTable th:nth-child(n+4):nth-child(-n+7), .stats-table:not(#egressNATStatsTable) th:nth-child(n+4), #egressNATStatsTable th:nth-child(n+8)) { display: block; }
+    .patchbay :is(#devicesTable th:is(:nth-child(2), :nth-child(n+4):nth-child(-n+7)), .stats-table:not(#egressNATStatsTable) th:nth-child(n+4), #egressNATStatsTable th:nth-child(n+8)) { display: block; }
     .patchbay .data-table th.sortable::after { position: static; margin-left: 2px; opacity: .45; }
     .patchbay .data-table th.sortable:is(.sort-asc, .sort-desc) { font-weight: 600; }
     .patchbay .table-scroll:has(> .data-table) { overflow: visible; }

@@ -3186,9 +3186,19 @@ test('devices page shows rates from two samples, connections and host names as t
   // One sample: no rate yet.
   await expect(rows.first().locator('td.device-rate').first()).toHaveText('-');
 
+  // By address, and the header says so.
+  const byAddress = page.locator('#devicesTable th[data-sort="address"]');
+  await expect(byAddress).toHaveAttribute('aria-sort', 'ascending');
+  await expect(byAddress).toHaveClass(/sort-asc/);
+  const order = () => rows.evaluateAll((items) => items.map((item) => item.dataset.mac.slice(-2)));
+  expect(await order()).toEqual(['0a', '0b', '0c']);
+  const reset = page.locator('#clearDevicesFilter');
+  await expect(reset).toBeHidden();
+
   sample = 1;
   await page.evaluate(() => window.VeerApp.loadDevices());
-  // The fastest device first; the host name is text, never markup.
+  // Rates do not move the rows. The host name is text, never markup.
+  expect(await order()).toEqual(['0a', '0b', '0c']);
   const first = rows.first();
   await expect(first).toHaveAttribute('data-mac', '02:00:00:00:00:0a');
   await expect(first.locator('.device-name')).toHaveText(hostile);
@@ -3224,8 +3234,25 @@ test('devices page shows rates from two samples, connections and host names as t
   await expect(rows).toHaveCount(1);
   await page.locator('#clearDevicesFilter').click();
   await expect(rows).toHaveCount(3);
-  await page.locator('#devicesTable th[data-sort="connections"]').click();
+  const byConnections = page.locator('#devicesTable th[data-sort="connections"]');
+  await byConnections.click();
   await expect(rows.first()).toHaveAttribute('data-mac', '02:00:00:00:00:0c');
+  await expect(byAddress).toHaveAttribute('aria-sort', 'none');
+  // The third click goes back to the order by address.
+  await byConnections.click();
+  expect(await order()).toEqual(['0a', '0b', '0c']);
+  await expect(byConnections).toHaveAttribute('aria-sort', 'descending');
+  await byConnections.click();
+  await expect(byConnections).toHaveAttribute('aria-sort', 'none');
+  await expect(byAddress).toHaveAttribute('aria-sort', 'ascending');
+  // Turning that around is a change of the view, which Reset View takes back.
+  await expect(reset).toBeHidden();
+  await byAddress.click();
+  await expect(byAddress).toHaveAttribute('aria-sort', 'descending');
+  expect(await order()).toEqual(['0c', '0b', '0a']);
+  await reset.click();
+  await expect(byAddress).toHaveAttribute('aria-sort', 'ascending');
+  await expect(reset).toBeHidden();
 
   // The table off: the notice, and no rate, total or connection.
   off = true;
