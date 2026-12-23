@@ -358,7 +358,7 @@
           'toast.partial': 'Applied, but not without problems: see Status Summary.',
           'toast.addressMoved': 'No answer arrived: the LAN address has probably changed. Open the panel on {{to}}.',
           'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
-          'toast.noAnswer': 'No result arrived; the apply may still be running. Click Refresh in a moment to see it.',
+          'toast.noAnswer': 'No result arrived; the operation may still be running. Click Refresh in a moment to see it.',
           'toast.deleted': 'Router orchestration torn down.',
           'toast.teardownNoAnswer': 'No answer arrived: the router has probably been torn down, perhaps along with the address this panel was open on.',
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
@@ -767,6 +767,10 @@
       let dnsModeChosen = false;
       // What was sent with an apply whose answer got lost, until the form changes.
       let awaiting = null;
+      // Until the stored configuration has been read the form shows defaults:
+      // the panel refuses to apply those and says why, and what the plugin
+      // makes of them is of no interest.
+      let configRead = false;
       function markDirty(event) {
         if (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button')) return;
         awaiting = null;
@@ -800,6 +804,7 @@
         setStatus('status.loading');
         try {
           const record = await F.data.get('config', CONFIG_KEY);
+          configRead = true;
           fillForm(record.data || {});
           setStatus('status.idle');
           if (!options.silent) notify(T('toast.loaded'));
@@ -809,6 +814,7 @@
             if (!options.silent) notifyError(e);
             throw e;
           }
+          configRead = true;
           fillForm({});
           setStatus('status.idle');
           if (!options.silent) notify(T('toast.defaultLoaded'));
@@ -878,31 +884,26 @@
         renderTopology();
         F.requestResize();
       }
-      // Loads the status as it is now; answers whether an apply still runs.
-      async function loadLiveStatus() {
-        const live = resultOf(await F.action('refresh_status', {}));
-        if (live && typeof live === 'object' && live.phase) {
-          lastStatus = live;
-          renderStatus();
-          renderTopology();
-        } else {
-          await loadStatusOnly();
-        }
-        return !!live && live.running === true;
-      }
       async function refreshStatus() {
         setStatus('status.refreshing');
         try {
-          const running = await loadLiveStatus();
-          if (awaiting && running) setStatus('status.noAnswer');
-          else if (awaiting && await inForce(awaiting)) formApplied(awaiting);
+          await F.action('refresh_status', {});
+          await loadStatusOnly();
+          if (awaiting && await inForce(awaiting)) formApplied(awaiting);
           else {
             if (awaiting) dirty = true;
             setStatus(dirty ? 'status.unsaved' : 'status.idle');
           }
         } catch (e) {
-          setStatus('status.failed');
-          notifyError(e);
+          // The refresh waits for an apply that still runs, and may do so for
+          // longer than the page waits for the refresh.
+          if (awaiting && answerLost(e)) {
+            setStatus('status.noAnswer');
+            notify(T('toast.noAnswer'), 10000, 'warning');
+          } else {
+            setStatus('status.failed');
+            notifyError(e);
+          }
         } finally {
           F.requestResize();
         }
@@ -943,6 +944,13 @@
       // Nothing answered: neither the daemon nor a refusal of the panel.
       function answerLost(e) { return !!e && !e.payload && (!e.status || e.status === 504); }
 
+      // The host stops a handler at its time limit and starts the plugin again,
+      // which takes the operation up where it was. A failure of the plugin's
+      // own, which may quote such a text of another plugin, starts otherwise.
+      function cutOff(e) {
+        return /^plugin (process exited|control execution timed out)/.test(String((e && e.message) || ''));
+      }
+
       // What the plugin refuses before it touches anything, in the page's language.
       function refusal(e) {
         const text = String((e && e.message) || e);
@@ -958,12 +966,6 @@
         return known ? new Error(T(known[1])) : e;
       }
 
-      // An apply the host cut off at its time limit is taken up again there.
-      async function goesOn(e) {
-        if (refusal(e) !== e) return false;
-        try { return await loadLiveStatus(); } catch (failed) { return false; }
-      }
-
       async function applyRouter(button) {
         if (readOnly() || pendingButton) return;
         let body;
@@ -972,7 +974,7 @@
         try {
           body = payload();
           // The plugin refuses what cannot work, and knows what the apply cuts off.
-          check = resultOf(await F.action('check_router', body)) || {};
+          check = (configRead && resultOf(await F.action('check_router', body))) || {};
         } catch (e) {
           setStatus('status.failed');
           notifyError(refusal(e));
@@ -1013,7 +1015,7 @@
           else notify(T('toast.applied'));
         } catch (e) {
           const lost = answerLost(e);
-          if (!lost && !await goesOn(e)) {
+          if (!lost && !cutOff(e)) {
             setStatus('status.failed');
             notifyError(refusal(e));
             await loadStatusOnly();
@@ -1051,14 +1053,15 @@
         setBusy(button, true, T('status.tearing'));
         setStatus('status.tearing');
         try {
-          lastStatus = await F.action('teardown_router', {});
+          await F.action('teardown_router', {});
           await loadStatusOnly();
           setStatus('status.deleted');
           notify(T('toast.deleted'));
         } catch (e) {
-          if (answerLost(e)) {
+          const lost = answerLost(e);
+          if (lost || cutOff(e)) {
             setStatus('status.noAnswer');
-            notify(T('toast.teardownNoAnswer'), 10000, 'warning');
+            notify(T(lost ? 'toast.teardownNoAnswer' : 'toast.noAnswer'), 10000, 'warning');
           } else {
             setStatus('status.failed');
             notifyError(e);

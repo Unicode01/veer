@@ -139,13 +139,10 @@ impl Plugin for RouterWizard {
                     "check_router" => Ok(Outcome::Value(check_router(host, &payload)?)),
                     "refresh_status" => {
                         let cfg = load_config_from_payload(host, &payload)?;
-                        let mut status = current_status(host, &cfg, "refreshed")?;
+                        let status = current_status(host, &cfg, "refreshed")?;
                         if !read_only {
                             set_record_if_changed(host, "status", CONFIG_KEY, &status, true)?;
                         }
-                        // An apply that ran into the host's time limit is
-                        // taken up again; its caller has been told it failed.
-                        status["running"] = json!(is_active(&operations(host, "getByKey", json!([ROUTER_OPERATION_KEY]))?));
                         Ok(Outcome::Value(status))
                     }
                     other => bail!("unsupported action {other}"),
@@ -160,10 +157,6 @@ export_plugin!(RouterWizard, "router_wizard");
 
 fn operations(host: &Host, method: &str, args: Value) -> Result<Value> {
     host.call(&format!("operations.{method}"), args)
-}
-
-fn is_active(operation: &Value) -> bool {
-    matches!(js::text(g(operation, "status")).as_str(), "pending" | "running" | "retry_wait")
 }
 
 fn apply_router(host: &Host, payload: &Value) -> Result<Value> {
@@ -206,6 +199,11 @@ fn check_router(host: &Host, payload: &Value) -> Result<Value> {
 fn check_config(host: &Host, cfg: &Value) -> Result<()> {
     let (wan, lan) = (&cfg["wan"], &cfg["lan"]);
     let applied = config_in_force(host).unwrap_or_default();
+    // LAN Core would go on with the LAN of the other id, and no teardown here
+    // would be for it.
+    if config_to_tear_down(host).is_some_and(|old| old["lan"]["id"] != lan["id"]) {
+        bail!("the LAN id cannot change while the router is set up: tear it down first");
+    }
     let same_wan = js::text(&wan["mode"]) == "existing" && ["mode", "ref", "egress_interface"].iter().all(|field| applied["wan"][field] == wan[field]);
     let pppoe = js::text(&wan["mode"]) == "pppoe";
     if pppoe {
@@ -335,8 +333,8 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
         }
         let handoff = read_plugin_record(host, "wan_core", "status", &wan_ref);
         let handoff = g(&handoff, "data");
-        if js::text(g(handoff, "driver")) == "pppoe_client" && js::text(g(handoff, "phase")) != "deleted" {
-            run_required_step(steps, "wan_core.teardown", || call_action(host, "wan_core", "teardown", &wan_core_payload(&old)))?;
+        if js::text(g(handoff, "driver_plugin")) == "pppoe_client" && js::text(g(handoff, "phase")) != "deleted" {
+            run_required_step(steps, "wan_core.teardown", || call_action(host, "wan_core", "teardown", &wan_core_payload(&old, "down")))?;
         }
         host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
     }
@@ -353,12 +351,12 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
                 payload: Ok(pppoe_disconnect_payload(cfg)),
             };
             host.resources_delete(RUNS_RESOURCE, RUN_DIALED)?;
-            compensations.push(Compensation { name: "wan_core.teardown", plugin: "wan_core", action: "teardown", payload: Ok(wan_core_payload(cfg)) });
+            compensations.push(Compensation { name: "wan_core.teardown", plugin: "wan_core", action: "teardown", payload: Ok(wan_core_payload(cfg, "down")) });
             if let Some(session) = &online {
                 compensations.push(hangup());
                 run_required_step(steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_hangup_payload(cfg, session)))?;
             }
-            run_required_step(steps, "wan_core.prepare_handoff", || call_action(host, "wan_core", "prepare_handoff", &wan_core_prepare_payload(cfg)))?;
+            run_required_step(steps, "wan_core.prepare_handoff", || call_action(host, "wan_core", "prepare_handoff", &wan_core_payload(cfg, "prepared")))?;
             if online.is_none() {
                 compensations.push(hangup());
             }
@@ -384,20 +382,39 @@ fn apply_router_config(host: &Host, cfg: &Value, lan_dhcpv4: &Value, steps: &mut
     Ok(())
 }
 
+/// LAN Core and WAN Core answer without an error when a teardown leaves
+/// something behind; their status says so.
+fn teardown_step(host: &Host, plugin: &str, payload: &Value) -> Result<Value> {
+    let result = call_action(host, plugin, "teardown", payload)?;
+    let record = read_plugin_record(host, plugin, "status", &js::text(&payload["key"]));
+    let status = g(&record, "data");
+    if matches!(js::text(g(status, "phase")).as_str(), "delete_partial" | "delete_failed") {
+        bail!("{}", first_text(&[g(status, "last_error"), &json!("not everything could be removed")]));
+    }
+    Ok(result)
+}
+
 fn teardown_router_attempt(host: &Host, cfg: &Value) -> Result<Value> {
     let mut steps = Vec::new();
-    let stored = stored_config(host)?;
-    set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, stored.as_ref().unwrap_or(cfg), false)?;
+    // As it is: what is in force does not go by the stored one, and a mistake
+    // in that one must not stop this.
+    let record = stored_config_record(host);
+    let stored = g(&record, "data");
+    set_record_if_changed(host, CONFIG_RESOURCE, CONFIG_KEY, if truthy(stored) { stored } else { cfg }, false)?;
     let dialed = run_config(host, RUN_DIALED);
     for (key, run) in [(RUN_APPLIED, run_config(host, RUN_APPLIED)), (RUN_DIALED, dialed.clone())] {
         if let Some(run) = run {
             set_record_if_changed(host, RUNS_RESOURCE, key, &run, false)?;
         }
     }
-    run_step(&mut steps, "lan_core.teardown", || call_action(host, "lan_core", "teardown", &lan_payload(cfg)?));
+    run_step(&mut steps, "lan_core.teardown", || teardown_step(host, "lan_core", &lan_payload(cfg)?));
     if let Some(wan) = dialed.or_else(|| (js::text(&cfg["wan"]["mode"]) == "pppoe").then(|| cfg.clone())) {
-        run_step(&mut steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &pppoe_disconnect_payload(&wan)));
-        run_step(&mut steps, "wan_core.teardown", || call_action(host, "wan_core", "teardown", &wan_core_payload(&wan)));
+        let disconnect = match held_session(host, &js::text(&wan["wan"]["ref"])) {
+            Some(session) => pppoe_hangup_payload(&wan, &session),
+            None => pppoe_disconnect_payload(&wan),
+        };
+        run_step(&mut steps, "pppoe_client.disconnect", || call_action(host, "pppoe_client", "disconnect", &disconnect));
+        run_step(&mut steps, "wan_core.teardown", || teardown_step(host, "wan_core", &wan_core_payload(&wan, "down")));
     }
     let failed = has_failed_step(&steps);
     if !failed {
@@ -480,7 +497,8 @@ fn arm_router_operation_recovery(host: &Host) -> Result<()> {
 
 fn settle_router_operation_recovery(host: &Host) -> Result<()> {
     let active = js::array(&operations(host, "list", json!([{"limit": 8}]))?).iter().any(|operation| {
-        js::text(g(operation, "key")) == ROUTER_OPERATION_KEY && is_active(operation)
+        js::text(g(operation, "key")) == ROUTER_OPERATION_KEY
+            && matches!(js::text(g(operation, "status")).as_str(), "pending" | "running" | "retry_wait")
     });
     if !active {
         host.timer_clear(ROUTER_RECOVERY_TIMER)?;
@@ -855,20 +873,20 @@ fn merge_config(stored: &Value, given: &Value) -> Value {
 /// A configuration as its parts, by whatever names it has the fields, and with
 /// no others than it has.
 fn in_parts(raw: &Value) -> Value {
-    // An empty value counts when there is no other.
-    let put = |part: &mut Value, name: &str, values: &[&Value]| {
-        let defined = first_defined(values);
-        if !defined.is_null() {
-            part[name] = defined;
-        } else if values.iter().any(|value| !value.is_null()) {
-            part[name] = json!("");
+    // An empty value, or null, counts when there is no other: it takes a
+    // stored one back.
+    let put = |part: &mut Value, name: &str, values: &[Option<&Value>]| {
+        let given: Vec<&Value> = values.iter().flatten().copied().collect();
+        if !given.is_empty() {
+            let defined = first_defined(&given);
+            part[name] = if defined.is_null() { json!("") } else { defined };
         }
     };
     let (own_wan, own_lan) = (object_or(g(raw, "wan"), raw), object_or(g(raw, "lan"), raw));
     let part = |own: &Value, fields: &[(&str, &[&str])]| {
         let mut part = json!({});
         for (name, others) in fields {
-            let values: Vec<&Value> = std::iter::once(g(own, name)).chain(others.iter().map(|other| g(raw, other))).collect();
+            let values: Vec<Option<&Value>> = std::iter::once(own.get(name)).chain(others.iter().map(|other| raw.get(other))).collect();
             put(&mut part, name, &values);
         }
         part
@@ -877,9 +895,9 @@ fn in_parts(raw: &Value) -> Value {
     wan["pppoe"] = json!({});
     for name in PPPOE_FIELDS {
         let prefixed = format!("pppoe_{name}");
-        let mut values = vec![g(g(own_wan, "pppoe"), name), g(own_wan, if *name == "interface" { &prefixed } else { name }), g(raw, &prefixed)];
+        let mut values = vec![g(own_wan, "pppoe").get(name), own_wan.get(if *name == "interface" { prefixed.as_str() } else { name }), raw.get(&prefixed)];
         if PPPOE_PLAIN_FIELDS.contains(name) {
-            values.push(g(raw, name));
+            values.push(raw.get(name));
         }
         put(&mut wan["pppoe"], name, &values);
     }
@@ -891,10 +909,23 @@ fn run_config(host: &Host, key: &str) -> Option<Value> {
     normalize_config(&record["data"]).ok()
 }
 
-/// The configuration in force. Before the wizard kept it, the stored one was it.
+/// The configuration in force. Before the wizard kept it, the stored one was
+/// it, if there was an apply at all: one can be stored through the API alone.
 fn config_in_force(host: &Host) -> Option<Value> {
-    let applied = host.resources_get(RUNS_RESOURCE, RUN_APPLIED).ok().flatten();
-    enabled_config_from_record(&applied.unwrap_or_else(|| stored_config_record(host)))
+    if let Some(applied) = host.resources_get(RUNS_RESOURCE, RUN_APPLIED).ok().flatten() {
+        return enabled_config_from_record(&applied);
+    }
+    let stored = enabled_config_from_record(&stored_config_record(host))?;
+    let applied = match js::text(g(&previous_status(host), "phase")).as_str() {
+        "" | "stored" | "not_configured" | "deleted" => false,
+        // Written over the outcome of the apply by v0.7.0.
+        "refreshed" => {
+            let lan = read_plugin_record(host, "lan_core", "status", &js::text(&stored["lan"]["id"]));
+            matches!(js::text(g(g(&lan, "data"), "phase")).as_str(), "applied" | "partial")
+        }
+        _ => true,
+    };
+    applied.then_some(stored)
 }
 
 /// The same, or the one a teardown did not get done with.
@@ -1072,26 +1103,22 @@ fn pppoe_payload(cfg: &Value) -> Result<Value> {
     }))
 }
 
-fn wan_core_payload(cfg: &Value) -> Value {
+/// Never a usable session: that one PPPoE Client publishes. WAN Core checks a
+/// teardown like an apply, and would ask for addresses and routes the session
+/// may not have had.
+fn wan_core_payload(cfg: &Value, state: &str) -> Value {
     let pppoe = js::text(&cfg["wan"]["mode"]) == "pppoe";
     json!({
         "key": cfg["wan"]["ref"], "wan_id": cfg["wan"]["ref"], "profile_key": cfg["wan"]["ref"],
         "driver": if pppoe { "pppoe_client" } else { "existing" },
         "driver_plugin": if pppoe { "pppoe_client" } else { "router_wizard" },
-        "state": "up", "usable": true,
+        "state": state, "usable": false,
         "real_interface": if pppoe { &cfg["wan"]["pppoe"]["interface"] } else { &cfg["wan"]["egress_interface"] },
         "wan_interface": cfg["wan"]["local_interface"], "mtu": cfg["wan"]["mtu"], "local_interface": cfg["wan"]["local_interface"],
         "handoff_mode": if pppoe { "segmented_veth" } else { "direct" },
         "install_default_route": true, "install_default_route_v6": cfg["wan"]["pppoe"]["negotiate_ipv6"],
         "egress_nat_redirect_mode": "",
     })
-}
-
-fn wan_core_prepare_payload(cfg: &Value) -> Value {
-    let mut payload = wan_core_payload(cfg);
-    payload["state"] = json!("prepared");
-    payload["usable"] = json!(false);
-    payload
 }
 
 fn lan_payload(cfg: &Value) -> Result<Value> {
