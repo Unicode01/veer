@@ -791,11 +791,24 @@ fn cleanup_managed_link_replacement(host: &Host, previous: &Value, profile: &Val
         restore_previous_arp(host, previous, &mut result.errors);
         return result;
     }
-    match host.call("net.link.delete", json!([local])) {
+    match delete_link(host, &local) {
         Ok(_) => result.deleted = true,
         Err(err) => result.errors.push(format!("old WAN handoff {local}: {err}")),
     }
     result
+}
+
+/// Deletes a link WAN Core created. With one that is gone, or that is not its
+/// own any more, nothing is left to do.
+fn delete_link(host: &Host, name: &str) -> Result<()> {
+    let Err(err) = host.call("net.link.delete", json!([name])) else {
+        return Ok(());
+    };
+    let own = || host.call("net.link.owned", json!([])).map_or(true, |links| js::array(&links).iter().any(|link| js::text(g(link, "name")) == name));
+    if host.call("net.link.get", json!([name])).is_ok() && own() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 struct LinkReplacement {
@@ -910,7 +923,7 @@ fn previous_matches_interface(previous: &Value, local_interface: &str) -> bool {
 }
 
 fn link_delete_skip_reason(previous: &Value) -> &'static str {
-    if js::is_true(g(previous, "managed_link")) && js::text(g(previous, "phase")) == "deleted" {
+    if js::text(g(previous, "phase")) == "deleted" {
         return "previous wan_core status already deleted this plugin-managed handoff";
     }
     "no previous wan_core status proves this handoff was plugin-managed"
@@ -964,7 +977,7 @@ fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
     let delete_skipped = delete_target.is_empty();
     let mut arp_restored = false;
     if !delete_target.is_empty() {
-        if let Err(err) = host.call("net.link.delete", json!([delete_target])) {
+        if let Err(err) = delete_link(host, &delete_target) {
             delete_error = err.to_string();
         }
     } else {
@@ -991,7 +1004,8 @@ fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
         "pipeline_interface": plan.profile["pipeline_interface"],
         "handoff_mode": plan.profile["handoff_mode"],
         "cleanup_errors": cleanup_errors,
-        "managed_link": js::is_true(g(&previous_teardown, "managed_link")) || !delete_target.is_empty(),
+        // Until it is deleted: a repeat has nothing to look for then.
+        "managed_link": js::is_true(g(&previous_teardown, "managed_link")) && !link_deleted,
         "original_arp": g(&previous_teardown, "original_arp"),
         "arp_disabled_by_plugin": arp_still_managed,
         "noarp_ready": arp_still_managed && js::is_true(g(&previous_teardown, "noarp_ready")),

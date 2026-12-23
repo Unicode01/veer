@@ -210,6 +210,8 @@ fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
     let m = k.clone();
     fake.adapter("net.link.delete", move |args| m.lock().unwrap().delete(args[0].as_str().unwrap_or("")).map(|_| Value::Null));
     let m = k.clone();
+    fake.adapter("net.link.owned", move |_| Ok(m.lock().unwrap().links.keys().map(|name| json!({"name": name, "namespace": "host"})).collect()));
+    let m = k.clone();
     fake.adapter("net.addr.replace", move |args| {
         let mut k = m.lock().unwrap();
         let cidr = args[0]["cidr"].as_str().unwrap_or("").to_string();
@@ -749,6 +751,28 @@ fn teardown_marks_delete_partial_when_unmanaged_arp_restore_fails() {
     assert_eq!(status["link_delete_skipped"], true);
     assert!(status["link_delete_skip_reason"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(status["last_error"].as_str().is_some_and(|s| s.contains("restore ARP")));
+}
+
+#[test]
+fn a_teardown_can_be_repeated_until_it_is_done() {
+    let mut f = Fixture::new(session());
+    f.h.fake.adapter("net.rule.delete", |_| Err("net.rule.delete: device or resource busy".to_string()));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    let status = f.status();
+    assert_eq!((status["phase"].clone(), status["managed_link"].clone()), (json!("delete_partial"), json!(false)), "{status}");
+    assert!(f.link(LOCAL, |_| ()).is_none(), "the link is gone");
+    f.h.fake.adapter("net.rule.delete", |_| Ok(Value::Null));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    let status = f.status();
+    assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
+
+    // Somebody else deleted the link before.
+    let mut f = Fixture::new(session());
+    f.k.lock().unwrap().delete(LOCAL).unwrap();
+    for _ in 0..2 {
+        f.h.action("teardown", json!({"key": "default"})).unwrap();
+    }
+    assert_eq!(f.status()["phase"], "deleted", "{}", f.status());
 }
 
 #[test]
