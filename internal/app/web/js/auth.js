@@ -89,6 +89,11 @@
     return headers;
   };
 
+  // The session is over. The status tells it from a request that got no answer.
+  function unauthorized(response) {
+    return Object.assign(new Error('unauthorized'), { status: response.status });
+  }
+
   app.authFetch = async function authFetch(path, init, options) {
     const request = Object.assign({ credentials: 'same-origin' }, init || {});
     request.headers = app.authHeaders(request.method || 'GET', request.headers, options);
@@ -97,13 +102,13 @@
     if (readOnly === '1' || readOnly === '0') app.setReadOnly(readOnly === '1');
     if (response.status === 401) {
       app.handleUnauthorized(response);
-      throw new Error('unauthorized');
+      throw unauthorized(response);
     }
     if (response.status === 403) {
       const payload = await response.clone().json().catch(() => null);
       if (payload && (payload.code === 'csrf' || payload.code === 'cross_origin')) {
         app.handleUnauthorized(response);
-        throw new Error('unauthorized');
+        throw unauthorized(response);
       }
     }
     return response;
