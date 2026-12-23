@@ -518,6 +518,10 @@
       // The stored profile's mode: a profile already in local mode keeps
       // the option selectable whatever DNS Core says now.
       let storedDNSMode = '';
+      // Until the stored profiles have been read the form shows defaults: the
+      // panel refuses to apply those and says why, and what the plugin makes of
+      // them is of no interest.
+      let profilesRead = false;
       // Edits not applied yet: switching LAN or reloading asks first.
       let formDirty = false;
       let dirtyPill = null;
@@ -1063,6 +1067,7 @@
           listResource('reservations')
         ]);
         records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4], reservations: values[5] };
+        profilesRead = true;
         const keys = [];
         values.forEach(function (items) {
           items.forEach(function (record) { if (record && record.key && !keys.includes(record.key)) keys.push(record.key); });
@@ -1121,7 +1126,7 @@
         setBusy(button, true, T('status.checking'));
         try {
           p = payload();
-          check = await checkNetwork(p);
+          check = profilesRead ? await checkNetwork(p) : {};
         } catch (e) {
           setStatus('status.applyFailed');
           notifyError(e);
