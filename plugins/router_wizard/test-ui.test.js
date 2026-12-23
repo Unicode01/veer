@@ -13,11 +13,23 @@ test('router wizard page uses host button states for update and danger actions',
   assert.match(source, /tone: 'danger'/);
 });
 
-test('router wizard apply keeps the previous saved config available for rollback', () => {
+test('the page writes the stored config only through an apply', () => {
   const body = source.match(/async function applyRouter\(button\) \{([\s\S]*?)\n      \}/);
   assert.ok(body, 'applyRouter function should exist');
-  assert.doesNotMatch(body[1], /saveConfig\s*\(/);
   assert.match(body[1], /F\.action\('apply_router'/);
+  // The stored config is what a failed apply goes back to.
+  assert.doesNotMatch(source, /F\.data\.(upsert|update|create|put)/);
+});
+
+test('refusals and warnings of the plugin have a text on the page', () => {
+  const plugin = fs.readFileSync(path.join(__dirname, 'src', 'lib.rs'), 'utf8');
+  const codes = [...plugin.matchAll(/\badd\("(\w+)"/g)].map((m) => m[1]);
+  assert.ok(codes.length >= 5);
+  for (const code of codes) assert.ok(source.includes(`'warning.${code}': `), `no text for the warning ${code}`);
+  const refusals = [...source.matchAll(/\['([^']+)', 'error\.\w+'\]/g)].map((m) => m[1]);
+  assert.equal(refusals.length, 5);
+  for (const text of refusals) assert.ok(plugin.includes(text), `the plugin never says: ${text}`);
+  assert.ok(plugin.includes('network interface {interface} does not exist on this host'));
 });
 
 test('router wizard renders recovery steps without a raw status dump', () => {

@@ -111,18 +111,19 @@
       const messages = {
         'zh-CN': {
           'status.idle': '空闲',
-          'status.saving': '保存中',
-          'status.saved': '已保存',
           'status.loading': '加载中',
           'status.applying': '应用中',
           'status.applied': '已应用',
+          'status.partial': '部分应用',
+          'status.addressMoved': '地址已更换',
+          'status.noAnswer': '没有收到结果',
           'status.failed': '失败',
           'status.tearing': '拆除中',
           'status.deleted': '已拆除',
           'status.refreshing': '刷新中',
-          'status.unsaved': '有未保存的更改',
-          'confirm.discardTitle': '放弃未保存的更改？',
-          'confirm.discardMessage': '表单里的修改还没有保存，重新加载会用已保存的配置替换它们。',
+          'status.unsaved': '有未应用的更改',
+          'confirm.discardTitle': '放弃未应用的更改？',
+          'confirm.discardMessage': '表单里的修改还没有应用，重新加载会用上次应用的配置替换它们。',
           'action.discard': '放弃并重新加载',
           'ph.optional': '可选',
           'ph.username': '宽带账号',
@@ -176,10 +177,9 @@
           'hint.pppoeTunnel': '实验 PPPoE TC 隧道。生产前需要真实线路验收。',
           'hint.ports': '逗号分隔，例如 eth1, eth2, eth3。',
           'hint.dhcpv4': '在 LAN bridge 上提供 DHCPv4，新配置默认开启。',
-          'hint.dnsMode': '自动继承 WAN DNS、手动指定，或不向 LAN 客户端下发 DNS。',
+          'hint.dnsMode': '自动继承 WAN DNS、手动指定，或不向 LAN 客户端下发 DNS。系统已有 WAN 只有由 WAN Core 管理时才有 DNS 可继承。',
           'hint.natType': 'symmetric 是默认路由器 NAT；full_cone 会允许外部复用已建立映射回连。',
           'hint.redirect': '留空使用普通 TC。prepared_l2 只用于已验证 veth handoff peer。',
-          'action.save': '保存',
           'action.load': '加载',
           'action.apply': '应用',
           'action.update': '更新路由器',
@@ -190,9 +190,17 @@
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'confirm.teardownTitle': '确认拆除路由器',
           'confirm.teardownMessage': '将按编排顺序停止 LAN、WAN 和关联转发配置，期间网络会中断，是否继续？',
-          'toast.saved': '配置已保存。',
+          'confirm.addressTitle': '更换 LAN 的地址？',
+          'confirm.addressMessage': '{{from}} 不再是 LAN 的地址，之后的地址是 {{to}}。LAN 里的设备重新连接、拿到新地址后才能继续上网。如果这个面板是用旧地址打开的，应用后它会断开，请改用新地址打开。',
+          'confirm.addressGoneMessage': '{{from}} 会被移除，LAN 不再有地址，LAN 里的设备会失去网关。如果这个面板是用这个地址打开的，应用后就连不上了。',
+          'confirm.redialTitle': '重新拨号？',
+          'confirm.redialMessage': 'PPPoE 会断开并按新设置重新拨号，期间外网中断。',
           'toast.loaded': '配置已加载。',
           'toast.applied': 'Router 编排已完成。',
+          'toast.partial': '已应用，但有问题：见“状态摘要”。',
+          'toast.addressMoved': '没有收到应答：LAN 地址应该已经更换，请用 {{to}} 打开面板。',
+          'toast.addressGone': '没有收到应答：打开面板用的地址应该已经移除。',
+          'toast.noAnswer': '没有收到结果，操作可能还在进行，稍后点“刷新”查看。',
           'toast.deleted': 'Router 编排已拆除。',
           'toast.defaultLoaded': '还没有保存配置，已使用默认值。',
           'empty.status': '还没有状态。点击刷新或应用。',
@@ -201,8 +209,18 @@
           'error.mtuRange': 'LAN MTU 必须是 576 到 65535 之间的整数。',
           'error.cidrInvalid': '网关 CIDR 格式无效（如 192.168.100.1/24）。',
           'error.macInvalid': '指定 MAC 必须是有效的单播 MAC 地址（如 02:11:22:33:44:55）。',
-          'error.readOnly': '当前为只读模式，无法修改路由器配置。',
           'error.lastError': '最近错误',
+          'error.interfaceMissing': '这台主机上没有网卡 {{name}}。',
+          'error.egressRequired': '请填写 WAN 出口接口。',
+          'error.pppoeInterfaceRequired': '请填写 PPPoE 物理口。',
+          'error.usernameRequired': '请填写 PPPoE 用户名。',
+          'error.dnsRequired': '手动指定 DNS 时至少填写一个服务器。',
+          'error.noDNS': '系统已有 WAN 没有可继承的 DNS：请手动指定 DNS 服务器，或选择不下发。',
+          'warning.lan_ports_missing': '找不到这些 LAN 端口：{{items}}。端口出现后会自动加入。',
+          'warning.lan_ports_failed': '这些 LAN 端口没有加入 Bridge：{{items}}',
+          'warning.lan_ports_offload': '有 LAN 端口的网卡卸载设置失败：{{items}}',
+          'warning.lan_dns_missing': 'LAN 设备没有拿到 DNS：还不知道 WAN 的 DNS 服务器。',
+          'warning.lan_nat_off': 'LAN 还不能上网：Egress NAT 没有启用，WAN 出口可能还没有就绪。',
           'stat.phase': '阶段',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -220,6 +238,16 @@
           'phase.error': '失败',
           'phase.not_configured': '未配置',
           'phase.applied': '已应用',
+          'phase.partial': '部分应用',
+          'phase.unchanged': '未变化',
+          'phase.refreshed': '已刷新',
+          'phase.stored': '未应用',
+          'phase.deleted': '已拆除',
+          'phase.teardown_partial': '拆除不完整',
+          'phase.rolled_back': '已恢复原配置',
+          'phase.rollback_partial': '恢复不完整',
+          'phase.unavailable': '不可用',
+          'phase.not_used': '未使用',
           'phase.applying': '应用中',
           'phase.pending': '等待中',
           'phase.disabled': '已停用',
@@ -232,18 +260,19 @@
         },
         'en-US': {
           'status.idle': 'Idle',
-          'status.saving': 'Saving',
-          'status.saved': 'Saved',
           'status.loading': 'Loading',
           'status.applying': 'Applying',
           'status.applied': 'Applied',
+          'status.partial': 'Partly applied',
+          'status.addressMoved': 'Address changed',
+          'status.noAnswer': 'No result arrived',
           'status.failed': 'Failed',
           'status.tearing': 'Tearing down',
           'status.deleted': 'Deleted',
           'status.refreshing': 'Refreshing',
-          'status.unsaved': 'Unsaved changes',
-          'confirm.discardTitle': 'Discard unsaved changes?',
-          'confirm.discardMessage': 'The changes in the form are not saved; reloading replaces them with the saved configuration.',
+          'status.unsaved': 'Changes not applied',
+          'confirm.discardTitle': 'Discard changes that are not applied?',
+          'confirm.discardMessage': 'The changes in the form are not applied; reloading replaces them with the configuration applied last.',
           'action.discard': 'Discard and Reload',
           'ph.optional': 'optional',
           'ph.username': 'account name',
@@ -297,10 +326,9 @@
           'hint.pppoeTunnel': 'Experimental PPPoE TC tunnel. Validate on the target ISP line before production use.',
           'hint.ports': 'Comma-separated, e.g. eth1, eth2, eth3.',
           'hint.dhcpv4': 'Serve DHCPv4 on the LAN bridge. New configurations enable it by default.',
-          'hint.dnsMode': 'Inherit WAN DNS automatically, specify it manually, or do not distribute DNS to LAN clients.',
+          'hint.dnsMode': 'Inherit WAN DNS automatically, specify it manually, or do not distribute DNS to LAN clients. An existing system WAN has DNS to inherit only when WAN Core manages it.',
           'hint.natType': 'symmetric is the default router NAT; full_cone allows external peers to reuse an established mapping.',
           'hint.redirect': 'Blank means normal TC. prepared_l2 is only for verified veth handoff peers.',
-          'action.save': 'Save',
           'action.load': 'Load',
           'action.apply': 'Apply',
           'action.update': 'Update Router',
@@ -311,9 +339,17 @@
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'confirm.teardownTitle': 'Teardown router?',
           'confirm.teardownMessage': 'This stops LAN, WAN, and related forwarding configuration in orchestration order and interrupts connectivity.',
-          'toast.saved': 'Config saved.',
+          'confirm.addressTitle': 'Change the address of the LAN?',
+          'confirm.addressMessage': '{{from}} stops being an address of the LAN; from then on it is {{to}}. Devices on the LAN are back online once they reconnect and get a new address. If you opened this panel on the old address, it disconnects after the apply: open it on the new one.',
+          'confirm.addressGoneMessage': '{{from}} is removed and the LAN is left without an address, so its devices lose their gateway. If you opened this panel on that address, it is out of reach after the apply.',
+          'confirm.redialTitle': 'Dial again?',
+          'confirm.redialMessage': 'PPPoE disconnects and dials again with the new settings; the internet connection is down meanwhile.',
           'toast.loaded': 'Config loaded.',
           'toast.applied': 'Router orchestration completed.',
+          'toast.partial': 'Applied, but not without problems: see Status Summary.',
+          'toast.addressMoved': 'No answer arrived: the LAN address has probably changed. Open the panel on {{to}}.',
+          'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
+          'toast.noAnswer': 'No result arrived; the apply may still be running. Click Refresh in a moment to see it.',
           'toast.deleted': 'Router orchestration torn down.',
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
           'empty.status': 'No status yet. Refresh or apply first.',
@@ -322,8 +358,18 @@
           'error.mtuRange': 'LAN MTU must be an integer between 576 and 65535.',
           'error.cidrInvalid': 'Gateway addresses must use CIDR notation (e.g. 192.168.100.1/24).',
           'error.macInvalid': 'Manual MAC must be a valid unicast MAC address (e.g. 02:11:22:33:44:55).',
-          'error.readOnly': 'Read-only mode is active; router changes are disabled.',
           'error.lastError': 'Last Error',
+          'error.interfaceMissing': 'This host has no network interface {{name}}.',
+          'error.egressRequired': 'Enter the WAN egress interface.',
+          'error.pppoeInterfaceRequired': 'Enter the physical interface for PPPoE.',
+          'error.usernameRequired': 'Enter the PPPoE username.',
+          'error.dnsRequired': 'Manual DNS needs at least one server.',
+          'error.noDNS': 'The existing system WAN has no DNS to inherit: enter DNS servers manually, or do not distribute DNS.',
+          'warning.lan_ports_missing': 'LAN ports not found: {{items}}. They join once they appear.',
+          'warning.lan_ports_failed': 'LAN ports that did not join the bridge: {{items}}',
+          'warning.lan_ports_offload': 'Offload settings failed on LAN ports: {{items}}',
+          'warning.lan_dns_missing': 'LAN devices get no DNS: the DNS servers of the WAN are not known yet.',
+          'warning.lan_nat_off': 'The LAN has no internet access yet: Egress NAT is off, the WAN egress may not be ready.',
           'stat.phase': 'Phase',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -341,6 +387,16 @@
           'phase.error': 'Failed',
           'phase.not_configured': 'Not configured',
           'phase.applied': 'Applied',
+          'phase.partial': 'Partly applied',
+          'phase.unchanged': 'Unchanged',
+          'phase.refreshed': 'Refreshed',
+          'phase.stored': 'Not applied',
+          'phase.deleted': 'Torn down',
+          'phase.teardown_partial': 'Teardown incomplete',
+          'phase.rolled_back': 'Previous config restored',
+          'phase.rollback_partial': 'Restore incomplete',
+          'phase.unavailable': 'Unavailable',
+          'phase.not_used': 'Not used',
           'phase.applying': 'Applying',
           'phase.pending': 'Pending',
           'phase.disabled': 'Disabled',
@@ -360,7 +416,6 @@
       let lastStatus = null;
       let pendingButton = null;
       let pendingLabel = '';
-      let saveButton = null;
       let loadButton = null;
       let applyButton = null;
       let teardownButton = null;
@@ -437,14 +492,17 @@
         try { text = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(unit[0], unit[1]); } catch (e) { text = new Date(at).toLocaleString(locale); }
         return F.stat(label, text, new Date(at).toLocaleString(locale));
       }
-      // A status pill: translated word, tone by meaning.
-      function phasePill(phase) {
+      function phaseText(phase) {
         const key = 'phase.' + phase;
         const text = T(key);
-        const node = F.status(text === key ? String(phase || '').replace(/_/g, ' ') : text);
+        return text === key ? String(phase || '') : text;
+      }
+      // A status pill: translated word, tone by meaning.
+      function phasePill(phase) {
+        const node = F.status(phaseText(phase).replace(/_/g, ' '));
         if (phase === 'error' || phase === 'failed') node.dataset.tone = 'error';
-        else if (phase === 'not_configured' || phase === 'disabled' || phase === 'idle') node.dataset.tone = 'off';
-        else if (phase === 'pending' || phase === 'applying') node.dataset.tone = 'warn';
+        else if (phase === 'not_configured' || phase === 'not_used' || phase === 'disabled' || phase === 'idle') node.dataset.tone = 'off';
+        else if (phase === 'pending' || phase === 'applying' || phase === 'partial') node.dataset.tone = 'warn';
         return node;
       }
       function input(value, placeholder, type) {
@@ -606,12 +664,12 @@
         const lan = lastStatus && lastStatus.downstream && lastStatus.downstream.lan_core || {};
         const lanPhase = String(lan.phase || lan.state || '').toLowerCase();
         return {
-          applied: phase === 'applied' || lanPhase === 'applied',
+          applied: ['applied', 'partial'].includes(phase) || ['applied', 'partial'].includes(lanPhase),
           removable: !!lastStatus && !['', 'not_configured', 'deleted'].includes(phase)
         };
       }
       // Read-only mode (VeerPluginHost.readOnly): the host refuses every
-      // change from the panel, so saving, applying and tearing down are off.
+      // change from the panel, so applying and tearing down are off.
       // Refreshing the status still works: refresh_status is a
       // read_only "plugin" action that changes no network state.
       function readOnly() { return F.readOnly === true; }
@@ -635,13 +693,11 @@
         syncFormControls();
         if (!applyButton) return;
         const runtime = routerRuntimeState();
-        [saveButton, loadButton, refreshButton].forEach(function (button) {
-          const writes = button === saveButton;
+        [loadButton, refreshButton].forEach(function (button) {
           F.setButtonState(button, {
-            label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
+            label: button === pendingButton ? pendingLabel : T(button === loadButton ? 'action.load' : 'action.refresh'),
             busy: button === pendingButton,
-            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
-            title: writes && readOnly() ? T('hint.readOnly') : ''
+            disabled: !!pendingButton && button !== pendingButton
           });
         });
         F.setButtonState(applyButton, {
@@ -694,8 +750,11 @@
         const label = F.h('label', null, [control, textNode('span', null, labelKey)]);
         return F.h('div', { className: F.classes.field + ' router-check-field' }, hintKey ? [label, tip(hintKey)] : [label]);
       }
-      // Edits not saved yet: shown in the status; Reload asks before dropping them.
+      // Edits not applied yet: shown in the status; Reload asks before dropping them.
       let dirty = false;
+      let dnsModeChosen = false;
+      // The WAN settings the last apply put in force, as far as the page knows.
+      let appliedWAN = null;
       function markDirty(event) {
         if (dirty || (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button'))) return;
         dirty = true;
@@ -722,40 +781,13 @@
         F.requestResize();
       }
 
-      async function saveConfig(options) {
-        options = options || {};
-        if (readOnly()) {
-          const err = new Error(T('error.readOnly'));
-          if (!options.silent) notifyError(err);
-          throw err;
-        }
-        setStatus('status.saving');
-        try {
-          const body = payload();
-          await F.data.upsert('config', CONFIG_KEY, body, { enabled: true });
-          if (pppoePassword.value) {
-            pppoePasswordStored = true;
-            pppoePassword.value = '';
-          }
-          syncPasswordPlaceholder();
-          dirty = false;
-          setStatus('status.saved');
-          if (!options.silent) notify(T('toast.saved'));
-        } catch (e) {
-          setStatus('status.failed');
-          if (!options.silent) notifyError(e);
-          throw e;
-        } finally {
-          F.requestResize();
-        }
-      }
       async function loadConfig(options) {
         options = options || {};
         setStatus('status.loading');
         try {
           const record = await F.data.get('config', CONFIG_KEY);
           fillForm(record.data || {});
-          setStatus('status.saved');
+          setStatus('status.idle');
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
           if (!e || e.status !== 404) {
@@ -775,6 +807,7 @@
         const wan = data.wan || data;
         const pppoe = wan.pppoe || wan;
         const lan = data.lan || data;
+        appliedWAN = data.wan_applied === true ? data.wan : null;
         wanMode.value = wan.mode || data.wan_mode || 'existing';
         wanEgress.value = wan.egress_interface || data.wan_egress_interface || '';
         wanSource.value = wan.source_ip || data.wan_egress_source_ip || '';
@@ -798,7 +831,9 @@
         lanMtu.value = lan.mtu || data.lan_mtu || 1500;
         autoNAT.checked = lan.auto_egress_nat !== false && data.auto_egress_nat !== false;
         lanDHCPv4.checked = lan.dhcpv4_enabled === true || (freshConfig && data.dhcpv4_enabled !== false);
+        dnsModeChosen = !freshConfig;
         lanDNSMode.value = ['auto', 'manual', 'disabled'].includes(lan.dns_mode || data.dns_mode) ? (lan.dns_mode || data.dns_mode) : 'auto';
+        suggestDNSMode();
         lanDNSServers.value = Array.isArray(lan.dns_servers) ? lan.dns_servers.join(', ') : (data.dns_servers || lan.dns_servers || '');
         setProtocolValue(lan.protocol || data.egress_nat_protocol || data.protocol || 'tcp+udp+icmp');
         natType.value = (lan.nat_type || data.egress_nat_type || data.nat_type) === 'full_cone' ? 'full_cone' : 'symmetric';
@@ -808,6 +843,11 @@
         dirty = false;
       }
 
+      // A new form starts with the DNS mode that works for its WAN: an existing
+      // system WAN has nothing to inherit unless WAN Core manages it.
+      function suggestDNSMode() {
+        if (!dnsModeChosen) lanDNSMode.value = wanMode.value === 'pppoe' ? 'auto' : 'manual';
+      }
       function updateLANAddressingVisibility() {
         if (lanDNSServersField) lanDNSServersField.hidden = lanDNSMode.value !== 'manual';
         F.requestResize();
@@ -843,26 +883,110 @@
           F.requestResize();
         }
       }
+      // The address of a CIDR, an IPv6 one in its one short form.
+      function hostPart(cidr) {
+        const address = String(cidr).split('/')[0].trim().toLowerCase();
+        if (!address.includes(':')) return address;
+        try { return new URL('http://[' + address + ']').hostname.slice(1, -1); } catch (e) { return address; }
+      }
+
+      // The addresses the LAN has now that the form takes away. The panel may
+      // be open on one of them, and it is the gateway of the LAN's devices.
+      function leavingAddresses(next) {
+        const lan = (lastStatus && lastStatus.downstream && lastStatus.downstream.lan_core) || {};
+        const data = lan.data || {};
+        const held = lan.phase !== 'deleted' && Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
+        const kept = next.map(hostPart);
+        return held.map(hostPart).filter(function (address) { return address && !/^fe[89ab]/.test(address) && !kept.includes(address); });
+      }
+
+      // Whether the apply ends a PPPoE session that is up: the plugin does so
+      // for settings other than those the session was dialed with.
+      function redials(wan) {
+        const session = (lastStatus && lastStatus.downstream && lastStatus.downstream.pppoe_last && lastStatus.downstream.pppoe_last.data) || {};
+        const online = session.lcp_ready === true && !session.padt_sent && session.desired_state !== 'down' && !!session.session_id;
+        if (wan.mode !== 'pppoe' || !online) return false;
+        if (!appliedWAN || appliedWAN.mode !== 'pppoe') return true;
+        const before = appliedWAN.pppoe || {};
+        return Object.keys(wan.pppoe).some(function (name) { return String(wan.pppoe[name]) !== String(before[name] == null ? '' : before[name]); });
+      }
+
+      // Nothing answered: neither the daemon nor a refusal of the panel.
+      function answerLost(e) { return !!e && !e.payload && (!e.status || e.status === 504); }
+
+      // What the plugin refuses before it touches anything, in the page's language.
+      function refusal(e) {
+        const text = String((e && e.message) || e);
+        const missing = /network interface (\S+) does not exist on this host/.exec(text);
+        if (missing) return new Error(T('error.interfaceMissing', { name: missing[1] }));
+        const known = [
+          ['WAN egress interface is required', 'error.egressRequired'],
+          ['PPPoE interface is required', 'error.pppoeInterfaceRequired'],
+          ['PPPoE username is required', 'error.usernameRequired'],
+          ['manual DNS needs at least one DNS server', 'error.dnsRequired'],
+          ['the existing WAN has no DNS servers to inherit', 'error.noDNS']
+        ].find(function (item) { return text.includes(item[0]); });
+        return known ? new Error(T(known[1])) : e;
+      }
+
       async function applyRouter(button) {
+        if (readOnly() || pendingButton) return;
+        let body;
+        let leaving = [];
+        let to = '';
+        try {
+          body = payload();
+          leaving = leavingAddresses(body.lan.addresses);
+          to = body.lan.addresses.map(hostPart).join(', ');
+          const redial = redials(body.wan);
+          const message = [];
+          if (leaving.length) message.push(T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }));
+          if (redial) message.push(T('confirm.redialMessage'));
+          if (message.length && !await F.confirm({
+            title: T(leaving.length ? 'confirm.addressTitle' : 'confirm.redialTitle'),
+            message: message.join(' '),
+            confirmText: T('action.apply'),
+            cancelText: T('action.cancel'),
+            danger: true
+          })) return;
+        } catch (e) {
+          setStatus('status.failed');
+          notifyError(e);
+          return;
+        }
         if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          const body = payload();
-          lastStatus = await F.action('apply_router', body);
-          if (pppoePassword.value) {
+          // The plugin stores the configuration once it is in force; until then
+          // the stored one is what a failed apply goes back to.
+          await F.action('apply_router', body);
+          appliedWAN = body.wan;
+          if (body.wan.pppoe) {
             pppoePasswordStored = true;
             pppoePassword.value = '';
+            appliedWAN.pppoe.password = '__redacted__';
           }
           syncPasswordPlaceholder();
           dirty = false;
           await loadStatusOnly();
-          setStatus('status.applied');
-          notify(T('toast.applied'));
+          const partial = !!lastStatus && lastStatus.phase === 'partial';
+          setStatus(partial ? 'status.partial' : 'status.applied');
+          if (partial) notify(T('toast.partial'), 4200, 'warning');
+          else notify(T('toast.applied'));
         } catch (e) {
-          setStatus('status.failed');
-          notifyError(e);
-          await loadStatusOnly();
+          if (!answerLost(e)) {
+            setStatus('status.failed');
+            notifyError(refusal(e));
+            await loadStatusOnly();
+          } else if (leaving.length) {
+            dirty = false;
+            setStatus('status.addressMoved');
+            notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
+          } else {
+            setStatus('status.noAnswer');
+            notify(T('toast.noAnswer'), 10000, 'warning');
+          }
         } finally {
           setBusy(button, false, T('action.apply'));
           F.requestResize();
@@ -933,7 +1057,7 @@
         const status = [];
         const steps = [];
         status.push(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), lastStatus.phase || '—'),
+          F.stat(T('stat.phase'), phaseText(lastStatus.phase) || '—'),
           F.stat(T('stat.mode'), lastStatus.wan_mode || '—'),
           F.stat(T('stat.lan'), [lastStatus.lan_id, lastStatus.lan_bridge].filter(Boolean).join(' / ') || '—'),
           F.stat(T('stat.egress'), lastStatus.wan_egress_interface || '—'),
@@ -945,6 +1069,12 @@
           const errorText = T('error.lastError') + ': ' + lastStatus.last_error;
           status.push(F.notice ? F.notice(errorText, { tone: 'danger', className: 'router-error-banner' }) : F.h('p', { className: 'router-error-banner', text: errorText }));
         }
+        (Array.isArray(lastStatus.warnings) ? lastStatus.warnings : []).forEach(function (warning) {
+          const items = (warning.items || []).join(', ');
+          const key = 'warning.' + warning.code;
+          const text = T(key, { items: items });
+          status.push(F.h('p', { className: F.classes.description + ' router-warning', text: text === key ? warning.code + ': ' + items : text }));
+        });
         const stepGroups = [
           ['steps.apply', lastStatus.steps],
           ['steps.rollback', lastStatus.rollback_steps],
@@ -989,7 +1119,7 @@
         const steps = Array.isArray(values) ? values : [];
         if (!steps.length) return false;
         const rows = steps.map(function (step) {
-          const detail = step.ok === false ? (step.error || '—') : (step.detail || T('value.ok'));
+          const detail = step.ok === false ? (step.error || '—') : (phaseText(step.detail) || T('value.ok'));
           return F.h('div', { className: 'router-step' }, [
             F.h('div', { className: 'router-step-main', text: step.name || '—' }),
             F.h('div', { className: 'router-step-detail', text: detail, attrs: { title: step.error || step.detail || '' } }),
@@ -1011,10 +1141,17 @@
         F.requestResize();
       }
 
-      wanMode.addEventListener('change', updateModeVisibility);
+      wanMode.addEventListener('change', function () {
+        suggestDNSMode();
+        updateLANAddressingVisibility();
+        updateModeVisibility();
+      });
       pppoeRandomMac.addEventListener('change', updateModeVisibility);
       [wanEgress, lanBridge].forEach((node) => node.addEventListener('input', renderTopology));
-      lanDNSMode.addEventListener('change', updateLANAddressingVisibility);
+      lanDNSMode.addEventListener('change', function () {
+        dnsModeChosen = true;
+        updateLANAddressingVisibility();
+      });
 
       const existingFields = F.h('div', { className: 'router-form-grid router-mode-group' }, [
         field('field.egress', wanEgress, 'hint.egress'),
@@ -1055,9 +1192,6 @@
         field('field.natType', natType, 'hint.natType'),
         field('field.redirect', redirectMode, 'hint.redirect')
       ]);
-      saveButton = i18nButton('action.save', function () {
-        runButtonTask(saveButton, T('status.saving'), function () { return saveConfig(); }).catch(function () {});
-      }, true);
       loadButton = i18nButton('action.load', async function () {
         if (pendingButton) return;
         if (dirty && !await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true })) return;
@@ -1093,7 +1227,6 @@
           F.card([
             configGrid,
             F.h('div', { className: F.classes.toolbar + ' router-actions' }, [
-              saveButton,
               loadButton,
               applyButton,
               teardownButton,
@@ -1109,7 +1242,7 @@
       ]);
 
       document.body.replaceChildren(page);
-      if (F.headerActions) F.headerActions([saveButton, applyButton]);
+      if (F.headerActions) F.headerActions([applyButton]);
       fillForm({});
       updateModeVisibility();
       Promise.all([

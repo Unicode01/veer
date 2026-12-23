@@ -887,7 +887,7 @@ test('Firewall page keeps long policies, sets and logs readable and keeps unsave
   expect(writes).toEqual([]);
 });
 
-test('Router page keeps long status and steps readable, names its fields and guards unsaved edits', async ({ page }, testInfo) => {
+test('Router page keeps long status and steps readable, names its fields and guards edits', async ({ page }, testInfo) => {
   test.setTimeout(90000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
   const config = { key: 'default', enabled: true, data: { wan: { mode: 'pppoe', pppoe: { interface: 'enp3s0f1np1', mac_mode: 'random', username: 'user-' + longKey + '@isp.example', password: '__redacted__', service: longNode.slice(0, 40), auth: 'chap', negotiate_ipv6: true, request_pd: true } },
@@ -898,10 +898,10 @@ test('Router page keeps long status and steps readable, names its fields and gua
     downstream: { wan_core: { phase: 'applied', interface: 'pppoe-wan-tele', parent_interface: 'enp3s0f1np1.4094' }, lan_core: { phase: 'error', interface: 'br-lan', last_error: longError },
       egress_nat: { phase: 'applied', out_interface: 'pppoe-wan-tele', source_ip: '203.0.113.7' }, pppoe_link: { phase: 'applied', interface: 'pppoe-wan-tele', note: fullV6Prefix } } } };
   const writes = [];
-  const { frame, header } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name, body }) => {
+  const { frame, header } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name, payload }) => {
     if (kind === 'resources' && name === 'config' && method === 'GET') return config;
     if (kind === 'resources' && name === 'status' && method === 'GET') return status;
-    if (kind === 'resources' && name === 'config') { writes.push(body); return config; }
+    if (kind === 'actions' && name === 'apply_router') { writes.push(payload); return { result: status.data }; }
     if (kind === 'actions' && name === 'refresh_status') return { result: status.data };
     return undefined;
   }, locale);
@@ -929,19 +929,119 @@ test('Router page keeps long status and steps readable, names its fields and gua
   await expect(frame.getByLabel(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true })).toBeChecked();
   await frame.getByText(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true }).click();
   await expect(frame.getByLabel(text('启用 DHCPv4', 'Enable DHCPv4'), { exact: true })).not.toBeChecked();
-  // An edit is unsaved until saved; Reload asks first.
+  // An edit is marked until it is applied; Reload asks first.
   await frame.getByLabel('LAN MTU', { exact: true }).fill('1492');
-  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await expect(frame.locator('.veer-context')).toContainText(text('有未应用的更改', 'Changes not applied'));
   await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
-  await expect(frame.locator('.veer-context')).toContainText(text('有未保存的更改', 'Unsaved changes'));
+  await expect(frame.locator('.veer-context')).toContainText(text('有未应用的更改', 'Changes not applied'));
   await frame.getByRole('button', { name: text('加载', 'Load'), exact: true }).click();
   await expect(page.locator('#confirmMessage')).toBeVisible();
   await page.locator('#confirmCancelBtn').click();
   await expect(frame.getByLabel('LAN MTU', { exact: true })).toHaveValue('1492');
-  await header.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await expect(frame.getByRole('button', { name: text('保存', 'Save'), exact: true })).toHaveCount(0);
+  await expect(header.getByRole('button')).toHaveCount(1);
+  await header.getByRole('button').click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0].data.lan.mtu).toBe(1492);
-  await expect(frame.locator('.veer-context')).not.toContainText(text('有未保存的更改', 'Unsaved changes'));
+  expect(writes[0].lan.mtu).toBe(1492);
+  await expect(frame.locator('.veer-context')).not.toContainText(text('有未应用的更改', 'Changes not applied'));
+});
+
+test('Router page asks before it cuts something off and tells a partial apply from a whole one', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  let config = null;
+  let status = null;
+  let refuse = '';
+  let warnings = [];
+  const applied = [];
+  const session = { phase: 'installed', desired_state: 'up', lcp_ready: true, padt_sent: false, session_id: 7, ac_mac: '02:00:00:00:00:fe' };
+  const { frame, header } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name, payload }) => {
+    if (kind === 'resources' && method === 'GET') {
+      const record = name === 'config' ? config : status;
+      return record || { status: 404, json: { error: 'record not found' } };
+    }
+    if (name !== 'apply_router') return undefined;
+    applied.push(payload);
+    if (refuse) return { status: 500, json: { error: refuse } };
+    const stored = JSON.parse(JSON.stringify(payload));
+    if (stored.wan.pppoe) stored.wan.pppoe.password = '__redacted__';
+    config = { key: 'default', enabled: true, data: { ...stored, wan_applied: true } };
+    status = { key: 'default', enabled: true, data: { phase: warnings.length ? 'partial' : 'applied', warnings, wan_mode: payload.wan.mode, lan_id: 'default', lan_bridge: 'br-lan', steps: [{ name: 'pppoe_client.dial', ok: true, detail: 'unchanged' }],
+      downstream: { lan_core: { phase: 'applied', data: { bridge_addresses: payload.lan.addresses } }, pppoe_last: { phase: 'installed', data: payload.wan.mode === 'pppoe' ? session : {} } } } };
+    return { result: status.data };
+  }, locale);
+  const field = (a, b) => frame.getByLabel(text(a, b), { exact: true });
+  const apply = header.getByRole('button');
+  const question = page.locator('#confirmMessage');
+  const toasts = page.locator('#toastStack');
+  const quiet = () => browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of (404|500)|ERR_FAILED/.test(entry)));
+
+  // A new form does not offer to inherit DNS an existing WAN does not have.
+  await expect(field('DNS 下发', 'DNS Distribution')).toHaveValue('manual');
+  await expect(field('手动 DNS', 'Manual DNS')).toBeVisible();
+  await field('WAN 模式', 'WAN Mode').selectOption('pppoe');
+  await expect(field('DNS 下发', 'DNS Distribution')).toHaveValue('auto');
+  await expect(field('手动 DNS', 'Manual DNS')).toBeHidden();
+
+  // A refusal is told in the page's language.
+  await field('PPPoE 物理口', 'PPPoE Physical Interface').fill('eth9');
+  await field('PPPoE 用户名', 'PPPoE Username').fill('alice');
+  await field('PPPoE 密码', 'PPPoE Password').fill('first');
+  for (const [error, want] of [
+    ['network interface eth9 does not exist on this host', text('没有网卡 eth9', 'no network interface eth9')],
+    ['the existing WAN has no DNS servers to inherit: choose manual DNS and enter the servers, or do not hand out DNS', text('没有可继承的 DNS', 'no DNS to inherit')]
+  ]) {
+    refuse = 'plugin action failed: ' + error;
+    await apply.click();
+    await expect(toasts).toContainText(want);
+  }
+  refuse = '';
+  quiet();
+
+  // The first dial cuts nothing off.
+  await field('PPPoE 物理口', 'PPPoE Physical Interface').fill('eth0');
+  applied.length = 0;
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(1);
+  expect(applied[0].wan.pppoe.password).toBe('first');
+  await expect(toasts).toContainText(text('Router 编排已完成', 'Router orchestration completed'));
+  await expect(frame.locator('.router-step-detail')).toHaveText([text('未变化', 'Unchanged')]);
+
+  // A LAN change leaves the session alone and asks nothing; what is missing is said.
+  warnings = [{ code: 'lan_ports_missing', items: ['eth7'] }];
+  await field('LAN 端口', 'LAN Ports').fill('eth1, eth7');
+  await apply.click();
+  await expect.poll(() => applied.length).toBe(2);
+  await expect(toasts).toContainText(text('已应用，但有问题', 'Applied, but not without problems'));
+  await expect(frame.locator('.router-warning')).toContainText('eth7');
+  await expect(frame.locator('.veer-context')).toContainText(text('部分应用', 'Partly applied'));
+  await expectCleanLayout(page, frame, 'router with a warning');
+
+  // New dial settings redial, also after a reload of the page's data.
+  await frame.getByRole('button', { name: text('加载', 'Load'), exact: true }).click();
+  await expect(field('PPPoE 密码', 'PPPoE Password')).toHaveValue('');
+  await expect(toasts).toContainText(text('配置已加载', 'Config loaded'));
+  await field('PPPoE 密码', 'PPPoE Password').fill('second');
+  await apply.click();
+  await expect(question).toContainText(text('重新拨号', 'dials again'));
+  await page.locator('#confirmCancelBtn').click();
+  await expect(question).toBeHidden();
+  expect(applied).toHaveLength(2);
+
+  // A LAN address that leaves is named, together with the redial. The panel
+  // shows five notices at a time, and this test has been quick.
+  await toasts.evaluate((el) => el.replaceChildren());
+  await field('网关 CIDR', 'Gateway CIDRs').fill('192.168.60.1/24');
+  await page.route('**/api/plugins/router_wizard/actions/apply_router', (route) => { applied.push(route.request().postDataJSON().payload); return route.abort(); });
+  await apply.click();
+  await expect(question).toContainText('192.168.100.1');
+  await expect(question).toContainText('192.168.60.1');
+  await expect(question).toContainText(text('重新拨号', 'dials again'));
+  await page.locator('#confirmSubmitBtn').click();
+  await expect.poll(() => applied.length).toBe(3);
+  await expect(toasts).toContainText(text('请用 192.168.60.1 打开面板', 'Open the panel on 192.168.60.1'));
+  await expect(frame.locator('.veer-context')).toContainText(text('地址已更换', 'Address changed'));
+  await expectNoPageOverflow(page);
+  quiet();
 });
 
 test('DDNS page keeps many long profiles readable and guards unsaved edits when switching', async ({ page }, testInfo) => {
