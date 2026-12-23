@@ -1098,14 +1098,20 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   await expect.poll(() => applied.length).toBe(4);
   await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
   await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
-  // A refresh waits for it there, and may get no answer in time either.
-  const noAnswer = (route) => route.abort();
-  await page.route('**/api/plugins/router_wizard/actions/refresh_status', noAnswer);
-  await toasts.evaluate((el) => el.replaceChildren());
-  await refresh.click();
-  await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
-  await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
-  await page.unroute('**/api/plugins/router_wizard/actions/refresh_status', noAnswer);
+  // A refresh waits for it there, and may get no answer in time either, or
+  // come while the host is starting the plugin again.
+  const refreshed = '**/api/plugins/router_wizard/actions/refresh_status';
+  const says = (error) => (route) => route.fulfill({ status: 500, json: { status: 'error', error } });
+  const stillRuns = async (busy) => {
+    await page.route(refreshed, busy);
+    await toasts.evaluate((el) => el.replaceChildren());
+    await refresh.click();
+    await expect(toasts).toContainText(text('操作可能还在进行', 'may still be running'));
+    await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
+    await page.unroute(refreshed, busy);
+  };
+  await stillRuns((route) => route.abort());
+  await stillRuns(says('plugin control execution timed out for router_wizard'));
   check = { in_force: true };
   await refresh.click();
   await expect(context).toContainText(text('已应用', 'Applied'));
@@ -1130,8 +1136,17 @@ test('Router page asks before it cuts something off and tells a partial apply fr
     await page.locator('#confirmSubmitBtn').click();
     await expect(toasts).toContainText(want);
     await expect(context).toContainText(text('没有收到结果', 'No result arrived'));
-    answer = (route) => route.fulfill({ status: 500, json: { status: 'error', error: cutOff } });
+    answer = says(cutOff);
   }
+  await stillRuns(says('plugin restart backoff active for 500ms (until 2026-12-23T12:00:00Z)'));
+  await refresh.click();
+  await expect(context).toContainText(text('空闲', 'Idle'));
+  // With nothing under way the same answer is a failure.
+  await toasts.evaluate((el) => el.replaceChildren());
+  await page.route(refreshed, says('plugin control execution timed out for router_wizard'));
+  await refresh.click();
+  await expect(toasts).toContainText('timed out for router_wizard');
+  await expect(context).toContainText(text('失败', 'Failed'));
   quiet();
 });
 
@@ -1938,6 +1953,7 @@ test('LAN page asks before an address leaves and says where the panel went', asy
   const status = { key: 'default', enabled: true, data: { phase: 'applied', lan_id: 'default', bridge: 'br-lan', bridge_addresses: ['192.168.100.1/24', 'fd00::1/64'] } };
   // What the plugin says an apply comes to.
   let check = {};
+  let refusal = '';
   let fail = '';
   const applied = [];
   const { frame, header } = await openPlugin(page, testInfo, 'lan_core', ({ plugin, method, kind, name, payload }) => {
@@ -1945,7 +1961,7 @@ test('LAN page asks before an address leaves and says where the panel went', asy
     if (kind === 'resources' && method === 'GET') return { records: name === 'profiles' ? profiles : name === 'status' ? [status] : [] };
     if (name === 'traffic_stats') return { result: { available: false } };
     if (name === 'dns_local_status') return { result: { provider: false, bridges: {} } };
-    if (name === 'check_network') return { result: { lan_id: 'default', leaving_addresses: [], stored: false, ...check } };
+    if (name === 'check_network') return refusal ? { status: 500, json: { error: refusal } } : { result: { lan_id: 'default', leaving_addresses: [], stored: false, ...check } };
     if (name !== 'apply_network') return undefined;
     applied.push(payload);
     if (check.lan_id) profiles.push({ key: check.lan_id, enabled: true, data: { ...payload, lan_id: check.lan_id } });
@@ -1965,6 +1981,17 @@ test('LAN page asks before an address leaves and says where the panel went', asy
   await apply.click();
   await expect.poll(() => applied.length).toBe(1);
   await expect(page.locator('#toastStack')).toContainText(text('LAN bridge 已应用', 'LAN bridge applied'));
+
+  // A pool that does not go with the new address: the host would not serve it.
+  const start = frame.getByRole('textbox', { name: text('地址池起点', 'Pool Start'), exact: true });
+  await start.fill('192.168.100.100');
+  refusal = 'control handler onAction failed: the DHCPv4 range has to lie in the network of 192.168.60.1/24 and leave out that address';
+  await addresses.fill('192.168.60.1/24');
+  await apply.click();
+  await expect(page.locator('#toastStack')).toContainText(text('地址池必须在 192.168.60.1/24 所在的网段内', 'has to lie in the network of 192.168.60.1/24 and leave out that address. Change'));
+  expect(applied).toHaveLength(1);
+  refusal = '';
+  await start.fill('');
 
   // An address that leaves is named together with what stays; Cancel sends nothing.
   check = { leaving_addresses: ['192.168.100.1', 'fd00::1', '10.9.0.1'] };

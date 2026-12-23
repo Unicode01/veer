@@ -209,6 +209,7 @@
           'toast.defaultLoaded': '还没有保存配置，已使用默认值。',
           'empty.status': '还没有状态。点击刷新或应用。',
           'empty.steps': '还没有执行步骤。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
           'error.bridgeInvalid': 'LAN Bridge 名称无效（1-15 字符，不含空格、斜杠或冒号）。',
           'error.mtuRange': 'LAN MTU 必须是 576 到 65535 之间的整数。',
           'error.cidrInvalid': '网关 CIDR 格式无效（如 192.168.100.1/24）。',
@@ -364,6 +365,7 @@
           'toast.defaultLoaded': 'No saved config yet; defaults are loaded.',
           'empty.status': 'No status yet. Refresh or apply first.',
           'empty.steps': 'No executed steps yet.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
           'error.bridgeInvalid': 'Invalid LAN bridge name (1-15 characters, no spaces, slashes, or colons).',
           'error.mtuRange': 'LAN MTU must be an integer between 576 and 65535.',
           'error.cidrInvalid': 'Gateway addresses must use CIDR notation (e.g. 192.168.100.1/24).',
@@ -767,9 +769,9 @@
       let dnsModeChosen = false;
       // What was sent with an apply whose answer got lost, until the form changes.
       let awaiting = null;
-      // Until the stored configuration has been read the form shows defaults:
-      // the panel refuses to apply those and says why, and what the plugin
-      // makes of them is of no interest.
+      // Whether an apply or a teardown may still run, until a refresh gets through.
+      let unanswered = false;
+      // Until the stored configuration has been read the form shows defaults.
       let configRead = false;
       function markDirty(event) {
         if (event && event.target && event.target.closest && event.target.closest('.veer-tip, .router-multi-button')) return;
@@ -888,6 +890,7 @@
         setStatus('status.refreshing');
         try {
           await F.action('refresh_status', {});
+          unanswered = false;
           await loadStatusOnly();
           if (awaiting && await inForce(awaiting)) formApplied(awaiting);
           else {
@@ -895,9 +898,9 @@
             setStatus(dirty ? 'status.unsaved' : 'status.idle');
           }
         } catch (e) {
-          // The refresh waits for an apply that still runs, and may do so for
-          // longer than the page waits for the refresh.
-          if (awaiting && answerLost(e)) {
+          // The refresh waits for an operation that still runs, and may do so
+          // for longer than the page or the host waits for the refresh.
+          if (unanswered && (answerLost(e) || cutOff(e))) {
             setStatus('status.noAnswer');
             notify(T('toast.noAnswer'), 10000, 'warning');
           } else {
@@ -944,11 +947,12 @@
       // Nothing answered: neither the daemon nor a refusal of the panel.
       function answerLost(e) { return !!e && !e.payload && (!e.status || e.status === 504); }
 
-      // The host stops a handler at its time limit and starts the plugin again,
-      // which takes the operation up where it was. A failure of the plugin's
-      // own, which may quote such a text of another plugin, starts otherwise.
+      // The host stops a handler at its time limit and starts the plugin again
+      // a moment later, which takes the operation up where it was. A failure of
+      // the plugin's own, which may quote such a text of another plugin, starts
+      // otherwise.
       function cutOff(e) {
-        return /^plugin (process exited|control execution timed out)/.test(String((e && e.message) || ''));
+        return /^plugin (process exited|control execution timed out|restart backoff active)/.test(String((e && e.message) || ''));
       }
 
       // What the plugin refuses before it touches anything, in the page's language.
@@ -968,13 +972,18 @@
 
       async function applyRouter(button) {
         if (readOnly() || pendingButton) return;
+        if (!configRead) {
+          setStatus('status.failed');
+          notifyError(new Error(T('error.notLoaded')));
+          return;
+        }
         let body;
         let check;
         setBusy(button, true, T('status.checking'));
         try {
           body = payload();
           // The plugin refuses what cannot work, and knows what the apply cuts off.
-          check = (configRead && resultOf(await F.action('check_router', body))) || {};
+          check = resultOf(await F.action('check_router', body)) || {};
         } catch (e) {
           setStatus('status.failed');
           notifyError(refusal(e));
@@ -1021,6 +1030,7 @@
             await loadStatusOnly();
           } else {
             awaiting = body;
+            unanswered = true;
             if (lost && leaving.length) {
               dirty = false;
               setStatus('status.addressMoved');
@@ -1060,6 +1070,7 @@
         } catch (e) {
           const lost = answerLost(e);
           if (lost || cutOff(e)) {
+            unanswered = true;
             setStatus('status.noAnswer');
             notify(T(lost ? 'toast.teardownNoAnswer' : 'toast.noAnswer'), 10000, 'warning');
           } else {

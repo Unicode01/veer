@@ -412,11 +412,11 @@ fn after_an_update_the_stored_configuration_is_the_one_in_force() {
     h.query("apply_router", router(1400));
     assert_eq!(d.lock().unwrap().take_calls(), ["lan_core.apply_network"]);
 
-    // v0.7.0 wrote "refreshed" over it: then it goes by the LAN. One that was
-    // only stored, through the API, is not in force.
+    // v0.7.0 wrote "refreshed" over it, or an apply failed since: then it goes
+    // by the LAN. One that was only stored, through the API, is not in force.
     let (d, mut h) = orchestrated();
     d.lock().unwrap().put("pppoe_client", "sessions", "last", session(true));
-    for (phase, lan, in_force) in [("applied", "", true), ("rolled_back", "", true), ("refreshed", "", false), ("refreshed", "partial", true), ("stored", "applied", false), ("", "applied", false), ("deleted", "", false)] {
+    for (phase, lan, in_force) in [("applied", "", true), ("partial", "", true), ("rolled_back", "", false), ("rolled_back", "applied", true), ("refreshed", "", false), ("refreshed", "partial", true), ("stored", "applied", false), ("", "applied", false), ("deleted", "", false)] {
         applied(&h, phase, &pppoe_router("pw", 1500));
         d.lock().unwrap().put("lan_core", "status", "default", json!({"phase": lan}));
         assert_eq!(h.query("check_router", existing_router(""))["hangup"], in_force, "{phase} {lan}");

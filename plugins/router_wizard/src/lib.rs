@@ -918,12 +918,14 @@ fn config_in_force(host: &Host) -> Option<Value> {
     let stored = enabled_config_from_record(&stored_config_record(host))?;
     let applied = match js::text(g(&previous_status(host), "phase")).as_str() {
         "" | "stored" | "not_configured" | "deleted" => false,
-        // Written over the outcome of the apply by v0.7.0.
-        "refreshed" => {
+        "applied" | "partial" => true,
+        // Written over the outcome of the apply by v0.7.0 ("refreshed"), or
+        // what became of an apply that failed: there was one before it only
+        // if the LAN stands.
+        _ => {
             let lan = read_plugin_record(host, "lan_core", "status", &js::text(&stored["lan"]["id"]));
             matches!(js::text(g(g(&lan, "data"), "phase")).as_str(), "applied" | "partial")
         }
-        _ => true,
     };
     applied.then_some(stored)
 }
