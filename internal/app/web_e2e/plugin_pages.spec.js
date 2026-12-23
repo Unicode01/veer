@@ -1150,6 +1150,222 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   quiet();
 });
 
+// What PPPoE Client says of a failed dial (session_failure in its lease.rs, and
+// the errors of its packet reader and of the host), and what the pages make of it.
+const dialFailures = [
+  ['PPPoE authentication failed: the provider refused the user name or password ("Authentication failure, "bad" account")', '运营商拒绝了 PPPoE 用户名或密码，说明是：Authentication failure, "bad" account', 'refused the PPPoE user name or password and says: Authentication failure, "bad" account'],
+  ['PPPoE authentication failed: the provider refused the user name or password', '运营商拒绝了 PPPoE 用户名或密码。', 'The provider refused the PPPoE user name or password.'],
+  ['PPPoE authentication failed: no answer from the provider, or it ended the session', '登录没有得到运营商的答复', 'did not answer the PPPoE login or ended the session'],
+  ['PPPoE authentication failed: the provider ended the session', '请检查用户名和密码', 'Check the user name and password'],
+  ['PPPoE link negotiation failed: no answer from the provider, or it ended the session', '链路协商没有得到应答', 'did not answer the link negotiation or ended the session'],
+  ['PPPoE link negotiation failed: the provider ended the session', '在链路协商时断开了会话', 'ended the session during the link negotiation'],
+  ['peer requires CHAP authentication but profile auth is pap', '运营商要求用 CHAP 认证', 'asks for CHAP authentication'],
+  ['PADO timeout', '没有找到 PPPoE 服务器', 'No PPPoE server was found'],
+  ['PADS timeout', '没有应答会话请求', 'did not answer the request for a session'],
+  ['link not found: enp9s0.409', '没有网卡 enp9s0.409', 'no network interface enp9s0.409'],
+  ['plugin storage is full', 'plugin storage is full', 'plugin storage is full']
+];
+
+test('PPPoE page says in its own language why a dial failed', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const profile = { key: 'default', enabled: true, data: { interface: 'eth9', username: 'alice', password: '__redacted__', auth: 'pap', auto_redial: true } };
+  let error = '';
+  let records = [];
+  let meanwhile = null;
+  const { frame, header, calls } = await openPlugin(page, testInfo, 'pppoe_client', ({ method, kind, name, key }) => {
+    if (kind === 'resources' && method === 'GET' && name === 'profiles') return key ? profile : { records: [profile] };
+    if (kind === 'resources' && method === 'GET' && name === 'sessions') return { records };
+    if (kind === 'actions' && name === 'traffic_stats') return { result: { available: false, reason: 'no session' } };
+    if (name === 'dial') return { status: 500, json: { status: 'error', error: 'control handler onAction failed: ' + error } };
+    if (name === 'disconnect') records = meanwhile || [{ key: 'last', data: { ...records[0].data, phase: 'disconnected', desired_state: 'down', padt_sent: false } }, records[1]];
+    return { status: 'completed' };
+  }, locale);
+  const refresh = () => frame.getByRole('button', { name: text('刷新状态', 'Refresh State'), exact: true }).click();
+  const state = frame.locator('.pppoe-runtime-status');
+  const toasts = page.locator('#toastStack');
+  const now = new Date().toISOString();
+  for (const [raw, chinese, english] of dialFailures) {
+    error = raw;
+    records = [];
+    await refresh();
+    await expect(state).toHaveText(text('离线', 'Offline'));
+    await toasts.evaluate((el) => el.replaceChildren());
+    await header.getByRole('button', { name: text('拨号', 'Dial'), exact: true }).click();
+    await expect(toasts).toContainText(text(chinese, english));
+    // The same while it waits to dial again.
+    records = [{ key: 'last', data: { phase: 'redial_wait', profile_key: 'default', wan_id: 'default', lcp_ready: false, updated_at: now } }, { key: 'keepalive', data: { phase: 'redial_wait', profile_key: 'default', redial_error: raw, updated_at: now } }];
+    await refresh();
+    await expect(frame.locator('.pppoe-error-banner')).toContainText(text(chinese, english));
+    await expect(state).toHaveText(text('重拨中', 'Redialing'));
+  }
+
+  // The profile cannot be changed while it redials, which the page can stop.
+  const iface = frame.getByRole('textbox', { name: text('接口', 'Interface'), exact: true });
+  await expect(iface).toBeDisabled();
+  await expect(frame.locator('.pppoe-note')).toContainText(text('请先停止重拨', 'Stop redialing before'));
+  await toasts.evaluate((el) => el.replaceChildren());
+  await header.getByRole('button', { name: text('停止重拨', 'Stop Redialing'), exact: true }).click();
+  await expect(toasts).toContainText(text('已停止重拨', 'Redialing stopped'));
+  expect(calls.filter((call) => call.name === 'disconnect').map((call) => call.payload.profile_key)).toEqual(['default']);
+  await expect(state).toHaveText(text('离线', 'Offline'));
+  await expect(iface).toBeEnabled();
+  await expect(header.getByRole('button', { name: text('拨号', 'Dial'), exact: true })).toBeEnabled();
+
+  // Nothing redials after that, whatever a probe or a dial comes to; only the
+  // session record says who waits, also after a restart, which has no other.
+  const waiting = records[1];
+  records = [{ key: 'last', data: { phase: 'timeout', profile_key: 'default', message: 'PADO timeout', updated_at: now } }, waiting];
+  await refresh();
+  await expect(frame.locator('.pppoe-error-banner')).toContainText(text('没有找到 PPPoE 服务器', 'No PPPoE server was found'));
+  await expect(state).toHaveText(text('离线', 'Offline'));
+  await expect(iface).toBeEnabled();
+  const online = { key: 'last', data: { phase: 'session_probe', profile_key: 'default', desired_state: 'up', session_id: 7, ac_mac: '02:00:00:00:00:01', lcp_ready: true, updated_at: now } };
+  records = [online, waiting];
+  await refresh();
+  await expect(state).toHaveText(text('在线', 'Online'));
+  await expect(frame.locator('.pppoe-error-banner')).toHaveCount(0);
+  records = [{ key: 'last', data: { phase: 'redial_wait', profile_key: 'default', desired_state: 'up', lcp_ready: false, redial_error: 'PADS timeout', updated_at: now } }];
+  await refresh();
+  await expect(state).toHaveText(text('重拨中', 'Redialing'));
+  await expect(frame.locator('.pppoe-error-banner')).toContainText(text('没有应答会话请求', 'did not answer the request for a session'));
+
+  // It connected since the page last looked: that is not cut off.
+  meanwhile = [online];
+  await toasts.evaluate((el) => el.replaceChildren());
+  await header.getByRole('button', { name: text('停止重拨', 'Stop Redialing'), exact: true }).click();
+  await expect(toasts).toContainText(text('刚刚拨通了', 'has just connected'));
+  await expect(state).toHaveText(text('在线', 'Online'));
+  expect(calls.filter((call) => call.name === 'disconnect').map((call) => call.payload.redial_only)).toEqual([true, true]);
+  await expect(header.getByRole('button', { name: text('断开', 'Disconnect'), exact: true })).toBeEnabled();
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+test('Router page says in its own language why a dial failed and what still goes on', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const config = { key: 'default', enabled: true, data: { wan: { mode: 'pppoe', pppoe: { interface: 'eth9', username: 'alice', password: '__redacted__', auth: 'pap' } }, lan: { bridge: 'br-lan', ports: ['eth1'], addresses: ['192.168.60.1/24'], dns_mode: 'auto' } } };
+  const status = { phase: 'applied', wan_mode: 'pppoe', lan_id: 'default', lan_bridge: 'br-lan', steps: [] };
+  let failure = '';
+  const { frame, header, calls } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET') return name === 'config' ? config : { key: 'default', enabled: true, data: status };
+    if (name === 'check_router') return { result: { redial: false, leaving_addresses: [], in_force: false } };
+    if (name === 'refresh_status') return { result: status };
+    if (name === 'apply_router') return { status: 500, json: { status: 'error', error: 'control handler onAction failed: ' + failure } };
+    return undefined;
+  }, locale);
+  const toasts = page.locator('#toastStack');
+  const context = frame.locator('.veer-context');
+  const refresh = frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true });
+  await expect(frame.getByLabel(text('PPPoE 用户名', 'PPPoE Username'), { exact: true })).toHaveValue('alice');
+  for (const [raw, chinese, english] of [...dialFailures, ['the apply took too long and was cut off', '应用用时太长', 'The apply took too long'], ['the apply was interrupted before it began: apply again', '请再应用一次', 'Apply once more']]) {
+    // As the service call puts it, and with a way back that failed as well.
+    failure = 'plugins.services.call: pppoe_client.dial: ' + raw + '; rollback: PADO timeout';
+    Object.assign(status, { phase: 'error', last_error: raw, steps: [{ name: 'pppoe_client.dial', ok: false, error: raw }], downstream: { pppoe_link: { phase: 'redial_wait', last_error: raw } } });
+    await toasts.evaluate((el) => el.replaceChildren());
+    await header.getByRole('button').click();
+    await expect(toasts).toContainText(text(chinese, english));
+    if (chinese !== raw) await expect(toasts).toContainText(text('恢复原配置时也有问题', 'Going back to the previous config had problems'));
+    await expect(frame.locator('.router-step-detail')).toHaveText([text(chinese, english)].map((s) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))));
+    await expect(frame.locator('.router-output-grid')).toContainText(text('最近错误', 'Last Error') + ': ');
+    await expect(frame.locator('main')).toContainText(text('等待重拨', 'Waiting to redial'));
+  }
+  await expectCleanLayout(page, frame, 'router with a failed dial');
+
+  // An apply that was cut off and goes on is no finished one.
+  Object.assign(status, { phase: 'applied', last_error: '', steps: [{ name: 'pppoe_client.dial', ok: true, detail: 'redial_wait' }], downstream: {}, running: 'apply' });
+  await refresh.click();
+  await expect(context).toContainText(text('应用中', 'Applying'));
+  await expect(frame.locator('.router-step-detail')).toHaveText([text('等待重拨', 'Waiting to redial')]);
+  status.running = 'teardown';
+  await refresh.click();
+  await expect(context).toContainText(text('拆除中', 'Tearing'));
+  delete status.running;
+  Object.assign(status, { phase: 'partial', warnings: [{ code: 'wan_offline', items: ['eth9'] }] });
+  await refresh.click();
+  await expect(context).not.toContainText(text('拆除中', 'Tearing'));
+  await expect(frame.locator('.router-warning')).toHaveText(text('PPPoE 没有连接，也没有在自动重拨：请到 PPPoE 页拨号。', 'PPPoE is not connected and does not redial by itself: dial it on the PPPoE page.'));
+  expect(calls.filter((call) => call.name === 'read_status')).toHaveLength(0);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+test('Router page shows the state of the moment in read-only mode', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  const stored = { phase: 'applied', wan_mode: 'pppoe', lan_id: 'default', lan_bridge: 'br-lan', steps: [], downstream: { pppoe_link: { phase: 'session_ready' } } };
+  const { frame, calls } = await openPlugin(page, testInfo, 'router_wizard', ({ method, kind, name }) => {
+    if (kind === 'resources' && method === 'GET') return name === 'config' ? { status: 404, json: { error: 'record not found' } } : { key: 'default', enabled: true, data: stored };
+    if (name === 'read_status') return { result: { ...stored, phase: 'error', last_error: 'PADO timeout', downstream: { pppoe_link: { phase: 'redial_wait' } } } };
+    // The host lets it run and stores nothing.
+    if (name === 'refresh_status') return {};
+    return undefined;
+  }, locale);
+  const main = frame.locator('main');
+  await expect(main).not.toContainText(text('等待重拨', 'Waiting to redial'));
+  await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '1' } }));
+  await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
+  await frame.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(main).toContainText(text('等待重拨', 'Waiting to redial'));
+  await expect(main).toContainText(text('没有找到 PPPoE 服务器', 'No PPPoE server was found'));
+  expect(calls.filter((call) => call.kind === 'actions').map((call) => call.name)).toEqual(['read_status']);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 404/.test(entry)));
+});
+
+test('VPN page tells an outlet that is starting or failed from an applied one', async ({ page }, testInfo) => {
+  const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
+  // Changed since the last apply, so that a card always offers one.
+  const record = (key, data) => ({ key, revision: 2, enabled: true, data });
+  const records = [
+    record('hk', { driver: 'mihomo', slot: 1, mtu: 1420, upstream_interface: 'eth0', config_secret: 'core_hk', controller: true }),
+    record('home', { role: 'server', driver: 'wireguard', slot: 2, mtu: 1420, addresses: ['10.9.0.1/24'], listen_port: 51821, peers: [] })
+  ];
+  const statuses = {};
+  let next = {};
+  const { frame } = await openPlugin(page, testInfo, 'vpn_core', ({ method, kind, name, key, payload }) => {
+    if (kind === 'resources' && name === 'profiles') {
+      if (method === 'PUT') return records.find((r) => r.key === key);
+      return key ? records.find((r) => r.key === key) : { records };
+    }
+    if (kind === 'resources' && name === 'status') return { records: Object.keys(statuses).map((k) => ({ key: k, data: statuses[k] })) };
+    if (kind === 'files' && name === 'rulesets' && !key) return { area: 'rulesets', max_files: 128, bytes: 0, files: [] };
+    if (kind !== 'actions') return undefined;
+    if (name === 'apply') {
+      statuses[payload.key] = { driver: 'mihomo', profile_revision: 1, ...next };
+      return next.phase === 'error' ? { status: 500, json: { status: 'error', error: 'control handler onAction failed: ' + next.error } } : { status: 'completed' };
+    }
+    if (name === 'health_status') return { result: { items: [] } };
+    if (name === 'core_form') return { result: { mode: 'native', driver: 'mihomo', nodes: [], selected: 0, via: [], options: {}, inbounds: [], overlay_bytes: 0 } };
+    if (name === 'core_status') return { result: { driver: 'mihomo', versions: [], installed: true } };
+    if (name === 'upstream_interfaces') return { result: { items: [] } };
+    if (name === 'steering_get') return { result: { plan: { interfaces: [], bypass: [], rules: [] }, exits: [], targets: [], interfaces: [], missing: [], active: false, steer_interfaces: [] } };
+    if (name === 'inspect') return { result: { phase: (statuses[payload.key] || {}).phase || 'missing', driver: 'mihomo' } };
+    return undefined;
+  }, locale);
+  const toasts = page.locator('#toastStack');
+  const card = (key) => frame.locator('.vpn-outlet[data-key="' + key + '"]');
+  const applies = (key) => card(key).getByRole('button', { name: /^(应用|Apply)$/ });
+  const said = async (phase, want, press) => {
+    next = phase;
+    await toasts.evaluate((el) => el.replaceChildren());
+    await press();
+    await expect(toasts).toContainText(want);
+    await expect(toasts.locator(':scope > *')).toHaveCount(2);
+    if (phase.phase !== 'applied') await expect(toasts).not.toContainText(text('已应用', 'Applied'));
+  };
+  const failed = { phase: 'failed', error_code: 'core_exited', error: 'Core exited with code 1 after 4 start(s)', process: { state: 'failed', exit_code: 1, starts: 4 } };
+  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => applies('hk').click());
+  await expect(card('hk')).toContainText(text('启动中', 'Starting'));
+  await said(failed, text('核心', 'core'), () => applies('hk').click());
+  await said({ phase: 'applied' }, text('已应用。请在 LAN', 'Applied. Select this outlet'), () => applies('hk').click());
+  await said({ phase: 'applied', egress_nat_interface: 'veerwg1', egress_nat_source_ip: '198.18.0.2' }, 'veerwg1', () => applies('hk').click());
+  // One that is refused may have taken the outlet down before.
+  await said({ phase: 'error', error: 'tun veerwg1 has MTU 1500' }, 'veerwg1', () => applies('hk').click());
+  await expect(card('hk')).toContainText(text('需要处理', 'Needs attention'));
+  await said({ role: 'server', driver: 'wireguard', phase: 'applied', listen_port: 51821 }, text('在 UDP 51821 端口监听', 'listens on UDP port 51821'), () => applies('home').click());
+  // Save and Apply in the editor says the same.
+  await card('hk').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => frame.getByRole('button', { name: text('保存并应用', 'Save and apply'), exact: true }).click());
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
 test('DDNS page keeps many long profiles readable and guards unsaved edits when switching', async ({ page }, testInfo) => {
   test.setTimeout(120000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
