@@ -22,23 +22,44 @@ fn redial_resume_phase(phase: &Value) -> bool {
     matches!(lower(phase).as_str(), "redial_wait" | "redial_retry" | "redialing" | "handoff_error")
 }
 
-pub fn redial_session_failure(session: &Value) -> String {
+/// Whether the redial timer has this session, or had it before a restart.
+pub fn waits_for_redial(session: &Value) -> bool {
+    s(session, "desired_state") != "down" && matches!(lower(g(session, "phase")).as_str(), "redial_wait" | "redial_retry" | "redialing")
+}
+
+/// A session that waits to be dialed again, with what it is dialed with.
+pub struct WaitingRedial {
+    pub session: Value,
+    pub keepalive: Option<Value>,
+    pub profile: Value,
+    pub identity: Option<Value>,
+}
+
+/// Why a dial brought no session up. The pages of PPPoE Client and Router
+/// Wizard know these texts and say them in the language of the panel.
+pub fn session_failure(session: &Value) -> String {
     if !truthy(session) {
-        return "PPPoE redial returned no session".to_string();
+        return "PPPoE dial returned no session".to_string();
     }
     if truthy(g(session, "message")) {
         return text(&session["message"]);
     }
     if !truthy(g(session, "session_id")) {
-        return "PPPoE redial did not allocate a session".to_string();
+        return "PPPoE dial did not allocate a session".to_string();
     }
+    if flag(session, "auth_failed") {
+        let reason = s(session, "auth_message");
+        let reason = if reason.is_empty() { reason } else { format!(" (\"{reason}\")") };
+        return format!("PPPoE authentication failed: the provider refused the user name or password{reason}");
+    }
+    let how = if flag(session, "peer_terminated") { "the provider ended the session" } else { "no answer from the provider, or it ended the session" };
     if truthy(g(session, "auth_sent")) && !flag(session, "auth_ok") {
-        return "PPPoE redial authentication failed".to_string();
+        return format!("PPPoE authentication failed: {how}");
     }
     if !flag(session, "lcp_ready") {
-        return "PPPoE redial did not reach LCP ready".to_string();
+        return format!("PPPoE link negotiation failed: {how}");
     }
-    "PPPoE redial failed".to_string()
+    "PPPoE dial failed".to_string()
 }
 
 fn append_error(current: &str, next: &str) -> String {
@@ -288,7 +309,13 @@ impl<'a> Ctx<'a> {
             if !active && !flag(&profile, "auto_redial") {
                 return Ok(None);
             }
-            self.prepare_l2_identity(&mut profile)?;
+            if let Err(err) = self.prepare_l2_identity(&mut profile) {
+                // A redial prepares it again, and waits for an interface that
+                // is not there (yet).
+                if active {
+                    return Err(err);
+                }
+            }
             Ok(Some(profile))
         })();
         let profile = match prepared {
@@ -315,6 +342,53 @@ impl<'a> Ctx<'a> {
             clamp_int(g(&last, "redial_next_attempt"), 1.0, 1000000.0, 1.0).max(1.0),
         )?;
         self.record_redial_status(&waiting, &Value::Null)
+    }
+
+    /// What waits to be dialed again.
+    pub fn waiting_redial(&self) -> Result<Option<WaitingRedial>> {
+        let Some(session) = self.stored_last_session()?.filter(waits_for_redial) else {
+            return Ok(None);
+        };
+        let key = token(js::first(&[g(&session, "profile_key"), g(&session, "wan_id"), &json!("default")]));
+        let keepalive = self.res_data("sessions", "keepalive")?;
+        let identity = self.res_data(crate::L2_IDENTITY_RESOURCE, &key)?;
+        Ok(match self.load_profile(&json!({"profile_key": key})) {
+            Ok(profile) if flag(&profile, "auto_redial") => Some(WaitingRedial { session, keepalive, profile, identity }),
+            // Nothing dials this one again.
+            _ => None,
+        })
+    }
+
+    /// Puts it back after a dial that failed.
+    pub fn go_on_waiting(&self, waiting: &WaitingRedial) -> Result<()> {
+        for name in ["lcp_echo", "session_control", DHCPV6_LEASE_TIMER] {
+            self.timer_clear(name)?;
+        }
+        self.clear_tunnel_config()?;
+        let mut profile = waiting.profile.clone();
+        self.store_profile_password(&profile);
+        self.persist_runtime_profile(&profile)?;
+        if let Some(identity) = &waiting.identity {
+            // A random MAC address is picked once. The dial that failed may
+            // have gone out with another one.
+            let key = s(&profile, "profile_key");
+            let now = self.res_data(crate::L2_IDENTITY_RESOURCE, &key)?;
+            if now.is_none_or(|now| ["interface", "mac_address"].iter().any(|field| g(&now, field) != g(identity, field))) {
+                let _ = self.cleanup_l2_identity(&key, true);
+                self.res_set(crate::L2_IDENTITY_RESOURCE, &key, &merge(identity, &json!({"promisc_enabled_by_plugin": false})))?;
+            }
+        }
+        // The interface may be the reason that it waits.
+        let _ = self.prepare_l2_identity(&mut profile);
+        self.res_set("sessions", "last", &waiting.session)?;
+        match &waiting.keepalive {
+            Some(keepalive) => self.res_set("sessions", "keepalive", keepalive)?,
+            None => self.res_delete("sessions", "keepalive")?,
+        }
+        self.mark_wan_link_down(&profile, &waiting.session, "redial_wait")?;
+        let how = waiting.keepalive.as_ref().filter(|keepalive| waits_for_redial(keepalive)).unwrap_or(&waiting.session);
+        let next = self.schedule_redial_retry(&profile, how, num(&waiting.session, "redial_next_attempt").max(1.0))?;
+        self.record_redial_status(&next, &Value::Null)
     }
 
     fn stored_last_session(&self) -> Result<Option<Value>> {
@@ -1075,7 +1149,7 @@ impl<'a> Ctx<'a> {
             profile["send_padt"] = json!(false);
             session = self.probe_session(profile)?;
             if !truthy(&session) || !truthy(g(&session, "session_id")) || !flag(&session, "lcp_ready") {
-                bail!("{}", redial_session_failure(&session));
+                bail!("{}", session_failure(&session));
             }
             let recorded = self.record_session(profile, session.clone())?.1;
             session = recorded.clone();
@@ -1105,8 +1179,29 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The dial of a session that is wanted failed: the redial timer goes on
+    /// with it, from this `attempt`.
+    pub(crate) fn redial_later(&self, profile: &Value, error: &str, attempt: f64) -> Result<()> {
+        for name in ["lcp_echo", "session_control", DHCPV6_LEASE_TIMER] {
+            self.timer_clear(name)?;
+        }
+        self.clear_tunnel_config()?;
+        self.persist_runtime_profile(profile)?;
+        // The record may still be of the session before this dial, or of
+        // another profile's.
+        let mut base = crate::base_result(profile, "redial_wait", json!({"redial_attempted": true, "redial_trigger": "dial_failed",
+            "redial_started_at": iso_now(), "redial_error": error}));
+        self.take_left_open_along(&mut base)?;
+        let waiting = self.schedule_redial_retry(profile, &base, attempt.max(1.0))?;
+        self.res_set("sessions", "last", &base)?;
+        self.record_redial_status(&waiting, &Value::Null)?;
+        self.record_redial_diagnostic(&waiting)?;
+        self.res_set("sessions", "keepalive", &waiting)?;
+        self.mark_wan_link_down(profile, &Value::Null, "redial_wait")
+    }
+
     pub(crate) fn cleanup_failed_redial_session(&self, profile: &Value, session: &Value) -> String {
-        if !truthy(session) || !truthy(g(session, "session_id")) || !truthy(g(session, "ac_mac")) {
+        if !truthy(session) || !truthy(g(session, "session_id")) || !truthy(g(session, "ac_mac")) || flag(session, "padt_sent") {
             return String::new();
         }
         match self.send_padt(profile, &s(session, "ac_mac"), num(session, "session_id") as u64, 0.0) {

@@ -32,6 +32,21 @@ fn push(out: &mut Value, key: &str, item: Value) {
     out[key].as_array_mut().unwrap().push(item);
 }
 
+/// RFC 1334 2.2.2: the message comes after its length. Some leave that out.
+pub(crate) fn pap_refusal(data: &[u8]) -> String {
+    peer_message(match data {
+        [length, message @ ..] if *length as usize <= message.len() => &message[..*length as usize],
+        _ => data,
+    })
+}
+
+/// What the peer says about a refusal, as one short line. Text in another
+/// encoding than UTF-8 is left out.
+fn peer_message(bytes: &[u8]) -> String {
+    let text = std::str::from_utf8(bytes).unwrap_or_default().replace(|c: char| c.is_control() || c == '"', " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
 pub fn lcp_ready_for_network_cp(out: &Value) -> bool {
     if !flag(out, "lcp_ack") || !flag(out, "peer_lcp_ack_sent") {
         return false;
@@ -373,6 +388,7 @@ impl<'a> Ctx<'a> {
                     out["auth_method"] = json!("chap");
                 } else if chap.code == 4 {
                     out["auth_failed"] = json!(true);
+                    out["auth_message"] = json!(peer_message(&hex_to_bytes(&chap.data_hex)));
                 }
             }
             PPP_PAP => {
@@ -383,6 +399,7 @@ impl<'a> Ctx<'a> {
                     out["auth_method"] = json!("pap");
                 } else if pap.code == 3 {
                     out["auth_failed"] = json!(true);
+                    out["auth_message"] = json!(pap_refusal(&hex_to_bytes(&pap.data_hex)));
                 }
             }
             PPP_IPCP | PPP_IPV6CP => self.handle_peer_network_control(profile, peer, session_id, parsed, out)?,
@@ -410,7 +427,7 @@ impl<'a> Ctx<'a> {
         };
         let auth = s(profile, "auth");
         if auth != "auto" && auth != method {
-            bail!("peer requires {method} authentication but profile auth is {auth}");
+            bail!("peer requires {} authentication but profile auth is {auth}", method.to_uppercase());
         }
         out["auth_required"] = json!(true);
         out["peer_auth_method"] = json!(method);

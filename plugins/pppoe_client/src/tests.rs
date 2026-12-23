@@ -120,6 +120,7 @@ struct Opts {
     // The AC has no IPv6CP and says so.
     ipv6cp_protocol_reject: bool,
     terminate_on_padt: bool,
+    pado_timeout: bool,
     pads_timeout: bool,
     // Fails PPP session frame exchanges (after PADS) with this error.
     session_exchange_error: &'static str,
@@ -228,6 +229,18 @@ impl World {
             }
         }
         frames
+    }
+
+    /// The answer to anything about an interface that is not there.
+    fn check_link(&self, name: &str) -> Result<(), String> {
+        if !self.missing_link.is_empty() && name == self.missing_link {
+            return Err(format!("link not found: {name}"));
+        }
+        Ok(())
+    }
+
+    fn check_l2(&self, req: &Value) -> Result<(), String> {
+        self.check_link(&js::text(&req["interface"]))
     }
 
     fn link(&self, name: &str) -> Value {
@@ -405,6 +418,9 @@ impl World {
             }
             let tags = [tag_string(TAG_SERVICE_NAME, ""), tag_string(TAG_AC_NAME, "test-ac"), tag_hex(TAG_HOST_UNIQ, &host_uniq)];
             if code == CODE_PADI {
+                if self.o.pado_timeout {
+                    return vec![];
+                }
                 return vec![discovery_frame(CODE_PADO, 0, &tags)];
             }
             if self.o.pads_timeout {
@@ -463,7 +479,7 @@ impl World {
         if parsed.protocol == PPP_PAP && cp.code == 1 {
             assert!(cp.data_hex.contains(&string_hex("user")), "PAP Authenticate-Request should include username");
             if self.o.auth == "pap-reject" {
-                return vec![session_frame(PPP_PAP, &cp_packet(3, cp.identifier, &string_hex("denied")))];
+                return vec![session_frame(PPP_PAP, &cp_packet(3, cp.identifier, &format!("06{}", string_hex("denied"))))];
             }
             return vec![session_frame(PPP_PAP, &cp_packet(2, cp.identifier, &string_hex("ok")))];
         }
@@ -636,14 +652,13 @@ const HOST: &[(&str, HostFn)] = &[
             return Err(w.o.link_get_error.clone());
         }
         let name = js::text(&arg(a, 0));
-        if !w.missing_link.is_empty() && name == w.missing_link {
-            return Err("link not found".to_string());
-        }
+        w.check_link(&name)?;
         Ok(w.link(&name))
     }),
     ("net.link.setPromiscuous", |w, a| {
         let name = js::text(&arg(a, 0));
         let enabled = js::truthy(&arg(a, 1));
+        w.check_link(&name)?;
         let link = w.link_mut(&name);
         link["promiscuous"] = json!(enabled);
         let link = link.clone();
@@ -723,6 +738,7 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(json!(bytes_to_hex(&md5(&input))))
     }),
     ("net.l2.send", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.padt_send_error.is_empty() && js::text(&arg(a, 0)["payload"]).to_lowercase().starts_with("11a7") {
             return Err(w.padt_send_error.clone());
         }
@@ -730,18 +746,21 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(Value::Null)
     }),
     ("net.l2.exchange", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
         Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.exchangeMany", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
         Ok(Value::Array(w.as_peer(frames)))
     }),
     ("net.l2.recv", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.recv_error.is_empty() {
             return Err(w.recv_error.clone());
         }
@@ -750,6 +769,7 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.recvMany", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.recv_error.is_empty() {
             return Err(w.recv_error.clone());
         }
@@ -859,6 +879,10 @@ impl T {
 
     fn plugin_record(&self, key: &str) -> Option<Value> {
         self.w().plugin_records.get(key).cloned()
+    }
+
+    fn deactivate(&mut self) {
+        self.h.run(MsgKind::Deactivate, "onDeactivate", json!({})).unwrap_or_else(|err| panic!("deactivate failed: {err}"));
     }
 
     fn reconcile(&mut self) {
@@ -1236,6 +1260,13 @@ fn required_wan_core_sync_fails_closed() {
     let session = t.data("sessions", "last");
     assert_eq!((session["phase"].clone(), session["lcp_ready"].clone()), (json!("session_probe"), json!(true)));
     assert_eq!((t.data("wan_links", "default")["usable"].clone(), t.padts_sent()), (json!(true), 2));
+
+    // The same for a session that is only tried out, ended already or not.
+    for ended in [false, true] {
+        let mut t = T::new(Opts { plugin_resource_error: "wan core apply failed", ..auth("none") });
+        t.fails("probe_session", js::merge(&redialing_dial(json!({"wan_core_sync": true, "wan_core_required": true})), &json!({"send_padt": ended})));
+        assert_eq!(padts_of(&t).len(), 1, "{ended}");
+    }
 }
 
 // ------------------------------------------------------------ IPv6 and DHCPv6
@@ -1552,7 +1583,7 @@ fn auto_auth_negotiates_chap() {
 fn explicit_auth_mismatch_fails_closed() {
     let mut t = T::new(auth("chap"));
     let err = t.fails("dial", plain_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
-    assert!(err.contains("peer requires chap authentication but profile auth is pap"), "{err}");
+    assert!(err.contains("peer requires CHAP authentication but profile auth is pap"), "{err}");
 }
 
 #[test]
@@ -2311,6 +2342,302 @@ fn auto_redial_does_not_mask_an_auth_failure() {
     assert_eq!(last["phase"], "redial_wait");
 }
 
+/// Dials with automatic redial, and loses the session: the redial timer has
+/// it, at this attempt, and the provider answers nothing.
+fn waiting_for_redial(attempt: u32) -> T {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    lose_session(&mut t, attempt);
+    t
+}
+
+fn lose_session(t: &mut T, attempt: u32) {
+    {
+        let mut w = t.w();
+        w.o.echo_replies = false;
+        w.o.pads_timeout = true;
+    }
+    let echo = t.timer_payload("lcp_echo");
+    t.timer("lcp_echo", echo);
+    for _ in 1..attempt {
+        t.refire("redial_retry");
+    }
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "redial_wait");
+    assert_eq!(last["redial_next_attempt"], attempt);
+}
+
+fn redialing_dial(extra: Value) -> Value {
+    plain_dial(js::merge(
+        &json!({"auth": "none", "request_pd": false, "install_tunnel": true, "local_interface": "veerlocal0", "pipeline_interface": PIPELINE,
+            "post_session_control_ms": 0, "keepalive_interval_ms": 1000, "keepalive_failure_threshold": 1, "keepalive_failure_grace_ms": 0,
+            "keepalive_confirm_timeout_ms": 100, "auto_redial": true, "redial_clear_tunnel": true, "redial_retry_initial_ms": 250,
+            "redial_retry_max_ms": 60000}),
+        &extra,
+    ))
+}
+
+#[test]
+fn a_dial_that_fails_leaves_the_redial_that_waits_as_it_was() {
+    let secret = |t: &T| t.w().secrets.get("pppoe-password-default").cloned();
+    for (action, change, error) in [
+        ("dial", json!({"service": "isp"}), "PADS timeout"),
+        // What is asked of the dial is not asked of what waits.
+        ("dial", json!({"auto_redial": false}), "PADS timeout"),
+        ("dial", json!({"auto_redial": false, "redial_on_failure": true}), "PADS timeout"),
+        ("dial", json!({"interface": "eth9"}), "link not found: eth9"),
+        ("dial", json!({"mac_mode": "other"}), "mac_mode must be"),
+        ("traffic_probe", json!({"service": "isp"}), "PADS timeout"),
+        ("traffic_probe", json!({"auto_redial": false}), "PADS timeout"),
+        ("traffic_probe", json!({"interface": "eth9"}), "link not found: eth9"),
+    ] {
+        let what = format!("{action} {change}");
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("dial", redialing_dial(json!({"auth": "pap", "username": "user-old", "password": "right"})));
+        lose_session(&mut t, 3);
+        t.w().missing_link = "eth9".to_string();
+        let (last, keepalive, profile) = (t.data("sessions", "last"), t.data("sessions", "keepalive"), t.data("profiles", "default"));
+        let told = t.fails(action, redialing_dial(js::merge(&json!({"auth": "pap", "username": "user-new", "password": "wrong"}), &change)));
+        assert!(told.contains(error), "{what}: {told}");
+
+        let still = |value: &Value| {
+            let mut value = value.clone();
+            for field in ["updated_at", "redial_updated_at"] {
+                value.as_object_mut().unwrap().remove(field);
+            }
+            value
+        };
+        assert_eq!(still(&t.data("sessions", "last")), still(&last), "{what}");
+        assert_eq!(still(&t.data("sessions", "keepalive")), still(&keepalive), "{what}");
+        assert_eq!(t.data("profiles", "default"), profile, "{what}");
+        assert_eq!(secret(&t), Some(json!("right")), "{what}");
+        assert_eq!(t.data("wan_links", "default")["usable"], false, "{what}");
+        let next = t.timer_payload("redial_retry");
+        assert_eq!((&next["username"], &next["redial_attempt"], &next["interface"]), (&json!("user-old"), &json!(3), &json!("eth0")), "{what}");
+
+        t.w().o.pads_timeout = false;
+        t.refire("redial_retry");
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["lcp_ready"], &last["username"], &last["interface"]), (&json!(true), &json!("user-old"), &json!("eth0")), "{what}");
+        assert!(!t.has_timer("redial_retry"), "{what}");
+    }
+
+    // A random MAC address is picked once, whatever the other dial had.
+    for change in [json!({"mac_mode": "interface"}), json!({"mac_mode": "manual", "mac_address": "02:00:00:00:00:99"}), json!({"mac_mode": "interface", "interface": "eth1"})] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+        t.run("dial", redialing_dial(json!({"mac_mode": "random"})));
+        let mac = t.data("l2_identities", "default")["mac_address"].clone();
+        lose_session(&mut t, 1);
+        t.fails("dial", redialing_dial(change.clone()));
+        let identity = t.data("l2_identities", "default");
+        assert_eq!((&identity["mac_address"], &identity["mac_mode"], &identity["interface"]), (&mac, &json!("random"), &json!("eth0")), "{change}");
+        assert_eq!(t.timer_payload("redial_retry")["mac_address"], mac, "{change}");
+        assert_eq!(identity["promisc_enabled_by_plugin"], true, "{change}");
+    }
+}
+
+#[test]
+fn a_dial_that_succeeds_while_the_redial_waits_ends_the_redial() {
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.run("dial", redialing_dial(json!({})));
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_stopped_redial_leaves_nothing_that_says_it_goes_on() {
+    let mut t = waiting_for_redial(2);
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("sessions", "keepalive"));
+    assert!(!t.has_timer("redial_retry"));
+
+    // Nor does a dial that puts an end to the wait.
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.run("dial", redialing_dial(json!({"keepalive_interval_ms": 0})));
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert!(!t.has("sessions", "keepalive"));
+}
+
+#[test]
+fn stopping_a_redial_does_not_cut_off_what_it_has_just_brought_up() {
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.refire("redial_retry");
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true);
+    let padts = t.padts_sent();
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last"), session);
+    assert_eq!(t.padts_sent(), padts);
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn a_redial_that_waits_for_another_interface_can_be_stopped() {
+    let mut t = waiting_for_redial(2);
+    t.w().missing_link = "eth9".to_string();
+    // Told to go on with it all the same: the MAC is still set up on eth0.
+    t.run("dial", redialing_dial(json!({"interface": "eth9", "redial_on_failure": true})));
+    assert_eq!(t.data("sessions", "last")["interface"], "eth9");
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth0");
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("l2_identities", "default"));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_failed_dial_of_another_profile_does_not_end_the_redial() {
+    for (action, refused) in [("dial", true), ("dial", false), ("traffic_probe", true), ("traffic_probe", false)] {
+        let mut t = waiting_for_redial(3);
+        if refused {
+            let mut w = t.w();
+            w.o.pads_timeout = false;
+            w.o.auth = "pap-reject";
+        }
+        t.fails(action, redialing_dial(json!({"profile_key": "backup", "auth": "pap", "username": "user", "password": "wrong"})));
+        let last = t.data("sessions", "last");
+        assert_eq!(last["profile_key"], "default", "{action} {refused}");
+        assert_eq!(last["phase"], "redial_wait", "{action} {refused}");
+        let next = t.timer_payload("redial_retry");
+        assert_eq!(next["profile_key"], "default", "{action} {refused}");
+        assert_eq!(next["redial_attempt"], 3, "{action} {refused}");
+        t.reconcile();
+        assert!(t.has_timer("redial_retry"), "{action} {refused}");
+    }
+}
+
+/// The redial may bring a session up while the caller, who wants another one,
+/// still takes it for lost.
+#[test]
+fn a_dial_that_replaces_the_session_does_not_take_the_one_that_is_up() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    let session = t.data("sessions", "last");
+    t.run("dial", redialing_dial(json!({"service": "isp"})));
+    assert_eq!(t.data("sessions", "last"), session, "without a word about it the session stays");
+    assert_eq!(padts_of(&t), []);
+    let held = |t: &T| (t.data("l2_identities", "default"), t.data("profiles", "default"), t.w().secrets.clone());
+    let before = held(&t);
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random", "username": "user-new", "password": "new"})));
+    assert_eq!(held(&t), before, "nor does the dial change what it goes on with");
+    t.run("dial", redialing_dial(json!({"service": "isp", "replace": true})));
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["service"], &last["lcp_ready"]), (&json!("isp"), &json!(true)));
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)], "the old one is ended first");
+    assert!(!js::truthy(&t.data("profiles", "default")["replace"]), "it is asked of this dial only");
+}
+
+/// The redial may bring the session up just before a dial with other settings
+/// that the provider refuses.
+#[test]
+fn a_session_whose_replacement_fails_is_dialed_again() {
+    let up = |auto_redial: bool| {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("dial", redialing_dial(json!({"auth": "pap", "username": "user-old", "password": "right", "mac_mode": "random", "auto_redial": auto_redial})));
+        t
+    };
+    let new = |change: Value| redialing_dial(js::merge(&json!({"auth": "pap", "username": "user-new", "password": "wrong", "replace": true}), &change));
+    let secret = |t: &T| t.w().secrets.get("pppoe-password-default").cloned();
+
+    // One that cannot be made at all does not end it.
+    let mut t = up(true);
+    let (session, identity) = (t.data("sessions", "last"), t.data("l2_identities", "default"));
+    t.w().missing_link = "eth9".to_string();
+    for (change, error) in [(json!({"interface": "eth9"}), "link not found: eth9"), (json!({"mac_mode": "other"}), "mac_mode must be"), (json!({"auth": "other"}), "auth must be")] {
+        let told = t.fails("dial", new(change));
+        assert!(told.contains(error), "{told}");
+        assert_eq!((t.data("sessions", "last"), t.data("l2_identities", "default")), (session.clone(), identity.clone()), "{error}");
+        assert_eq!((secret(&t), padts_of(&t).len()), (Some(json!("right")), 0), "{error}");
+    }
+
+    t.w().o.auth = "pap-reject";
+    t.fails("dial", new(json!({"mac_mode": "interface"})));
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["phase"], &last["desired_state"], &last["username"]), (&json!("redial_wait"), &json!("up"), &json!("user-old")));
+    assert_eq!((secret(&t), t.data("profiles", "default")["username"].clone()), (Some(json!("right")), json!("user-old")));
+    assert_eq!(t.data("l2_identities", "default")["mac_address"], identity["mac_address"]);
+    t.w().o.auth = "pap";
+    t.refire("redial_retry");
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["lcp_ready"], &last["username"], &last["mac_address"]), (&json!(true), &json!("user-old"), &identity["mac_address"]));
+
+    // Without automatic redial nobody dials it again.
+    let mut t = up(false);
+    t.w().o.auth = "pap-reject";
+    t.fails("dial", new(json!({"auto_redial": false})));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_redial_ends_with_the_plugin() {
+    // The record of a dial that failed has no session to hang up.
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"redial_on_failure": true})));
+    assert!(!js::truthy(&t.data("sessions", "last")["session_id"]));
+    t.deactivate();
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["desired_state"], "down");
+    t.reconcile();
+    assert!(!t.has_timer("redial_retry"), "it does not dial by itself when it is enabled again");
+}
+
+#[test]
+fn a_first_dial_that_fails_is_not_dialed_again() {
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.fails("dial", redialing_dial(json!({})));
+    assert!(!t.has_timer("redial_retry"));
+    assert_eq!(t.data("sessions", "last")["phase"], "timeout");
+}
+
+#[test]
+fn a_dial_for_a_session_that_is_wanted_goes_on_until_it_is_up() {
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    // As after a disconnect: the record says that nobody wants the session.
+    t.set("sessions", "last", json!({"phase": "disconnected", "profile_key": "default", "desired_state": "down", "padt_sent": true,
+        "session_id": SESSION_ID, "ac_mac": AC_MAC, "lcp_ready": false}));
+    t.run("dial", redialing_dial(json!({"redial_on_failure": true})));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "redial_wait");
+    assert_eq!(last["desired_state"], "up");
+    assert!(!js::truthy(&last["padt_sent"]), "the record is of the new session");
+    assert_eq!(last["redial_next_attempt"], 1);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "redial_wait");
+    assert!(!js::truthy(&t.data("profiles", "default")["redial_on_failure"]), "it is asked of this dial only");
+    // A restart of the plugin keeps it.
+    t.reconcile();
+    t.w().o.pads_timeout = false;
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+
+    // Without automatic redial it is a dial like any other.
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.fails("dial", redialing_dial(json!({"redial_on_failure": true, "auto_redial": false})));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_redial_that_waited_for_its_interface_survives_a_restart() {
+    let mut t = waiting_for_redial(2);
+    t.w().missing_link = "eth0".to_string();
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["phase"], "redial_wait");
+    assert!(js::text(&t.data("sessions", "last")["redial_error"]).contains("link not found: eth0"));
+    t.reconcile();
+    assert!(t.has_timer("redial_retry"), "the interface may come back");
+    let mut w = t.w();
+    w.missing_link.clear();
+    w.o.pads_timeout = false;
+    drop(w);
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+}
+
 #[test]
 fn redial_discovery_failure_retries_without_the_old_keepalive() {
     let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
@@ -2368,6 +2695,278 @@ fn disconnect_clears_tunnel_and_wan_state() {
     assert_eq!(wan["data"]["phase"], "disconnected");
     assert!(t.tunnel_puts().contains(&zero()), "disconnect should clear tunnel config");
     assert!(!t.has_timer("tunnel_repair"), "disconnect should clear tunnel repair timer");
+}
+
+/// A session on eth0 with a random MAC, whose interface is gone since.
+fn session_on_a_missing_interface() -> T {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"mac_mode": "random"})));
+    assert!(t.net_call("setPromiscuous:eth0:true"));
+    t.w().missing_link = "eth0".to_string();
+    t
+}
+
+#[test]
+fn a_session_whose_interface_is_gone_can_be_disconnected() {
+    let mut t = session_on_a_missing_interface();
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["desired_state"], "down");
+    assert!(js::text(&last["padt_error"]).contains("link not found: eth0"));
+    assert!(!t.has("l2_identities", "default"));
+    assert!(!t.has("tunnel_configs", "active"));
+    assert!(!t.has_timer("lcp_echo") && !t.has_timer("redial_retry"));
+    assert_eq!(t.data("wan_links", "default")["usable"], false);
+}
+
+#[test]
+fn a_session_whose_interface_is_gone_can_move_to_another_one() {
+    let mut t = session_on_a_missing_interface();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "send_padt": true}));
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth1");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+
+    // Without a disconnect before it, as from the redial.
+    let mut t = session_on_a_missing_interface();
+    t.w().o.echo_replies = false;
+    let echo = t.timer_payload("lcp_echo");
+    t.timer("lcp_echo", echo);
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth1");
+    assert_eq!(t.data("sessions", "last")["interface"], "eth1");
+}
+
+/// The PADTs the client sent, by interface and session.
+fn padts_of(t: &T) -> Vec<(String, u64)> {
+    let w = t.w();
+    let padts = w.l2_sends.iter().chain(&w.l2_exchanges).map(|req| (js::text(&req["interface"]), js::text(&req["payload"])));
+    padts.filter(|(_, payload)| discovery_code(payload) == CODE_PADT).map(|(interface, payload)| (interface, u64::from_str_radix(&payload[4..8], 16).unwrap())).collect()
+}
+
+/// The provider did not hear of its end, and an account may have one session.
+#[test]
+fn a_session_the_provider_still_keeps_is_ended_before_the_next_login() {
+    const NEW: (&str, u64) = ("02:00:00:00:00:a2", 0x0021);
+    // The interface is gone, and came back under another name.
+    for hung_up in [false, true] {
+        let mut t = session_on_a_missing_interface();
+        if hung_up {
+            t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+        } else {
+            t.w().o.echo_replies = false;
+            let echo = t.timer_payload("lcp_echo");
+            t.timer("lcp_echo", echo);
+        }
+        assert_eq!(padts_of(&t), [], "nothing can be sent there");
+        let mut last = t.data("sessions", "last");
+        last["local_mac"] = json!("02:00:00:00:00:77");
+        t.set("sessions", "last", last);
+        t.w().peer = Some(NEW);
+        t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+        assert_eq!(padts_of(&t), [("eth1".to_string(), SESSION_ID)], "hung up: {hung_up}");
+        {
+            let w = t.w();
+            let padt = w.l2_sends.iter().find(|req| discovery_code(&js::text(&req["payload"])) == CODE_PADT).unwrap();
+            assert_eq!(padt["src_mac"], "02:00:00:00:00:77", "of the session, not of the interface it is sent on");
+        }
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["session_id"], &last["lcp_ready"]), (&json!(NEW.1), &json!(true)));
+        // Once is enough.
+        t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+        t.w().peer = None;
+        t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+        assert_eq!(padts_of(&t).len(), 2, "that one was told");
+    }
+
+    // The line was down when the session was given up.
+    let mut t = waiting_for_redial(1);
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)], "which may have come to nobody");
+    t.w().o.pads_timeout = false;
+    t.w().peer = Some(NEW);
+    t.refire("redial_retry");
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID), ("eth0".to_string(), SESSION_ID)]);
+    assert_eq!(t.data("sessions", "last")["session_id"], NEW.1);
+
+    // Dials in between that find nobody do not make it forgotten, and neither
+    // does a disconnect that nobody hears.
+    for between in ["dial", "redial_on_failure", "discover", "disconnect"] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+        let manual = between == "dial" || between == "discover";
+        t.run("dial", redialing_dial(json!({"auto_redial": !manual})));
+        {
+            let mut w = t.w();
+            w.o.echo_replies = false;
+            w.o.pado_timeout = true;
+        }
+        let echo = t.timer_payload("lcp_echo");
+        t.timer("lcp_echo", echo);
+        assert_eq!(t.data("sessions", "last")["lcp_ready"], false, "{between}");
+        for _ in 0..2 {
+            match between {
+                "dial" => drop(t.fails("dial", redialing_dial(json!({"auto_redial": false})))),
+                "discover" => drop(t.run("discover", redialing_dial(json!({"auto_redial": false})))),
+                "disconnect" => drop(t.run("disconnect", json!({"profile_key": "default", "redial_only": true}))),
+                _ => drop(t.run("dial", redialing_dial(json!({"redial_on_failure": true})))),
+            }
+        }
+        let before = padts_of(&t).len();
+        t.w().o.pado_timeout = false;
+        t.w().peer = Some(NEW);
+        t.run("dial", redialing_dial(json!({})));
+        let padts = padts_of(&t);
+        assert_eq!(padts[before..], [("eth0".to_string(), SESSION_ID)], "{between}");
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["session_id"], &last["left_open"]), (&json!(NEW.1), &Value::Null), "{between}");
+    }
+
+    // Nor does a dial that replaces it, and fails too.
+    let mut t = session_on_a_missing_interface();
+    t.w().o.pado_timeout = true;
+    t.fails("dial", redialing_dial(json!({"interface": "eth1", "replace": true})));
+    assert_eq!((t.data("sessions", "last")["phase"].clone(), padts_of(&t)), (json!("redial_wait"), vec![]));
+    {
+        let mut w = t.w();
+        w.missing_link = String::new();
+        w.o.pado_timeout = false;
+        w.peer = Some(NEW);
+    }
+    t.refire("redial_retry");
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)]);
+    assert_eq!(t.data("sessions", "last")["session_id"], NEW.1);
+
+    // Not one of another profile, and not one that the provider ended.
+    let mut t = waiting_for_redial(1);
+    t.w().o.pads_timeout = false;
+    let before = padts_of(&t).len();
+    t.run("dial", redialing_dial(json!({"profile_key": "backup"})));
+    assert_eq!(padts_of(&t).len(), before);
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    t.set_session_events(0, 0, 1);
+    t.repair();
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert_eq!(padts_of(&t), []);
+}
+
+#[test]
+fn a_disconnect_after_a_dial_that_set_nothing_up_succeeds() {
+    let mut t = T::new(auth("none"));
+    t.w().o.link_get_error = "net_access operation link.read on interface em1 is not declared".to_string();
+    t.fails("dial", redialing_dial(json!({"interface": "em1"})));
+    t.run("disconnect", json!({"profile_key": "default", "interface": "em1", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn a_missing_interface_does_not_hold_up_a_cleared_state_or_a_deactivation() {
+    let mut t = session_on_a_missing_interface();
+    t.run("clear_state", json!({"profile_key": "default"}));
+    assert!(!t.has("l2_identities", "default") && !t.has("sessions", "last"));
+
+    let mut t = session_on_a_missing_interface();
+    t.deactivate();
+    assert!(!t.has("l2_identities", "default"));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn an_interface_that_does_not_answer_is_not_taken_for_gone() {
+    let mut t = session_on_a_missing_interface();
+    t.w().missing_link.clear();
+    t.w().o.link_get_error = "netlink: operation timed out".to_string();
+    let error = t.fails("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert!(error.contains("timed out"), "{error}");
+    assert!(t.has("l2_identities", "default"), "its MAC and mode are still to be put back");
+}
+
+#[test]
+fn a_disconnect_leaves_the_session_of_another_profile_alone() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"profile_key": "backup"})));
+    let session = t.data("sessions", "last");
+    let tunnel = t.data("tunnel_configs", "active");
+    let ops = t.l2_ops();
+    // What an earlier session of the default profile left.
+    t.set("wan_links", "default", json!({"wan_id": "default", "state": "up", "usable": true}));
+    t.set("l2_identities", "default", json!({"interface": "eth0", "mac_mode": "random", "mac_address": "02:00:00:00:00:77",
+        "custom_mac": true, "promisc_enabled_by_plugin": false}));
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last"), session);
+    assert_eq!(t.data("tunnel_configs", "active"), tunnel);
+    assert!(t.has_timer("lcp_echo"));
+    assert_eq!(t.l2_ops(), ops, "the provider hears nothing of it");
+    assert!(t.has("l2_identities", "backup"));
+    assert!(!t.has("l2_identities", "default"), "its own things are cleaned up");
+    assert_eq!(t.data("wan_links", "default")["usable"], false);
+    assert_eq!(t.data("wan_links", "backup")["usable"], true);
+
+    t.run("disconnect", json!({"profile_key": "backup", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("tunnel_configs", "active"));
+}
+
+#[test]
+fn a_disconnect_still_ends_a_tunnel_that_a_failed_dial_elsewhere_left() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    t.w().o.pads_timeout = true;
+    // The one session record is now of the dial that failed.
+    t.fails("dial", redialing_dial(json!({"profile_key": "backup"})));
+    assert_eq!(t.data("sessions", "last")["profile_key"], "backup");
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert!(!t.has("tunnel_configs", "active"));
+    assert!(!t.has("l2_identities", "default"));
+}
+
+#[test]
+fn a_refused_password_is_told_in_plain_words() {
+    let dial = |auth: &str| redialing_dial(json!({"auth": auth, "username": "user", "password": "wrong"}));
+    let mut t = T::new(auth("pap-reject"));
+    let error = t.fails("dial", dial("pap"));
+    assert!(error.contains("PPPoE authentication failed: the provider refused the user name or password (\"denied\")"), "{error}");
+    assert!(!error.contains("LCP"), "{error}");
+    assert_eq!(t.padts_sent(), 1, "the provider does not keep the session");
+
+    // Also without a tunnel, where nothing else needs the login.
+    let mut t = T::new(auth("pap-reject"));
+    let error = t.fails("dial", js::merge(&dial("pap"), &json!({"install_tunnel": false})));
+    assert!(error.contains("the provider refused the user name or password"), "{error}");
+    assert_eq!(t.padts_sent(), 1);
+    assert!(!t.has_timer("lcp_echo"));
+
+    // A probe has the refusal in its record.
+    let mut t = T::new(auth("pap-reject"));
+    t.run("probe_session", plain_dial(json!({"auth": "pap", "username": "user", "password": "wrong", "install_tunnel": false})));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["auth_failed"], true);
+    assert_eq!(last["auth_message"], "denied");
+}
+
+#[test]
+fn the_reason_of_a_pap_refusal_is_read_with_and_without_its_length() {
+    let read = |data: &[u8]| crate::session::pap_refusal(data);
+    assert_eq!(read(b"\x06denied"), "denied");
+    assert_eq!(read(b"\x06denied and padding"), "denied");
+    assert_eq!(read(b"denied"), "denied");
+    assert_eq!(read(b"\x00"), "");
+    assert_eq!(read(b""), "");
+    assert_eq!(read("\x0c\u{8d26}\u{53f7}\u{6b20}\u{8d39}".as_bytes()), "\u{8d26}\u{53f7}\u{6b20}\u{8d39}");
+    assert_eq!(read(b"say \"no\"\r\n twice"), "say no twice");
+    assert_eq!(read(&[b'x'; 200]).len(), 120, "one short line");
+    assert_eq!(read(b"\x04\xd5\xca\xba\xc5"), "", "GBK");
+}
+
+#[test]
+fn a_dial_that_ends_before_the_login_names_its_step() {
+    let failure = |session: Value| crate::lease::session_failure(&js::merge(&json!({"session_id": 5}), &session));
+    assert_eq!(failure(json!({"lcp_ready": false})), "PPPoE link negotiation failed: no answer from the provider, or it ended the session");
+    assert_eq!(failure(json!({"lcp_ready": false, "peer_terminated": true})), "PPPoE link negotiation failed: the provider ended the session");
+    assert_eq!(failure(json!({"auth_sent": true})), "PPPoE authentication failed: no answer from the provider, or it ended the session");
+    assert_eq!(failure(json!({"auth_sent": true, "auth_failed": true, "auth_message": ""})),
+        "PPPoE authentication failed: the provider refused the user name or password");
 }
 
 #[test]

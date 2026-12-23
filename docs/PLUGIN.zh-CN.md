@@ -1673,6 +1673,8 @@ PPPoE Client 1.11.1 起，会话正常时 keepalive 记录（`sessions/keepalive
 
 PPPoE Client 1.11.2 起，profile 里的密码只在与已保存的不同时才写入密钥存储（`pppoe-password-<profile>`）。旧版每次加载 profile（每次 LCP echo、DHCPv6 续租和重拨）都会重写一遍，每次都是一次加密和带 fsync 的数据库提交。
 
+PPPoE Client 1.13.11 起，拨号失败不再中断自动重拨：正在等待重拨的会话按它原来的设置和密码继续等待。带 `redial_on_failure: true` 的 `dial` 失败时，开了 `auto_redial` 的配置自己转入等待重拨，动作按成功返回。会话已经连通时，`dial` 不做任何改动；带 `replace: true` 时先结束这个会话，再用新设置拨号；拨号失败时，开了 `auto_redial` 的原会话按它自己的设置重新拨号。`disconnect` 只放开所指配置占用的东西，不动别的配置的会话，配置所用网卡已经不在时也能执行；带 `redial_only: true` 时只停止重拨，已经连通的会话不断开。运营商可能没有收到断开通知的会话（例如当时网卡已经不在），会在下次登录前补发 PADT 结束。运营商拒绝登录时会照实说明，并附上运营商给出的说明文字（如果有）。
+
 PPPoE tunnel 自愈按接口名重新解析 ifindex，并核对 veth 配对、接口启用状态和已保存的 WAN MAC。同名 handoff 接口重建可更新 map，同时保留当前 PPP 会话的 MAC 身份和接口准备参数；接口缺失或身份不匹配时停用 map、记录 `last_repair_error`，保留配置以便重试。WAN MAC 变化需要重新拨号；旧 tunnel 记录若没有接口名，或接口变化但缺少恢复参数，也需要重新拨号。IPv4/IPv6 MSS clamp 都对双向 SYN/SYN-ACK 生效；IPv6 支持至多 6 层 Hop-by-Hop、Routing、Destination Options 扩展头，不改写分片、AH 或 ESP 报文。
 
 `release.sh` 和 `scripts/package-plugins.sh` 默认只把 stable 插件放入 `veer-plugins.tar.gz`。
