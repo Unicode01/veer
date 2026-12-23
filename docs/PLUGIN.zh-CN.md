@@ -1122,7 +1122,7 @@ stable/preview 插件注册 object 或 UI 入口时必须声明 sha256。包含 
 }]
 ```
 
-相同 object 定义的普通 reconcile 会继续持有现有 map。object 内容变化时，只有旧、新版本都声明 `preserve`、`schema_version` 相同且内核 map spec 兼容的 Hash/Array、per-CPU、LRU 或 LPM Trie 私有 map 才会复用原 FD；复用在新程序装入和双 bank 切链前完成，不复制条目，也不会产生半迁移状态。已声明保留的 map 被移除、改版本或变得不兼容时，候选更新失败并保留旧链。确实需要丢弃旧状态时，新版本必须显式声明 `{name: "sessions", policy: "reset"}`；该变更会进入包 runtime surface/权限摘要，不能静默发生。prog-array、ring buffer、map-of-maps 和 socket/device 引用类 map 不允许声明 `preserve`。
+相同 object 定义的普通 reconcile 会继续持有现有 map。object 内容变化时，只有旧、新版本都声明 `preserve`、`schema_version` 相同且内核 map spec 兼容的 Hash/Array、per-CPU、LRU 或 LPM Trie 私有 map 才会复用原 FD；复用在新程序装入和双 bank 切链前完成，不复制条目，也不会产生半迁移状态。已声明保留的 map 被移除、改版本或变得不兼容时，候选更新失败并保留旧链。确实需要丢弃旧状态时，新版本必须显式声明 `{name: "sessions", policy: "reset"}`；该变更会进入包 runtime surface/权限摘要，不能静默发生。退回插件的旧版本（回滚，或观察期失败后的恢复）是例外，因为旧版本无法声明它不认识的 map：两个版本都有且 schema 相同的状态 map 会保留，其余从空开始；剩下的仍不兼容时，全部从空开始，并由宿主记录日志。守护进程热重启时载入插件的旧版本，以及退回本身失败后再回到新版本，也按这个规则处理。prog-array、ring buffer、map-of-maps 和 socket/device 引用类 map 不允许声明 `preserve`。
 
 声明 `preserve`（或 `migrate`）的 map 也会跨 Veer 热重启保留：旧进程在关闭任何运行时之前，把这些 map pin 到热重启目录（`<bpf state>/hot-restart/plugin-maps/`），并记录对象的 `state_maps` 契约；新进程加载同一插件的同一 object 时，把它们当作上一个 object，按上面同样的契约、schema 版本和 map spec 检查决定复用哪些。检查不通过时只记录日志，object 用空 map 加载，不会因此加载失败。启动阶段的插件 reconcile 完成后，宿主释放这些 pin，没有被任何 object 接管的状态随之丢弃。TC pipeline、XDP 和 Netfilter 插件都适用；直接挂载的 TC `observe` 插件不支持 `state_maps`。旧进程的插件链在交接期间读的就是这些 map，新链接管后继续读同一份，过滤和计数没有空档。没有声明 `preserve` 的 map 仍从空开始，需要控制面在 reconcile 时重新写入。插件定时器只存在于进程内存中，热重启后需要在 reconcile 时按剩余时间重新设置。
 
@@ -1159,7 +1159,7 @@ map schema 变化使用显式、可回滚的双 map 迁移，不能在旧 map �
 
 新 object 必须在整个候选观察期保留旧 map，读取新 map 未命中时回退旧 map，并对新增、更新和删除同时写入两个 schema。宿主无法从 verifier 证明第三方 object 正确实现了双写，因此该约束仍属于可信数据面插件契约。迁移 handler 每次只处理一批，返回值必须包含 `done/cursor/processed`；未完成批次必须推进非空十六进制 cursor 并报告 `1..256` 条处理记录。宿主最多执行 65536 批、总计 5 分钟，每次调用仍受 20 秒 handler 限制。迁移阶段只开放 `ebpf.map_read`、`ebpf.map_write`、日志和 `plugin.host()`，不能修改 KV、资源、网络或 timer。
 
-任何批次、后置资源 replay 或资源事务提交失败时，迁移保持 pending，候选更新返回失败并允许热更新事务恢复旧 catalog、旧链和仍被双写维护的 source map；目标 `migrate` map 只有在回滚版本继续以相同 schema `preserve` source map 时才允许丢弃。迁移版本稳定后，下一版本把新 map 改为 `preserve`、旧 map 改为 `reset`；再后一个版本才能删除旧 map 定义。对应 feature 为 `ebpf.map_migration.v1`。
+任何批次、后置资源 replay 或资源事务提交失败时，迁移保持 pending，候选更新返回失败并允许热更新事务恢复旧 catalog、旧链和仍被双写维护的 source map；只有回滚版本继续以相同 schema `preserve` source map 时，source map 的状态才会保留。迁移版本稳定后，下一版本把新 map 改为 `preserve`、旧 map 改为 `reset`；再后一个版本才能删除旧 map 定义。对应 feature 为 `ebpf.map_migration.v1`。
 
 ## XDP 数据面插件
 

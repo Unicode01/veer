@@ -48,6 +48,14 @@ fn test_ref(contracts: Vec<PluginObjectStateMap>) -> LoadedPluginObjectRef {
     }
 }
 
+fn candidate<'a>(plugin_version: &'a str, state_maps: &'a [PluginObjectStateMap]) -> PluginObjectCandidate<'a> {
+    PluginObjectCandidate { plugin_id: "firewall", object_id: "firewall", plugin_version, state_maps }
+}
+
+fn loaded_object() -> LoadedPluginObject {
+    LoadedPluginObject { path: String::new(), spec: Arc::new(empty_spec()), coll: None, migrations: Vec::new() }
+}
+
 fn test_pin(map_name: &str) -> String {
     plugin_map_handoff_pin_name("firewall", "firewall", map_name).unwrap()
 }
@@ -89,6 +97,120 @@ fn plugin_map_handoff_pin_names() {
     }
 }
 
+// Not in Go: an older version of a plugin takes over the state maps it knows
+// and lets go of the others; an update still has to say what it drops.
+#[test]
+fn a_step_back_keeps_the_state_maps_both_versions_know() {
+    let newer = vec![
+        contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1),
+        contract("links", PLUGIN_OBJECT_MAP_PRESERVE, 1),
+        contract("sessions", PLUGIN_OBJECT_MAP_PRESERVE, 2),
+        contract("ifaces", PLUGIN_OBJECT_MAP_RESET, 0),
+    ];
+    let older = [
+        contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1),
+        contract("sessions", PLUGIN_OBJECT_MAP_PRESERVE, 1),
+        contract("ifaces", PLUGIN_OBJECT_MAP_PRESERVE, 1),
+    ];
+    let loaded = |version: &str| LoadedPluginObjectRef { plugin_version: version.into(), state_maps: newer.clone(), coll: Some(Arc::new(Collection::default())), ..Default::default() };
+    let seen = |previous: &str, next: &str, unchanged: bool| {
+        let mut calls = Vec::new();
+        load_plugin_object_with_handoff(&candidate(next, &older), Some(&loaded(previous)), unchanged, &mut |previous, unchanged| {
+            calls.push((previous.unwrap().state_maps.iter().map(|map| map.name.clone()).collect::<Vec<_>>().join(" "), unchanged));
+            Ok(loaded_object())
+        })
+        .unwrap();
+        calls
+    };
+    let all = "clients links sessions ifaces".to_string();
+    assert_eq!(seen("0.24.1", "0.24.0", false), [("clients ifaces".to_string(), false)]);
+    for (previous, next) in [("0.24.1", "0.24.1"), ("0.24.1", "0.25.0"), ("0.9.0", "0.10.0"), ("", "0.24.0"), ("0.24.1", "")] {
+        assert_eq!(seen(previous, next, false), [(all.clone(), false)], "{previous} -> {next}");
+    }
+    assert_eq!(seen("0.24.1", "0.24.0", true), [(all.clone(), true)], "the same object keeps everything");
+
+    // What is left does not fit either: the older version starts afresh.
+    let mut calls = Vec::new();
+    let object = load_plugin_object_with_handoff(&candidate("0.24.0", &older), Some(&loaded("0.24.1")), false, &mut |previous, _| {
+        calls.push(previous.is_some());
+        if previous.is_some() {
+            return Err(anyhow!("max_entries differ"));
+        }
+        Ok(loaded_object())
+    });
+    assert!(object.is_ok() && calls == [true, false], "calls = {calls:?}");
+}
+
+// Not in Go: when a step back fails after its objects loaded, the newer
+// version comes back over the older one. It cannot declare what the older
+// one adds or numbers differently either.
+#[test]
+fn a_step_back_can_be_undone() {
+    let older = vec![contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("ifaces", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("sessions", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
+    let newer = [contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("sessions", PLUGIN_OBJECT_MAP_PRESERVE, 2)];
+    let loaded = |version: &str, from: &str| LoadedPluginObjectRef {
+        plugin_version: version.into(),
+        stepped_back_from: from.into(),
+        state_maps: older.clone(),
+        coll: Some(Arc::new(Collection::default())),
+        ..Default::default()
+    };
+    let seen = |previous: &LoadedPluginObjectRef, next: &str| {
+        let mut seen = String::new();
+        load_plugin_object_with_handoff(&candidate(next, &newer), Some(previous), false, &mut |previous, _| {
+            seen = previous.unwrap().state_maps.iter().map(|map| map.name.clone()).collect::<Vec<_>>().join(" ");
+            Ok(loaded_object())
+        })
+        .unwrap();
+        seen
+    };
+    assert_eq!(seen(&loaded("1.0.0", "3.0.0"), "3.0.0"), "clients");
+    assert_eq!(seen(&loaded("1.0.0", "3.0.0"), "2.0.0"), "clients", "anything up to it is still a way back");
+    assert_eq!(seen(&loaded("1.0.0", "3.0.0"), "3.0.1"), "clients ifaces sessions", "a real update says what it drops");
+    assert_eq!(seen(&loaded("1.0.0", ""), "3.0.0"), "clients ifaces sessions");
+
+    // Which version a loaded object stepped back from.
+    let from = |version: &str, previous: Option<LoadedPluginObjectRef>| plugin_object_stepped_back_from(version, previous.as_ref());
+    assert_eq!(from("1.0.0", None), "");
+    assert_eq!(from("1.0.0", Some(loaded("3.0.0", ""))), "3.0.0");
+    assert_eq!(from("1.0.0", Some(loaded("2.0.0", "3.0.0"))), "3.0.0", "two steps back");
+    assert_eq!(from("1.0.0", Some(loaded("1.0.0", "3.0.0"))), "3.0.0", "the same version loaded again");
+    assert_eq!(from("3.0.0", Some(loaded("1.0.0", "3.0.0"))), "");
+    assert_eq!(from("1.0.0", Some(loaded("", ""))), "");
+
+    // An update to the same object, which is not loaded again.
+    let mut refs = [("fw", "2.0.0", ""), ("fw", "2.0.0", ""), ("dns", "1.0.0", "1.5.0"), ("gone", "1.0.0", "")]
+        .map(|(id, version, from)| LoadedPluginObjectRef { plugin_id: id.into(), ..loaded(version, from) });
+    let mut refresh = |fw: &str, dns: &str| {
+        refresh_plugin_object_versions(&mut refs, &BTreeMap::from([("fw", fw), ("dns", dns)]));
+        refs.each_ref().map(|item| format!("{} < {}", item.plugin_version, item.stepped_back_from))
+    };
+    assert_eq!(refresh("2.1.0", "1.0.0"), ["2.1.0 < ", "2.1.0 < ", "1.0.0 < 1.5.0", "1.0.0 < "]);
+    assert_eq!(refresh("1.5.0", "1.5.0"), ["1.5.0 < 2.1.0", "1.5.0 < 2.1.0", "1.5.0 < ", "1.0.0 < "]);
+}
+
+#[test]
+#[ignore = "needs root (creates kernel maps)"]
+fn root_a_step_back_reuses_the_maps_both_versions_know() {
+    let newer = vec![contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("links", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
+    let older = [contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
+    let mut spec = empty_spec();
+    spec.maps.insert("clients".into(), hash_spec("clients"));
+    let mut kept = |version: &str| {
+        let previous = LoadedPluginObjectRef { plugin_version: "0.24.1".into(), ..test_ref(newer.clone()) };
+        let mut kept = Vec::new();
+        load_plugin_object_with_handoff(&candidate(version, &older), Some(&previous), false, &mut |previous, unchanged| {
+            let maps = crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &older, &[], previous, unchanged)?;
+            kept = maps.iter().map(|(name, map)| (name.clone(), map.id().unwrap() == previous.unwrap().map(name).unwrap().id().unwrap())).collect();
+            Ok(loaded_object())
+        })
+        .map(|_| kept)
+    };
+    assert_eq!(kept("0.24.0").unwrap(), [("clients".to_string(), true)]);
+    let err = format!("{:#}", kept("0.25.0").unwrap_err());
+    assert!(err.contains("declare policy=reset"), "{err}");
+}
+
 // TestPluginMapHandoffKeepsPreservedMaps: only maps the contract keeps are
 // pinned; the successor sees them with their contents as the previous
 // object, a schema it cannot keep falls back to empty maps, and the release
@@ -124,12 +246,12 @@ fn root_plugin_map_handoff_keeps_preserved_maps() {
     // A schema the new object cannot keep: it loads with empty maps.
     let mut calls = Vec::new();
     let migrated = [contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 2)];
-    let object = load_plugin_object_with_handoff("firewall", "firewall", None, false, &mut |previous, unchanged| {
+    let object = load_plugin_object_with_handoff(&candidate("", &migrated), None, false, &mut |previous, unchanged| {
         calls.push(previous.is_some());
         if let Some(previous) = previous {
             crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &migrated, &[], Some(previous), unchanged)?;
         }
-        Ok(LoadedPluginObject { path: String::new(), spec: Arc::new(empty_spec()), coll: None, migrations: Vec::new() })
+        Ok(loaded_object())
     });
     assert!(object.is_ok() && calls == [true, false], "fallback load: calls = {calls:?}");
 
@@ -137,6 +259,36 @@ fn root_plugin_map_handoff_keeps_preserved_maps() {
     assert!(!dir.exists(), "handoff pins left after release");
     assert!(!kernel_hot_restart_metadata_path(PLUGIN_MAP_HANDOFF_ENGINE).exists(), "handoff metadata left after release");
     assert!(plugin_map_handoff_previous("firewall", "firewall").is_none(), "previous object offered after release");
+}
+
+// Not in Go: the successor of a hot restart may run an older plugin than its
+// predecessor did.
+#[test]
+#[ignore = "needs root and VEER_TEST_BPFFS"]
+fn root_plugin_map_handoff_knows_a_step_back() {
+    let Some(_env) = handoff_env("handoff-step-back") else { return };
+    let newer = vec![contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1), contract("dropped", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
+    let reference = LoadedPluginObjectRef { plugin_version: "2.0.0".into(), ..test_ref(newer) };
+    reference.map("kept").unwrap().put(&1u32, &7u32).unwrap();
+    hand_off_plugin_state_maps(std::slice::from_ref(&reference)).expect("hand off");
+    drop(reference);
+
+    let older = [contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
+    let mut spec = empty_spec();
+    spec.maps.insert("kept".into(), hash_spec("kept"));
+    let mut load = |version: &str| {
+        let mut calls = Vec::new();
+        load_plugin_object_with_handoff(&candidate(version, &older), None, false, &mut |previous, unchanged| {
+            calls.push(previous.is_some());
+            let maps = crate::kernel_plugin_pipeline_linux::plugin_pipeline_map_replacements(&spec, HashMap::new(), &older, &[], previous, unchanged)?;
+            assert!(previous.is_none() || maps["kept"].lookup::<u32, u32>(&1).unwrap() == 7);
+            Ok(loaded_object())
+        })
+        .unwrap();
+        calls
+    };
+    assert_eq!(load("2.0.1"), [true, false], "an update has to say what it drops");
+    assert_eq!(load("1.0.0"), [true], "the older version keeps the map it knows");
 }
 
 // TestPluginMapHandoffSkipsMapsThatDoNotMatchTheirRecord.
@@ -189,6 +341,7 @@ fn plugin_map_handoff_metadata_encodes_like_go() {
         owner_start_ticks: 0,
         objects: vec![PluginMapHandoffObject {
             plugin_id: "firewall".into(),
+            plugin_version: String::new(),
             object_id: "firewall".into(),
             object_sha256: String::new(),
             state_maps: vec![contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1)].into(),

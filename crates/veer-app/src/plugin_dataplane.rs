@@ -137,6 +137,22 @@ pub fn apply_plugin_runtime_surfaces(catalog: &mut PluginCatalog, surfaces: Opti
     crate::plugin_resource_limits::enforce_plugin_catalog_global_resource_limits(catalog);
 }
 
+/// A catalog update replaces the files before the new versions have
+/// registered: until then the running versions stay in the catalog, as their
+/// surfaces describe the files of the previous snapshot. Without them the
+/// digests would not match and a dataplane pass in between would take the
+/// plugins' hooks off.
+fn keep_registered_plugin_versions(catalog: &mut PluginCatalog, registered: &BTreeMap<String, LoadedPlugin>) {
+    for plugin in catalog.plugins.iter_mut() {
+        if plugin.builtin || plugin.status != PLUGIN_STATUS_ACTIVE {
+            continue;
+        }
+        if let Some(running) = registered.get(plugin.id()).filter(|running| running.root_dir != plugin.root_dir) {
+            *plugin = LoadedPlugin { enabled: plugin.enabled, resource_usage: plugin.resource_usage.take(), ..running.clone() };
+        }
+    }
+}
+
 /// Go `loadPluginCatalogWithControlRegistration`.
 pub fn load_plugin_catalog_with_control_registration(cfg: Option<&Config>) -> PluginCatalog {
     let mut catalog = crate::plugin_runtime::load_plugin_catalog(cfg);
@@ -401,7 +417,14 @@ impl ProcessManager {
             catalog.directory = source_dir;
         }
         let db = self.db.as_ref().map(|db| db as &dyn RuleStore);
-        let snapshot = self.plugin_control_runtime().map(|rt| rt.snapshot());
+        let snapshot = self.plugin_control_runtime().map(|rt| match rt.as_plugin_control_manager() {
+            Some(manager) => {
+                let (snapshot, registered) = manager.snapshot_with_plugins();
+                keep_registered_plugin_versions(&mut catalog, &registered);
+                snapshot
+            }
+            None => rt.snapshot(),
+        });
         match snapshot {
             Some(snapshot) if snapshot.plugins.as_ref().is_some_and(|p| !p.is_empty()) || snapshot.surfaces.as_ref().is_some_and(|s| !s.is_empty()) => {
                 apply_plugin_runtime_snapshot(&mut catalog, &snapshot);

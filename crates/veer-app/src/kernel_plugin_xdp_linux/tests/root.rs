@@ -305,6 +305,44 @@ fn root_kernel_xdp_plugin_pipeline_chain_hot_update_and_conflict() {
     assert!(frame(&veth.peer, &veth.target, 2), "updated xdp plugin packet did not pass");
     wait_advance(&runtime, plugin.id(), first_before, second_after_update);
 
+    // Any plugin's update puts the whole catalog in another directory: the
+    // same object there changes nothing.
+    let chain = |plugin: &LoadedPlugin, dir: &Path, source: &str| {
+        let mut plugin = plugin.clone();
+        let object = compile_bpf(dir, "xdp_chain", source, false).expect("compile the chain again");
+        plugin.root_dir = path_str(dir);
+        plugin.objects[0].resolved_sha256 = crate::plugin_object::sha256_hex(&std::fs::read(object).unwrap());
+        plugin
+    };
+    let counters_id = || runtime.state.lock().loaded[0].map("counters").unwrap().id().unwrap();
+    let (kept_map, bank) = (counters_id(), runtime.state.lock().active_bank);
+    let moved_dir = TempDir::new();
+    let mut moved = plugin.clone();
+    std::fs::copy(&object, moved_dir.0.join("xdp_chain.o")).unwrap();
+    moved.root_dir = path_str(&moved_dir.0);
+    let state = runtime.reconcile(&test_catalog(&moved)).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && state.attached, "state after the directory changed = {state:?}");
+    assert_eq!(runtime.state.lock().active_bank, bank, "the same object in another directory was loaded again");
+
+    // An update that cannot load keeps the chain, and leaves no error behind
+    // once it is taken back.
+    let mut broken = moved.clone();
+    broken.objects[0].resolved_sha256 = "0".repeat(64);
+    let state = runtime.reconcile(&test_catalog(&broken)).state_for(plugin.id()).unwrap();
+    assert!(state.attached && !state.error.is_empty() && state.reason.contains("previous chain preserved"), "state of the refused update = {state:?}");
+    let state = runtime.reconcile(&test_catalog(&moved)).state_for(plugin.id()).unwrap();
+    assert!(state.attached && state.error.is_empty() && state.reason.is_empty(), "state after the refused update was taken back = {state:?}");
+
+    // A new object in a new directory takes over the preserved counters.
+    let update_dir = TempDir::new();
+    plugin = chain(&moved, &update_dir.0, &XDP_CHAIN_TEST_SOURCE.replace("return 0;", "return 1;"));
+    assert_ne!(plugin.objects[0].resolved_sha256, moved.objects[0].resolved_sha256, "the update has the same object");
+    catalog.plugins[1] = plugin.clone();
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && state.attached, "state after the object update = {state:?}");
+    assert_ne!(runtime.state.lock().active_bank, bank, "the new object was not installed");
+    assert_eq!(counters_id(), kept_map, "the preserved map was made anew");
+
     // The interface goes away and comes back with a new ifindex.
     let _ = Command::new("ip").args(["link", "del", &veth.target]).status();
     assert!(runtime.maintain().is_err(), "xdp plugin runtime reported healthy after its interface disappeared");

@@ -15,6 +15,7 @@
 //! The pins and the metadata are the same files Go reads and writes, so a
 //! Go predecessor's maps reach a Rust successor and the other way round.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use std::sync::{Arc, LazyLock};
@@ -31,9 +32,10 @@ use crate::kernel_runtime_hotrestart_linux::{
     clear_kernel_hot_restart_state, kernel_hot_restart_engine_dir, kernel_hot_restart_map_descriptor_from_map, kernel_hot_restart_metadata_dir,
     kernel_hot_restart_metadata_path, kernel_hot_restart_requested, load_pinned_kernel_map, populate_kernel_metadata_owner,
 };
-use crate::model::{KernelHotRestartMapDescriptor, KernelHotRestartMetadata, PluginObjectStateMap};
+use crate::model::{KernelHotRestartMapDescriptor, KernelHotRestartMetadata, LoadedPlugin, PluginObjectStateMap};
 use crate::plugin_dataplane_linux::{LoadedPluginObject, LoadedPluginObjectRef};
-use crate::plugin_runtime::{PLUGIN_OBJECT_MAP_MIGRATE, PLUGIN_OBJECT_MAP_PRESERVE};
+use crate::plugin_repository::compare_versions;
+use crate::plugin_runtime::{PLUGIN_OBJECT_MAP_MIGRATE, PLUGIN_OBJECT_MAP_PRESERVE, PLUGIN_OBJECT_MAP_RESET};
 
 /// Go `pluginMapHandoffEngine`.
 pub const PLUGIN_MAP_HANDOFF_ENGINE: &str = "plugin-maps";
@@ -55,6 +57,8 @@ veer_gocompat::go_json_struct! {
     #[derive(Debug, Clone, Default)]
     pub struct PluginMapHandoffObject ["app.pluginMapHandoffObject"] {
         pub plugin_id: String => "plugin_id",
+        /// Not in Go.
+        pub plugin_version: String => "plugin_version" [omitempty],
         pub object_id: String => "object_id",
         pub object_sha256: String => "object_sha256" [omitempty],
         pub state_maps: GoSlice<PluginObjectStateMap> => "state_maps",
@@ -148,6 +152,7 @@ pub fn hand_off_plugin_state_maps(refs: &[LoadedPluginObjectRef]) -> Result<()> 
         }
         let mut object = PluginMapHandoffObject {
             plugin_id: reference.plugin_id.clone(),
+            plugin_version: reference.plugin_version.clone(),
             object_id: reference.object_id.clone(),
             object_sha256: reference.object_sha256.clone(),
             state_maps: GoSlice::appended(reference.state_maps.clone()),
@@ -312,6 +317,7 @@ pub fn plugin_map_handoff_previous(plugin_id: &str, object_id: &str) -> Option<L
     }
     Some(LoadedPluginObjectRef {
         plugin_id: plugin_id.to_string(),
+        plugin_version: entry.object.plugin_version.clone(),
         object_id: object_id.to_string(),
         object_sha256: entry.object.object_sha256.clone(),
         state_maps,
@@ -321,12 +327,14 @@ pub fn plugin_map_handoff_previous(plugin_id: &str, object_id: &str) -> Option<L
     })
 }
 
-/// Go `pluginMapHandoffMarkAdopted`.
-pub fn plugin_map_handoff_mark_adopted(plugin_id: &str, object_id: &str) {
+/// Go `pluginMapHandoffMarkAdopted`: an object loaded with `handoff` as its
+/// previous one.
+fn plugin_map_handoff_mark_adopted(handoff: &LoadedPluginObjectRef) {
+    let LoadedPluginObjectRef { plugin_id, object_id, .. } = handoff;
     let mut registry = PLUGIN_MAP_HANDOFF.lock();
     if let Some(entry) = registry.entries.get_mut(&plugin_map_handoff_key(plugin_id, object_id)).filter(|entry| !entry.adopted) {
         entry.adopted = true;
-        let names: Vec<&str> = entry.maps.keys().map(String::as_str).collect();
+        let names: Vec<&str> = handoff.state_maps.iter().map(|map| map.name.as_str()).filter(|name| entry.maps.contains_key(*name)).collect();
         log::printf!("plugin hot restart: {plugin_id}/{object_id} kept state maps {} from the previous process", names.join(","));
     }
 }
@@ -349,25 +357,96 @@ pub fn release_plugin_map_handoff() {
     clear_kernel_hot_restart_state(PLUGIN_MAP_HANDOFF_ENGINE);
 }
 
+/// The object to load: whose it is, and what its version says about its
+/// state maps.
+#[derive(Clone, Copy)]
+pub struct PluginObjectCandidate<'a> {
+    pub plugin_id: &'a str,
+    pub object_id: &'a str,
+    pub plugin_version: &'a str,
+    pub state_maps: &'a [PluginObjectStateMap],
+}
+
+/// The version a step back to `version` gives up, for the reference to the
+/// object that replaces `previous`: empty for anything but a step back.
+pub fn plugin_object_stepped_back_from(version: &str, previous: Option<&LoadedPluginObjectRef>) -> String {
+    let Some(previous) = previous.filter(|previous| !previous.plugin_version.is_empty() && !version.is_empty()) else { return String::new() };
+    match compare_versions(version, &previous.plugin_version) {
+        Ordering::Greater => String::new(),
+        Ordering::Less if previous.stepped_back_from.is_empty() => previous.plugin_version.clone(),
+        _ => previous.stepped_back_from.clone(),
+    }
+}
+
+/// The version of each plugin, by ID.
+pub fn plugin_versions<'a>(plugins: impl Iterator<Item = &'a LoadedPlugin>) -> BTreeMap<&'a str, &'a str> {
+    plugins.map(|plugin| (plugin.id(), plugin.plugin_manifest__version.as_str())).collect()
+}
+
+/// Notes the versions of plugins that were updated with the same objects,
+/// which stay loaded.
+pub fn refresh_plugin_object_versions(loaded: &mut [LoadedPluginObjectRef], versions: &BTreeMap<&str, &str>) {
+    for reference in loaded {
+        let Some(version) = versions.get(reference.plugin_id.as_str()).filter(|version| **version != reference.plugin_version) else { continue };
+        reference.stepped_back_from = plugin_object_stepped_back_from(version, Some(reference));
+        reference.plugin_version = version.to_string();
+    }
+}
+
+/// The loaded object as an older version of its plugin sees it: with the
+/// state maps both know in the same schema. The older version was written
+/// before the others, so it cannot declare that it lets go of them; and a
+/// version that comes back after a step back that failed was never meant to
+/// follow the older one. None for any other update.
+fn downgraded_plugin_object(previous: &LoadedPluginObjectRef, next: &PluginObjectCandidate<'_>) -> Option<LoadedPluginObjectRef> {
+    if previous.plugin_version.is_empty() || next.plugin_version.is_empty() {
+        return None;
+    }
+    let returns = || !previous.stepped_back_from.is_empty() && compare_versions(next.plugin_version, &previous.stepped_back_from) != Ordering::Greater;
+    match compare_versions(next.plugin_version, &previous.plugin_version) {
+        Ordering::Less => {}
+        Ordering::Greater if returns() => {}
+        _ => return None,
+    }
+    let shared = |old: &PluginObjectStateMap| {
+        next.state_maps.iter().any(|map| map.name == old.name && (map.policy == PLUGIN_OBJECT_MAP_RESET || map.schema_version == old.schema_version))
+    };
+    let mut older = previous.clone();
+    older.state_maps.retain(|map| map.policy == PLUGIN_OBJECT_MAP_RESET || shared(map));
+    Some(older)
+}
+
 /// Go `loadPluginObjectWithHandoff`: loads with the previous object of
 /// this process when there is one; otherwise with the state maps a
-/// predecessor handed off, and with empty maps when those do not fit.
+/// predecessor handed off, and with empty maps when those do not fit. Not
+/// in Go: neither do a newer version's maps stop a rollback of the plugin.
 pub fn load_plugin_object_with_handoff(
-    plugin_id: &str,
-    object_id: &str,
+    next: &PluginObjectCandidate<'_>,
     previous: Option<&LoadedPluginObjectRef>,
     unchanged: bool,
     load: &mut dyn FnMut(Option<&LoadedPluginObjectRef>, bool) -> Result<LoadedPluginObject>,
 ) -> Result<LoadedPluginObject> {
+    let PluginObjectCandidate { plugin_id, object_id, .. } = *next;
     if let Some(previous) = previous {
-        return load(Some(previous), unchanged);
+        let Some(older) = downgraded_plugin_object(previous, next).filter(|_| !unchanged) else {
+            return load(Some(previous), unchanged);
+        };
+        return load(Some(&older), false).or_else(|err| {
+            log::printf!(
+                "plugin {plugin_id}/{object_id}: version {} cannot keep the state maps of version {} ({err:#}); they start empty",
+                next.plugin_version,
+                previous.plugin_version
+            );
+            load(None, false)
+        });
     }
     let Some(handoff) = plugin_map_handoff_previous(plugin_id, object_id) else {
         return load(None, false);
     };
+    let handoff = downgraded_plugin_object(&handoff, next).unwrap_or(handoff);
     match load(Some(&handoff), false) {
         Ok(object) => {
-            plugin_map_handoff_mark_adopted(plugin_id, object_id);
+            plugin_map_handoff_mark_adopted(&handoff);
             Ok(object)
         }
         Err(err) => {

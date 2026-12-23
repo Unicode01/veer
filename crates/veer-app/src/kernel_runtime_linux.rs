@@ -959,6 +959,9 @@ pub struct TcRuntimeState {
     /// cleared on; 0 once programs may have been installed since.
     pub plugin_pipeline_cleared_on: u32,
     pub plugin_runtime_snapshot: PluginRuntimeSnapshot,
+    /// The states of the running plugin chain, without the error of an
+    /// update that failed since (not in Go, which kept that error for good).
+    pub plugin_pipeline_applied: PluginRuntimeSnapshot,
     /// What the last tc_ifindex_hints sync wrote, so the next writes only
     /// the entries that change (not in Go, which rewrote all 65536 twice
     /// per reconcile).

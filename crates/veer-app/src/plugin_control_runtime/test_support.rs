@@ -142,6 +142,68 @@ pub fn write_plugin_control_script(plugins_dir: &Path, name: &str, source: &str)
     std::fs::write(dir.join("control.js"), source).expect("write control.js");
 }
 
+/// Go `kernelHelperTestELF`: a minimal ELF64 relocatable for `machine` (62
+/// for x86-64, 247 for eBPF) with the given sections.
+pub fn test_elf(machine: u16, sections: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut names = vec![0u8];
+    let mut name_offsets = Vec::new();
+    for (name, _) in sections {
+        name_offsets.push(names.len() as u32);
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+    }
+    let shstrtab_name = names.len() as u32;
+    names.extend_from_slice(b".shstrtab\0");
+
+    let mut body = vec![0u8; 64];
+    let mut offsets = Vec::new();
+    for (_, data) in sections {
+        offsets.push(body.len() as u64);
+        body.extend_from_slice(data);
+    }
+    let names_offset = body.len() as u64;
+    body.extend_from_slice(&names);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let section_headers = body.len() as u64;
+    let mut write_header = |name: u32, kind: u32, offset: u64, size: usize| {
+        body.extend_from_slice(&name.to_le_bytes());
+        body.extend_from_slice(&kind.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes()); // flags
+        body.extend_from_slice(&0u64.to_le_bytes()); // addr
+        body.extend_from_slice(&offset.to_le_bytes());
+        body.extend_from_slice(&(size as u64).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // link
+        body.extend_from_slice(&0u32.to_le_bytes()); // info
+        body.extend_from_slice(&1u64.to_le_bytes()); // addralign
+        body.extend_from_slice(&0u64.to_le_bytes()); // entsize
+    };
+    write_header(0, 0, 0, 0); // SHT_NULL
+    for (i, (_, data)) in sections.iter().enumerate() {
+        write_header(name_offsets[i], 1, offsets[i], data.len()); // SHT_PROGBITS
+    }
+    write_header(shstrtab_name, 3, names_offset, names.len()); // SHT_STRTAB
+
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    header.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+    header.extend_from_slice(&machine.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    header.extend_from_slice(&0u64.to_le_bytes()); // entry
+    header.extend_from_slice(&0u64.to_le_bytes()); // phoff
+    header.extend_from_slice(&section_headers.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes()); // flags
+    header.extend_from_slice(&64u16.to_le_bytes()); // ehsize
+    header.extend_from_slice(&0u16.to_le_bytes()); // phentsize
+    header.extend_from_slice(&0u16.to_le_bytes()); // phnum
+    header.extend_from_slice(&64u16.to_le_bytes()); // shentsize
+    header.extend_from_slice(&((sections.len() + 2) as u16).to_le_bytes());
+    header.extend_from_slice(&((sections.len() + 1) as u16).to_le_bytes());
+    body[..64].copy_from_slice(&header);
+    body
+}
+
 /// The catalog of `cfg.plugins_dir` with the database's enabled states
 /// (Go `loadPluginCatalogWithState`).
 pub fn test_catalog(cfg: &Config, db: Option<&Db>) -> PluginCatalog {

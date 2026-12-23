@@ -1150,6 +1150,13 @@ fn root_kernel_plugin_pipeline_runtime_preserves_declared_map_across_object_upgr
     let got = retained.map("sessions").expect("sessions map").lookup::<u32, u64>(&key);
     assert!(matches!(got, Ok(value) if value == want), "state after rejected schema upgrade = {got:?}, want {want:#x}");
 
+    // The refused update is taken back: the chain that ran all along has no
+    // error any more.
+    write_stateful_pipeline_plugin(&plugin_dir, PLUGIN_OBJECT_MAP_PRESERVE, 1);
+    reconcile_running(&rt, std::slice::from_ref(&rule), "reconcile without the refused update");
+    let state = rt.state_for("stateful_map").unwrap();
+    assert!(state.attached && state.error.is_empty() && state.reason.is_empty(), "state after the refused update was taken back = {state:?}");
+
     write_stateful_pipeline_plugin(&plugin_dir, PLUGIN_OBJECT_MAP_RESET, 0);
     reconcile_running(&rt, std::slice::from_ref(&rule), "explicit reset reconcile");
     let reset_ref = object_ref(&rt, "stateful_map", "dataplane");

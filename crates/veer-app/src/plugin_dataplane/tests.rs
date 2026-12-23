@@ -259,6 +259,109 @@ fn plugin_reconcile_status_clears_after_successful_retry() {
     );
 }
 
+/// Looks at the catalog whenever a plugin writes a map, as the dataplane pass
+/// does that a handler's write starts.
+#[derive(Default)]
+struct CatalogAtWrite {
+    pm: Mutex<std::sync::Weak<ProcessManager>>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl crate::plugin_control_runtime::PluginEBPFMapController for CatalogAtWrite {
+    fn get_plugin_map_value(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn put_plugin_map_value(&self, plugin_id: &str, _: &str, _: &str, _: &[u8], _: &[u8]) -> Result<()> {
+        let pm = self.pm.lock().upgrade();
+        if let Some(pm) = pm {
+            self.seen.lock().push(format!("{plugin_id}: {}", running_versions(&pm)));
+        }
+        Ok(())
+    }
+    fn delete_plugin_map_value(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn clear_plugin_map(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Every plugin of the running catalog: its version and what is wrong with it.
+fn running_versions(pm: &ProcessManager) -> String {
+    let catalog = pm.plugin_catalog_with_control_surface(None);
+    let plugins = catalog.plugins.iter().filter(|plugin| !plugin.builtin);
+    plugins.map(|plugin| format!("{} {}{}", plugin.id(), plugin.manifest().version, plugin.error)).collect::<Vec<_>>().join(", ")
+}
+
+// Not in Go: an update puts new files in place before the new versions have
+// registered. Every dataplane pass in between, the ones the plugins' own
+// handlers start included, needs a catalog whose surfaces fit its files.
+#[test]
+fn the_catalog_fits_its_files_all_through_an_update() {
+    use crate::plugin_control_runtime::test_support::{open_test_db, test_elf, write_plugin_control_script, TempDir};
+    let write = "ebpf.mapPut('observer', 'counters', '00', '01');";
+    let versions = |plugins: &[(&str, &str)]| {
+        let dir = TempDir::new();
+        for (id, version) in plugins {
+            let manifest = format!(
+                r#"{{"api_version":"v1","id":"{id}","name":"{id}","version":"{version}","kind":"pipeline",
+  "control":{{"main":"control.js","permissions":["ebpf.load","ebpf.map_write"]}}}}"#
+            );
+            write_test_plugin(&dir.0, id, &manifest);
+            let object = test_elf(247, &[("license", b"GPL\0".as_slice()), ("release", version.as_bytes())]);
+            std::fs::write(dir.0.join(id).join("observer.o"), &object).unwrap();
+            let script = format!(
+                "ebpf.loadObject({{id: 'observer', path: 'observer.o', sha256: '{}'}});\nexports.onReconcile = function () {{ {write} }};\nexports.onDeactivate = function () {{ {write} }};\n",
+                crate::plugin_object::sha256_hex(&object)
+            );
+            write_plugin_control_script(&dir.0, id, &script);
+        }
+        dir
+    };
+    let old = versions(&[("alpha", "1.0.0"), ("beta", "1.0.0"), ("gamma", "1.0.0")]);
+    let new = versions(&[("alpha", "2.0.0"), ("beta", "1.0.0")]);
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: old.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let db = open_test_db();
+    let writes = Arc::new(CatalogAtWrite::default());
+    let control = crate::plugin_control_runtime::new_plugin_control_manager(
+        Some(db.db.clone()),
+        Some(cfg.clone()),
+        crate::plugin_control_runtime::PluginControlControllers { map: Some(writes.clone()), ..Default::default() },
+    )
+    .unwrap();
+    let pm = Arc::new(ProcessManager { cfg: Some(cfg), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(control.clone());
+    *writes.pm.lock() = Arc::downgrade(&pm);
+    let switch = |dir: &TempDir| pm.state.lock().plugin_catalog.plugin_catalog_applied_dir = dir.0.to_string_lossy().into_owned();
+    let reconcile = || {
+        let snapshot = control.reconcile_catalog(&pm.plugin_catalog_with_state(None).0);
+        let errors: Vec<String> = snapshot.plugins.iter().flatten().filter(|(_, state)| !state.error.is_empty()).map(|(id, state)| format!("{id}: {}", state.error)).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        std::mem::take(&mut *writes.seen.lock())
+    };
+    switch(&old);
+    let (before, after) = ("alpha 1.0.0, beta 1.0.0, gamma 1.0.0", "alpha 2.0.0, beta 1.0.0");
+    assert_eq!(reconcile(), ["alpha", "beta", "gamma"].map(|id| format!("{id}: {before}")));
+
+    // An update that drops gamma: it leaves once the others have registered.
+    switch(&new);
+    let still = "alpha 1.0.0, beta 1.0.0";
+    assert_eq!(running_versions(&pm), still, "the files changed, the plugins have not registered yet");
+    assert_eq!(
+        reconcile(),
+        [format!("gamma: {still}"), format!("alpha: {after}"), format!("beta: {after}")],
+        "between the registration of the new versions and their handlers, and in these"
+    );
+    assert_eq!(running_versions(&pm), after);
+
+    // And back.
+    switch(&old);
+    assert_eq!(running_versions(&pm), "alpha 2.0.0, beta 1.0.0, gamma 1.0.0");
+    assert_eq!(reconcile(), ["alpha", "beta", "gamma"].map(|id| format!("{id}: {before}")));
+    assert_eq!(running_versions(&pm), before);
+    control.close_runtime().unwrap();
+}
+
 fn registered_catalog(name: &str, manifest: &str, script: &str) -> PluginCatalog {
     let dir = crate::db::test_support::TempDir::new();
     write_test_plugin(&dir.0, name, manifest);

@@ -37,7 +37,10 @@ use crate::kernel_plugin_pipeline_linux::{
     PluginProgramHandle, PluginRuntimeSnapshot, KERNEL_PLUGIN_PIPELINE_STAGE_FORWARD, KERNEL_PLUGIN_PIPELINE_STAGE_PRE_FORWARD,
     KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE,
 };
-use crate::kernel_plugin_pipeline_linux::pending::{cleanup_loaded_plugin_object_cache, load_plugin_object_with_handoff, snapshot_plugins_mut};
+use crate::kernel_plugin_pipeline_linux::pending::{
+    cleanup_loaded_plugin_object_cache, load_plugin_object_with_handoff, plugin_object_stepped_back_from, plugin_versions, refresh_plugin_object_versions,
+    snapshot_plugins_mut, PluginObjectCandidate,
+};
 use crate::kernel_plugin_xdp_tc_fallback_linux::{
     detach_kernel_xdp_plugin_tc_fallback_metadata, detach_kernel_xdp_plugin_tc_fallbacks, detach_stale_kernel_xdp_plugin_tc_fallbacks,
     kernel_xdp_plugin_tc_egress_count, kernel_xdp_plugin_tc_egress_expected, kernel_xdp_plugin_tc_egress_plans, kernel_xdp_plugin_tc_fallback_candidates,
@@ -228,6 +231,9 @@ pub struct XdpPluginState {
     pub fingerprint: String,
     pub active_bank: u32,
     pub snapshot: PluginRuntimeSnapshot,
+    /// The states of the running chain, without the error of an update that
+    /// failed since (not in Go).
+    pub applied: PluginRuntimeSnapshot,
     pub orphan_checked: bool,
     /// A predecessor dispatcher left attached by a hot restart. It keeps
     /// running the old chain until this process replaces it in place.
@@ -282,6 +288,8 @@ impl KernelXDPPluginPipelineRuntime {
         }
         let fingerprint = kernel_xdp_plugin_fingerprint(&desired, &states);
         if fingerprint == st.fingerprint && st.dispatcher.is_some() && st.attachments_healthy_locked(&desired) {
+            refresh_plugin_object_versions(&mut st.loaded, &plugin_versions(desired.iter().map(|item| &item.plugin)));
+            st.snapshot = clone_plugin_runtime_snapshot(&st.applied);
             let mut snapshot = clone_plugin_runtime_snapshot(&st.snapshot);
             if let Some(dispatcher) = st.dispatcher.as_ref() {
                 populate_kernel_xdp_plugin_metrics(&mut snapshot, dispatcher.maps.get(KERNEL_XDP_PLUGIN_METRICS_MAP_NAME));
@@ -453,6 +461,7 @@ impl KernelXDPPluginPipelineRuntime {
         st.active_bank = bank;
         st.fingerprint = fingerprint;
         st.snapshot = complete_kernel_plugin_snapshot(catalog, states.clone());
+        st.applied = clone_plugin_runtime_snapshot(&st.snapshot);
 
         if !old_loaded.is_empty() || old_bank != bank {
             std::thread::sleep(KERNEL_PLUGIN_PIPELINE_UPDATE_GRACE);
@@ -570,9 +579,9 @@ impl XdpPluginState {
         if message.is_empty() {
             message = "xdp plugin pipeline failed".to_string();
         }
-        let has_snapshot = self.snapshot.plugins.as_ref().is_some_and(|plugins| !plugins.is_empty());
+        let has_snapshot = self.applied.plugins.as_ref().is_some_and(|plugins| !plugins.is_empty());
         if self.dispatcher.is_some() && !self.loaded.is_empty() && has_snapshot && kernel_xdp_plugin_can_preserve_desired(&self.desired, desired) {
-            let mut preserved = clone_plugin_runtime_snapshot(&self.snapshot);
+            let mut preserved = clone_plugin_runtime_snapshot(&self.applied);
             let plugins = snapshot_plugins_mut(&mut preserved);
             for item in desired {
                 let state = plugins.entry(item.plugin.id().to_string()).or_default();
@@ -602,7 +611,7 @@ impl XdpPluginState {
         desired: &[KernelXDPPluginDesiredPlugin],
         states: &BTreeMap<String, PluginRuntimeState>,
     ) -> Option<PluginRuntimeSnapshot> {
-        if self.loaded.is_empty() || self.desired.is_empty() || self.snapshot.plugins.as_ref().is_none_or(|plugins| plugins.is_empty()) {
+        if self.loaded.is_empty() || self.desired.is_empty() || self.applied.plugins.as_ref().is_none_or(|plugins| plugins.is_empty()) {
             return None;
         }
         let desired_ids: BTreeSet<&str> = desired.iter().map(|item| item.plugin.id()).collect();
@@ -633,7 +642,7 @@ impl XdpPluginState {
         if failures.is_empty() {
             return None;
         }
-        let mut preserved = clone_plugin_runtime_snapshot(&self.snapshot);
+        let mut preserved = clone_plugin_runtime_snapshot(&self.applied);
         let plugins = snapshot_plugins_mut(&mut preserved);
         for (plugin_id, message) in failures {
             let state = plugins.entry(plugin_id).or_default();
@@ -662,13 +671,21 @@ impl XdpPluginState {
         let mut refs = Vec::with_capacity(plans.len());
         let mut ref_seen: BTreeSet<String> = BTreeSet::new();
         let mut programs = Vec::with_capacity(plans.len());
+        let versions = plugin_versions(desired.iter().map(|item| &item.plugin));
         for plan in plans {
+            let plugin_version = versions.get(plan.plugin_id.as_str()).copied().unwrap_or_default();
             let cache_key = format!("{}\x00{}", plan.plugin_id, plan.object_path);
             let object = match cache.get(&cache_key) {
                 Some(object) => object.clone(),
                 None => {
                     let (previous, unchanged) = previous_kernel_xdp_plugin_object(&self.loaded, &plan);
-                    let loaded = load_plugin_object_with_handoff(&plan.plugin_id, &plan.object_id, previous, unchanged, &mut |previous, unchanged| {
+                    let candidate = PluginObjectCandidate {
+                        plugin_id: &plan.plugin_id,
+                        object_id: &plan.object_id,
+                        plugin_version,
+                        state_maps: &plan.object_state_maps,
+                    };
+                    let loaded = load_plugin_object_with_handoff(&candidate, previous, unchanged, &mut |previous, unchanged| {
                         load_kernel_xdp_plugin_object(&plan, pieces, previous, unchanged)
                     });
                     match loaded {
@@ -719,6 +736,8 @@ impl XdpPluginState {
             if ref_seen.insert(ref_key) {
                 refs.push(LoadedPluginObjectRef {
                     plugin_id: plan.plugin_id.clone(),
+                    plugin_version: plugin_version.to_string(),
+                    stepped_back_from: plugin_object_stepped_back_from(plugin_version, previous_kernel_xdp_plugin_object(&self.loaded, &plan).0),
                     object_id: plan.object_id.clone(),
                     object_path: plan.object_path.clone(),
                     object_sha256: plan.object_sha256.clone(),
@@ -917,6 +936,7 @@ impl XdpPluginState {
         self.fingerprint = String::new();
         self.active_bank = 0;
         self.snapshot = PluginRuntimeSnapshot::default();
+        self.applied = PluginRuntimeSnapshot::default();
         if !failures.is_empty() {
             return Err(anyhow!("{}", failures.join("; ")));
         }
@@ -1479,12 +1499,20 @@ veer_gocompat::go_json_struct! {
     }
 }
 
-/// Go `kernelXDPPluginFingerprint`.
+/// Go `kernelXDPPluginFingerprint`. Not in Go: a verified object counts by
+/// its content alone, as every plugin update moves the whole catalog.
 pub fn kernel_xdp_plugin_fingerprint(desired: &[KernelXDPPluginDesiredPlugin], states: &BTreeMap<String, PluginRuntimeState>) -> String {
+    let hooks = |item: &KernelXDPPluginDesiredPlugin| {
+        let mut hooks = item.hooks.clone();
+        for hook in hooks.iter_mut().filter(|hook| !go_trim_space(&hook.object_sha256).is_empty()) {
+            hook.object_path.clear();
+        }
+        hooks
+    };
     let payload = XdpFingerprintPayload {
         plugins: desired
             .iter()
-            .map(|item| XdpFingerprintPlugin { id: item.plugin.id().to_string(), hooks: item.hooks.clone(), warnings: item.warnings.clone() })
+            .map(|item| XdpFingerprintPlugin { id: item.plugin.id().to_string(), hooks: hooks(item), warnings: item.warnings.clone() })
             .collect(),
         states: states.iter().map(|(id, state)| XdpFingerprintState { id: id.clone(), reason: state.reason.clone(), error: state.error.clone() }).collect(),
     };
@@ -1579,14 +1607,20 @@ pub fn kernel_xdp_plugin_collection_pieces(coll: Option<&Collection>) -> Result<
     Ok(KernelXDPPluginPieces { dispatcher, continuation, prog_chain, hooks, config, interfaces, metrics })
 }
 
-/// Go `previousKernelXDPPluginObject`: the loaded object of the same
-/// plugin, object and path, unchanged when the hash is equal.
+/// Go `previousKernelXDPPluginObject`: the loaded object of the same plugin
+/// and object ID, unchanged when hash and state contracts match. Go also
+/// compared the path, which every plugin update changes: the state maps were
+/// lost with it.
 pub fn previous_kernel_xdp_plugin_object<'a>(refs: &'a [LoadedPluginObjectRef], plan: &KernelXDPPluginHookPlan) -> (Option<&'a LoadedPluginObjectRef>, bool) {
+    let hash = go_trim_space(&plan.object_sha256).to_lowercase();
     for item in refs {
-        if item.plugin_id != plan.plugin_id || item.object_id != plan.object_id || item.object_path != plan.object_path {
+        if item.plugin_id != plan.plugin_id || item.object_id != plan.object_id || item.coll.is_none() {
             continue;
         }
-        return (Some(item), item.object_sha256 == plan.object_sha256);
+        let unchanged = !hash.is_empty()
+            && go_trim_space(&item.object_sha256).to_lowercase() == hash
+            && crate::plugin_manifest::plugin_object_state_maps_equal(&item.state_maps, &plan.object_state_maps);
+        return (Some(item), unchanged);
     }
     (None, false)
 }

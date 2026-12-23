@@ -78,7 +78,11 @@ pub use pending::{
     plugin_runtime_error_state, sorted_plugin_attachment_states, unique_loaded_plugin_object_refs, KernelPluginPacketMetadataBinding,
     LoadedPluginObject, LoadedPluginObjectRef, PluginProgramHandle, PluginRuntimeSnapshot,
 };
-use pending::{apply_kernel_plugin_packet_metadata_bindings, load_plugin_object_with_handoff, populate_kernel_plugin_packet_metadata_bindings, snapshot_plugins_mut, validate_kernel_plugin_packet_metadata_object_spec};
+use pending::{
+    apply_kernel_plugin_packet_metadata_bindings, load_plugin_object_with_handoff, plugin_object_stepped_back_from, plugin_versions,
+    populate_kernel_plugin_packet_metadata_bindings, refresh_plugin_object_versions, snapshot_plugins_mut,
+    validate_kernel_plugin_packet_metadata_object_spec, PluginObjectCandidate,
+};
 
 // ---- names and layout ----
 
@@ -396,6 +400,10 @@ pub struct KernelPluginPipelineHookPlan {
 }
 
 impl KernelPluginPipelineHookPlan {
+    pub(crate) fn object_candidate<'a>(&'a self, plugin_version: &'a str) -> PluginObjectCandidate<'a> {
+        PluginObjectCandidate { plugin_id: &self.plugin_id, object_id: &self.object_id, plugin_version, state_maps: &self.object_state_maps }
+    }
+
     /// Whether the hook may write the policy record at all.
     pub fn writes_policy(&self) -> bool {
         !self.policy.is_empty()
@@ -651,6 +659,8 @@ impl TcRuntimeState {
         let chain = kernel_map_identity(pieces.prog_chain_v4);
         let fingerprint = kernel_plugin_pipeline_fingerprint(desired, &states, core);
         if fingerprint == self.plugin_pipeline_fingerprint && self.plugin_pipeline_prog_chain == chain && !self.plugin_pipeline_loaded.is_empty() {
+            refresh_plugin_object_versions(&mut self.plugin_pipeline_loaded, &plugin_versions(desired.iter().map(|item| &item.plugin)));
+            self.plugin_runtime_snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
             return clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
         }
 
@@ -706,6 +716,7 @@ impl TcRuntimeState {
         self.plugin_pipeline_prog_chain = chain;
         self.plugin_pipeline_bank_switched_at = GoTime::now();
         self.plugin_runtime_snapshot = PluginRuntimeSnapshot { plugins: Some(states), surfaces: None };
+        self.plugin_pipeline_applied = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
         drop(old_loaded);
         clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot)
     }
@@ -722,7 +733,7 @@ impl TcRuntimeState {
             return None;
         }
         let failures = loaded_plugin_catalog_failures(&self.plugin_pipeline_loaded, catalog, &desired_plugin_ids(desired), None)?;
-        let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
+        let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
         let plugins = snapshot_plugins_mut(&mut snapshot);
         for (plugin_id, message) in failures {
             let state = plugins.entry(plugin_id).or_default();
@@ -750,7 +761,7 @@ impl TcRuntimeState {
             && !self.plugin_pipeline_loaded.is_empty()
             && kernel_plugin_pipeline_can_preserve_loaded_plugins(&self.plugin_pipeline_loaded, desired)
         {
-            let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
+            let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
             let plugins = snapshot_plugins_mut(&mut snapshot);
             for item in desired {
                 let state = plugins.entry(item.plugin.id().to_string()).or_default();
@@ -829,12 +840,13 @@ impl TcRuntimeState {
         let mut programs: Vec<LoadedKernelPluginPipelineProgram> = Vec::new();
         for item in desired {
             for plan in &item.hooks {
+                let candidate = plan.object_candidate(&item.plugin.plugin_manifest__version);
                 let needs_plugin_ctx = object_needs_context.get(&plan.object_path).copied().unwrap_or(false);
                 let needs_policy = object_needs_policy.get(&plan.object_path).copied().unwrap_or(false);
                 let metadata_bindings =
                     object_metadata.get(&kernel_plugin_object_metadata_key(&plan.plugin_id, &plan.object_id, &plan.object_path)).cloned().unwrap_or_default();
                 let (previous, unchanged) = previous_kernel_plugin_pipeline_object(&self.plugin_pipeline_loaded, plan);
-                let object = load_plugin_object_with_handoff(&plan.plugin_id, &plan.object_id, previous, unchanged, &mut |previous, unchanged| {
+                let object = load_plugin_object_with_handoff(&candidate, previous, unchanged, &mut |previous, unchanged| {
                     load_plugin_object_for_pipeline(
                         &mut object_cache,
                         &plan.plugin_id,
@@ -927,6 +939,7 @@ impl TcRuntimeState {
             );
         }
 
+        let versions = plugin_versions(desired.iter().map(|item| &item.plugin));
         let mut refs = Vec::with_capacity(object_cache.len());
         for item in &programs {
             let metadata_bindings =
@@ -941,8 +954,12 @@ impl TcRuntimeState {
             );
             let Some(object) = object_cache.get(&cache_key) else { continue };
             let Some(coll) = object.coll.clone() else { continue };
+            let version = versions.get(item.plan.plugin_id.as_str()).map(|version| version.to_string()).unwrap_or_default();
+            let previous = previous_kernel_plugin_pipeline_object(&self.plugin_pipeline_loaded, &item.plan).0;
             refs.push(LoadedPluginObjectRef {
                 plugin_id: item.plan.plugin_id.clone(),
+                stepped_back_from: plugin_object_stepped_back_from(&version, previous),
+                plugin_version: version,
                 object_id: item.plan.object_id.clone(),
                 object_path: item.plan.object_path.clone(),
                 object_sha256: item.plan.object_sha256.clone(),
@@ -1012,6 +1029,7 @@ impl TcRuntimeState {
         self.plugin_pipeline_bank_switched_at = GoTime::default();
         self.plugin_pipeline_active = false;
         self.plugin_runtime_snapshot = PluginRuntimeSnapshot::default();
+        self.plugin_pipeline_applied = PluginRuntimeSnapshot::default();
     }
 
     /// Go `preservePluginPipelineForRebuildLocked`: independent handles of
@@ -1059,6 +1077,7 @@ impl TcRuntimeState {
                 prog_chain: self.plugin_pipeline_prog_chain,
                 bank_switched_at: self.plugin_pipeline_bank_switched_at.clone(),
                 snapshot: self.plugin_runtime_snapshot.clone(),
+                applied: self.plugin_pipeline_applied.clone(),
             }),
         })
     }
@@ -1075,6 +1094,7 @@ struct KernelPluginPipelineSaved {
     prog_chain: u32,
     bank_switched_at: GoTime,
     snapshot: PluginRuntimeSnapshot,
+    applied: PluginRuntimeSnapshot,
 }
 
 /// Go's returned `func(committed bool)` of
@@ -1104,6 +1124,7 @@ impl KernelPluginPipelineRebuildRestore {
         state.plugin_pipeline_prog_chain = previous.prog_chain;
         state.plugin_pipeline_bank_switched_at = previous.bank_switched_at;
         state.plugin_runtime_snapshot = previous.snapshot;
+        state.plugin_pipeline_applied = previous.applied;
     }
 
     /// Whether anything was kept (tests).

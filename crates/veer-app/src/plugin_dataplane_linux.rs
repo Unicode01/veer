@@ -130,6 +130,11 @@ pub struct LoadedPluginObject {
 #[derive(Debug, Clone, Default)]
 pub struct LoadedPluginObjectRef {
     pub plugin_id: String,
+    /// The plugin's version when the object was loaded. Not in Go.
+    pub plugin_version: String,
+    /// The newest version this one was put in place of by a step back, which
+    /// may have to come back when the step fails. Not in Go.
+    pub stepped_back_from: String,
     pub object_id: String,
     pub object_path: String,
     pub object_sha256: String,

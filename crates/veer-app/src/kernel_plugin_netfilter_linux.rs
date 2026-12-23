@@ -18,7 +18,10 @@ use veer_gocompat::json::GoSlice;
 use veer_gocompat::log;
 
 use crate::gosync::Mutex;
-use crate::kernel_plugin_pipeline_linux::pending::{cleanup_loaded_plugin_object_cache, load_plugin_object_with_handoff};
+use crate::kernel_plugin_pipeline_linux::pending::{
+    cleanup_loaded_plugin_object_cache, load_plugin_object_with_handoff, plugin_object_stepped_back_from, plugin_versions, refresh_plugin_object_versions,
+    PluginObjectCandidate,
+};
 use crate::kernel_plugin_pipeline_linux::{
     clone_plugin_runtime_snapshot, join_plugin_runtime_text, kernel_plugin_pipeline_manifest_only_snapshot, log_kernel_verifier_details,
     plugin_dataplane_stability_allowed, plugin_has_hook_engine, plugin_pipeline_map_replacements, plugin_program_for_attach, plugin_runtime_error_state,
@@ -125,6 +128,9 @@ pub struct NetfilterPluginState {
     pub desired: Vec<KernelNetfilterPluginDesiredPlugin>,
     pub fingerprint: String,
     pub snapshot: PluginRuntimeSnapshot,
+    /// The states of the running links, without the error of an update that
+    /// failed since (not in Go).
+    pub applied: PluginRuntimeSnapshot,
 }
 
 /// Go `kernelNetfilterPluginPipelineRuntime`.
@@ -159,6 +165,8 @@ impl KernelNetfilterPluginPipelineRuntime {
         let (desired, groups, mut states) = build_kernel_netfilter_plugin_desired(catalog, self.cfg.as_deref());
         let fingerprint = kernel_netfilter_plugin_fingerprint(&desired, &groups, &states);
         if fingerprint == st.fingerprint && st.attachments_healthy_locked(&desired) {
+            refresh_plugin_object_versions(&mut st.loaded, &plugin_versions(desired.iter().map(|item| &item.plugin)));
+            st.snapshot = clone_plugin_runtime_snapshot(&st.applied);
             return clone_plugin_runtime_snapshot(&st.snapshot);
         }
         if groups.is_empty() {
@@ -229,6 +237,7 @@ impl KernelNetfilterPluginPipelineRuntime {
                             let staging_failure =
                                 anyhow!("{err:#}; restore previous links: {restore_err:#}; new links retained at staging priorities");
                             st.snapshot = kernel_netfilter_staging_failure_snapshot(catalog, &desired, states, &staged, &staging_failure);
+                            st.applied = clone_plugin_runtime_snapshot(&st.snapshot);
                             st.attachments = staged;
                             st.loaded = loaded_objects;
                             st.desired = desired;
@@ -271,6 +280,7 @@ impl KernelNetfilterPluginPipelineRuntime {
         st.desired = desired;
         st.fingerprint = fingerprint;
         st.snapshot = complete_kernel_plugin_snapshot(catalog, states);
+        st.applied = clone_plugin_runtime_snapshot(&st.snapshot);
 
         if !old_attachments.is_empty() && !kernel_netfilter_plugin_attachments_closed(&old_attachments) {
             if let Err(err) = close_kernel_netfilter_plugin_attachments(&mut old_attachments) {
@@ -323,8 +333,8 @@ impl NetfilterPluginState {
         if message.is_empty() {
             message = "netfilter plugin pipeline failed".to_string();
         }
-        if !self.attachments.is_empty() && self.snapshot.plugins.as_ref().is_some_and(|plugins| !plugins.is_empty()) {
-            let mut preserved = clone_plugin_runtime_snapshot(&self.snapshot);
+        if !self.attachments.is_empty() && self.applied.plugins.as_ref().is_some_and(|plugins| !plugins.is_empty()) {
+            let mut preserved = clone_plugin_runtime_snapshot(&self.applied);
             let plugins = preserved.plugins.get_or_insert_with(BTreeMap::new);
             for item in desired {
                 let state = plugins.entry(item.plugin.id().to_string()).or_default();
@@ -357,13 +367,21 @@ impl NetfilterPluginState {
         let mut refs = Vec::new();
         let mut ref_seen = std::collections::BTreeSet::new();
         let mut programs = Vec::with_capacity(plans.len());
+        let versions = plugin_versions(desired.iter().map(|item| &item.plugin));
         for plan in plans {
+            let plugin_version = versions.get(plan.plugin_id.as_str()).copied().unwrap_or_default();
             let cache_key = format!("{}\x00{}\x00{}", plan.plugin_id, plan.object_id, plan.object_path);
             let object = match cache.get(&cache_key) {
                 Some(object) => object.clone(),
                 None => {
                     let (previous, unchanged) = previous_kernel_netfilter_plugin_object(&self.loaded, &plan);
-                    let loaded = load_plugin_object_with_handoff(&plan.plugin_id, &plan.object_id, previous, unchanged, &mut |previous, unchanged| {
+                    let candidate = PluginObjectCandidate {
+                        plugin_id: &plan.plugin_id,
+                        object_id: &plan.object_id,
+                        plugin_version,
+                        state_maps: &plan.object_state_maps,
+                    };
+                    let loaded = load_plugin_object_with_handoff(&candidate, previous, unchanged, &mut |previous, unchanged| {
                         load_kernel_netfilter_plugin_object(&plan, previous, unchanged)
                     });
                     match loaded {
@@ -389,6 +407,8 @@ impl NetfilterPluginState {
             if ref_seen.insert(cache_key) {
                 refs.push(LoadedPluginObjectRef {
                     plugin_id: plan.plugin_id.clone(),
+                    plugin_version: plugin_version.to_string(),
+                    stepped_back_from: plugin_object_stepped_back_from(plugin_version, previous_kernel_netfilter_plugin_object(&self.loaded, &plan).0),
                     object_id: plan.object_id.clone(),
                     object_path: plan.object_path.clone(),
                     object_sha256: plan.object_sha256.clone(),
@@ -431,6 +451,7 @@ impl NetfilterPluginState {
         self.desired = Vec::new();
         self.fingerprint = String::new();
         self.snapshot = PluginRuntimeSnapshot::default();
+        self.applied = PluginRuntimeSnapshot::default();
         result
     }
 }

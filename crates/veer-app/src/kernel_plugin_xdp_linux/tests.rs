@@ -247,6 +247,55 @@ fn kernel_xdp_plugin_fingerprint_follows_the_plans() {
     assert_ne!(first, kernel_xdp_plugin_fingerprint(&moved, &BTreeMap::new()));
     let states = BTreeMap::from([("x".to_string(), PluginRuntimeState { error: "boom".into(), ..Default::default() })]);
     assert_ne!(first, kernel_xdp_plugin_fingerprint(&base, &states));
+
+    // A verified object counts by its content, an unverified one by its path.
+    let at = |path: &str, sha256: &str| {
+        let mut desired = base.clone();
+        desired[0].hooks[0].object_path = path.into();
+        desired[0].hooks[0].object_sha256 = sha256.into();
+        kernel_xdp_plugin_fingerprint(&desired, &BTreeMap::new())
+    };
+    assert_eq!(at("/old/chain.o", "aa"), at("/new/chain.o", "aa"));
+    assert_ne!(at("/old/chain.o", "aa"), at("/old/chain.o", "bb"));
+    assert_ne!(at("/old/chain.o", ""), at("/new/chain.o", ""));
+}
+
+// Not in Go, which also compared the path: every plugin update moves the
+// catalog to another directory, and the state maps went with the old one.
+#[test]
+fn the_previous_xdp_object_is_found_by_id_hash_and_state_contract() {
+    let state_maps = vec![PluginObjectStateMap { name: "fw_ct".into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 1, ..Default::default() }];
+    let refs = vec![LoadedPluginObjectRef {
+        plugin_id: "firewall".into(),
+        object_id: "firewall".into(),
+        object_path: "/old/firewall.o".into(),
+        object_sha256: "a".repeat(64),
+        state_maps: state_maps.clone(),
+        coll: Some(Arc::new(Collection::default())),
+        ..Default::default()
+    }];
+    let mut plan = KernelXDPPluginHookPlan {
+        plugin_id: "firewall".into(),
+        object_id: "firewall".into(),
+        object_path: "/new/firewall.o".into(),
+        object_sha256: "A".repeat(64),
+        object_state_maps: state_maps.clone(),
+        ..Default::default()
+    };
+    let found = |plan: &KernelXDPPluginHookPlan| {
+        let (previous, unchanged) = previous_kernel_xdp_plugin_object(&refs, plan);
+        (previous.is_some(), unchanged)
+    };
+    assert_eq!(found(&plan), (true, true));
+    plan.object_state_maps[0].schema_version = 2;
+    assert_eq!(found(&plan), (true, false), "another contract");
+    plan.object_state_maps = state_maps;
+    plan.object_sha256 = "b".repeat(64);
+    assert_eq!(found(&plan), (true, false), "another object");
+    plan.object_sha256 = String::new();
+    assert_eq!(found(&plan), (true, false), "an unverified object");
+    plan.object_id = "other".into();
+    assert_eq!(found(&plan), (false, false));
 }
 
 #[test]
