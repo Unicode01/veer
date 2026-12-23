@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-ddns"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "veer-plugin",

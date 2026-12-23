@@ -1007,12 +1007,14 @@ test('DDNS page keeps many long profiles readable and guards unsaved edits when 
   const ttl = frame.getByLabel(text('TTL（秒）', 'TTL (seconds)'), { exact: true });
   await expect(ttl).toHaveValue('1');
   await provider.selectOption('aliyun');
+  await expect(ttl).toHaveValue('600');
+  await provider.selectOption('huaweicloud');
   await expect(ttl).toHaveValue('300');
   await provider.selectOption('cloudflare');
   await expect(ttl).toHaveValue('1');
-  await ttl.fill('600');
+  await ttl.fill('900');
   await provider.selectOption('dnspod');
-  await expect(ttl).toHaveValue('600');
+  await expect(ttl).toHaveValue('900');
   await frame.locator('.ddns-editor').first().getByRole('button', { name: text('取消', 'Cancel'), exact: true }).click();
   await expect(frame.locator('.ddns-editor').first()).toBeHidden();
 
@@ -1135,6 +1137,210 @@ test('DDNS page sets up a Huawei Cloud profile and its access key', async ({ pag
   expect(writes[1].name).toBe('set_credentials');
   expect(writes[1].body.payload || writes[1].body).toEqual({ key: 'hw', provider: 'huaweicloud', huawei_access_key: 'HWAK', huawei_secret_key: 'hw-secret' });
   await expect(creds).toBeHidden();
+});
+
+// The DDNS page over profiles that are kept as they are written. `rig.status`
+// answers the status query, `rig.hold` is waited for before a write is done.
+async function openDdns(page, testInfo, records, status) {
+  const locale = localeOf(testInfo), text = (a, b) => locale === 'zh-CN' ? a : b;
+  const rig = { status, wans: [{ key: 'default' }], hold: null, writes: [], text };
+  const opened = await openPlugin(page, testInfo, 'ddns', async ({ method, kind, name, key, body, payload }) => {
+    if (kind === 'resources' && method === 'GET') return { records };
+    if (kind === 'actions' && name === 'status') return rig.status();
+    if (kind === 'actions' && name === 'interfaces') return { result: { wans: rig.wans, interfaces: [{ name: 'eth0' }, { name: 'eth1' }] } };
+    rig.writes.push({ name, key, data: body && body.data, payload });
+    if (rig.hold) await rig.hold;
+    if (rig.failing) return { status: 500, json: { error: 'the disk is full' } };
+    if (kind === 'resources') records = records.filter((record) => record.key !== key).concat([{ key, enabled: body.enabled, data: body.data }]);
+    return {};
+  }, locale);
+  const { frame, header } = opened;
+  rig.field = (zhName, enName) => frame.getByLabel(text(zhName, enName), { exact: true });
+  rig.button = (scope, zhName, enName) => scope.getByRole('button', { name: text(zhName, enName), exact: true });
+  rig.row = (name) => frame.locator('tbody').first().locator('tr').filter({ hasText: name });
+  rig.edit = (name) => rig.button(rig.row(name), '编辑', 'Edit').click();
+  rig.add = () => rig.button(header, '添加任务', 'Add Profile').click();
+  rig.save = () => rig.button(frame, '保存配置', 'Save Profile').click();
+  rig.editor = frame.locator('.ddns-editor').first();
+  return Object.assign(rig, opened);
+}
+const ddnsProfile = (key, more) => ({ key, enabled: true, data: { enabled: true, name: key, provider: 'cloudflare', domain: key + '.example.com', record: '', source_mode: 'wan', wan_id: 'default', interface: '', ip_version: 'ipv4', ttl: 1, interval_seconds: 300, ...more } });
+const ddnsStatus = (keys, more) => () => ({ result: { summary: { total: keys.length, synced: keys.length, waiting: 0, error: 0 }, history: [], ...more,
+  profiles: keys.map((key) => ({ key, fqdn: key + '.example.com', state: 'synced', credential_configured: true, current_ipv4: '203.0.113.7', resolved_interface: 'pppoe-wan' })) } });
+
+test('DDNS page lists the profiles while their status cannot be read', async ({ page }, testInfo) => {
+  const rig = await openDdns(page, testInfo, [ddnsProfile('home'), ddnsProfile('office')], () => ({ status: 500, json: { error: 'runtime query result exceeds 65536 bytes' } }));
+  const { frame, text } = rig;
+  const unread = frame.locator('.ddns-note.is-error');
+  await expect(rig.row('home')).toBeVisible();
+  await expect(rig.row('office')).toBeVisible();
+  await expect(unread).toContainText(text('读不到任务状态', 'could not be read'));
+  await expect(unread).toContainText('exceeds 65536 bytes');
+  // It is a lasting state: no toast at every poll, and nothing is claimed that is not known.
+  await expect(page.locator('.toast')).toHaveCount(0);
+  await expect(rig.row('home')).not.toContainText(text('未配置', 'Missing'));
+  await expect(rig.row('home').locator('.veer-status')).toHaveCount(0);
+  await expect(frame.locator('main')).not.toContainText(text('还没有更新历史', 'No update history'));
+  await expectCleanLayout(page, frame, 'ddns without a status');
+  await page.screenshot({ path: testInfo.outputPath('ddns-unread.png') });
+  await rig.button(rig.row('home'), '凭据', 'Credentials').click();
+  await expect(rig.button(frame, '清除凭据', 'Clear Credentials')).toBeEnabled();
+  await rig.edit('home');
+  await rig.field('主域名 / 完整域名', 'Domain / FQDN').fill('changed.example.com');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[0]).toMatchObject({ key: 'home', data: { domain: 'changed.example.com' } });
+
+  // The entry of a profile the plugin cannot read says nothing about credentials.
+  rig.status = () => {
+    const answer = ddnsStatus(['home', 'office'])();
+    answer.result.profiles[1] = { key: 'office', name: 'office', state: 'error', last_error: 'ttl must be an integer' };
+    return answer;
+  };
+  await rig.button(rig.header, '刷新状态', 'Refresh').click();
+  await expect(unread).toHaveCount(0);
+  await expect(rig.row('home')).toContainText('203.0.113.7');
+  await expect(rig.row('home')).toContainText(text('已配置', 'Configured'));
+  await expect(rig.row('office')).toContainText('ttl must be an integer');
+  await expect(rig.row('office')).not.toContainText(text('未配置', 'Missing'));
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+test('DDNS page names an interface only for the source that reads one', async ({ page }, testInfo) => {
+  const rig = await openDdns(page, testInfo, [ddnsProfile('home')], ddnsStatus(['home']));
+  const source = rig.field('地址来源', 'Address Source'), iface = rig.field('网卡接口', 'Interface');
+  await rig.add();
+  await expect(source).toHaveValue('wan');
+  await expect(iface).toHaveValue('');
+  // Offered with the source that needs one, and taken back with it.
+  await source.selectOption('interface');
+  await expect(iface).toHaveValue('eth0');
+  await source.selectOption('http');
+  await expect(iface).toHaveValue('');
+  await rig.field('名称', 'Name').fill('Office');
+  await rig.field('主域名 / 完整域名', 'Domain / FQDN').fill('office.example.com');
+  await source.selectOption('wan');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[0]).toMatchObject({ key: 'office', data: { source_mode: 'wan', wan_id: 'default', interface: '' } });
+  // One that was typed is the way out for every source.
+  await rig.edit('Office');
+  await iface.fill('eth1');
+  await source.selectOption('interface');
+  await expect(iface).toHaveValue('eth1');
+  await source.selectOption('http');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[1].data).toMatchObject({ source_mode: 'http', interface: 'eth1' });
+  // Without a WAN the source is an interface at once.
+  rig.wans = [];
+  await rig.button(rig.header, '刷新状态', 'Refresh').click();
+  await expect(async () => {
+    await rig.add();
+    await expect(source).toHaveValue('interface', { timeout: 300 });
+  }).toPass();
+  await expect(iface).toHaveValue('eth0');
+});
+
+test('DDNS page keeps the headers of a webhook and an API address for each provider', async ({ page }, testInfo) => {
+  const headers = { 'X-Zone': 'home', Accept: 'application/json' };
+  const rig = await openDdns(page, testInfo, [
+    ddnsProfile('hook', { provider: 'webhook', ttl: 300, webhook_url: 'https://hook.example/update', webhook_method: 'POST', webhook_headers: headers }),
+    ddnsProfile('cloud', { api_base: 'https://proxy.example/cf' })
+  ], ddnsStatus(['hook', 'cloud']));
+  const provider = rig.field('服务商', 'Provider'), api = rig.field('API 地址', 'API Base URL'), domain = rig.field('主域名 / 完整域名', 'Domain / FQDN');
+  await rig.edit('hook');
+  await domain.fill('hook2.example.com');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[0].data).toMatchObject({ domain: 'hook2.example.com', webhook_headers: headers });
+  // They are the webhook's alone.
+  await rig.edit('hook');
+  await provider.selectOption('aliyun');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[1].data.provider).toBe('aliyun');
+  expect(rig.writes[1].data).not.toHaveProperty('webhook_headers');
+
+  await rig.edit('cloud');
+  await expect(api).toHaveValue('https://proxy.example/cf');
+  await provider.selectOption('dnspod');
+  await expect(api).toHaveValue('');
+  await provider.selectOption('cloudflare');
+  await expect(api).toHaveValue('https://proxy.example/cf');
+  await provider.selectOption('huaweicloud');
+  await rig.save();
+  await expect(rig.editor).toBeHidden();
+  expect(rig.writes[2].data.api_base || '').toBe('');
+});
+
+test('DDNS page takes no typing into an editor being saved and opens no other one', async ({ page }, testInfo) => {
+  const rig = await openDdns(page, testInfo, [ddnsProfile('home'), ddnsProfile('office')], ddnsStatus(['home', 'office']));
+  const name = rig.field('名称', 'Name'), domain = rig.field('主域名 / 完整域名', 'Domain / FQDN');
+  for (const failing of [true, false]) {
+    let release;
+    rig.failing = failing;
+    rig.hold = new Promise((resolve) => { release = resolve; });
+    await rig.edit('home');
+    await domain.fill('changed.example.com');
+    await rig.save();
+    await expect(rig.button(rig.row('office'), '编辑', 'Edit')).toBeDisabled();
+    await expect(rig.button(rig.row('office'), '凭据', 'Credentials')).toBeDisabled();
+    await expect(domain.click({ timeout: 500 }).then(() => 'clicked', () => 'refused')).resolves.toBe('refused');
+    await page.keyboard.type('lost');
+    await expect(domain).toHaveValue('changed.example.com');
+    release();
+    if (failing) {
+      // What was not saved stays, and can be changed.
+      await expect(page.locator('.toast').last()).toContainText('the disk is full');
+      await domain.fill('again.example.com');
+      await expect(rig.editor.locator('.ddns-editor-head .veer-status')).toBeVisible();
+      await rig.button(rig.editor, '取消', 'Cancel').click();
+    }
+    await expect(rig.editor).toBeHidden();
+  }
+  expect(rig.writes.map((write) => write.data.domain)).toEqual(['changed.example.com', 'changed.example.com']);
+  await rig.edit('office');
+  await expect(name).toHaveValue('office');
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+test('DDNS history tells what started an update in the language of the panel', async ({ page }, testInfo) => {
+  const at = 1765500000000;
+  const names = { address_event: ['地址变化', 'Address Change'], schedule: ['定期检查', 'Schedule'], manual: ['手动', 'Manual'], reconcile: ['启动检查', 'Startup'], wan_event: ['wan_event', 'wan_event'] };
+  const history = Object.keys(names).map((trigger, i) => ({ at: at - i * 1000, profile: 'home', name: 'home', fqdn: 'home.example.com', trigger, family: i === 1 ? 'ipv6' : 'ipv4', ip: i === 1 ? '2001:db8:1:2:3:4:5:6' : '203.0.113.7', result: i ? 'updated' : 'error',
+    message: i ? 'record created' : longError }));
+  const rig = await openDdns(page, testInfo, [ddnsProfile('home'), ddnsProfile('office')], ddnsStatus(['home', 'office'], { history }));
+  const { frame } = rig;
+  const lines = frame.locator('tbody').nth(1).locator('tr');
+  await expect(lines).toHaveCount(history.length);
+  const phone = testInfo.project.name !== 'desktop-chromium';
+  // The width of a common phone, not only the narrowest one.
+  if (phone) await page.setViewportSize({ width: 390, height: 844 });
+  const first = localeOf(testInfo);
+  for (const locale of [first, first === 'zh-CN' ? 'en-US' : 'zh-CN']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    const time = await page.evaluate(([at, locale]) => new Date(at).toLocaleString(locale), [at, locale]);
+    await expect(lines.first()).toContainText(time);
+    for (const [i, name] of Object.values(names).entries()) await expect(lines.nth(i)).toContainText(name[locale === 'zh-CN' ? 0 : 1]);
+    await expectCleanLayout(page, frame, 'ddns history ' + locale);
+    for (const box of await frame.locator('div:has(> .veer-table)').all()) {
+      expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
+    }
+    // The long message of one line does not break the names and addresses of the others.
+    const broken = await frame.locator('tbody').evaluateAll((bodies) => bodies.flatMap((body) => Array.from(body.querySelectorAll('.veer-mono'))).filter((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return new Set(Array.from(range.getClientRects()).map((rect) => Math.round(rect.top))).size > 1;
+    }).map((el) => el.textContent));
+    expect(broken).toEqual([]);
+    // Above its buttons, not at the other end of the column.
+    if (!phone) {
+      const head = frame.locator('thead').first().locator('th').last();
+      await expect(head).toHaveCSS('text-align', 'right');
+    }
+    await page.screenshot({ path: testInfo.outputPath('ddns-history-' + locale + '.png'), fullPage: true });
+  }
 });
 
 test('Multi-WAN page keeps long members, rules and events readable and guards edits, modes and evictions', async ({ page }, testInfo) => {

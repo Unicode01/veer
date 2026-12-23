@@ -111,7 +111,7 @@ impl TestEnv {
         self.secrets.lock().unwrap().insert(key.to_string(), value);
     }
 
-    fn set_wan(&self, key: &str, data: Value) {
+    pub(crate) fn set_wan(&self, key: &str, data: Value) {
         self.wans.lock().unwrap().insert(key.to_string(), json!({"key": key, "enabled": true, "data": data}));
     }
 
@@ -221,6 +221,35 @@ fn profile_validation_and_domain_splitting() {
     let p2 = Profile::from_record(&explicit).unwrap();
     assert_eq!(p2.split_domain(), ("example.com".to_string(), "@".to_string(), "example.com".to_string()));
 
+    // Without a record name the domain is the full name, or a zone of its own.
+    let split = |domain: &str| {
+        let (zone, rr, fqdn) = Profile::from_record(&json!({"key": "k", "data": {"provider": "aliyun", "domain": domain}})).unwrap().split_domain();
+        assert_eq!(fqdn, domain);
+        format!("{rr} {zone}")
+    };
+    assert_eq!(split("example.com"), "@ example.com");
+    assert_eq!(split("example.com.cn"), "@ example.com.cn");
+    assert_eq!(split("example.co.uk"), "@ example.co.uk");
+    assert_eq!(split("nas.example.com.cn"), "nas example.com.cn");
+    assert_eq!(split("nas.home.example.com"), "nas home.example.com");
+    assert_eq!(split("nas.ab.de"), "nas ab.de");
+    assert_eq!(split("com.cn"), "@ com.cn");
+
+    // The free plans of Aliyun and DNSPod refuse a shorter one.
+    let ttl = |provider: &str| Profile::from_record(&json!({"key": "k", "data": {"provider": provider, "domain": "a.com", "webhook_url": "https://x.test"}})).unwrap().ttl;
+    assert_eq!(["cloudflare", "aliyun", "dnspod", "huaweicloud", "webhook"].map(ttl), [1, 600, 600, 300, 300]);
+
+    // The host's schema counts characters.
+    let named = |field: &str, count: usize| {
+        let mut data = json!({"provider": "webhook", "webhook_url": "https://x.test"});
+        data[field] = json!("家".repeat(count));
+        Profile::from_record(&json!({"key": "k", "data": data})).is_ok()
+    };
+    for (field, most) in [("name", 64), ("line", 64), ("webhook_expect", 256), ("webhook_body", 4096)] {
+        assert!(named(field, most), "{field}");
+        assert!(!named(field, most + 1), "{field}");
+    }
+
     // Boundary rejections
     assert!(Profile::from_record(&json!({"key": "bad", "data": {"provider": "unknown", "domain": "a.com"}})).is_err());
     assert!(Profile::from_record(&json!({"key": "bad", "data": {"provider": "aliyun", "domain": "a.com", "ttl": 1}})).is_err());
@@ -236,6 +265,9 @@ fn ip_filtering_and_text_extraction() {
     assert!(is_global_v4(Ipv4Addr::new(1, 1, 1, 1)));
     assert!(!is_global_v4(Ipv4Addr::new(192, 168, 1, 1)));
     assert!(!is_global_v4(Ipv4Addr::new(100, 64, 0, 1)));
+    assert!(!is_global_v4(Ipv4Addr::new(192, 0, 0, 2)));
+    assert!(is_global_v4(Ipv4Addr::new(192, 0, 1, 2)));
+    assert!(is_usable_v4(Ipv4Addr::new(192, 0, 0, 2), true));
     assert!(!is_global_v4(Ipv4Addr::new(127, 0, 0, 1)));
     assert!(is_usable_v4(Ipv4Addr::new(192, 168, 1, 10), true));
     assert!(!is_usable_v4(Ipv4Addr::new(169, 254, 1, 1), true));
@@ -266,6 +298,15 @@ fn credential_redaction_strips_all_secret_fields() {
     assert!(!redacted.contains("aliyun-secret-999"));
     assert!(!redacted.contains("secret123"));
     assert!(redacted.contains("[redacted]"));
+
+    // A URL has a token in another form, and may have one as a part.
+    let creds = Credentials {
+        secret_token: "a+b/c=dd".to_string(),
+        webhook_url: "https://hooks.example.com/a+b/c=dd/SECRET99".to_string(),
+        ..Credentials::default()
+    };
+    assert_eq!(creds.redact("at ?token=a%2Bb%2Fc%3Ddd: refused"), "at ?token=[redacted]: refused");
+    assert_eq!(creds.redact("at https://hooks.example.com/a+b/c=dd/SECRET99"), "at [redacted]");
 }
 
 // ---- Provider end-to-end flows
@@ -298,7 +339,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
         if method == "GET" && url.contains("type=AAAA&") {
             return Ok(json!({"status_code": 200, "body_text": r#"{"success":true,"result":[]}"#}));
         }
-        if method == "PUT" && url.contains("/dns_records/rec-v4") {
+        if method == "PATCH" && url.contains("/dns_records/rec-v4") {
             return Ok(json!({"status_code": 200, "body_text": r#"{"success":true,"result":{"id":"rec-v4"}}"#}));
         }
         if method == "POST" && url.ends_with("/zones/zone-1/dns_records") {
@@ -340,7 +381,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
     // Secret must never leak into status or profiles
     assert!(!st.to_string().contains("cf-token-123456"));
 
-    // Dry-run test_profile must not issue PUT/POST
+    // Dry-run test_profile must not issue PATCH/POST
     env.http_requests.lock().unwrap().clear();
     let test_res = h.query("test_profile", json!({"key": "cf_home"}));
     assert_eq!(test_res["ok"], true);
@@ -366,7 +407,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
     let st2 = env.fake.data("status", "cf_home");
     assert_eq!(st2["last_ipv4"], "5.6.7.8");
     assert_eq!(st2["last_ipv6"], "2606:4700::10");
-    assert!(env.http_requests.lock().unwrap().iter().any(|r| r["method"] == "PUT" && r["body_text"].as_str().unwrap_or("").contains("5.6.7.8")));
+    assert!(env.http_requests.lock().unwrap().iter().any(|r| r["method"] == "PATCH" && r["body_text"].as_str().unwrap_or("").contains("5.6.7.8")));
 }
 
 #[test]
@@ -504,6 +545,32 @@ fn a_profile_pointed_at_another_record_updates_it() {
     assert!(sent().is_empty(), "nothing changed since");
 }
 
+/// An answer that was taken for a success may be none, and the other way round.
+#[test]
+fn a_changed_expected_response_asks_the_server_again() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "KO"})));
+    let mut h = env.harness();
+    let mut state_with = |expect: &str| {
+        let mut data = webhook("eth0", "ipv4", 0);
+        if !expect.is_empty() {
+            data["webhook_expect"] = json!(expect);
+        }
+        env.fake.put_record("profiles", "duck", data, true);
+        h.reconcile().unwrap();
+        let sent = std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+        (sent, env.fake.data("status", "duck")["state"].as_str().unwrap().to_string())
+    };
+    for (expect, sent, state) in [("", 1, "synced"), ("OK", 1, "error"), ("OK", 0, "error"), ("KO", 1, "synced"), ("KO", 0, "synced")] {
+        assert_eq!(state_with(expect), (sent, state.to_string()), "{expect}");
+    }
+
+    // The digest that versions without the expected response stored.
+    let plain = Profile::from_record(&json!({"key": "k", "data": webhook("eth0", "ipv4", 0)})).unwrap();
+    assert_eq!(plain.target(&Credentials::default()), "34407d34dd662004");
+}
+
 #[test]
 fn a_profile_changed_while_its_job_runs_is_updated_after_it() {
     let env = TestEnv::new(true);
@@ -541,7 +608,7 @@ fn a_profile_changed_while_its_job_runs_is_updated_after_it() {
     assert_eq!(urls, ["https://old.example.test/update?ip=9.9.9.9", "https://new.example.test/update?ip=9.9.9.9"]);
 }
 
-fn webhook(interface: &str, ip_version: &str, interval_seconds: u64) -> Value {
+pub(crate) fn webhook(interface: &str, ip_version: &str, interval_seconds: u64) -> Value {
     json!({
         "provider": "webhook",
         "source_mode": "interface",
@@ -610,16 +677,19 @@ fn a_failed_address_waits_for_its_retry() {
     env.set_link("eth0", &["9.9.9.8/24"], true);
     h.reconcile().unwrap();
     assert_eq!(sent(), 1, "a new address does not wait");
-    CLOCK_SHIFT_MS.with(|c| c.set(40_000));
+    env.fake.advance_ms(40_000);
     h.reconcile().unwrap();
     assert_eq!(sent(), 1, "the retry is due");
+    h = env.harness();
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 0, "a new instance waits for it too");
 
     // A router without a battery starts in the past until it has the time.
     CLOCK_SHIFT_MS.with(|c| c.set(10 * 86_400_000));
     h.action("trigger_update", json!({"key": "refused", "force": true})).unwrap();
     assert_eq!(sent(), 1);
     CLOCK_SHIFT_MS.with(|c| c.set(0));
-    h.reconcile().unwrap();
+    env.harness().reconcile().unwrap();
     assert_eq!(sent(), 1, "a retry in ten days is one of another clock");
 }
 
@@ -658,16 +728,44 @@ fn a_running_job_is_not_checked_on_again_and_again() {
     h.fire_timer(WORK_DONE_TIMER).unwrap();
     assert!((290_000..=300_000).contains(&delay()), "{}", delay());
 
-    CLOCK_SHIFT_MS.with(|c| c.set(300_000));
-    h.fire_timer(PERIODIC_TIMER).unwrap();
-    assert_eq!(jobs().len(), 1);
-    assert_eq!(delay(), 30_000, "its last check is still the old one");
+    env.fake.advance_ms(300_000);
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    for started in [1, 0] {
+        h.fire_timer(PERIODIC_TIMER).unwrap();
+        assert_eq!(jobs().len(), started);
+        assert!((290_000..=300_000).contains(&delay()), "{}", delay());
+    }
 
     // The instance that started a job may be gone when the watchdog fires.
     let mut fresh = env.harness();
     fresh.fire_timer(WATCHDOG_TIMER).unwrap();
     assert_eq!(jobs().len(), 1);
-    CLOCK_SHIFT_MS.with(|c| c.set(0));
+}
+
+/// It can wait in the host's queue while the next job starts.
+#[test]
+fn the_watchdog_of_a_job_that_ended_does_not_stop_the_next_one() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    for key in ["a", "b"] {
+        env.fake.put_record("profiles", key, webhook("eth0", "ipv4", 0), true);
+    }
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let late = env.fake.timer(WATCHDOG_TIMER).unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": jobs()[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(jobs()[0].2["key"], "b");
+    h.run(MsgKind::Timer, "onTimer", json!({"timer": late})).unwrap();
+    assert_eq!(env.fake.data("status", "b")["state"], "running");
+    h.action("trigger_update", json!({"key": "b"})).unwrap();
+    assert!(env.http_requests.lock().unwrap().len() == 1, "one update at a time");
+
+    h.fire_timer(WATCHDOG_TIMER).unwrap();
+    let status = env.fake.data("status", "b");
+    assert!(status["last_error"].as_str().unwrap().contains("timed out"), "{status}");
 }
 
 #[test]
@@ -723,6 +821,8 @@ fn requests_without_an_answer_leave_time_to_report_it() {
     data["source_mode"] = json!("http");
     env.fake.put_record("profiles", "dead", data.clone(), true);
     for key in ["dead2", "dead3"] {
+        data["ip_check_url_v4"] = json!(format!("https://{key}.example.test/4"));
+        data["ip_check_url_v6"] = json!(format!("https://{key}.example.test/6"));
         env.fake.put_record("profiles", key, data.clone(), true);
     }
     h.reconcile().unwrap();
@@ -730,6 +830,15 @@ fn requests_without_an_answer_leave_time_to_report_it() {
     let status = env.fake.data("status", "dead3");
     assert_eq!(status["state"], "waiting_ip");
     assert!(status["last_error"].as_str().unwrap().contains("no time left for this request"), "{status}");
+
+    // The next pass follows at once and is for those that had no time.
+    let delay = env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((900..=1_000).contains(&delay), "{delay}");
+    env.fake.advance_ms(1_000);
+    h.fire_timer(PERIODIC_TIMER).unwrap();
+    assert_eq!(asked(), [50, 50, 50, 10]);
+    let error = h.query("status", json!({}))["profiles"][2]["last_error"].to_string();
+    assert!(error.contains("IPv4 check failed: i/o timeout"), "{error}");
 }
 
 /// Versions before 0.1.5 did not note what an address was sent to.

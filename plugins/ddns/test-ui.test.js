@@ -64,6 +64,9 @@ test('DDNS page derives stable keys and validates profile and credential forms',
   assert.equal(profileKey('Home CF'), 'home-cf');
   assert.match(profileKey('家里宽带'), /^ddns-[0-9a-f]{8}$/);
   assert.equal(profileKey('home', (k) => k === 'home'), 'home-2');
+  // The plugin refuses a key that ends in '-', wherever a long name is cut.
+  assert.equal(profileKey('Branch office router second floor, main uplink A - telecom'), 'branch-office-router-second-floor-main-uplink-a');
+  assert.equal(profileKey('a'.repeat(47) + ' b'), 'a'.repeat(47));
 
   const cf = buildProfilePayload({
     name: 'Home',
@@ -113,6 +116,29 @@ test('DDNS page builds Huawei Cloud profiles and credentials', () => {
 
   assert.deepEqual(buildCredentialPayload('k1', 'huaweicloud', { huawei_access_key: ' AK ', huawei_secret_key: 'SK', access_key_id: 'other' }, T), { key: 'k1', provider: 'huaweicloud', huawei_access_key: 'AK', huawei_secret_key: 'SK' });
   assert.throws(() => buildCredentialPayload('k1', 'huaweicloud', { huawei_access_key: 'AK' }, T), /error\.credsRequired/);
+});
+
+test('DDNS page starts from a TTL the free plans of a provider accept', () => {
+  const { defaultTtl, buildProfilePayload, PROVIDERS } = pageFunctions('// ---- pure helpers', '// ---- UI state & elements', ['defaultTtl', 'buildProfilePayload', 'PROVIDERS']);
+  const ttls = Object.fromEntries(PROVIDERS.map((provider) => [provider, buildProfilePayload({ name: 'x', provider, domain: 'example.com', ttl: '', webhook_url: 'https://hook.example/' }, T).ttl]));
+  assert.deepEqual(ttls, { cloudflare: 1, aliyun: 600, dnspod: 600, huaweicloud: 300, webhook: 300 });
+  PROVIDERS.forEach((provider) => assert.equal(Number(defaultTtl(provider)), ttls[provider]));
+  // Paid plans take less.
+  assert.equal(buildProfilePayload({ name: 'x', provider: 'aliyun', domain: 'example.com', ttl: '60' }, T).ttl, 60);
+});
+
+test('DDNS page keeps the request headers of a webhook profile and of no other', () => {
+  const { buildProfilePayload } = pageFunctions('// ---- pure helpers', '// ---- UI state & elements', ['buildProfilePayload']);
+  const form = { name: 'x', domain: 'example.com', webhook_url: 'https://hook.example/', webhook_headers: { 'X-Zone': 'home' } };
+  assert.deepEqual(buildProfilePayload({ ...form, provider: 'webhook' }, T).webhook_headers, { 'X-Zone': 'home' });
+  assert.ok(!('webhook_headers' in buildProfilePayload({ ...form, provider: 'aliyun' }, T)));
+  assert.ok(!('webhook_headers' in buildProfilePayload({ ...form, provider: 'webhook', webhook_headers: null }, T)));
+});
+
+test('DDNS page has a name for everything that starts an update', () => {
+  const { messages } = pageFunctions('const messages = {', '// ---- pure helpers', ['messages']);
+  const triggers = ['address_event', 'schedule', 'manual', 'reconcile', 'profile_change', 'profile_deleted', 'credentials_updated', 'credentials_cleared'];
+  for (const locale of ['zh-CN', 'en-US']) triggers.forEach((name) => assert.ok(messages[locale]['trigger.' + name], locale + ' ' + name));
 });
 
 test('DDNS page locks write actions in read-only mode and keeps queries/tests active', () => {

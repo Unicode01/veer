@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "ddns",
   "name": "DDNS",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "kind": "control",
   "stability": "lab",
   "description": "Dynamic DNS updater for Cloudflare, Aliyun DNS, Tencent Cloud DNSPod, Huawei Cloud DNS and generic webhooks, triggered by WAN and interface address changes.",
@@ -230,7 +230,7 @@
         },
         {
           "id": "status",
-          "description": "Per-profile detected addresses, sync state, errors and recent update history.",
+          "description": "Per-profile detected addresses, sync state and errors.",
           "methods": [
             "list",
             "get"
@@ -310,7 +310,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "cdcd008b496625b1adbb6b28e272319463fddd44c6c2a3409e974ba3c2510097",
+        "sha256": "55239ad67458be92941ddbb44be4b38e23794e15baf2f0d4f5df0a0dd8be21a4",
         "page": "ddns",
         "page_title": "DDNS",
         "resources": [
