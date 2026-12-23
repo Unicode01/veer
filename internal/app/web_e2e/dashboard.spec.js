@@ -3359,16 +3359,15 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   const closeMenu = () => page.keyboard.press('Escape');
 
   // The actions: reservation only on a network that takes it, none when one exists.
-  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('断流', 'Block'), L('固定 IP', 'Reserve IP')]);
+  await expect(await menuOf(laptop)).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block'), L('固定 IP', 'Reserve IP')]);
   // Only what cuts something off has a colour.
   const colours = await laptop.locator('.action-dropdown-menu button').evaluateAll((items) => items.map((item) => getComputedStyle(item).color));
-  expect(colours[1]).toBe(await cssColour(page, '--danger'));
-  expect(colours[0]).not.toBe(colours[1]);
-  expect(colours[2]).toBe(colours[0]);
+  const danger = await cssColour(page, '--danger');
+  expect(colours.map((colour) => colour === danger)).toEqual([false, false, true, false]);
   await closeMenu();
-  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
-  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // A limit in Mbit/s goes out as kbit/s; a bad value stays in the dialog.
@@ -3406,7 +3405,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: true } });
   await expect(page.locator('.toast-success').last()).toContainText(L('移除 5 个连接条目', 'removed 5 connection entries'));
   await expect(laptop.locator('.device-status .badge-error')).toHaveText(L('已断流', 'Blocked'));
-  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP', 'Reserve IP')]);
+  await expect(await menuOf(laptop)).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy'), L('固定 IP', 'Reserve IP')]);
   await expectNoPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('devices-blocked.png'), fullPage: true });
 
@@ -3427,7 +3426,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await page.locator('#confirmSubmitBtn').click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes.pop()).toEqual({ method: 'POST', body: { managed_network_id: 3, mac_address: '02:00:00:00:00:0a', ipv4_address: '192.168.1.10', remark: 'laptop' } });
-  await expect(await menuOf(laptop)).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
+  await expect(await menuOf(laptop)).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // On a LAN plugin's network the plugin takes it; a refusal is shown and changes nothing.
@@ -3444,7 +3443,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
   await expect.poll(() => writes.length).toBe(1);
   expect(writes.pop()).toEqual({ method: 'POST', body: { payload: { lan_id: 'home', mac_address: '02:00:00:00:00:0e', ipv4_address: '192.168.50.7', remark: 'camera' } } });
-  await expect(await menuOf(camera)).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
+  await expect(await menuOf(camera)).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block')]);
   await closeMenu();
 
   // Read-only: every menu off, with the reason.
@@ -3533,11 +3532,11 @@ test('devices page deletes an offline record, cleans up offline devices and sets
   // Delete sits last in the menu, only on removable rows, and keeps the row height.
   const heights = async () => page.locator('#devicesBody tr').evaluateAll((rows) => Object.fromEntries(rows.map((r) => [r.dataset.mac, Math.round(r.getBoundingClientRect().height)])));
   const before = await heights();
-  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block'), L('删除', 'Delete')]);
+  await expect(await menuOf(row('02:00:00:00:00:0b'))).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block'), L('删除', 'Delete')]);
   await page.keyboard.press('Escape');
-  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('限速', 'Limit'), L('断流', 'Block')]);
+  await expect(await menuOf(row('02:00:00:00:00:0a'))).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('断流', 'Block')]);
   await page.keyboard.press('Escape');
-  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
+  await expect(await menuOf(row('02:00:00:00:00:0d'))).toHaveText([L('命名', 'Rename'), L('限速', 'Limit'), L('恢复', 'Unblock'), L('清除策略', 'Clear policy')]);
   await page.keyboard.press('Escape');
 
   // A cancelled confirmation writes nothing; a confirmed one deletes the record.
@@ -5085,6 +5084,94 @@ test('the rate limit dialog keeps the focus and returns it to the row', async ({
   await expect(trigger).toBeFocused();
 });
 
+test('a device gets a name and gives it back', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const L = (cn, en) => (testInfo.project.name.startsWith('desktop') ? cn : en);
+  const base = { interface: 'br-lan', port: 'lan0', online: true, upload_bytes: 0, download_bytes: 0, upload_kbps: 0, download_kbps: 0, blocked: false, name: '' };
+  // A static address: no lease, no host name. The other one calls itself something.
+  const devices = [
+    { ...base, mac: '02:00:00:00:00:0a', hostname: '', addresses: ['192.168.1.10'], sources: ['neighbour'] },
+    { ...base, mac: '02:00:00:00:00:0b', hostname: 'android-1f2e', addresses: ['192.168.1.20'], sources: ['neighbour', 'lease'] }
+  ];
+  let sample = 0;
+  let refuse = false;
+  const writes = [];
+  // Names need no device table.
+  await page.route(/\/api\/devices(\?|$)/, (route) => route.fulfill({ json: { enabled: false, capacity: 0, sampled_at_ms: 1765000000000 + 5000 * sample++, devices } }));
+  await page.route(/\/api\/devices\/[^/]+\/name$/, (route) => {
+    const mac = decodeURIComponent(new URL(route.request().url()).pathname.split('/')[3]);
+    const body = route.request().postDataJSON();
+    writes.push({ method: route.request().method(), mac, body });
+    if (refuse) return route.fulfill({ status: 503, json: { error: 'store is busy' } });
+    const device = devices.find((item) => item.mac === mac);
+    device.name = body.name;
+    return route.fulfill({ json: device });
+  });
+  await navigatePage(page, 'devices');
+  await holdPolling(page);
+  const row = (mac) => page.locator(`#devicesBody tr[data-mac="${mac}"]`);
+  const [camera, phone] = [row(devices[0].mac), row(devices[1].mac)];
+  const dialog = page.locator('#deviceNameModal');
+  const input = page.locator('#deviceNameInput');
+  const open = async (target) => {
+    await target.locator('.action-dropdown-trigger').click();
+    await target.locator('[data-device-action="rename"]').click();
+    await expect(input).toBeFocused();
+  };
+  await expect(camera.locator('.device-name')).toHaveText(L('未命名', 'Unnamed'));
+
+  // The dialog says which device it is, by what does not change with the name.
+  await open(camera);
+  await expect(dialog.getByRole('dialog', { name: L('设备名称', 'Device name') })).toBeVisible();
+  await expect(page.locator('#deviceNameTarget')).toHaveText('02:00:00:00:00:0a · 192.168.1.10');
+  await expect(input).toHaveValue('');
+  await expect(input).toHaveAttribute('placeholder', L('未命名', 'Unnamed'));
+  await expectNoPageOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('devices-name-dialog.png') });
+  await input.fill('  门口 <b>摄像头</b> ');
+  await input.press('Enter');
+  await expect(dialog).toBeHidden();
+  expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { name: '门口 <b>摄像头</b>' } });
+  await expect(camera.locator('.device-name')).toHaveText('门口 <b>摄像头</b>');
+  await expect(page.locator('#devicesBody b')).toHaveCount(0);
+  await expect(page.locator('.toast-success').last()).toHaveText(L('02:00:00:00:00:0a 已命名为 门口 <b>摄像头</b>', '02:00:00:00:00:0a is now called 门口 <b>摄像头</b>'));
+
+  // A device with a host name: it stays in sight, and search finds both.
+  await open(phone);
+  await expect(input).toHaveAttribute('placeholder', 'android-1f2e');
+  await input.fill('Ann');
+  // Escape inside an input method's word belongs to that; after it, to the dialog.
+  await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+  await expect(dialog).toBeVisible();
+  refuse = true;
+  await page.locator('#deviceNameSubmitBtn').click();
+  await expect(page.locator('#deviceNameError')).toContainText('store is busy');
+  await expect(phone.locator('.device-name')).toHaveText('android-1f2e');
+  refuse = false;
+  await page.locator('#deviceNameSubmitBtn').click();
+  await expect(dialog).toBeHidden();
+  await expect(phone.locator('.device-name')).toHaveText('Ann');
+  await expect(phone.locator('.device-name')).toHaveAttribute('title', 'Ann\nandroid-1f2e');
+  for (const text of ['ann', '1f2e']) {
+    await page.locator('#devicesSearchInput').fill(text);
+    await expect(page.locator('#devicesBody tr')).toHaveCount(1);
+    await expect(phone).toBeVisible();
+  }
+  await page.locator('#devicesSearchInput').fill('');
+
+  // Empty takes the name back.
+  writes.length = 0;
+  await open(phone);
+  await expect(input).toHaveValue('Ann');
+  await input.fill(' ');
+  await input.press('Enter');
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual([{ method: 'PUT', mac: '02:00:00:00:00:0b', body: { name: '' } }]);
+  await expect(phone.locator('.device-name')).toHaveText('android-1f2e');
+  await expect(page.locator('.toast-success').last()).toHaveText(L('已清除 02:00:00:00:00:0b 的名称', 'Removed the name of 02:00:00:00:00:0b'));
+  allowMissingFixtures(page, /status of 503/);
+});
+
 test('a rate limit save keeps to the dialog it came from, also when it fails', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const L = (cn, en) => (testInfo.project.name.startsWith('desktop') ? cn : en);
@@ -5182,7 +5269,6 @@ test('a rate limit save keeps to the dialog it came from, also when it fails', a
 const lanCorePlugin = { id: 'lan_core', name: 'LAN Core', version: '1.7.0', kind: 'control', status: 'active', enabled: true, resources: [], actions: [], services: [{ id: 'lan.adapter', version: '1.1.0', actions: ['set_reservation'], resources: ['dhcpv4_plans'] }] };
 const lanCorePlans = '/api/plugins/lan_core/resources/dhcpv4_plans';
 
-// What a refresh meets that has no fixture: the browser logs the status.
 // A colour token as computed styles spell it.
 function cssColour(page, name) {
   return page.evaluate((token) => {
@@ -5194,6 +5280,7 @@ function cssColour(page, name) {
   }, name);
 }
 
+// What a refresh meets that has no fixture: the browser logs the status.
 function allowMissingFixtures(page, pattern) {
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !pattern.test(entry)));
 }

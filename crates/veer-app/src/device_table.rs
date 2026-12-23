@@ -46,6 +46,9 @@ pub const DEVICE_PACE_HORIZON_MS: u64 = 50;
 pub const DEVICE_PACE_HORIZON_BYTES: u64 = 16_384;
 /// The highest rate limit the API takes, in kbit/s.
 pub const DEVICE_LIMIT_MAX_KBPS: u64 = 10_000_000;
+/// The longest name a device can be given (docs/DEVICES.md 10), in
+/// characters.
+pub const DEVICE_NAME_MAX_CHARS: usize = 64;
 /// Recycled indices kept queued once every index has been used, so the
 /// index of a device just recycled is not given to the next new device at
 /// once: a download-only flow still carrying it gets time to drop it
@@ -441,6 +444,22 @@ pub fn parse_policy_body(body: &serde_json::Value) -> Result<DevicePolicy, Devic
     Ok(DevicePolicy { upload_kbps: rate("upload_kbps")?, download_kbps: rate("download_kbps")?, blocked })
 }
 
+/// Reads the body of `PUT /api/devices/{mac}/name`: `name`, without the
+/// spaces around it; empty takes the name back.
+pub fn parse_name_body(body: &serde_json::Value) -> Result<String, DeviceTableError> {
+    let Some(name) = body.get("name").and_then(serde_json::Value::as_str) else {
+        return Err(DeviceTableError::Invalid("name is required and must be a string".into()));
+    };
+    let name = name.trim();
+    if name.chars().count() > DEVICE_NAME_MAX_CHARS {
+        return Err(DeviceTableError::Invalid(format!("name must have at most {DEVICE_NAME_MAX_CHARS} characters")));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(DeviceTableError::Invalid("name must not have line breaks or other control characters".into()));
+    }
+    Ok(name.to_string())
+}
+
 // ---- what the table runs against ----
 
 /// The three dataplane maps.
@@ -519,6 +538,8 @@ pub struct DeviceView {
     pub port: String,
     /// Whether a LAN interface has a neighbour entry for the device.
     pub online: bool,
+    /// The name it was given on the panel (docs/DEVICES.md 10).
+    pub name: String,
     /// The host name of its DHCPv4 lease, as the device sent it.
     pub hostname: String,
     pub lease: Option<DeviceLease>,
@@ -575,6 +596,7 @@ impl DeviceView {
             "port": self.port,
             "addresses": self.addresses,
             "online": self.online,
+            "name": self.name,
             "hostname": self.hostname,
             "sources": self.sources,
             "upload_bytes": c.bytes[TERMINAL_UP],
@@ -1609,6 +1631,27 @@ impl crate::procmgr::ProcessManager {
         let mut list = self.inventory_list(confirm)?;
         list.cleanup = Some(DeviceCleanupView { auto_cleanup_days: self.device_auto_cleanup_days(), removable: list.devices.iter().filter(|view| view.removable).count() });
         Ok(list)
+    }
+
+    /// `PUT /api/devices/{mac}/name` (docs/DEVICES.md 10): the name of a
+    /// device on the list, whether or not the table is on. It is kept by MAC
+    /// address, apart from the record.
+    pub fn put_device_name(&self, device: &str, name: &str) -> Result<DeviceView, DeviceTableError> {
+        let mac = match parse_device_ref(device)? {
+            DeviceRef::Mac(mac) => mac,
+            DeviceRef::Ip(_) => return Err(DeviceTableError::Invalid("give the device's MAC address: a name belongs to a device, not to an address".into())),
+        };
+        let Some(db) = &self.db else { return Err(DeviceTableError::Internal("no store for the device names".into())) };
+        if let Some(table) = self.enabled_device_table() {
+            self.attach_device_table_maps(table);
+        }
+        let list = self.inventory_list(false)?;
+        let Some(mut view) = list.devices.into_iter().find(|view| view.mac == mac) else {
+            return Err(DeviceTableError::NotFound(format!("device {} is not on the device list", format_mac(&mac))));
+        };
+        veer_store::set_device_name(db, &format_mac(&mac), name).map_err(|err| DeviceTableError::Internal(format!("store the device name: {err:#}")))?;
+        view.name = name.to_string();
+        Ok(view)
     }
 
     /// `DELETE /api/devices/{mac}` (docs/DEVICES.md 9.2): the record of an

@@ -243,6 +243,7 @@ fn plugins(db: &dyn RuleStore, r: &mut Random, now: i64) {
             drop(told(add_plugin_audit_log(Some(db), PluginAuditLog { plugin_id: plugin.into(), operation: "op".into(), outcome: "ok".into(), ..PluginAuditLog::default() })));
             let log = |message: &str| PluginLog { plugin_id: plugin.into(), level: "info".into(), message: message.into(), ..PluginLog::default() };
             drop(told(add_plugin_logs(Some(db), &[log("one"), log("two\nlines")])));
+            drop(told(set_device_name(db, plugin, r.pick(&["", "one", "two"]))));
         }
         26 | 27 => {
             let item = PluginOperation { operation_id: operation.into(), plugin_id: plugin.into(), operation_key: key.into(), kind: "k".into(), status: r.pick(&["pending", "retry_wait"]).into(), input_json: json.into(), state_json: "null".into(), result_json: "null".into(), error_json: "null".into(), next_attempt_unix_ms: now - 1000 + r.next(2000) as i64, ..PluginOperation::default() };
@@ -341,6 +342,7 @@ fn reads(db: &dyn RuleStore, now: i64) {
     told(get_devices(db));
     told(get_dhcpv4_leases(db));
     told(get_device_setting(db, "retention"));
+    told(get_device_names(db));
     for plugin in PLUGINS {
         for resource in RESOURCES {
             told(get_plugin_records(db, plugin, resource));

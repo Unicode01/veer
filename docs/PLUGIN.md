@@ -1405,8 +1405,8 @@ let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
 let list = host.call("devices.list", json!([]))?;
 ```
 
-- Returns the same object as `GET /api/devices` (`enabled`, `capacity`, `sampled_at_ms`, `devices`, `cleanup`), with the fields described in section 11.1 of [API.md](API.md) (`removable` of a device and `cleanup` of the list were added later and are missing on older hosts): all devices, combined from the device table, the neighbour tables of the LAN interfaces, the DHCPv4 leases and the reserved addresses, also when the device table is off. It has no connection counts (`connections`): counting connections means scanning the dataplane's flow table and is done only for the panel, on demand.
-- It needs the permission `devices.read`. The list has the MAC, addresses and host name of every device on the LAN, and this permission does not come with any other.
+- Returns the same object as `GET /api/devices` (`enabled`, `capacity`, `sampled_at_ms`, `devices`, `cleanup`), with the fields described in section 11.1 of [API.md](API.md) (`removable` and `name` of a device and `cleanup` of the list were added later and are missing on older hosts): all devices, combined from the device table, the neighbour tables of the LAN interfaces, the DHCPv4 leases and the reserved addresses, also when the device table is off. It has no connection counts (`connections`): counting connections means scanning the dataplane's flow table and is done only for the panel, on demand.
+- It needs the permission `devices.read`. The list has the MAC, addresses and names of every device on the LAN, and this permission does not come with any other.
 - There is no corresponding event; plugins that want to follow changes call it when they need it. A call makes the kernel confirm expired neighbours on the LAN interfaces, at most once in 30 seconds for the whole process, counted together with the API.
 - It needs no additional feature; it is available from SDK contract version 26 on.
 

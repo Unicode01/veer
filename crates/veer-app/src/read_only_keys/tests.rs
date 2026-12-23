@@ -238,7 +238,7 @@ fn a_key_reads_the_listed_paths_and_nothing_else() {
             "/api/plugins/",
             &["", "demo", "demo/resources/settings", "demo/resources/settings/default", "demo/actions/query", "demo/logs", "demo/state", "demo/files/cores", "demo/files/cores/x", "demo/assets/ui/index.html"],
         ),
-        ("/api/devices/", &["", "settings", "cleanup", "02:00:00:00:00:01", "02:00:00:00:00:01/limit"]),
+        ("/api/devices/", &["", "settings", "cleanup", "02:00:00:00:00:01", "02:00:00:00:00:01/policy", "02:00:00:00:00:01/name"]),
         ("/debug/pprof/", &["", "heap", "goroutine"]),
     ];
     // What answers without any sign-in answers with a key as well.

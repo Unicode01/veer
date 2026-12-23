@@ -2,7 +2,7 @@
 
 English | [简体中文](DEVICES.zh-CN.md)
 
-Status: 2c (the device table in the dataplane, with endpoints for speed limits and blocking per device) is done, see sections 1 to 5; the device list (4a) is in section 6; the devices page (4b) in section 7; speed limits, blocking and fixed IPs on the page (4c) in section 8; deleting the records of offline devices (one by one, in bulk, and automatically by days offline) in section 9.
+Status: 2c (the device table in the dataplane, with endpoints for speed limits and blocking per device) is done, see sections 1 to 5; the device list (4a) is in section 6; the devices page (4b) in section 7; speed limits, blocking and fixed IPs on the page (4c) in section 8; deleting the records of offline devices (one by one, in bulk, and automatically by days offline) in section 9; names given to devices in section 10.
 
 ## 1. Goal and scope
 
@@ -413,7 +413,7 @@ Each device object of `GET /api/devices` has these fields in addition to the exi
 }
 ```
 
-- `port` and `hostname` are empty strings when there is none; `lease` and `reservation` are left out when there is none.
+- `port` and `hostname` are empty strings when there is none, as is `name`, added later (section 10); `lease` and `reservation` are left out when there is none.
 - The meaning of the existing fields does not change: `interface` and `addresses` still come from the current neighbour table and are empty when the device is offline, and `enabled` still says whether the device table is on.
 - With the device table off, the list used to have only the devices stored in the database; now it has all devices after merging.
 - The device object returned by `PUT` and `DELETE /api/devices/{device}/policy` has the same fields. How `{device}` is resolved when it is an IP address does not change (by the neighbour table).
@@ -514,7 +514,7 @@ With `GET /api/devices?connections=1`, every device in the device table has `con
 
 - Place: the last item of the "Network" group in the navigation on the left, address `#devices`.
 - A row of numbers at the top: online / all devices, total upload and download rate, total connections.
-- Columns of the table: device (the host name, or the remark of the reservation, or "—"; the MAC in the line below), addresses (the first one, the others folded into "+N", all of them on hover), interface (interface · port), upload, download, total (↑ / ↓), connections (with the time its TCP connections take to open in the line below, while `tcp_latency` is on), state (online / offline).
+- Columns of the table: device (the name it was given (section 10), or the host name, or the remark of the reservation, or "Unnamed"; the MAC in the line below), addresses (the first one, the others folded into "+N", all of them on hover), interface (interface · port), upload, download, total (↑ / ↓), connections (with the time its TCP connections take to open in the line below, while `tcp_latency` is on), state (online / offline).
 - Sorted by address by default, with the arrow in the header of that column; clicking a column header changes the order. Search by name, MAC, address, interface or port. 25 devices per page.
 - The host name is what the device says about itself (section 6.5); the page puts it into the DOM only as text (`textContent`) and never into HTML; when it is too long it is cut, with the full text on hover.
 - Devices that are not in the device table (seen only in leases, reservations or the neighbour table, and not yet through egress NAT) have no counters; their rates, totals and connections show "—" too, and they sort after the devices with numbers.
@@ -587,12 +587,12 @@ Later packets (not SYN) of a TCP connection whose entries were deleted cannot cr
 
 ### 8.3 The page
 
-- A last column, "Actions", in every row with the panel's existing action menu: "Limit", "Block" ("Unblock" when the device is blocked; red, like everything in the menus that deletes or cuts something off), "Clear policy" (only with a limit or a block) and "Reserve IP" (see 8.4). Menu labels are plain words without an ellipsis, on every page.
+- A last column, "Actions", in every row with the panel's existing action menu: "Rename" (section 10), "Limit", "Block" ("Unblock" when the device is blocked; red, like everything in the menus that deletes or cuts something off), "Clear policy" (only with a limit or a block) and "Reserve IP" (see 8.4). Menu labels are plain words without an ellipsis, on every page.
 - Limit: two number fields in a dialog, upload and download, in Mbit/s, decimals allowed, empty or 0 for no limit, at most 10000 (the limit of the API is 10,000,000 kbit/s). When submitted, the values are multiplied by 1000 and rounded to kbit/s (`upload_kbps`, `download_kbps`), and the current block is sent along (the API replaces the policy as a whole). Errors from the API are shown in the dialog; when the dialog was closed before the answer, a notification names the device.
 - Block: a confirmation first (stating the scope of 8.1), then `blocked: true` with the current limits. When it succeeds, a message says how many connections were evicted. Unblocking needs no confirmation and writes `blocked: false`, keeping the limits.
 - Clear policy: `DELETE /api/devices/{mac}/policy`, without a confirmation.
 - State column: besides online and offline, a device with a policy has one more mark: "Blocked" or "Limited ↑x ↓y" (in Mbit/s; a direction without a limit is left out).
-- With the device table off the menu has no limit, block or clear policy (the API returns 409), only Reserve IP; when nothing is left there is no menu. With the device table on, every device has these items: limiting or blocking a device that is not in the table (one that appears only in leases or reservations) registers it by MAC.
+- With the device table off the menu has no limit, block or clear policy (the API returns 409), only Rename and Reserve IP. With the device table on, every device has these items: limiting or blocking a device that is not in the table (one that appears only in leases or reservations) registers it by MAC.
 - While an action is running the row's menu is disabled, and afterwards the list is fetched again.
 - Read-only mode (`app.state.readOnly`): the menu button is disabled, with the hint "Read-only mode: changes are off". When the read-only state changes, the current page is drawn again at once. The API refuses writes anyway.
 
@@ -787,3 +787,30 @@ The daemon checks every hour: the records of devices offline for more than N day
   - veer-store: reading and writing `device_settings`, and `delete_devices`.
 - Unit tests of the page: which rows have "Delete" (only `removable === true` counts), and the options of the automatic cleanup dropdown (the fixed numbers of days, another number set through the API, invalid values).
 - Playwright (desktop zh-CN, mobile en-US): "Delete" is in the menu only in rows that can be deleted, at the end and in red; cancelling writes nothing; deleting sends `DELETE` and shows a message, and the height of the other rows does not change; the confirmation for a device with a lease has the sentence about it; the confirmation of "Clean Up Offline" has the number and how many have a lease, sends `POST`, and afterwards the button is gone and the dropdown still there; the dropdown and the button have the same height and corners, and changing the setting sends `PUT` (7 days, off); in read-only mode both are disabled with a hint and readable in the light and the dark theme; other pages do not show the two; the page has no horizontal overflow.
+
+## 10. Names of devices
+
+### 10.1 Goal
+
+The list takes a device's name from the host name in its DHCPv4 request or from the remark of its reservation. A device with a static IP set on the device itself has neither and was listed as "Unnamed". Any device on the list can therefore be given a name on the page.
+
+- The name belongs to the MAC address. It stays when the IP address changes, and with the device table off. A phone that changes its random MAC address is a new device without a name.
+- It is only for display: `hostname` keeps what the device said, and local names in DNS still come from the leases.
+- It is stored apart from the record (the table `device_names`: `mac`, `name`). Deleting the record of a device (section 9) keeps the name, which is back when the device is. Backups have it.
+- The daemon does not look for names on the LAN by itself (mDNS, NetBIOS, LLMNR). That needs a listener that runs while nobody looks at the page, reaches only devices on the same link, and anyone on the LAN can answer with any name.
+
+### 10.2 The API
+
+- `PUT /api/devices/{mac}/name` with `{"name": "NAS"}`: at most 64 characters, without control characters; spaces around it are removed, and an empty name takes the given one back. It returns the object of the device. Only a MAC address is accepted; a device that is not on the list returns 404. Read-only mode returns 423.
+- Each device object of `GET /api/devices` and `devices.list` has `name`, an empty string when none was given. Plugins cannot set it.
+
+### 10.3 The page
+
+- "Rename" is the first item of every row's action menu. The dialog shows the MAC and the address, the name given so far, and as a placeholder the name the list would use without it.
+- The first column shows the given name; the host name is in the hint on hovering over it. Search finds both, and sorting by device, confirmations and messages use the name shown.
+
+### 10.4 Tests
+
+- veer-store: reading, writing and removing names; both stores give the same answers.
+- API: with the table on and off; a device with only a lease or a reservation; a name survives deleting the record; length, control characters, IP address, unknown device, read-only mode.
+- Page (unit and Playwright, desktop zh-CN and mobile en-US): the order of the names, search, the dialog with the keyboard, an error from the API, taking a name back.

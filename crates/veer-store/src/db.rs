@@ -357,6 +357,15 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
             ("value", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
+    // The names given to devices (docs/DEVICES.md 10), apart from `devices`:
+    // a device needs no record to have one, and keeps it when its record goes.
+    (
+        "device_names",
+        &[
+            ("mac", "TEXT PRIMARY KEY"),
+            ("name", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    ),
     // The DHCPv4 leases (docs/DEVICES.md 6.6): written when the daemon
     // stops, read when it starts. The key (bridge, client_key) is a table
     // constraint, which the column list can only carry after the last
@@ -993,7 +1002,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 22);
+        assert_eq!(SCHEMA.len(), 23);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

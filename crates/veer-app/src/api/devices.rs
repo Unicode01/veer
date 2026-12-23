@@ -1,5 +1,6 @@
 //! `/api/devices`, `/api/devices/{device}/policy`, `/api/devices/{mac}`,
-//! `/api/devices/cleanup` and `/api/devices/settings`: the terminal table
+//! `/api/devices/{mac}/name`, `/api/devices/cleanup` and
+//! `/api/devices/settings`: the terminal table
 //! (crate::device_table, docs/DEVICES.md).
 
 use veer_gocompat::json::{self, GoValue};
@@ -8,7 +9,7 @@ use super::support::{write_error, Pm};
 use super::{method_not_allowed, write_json};
 use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
 use crate::dataplane_policy::go_value_from_serde;
-use crate::device_table::{parse_policy_body, DeviceTable, DeviceTableError, NoDeviceNetwork, DEVICE_AUTO_CLEANUP_MAX_DAYS};
+use crate::device_table::{parse_name_body, parse_policy_body, DeviceTable, DeviceTableError, NoDeviceNetwork, DEVICE_AUTO_CLEANUP_MAX_DAYS};
 use crate::gohttp::{Request, ResponseWriter};
 use veer_store::Db;
 
@@ -118,8 +119,26 @@ fn handle_cleanup_routes(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>, ro
     }
 }
 
+/// `PUT /api/devices/{mac}/name` (docs/DEVICES.md 10). Without a manager
+/// there is no list to find the device on (409).
+fn handle_device_name(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>, device: &str) {
+    if r.method != "PUT" {
+        return method_not_allowed(w);
+    }
+    let Some(request) = request_json(w, r) else { return };
+    let result = parse_name_body(&request).and_then(|name| match pm {
+        Some(pm) => pm.put_device_name(device, &name),
+        None => crate::device_table::parse_device_ref(device).and(Err(DeviceTableError::Disabled)),
+    });
+    match result {
+        Ok(view) => write_json(w, 200, &go_value_from_serde(&view.to_json())),
+        Err(err) => write_device_error(w, &err),
+    }
+}
+
 /// `/api/devices/{device}/policy` (PUT, DELETE), `/api/devices/{mac}`
-/// (DELETE) and the routes of [`handle_cleanup_routes`].
+/// (DELETE), `/api/devices/{mac}/name` (PUT) and the routes of
+/// [`handle_cleanup_routes`].
 pub fn handle_device_route(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>) {
     let rest = r.url.path.strip_prefix("/api/devices/").unwrap_or_default().to_string();
     if matches!(rest.as_str(), "cleanup" | "settings") {
@@ -139,7 +158,11 @@ pub fn handle_device_route(w: &mut ResponseWriter, r: &mut Request, pm: Pm<'_>) 
             Err(err) => write_device_error(w, &err),
         };
     }
-    let Some(device) = rest.strip_suffix("/policy").filter(|device| !device.is_empty() && !device.contains('/')) else {
+    let device_of = |suffix: &str| rest.strip_suffix(suffix).filter(|device| !device.is_empty() && !device.contains('/'));
+    if let Some(device) = device_of("/name") {
+        return handle_device_name(w, r, pm, device);
+    }
+    let Some(device) = device_of("/policy") else {
         return write_error(w, 404, "not found");
     };
     match r.method.as_str() {
@@ -335,6 +358,60 @@ mod tests {
             assert_eq!((leased["upload_bytes"].as_u64(), leased["first_seen"].as_str(), leased["interface"].as_str()), (Some(0), Some(""), Some("")));
             assert_eq!(leased["addresses"], serde_json::json!([]));
         }
+    }
+
+    #[test]
+    fn a_device_keeps_its_given_name_with_or_without_a_record() {
+        // docs/DEVICES.md 10.
+        for enabled in [false, true] {
+            let db = open_test_db();
+            let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), device_table: Some(DeviceTable::with_capacity(enabled, Some(db.db.clone()), 8, 1)), managed_network_runtime: Some(Arc::new(LeaseRuntime)), ..ProcessManager::bare() });
+            let names = || {
+                let (_, body) = call(Some(&pm), None, "GET", "/api/devices", "");
+                body["devices"].as_array().unwrap().iter().map(|d| (d["mac"].as_str().unwrap()[15..].to_string(), d["name"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+            };
+            let two = |a: &str, b: &str| vec![("01".to_string(), a.to_string()), ("02".to_string(), b.to_string())];
+            assert_eq!(names(), two("", ""));
+            // ee:01 has a static address, ee:02 a lease; neither has a record.
+            let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/AA-BB-CC-DD-EE-01/name", r#"{"name":"  书房 NAS "}"#);
+            assert_eq!((code, body["name"].as_str(), body["mac"].as_str()), (200, Some("书房 NAS"), Some("aa:bb:cc:dd:ee:01")), "{body}");
+            assert_eq!(body["reservation"]["remark"], "printer", "the answer is the device of the list");
+            let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:02/name", r#"{"name":"Ann's phone"}"#);
+            assert_eq!((code, body["name"].as_str(), body["hostname"].as_str()), (200, Some("Ann's phone"), Some("phone")), "{body}");
+            assert_eq!(names(), two("书房 NAS", "Ann's phone"));
+            assert!(stored(&db.db).is_empty(), "a name makes no record");
+            if enabled {
+                // A record comes and goes; a policy write answers with the name.
+                let (_, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:02/policy", r#"{"upload_kbps":100}"#);
+                assert_eq!(body["name"], "Ann's phone");
+                assert_eq!(call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:02/policy", "").0, 200);
+                assert_eq!(call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:02", "").0, 200);
+                assert_eq!(names(), two("书房 NAS", "Ann's phone"));
+            }
+            let longest = "名".repeat(64);
+            for (device, body, want) in [
+                ("aa:bb:cc:dd:ee:01", serde_json::json!({"name": longest}), 200),
+                ("aa:bb:cc:dd:ee:01", serde_json::json!({"name": format!("{longest}x")}), 400),
+                ("aa:bb:cc:dd:ee:01", serde_json::json!({"name": "a\nb"}), 400),
+                ("aa:bb:cc:dd:ee:01", serde_json::json!({"name": 7}), 400),
+                ("aa:bb:cc:dd:ee:01", serde_json::json!({}), 400),
+                ("aa:bb:cc:dd:ee:01", serde_json::json!([]), 400),
+                ("192.168.1.50", serde_json::json!({"name": "x"}), 400),
+                ("01:00:5e:00:00:01", serde_json::json!({"name": "x"}), 400),
+                ("aa:bb:cc:dd:ee:09", serde_json::json!({"name": "x"}), 404),
+            ] {
+                let (code, answer) = call(Some(&pm), None, "PUT", &format!("/api/devices/{device}/name"), &body.to_string());
+                assert_eq!(code, want, "{device} {body}: {answer}");
+                assert!(code == 200 || answer["error"].is_string(), "{answer}");
+            }
+            assert_eq!(names(), two(&longest, "Ann's phone"), "a refused name changes nothing");
+            let (code, body) = call(Some(&pm), None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/name", r#"{"name":" "}"#);
+            assert_eq!((code, body["name"].as_str()), (200, Some("")));
+            assert_eq!(names(), two("", "Ann's phone"));
+            assert_eq!(call(Some(&pm), None, "DELETE", "/api/devices/aa:bb:cc:dd:ee:02/name", "").0, 405);
+        }
+        assert_eq!(call(None, None, "PUT", "/api/devices/aa:bb:cc:dd:ee:01/name", r#"{"name":"x"}"#).0, 409);
+        assert_eq!(call(None, None, "PUT", "/api/devices//name", r#"{"name":"x"}"#).0, 404);
     }
 
     fn stored(db: &Db) -> Vec<String> {

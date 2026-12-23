@@ -487,6 +487,7 @@ For details see "Policy record ABI v1" and "Evicting active flows" in `docs/PLUG
 - `GET /api/devices`: the LAN devices the router knows (by MAC), merged from the device table, the neighbour table, DHCPv4 leases and reservations, with counters, speed limits and block state.
 - `PUT /api/devices/{device}/policy`: sets the speed limit and the block of a device.
 - `DELETE /api/devices/{device}/policy`: clears the speed limit and the block of a device.
+- `PUT /api/devices/{mac}/name`: gives a device a name, or takes it back.
 - `DELETE /api/devices/{mac}`: deletes the record of an offline device (one without speed limit, block or fixed IP).
 - `POST /api/devices/cleanup`: deletes the records of all such offline devices, optionally by the days they have been offline.
 - `GET`, `PUT /api/devices/settings`: the number of days for the automatic cleanup of offline devices (30 by default, 0 turns it off).
@@ -2210,6 +2211,7 @@ The device table records the devices on the LAN by MAC address, and counts, limi
       "port": "lan2",
       "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
       "online": true,
+      "name": "Office printer",
       "hostname": "printer",
       "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
       "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "Printer" },
@@ -2238,6 +2240,7 @@ The device table records the devices on the LAN by MAC address, and counts, limi
 - `sources` lists where the device comes from, always in the order `table`, `neighbour`, `lease`, `reservation`.
 - `interface` and `addresses` come from the current neighbour table and are empty when the device is offline. `addresses` has IPv4 first and IPv6 after it, each sorted by address. `online` means that the device is in the neighbour table of a LAN interface.
 - `port` is the member port on which the bridge learned the device, when `interface` is a bridge; it is an empty string when the interface is not a bridge or nothing was learned.
+- `name` is the name the device was given (11.7), or an empty string.
 - `hostname` is the host name the device sent in its DHCPv4 request (option 12), or an empty string.
 - `lease` is the device's DHCPv4 lease (`interface` is the bridge of the DHCPv4 server) and `reservation` its reserved address; the fields are left out when there is none.
 - Devices that are not in the device table have counters of 0 and no policy, and `first_seen` and `last_seen` are empty strings. With the device table on, devices in the neighbour table of a LAN interface are still registered in it; devices that appear only in leases or reservations are not.
@@ -2308,6 +2311,21 @@ The body can be left out, or be `{"offline_days": 7}` (0 to 3650). Deletes all d
 `GET /api/devices/settings` returns `{"auto_cleanup_days": 30}`; the body of `PUT /api/devices/settings` is the same, with the field required, an integer from 0 to 3650, and the response is the stored value.
 
 Every hour (the first time 10 minutes after it starts) the daemon deletes the records of devices that have been offline for more than that many days, under the conditions of 11.5. The default is 30 days, and 0 turns it off. Read-only mode does not affect the automatic cleanup. See section 9 of [DEVICES.md](DEVICES.md).
+
+### 11.7 Name a device
+
+`PUT /api/devices/{mac}/name`
+
+```json
+{ "name": "Office printer" }
+```
+
+Gives a device on the list a name, stored by MAC address: it needs no record, works with the device table off, and stays when the record is deleted. `name` is required, at most 64 characters without control characters; spaces around it are removed, and an empty string takes the name back. `{mac}` accepts only a MAC address (in the formats of 11.2). On success it returns 200 and the object of the device. See section 10 of [DEVICES.md](DEVICES.md).
+
+| Status | Case |
+|---|---|
+| 400 | The MAC is malformed or not a unicast address, an IP address was given, or the name is missing, too long or has control characters |
+| 404 | The device is not on the list |
 
 ## 12. Settings
 

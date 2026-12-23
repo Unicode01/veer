@@ -2,6 +2,8 @@
 //! address. Not in Go. Counters are unsigned 64-bit values kept in SQLite's
 //! signed integers (the bit pattern round-trips).
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 
 use crate::db::bool_to_int;
@@ -113,6 +115,21 @@ pub fn set_device_setting(db: &dyn RuleStore, name: &str, value: i64) -> Result<
     Ok(())
 }
 
+/// The names given to devices (`device_names`), by MAC address.
+pub fn get_device_names(db: &dyn RuleStore) -> Result<BTreeMap<String, String>> {
+    Ok(query_rows(db, "SELECT mac, name FROM device_names ORDER BY mac", &[], |row| Ok((row.string(0)?, row.string(1)?)))?.into_iter().collect())
+}
+
+/// Gives the device of `mac` a name; an empty one takes it back.
+pub fn set_device_name(db: &dyn RuleStore, mac: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        db.exec("DELETE FROM device_names WHERE mac = ?", &[&mac])?;
+    } else {
+        db.exec("INSERT OR REPLACE INTO device_names (mac, name) VALUES (?, ?)", &[&mac, &name])?;
+    }
+    Ok(())
+}
+
 /// Replaces every stored device with `items` in one transaction.
 pub fn replace_devices(db: &Db, items: &[DeviceRecord]) -> Result<()> {
     let tx = db.begin()?;
@@ -176,6 +193,15 @@ mod tests {
         set_device_setting(&db, "auto_cleanup_days", 30).unwrap();
         set_device_setting(&db, "auto_cleanup_days", 0).unwrap();
         assert_eq!(get_device_setting(&db, "auto_cleanup_days").unwrap(), Some(0));
+        // A name needs no record, and stays without one.
+        set_device_name(&db, &a.mac, "NAS").unwrap();
+        set_device_name(&db, &a.mac, "书房 NAS").unwrap();
+        set_device_name(&db, "aa:bb:cc:dd:ee:09", "TV").unwrap();
+        replace_devices(&db, &[]).unwrap();
+        assert_eq!(get_device_names(&db).unwrap(), BTreeMap::from([(a.mac.clone(), "书房 NAS".into()), ("aa:bb:cc:dd:ee:09".into(), "TV".into())]));
+        set_device_name(&db, &a.mac, "").unwrap();
+        set_device_name(&db, &a.mac, "").unwrap();
+        assert_eq!(get_device_names(&db).unwrap().len(), 1);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

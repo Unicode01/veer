@@ -487,6 +487,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/devices`：路由器知道的 LAN 终端（按 MAC），合并终端表、邻居表、DHCPv4 租约和保留地址，带计数、限速和断流状态。
 - `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
 - `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
+- `PUT /api/devices/{mac}/name`：给一台终端命名，或收回名称。
 - `DELETE /api/devices/{mac}`：删除一台离线终端的记录（没有限速、断流和固定 IP 的）。
 - `POST /api/devices/cleanup`：删除所有这样的离线终端的记录，可按离线天数筛选。
 - `GET`、`PUT /api/devices/settings`：离线终端自动清理的天数（默认 30，0 为关闭）。
@@ -2210,6 +2211,7 @@ perf report
       "port": "lan2",
       "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
       "online": true,
+      "name": "办公室打印机",
       "hostname": "printer",
       "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
       "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
@@ -2238,6 +2240,7 @@ perf report
 - `sources` 列出终端来自哪些来源，顺序固定为 `table`、`neighbour`、`lease`、`reservation`。
 - `interface`、`addresses` 取自当前邻居表，终端不在线时为空。`addresses` 先 IPv4 后 IPv6，各自按地址排序。`online` 表示某个 LAN 接口的邻居表里有它。
 - `port` 是 `interface` 为网桥时，网桥学到该终端所在的成员端口；不是网桥或没学到时为空串。
+- `name` 是给终端起的名称（11.7），没有时为空串。
 - `hostname` 是终端在 DHCPv4 请求里带的主机名（选项 12），没有时为空串。
 - `lease` 是终端的 DHCPv4 租约（`interface` 是 DHCPv4 服务器所在的网桥），`reservation` 是它的保留地址；没有时省略这两个字段。
 - 不在终端表里的终端计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，LAN 接口邻居表里的终端照旧登记进终端表；只出现在租约或保留地址里的终端不登记。
@@ -2308,6 +2311,21 @@ perf report
 `GET /api/devices/settings` 返回 `{"auto_cleanup_days": 30}`；`PUT /api/devices/settings` 的请求体同样，字段必填，0 到 3650 的整数，返回保存后的值。
 
 daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多天的终端的记录，条件同 11.5。默认 30 天，0 为关闭。只读模式不影响自动清理。见 [DEVICES.md](DEVICES.zh-CN.md) 第 9 节。
+
+### 11.7 给终端命名
+
+`PUT /api/devices/{mac}/name`
+
+```json
+{ "name": "办公室打印机" }
+```
+
+给清单里的一台终端起名称，按 MAC 地址保存：不需要有记录，终端表关着时也能用，删掉记录后名称还在。`name` 必填，最多 64 个字符，不能有控制字符；首尾空格会去掉，空串表示收回名称。`{mac}` 只接受 MAC 地址（格式同 11.2）。成功返回 200 和该终端的对象。见 [DEVICES.md](DEVICES.zh-CN.md) 第 10 节。
+
+| 状态 | 情况 |
+|---|---|
+| 400 | MAC 格式不对、不是单播地址，给的是 IP 地址，或者名称缺失、太长、有控制字符 |
+| 404 | 终端不在清单里 |
 
 ## 12. 设置
 

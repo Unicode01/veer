@@ -102,8 +102,10 @@ test('device rates reset when the table is off', () => {
   assert.equal(off.samples.size, 0);
 });
 
-test('device names fall back to the reservation remark', () => {
+test('device names: the given one, then the host name, then the reservation remark', () => {
   const app = loadDevices();
+  assert.equal(app.deviceDisplayName({ name: 'Study NAS', hostname: 'phone', reservation: { remark: 'printer' } }), 'Study NAS');
+  assert.equal(app.deviceDisplayName({ name: '', hostname: 'phone', reservation: { remark: 'printer' } }), 'phone');
   assert.equal(app.deviceDisplayName({ hostname: 'phone', reservation: { remark: 'printer' } }), 'phone');
   assert.equal(app.deviceDisplayName({ hostname: '', reservation: { remark: 'printer' } }), 'printer');
   assert.equal(app.deviceDisplayName({ mac: '02:00:00:00:00:0a' }), '');
@@ -168,22 +170,22 @@ test('device actions follow the table, the policy and the networks with reservat
     { id: 5, name: 'v6 only', bridge: 'br-v6', enabled: true, ipv4_enabled: false }
   ]).concat(app.pluginReservationNetworks('lan_core', [{ key: 'home', enabled: true, data: { bridge: 'br-home', enabled: true } }]));
   const plain = { mac: '02:00:00:00:00:0a', interface: 'br-lan', addresses: ['fe80::1', '192.168.1.20'] };
-  assert.deepEqual([...app.deviceActions(plain, { enabled: true, networks })], ['limit', 'block', 'reserve']);
-  assert.deepEqual([...app.deviceActions({ ...plain, blocked: true }, { enabled: true, networks })], ['limit', 'unblock', 'clear', 'reserve']);
-  assert.deepEqual([...app.deviceActions({ ...plain, download_kbps: 10_000 }, { enabled: true, networks })], ['limit', 'block', 'clear', 'reserve']);
-  assert.deepEqual([...app.deviceActions(plain, { enabled: false, networks })], ['reserve'], 'the table off: only the reservation');
-  assert.deepEqual([...app.deviceActions({ ...plain, reservation: { address: '192.168.1.20' } }, { enabled: false, networks })], []);
-  assert.deepEqual([...app.deviceActions({ ...plain, interface: 'br-home' }, { enabled: false, networks })], ['reserve'], 'a LAN whose DHCPv4 a plugin runs');
+  assert.deepEqual([...app.deviceActions(plain, { enabled: true, networks })], ['rename', 'limit', 'block', 'reserve']);
+  assert.deepEqual([...app.deviceActions({ ...plain, blocked: true }, { enabled: true, networks })], ['rename', 'limit', 'unblock', 'clear', 'reserve']);
+  assert.deepEqual([...app.deviceActions({ ...plain, download_kbps: 10_000 }, { enabled: true, networks })], ['rename', 'limit', 'block', 'clear', 'reserve']);
+  assert.deepEqual([...app.deviceActions(plain, { enabled: false, networks })], ['rename', 'reserve'], 'the table off: only the name and the reservation');
+  assert.deepEqual([...app.deviceActions({ ...plain, reservation: { address: '192.168.1.20' } }, { enabled: false, networks })], ['rename']);
+  assert.deepEqual([...app.deviceActions({ ...plain, interface: 'br-home' }, { enabled: false, networks })], ['rename', 'reserve'], 'a LAN whose DHCPv4 a plugin runs');
   // Other bridges, disabled networks and IPv6-only networks have no reservation.
   for (const iface of ['br-lan2', 'br-off', 'br-v6']) {
-    assert.deepEqual([...app.deviceActions({ ...plain, interface: iface }, { enabled: true, networks })], ['limit', 'block'], iface);
+    assert.deepEqual([...app.deviceActions({ ...plain, interface: iface }, { enabled: true, networks })], ['rename', 'limit', 'block'], iface);
   }
   // The lease's bridge counts when the device is offline; no IPv4 address, no reservation.
   const offline = { mac: '02:00:00:00:00:0b', interface: '', addresses: [], lease: { interface: 'br-lan', address: '192.168.1.50' } };
   assert.equal(app.deviceReservationNetwork(offline, networks).managedNetworkID, 3);
   assert.equal(app.deviceReservationAddress(offline), '192.168.1.50');
   assert.equal(app.deviceReservationAddress(plain), '192.168.1.20');
-  assert.deepEqual([...app.deviceActions({ ...plain, addresses: ['fe80::1'] }, { enabled: false, networks })], []);
+  assert.deepEqual([...app.deviceActions({ ...plain, addresses: ['fe80::1'] }, { enabled: false, networks })], ['rename']);
 });
 
 test('LANs of a plugin take reservations when its service has the action and DHCPv4 serves them', () => {
@@ -213,11 +215,11 @@ test('device records the daemon marks removable get a delete action last', () =>
   const app = loadDevices();
   const networks = app.managedReservationNetworks([{ id: 3, name: 'LAN', bridge: 'br-lan', enabled: true, ipv4_enabled: true }]);
   const offline = { mac: '02:00:00:00:00:0c', interface: '', addresses: [], online: false, sources: ['table', 'lease'], lease: { interface: 'br-lan', address: '192.168.1.50' } };
-  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: true, networks })], ['limit', 'block', 'reserve', 'remove']);
-  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: false, networks: [] })], ['remove'], 'the table off: the stored record still goes');
+  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: true, networks })], ['rename', 'limit', 'block', 'reserve', 'remove']);
+  assert.deepEqual([...app.deviceActions({ ...offline, removable: true }, { enabled: false, networks: [] })], ['rename', 'remove'], 'the table off: the stored record still goes');
   // The daemon decides: no flag (an older daemon), false, or a truthy non-boolean keep it.
   for (const removable of [undefined, false, 'true', 1]) {
-    assert.deepEqual([...app.deviceActions({ ...offline, removable }, { enabled: false, networks: [] })], [], String(removable));
+    assert.deepEqual([...app.deviceActions({ ...offline, removable }, { enabled: false, networks: [] })], ['rename'], String(removable));
   }
 });
 

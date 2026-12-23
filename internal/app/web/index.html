@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261223-7">
+    <link rel="stylesheet" href="style.css?v=20261223-8">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -86,20 +86,37 @@
         </div>
     </div>
 
-    <div id="deviceLimitModal" class="modal device-limit-modal" aria-hidden="true">
-        <form id="deviceLimitForm" class="modal-content device-limit-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceLimitTitle" aria-describedby="deviceLimitHint" tabindex="-1" novalidate>
+    <div id="deviceNameModal" class="modal" aria-hidden="true">
+        <form id="deviceNameForm" class="modal-content device-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceNameTitle" aria-describedby="deviceNameHint" tabindex="-1" novalidate>
+            <h2 id="deviceNameTitle" data-i18n="devices.name.title">Device name</h2>
+            <p id="deviceNameTarget" class="device-dialog-target mono"></p>
+            <label class="device-dialog-field" for="deviceNameInput">
+                <span data-i18n="devices.name.label">Name</span>
+                <input type="text" id="deviceNameInput" maxlength="64" autocomplete="off" spellcheck="false">
+            </label>
+            <p id="deviceNameHint" class="device-dialog-hint" data-i18n="devices.name.hint">The name belongs to the MAC address and stays when the IP address changes. Empty: the host name the device gives itself.</p>
+            <p id="deviceNameError" class="device-dialog-error" role="alert" hidden></p>
+            <div class="confirm-actions">
+                <button type="button" id="deviceNameCancelBtn" class="btn-cancel" data-i18n="common.cancel">Cancel</button>
+                <button type="submit" id="deviceNameSubmitBtn" data-i18n="common.save">Save</button>
+            </div>
+        </form>
+    </div>
+
+    <div id="deviceLimitModal" class="modal" aria-hidden="true">
+        <form id="deviceLimitForm" class="modal-content device-dialog" role="dialog" aria-modal="true" aria-labelledby="deviceLimitTitle" aria-describedby="deviceLimitHint" tabindex="-1" novalidate>
             <h2 id="deviceLimitTitle" data-i18n="devices.limit.title">Rate limit</h2>
-            <p id="deviceLimitTarget" class="device-limit-target mono"></p>
-            <label class="device-limit-field" for="deviceLimitUpload">
+            <p id="deviceLimitTarget" class="device-dialog-target mono"></p>
+            <label class="device-dialog-field" for="deviceLimitUpload">
                 <span data-i18n="devices.limit.upload">Upload (Mbit/s)</span>
                 <input type="text" id="deviceLimitUpload" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-placeholder="devices.limit.unlimited" placeholder="No limit">
             </label>
-            <label class="device-limit-field" for="deviceLimitDownload">
+            <label class="device-dialog-field" for="deviceLimitDownload">
                 <span data-i18n="devices.limit.download">Download (Mbit/s)</span>
                 <input type="text" id="deviceLimitDownload" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-placeholder="devices.limit.unlimited" placeholder="No limit">
             </label>
-            <p id="deviceLimitHint" class="device-limit-hint" data-i18n="devices.limit.hint">Empty or 0: no limit. Applies to IPv4 traffic through Egress NAT only.</p>
-            <p id="deviceLimitError" class="device-limit-error" role="alert" hidden></p>
+            <p id="deviceLimitHint" class="device-dialog-hint" data-i18n="devices.limit.hint">Empty or 0: no limit. Applies to IPv4 traffic through Egress NAT only.</p>
+            <p id="deviceLimitError" class="device-dialog-error" role="alert" hidden></p>
             <div class="confirm-actions">
                 <button type="button" id="deviceLimitCancelBtn" class="btn-cancel" data-i18n="common.cancel">Cancel</button>
                 <button type="submit" id="deviceLimitSubmitBtn" data-i18n="common.save">Save</button>
@@ -1338,14 +1355,14 @@
 
     <script defer src="js/core.js?v=20261223-3"></script>
     <script defer src="js/dom.js?v=20261220-3"></script>
-    <script defer src="js/i18n.js?v=20261223-7"></script>
+    <script defer src="js/i18n.js?v=20261223-8"></script>
     <script defer src="js/ui.js?v=20261223-2"></script>
     <script defer src="js/rules.js?v=20261223-2"></script>
     <script defer src="js/sites.js?v=20261223-2"></script>
     <script defer src="js/ranges.js?v=20261223-2"></script>
     <script defer src="js/egress_nats.js?v=20261223-2"></script>
     <script defer src="js/ipv6_assignments.js?v=20261223-2"></script>
-    <script defer src="js/devices.js?v=20261223-3"></script>
+    <script defer src="js/devices.js?v=20261223-4"></script>
     <script defer src="js/managed_networks.js?v=20261223-2"></script>
     <script defer src="js/workers.js?v=20261222-1"></script>
     <script defer src="js/plugins.js?v=20261223-3"></script>

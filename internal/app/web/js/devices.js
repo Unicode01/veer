@@ -47,9 +47,11 @@
     return { at, samples, rates };
   };
 
+  // The name given on this page (docs/DEVICES.md 10), else the host name of
+  // its lease, else its reservation's remark.
   app.deviceDisplayName = function deviceDisplayName(device) {
     if (!device) return '';
-    return String(device.hostname || (device.reservation && device.reservation.remark) || '');
+    return String(device.name || device.hostname || (device.reservation && device.reservation.remark) || '');
   };
 
   // A limit field as kbit/s: empty or 0 is no limit. Returns { kbps } or
@@ -109,13 +111,14 @@
     return (device.addresses || []).find((address) => IPV4_PATTERN.test(address)) || '';
   };
 
-  // The row's actions (docs/DEVICES.md 8.3, 9.5): limit, block or unblock
-  // and clear while the table is on; reserve on a network that takes it;
-  // delete when the daemon says the record may go.
+  // The row's actions (docs/DEVICES.md 8.3, 9.5, 10): a name for any device;
+  // limit, block or unblock and clear while the table is on; reserve on a
+  // network that takes it; delete when the daemon says the record may go.
   app.deviceActions = function deviceActions(device, context) {
     const ctx = context || {};
     const actions = [];
     if (!device) return actions;
+    actions.push('rename');
     if (ctx.enabled) {
       actions.push('limit', device.blocked ? 'unblock' : 'block');
       if (device.blocked || Number(device.upload_kbps) > 0 || Number(device.download_kbps) > 0) actions.push('clear');
@@ -192,8 +195,10 @@
   function nameCell(device) {
     const name = app.deviceDisplayName(device);
     const cell = app.createNode('td', { className: 'device-cell' });
+    // What the device calls itself stays in sight behind the name it was given.
+    const title = device.hostname && device.hostname !== name ? name + '\n' + device.hostname : name;
     cell.appendChild(name
-      ? app.createNode('span', { className: 'device-name', text: name, title: name })
+      ? app.createNode('span', { className: 'device-name', text: name, title })
       : app.createNode('span', { className: 'device-name cell-empty', text: app.t('devices.unnamed') }));
     cell.appendChild(app.createNode('span', { className: 'device-sub mono', text: device.mac }));
     return cell;
@@ -639,68 +644,104 @@
     if (done) app.notify('success', app.t('toast.created', { item: app.t('noun.managedNetworkReservation') }));
   }
 
-  // The limit dialog while it is open: { mac, focusReturn }. Each opening is
-  // an object of its own, so that a save knows whether its dialog is still
-  // the one on the page.
-  let limitDialog = null;
+  // The page's small dialogs work alike: the focus goes to the first field
+  // and back to where it was, an error stays in the dialog, and a save that
+  // ends after its dialog was closed is told in a notification.
+  //   fields       the inputs, in the order of the Tab key
+  //   describe     the line under the title, fill puts the values in
+  //   read         { value } or { error, field }
+  //   save         writes; saved and failed are the notifications' texts
+  function createDeviceDialog(id, options) {
+    const part = (name) => app.$(id + name);
+    const modal = part('Modal');
+    if (!modal) return { open() {} };
+    const form = part('Form');
+    const error = part('Error');
+    const cancel = part('CancelBtn');
+    const submit = part('SubmitBtn');
+    // An object of its own for each opening, so that a save knows whether its
+    // dialog is still the one on the page.
+    let current = null;
 
-  function openLimitDialog(device) {
-    const el = app.el;
-    if (!el.deviceLimitModal) return;
-    limitDialog = { mac: device.mac, focusReturn: document.activeElement };
-    el.deviceLimitTarget.textContent = deviceLabel(device);
-    el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
-    el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';
-    showLimitError('');
-    el.deviceLimitSubmitBtn.disabled = false;
-    el.deviceLimitModal.classList.add('active');
-    el.deviceLimitModal.setAttribute('aria-hidden', 'false');
-    el.deviceLimitUpload.focus();
-  }
-
-  function closeLimitDialog() {
-    const el = app.el;
-    if (!limitDialog) return;
-    const focusReturn = limitDialog.focusReturn;
-    limitDialog = null;
-    el.deviceLimitModal.classList.remove('active');
-    el.deviceLimitModal.setAttribute('aria-hidden', 'true');
-    if (focusReturn && typeof focusReturn.focus === 'function') focusReturn.focus();
-  }
-
-  function showLimitError(message) {
-    app.el.deviceLimitError.textContent = message;
-    app.el.deviceLimitError.hidden = !message;
-  }
-
-  async function submitLimit() {
-    const el = app.el;
-    const dialog = limitDialog;
-    const device = dialog && findDevice(dialog.mac);
-    if (!device || app.state.readOnly === true) return closeLimitDialog();
-    if (app.isRowPending('device', device.mac)) return undefined;
-    const up = app.parseDeviceLimitMbit(el.deviceLimitUpload.value);
-    const down = app.parseDeviceLimitMbit(el.deviceLimitDownload.value);
-    const bad = up.error || down.error;
-    if (bad) {
-      showLimitError(app.t(bad));
-      (up.error ? el.deviceLimitUpload : el.deviceLimitDownload).focus();
-      return;
+    function showError(message) {
+      error.textContent = message;
+      error.hidden = !message;
     }
-    // A button turned off loses the focus to the page, and the dialog its keys.
-    if (document.activeElement === el.deviceLimitSubmitBtn) el.deviceLimitForm.focus();
-    el.deviceLimitSubmitBtn.disabled = true;
-    const done = await putPolicy(device, { upload_kbps: up.kbps, download_kbps: down.kbps }, (e) => {
-      const message = errorMessage(e, 'update');
-      if (limitDialog === dialog) showLimitError(app.t('errors.saveFailed', { message }));
-      else app.notify('error', app.t('devices.toast.limitFailed', { name: deviceLabel(device), message }));
+
+    function open(device) {
+      current = { mac: device.mac, focusReturn: document.activeElement };
+      part('Target').textContent = options.describe(device);
+      options.fill(device);
+      showError('');
+      submit.disabled = false;
+      modal.classList.add('active');
+      modal.setAttribute('aria-hidden', 'false');
+      options.fields[0].focus();
+    }
+
+    function close() {
+      if (!current) return;
+      const focusReturn = current.focusReturn;
+      current = null;
+      modal.classList.remove('active');
+      modal.setAttribute('aria-hidden', 'true');
+      if (focusReturn && typeof focusReturn.focus === 'function') focusReturn.focus();
+    }
+
+    async function save() {
+      const dialog = current;
+      const device = dialog && findDevice(dialog.mac);
+      if (!device || app.state.readOnly === true) return close();
+      if (app.isRowPending('device', device.mac)) return undefined;
+      const input = options.read();
+      if (input.error) {
+        showError(input.error);
+        input.field.focus();
+        return undefined;
+      }
+      // A button turned off loses the focus to the page, and the dialog its keys.
+      if (document.activeElement === submit) form.focus();
+      submit.disabled = true;
+      const done = await options.save(device, input.value, (e) => {
+        const message = errorMessage(e, 'update');
+        if (current === dialog) showError(app.t('errors.saveFailed', { message }));
+        else app.notify('error', options.failed(device, message));
+      });
+      if (current === dialog) {
+        submit.disabled = false;
+        if (done) close();
+        else if (document.activeElement === form) submit.focus();
+      }
+      if (done) app.notify('success', options.saved(device, input.value));
+      return undefined;
+    }
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      save();
     });
-    if (limitDialog === dialog) {
-      el.deviceLimitSubmitBtn.disabled = false;
-      if (done) closeLimitDialog();
-      else if (document.activeElement === el.deviceLimitForm) el.deviceLimitSubmitBtn.focus();
-    }
-    if (done) app.notify('success', app.t('devices.toast.limited', { name: deviceLabel(device) }));
+    form.addEventListener('input', () => showError(''));
+    cancel.addEventListener('click', close);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) close();
+    });
+    modal.addEventListener('keydown', (e) => {
+      // These keys belong to an input method while it has a word open.
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+      // A repeat comes from the press that opened the dialog.
+      if (e.key === 'Enter' && e.repeat) e.preventDefault();
+      if (e.key !== 'Tab') return;
+      const items = options.fields.concat(cancel, submit).filter((item) => !item.disabled);
+      const [first, last] = e.shiftKey ? [items[items.length - 1], items[0]] : [items[0], items[items.length - 1]];
+      if (document.activeElement !== last && items.includes(document.activeElement)) return;
+      e.preventDefault();
+      first.focus();
+    });
+    return { open };
   }
 
   function runDeviceAction(button) {
@@ -709,7 +750,8 @@
     const device = findDevice(button.dataset.mac);
     if (!device || app.state.readOnly === true || app.isRowPending('device', device.mac)) return;
     switch (button.dataset.deviceAction) {
-      case 'limit': return openLimitDialog(device);
+      case 'rename': return nameDialog.open(device);
+      case 'limit': return limitDialog.open(device);
       case 'block': return blockDevice(device);
       case 'unblock': return unblockDevice(device);
       case 'clear': return clearDevicePolicy(device);
@@ -735,14 +777,9 @@
     clearDevicesFilter: app.$('clearDevicesFilter'),
     devicesPagination: app.$('devicesPagination'),
     noDevices: app.$('noDevices'),
-    deviceLimitModal: app.$('deviceLimitModal'),
-    deviceLimitForm: app.$('deviceLimitForm'),
-    deviceLimitTarget: app.$('deviceLimitTarget'),
     deviceLimitUpload: app.$('deviceLimitUpload'),
     deviceLimitDownload: app.$('deviceLimitDownload'),
-    deviceLimitError: app.$('deviceLimitError'),
-    deviceLimitCancelBtn: app.$('deviceLimitCancelBtn'),
-    deviceLimitSubmitBtn: app.$('deviceLimitSubmitBtn')
+    deviceNameInput: app.$('deviceNameInput')
   });
   if (app.el.devicesNoticeClose) {
     app.el.devicesNoticeClose.addEventListener('click', () => {
@@ -758,31 +795,38 @@
       if (button && !button.disabled) runDeviceAction(button);
     });
   }
-  if (app.el.deviceLimitForm) {
-    app.el.deviceLimitForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      submitLimit();
-    });
-    app.el.deviceLimitForm.addEventListener('input', () => showLimitError(''));
-    app.el.deviceLimitCancelBtn.addEventListener('click', closeLimitDialog);
-    app.el.deviceLimitModal.addEventListener('click', (e) => {
-      if (e.target === app.el.deviceLimitModal) closeLimitDialog();
-    });
-    app.el.deviceLimitModal.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        closeLimitDialog();
-      }
-      // A repeat comes from the press that opened the dialog.
-      if (e.key === 'Enter' && e.repeat) e.preventDefault();
-      if (e.key !== 'Tab') return;
-      const items = [app.el.deviceLimitUpload, app.el.deviceLimitDownload, app.el.deviceLimitCancelBtn, app.el.deviceLimitSubmitBtn].filter((item) => !item.disabled);
-      const [first, last] = e.shiftKey ? [items[items.length - 1], items[0]] : [items[0], items[items.length - 1]];
-      if (document.activeElement !== last && items.includes(document.activeElement)) return;
-      e.preventDefault();
-      first.focus();
-    });
-  }
+  const limitDialog = createDeviceDialog('deviceLimit', {
+    fields: [app.el.deviceLimitUpload, app.el.deviceLimitDownload],
+    describe: deviceLabel,
+    fill(device) {
+      app.el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
+      app.el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';
+    },
+    read() {
+      const up = app.parseDeviceLimitMbit(app.el.deviceLimitUpload.value);
+      const down = app.parseDeviceLimitMbit(app.el.deviceLimitDownload.value);
+      if (up.error) return { error: app.t(up.error), field: app.el.deviceLimitUpload };
+      if (down.error) return { error: app.t(down.error), field: app.el.deviceLimitDownload };
+      return { value: { upload_kbps: up.kbps, download_kbps: down.kbps } };
+    },
+    save: putPolicy,
+    saved: (device) => app.t('devices.toast.limited', { name: deviceLabel(device) }),
+    failed: (device, message) => app.t('devices.toast.limitFailed', { name: deviceLabel(device), message })
+  });
+  // docs/DEVICES.md 10: an empty name takes the given one back.
+  const nameDialog = createDeviceDialog('deviceName', {
+    fields: [app.el.deviceNameInput],
+    describe: (device) => [device.mac, (device.addresses || [])[0]].filter(Boolean).join(' · '),
+    fill(device) {
+      const own = app.deviceDisplayName(Object.assign({}, device, { name: '' }));
+      app.el.deviceNameInput.value = device.name || '';
+      app.el.deviceNameInput.placeholder = own || app.t('devices.unnamed');
+    },
+    read: () => ({ value: app.el.deviceNameInput.value.trim() }),
+    save: (device, name, onError) => runRowAction(device, () => app.apiCall('PUT', '/api/devices/' + device.mac + '/name', { name }), onError),
+    saved: (device, name) => (name ? app.t('devices.toast.named', { mac: device.mac, name }) : app.t('devices.toast.unnamed', { mac: device.mac })),
+    failed: (device, message) => app.t('devices.toast.nameFailed', { name: deviceLabel(device), message })
+  });
   if (app.paginationConfig) {
     app.paginationConfig.devices = { container: app.el.devicesPagination, pageSizes: [25, 50, 100], render: () => app.renderDevicesTable() };
     app.restorePageSize('devices');

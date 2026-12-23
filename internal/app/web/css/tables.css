@@ -1984,21 +1984,21 @@ tr.row-pending td {
     gap: 4px;
 }
 
-.device-limit-dialog {
+.device-dialog {
     text-align: left;
 }
 
-.device-limit-dialog:focus {
+.device-dialog:focus {
     outline: none;
 }
 
-.device-limit-dialog .device-limit-target {
+.device-dialog .device-dialog-target {
     margin-bottom: 14px;
     color: var(--ink-2);
     overflow-wrap: anywhere;
 }
 
-.device-limit-field {
+.device-dialog-field {
     display: grid;
     gap: 4px;
     margin-bottom: 10px;
@@ -2006,16 +2006,16 @@ tr.row-pending td {
     color: var(--ink-2);
 }
 
-.device-limit-dialog .device-limit-field input {
+.device-dialog .device-dialog-field input {
     margin-bottom: 0;
 }
 
-.device-limit-dialog .device-limit-hint {
+.device-dialog .device-dialog-hint {
     margin-bottom: 8px;
     font-size: var(--fs-xs);
 }
 
-.device-limit-dialog .device-limit-error {
+.device-dialog .device-dialog-error {
     margin-bottom: 8px;
     color: var(--danger-text, var(--text));
     font-size: var(--fs-sm);

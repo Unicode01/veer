@@ -321,9 +321,15 @@ pub fn collect_inventory(sources: &InventorySources<'_>, host: &dyn InventoryHos
         fdb: &fdb,
         names: &interface_names,
     });
+    // The list goes on without the names if the store cannot say them.
+    let mut names = sources.db.map(|db| veer_store::get_device_names(db)).transpose().unwrap_or_else(|err| {
+        log::printf!("devices: read the device names: {err:#}");
+        None
+    });
     let devices = devices
         .into_iter()
         .map(|mut view| {
+            view.name = names.as_mut().and_then(|names| names.remove(&format_mac(&view.mac))).unwrap_or_default();
             view.removable = crate::device_table::removal_refusal(&view).is_none();
             view
         })
