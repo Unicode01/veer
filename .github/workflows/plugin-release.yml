@@ -3,10 +3,10 @@ name: Plugin release gates
 # Two tiers; scripts/ci-changes.sh picks one per event.
 # - fast (a push to dev, a pull request): the portable Rust tests and
 #   checks, the WebUI tests, one shared Linux build, the root gates on that
-#   build (core-dataplane, privileged and vpn-cores, each in parallel parts)
-#   and the kernel load matrix. Only what a change can affect runs: a change
-#   to docs or Markdown alone runs the portable checks, one to the WebUI
-#   alone the Rust and WebUI tests.
+#   build (core-dataplane, privileged, vpn-cores and root-tests, each in
+#   parallel parts) and the kernel load matrix. Only what a change can
+#   affect runs: a change to docs or Markdown alone runs the portable
+#   checks, one to the WebUI alone the Rust and WebUI tests.
 # - full (a push to main, a manual run): every fast gate for any change,
 #   plus flow churn and the compatibility matrix: the distribution builds,
 #   the QEMU guests, the ARM64 and Ubuntu 22.04 runtime, and the optional
@@ -261,6 +261,38 @@ jobs:
         run: zstd -dc "$RUNNER_TEMP/gate-build.tar.zst" | tar -xmf - -C "$GITHUB_WORKSPACE"
       - name: Run core-dataplane-${{ matrix.part }}
         run: sudo env "PATH=$PATH" $(cat target/gate/gate.env) VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh core-dataplane-${{ matrix.part }}
+
+  root-tests:
+    needs: [changes, build]
+    if: needs.changes.outputs.code == 'true'
+    name: root-tests (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    # Every root test no other gate names, in two halves (about 6 minutes
+    # each).
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install root test dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang llvm linux-libc-dev iproute2 util-linux iputils-ping ethtool nftables tcpdump iperf3 curl kmod procps wireguard-tools python3 zstd
+          # Some modules the tests use may only be in the extra modules
+          # package. They are not loaded here: a test loads and unloads one.
+          if ! sudo modprobe -n -a ipip ip6_tunnel sch_cake sch_netem wireguard; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          fi
+      - uses: actions/download-artifact@v7
+        with:
+          name: gate-build
+          path: ${{ runner.temp }}
+      - name: Unpack the build
+        run: zstd -dc "$RUNNER_TEMP/gate-build.tar.zst" | tar -xmf - -C "$GITHUB_WORKSPACE"
+      - name: Run root-tests ${{ matrix.part }}
+        run: sudo env "PATH=$PATH" $(cat target/gate/gate.env) VEER_GATE_PREBUILT=1 sh scripts/verify-plugin-release.sh root-tests ${{ matrix.part }}
 
   privileged:
     needs: [changes, build]

@@ -608,6 +608,48 @@ fn previous_kernel_plugin_pipeline_object_tracks_definition_changes() {
     assert!(got.is_some() && !unchanged);
 }
 
+/// The bundled plugins' objects that run in the TC pipeline, relative to the
+/// bundled plugins directory. scripts/verify-kernel-load-matrix.py copies
+/// these files into its guests. Their -kfuncs and -direct builds need the
+/// veer_kfuncs module and are not here.
+const BUNDLED_PIPELINE_OBJECTS: &[(&str, &str)] = &[
+    ("multiwan", "multiwan/multiwan_steer.o"),
+    ("packet_observer", "packet_observer/packet_observer.o"),
+    ("pppoe_client", "pppoe_client/pppoe_tunnel.o"),
+    ("vpn_core", "vpn_core/tunnel_adapter.o"),
+    ("vpn_core", "vpn_core/vpn_steer.o"),
+];
+
+// Each bundled plugin object loaded the way the pipeline does it, next to a
+// loaded core object whose maps it shares: a verifier that rejects one fails
+// here first, instead of when a user turns the plugin on.
+// scripts/verify-kernel-load-matrix.py runs it on every pinned distribution
+// kernel.
+#[test]
+#[ignore = "root: loads the bundled plugin objects into the kernel"]
+fn root_load_bundled_pipeline_objects_smoke() {
+    use crate::kernel_plugin_xdp_linux::hash_plugin_runtime_source;
+
+    let _ = veer_ebpf::features::remove_memlock();
+    let mut spec = crate::kernel_runtime_linux::load_embedded_kernel_collection_spec(false).expect("load the embedded spec");
+    veer_ebpf::capacity::apply_map_capacities(&mut spec, veer_ebpf::capacity::MapCapacities::SMOKE, true, &veer_ebpf::capacity::MapNames::kernel()).unwrap();
+    let core = Collection::new_with_options(&spec, &CollectionOptions::kernel(HashMap::new())).unwrap_or_else(|err| panic!("load the core object: {err}"));
+    let pieces = crate::kernel_runtime_linux::lookup_kernel_collection_pieces(Some(&core)).unwrap();
+    let plugins = crate::plugin_integration_test_support::bundled_plugins_source_dir();
+    let mut cache = BTreeMap::new();
+    for (plugin, object) in BUNDLED_PIPELINE_OBJECTS {
+        let path = plugins.join(object);
+        let data = std::fs::read(&path).unwrap_or_else(|err| panic!("{plugin}: {} is not built (scripts/build-plugin-ebpf.sh): {err}", path.display()));
+        let declared = CollectionSpec::from_bytes(&data).unwrap_or_else(|err| panic!("{object}: {err}")).maps;
+        let (context, policy) = (declared.contains_key(KERNEL_TC_PLUGIN_CONTEXT_MAP_NAME), declared.contains_key(KERNEL_TC_POLICY_MAP_NAME));
+        let sha256 = hash_plugin_runtime_source(&data);
+        let loaded = load_plugin_object_for_pipeline(&mut cache, plugin, object, &path.to_string_lossy(), &sha256, &pieces, context, policy, &[], &[], &[], None, false)
+            .unwrap_or_else(|err| panic!("{object} on kernel {}: {err:#}", crate::kernel_runtime_linux::kernel_release()));
+        let programs = &loaded.coll.as_ref().unwrap().programs;
+        assert!(!programs.is_empty() && loaded.spec.programs.values().all(|program| program.program_type == ProgramType::SCHED_CLS), "{object}");
+    }
+}
+
 /// A spec of only these maps (veer-ebpf builds specs from objects, so this
 /// empties a parsed one; None when the TC object was not embedded).
 fn spec_with_maps(maps: &[(&str, MapType, u32, u32, u32)]) -> Option<CollectionSpec> {

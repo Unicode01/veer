@@ -7194,8 +7194,14 @@ mod tests {
             ("xdp", false, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
             ("xdp-stats", true, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
         ];
-        for (name, enable_traffic_stats, load, validate) in cases {
-            let spec = load(enable_traffic_stats).unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
+        let mut specs: Vec<(&str, Result<CollectionSpec>, Validate)> = cases.map(|(name, stats, load, validate)| (name, load(stats), validate)).into();
+        // What device_table loads instead, as far as this kernel can pace.
+        for (name, traffic_stats) in [("tc-devices", false), ("tc-devices-stats", true)] {
+            let settings = KernelLoadSettings { traffic_stats, terminals: true, terminal_pacing: kernel_terminal_pacing_available(), tcp_latency: true, bridge_kfunc: false };
+            specs.push((name, load_embedded_kernel_collection_spec_with_settings(settings), validate_kernel_collection_spec));
+        }
+        for (name, spec, validate) in specs {
+            let spec = spec.unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
             validate(Some(&spec)).unwrap_or_else(|err| panic!("{name}: validate embedded collection spec: {err:#}"));
             // With the IPv6 maps sized, and as the one-entry placeholders of
             // a runtime without IPv6 rules.

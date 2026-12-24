@@ -9,12 +9,13 @@
 # VEER_BINARY).
 #
 # usage: verify-plugin-release.sh
-#   [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]
+#   [portable|privileged|flow-churn|core-dataplane|root-tests|stability|performance|wireguard|all]
 # (all: every profile but wireguard, which the platform-runtime job runs)
 # The CI jobs run parts of three profiles in parallel, the same checks
 # split: portable = portable-rust + portable-checks + portable-web,
 # core-dataplane = core-dataplane-kernel + core-dataplane-daemon,
-# privileged = privileged-plugins + privileged-pppoe + privileged-system.
+# privileged = privileged-plugins + privileged-pppoe + privileged-system,
+# root-tests = root-tests 1/2 + root-tests 2/2.
 #   verify-plugin-release.sh build <dir>
 # builds what the root profiles run once (below), for jobs that run them
 # with VEER_GATE_PREBUILT=1 and the paths <dir>/gate.env names.
@@ -959,6 +960,41 @@ run_core_dataplane() {
 	run_core_dataplane_daemon
 }
 
+# The root tests that need more than this gate gives them, which are run by
+# hand: the first two the veer_kfuncs module (VEER_RUN_KFUNCS_TESTS), the
+# third a delegated cgroup of its own; the others are the Rust half of a
+# comparison with the Go daemon and do nothing without the other half.
+root_tests_by_hand='
+	kernel_tc_flow_cache_linux::root_tests::root_bridge_kfunc_follows_vlan_filtering_and_spanning_tree_ports
+	kernel_tc_flow_cache_linux::root_tests::root_bridge_kfunc_tags_replies_for_a_vlan_device_on_the_bridge
+	plugin_host_sandbox_linux::tests::root_delegated_cgroup_with_handed_over_workers
+	kernel_plugin_xdp_linux::live_tests::root_kernel_plugin_live
+	kernel_runtime_hotrestart_linux::tests::handoff::root_hot_restart_interop_with_go
+	plugin_control_net_journal::linux_tests::root_journal_interop
+	plugin_host_preflight::tests::root_plugin_host_feature_availability_matches_go
+	procmgr_workers::live_tests::root_live_go_rust_userspace_hand_off'
+
+# root-tests [part/parts]: every ignored root_ test of veer-app that no
+# script here (scripts/verify-*) names, so a new one runs without being added
+# anywhere. Parts take turns over the sorted names.
+run_root_tests() {
+	require_core_dataplane
+	need_app_test
+	part=${1:-1/1}
+	case "$part" in
+		[1-9]/[1-9]) ;;
+		*) fail "root-tests takes part/parts, as in 1/2" ;;
+	esac
+	# shellcheck disable=SC2086
+	require_rust_names "root tests run by hand" "$APP_TEST" $root_tests_by_hand
+	grep -ho '[a-z0-9_:]*::root_[a-z0-9_]*' "$ROOT_DIR"/scripts/verify-*.sh "$ROOT_DIR"/scripts/verify-*.py | sort -u >"$TMP_DIR/root-named"
+	"$APP_TEST" --list --ignored | sed -n 's/^\(.*::root_[a-z0-9_]*\): test$/\1/p' | sort -u >"$TMP_DIR/root-all"
+	remaining=$(comm -23 "$TMP_DIR/root-all" "$TMP_DIR/root-named" |
+		awk -v part="${part%/*}" -v parts="${part#*/}" 'NR % parts == part % parts')
+	[ -n "$remaining" ] || fail "no root tests left for part $part"
+	run_rust "root tests no other gate names, part $part" "root-tests-${part%/*}" "$remaining"
+}
+
 # The WireGuard WAN and core NAT test of the platform-runtime job (the Go
 # test drives a daemon through its API: the Rust veer).
 run_wireguard() {
@@ -1286,6 +1322,9 @@ case "$PROFILE" in
 	core-dataplane-daemon)
 		run_core_dataplane_daemon
 		;;
+	root-tests)
+		run_root_tests "${2:-}"
+		;;
 	build)
 		run_build "${2:-}"
 		;;
@@ -1303,12 +1342,13 @@ case "$PROFILE" in
 		run_privileged
 		run_flow_churn
 		run_core_dataplane
+		run_root_tests
 		run_stability
 		run_performance
 		;;
 	*)
-		printf 'usage: %s [portable|privileged|flow-churn|core-dataplane|stability|performance|wireguard|all]\n' "$0" >&2
-		printf '       %s [portable-rust|portable-checks|portable-web|privileged-plugins|privileged-pppoe|privileged-system|core-dataplane-kernel|core-dataplane-daemon]\n' "$0" >&2
+		printf 'usage: %s [portable|privileged|flow-churn|core-dataplane|root-tests|stability|performance|wireguard|all]\n' "$0" >&2
+		printf '       %s [portable-rust|portable-checks|portable-web|privileged-plugins|privileged-pppoe|privileged-system|core-dataplane-kernel|core-dataplane-daemon|root-tests PART/PARTS]\n' "$0" >&2
 		printf '       %s build <dir>\n' "$0" >&2
 		exit 2
 		;;
