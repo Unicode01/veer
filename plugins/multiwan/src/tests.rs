@@ -656,7 +656,7 @@ fn nptv6_tracks_wan_core_pd_prefix_changes_and_lan_core_prefix() {
     assert_eq!(t0["out_interface"], json!("eth1"));
     assert!(t0["ipv6"].is_null(), "must not publish ipv6 before pd_prefix arrives");
     let st0 = h.query("status", json!({}));
-    assert!(st0["wans"][0]["ipv6_note"].as_str().unwrap().contains("pd_prefix"));
+    assert!(st0["wans"][0]["ipv6_note"].as_str().unwrap().contains("the ISP delegates"));
 
     // 2. wan_core delegates 2001:db8:aa00::/56 and emits resource.changed -> explicit NPTv6 published!
     *pd_state.lock().unwrap() = "2001:db8:aa00::/56".to_string();
@@ -687,6 +687,14 @@ fn nptv6_tracks_wan_core_pd_prefix_changes_and_lan_core_prefix() {
         t2["ipv6"],
         json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:bb00::/56"})
     );
+
+    // 4. The line redials and has no prefix for now -> the old one is not kept; the next one is taken up.
+    for (pd, want) in [("", Value::Null), ("2001:db8:cc00::/56", json!({"mode": "nptv6", "lan_prefix": "2001:db8:1::/64", "prefix": "2001:db8:cc00::/56"}))] {
+        *pd_state.lock().unwrap() = pd.to_string();
+        h.run(MsgKind::Event, "onRecordEvent", json!({"events": [{"plugin_id": "wan_core", "resource": "status", "key": "isp2"}]})).unwrap();
+        h.fire_timer("mwan_reconcile").unwrap();
+        assert_eq!(fake.data("egress_target_plans", "wan2")["ipv6"], want, "{pd:?}");
+    }
 }
 
 #[test]

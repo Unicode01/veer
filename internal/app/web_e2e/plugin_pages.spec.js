@@ -1810,11 +1810,13 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
     ipv6_mode: ['off', 'route', 'nptv6'][i % 3], ipv6_lan_prefix: i % 3 === 2 ? fullV6Prefix : '', ipv6_prefix: i % 3 === 2 ? fullV6Prefix : '',
     probe_mode: i === 7 ? 'ping' : ['http', 'tcp', 'ping'][i % 3], probe_targets: i === 7 ? ['223.5.5.5', '1.1.1.1'] : [longURL, longURL.replace('https', 'http')].slice(0, 1 + (i % 2)),
     probe_port: 443, expected_status: 0, resolver_ip: '', remark: longNode } }));
+  const waiting = 'WAN wan3: NPTv6 waiting for the prefix the ISP delegates';
   const status = { enabled: true, active: true, healthy_wans: 6, enabled_wans: 8, active_tier: 1, active_rules: 15, total_rules: 15, steer_interfaces: ['br-lan'],
-    warnings: ['WAN ' + longKey + ': NPTv6 waiting for wan_core pd_prefix ' + fullV6Prefix], missing_interfaces: ['br-guest-' + longKey.slice(0, 20)],
+    warnings: ['WAN ' + longKey + ': NPTv6 prefix invalid: ' + fullV6Prefix, waiting], missing_interfaces: ['br-guest-' + longKey.slice(0, 20)],
     wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, wan_id: w.data.wan_id, egress_id: 63001 + i, tier: w.data.tier, weight: w.data.weight,
       share_percent: Math.round(100 / 8), ring_slots: 32, role: ['active', 'standby', 'down', 'disabled'][i % 4], probe_mode: w.data.probe_mode, probe_targets: w.data.probe_targets,
-      ipv6_mode: w.data.ipv6_mode, ipv6_prefix: w.data.ipv6_prefix, egress_target: { bytes_in: i === 3 ? 0 : 123456789 * (i + 1), bytes_out: i === 3 ? 0 : 987654321 * (i + 1), active_flows: 12, ipv6: { status: 'pending' } },
+      ipv6_mode: w.data.ipv6_mode, ipv6_lan_prefix: w.data.ipv6_lan_prefix, ipv6_prefix: i === 2 ? '' : w.data.ipv6_prefix, ipv6_note: i === 2 ? waiting : '',
+      ...(i === 7 ? { wan_id: 'isp8', pd_prefix: '2001:db8:aa00::/56' } : {}), egress_target: { bytes_in: i === 3 ? 0 : 123456789 * (i + 1), bytes_out: i === 3 ? 0 : 987654321 * (i + 1), active_flows: 12, ipv6: { status: 'pending' } },
       tcp_latency: i % 2 ? undefined : { samples: 12345, late: 67, median_us: 23400, p90_us: 181000 },
       health: { ewma_rtt_ms: 12 + i, last_error: i % 4 === 2 ? longError : '', override_mode: i === 3 ? 'down' : 'auto' } })),
     events: Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 60000, kind: i % 2 ? 'failover' : 'probe_down', wan: wans[i % 8].key + '-' + longKey, detail: longError })) };
@@ -1851,6 +1853,8 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
   await page.screenshot({ path: testInfo.outputPath('multiwan.png'), fullPage: true });
   await expectTip(page, frame, frame.locator('main > .veer-stack > .veer-context .mwan-title-row .veer-tip'), 'new_flows');
   await expect(frame.locator('.mwan-note.is-error')).toContainText(text('找不到这些 LAN 接口', 'LAN interfaces not found'));
+  await expect(frame.locator('.mwan-notes')).toContainText(text('等待运营商分配 IPv6 前缀', 'waiting for the ISP to delegate an IPv6 prefix'));
+  await expect(frame.locator('.mwan-notes')).not.toContainText(waiting);
 
   // Every row of the settings is full: no hole beside or between the fields.
   const lan = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true });
@@ -1903,6 +1907,14 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
   await expect(linePrefix).toBeHidden();
   await wanEd.getByLabel(text('IPv6 出口模式', 'IPv6 Egress Mode'), { exact: true }).selectOption('nptv6');
   await expect(linePrefix).toBeVisible();
+  // Left blank, the prefix of a line of wan_core follows what the ISP delegates.
+  await expect(linePrefix).toHaveAttribute('placeholder', '2001:db8:aa00::/56');
+  const wanID = wanEd.getByLabel(text('wan_core 状态 ID', 'wan_core Status ID'), { exact: true });
+  await wanID.fill('isp9');
+  await expect(linePrefix).toHaveAttribute('placeholder', text('自动', 'Automatic'));
+  await wanID.fill('isp8');
+  await expect(linePrefix).toHaveAttribute('placeholder', text('自动', 'Automatic') + ' (2001:db8:aa00::/56)');
+  await wanID.fill('');
   await expectTip(page, frame, wanEd.locator('.mwan-label').filter({ hasText: text('优先级层级', 'Priority Tier') }).locator('.veer-tip'), '8');
   await expectCleanLayout(page, frame, 'multiwan editor');
   // Another member asks before the edits are dropped.

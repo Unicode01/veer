@@ -368,7 +368,7 @@ pub fn compile(
                         ipv6_notes.insert(w.key.clone(), note.clone());
                         warnings.push(note);
                     } else if w.ipv6_prefix.is_empty() {
-                        let note = format!("WAN {}: NPTv6 waiting for wan_core pd_prefix", w.key);
+                        let note = format!("WAN {}: NPTv6 waiting for the prefix the ISP delegates", w.key);
                         ipv6_notes.insert(w.key.clone(), note.clone());
                         warnings.push(note);
                     } else {

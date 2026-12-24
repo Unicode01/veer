@@ -93,6 +93,9 @@
           'state.forced': '{{state}}（手动启用）',
           'ipv6.short.route': '路由',
           'ipv6.short.nptv6': '前缀转换',
+          'ipv6.waitLine': 'WAN {name}：等待运营商分配 IPv6 前缀，在此之前分到这条线路的 IPv6 按默认路由走。',
+          'ipv6.waitLan': 'WAN {name}：还不知道 LAN 的 IPv6 前缀，在此之前分到这条线路的 IPv6 按默认路由走。',
+          'ipv6.linePrefixAuto': '自动',
           'ipv6.status.pending': '等待中',
           'ipv6.status.running': '运行中',
           'ipv6.status.down': '不可用',
@@ -227,7 +230,7 @@
           'help.weight': '1–100；同一层级内按权重分配新连接。',
           'help.tier': '1 最高，8 为备用：低层级的 WAN 全部故障时才启用更高层级。',
           'help.ipv6WanLanPrefix': 'NPTv6 的内侧前缀；留空沿用全局设置。',
-          'help.ipv6LinePrefix': 'NPTv6 的外侧前缀；留空时跟踪 wan_core 的 pd_prefix。',
+          'help.ipv6LinePrefix': 'NPTv6 的外侧前缀。关联了 wan_core 状态 ID 时可以留空：自动使用运营商分配给这条线路的前缀，重拨后换了前缀也会跟着更新。',
           'help.probeTargets': '最多 4 个，逗号分隔。',
           'help.probePort': '目标没有写端口时使用。',
           'help.expectedStatus': '0 表示任意 2xx/3xx。',
@@ -270,8 +273,8 @@
           'error.targets': '非 link 探测模式必须提供 1-4 个探测目标。',
           'error.probeParams': '探测间隔 (5-3600)、超时 (200-15000) 或阈值 (1-20) 超出范围。',
           'error.matchValue': '匹配值格式无效（请检查 IPv4/IPv6 CIDR、MAC 地址或接口名）。',
-          'error.ipv6Prefix': 'IPv6 前缀必须为显式 /1../64 CIDR（不支持 "auto"，留空即可自动跟踪 wan_core pd_prefix）。',
-          'error.nptv6Source': 'NPTv6 模式必须提供显式线路 IPv6 前缀，或关联 wan_core ID 以跟踪 pd_prefix。',
+          'error.ipv6Prefix': '请填写带长度的 IPv6 前缀，长度 /1 到 /64，例如 2001:db8:aa00::/56；要自动使用运营商分配的前缀，请留空。',
+          'error.nptv6Source': 'NPTv6 需要线路的 IPv6 前缀：请填写前缀，或填写 wan_core 状态 ID 以自动使用运营商分配的前缀。',
           'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。'
         },
         'en-US': {
@@ -289,6 +292,9 @@
           'state.forced': '{{state}} (forced up)',
           'ipv6.short.route': 'routed',
           'ipv6.short.nptv6': 'NPTv6',
+          'ipv6.waitLine': 'WAN {name}: waiting for the ISP to delegate an IPv6 prefix; until then IPv6 meant for this line takes the default route.',
+          'ipv6.waitLan': 'WAN {name}: the IPv6 prefix of the LAN is not known yet; until then IPv6 meant for this line takes the default route.',
+          'ipv6.linePrefixAuto': 'Automatic',
           'ipv6.status.pending': 'waiting',
           'ipv6.status.running': 'running',
           'ipv6.status.down': 'down',
@@ -423,7 +429,7 @@
           'help.weight': '1–100; new connections in a tier are shared by weight.',
           'help.tier': '1 is highest, 8 is backup: a higher tier is used only when every WAN in the lower tiers is down.',
           'help.ipv6WanLanPrefix': 'Inner NPTv6 prefix; blank uses the global setting.',
-          'help.ipv6LinePrefix': 'Outer NPTv6 prefix; blank tracks the wan_core pd_prefix.',
+          'help.ipv6LinePrefix': 'Outer NPTv6 prefix. With a wan_core status ID it can stay blank: the prefix the ISP delegates to this line is used, and followed when it changes after a redial.',
           'help.probeTargets': 'Up to 4, comma-separated.',
           'help.probePort': 'Used when a target has no port.',
           'help.expectedStatus': '0 accepts any 2xx/3xx.',
@@ -466,8 +472,8 @@
           'error.targets': 'Provide 1 to 4 probe targets for ping, TCP or HTTP probing.',
           'error.probeParams': 'Probe interval (5-3600), timeout (200-15000) or thresholds (1-20) out of range.',
           'error.matchValue': 'Invalid match value (check IPv4/IPv6 CIDR, MAC address, or interface name).',
-          'error.ipv6Prefix': 'IPv6 prefix must be an explicit /1../64 CIDR ("auto" is not allowed; leave empty to track wan_core pd_prefix).',
-          'error.nptv6Source': 'NPTv6 requires an explicit line IPv6 prefix or a wan_core ID to track pd_prefix.',
+          'error.ipv6Prefix': 'Enter an IPv6 prefix with its length, /1 to /64, for example 2001:db8:aa00::/56; leave it blank to use the prefix the ISP delegates.',
+          'error.nptv6Source': 'NPTv6 needs the IPv6 prefix of the line: enter it, or enter a wan_core status ID to use the prefix the ISP delegates.',
           'error.targetWan': 'Select a target WAN member when action is Pin to WAN.'
         }
       };
@@ -901,10 +907,14 @@
       const PROBE_DEFAULT_TARGETS = '223.5.5.5, 1.1.1.1';
       const PROBE_PLACEHOLDERS = { ping: '223.5.5.5, 1.1.1.1', tcp: '223.5.5.5:443, 1.1.1.1:443', http: 'https://example.com/generate_204', link: '' };
       let lastProbeMode = 'ping';
+      let autoPrefix = { wan: '', prefix: '' };
       function syncWanFields() {
         const mode = wProbeMode.value;
         fwIpv6LanPrefix.hidden = wIpv6Mode.value !== 'nptv6';
         fwIpv6Prefix.hidden = wIpv6Mode.value !== 'nptv6';
+        const wanId = wWanId.value.trim();
+        wIpv6Prefix.placeholder = !wanId ? '2001:db8:aa00::/56'
+          : T('ipv6.linePrefixAuto') + (autoPrefix.prefix && autoPrefix.wan === wanId ? ' (' + autoPrefix.prefix + ')' : '');
         fwProbeTargets.hidden = mode === 'link';
         fwProbePort.hidden = mode !== 'tcp';
         fwExpStatus.hidden = mode !== 'http';
@@ -922,6 +932,7 @@
         syncWanFields();
       });
       wIpv6Mode.addEventListener('change', syncWanFields);
+      wWanId.addEventListener('input', syncWanFields);
 
       // Rule editor inputs
       const ruleEditor = h('div', { className: 'mwan-editor', hidden: true });
@@ -1057,6 +1068,8 @@
         wIpv6Mode.value = d.ipv6_mode || 'off';
         wIpv6LanPrefix.value = d.ipv6_lan_prefix || '';
         wIpv6Prefix.value = d.ipv6_prefix || '';
+        const known = (statusData.wans || []).find(function (w) { return rec && w.key === rec.key; }) || {};
+        autoPrefix = { wan: known.wan_id || '', prefix: known.pd_prefix || '' };
         wProbeMode.value = d.probe_mode || 'ping';
         wProbeTargets.value = (d.probe_targets || (wProbeMode.value === 'ping' ? ['223.5.5.5', '1.1.1.1'] : [])).join(', ');
         wProbePort.value = String(d.probe_port || 443);
@@ -1339,7 +1352,14 @@
       }
 
       function renderWans() {
-        const warnings = (statusData.warnings || []).map(function (w) { return note(w, 'warn'); });
+        // A line that only waits for a prefix says so in the language of the panel.
+        const waits = {};
+        (statusData.wans || []).forEach(function (w) {
+          if (w.ipv6_note && w.ipv6_mode === 'nptv6' && !(w.ipv6_lan_prefix && w.ipv6_prefix)) {
+            waits[w.ipv6_note] = T(w.ipv6_lan_prefix ? 'ipv6.waitLine' : 'ipv6.waitLan', { name: w.name || w.key });
+          }
+        });
+        const warnings = (statusData.warnings || []).map(function (w) { return note(waits[w] || w, 'warn'); });
         if ((statusData.missing_interfaces || []).length) {
           warnings.push(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
         }
@@ -1651,6 +1671,7 @@
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
         attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
         syncTitles();
+        syncWanFields();
         renderAll();
       });
 
