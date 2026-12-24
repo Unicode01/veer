@@ -401,23 +401,22 @@ pub fn pick_default_egress_interface(host: &Host) -> Option<String> {
             }
         }
     }
-    let links = host.call("net.link.list", json!([])).ok()?;
-    let mut fallback_up: Option<String> = None;
-    for link in js::array(&links) {
-        let name = js::text(g(&link, "name"));
-        if name.is_empty() || name == "lo" {
-            continue;
-        }
-        let (v4, v6) = extract_addrs_from_link(&link, false);
-        if v4.is_some() || v6.is_some() {
-            return Some(name);
-        }
-        if fallback_up.is_none() && js::is_true(g(&link, "up")) {
-            let (pv4, pv6) = extract_addrs_from_link(&link, true);
-            if pv4.is_some() || pv6.is_some() {
-                fallback_up = Some(name);
-            }
-        }
-    }
-    fallback_up
+    let links = js::array(&host.call("net.link.list", json!([])).ok()?);
+    let links: Vec<&Value> = links.iter().filter(|link| !matches!(js::text(g(link, "name")).as_str(), "" | "lo")).collect();
+    let has_address = |link: &Value, allow_private: bool| {
+        let (v4, v6) = extract_addrs_from_link(link, allow_private);
+        v4.is_some() || v6.is_some()
+    };
+    // A line whose cable is out keeps its address, and may not be all there is.
+    let public = || links.iter().filter(|link| has_address(link, false));
+    let private = || links.iter().filter(|link| js::is_true(g(link, "up")) && has_address(link, true));
+    let link = public().find(|link| link_usable(link)).or_else(|| public().next());
+    let link = link.or_else(|| private().find(|link| link_usable(link))).or_else(|| private().next())?;
+    Some(js::text(g(link, "name")))
+}
+
+/// Whether an interface can carry traffic: switched on and with a carrier. A
+/// pulled cable leaves `up` as it is and shows in `oper_state` only.
+fn link_usable(link: &Value) -> bool {
+    js::is_true(g(link, "up")) && !matches!(js::text(g(link, "oper_state")).as_str(), "down" | "lower-layer-down" | "not-present")
 }

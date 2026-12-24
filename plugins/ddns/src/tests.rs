@@ -283,6 +283,38 @@ fn ip_filtering_and_text_extraction() {
     assert!(extract_ip_from_text("not an ip").is_none());
 }
 
+/// Without a WAN of the WAN plugin to go by.
+#[test]
+fn the_line_with_a_carrier_is_the_one_to_go_out_by() {
+    let env = TestEnv::new(false);
+    let host = env.fake.host();
+    // In the order of the kernel.
+    let links = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = links.clone();
+    env.fake.adapter("net.link.list", move |_args| Ok(Value::Array(listed.lock().unwrap().clone())));
+    let line = |name: &str, address: &str, up: bool, oper_state: &str| {
+        let link = json!({"name": name, "up": up, "oper_state": oper_state, "addresses": [address]});
+        let mut links = links.lock().unwrap();
+        match links.iter_mut().find(|link| link["name"] == name) {
+            Some(known) => *known = link,
+            None => links.push(link),
+        }
+    };
+    let chosen = || crate::ip::pick_default_egress_interface(&host).unwrap_or_default();
+    line("eth0", "192.168.7.2/24", true, "down");
+    assert_eq!(chosen(), "eth0", "the only address");
+    line("eth1", "192.168.8.2/24", true, "up");
+    assert_eq!(chosen(), "eth1", "behind a router");
+    line("wan1", "1.2.3.4/24", true, "down");
+    assert_eq!(chosen(), "wan1", "the only public address");
+    line("wan2", "1.2.4.4/24", true, "unknown");
+    assert_eq!(chosen(), "wan2");
+    line("wan1", "1.2.3.4/24", true, "up");
+    assert_eq!(chosen(), "wan1");
+    line("wan1", "1.2.3.4/24", false, "down");
+    assert_eq!(chosen(), "wan2");
+}
+
 #[test]
 fn credential_redaction_strips_all_secret_fields() {
     let creds = Credentials {
