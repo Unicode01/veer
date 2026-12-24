@@ -47,3 +47,27 @@ fn three_safety_backups_are_kept() {
     assert_eq!(left(), [of(1), of(4), name.clone()]);
     assert!(valid_saved_name(&name) && !valid_saved_name("../veer-before-restore.tar.gz") && !valid_saved_name("veer-before-restore/x.tar.gz"));
 }
+
+#[test]
+fn a_restore_that_is_not_staged_leaves_no_saved_state() {
+    let install = Install::new("alpha");
+    let (file, _) = install.backup(true);
+    let opened = open_host_backup(&file, &install.path("opened"), &install.host).unwrap();
+    let older = paths::join(&install.host.ensure_backup_dir().unwrap(), &format!("{SAFETY_BACKUP_PREFIX}-20260101-000000.tar.gz"));
+    std::fs::write(&older, b"old").unwrap();
+    let database = std::fs::read(opened.database()).unwrap();
+    for whole in [false, true] {
+        let info = HostBackupInfo { store: veer_store::ENGINE_NAME.into(), ..Default::default() };
+        let safety_backup = make_safety_backup(install.db(), &install.host, info).unwrap();
+        let saved = paths::join(&install.host.backup_dir(), &safety_backup);
+        if whole {
+            std::fs::write(opened.database(), &database).unwrap();
+        } else {
+            std::fs::remove_file(opened.database()).unwrap();
+        }
+        let config = std::fs::read(opened.config()).unwrap();
+        let staged = stage_saved_restore(&opened, &install.host, &HostRestoreChoice { config, panel_access: false, safety_backup });
+        assert_eq!((staged.is_ok(), std::path::Path::new(&saved).exists()), (whole, whole), "{:?}", staged.err());
+        assert!(std::path::Path::new(&older).exists());
+    }
+}

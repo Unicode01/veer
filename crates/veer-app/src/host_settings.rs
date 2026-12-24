@@ -394,7 +394,7 @@ impl HostSettings {
         }
         let safety_backup = make_safety_backup(self.database()?, &self.paths, self.info())?;
         let choice = HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() };
-        let id = stage_host_restore(&candidate.opened, &self.paths, &choice)?;
+        let id = stage_saved_restore(&candidate.opened, &self.paths, &choice)?;
         if let Err(err) = drop_old_safety_backups(&self.paths, &safety_backup, &candidate.file_name) {
             veer_gocompat::log::printf!("settings: remove the oldest saved state: {err:#}");
         }
@@ -530,6 +530,17 @@ pub fn make_safety_backup(db: &Db, host: &HostPaths, info: HostBackupInfo) -> Re
     create_host_backup(db, host, &HostBackupOptions { include_secrets: true, info }, &paths::join(&dir, &name))
         .map_err(|err| anyhow!("back up the state before the restore: {err:#}"))?;
     Ok(name)
+}
+
+/// Stages a restore whose safety backup was just made. That goes again when
+/// nothing is staged: the state it holds is still there, and each try would
+/// leave one more on a disk that may be too full for a restore already.
+pub fn stage_saved_restore(opened: &OpenedHostBackup, host: &HostPaths, choice: &HostRestoreChoice) -> Result<String> {
+    stage_host_restore(opened, host, choice).inspect_err(|_| {
+        if valid_saved_name(&choice.safety_backup) {
+            let _ = std::fs::remove_file(paths::join(&host.backup_dir(), &choice.safety_backup));
+        }
+    })
 }
 
 /// Once a restore is staged: of the saved states, the one `made` for it and

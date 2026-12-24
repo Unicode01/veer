@@ -13,7 +13,7 @@ use veer_gocompat::json::GoValue;
 use veer_gocompat::time::GoTime;
 
 use super::{read_body, reply};
-use crate::api::{api_listen_addr, listen_tcp, panel_reaches_remote_clients, ApiDeps};
+use crate::api::{api_listen_addr, listen_address, listen_tcp, panel_reaches_remote_clients, ApiDeps};
 use crate::api_listener::api_addr_ip;
 use crate::api_tls::{load_x509_key_pair, resolve_panel_tls_path};
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
@@ -211,7 +211,7 @@ fn free_to_listen(now: &str, next: &str) -> Result<()> {
         return Ok(());
     }
     let mut field = "web_port";
-    if let (Ok(now), Ok(next)) = (now.parse::<SocketAddr>(), next.parse::<SocketAddr>()) {
+    if let (Ok(now), Ok(next)) = (listen_address(now), listen_address(next)) {
         if now.port() == next.port() {
             // The panel itself may be all that is in the way.
             let table = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
@@ -416,7 +416,13 @@ mod tests {
             assert_eq!((refused.code, refused.field.as_str()), ("port_in_use", "web_bind"), "{next}");
         }
         free_to_listen(&now.to_string(), &format!("127.0.0.3:{}", now.port())).unwrap();
+        let named = format!("localhost:{}", now.port());
+        assert!(free_to_listen(&named, &every).is_err());
         drop(other);
         free_to_listen(&now.to_string(), &every).unwrap();
+        // The address by its name, the way config.json may have it.
+        for (now, next) in [(&named, &every), (&now.to_string(), &named)] {
+            free_to_listen(now, next).unwrap();
+        }
     }
 }

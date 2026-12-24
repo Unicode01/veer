@@ -16,9 +16,9 @@ use crate::host_backup::{
     create_host_backup, host_backup_file_name, host_backup_info, installed_plugins, open_host_backup, HostBackupOptions, HostPaths, OpenDb, WorkDir,
 };
 use crate::host_restore::{
-    address_on_this_host, cancel_host_restore, last_host_restore, pending_host_restore, restored_config, stage_host_restore, HostRestoreChoice,
+    address_on_this_host, cancel_host_restore, last_host_restore, pending_host_restore, restored_config, HostRestoreChoice,
 };
-use crate::host_settings::{compare_plugins, drop_old_safety_backups, is_newer_release, make_safety_backup};
+use crate::host_settings::{compare_plugins, drop_old_safety_backups, is_newer_release, make_safety_backup, stage_saved_restore};
 use crate::kernel_module_cli::kernel_helper_cli_install_dir;
 use crate::model::Config;
 use crate::plugin_state_backup::paths;
@@ -213,7 +213,9 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
     };
     let whole = db.is_some();
     drop(db);
-    stage_host_restore(&opened, &host, &HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() })?;
+    let choice = HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() };
+    let removed = if safety_backup.is_empty() { "" } else { ", and the state just saved is removed again" };
+    stage_saved_restore(&opened, &host, &choice).map_err(|err| anyhow!("nothing was changed{removed}: {err:#}"))?;
     if whole {
         if let Err(err) = drop_old_safety_backups(&host, &safety_backup, &veer_gocompat::filepath::base(&archive)) {
             let _ = writeln!(stderr, "warning: the oldest saved state is not removed: {err:#}");
@@ -231,7 +233,7 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
             let _ = writeln!(stderr, "warning: this host does not have that address now: unless the restored settings bring it up, the restore is undone");
         }
     }
-    let _ = writeln!(stdout, "the restore waits for the next start: restart the veer service to apply it, or drop it with `veer backup cancel`");
+    let _ = writeln!(stdout, "the restore waits for the next start, and also replaces the rules, networks and plugin data changed until then: restart the veer service to apply it, or drop it with `veer backup cancel`");
     Ok(())
 }
 
