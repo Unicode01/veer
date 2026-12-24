@@ -371,3 +371,73 @@ fn root_plugin_ipv6_assignment_plan_linux_integration() {
     assert_plan_route_absent("2001:db8:130::/60");
     assert!(!ops.snapshot_ipv6_assignment_counters().contains_key(&bridge.attrs.name), "router advertiser remains after plan removal");
 }
+
+/// The kernel of a host on the LAN goes on using a router until its lifetime
+/// ends, so an assignment that goes takes its router back.
+#[test]
+#[ignore = "root: links, routes and router advertisements in a network namespace of its own"]
+fn root_a_removed_ipv6_assignment_is_no_router_any_more() {
+    if crate::plugin_integration_test_support::run_in_isolated_netns(module_path!(), "root_a_removed_ipv6_assignment_is_no_router_any_more") {
+        return;
+    }
+    plan_link_up("lo");
+    plan_add_link("veerwan0", netlink::LinkKind::Dummy);
+    let bridge = plan_add_link("br-lan", netlink::LinkKind::Bridge(Default::default()));
+    let mut link_local = netlink::parse_addr("fe80::1/64").unwrap();
+    link_local.flags |= IFA_F_NODAD;
+    netlink::addr_replace(Some(&bridge), &mut link_local).unwrap();
+    run(&["ip", "link", "add", "lanport", "type", "veth", "peer", "name", "host0"]);
+    // The host is in the router's namespace, so the router's address is a
+    // local one to it.
+    for (name, value) in [("accept_ra", "2"), ("accept_ra_from_local", "1"), ("autoconf", "1"), ("accept_dad", "0")] {
+        std::fs::write(format!("/proc/sys/net/ipv6/conf/host0/{name}"), value).unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+    run(&["ip", "link", "set", "lanport", "master", "br-lan", "up"]);
+    run(&["ip", "link", "set", "host0", "up"]);
+    let host = || {
+        let show = |args: &[&str]| String::from_utf8(std::process::Command::new("ip").args(args).output().unwrap().stdout).unwrap();
+        (show(&["-6", "route", "show", "default", "dev", "host0"]), show(&["-6", "addr", "show", "dev", "host0", "scope", "global"]))
+    };
+    let wait = |what: &str, done: &dyn Fn(&str, &str) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (routes, addresses) = host();
+            if done(&routes, &addresses) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}: routes {routes:?} addresses {addresses:?}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    let ops = Arc::new(new_linux_ipv6_assignment_net_ops());
+    let rt = new_managed_ipv6_assignment_runtime(ops.clone());
+    let assignment = crate::model::IPv6Assignment {
+        id: 1,
+        parent_interface: "veerwan0".into(),
+        target_interface: "br-lan".into(),
+        parent_prefix: "2001:db8:120::/60".into(),
+        assigned_prefix: "2001:db8:120:5::/64".into(),
+        enabled: true,
+        upstream_routed: true,
+        gateway_cidr: "2001:db8:120:5::1/60".into(),
+        ..Default::default()
+    };
+    for round in 1..=2 {
+        rt.reconcile(std::slice::from_ref(&assignment)).unwrap();
+        wait("the host takes the router", &|routes, addresses| routes.contains("via fe80::1") && addresses.contains("2001:db8:120:5:") && !addresses.contains("deprecated"));
+        // A process that hands over to the next one says nothing.
+        if round == 1 {
+            ops.services.close().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(host().0.contains("via fe80::1"), "{:?}", host());
+            rt.reconcile(&[]).unwrap();
+            continue;
+        }
+        let begun = std::time::Instant::now();
+        rt.reconcile(&[]).unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(1), "{:?}", begun.elapsed());
+        wait("the host lets it go", &|routes, addresses| routes.is_empty() && addresses.contains("deprecated"));
+    }
+    rt.close().unwrap();
+}

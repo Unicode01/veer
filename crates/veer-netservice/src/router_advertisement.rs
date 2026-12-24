@@ -41,6 +41,10 @@ pub(crate) const IPV6_RA_MAX_RDNSS_SERVERS: usize = 8;
 /// lifetime, which this covers.
 pub(crate) const IPV6_RA_STALE_PREFIX_RETENTION: Duration = Duration::from_secs(4 * 3600);
 pub(crate) const IPV6_RA_MAX_STALE_PREFIXES: usize = 16;
+/// How often an advertiser that stops for good says so (RFC 4861's
+/// MAX_FINAL_RTR_ADVERTISEMENTS), and how far apart: whoever stops it waits.
+pub(crate) const IPV6_RA_FINAL_COUNT: usize = 3;
+pub(crate) const IPV6_RA_FINAL_INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) const IPV6_NEXT_HEADER_ICMPV6: u8 = 58;
 pub(crate) const ICMPV6_TYPE_ROUTER_SOLICIT: u8 = 133;
 pub(crate) const ICMPV6_TYPE_ROUTER_ADVERTISEMENT: u8 = 134;
@@ -91,26 +95,78 @@ pub(crate) fn retire_ipv6_ra_prefixes(
     current: &[String],
     now: Instant,
 ) -> HashMap<String, Instant> {
-    let advertised: std::collections::HashSet<String> =
-        current.iter().filter_map(|prefix| canonical_ipv6_ra_prefix(prefix)).collect();
+    let keys = |prefixes: &[String]| prefixes.iter().filter_map(|prefix| canonical_ipv6_ra_prefix(prefix)).collect();
+    retire(stale, keys(previous), keys(current), IPV6_RA_STALE_PREFIX_RETENTION, IPV6_RA_MAX_STALE_PREFIXES, now)
+}
+
+/// The same for the DNS servers: hosts keep one for as long as the last
+/// advertisement that named it said.
+pub(crate) fn retire_ipv6_ra_dns_servers(
+    stale: Option<&HashMap<String, Instant>>,
+    previous: &[String],
+    current: &[String],
+    now: Instant,
+) -> HashMap<String, Instant> {
+    let keys = |servers: &[String]| {
+        advertised_dns_servers(servers).iter().filter_map(|server| goip::parse_ip(server)).map(|ip| goip::ip_string(&ip)).collect()
+    };
+    retire(stale, keys(previous), keys(current), IPV6_RDNSS_LIFETIME, IPV6_RA_MAX_RDNSS_SERVERS, now)
+}
+
+/// Several assignments on one interface may bring more servers than one
+/// option carries; the first ones go out.
+fn advertised_dns_servers(servers: &[String]) -> &[String] {
+    &servers[..servers.len().min(IPV6_RA_MAX_RDNSS_SERVERS)]
+}
+
+fn retire(
+    stale: Option<&HashMap<String, Instant>>,
+    previous: Vec<String>,
+    advertised: Vec<String>,
+    retention: Duration,
+    limit: usize,
+    now: Instant,
+) -> HashMap<String, Instant> {
     let mut out: HashMap<String, Instant> = stale
         .into_iter()
         .flatten()
-        .filter(|(prefix, until)| !advertised.contains(*prefix) && now < **until)
-        .map(|(prefix, until)| (prefix.clone(), *until))
+        .filter(|(key, until)| !advertised.contains(*key) && now < **until)
+        .map(|(key, until)| (key.clone(), *until))
         .collect();
-    for key in previous.iter().filter_map(|prefix| canonical_ipv6_ra_prefix(prefix)) {
+    for key in previous {
         if !advertised.contains(&key) {
-            out.insert(key, now + IPV6_RA_STALE_PREFIX_RETENTION);
+            out.insert(key, now + retention);
         }
     }
-    while out.len() > IPV6_RA_MAX_STALE_PREFIXES {
-        let oldest = out.iter().min_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0))).map(|(prefix, _)| prefix.clone());
+    while out.len() > limit {
+        let oldest = out.iter().min_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0))).map(|(key, _)| key.clone());
         if let Some(oldest) = oldest {
             out.remove(&oldest);
         }
     }
     out
+}
+
+/// What an interface no longer advertises, each with the time until which
+/// advertisements still take it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stale {
+    pub prefixes: HashMap<String, Instant>,
+    pub dns_servers: HashMap<String, Instant>,
+}
+
+impl Stale {
+    /// After the interface went from advertising `previous` to `current`.
+    pub(crate) fn retire(&self, previous: &RAConfig, current: &RAConfig, now: Instant) -> Stale {
+        Stale {
+            prefixes: retire_ipv6_ra_prefixes(Some(&self.prefixes), &previous.prefixes, &current.prefixes, now),
+            dns_servers: retire_ipv6_ra_dns_servers(Some(&self.dns_servers), &previous.dns_servers, &current.dns_servers, now),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.dns_servers.is_empty()
+    }
 }
 
 /// Go `isIPv6RouterSolicitationFrame`: ICMPv6 type 133 code 0 with hop
@@ -152,8 +208,12 @@ pub(crate) struct IPv6RouterAdvertisementState {
     pub src_ip: Ipv6Addr,
     pub dst_ip: Ipv6Addr,
     pub config: RAConfig,
-    /// Prefixes to deprecate (zero lifetimes).
+    /// Prefixes to deprecate and DNS servers to take back (zero lifetimes).
     pub deprecated: Vec<String>,
+    pub retired_dns_servers: Vec<String>,
+    /// The last advertisement of an advertiser that stops for good: this is
+    /// no router any more, and all it advertised is taken back.
+    pub last: bool,
     /// When the advertisement is built, for the lifetimes that count down.
     pub now: SystemTime,
 }
@@ -175,6 +235,8 @@ pub(crate) fn new_ipv6_router_advertisement_state(
         dst_ip: IPV6_ALL_NODES_LINK_LOCAL,
         config: config.clone(),
         deprecated: Vec::new(),
+        retired_dns_servers: Vec::new(),
+        last: false,
         now,
     }
 }
@@ -183,12 +245,13 @@ pub(crate) fn new_ipv6_router_advertisement_state(
 /// checksum. Options: PIOs, PIOs of deprecated prefixes, RIOs, RDNSS,
 /// source link-layer address, MTU.
 pub(crate) fn build_ipv6_router_advertisement_payload(state: &IPv6RouterAdvertisementState) -> anyhow::Result<Vec<u8>> {
+    let left = |lifetime: Duration| if state.last { Duration::ZERO } else { lifetime };
     let mut body = vec![0u8; 12];
     body[0] = IPV6_RA_CUR_HOP_LIMIT;
     if state.config.managed {
         body[1] |= 0x80;
     }
-    body[2..4].copy_from_slice(&(IPV6_RA_ROUTER_LIFETIME.as_secs() as u16).to_be_bytes());
+    body[2..4].copy_from_slice(&(left(IPV6_RA_ROUTER_LIFETIME).as_secs() as u16).to_be_bytes());
     for prefix_text in &state.config.prefixes {
         let (_, prefix) =
             goip::parse_cidr(prefix_text).map_err(|_| anyhow!("invalid router advertisement prefix {}", quote(prefix_text)))?;
@@ -196,7 +259,7 @@ pub(crate) fn build_ipv6_router_advertisement_payload(state: &IPv6RouterAdvertis
             return Err(anyhow!("router advertisements require /64 prefixes, got {}", quote(prefix_text)));
         }
         let (valid, preferred) = ipv6_ra_prefix_lifetimes(&state.config, prefix_text, state.now);
-        body.extend(build_ipv6_prefix_info_option(&prefix.ip, valid, preferred));
+        body.extend(build_ipv6_prefix_info_option(&prefix.ip, left(valid), left(preferred)));
     }
     for prefix_text in &state.deprecated {
         // A valid lifetime of 0 only shortens a host's longer remaining one
@@ -212,13 +275,13 @@ pub(crate) fn build_ipv6_router_advertisement_payload(state: &IPv6RouterAdvertis
     for route_text in &state.config.routes {
         let (_, route) =
             goip::parse_cidr(route_text).map_err(|_| anyhow!("invalid router advertisement route {}", quote(route_text)))?;
-        body.extend(build_ipv6_route_info_option(&route, IPV6_RA_ROUTER_LIFETIME));
+        body.extend(build_ipv6_route_info_option(&route, left(IPV6_RA_ROUTER_LIFETIME)));
     }
     if !state.config.dns_servers.is_empty() {
-        // Several assignments on one interface may bring more servers than
-        // one option carries; the first ones go out.
-        let servers = &state.config.dns_servers[..state.config.dns_servers.len().min(IPV6_RA_MAX_RDNSS_SERVERS)];
-        body.extend(build_ipv6_rdnss_option(servers, IPV6_RDNSS_LIFETIME)?);
+        body.extend(build_ipv6_rdnss_option(advertised_dns_servers(&state.config.dns_servers), left(IPV6_RDNSS_LIFETIME))?);
+    }
+    if !state.retired_dns_servers.is_empty() {
+        body.extend(build_ipv6_rdnss_option(&state.retired_dns_servers, Duration::ZERO)?);
     }
     if state.mac.len() >= 6 {
         body.extend(build_ipv6_source_lla_option(&state.mac));
@@ -344,9 +407,8 @@ pub(crate) fn build_ipv6_mtu_option(mtu: i32) -> Vec<u8> {
 
 pub(crate) struct AdvertiserState {
     pub config: RAConfig,
-    /// Prefixes this interface no longer has, each with the time until which
-    /// advertisements still deprecate it.
-    pub stale: HashMap<String, Instant>,
+    /// What this interface no longer has.
+    pub stale: Stale,
     pub current_rs_fd: Option<i32>,
     pub rs_listening_since: Option<Instant>,
     pub last_issue_text: String,
@@ -370,6 +432,8 @@ pub(crate) struct Signals {
     pub wake: bool,
     pub rs_wake: bool,
     pub stop: bool,
+    /// With `stop`: say so on the way out.
+    pub withdraw: bool,
 }
 
 /// Go `ipv6RouterAdvertisementRuntimeState`.
@@ -394,7 +458,7 @@ impl IPv6RouterAdvertiser {
         IPv6RouterAdvertiser {
             state: Mutex::new(AdvertiserState {
                 config: config.clone(),
-                stale: HashMap::new(),
+                stale: Stale::default(),
                 current_rs_fd: None,
                 rs_listening_since: None,
                 last_issue_text: String::new(),
@@ -429,7 +493,7 @@ impl IPv6RouterAdvertiser {
         self.lock().config.clone()
     }
 
-    /// Go `update`: applies config; a change retires the prefixes no longer
+    /// Go `update`: applies config; a change retires what is no longer
     /// advertised and triggers an advertisement at once.
     pub(crate) fn update(&self, config: &RAConfig) -> bool {
         {
@@ -437,35 +501,35 @@ impl IPv6RouterAdvertiser {
             if state.config == *config {
                 return false;
             }
-            let previous = std::mem::take(&mut state.config.prefixes);
-            state.stale = retire_ipv6_ra_prefixes(Some(&state.stale), &previous, &config.prefixes, Instant::now());
+            state.stale = state.stale.retire(&state.config, config, Instant::now());
             state.config = config.clone();
         }
         self.trigger();
         true
     }
 
-    /// Go `adoptStalePrefixes`: takes over the prefixes an earlier
-    /// advertiser on the same interface stopped with.
-    pub(crate) fn adopt_stale_prefixes(&self, stale: Option<&HashMap<String, Instant>>, now: Instant) {
+    /// Go `adoptStalePrefixes`: takes over what an earlier advertiser on the
+    /// same interface stopped with.
+    pub(crate) fn adopt_stale(&self, stale: &Stale, now: Instant) {
         let mut state = self.lock();
-        state.stale = retire_ipv6_ra_prefixes(stale, &[], &state.config.prefixes, now);
+        state.stale = stale.retire(&RAConfig::default(), &state.config, now);
     }
 
     /// Go `stalePrefixesOnStop`: what the next advertiser on this interface
-    /// must deprecate: everything this one advertised or still deprecates.
-    pub(crate) fn stale_prefixes_on_stop(&self, now: Instant) -> HashMap<String, Instant> {
+    /// must take back: everything this one advertised or still takes back.
+    pub(crate) fn stale_on_stop(&self, now: Instant) -> Stale {
         let state = self.lock();
-        retire_ipv6_ra_prefixes(Some(&state.stale), &state.config.prefixes, &[], now)
+        state.stale.retire(&state.config, &RAConfig::default(), now)
     }
 
     /// Go `deprecatedPrefixes`: the stale prefixes still to deprecate, sorted.
     pub(crate) fn deprecated_prefixes(&self, now: Instant) -> Vec<String> {
-        let state = self.lock();
-        let mut out: Vec<String> =
-            state.stale.iter().filter(|(_, until)| now < **until).map(|(prefix, _)| prefix.clone()).collect();
-        out.sort();
-        out
+        still_stale(&self.lock().stale.prefixes, now)
+    }
+
+    /// The DNS servers still to take back, sorted.
+    pub(crate) fn retired_dns_servers(&self, now: Instant) -> Vec<String> {
+        still_stale(&self.lock().stale.dns_servers, now)
     }
 
     /// Go `trigger`: an advertisement at once (coalesced).
@@ -550,6 +614,12 @@ impl IPv6RouterAdvertiser {
     }
 }
 
+fn still_stale(stale: &HashMap<String, Instant>, now: Instant) -> Vec<String> {
+    let mut out: Vec<String> = stale.iter().filter(|(_, until)| now < **until).map(|(key, _)| key.clone()).collect();
+    out.sort();
+    out
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use self::linux::is_link_gone_or_down_error;
 
@@ -584,9 +654,9 @@ mod linux {
     }
 
     /// Go `sendIPv6RouterAdvertisement`.
-    fn send_ipv6_router_advertisement(config: &RAConfig, deprecated: Vec<String>) -> anyhow::Result<()> {
+    fn send_ipv6_router_advertisement(config: &RAConfig, deprecated: Vec<String>, retired_dns_servers: Vec<String>, last: bool) -> anyhow::Result<()> {
         let mut state = resolve_ipv6_router_advertisement_state(config)?;
-        state.deprecated = deprecated;
+        (state.deprecated, state.retired_dns_servers, state.last) = (deprecated, retired_dns_servers, last);
         let payload = build_ipv6_router_advertisement_payload(&state)?;
         let frame = build_ipv6_router_advertisement_frame(&state, &payload)?;
         sys::send_packet_frame(libc::ETH_P_IPV6 as u16, state.if_index, &IPV6_ALL_NODES_MAC, &frame)
@@ -619,19 +689,43 @@ mod linux {
         }
 
         /// Go `stop`: the solicitation socket belongs to its listener, which
-        /// closes it on its way out.
-        pub(crate) fn stop(&self) {
-            self.signals().stop = true;
+        /// closes it on its way out. `withdraw` tells the hosts first that
+        /// this is no router any more: they would go on using it, its
+        /// prefixes and its DNS servers for half an hour and longer.
+        pub(crate) fn stop(&self, withdraw: bool) {
+            {
+                let mut signals = self.signals();
+                signals.withdraw = withdraw;
+                signals.stop = true;
+            }
             self.signal_cv.notify_all();
             self.runner.stop();
+        }
+
+        /// The last advertisements. From the thread that sends the others, so
+        /// that none of a next advertiser on the interface comes before them.
+        fn withdraw(&self) {
+            let config = self.snapshot();
+            let now = Instant::now();
+            let (deprecated, dns_servers) = (self.deprecated_prefixes(now), self.retired_dns_servers(now));
+            for sent in 0..IPV6_RA_FINAL_COUNT {
+                if sent > 0 {
+                    std::thread::sleep(IPV6_RA_FINAL_INTERVAL);
+                }
+                // Nobody hears it on an interface that is down or gone.
+                if send_ipv6_router_advertisement(&config, deprecated.clone(), dns_servers.clone(), true).is_err() {
+                    return;
+                }
+            }
         }
 
         /// Go `send`.
         fn send(&self) {
             let config = self.snapshot();
-            let deprecated = self.deprecated_prefixes(Instant::now());
-            self.lock().last_send_attempt = Some(Instant::now());
-            match send_ipv6_router_advertisement(&config, deprecated) {
+            let now = Instant::now();
+            let (deprecated, dns_servers) = (self.deprecated_prefixes(now), self.retired_dns_servers(now));
+            self.lock().last_send_attempt = Some(now);
+            match send_ipv6_router_advertisement(&config, deprecated, dns_servers, false) {
                 Err(err) => {
                     let now = Instant::now();
                     let should_log = {
@@ -669,6 +763,10 @@ mod linux {
                     let mut signals = self.signals();
                     loop {
                         if signals.stop {
+                            if signals.withdraw {
+                                drop(signals);
+                                self.withdraw();
+                            }
                             return;
                         }
                         if std::mem::take(&mut signals.wake) {

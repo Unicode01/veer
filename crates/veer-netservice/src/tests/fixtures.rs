@@ -554,6 +554,8 @@ fn ra_state(v: &Value) -> IPv6RouterAdvertisementState {
             prefix_lifetimes: lifetimes,
         },
         deprecated: strings(&v["deprecated"]),
+        retired_dns_servers: Vec::new(),
+        last: false,
         now: ra_now(),
     }
 }

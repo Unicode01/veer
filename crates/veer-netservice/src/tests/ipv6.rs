@@ -304,6 +304,8 @@ fn ra_state(config: RAConfig) -> IPv6RouterAdvertisementState {
         dst_ip: v6("ff02::1"),
         config,
         deprecated: Vec::new(),
+        retired_dns_servers: Vec::new(),
+        last: false,
         now: SystemTime::now(),
     }
 }
@@ -426,6 +428,61 @@ fn payload_deprecates_stale_prefixes() {
         .collect();
     assert_eq!(lifetimes[&v6("2001:db8:2::")], (5400, 2700));
     assert_eq!(lifetimes[&v6("2001:db8:1::")], (0, 0));
+}
+
+/// With DNS on the router itself, a new delegated prefix is a new server
+/// address, and the old one is gone.
+#[test]
+fn advertiser_takes_back_dns_servers_it_stops_advertising() {
+    let config = |servers: &[&str]| RAConfig { target_interface: "br-lan".into(), dns_servers: strings(servers), ..Default::default() };
+    let advertiser = IPv6RouterAdvertiser::new(&config(&["2001:db8:1::1", "fd00::1"]));
+    assert!(advertiser.retired_dns_servers(Instant::now()).is_empty());
+    advertiser.update(&config(&["2001:db8:2::1", "fd00:0::1"]));
+    assert_eq!(advertiser.retired_dns_servers(Instant::now()), ["2001:db8:1::1"], "one that is written another way is still there");
+    let later = Instant::now() + IPV6_RDNSS_LIFETIME + Duration::from_secs(1);
+    assert!(advertiser.retired_dns_servers(later).is_empty(), "no host has it any more");
+
+    let mut state = ra_state(advertiser.snapshot());
+    state.retired_dns_servers = advertiser.retired_dns_servers(Instant::now());
+    let (_, options) = ra_options(&build_ipv6_router_advertisement_payload(&state).unwrap());
+    let rdnss = find(&options, 25);
+    assert_eq!(rdnss.len(), 2);
+    assert_eq!((u32_at(&rdnss[0], 4), u32_at(&rdnss[1], 4)), (1800, 0));
+    assert_eq!(rdnss[1][8..], v6("2001:db8:1::1").octets());
+
+    // It comes back, also with another advertiser on the interface.
+    advertiser.update(&config(&["2001:db8:1::1"]));
+    assert_eq!(advertiser.retired_dns_servers(Instant::now()), ["2001:db8:2::1", "fd00::1"]);
+    let next = IPv6RouterAdvertiser::new(&config(&["fd00::1"]));
+    next.adopt_stale(&advertiser.stale_on_stop(Instant::now()), Instant::now());
+    assert_eq!(next.retired_dns_servers(Instant::now()), ["2001:db8:1::1", "2001:db8:2::1"]);
+
+    // One option names eight. What did not go out is not taken back.
+    let many: Vec<String> = (1..=12).map(|i| format!("2001:db8:3::{i:x}")).collect();
+    let gone = retire_ipv6_ra_dns_servers(None, &many, &[], Instant::now());
+    assert_eq!(gone.len(), 8);
+    assert!(many[..8].iter().all(|server| gone.contains_key(server)), "{gone:?}");
+}
+
+/// What an advertiser that stops for good says last.
+#[test]
+fn the_last_advertisement_takes_everything_back() {
+    let mut state = ra_state(RAConfig {
+        target_interface: "br-lan".into(),
+        prefixes: strings(&["2001:db8:2::/64"]),
+        routes: strings(&["2001:db8::/48"]),
+        dns_servers: strings(&["2001:db8:2::1"]),
+        ..Default::default()
+    });
+    state.deprecated = strings(&["2001:db8:1::/64"]);
+    state.retired_dns_servers = strings(&["2001:db8:1::1"]);
+    state.last = true;
+    let (body, options) = ra_options(&build_ipv6_router_advertisement_payload(&state).unwrap());
+    assert_eq!(u16::from_be_bytes([body[2], body[3]]), 0, "router lifetime");
+    let pio = find(&options, 3);
+    assert_eq!(pio.iter().map(|o| (u32_at(o, 4), u32_at(o, 8))).collect::<Vec<_>>(), [(0, 0), (0, 0)]);
+    assert_eq!(find(&options, 24).iter().map(|o| u32_at(o, 4)).collect::<Vec<_>>(), [0]);
+    assert_eq!(find(&options, 25).iter().map(|o| u32_at(o, 4)).collect::<Vec<_>>(), [0, 0]);
 }
 
 /// The state an advertisement goes out with used to keep only the prefixes

@@ -66,7 +66,8 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     let manager = IPv6Manager::new();
     let iface = "veerra-nonexist";
     let ensure = |prefix: &str| {
-        manager.ensure_ra(&RAConfig { target_interface: iface.into(), prefixes: vec![prefix.into()], ..Default::default() }).unwrap();
+        let dns_servers = vec![prefix.replace("::/64", "::1")];
+        manager.ensure_ra(&RAConfig { target_interface: iface.into(), prefixes: vec![prefix.into()], dns_servers, ..Default::default() }).unwrap();
         manager.advertiser(iface).unwrap()
     };
     let deprecated = |adv: &IPv6RouterAdvertiser| adv.deprecated_prefixes(Instant::now()).join(",");
@@ -75,6 +76,7 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     manager.delete_ra(iface).unwrap();
     let renumbered = ensure("2001:db8:2::/64");
     assert_eq!(deprecated(&renumbered), "2001:db8:1::/64");
+    assert_eq!(renumbered.retired_dns_servers(Instant::now()), ["2001:db8:1::1"]);
     manager.delete_ra(iface).unwrap();
     let back = ensure("2001:db8:1::/64");
     assert_eq!(deprecated(&back), "2001:db8:2::/64");

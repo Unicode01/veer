@@ -7,17 +7,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::dhcpv6::IPv6DHCPv6Server;
-use crate::router_advertisement::{retire_ipv6_ra_prefixes, IPv6RouterAdvertiser};
+use crate::router_advertisement::{IPv6RouterAdvertiser, Stale};
 use crate::types::{DHCPv6Config, IPv6RuntimeCounter, RAConfig};
 
 #[derive(Default)]
 struct Services {
     advertisers: HashMap<String, Arc<IPv6RouterAdvertiser>>,
-    /// Per interface, the prefixes a stopped advertiser must still
-    /// deprecate. While a PPPoE WAN redials, the LAN assignment and its
-    /// advertiser go away; the new delegated prefix comes back as a new
-    /// advertiser, which must deprecate the old one.
-    stale_prefixes: HashMap<String, HashMap<String, Instant>>,
+    /// Per interface, what a stopped advertiser advertised. While a PPPoE WAN
+    /// redials, the LAN assignment and its advertiser go away; the new
+    /// delegated prefix comes back as a new advertiser, which must deprecate
+    /// the old one for the hosts that did not hear the last word of the
+    /// stopped one.
+    stale: HashMap<String, Stale>,
     dhcpv6: HashMap<String, Arc<IPv6DHCPv6Server>>,
 }
 
@@ -61,8 +62,9 @@ impl IPv6Manager {
             return Ok(());
         }
         let advertiser = Arc::new(IPv6RouterAdvertiser::new(config));
-        let stale = services.stale_prefixes.remove(&config.target_interface);
-        advertiser.adopt_stale_prefixes(stale.as_ref(), Instant::now());
+        if let Some(stale) = services.stale.remove(&config.target_interface) {
+            advertiser.adopt_stale(&stale, Instant::now());
+        }
         services.advertisers.insert(config.target_interface.clone(), advertiser.clone());
         advertiser.start();
         drop(services);
@@ -74,27 +76,28 @@ impl IPv6Manager {
         Ok(())
     }
 
-    /// Stops the interface's advertiser; what it advertised is deprecated
-    /// by the next advertiser on the interface.
+    /// Stops the interface's advertiser for good: it takes back what it
+    /// advertised, and so does the next advertiser on the interface.
     pub fn delete_ra(&self, target_interface: &str) -> anyhow::Result<()> {
         let advertiser = {
             let mut services = self.lock();
             let advertiser = services.advertisers.remove(target_interface);
             let now = Instant::now();
-            services.stale_prefixes.retain(|_, stale| {
-                *stale = retire_ipv6_ra_prefixes(Some(stale), &[], &[], now);
+            let nothing = RAConfig::default();
+            services.stale.retain(|_, stale| {
+                *stale = stale.retire(&nothing, &nothing, now);
                 !stale.is_empty()
             });
             if let Some(advertiser) = &advertiser {
-                let stale = advertiser.stale_prefixes_on_stop(now);
+                let stale = advertiser.stale_on_stop(now);
                 if !stale.is_empty() {
-                    services.stale_prefixes.insert(target_interface.to_string(), stale);
+                    services.stale.insert(target_interface.to_string(), stale);
                 }
             }
             advertiser
         };
         if let Some(advertiser) = advertiser {
-            advertiser.stop();
+            advertiser.stop(true);
         }
         Ok(())
     }
@@ -154,10 +157,12 @@ impl IPv6Manager {
         counters
     }
 
+    /// Stops the servers without a word to the hosts: another process may
+    /// carry on.
     pub fn close(&self) -> anyhow::Result<()> {
         let services = std::mem::take(&mut *self.lock());
         for advertiser in services.advertisers.into_values() {
-            advertiser.stop();
+            advertiser.stop(false);
         }
         for server in services.dhcpv6.into_values() {
             server.stop();
