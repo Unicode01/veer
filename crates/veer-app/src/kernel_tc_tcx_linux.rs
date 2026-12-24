@@ -83,7 +83,8 @@ pub fn find_kernel_tcx_slot(key: &KernelAttachmentKey, attachments: &[&[KernelAt
 /// order, as the cls_bpf priorities do: reply before forward, IPv4 before
 /// IPv6. Only links the kernel still lists for the hook are used as
 /// anchors. The NPTv6 program goes to the head of an egress list, ahead of
-/// the egress programs of XDP plugins (kernel_plugin_xdp_tc_fallback_linux).
+/// the egress programs of XDP plugins (kernel_plugin_xdp_tc_fallback_linux),
+/// and is no anchor there: what follows it would run ahead of those too.
 pub fn kernel_tcx_anchor(key: &KernelAttachmentKey, attachments: &[&[KernelAttachment]]) -> Result<Option<Anchor>> {
     if key.is_nptv6() && key.parent == tcnl::HANDLE_MIN_EGRESS {
         return Ok(Some(Anchor::Head));
@@ -94,6 +95,9 @@ pub fn kernel_tcx_anchor(key: &KernelAttachmentKey, attachments: &[&[KernelAttac
     let mut after: Option<(u16, u32)> = None;
     for other in attachments.iter().flat_map(|list| list.iter()).filter_map(|att| att.tcx.as_ref()) {
         if other.key == *key || other.key.link_index != key.link_index || other.key.parent != key.parent {
+            continue;
+        }
+        if other.key.is_nptv6() && key.parent == tcnl::HANDLE_MIN_EGRESS {
             continue;
         }
         let link_id = {
@@ -325,6 +329,7 @@ mod tests {
         TcRuntimeState, KERNEL_FORWARD_FILTER_HANDLE, KERNEL_FORWARD_FILTER_HANDLE_V6, KERNEL_FORWARD_FILTER_PRIO, KERNEL_FORWARD_FILTER_PRIO_V6,
         KERNEL_REPLY_FILTER_HANDLE, KERNEL_REPLY_FILTER_PRIO,
     };
+    use crate::kernel_nptv6_linux::{KERNEL_NPTV6_FILTER_HANDLE, KERNEL_NPTV6_FILTER_PRIO};
 
     #[test]
     fn attach_types_and_positions_follow_go() {
@@ -445,6 +450,37 @@ mod tests {
         detach_kernel_tcx_predecessor_links(&[kernel_tcx_position(&next[0].key().unwrap())]);
         hotrestart::clear_state(hotrestart::ENGINE_TC);
         assert!(chain().is_empty());
+
+        // On egress the program of an NPTv6 exit is first, then those of XDP
+        // plugins, then the core's, whenever each of them comes.
+        let egress = |priority, handle, name, prog| {
+            let mut plan = plan(ifindex, priority, handle, name, prog);
+            plan.key.parent = tcnl::HANDLE_MIN_EGRESS;
+            plan
+        };
+        let chain = || -> Vec<u32> { bpflink::query_programs(ifindex as i32, AttachType::TCX_EGRESS).unwrap().programs.iter().map(|p| p.id).collect() };
+        let (nptv6, plugin, forward6) = (program("nptv6"), program("plugin"), program("fwd_v6"));
+        for nptv6_first in [true, false] {
+            let mut attachments = Vec::new();
+            let mut attach = |plan: &KernelAttachmentPlan<'_>| {
+                let live = attachments.clone();
+                rt.attach_program_locked(&mut attachments, plan, &live).unwrap();
+            };
+            let exit = egress(KERNEL_NPTV6_FILTER_PRIO, KERNEL_NPTV6_FILTER_HANDLE, "nptv6", &nptv6);
+            if nptv6_first {
+                attach(&exit);
+            }
+            let anchor = if nptv6_first { None } else { Some(Anchor::Head) };
+            let options = bpflink::TcxOptions { interface: ifindex as i32, program: &plugin, attach: AttachType::TCX_EGRESS, anchor, expected_revision: 0 };
+            let observer = bpflink::attach_tcx(&options).unwrap();
+            attach(&egress(KERNEL_FORWARD_FILTER_PRIO_V6, KERNEL_FORWARD_FILTER_HANDLE_V6, "forward6", &forward6));
+            attach(&egress(KERNEL_FORWARD_FILTER_PRIO, KERNEL_FORWARD_FILTER_HANDLE, "forward", &forward_new));
+            attach(&exit);
+            assert_eq!(chain(), vec![id(&nptv6), id(&plugin), id(&forward_new), id(&forward6)], "{nptv6_first}");
+            attachments.iter().for_each(|att| detach_kernel_tcx_slot(&att.tcx.as_ref().unwrap().slot));
+            drop(observer);
+            assert!(chain().is_empty());
+        }
         let _ = netlink::link_del(&netlink::link_by_name("tcxlife0").unwrap());
     }
 }
