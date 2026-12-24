@@ -63,7 +63,7 @@ Hook 在 `pipeline_attach` 条目（或 `hooks` 条目）里声明 `"flow_cache"
 
 ## 6. vpn_core 的 `steer` Hook
 
-vpn_core 的 `steer` Hook 按现在的写法不符合条件：它声明了 `policy: ["egress", "accounting"]`，按规则记账，需要看到每个包；它的 `steer-reply` Hook 也在 reply 方向记账。要让 vpn_core 分流的 LAN 口保留缓存，得先把记账从这两个 Hook 里拿出去（例如改用规则流量统计）。vpn_core 没有改。
+写这份文档时，vpn_core 的 `steer` Hook 不符合条件：它声明了 `policy: ["egress", "accounting"]`，按规则记账，需要看到每个包；它的 `steer-reply` Hook 也在 reply 方向记账。后来记账已从 Hook 里拿出去：`steer` 声明 `policy: ["egress"]` 和 `flow_cache: "new_flows"`，`steer-reply` 不再存在，vpn_core 分流的 LAN 口和 multiwan 的一样保留连接缓存。
 
 ## 7. 验收
 
@@ -110,4 +110,4 @@ newflows 比 none 每包多约 24 ns：入口程序先读两次链配置、算�
   - 出口选择（`dataplane.policy.v1` 的 egress，vpn_core 分流的写法，但不记账）：50 轮 echo 有 101 个包由记录发出；已建立连接上的 `VEER_POLICY_F_REBIND` 在 1.32 s 后生效，其中 0.3 s 是测试自己的 echo 超时，即约 1 秒，与第 2 节一致。
 - veer_app 单元测试（测试机，Linux）1992 项通过；Windows `riir_test --workspace` 2284 项通过、0 失败。
 - smoke 组的 `root_load_bundled_plugin_objects_smoke` 失败：测试机上没有放内置插件的 XDP 对象（只放了 include、lan_core、packet_observer），与本改动无关。
-- 没有跑的：完整的插件 gate；带真实核心的 vpn_core 端到端测试（vpn_core 的 `steer` Hook 声明了 `accounting`，不能用 `new_flows`，行为不变，见第 6 节）。
+- 没有跑的：完整的插件 gate；带真实核心的 vpn_core 端到端测试（vpn_core 的 `steer` Hook 当时声明了 `accounting`，不能用 `new_flows`，行为没有变化；之后的变化见第 6 节）。

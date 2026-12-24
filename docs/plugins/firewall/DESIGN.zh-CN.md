@@ -33,7 +33,7 @@ Veer 的端口转发目前不能按来源限制访问：知道入口端口的任
 
 ### 2.2 为什么是 XDP 而不是 TC Hook
 
-TC 插件 Hook 和连接缓存互斥：只要某个接口上有 TC 插件 Hook，进入该接口的包就不再写连接缓存记录（[forward-tc-bpf.c](../../../internal/app/ebpf/forward-tc-bpf.c) 的 `tc_flow_cache_writable()` → `tc_flow_cache_plugin_hooked()`），因为缓存命中的包会绕过插件链。把防火墙挂在 WAN 口的 TC `pre_forward` 上，会让该口所有入站转发失去连接缓存，并给每个包加两次 tail call。
+需要看到每个包的 TC 插件 Hook 和连接缓存互斥：只要某个接口上有这样的 Hook，进入该接口的包就不再写连接缓存记录（[forward-tc-bpf.c](../../../internal/app/ebpf/forward-tc-bpf.c) 的 `tc_flow_cache_writable()` → `tc_flow_cache_plugin_hooked()`），因为缓存命中的包会绕过插件链。例外是声明 `flow_cache: "new_flows"` 的 Hook（见 [FLOW-CACHE-HOOKS.md](../../FLOW-CACHE-HOOKS.zh-CN.md)），它只看到一条连接开头的包：选出口够用，但策略要对已有连接立即生效，还要限速和计数，就不够了。把防火墙挂在 WAN 口的 TC `pre_forward` 上，会让该口所有入站转发失去连接缓存，并给每个包加两次 tail call。
 
 XDP Hook 不计入这个判断（它只读 TC 的插件配置），在 TC 之前运行，丢弃发生在分配 skb 之前，开销比 TC 更低。
 
@@ -281,7 +281,8 @@ TCP SYN 且无 ACK 且策略有限速：窗口计数 +1，超限写封禁 ... DR
 |---|---|---|
 | pppoe_client | TC `pre_forward`，priority 20，挂在 PPPoE 物理口和本地边界的 ingress；有 kfuncs 时另挂本地边界 egress | 防火墙在同一物理口的 XDP 上先执行，看到的是 PPPoE 会话帧，必须解析 PPPoE（第 4.2 节），发现阶段和 PPP 控制帧一律放行。不经过 TC，不影响 PPPoE 的 TC 链 |
 | wan_core（direct / segmented_veth / direct_gro） | 解封装在物理口的 TC 上；direct_gro 经 kfunc 把回包送入 `veerwan` | 同上：XDP 在物理口看到的是解封装之前的帧。防火墙不挂在 `veerwan`、`local0` 或 pipeline veth 这类内部边界上 |
-| vpn_core | TC `pre_forward` priority 20，挂在隧道接口 | VPN 入口是 tun 或 WireGuard 这类 L3 设备，没有原生 XDP，走 TC 兜底加无 L2 解析。VPN 多用作出口，主动入站很少，第一版不把它作为目标；绑定后也能工作，XDP 在它的 TC Hook 之前执行 |
+| vpn_core | TC `pre_forward`：隧道接口（入口和出口）上是 priority 20，分流的 LAN 口上是 priority 150 | VPN 入口是 tun 或 WireGuard 这类 L3 设备，没有原生 XDP，走 TC 兜底加无 L2 解析。VPN 多用作出口，主动入站很少，第一版不把它作为目标；绑定后也能工作，XDP 在它的 TC Hook 之前执行。它分流的 LAN 口不是防火墙的目标接口 |
+| multiwan | LAN 口上的 TC `pre_forward` priority 110；NPTv6 模式的线路在 WAN 上转换 IPv6 前缀 | 防火墙挂在 WAN 上，multiwan 的 Hook 在 LAN 一侧，两者不相遇。不走 PPPoE 的 NPTv6 模式线路上，IPv6 的连接跟踪不起作用，见 11.2 的限制 |
 | lan_core / vtolocal / 托管网络 | 内部 bridge、tap、dummy | 不是防火墙的目标接口；绑定 bridge 走 TC 兜底，只看到上送宿主的包，界面提示改选物理口 |
 | packet_observer 及其他 TC 观察插件 | TC | 看不到被 XDP 丢弃的包，这是预期行为 |
 | router_wizard | 只做编排 | 第一版不集成；以后可以通过 typed service 提供"保护管理端口"之类的一键操作 |
@@ -461,7 +462,7 @@ fail2ban 之类的工具可以直接调这些动作（HTTP `POST /api/plugins/fi
 
 XDP 程序只看得到进来的包。1.1 给 XDP Hook 加了宿主能力 `tc_egress`（见 [PLUGIN.md](../../PLUGIN.zh-CN.md)"TC 出口程序"）：同一 object 里的 `tc_firewall_egress` 挂在绑定接口的 TC egress 最前面，记录本侧发起的连接；入口程序查到回包属于这些连接就放行。
 
-**能看到哪些出站包**（测试机 6.12 实测，WAN veth egress 挂只读计数程序，逐阶段和 veth 发送计数对账）：核心走 TC（tcx 和 cls_bpf 两种挂法）时，IPv4 透明转发、IPv4/IPv6 Full NAT、出向 NAT（TCP、UDP、300 个短连接）、内核转发的 IPv6、路由器本机 TCP，全部漏计 0、字节完全一致；看到的都是 NAT 之后的地址；连接缓存快路径的包也经过 egress（v4 透明 TCP：缓存命中 242757 次，egress 242775 个 skb）。大流量 TCP 每个 egress skb 平均约 30 个 GSO 分段，出口程序按 skb 运行，开销按段摊薄。核心走 XDP 引擎时，XDP_REDIRECT 转发的约 90 万包 egress 一个都没看到，所以连接跟踪要求核心走 TC；目前只要有 XDP 插件 Hook 在运行核心就固定走 TC（第 9 节第 8 项写了以后的约束）。
+**能看到哪些出站包**（测试机 6.12 实测，WAN veth egress 挂只读计数程序，逐阶段和 veth 发送计数对账）：核心走 TC（tcx 和 cls_bpf 两种挂法）时，IPv4 透明转发、IPv4/IPv6 Full NAT、出向 NAT（TCP、UDP、300 个短连接）、内核转发的 IPv6、路由器本机 TCP，全部漏计 0、字节完全一致；看到的都是 NAT 之后的地址（NPTv6 例外，见下面的限制）；连接缓存快路径的包也经过 egress（v4 透明 TCP：缓存命中 242757 次，egress 242775 个 skb）。大流量 TCP 每个 egress skb 平均约 30 个 GSO 分段，出口程序按 skb 运行，开销按段摊薄。核心走 XDP 引擎时，XDP_REDIRECT 转发的约 90 万包 egress 一个都没看到，所以连接跟踪要求核心走 TC；目前只要有 XDP 插件 Hook 在运行核心就固定走 TC（第 9 节第 8 项写了以后的约束）。
 
 **记录什么**（`fw_ct`，LRU 131072 条，键是离开时的五元组：本地地址和端口、对端地址和端口；ICMP echo 用标识符当本地端口）：
 
@@ -476,6 +477,7 @@ XDP 程序只看得到进来的包。1.1 给 XDP Hook 加了宿主能力 `tc_egr
 
 - 开启跟踪之前已经建立的出站 TCP 连接没有记录（不做 nf_conntrack 那种中途接管，原因同上），会被全部流量策略丢掉，重连即可；Veer 冷重启后 `fw_ct` 是空的，同样如此。热重启交接 map，不受影响（集成测试覆盖）。
 - 非对称路由（从一个接口出去、回包从另一个绑定接口回来）照常工作，因为表是全局的；从未绑定的接口出去的连接没有记录。
+- 出口用 NPTv6（`multiwan` 的线路，或任何 `"mode": "nptv6"` 的出口目标），而且防火墙就绑在这个出口上（也就是不走 PPPoE 的线路）时，IPv6 的连接跟踪不起作用。出口程序在接口上最先运行，记下的是 LAN 地址；前缀在它之后才转换，回包带着线路的地址到达，对不上任何记录。所以这样的线路上如果有默认丢弃的“全部流量”策略，LAN 发起的 IPv6 连接的回包会被丢掉。可以在策略里放行该线路的前缀，或让该线路的 IPv6 用 route 模式。IPv4 和路由器本机的 IPv6 连接不受影响。PPPoE 线路的防火墙绑在物理口上时，前缀在封装之前已经转换，记录里应当就是线路的地址，回包能对上；这是读代码得出的，没有实测。
 - LRU 满时挤掉最久没用的记录，它们的回包会被丢弃（与 nf_conntrack 表满时类似）。每条约 100 字节，131072 条约 13 MB。
 - 需要宿主 `dataplane.xdp_tc_egress.v1`；没有时 `check` 报错，其余功能照常。关闭跟踪时绑定记录写 `tc_egress: false`，宿主卸下出口程序，不用的人零开销。`fw_ct` 也随之不占内存（见 4.4 的内存估算）。
 

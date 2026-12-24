@@ -13,10 +13,11 @@
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use veer_ebpf::hotrestart::names;
+
 
 use super::{terminal_maps_identity, CollectionTerminalMaps, NetlinkDeviceNetwork};
 use crate::core_dataplane_test_support::*;
@@ -113,7 +114,11 @@ fn device_counters(table: &DeviceTable, mac: [u8; 6]) -> DeviceCounters {
 /// One TCP connection from the client to the backend: the backend sends
 /// `bytes` bytes; the bytes the client read within `secs` seconds.
 fn bulk_download(t: &EgressNATIntegrationTopology, bytes: usize, secs: u64) -> usize {
-    let target: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{BULK_PORT}").parse().unwrap();
+    bulk_download_from(t, EGRESS_NAT_BACKEND_ADDR.parse().unwrap(), bytes, secs)
+}
+
+fn bulk_download_from(t: &EgressNATIntegrationTopology, addr: IpAddr, bytes: usize, secs: u64) -> usize {
+    let target = SocketAddr::new(addr, BULK_PORT);
     let deadline = Instant::now() + Duration::from_secs(secs);
     let server = spawn_in_named_netns(&t.backend_ns, move || {
         let listener = TcpListener::bind(target).expect("bulk listener");
@@ -245,12 +250,16 @@ fn root_device_table_follows_counts_blocks_and_limits_egress_nat_flows() {
 
 /// A UDP echo on the backend for `secs` seconds; the datagrams it echoed.
 fn udp_echo(t: &EgressNATIntegrationTopology, secs: u64) -> std::thread::JoinHandle<usize> {
-    let addr: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{ECHO_PORT}").parse().unwrap();
+    udp_echo_at(&t.backend_ns, EGRESS_NAT_BACKEND_ADDR.parse().unwrap(), secs)
+}
+
+fn udp_echo_at(ns: &str, addr: IpAddr, secs: u64) -> std::thread::JoinHandle<usize> {
+    let addr = SocketAddr::new(addr, ECHO_PORT);
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let echo = spawn_in_named_netns(&t.backend_ns, move || {
+    let echo = spawn_in_named_netns(ns, move || {
         let sock = UdpSocket::bind(addr).expect("echo socket");
         sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 8192];
         let mut echoed = 0;
         while Instant::now() < deadline {
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
@@ -265,21 +274,25 @@ fn udp_echo(t: &EgressNATIntegrationTopology, secs: u64) -> std::thread::JoinHan
     echo
 }
 
-/// From a new client socket: `count` datagrams `gap` apart, each waiting for
-/// its echo; the echoes that came back.
+/// From a new client socket: `count` datagrams of 512 bytes `gap` apart, each
+/// waiting for its echo; the echoes that came back.
 fn udp_round_trips(t: &EgressNATIntegrationTopology, count: usize, gap: Duration) -> usize {
-    let target: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{ECHO_PORT}").parse().unwrap();
+    udp_round_trips_to(t, EGRESS_NAT_BACKEND_ADDR.parse().unwrap(), 512, count, gap)
+}
+
+fn udp_round_trips_to(t: &EgressNATIntegrationTopology, addr: IpAddr, size: usize, count: usize, gap: Duration) -> usize {
+    let target = SocketAddr::new(addr, ECHO_PORT);
     in_named_netns(&t.client_ns, move || {
-        let sock = UdpSocket::bind("0.0.0.0:0").expect("client socket");
+        let sock = UdpSocket::bind(if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).expect("client socket");
         sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 8192];
         let mut back = 0;
         for i in 0..count {
             if i > 0 {
                 std::thread::sleep(gap);
             }
-            sock.send_to(&[0x5a; 512], target).expect("send");
-            if sock.recv(&mut buf).is_ok() {
+            sock.send_to(&vec![0x5a; size], target).expect("send");
+            if sock.recv(&mut buf).is_ok_and(|n| n == size) {
                 back += 1;
             }
         }
@@ -531,5 +544,138 @@ fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
         assert_eq!((times.samples(), times.late), (CONNECTIONS as u64, 1), "{nat_type}: {times:?}");
         // Answers of the slow line are still under way.
         std::thread::sleep(Duration::from_millis(2500));
+    }
+}
+
+/// The IPv4 fragments the backend's kernel was given to put together.
+fn fragments_at_backend(t: &EgressNATIntegrationTopology) -> u64 {
+    let snmp = in_named_netns(&t.backend_ns, || std::fs::read_to_string("/proc/thread-self/net/snmp").expect("read the backend's counters"));
+    let mut lines = snmp.lines().filter_map(|line| line.strip_prefix("Ip: "));
+    let (names, values) = (lines.next().expect("names"), lines.next().expect("values"));
+    let at = names.split(' ').position(|name| name == "ReasmReqds").expect("ReasmReqds");
+    values.split(' ').nth(at).and_then(|value| value.parse().ok()).expect("a count")
+}
+
+/// docs/DEVICES.md 2.5: the later fragments of a datagram count into its
+/// device too, and none leaves the router when its first one is refused:
+/// the kernel would send it on with the LAN's address as its source.
+fn counts_fragments_and_drops_refused_datagrams_whole(nat_type: &str) {
+    const SIZE: usize = 4000;
+    const FRAGMENTS: u64 = 3;
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    let (rt, _rule) = tc_running_rule(true, egress_nat_rule_of(&t, "udp", nat_type));
+    let echo = udp_echo(&t, 8);
+    let backend: IpAddr = EGRESS_NAT_BACKEND_ADDR.parse().unwrap();
+    assert_eq!(udp_round_trips(&t, 1, Duration::ZERO), 1, "the echo answers before the table is on");
+    let table = table_on(&rt, &t);
+    let mac = client_mac(&t);
+    let look = || (device_counters(&table, mac), fragments_at_backend(&t));
+
+    let (before, arrived) = look();
+    assert_eq!(udp_round_trips_to(&t, backend, SIZE, 20, Duration::from_millis(2)), 20, "{nat_type}: whole datagrams both ways");
+    let (after, arrived_after) = look();
+    assert_eq!(arrived_after - arrived, 20 * FRAGMENTS);
+    let bytes = 20 * (FRAGMENTS * 20 + 8 + SIZE as u64);
+    for direction in [0, 1] {
+        let (packets, counted) = (after.packets[direction] - before.packets[direction], after.bytes[direction] - before.bytes[direction]);
+        assert_eq!((packets, counted), (20 * FRAGMENTS, bytes), "{nat_type}: direction {direction}: {before:?} -> {after:?}");
+    }
+
+    let net = NetlinkDeviceNetwork;
+    table.put_policy(&net, EGRESS_NAT_CLIENT_ADDR, DevicePolicy { blocked: true, ..Default::default() }, unix_now()).expect("block");
+    let (before, arrived) = look();
+    assert_eq!(udp_round_trips_to(&t, backend, SIZE, 1, Duration::ZERO), 0, "{nat_type}: a blocked device gets no answer");
+    let (after, arrived_after) = look();
+    assert_eq!(arrived_after, arrived, "{nat_type}: a fragment of a blocked device left the router");
+    assert_eq!((after.packets, after.dropped[0] - before.dropped[0]), (before.packets, FRAGMENTS), "{nat_type}: {before:?} -> {after:?}");
+
+    // An upload limit of 1000 kbit/s and 400 KB at once: what the device
+    // table let through is what arrived, the rest it dropped.
+    table.put_policy(&net, EGRESS_NAT_CLIENT_ADDR, DevicePolicy { upload_kbps: 1000, ..Default::default() }, unix_now()).expect("limit");
+    let (before, arrived) = look();
+    in_named_netns(&t.client_ns, move || {
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("client socket");
+        for _ in 0..100 {
+            sock.send_to(&[0x5a; SIZE], (backend, ECHO_PORT)).expect("send");
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let (after, arrived_after) = look();
+    let (passed, dropped) = (after.packets[0] - before.packets[0], after.dropped[0] - before.dropped[0]);
+    eprintln!("{nat_type}: {passed} of 300 fragments passed the limit, {dropped} dropped, {} arrived", arrived_after - arrived);
+    assert!(passed > 0 && dropped > 0 && passed + dropped == 100 * FRAGMENTS, "{nat_type}: {before:?} -> {after:?}");
+    assert_eq!(arrived_after - arrived, passed, "{nat_type}: fragments left the router uncounted");
+    drop(echo);
+    rt.close().expect("close the runtime");
+}
+
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_counts_fragments_and_drops_refused_datagrams_whole_symmetric() {
+    counts_fragments_and_drops_refused_datagrams_whole(EGRESS_NAT_TYPE_SYMMETRIC);
+}
+
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_counts_fragments_and_drops_refused_datagrams_whole_full_cone() {
+    counts_fragments_and_drops_refused_datagrams_whole(EGRESS_NAT_TYPE_FULL_CONE);
+}
+
+/// The later fragments go where the first one did, with the table on or off:
+/// nowhere from an Egress NAT whose exit is gone, though the host has a route
+/// of its own there, and to the backend of a transparent forward beside an
+/// Egress NAT, whose connections name no device.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_leaves_no_fragment_behind_its_first_one() {
+    const SIZE: usize = 4000;
+    const FRAGMENTS: u64 = 3;
+    const COUNT: u64 = 10;
+    const FRONT_PORT: u16 = 24013;
+    // Behind the backend: an exit that is gone holds back what is not on a
+    // network of this host.
+    const FAR: &str = "203.0.113.9";
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.backend_ns, "addr", "add", FAR, "dev", "lo"]);
+    must_run_dataplane_perf_cmd(&["ip", "route", "add", FAR, "via", EGRESS_NAT_BACKEND_ADDR, "dev", &t.uplink_host_if]);
+    let send = |addr: &str, port: u16| {
+        let (before, to) = (fragments_at_backend(&t), SocketAddr::new(addr.parse().unwrap(), port));
+        in_named_netns(&t.client_ns, move || {
+            let sock = UdpSocket::bind("0.0.0.0:0").expect("client socket");
+            (0..COUNT).for_each(|_| assert_eq!(sock.send_to(&[0x5a; SIZE], to).expect("send"), SIZE));
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        fragments_at_backend(&t) - before
+    };
+    for device_table in [true, false] {
+        let cfg = Config { device_table, ..Default::default() };
+        assert_eq!(send(FAR, 9), COUNT * FRAGMENTS, "the host's own route");
+        let rt = Tc::new(&cfg);
+        let gone = Rule { out_interface: "fwgone0".into(), ..egress_nat_rule_of(&t, "udp", EGRESS_NAT_TYPE_SYMMETRIC) };
+        rt.reconcile(std::slice::from_ref(&gone)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+        assert_eq!(send(FAR, 9), 0, "table {device_table}: a fragment left by the host's route");
+        rt.close().expect("close the runtime");
+
+        let forward = Rule {
+            id: 2,
+            in_interface: t.child_host_if.clone(),
+            in_ip: EGRESS_NAT_BRIDGE_ADDR.into(),
+            in_port: FRONT_PORT.into(),
+            out_interface: t.uplink_host_if.clone(),
+            out_ip: EGRESS_NAT_BACKEND_ADDR.into(),
+            out_port: ECHO_PORT.into(),
+            protocol: "udp".into(),
+            transparent: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let rt = Tc::new(&cfg);
+        rt.reconcile(&[egress_nat_rule_of(&t, "udp", EGRESS_NAT_TYPE_SYMMETRIC), forward]).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+        let echo = udp_echo(&t, 2);
+        assert_eq!(send(EGRESS_NAT_BRIDGE_ADDR, FRONT_PORT), COUNT * FRAGMENTS, "table {device_table}: a transparent forward's fragments");
+        assert_eq!(echo.join().unwrap(), COUNT as usize, "table {device_table}: whole datagrams at the backend");
+        rt.close().expect("close the runtime");
     }
 }

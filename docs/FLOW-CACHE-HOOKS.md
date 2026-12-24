@@ -63,7 +63,7 @@ The first four are checked when the manifest is normalized and the last when the
 
 ## 6. The `steer` hook of vpn_core
 
-The `steer` hook of vpn_core does not qualify as it is written now: it declares `policy: ["egress", "accounting"]` and keeps accounts per rule, so it needs to see every packet; its `steer-reply` hook also keeps accounts in the reply direction. For the LAN ports steered by vpn_core to keep the cache, the accounting would first have to move out of these two hooks (using rule traffic statistics instead, for example). vpn_core has not been changed.
+When this was written, the `steer` hook of vpn_core did not qualify: it declared `policy: ["egress", "accounting"]` and kept accounts per rule, so it needed to see every packet, and its `steer-reply` hook kept accounts in the reply direction. Since then the accounting has moved out of the hooks: `steer` declares `policy: ["egress"]` with `flow_cache: "new_flows"`, there is no `steer-reply` hook any more, and the LAN ports steered by vpn_core keep the cache, like those of multiwan.
 
 ## 7. Acceptance
 
@@ -110,4 +110,4 @@ newflows takes about 24 ns more per packet than none: the entry program first re
   - choosing an exit (egress of `dataplane.policy.v1`, written like vpn_core's steering but without accounting): 101 packets of 50 rounds of echo were sent from a record; `VEER_POLICY_F_REBIND` on an established connection took effect after 1.32 s, 0.3 s of which are the echo timeout of the test itself, so about 1 second, as in section 2.
 - 1992 unit tests of veer_app pass (test machine, Linux); on Windows `riir_test --workspace` has 2284 passing and 0 failing.
 - `root_load_bundled_plugin_objects_smoke` of the smoke group fails: the XDP objects of the bundled plugins are not on the test machine (only include, lan_core and packet_observer were put there), which has nothing to do with this change.
-- Not run: the full plugin gates; the end-to-end tests of vpn_core with real cores (its `steer` hook declares `accounting` and cannot use `new_flows`, so its behaviour does not change, see section 6).
+- Not run: the full plugin gates; the end-to-end tests of vpn_core with real cores (its `steer` hook declared `accounting` then and could not use `new_flows`, so its behaviour did not change; section 6 says what has changed since).

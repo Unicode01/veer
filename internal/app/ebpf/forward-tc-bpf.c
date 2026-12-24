@@ -401,6 +401,8 @@ struct redirect_target_v4 {
 	__u32 dst_addr;
 	__u16 src_port;
 	__u16 dst_port;
+	/* What a first fragment's record says of its terminal: FORWARD_TC_FRAGMENT_*. */
+	__u32 fragment;
 };
 
 struct redirect_target_v6 {
@@ -726,6 +728,8 @@ struct tc_plugin_metric_value {
 /* packet_ctx.ip_flags */
 #define FORWARD_IP_FLAG_DF 0x1
 #define FORWARD_IP_FLAG_FIRST_FRAGMENT 0x2
+/* The first fragment was dropped for its length and that is on record. */
+#define FORWARD_IP_FLAG_DROP_RECORDED 0x4
 /*
  * Packets up to this size fit every IPv4 link in practice (every host must
  * accept 576-byte datagrams), so the path MTU check skips them.
@@ -737,8 +741,17 @@ struct tc_plugin_metric_value {
 #define FORWARD_TC_PATH_UNCHECKED 0xffffU
 /* How long the later fragments of a datagram follow its first one. */
 #define FORWARD_TC_FRAGMENT_TTL_NS (5ULL * 1000000000ULL)
-#define FORWARD_TC_FRAGMENT_SEND 0
-#define FORWARD_TC_FRAGMENT_DROP 1
+/*
+ * tc_fragment_value_v4's action: whether the later fragments go or are
+ * dropped, their direction, and in the bits above the terminal they count
+ * into, 0 for none.
+ */
+#define FORWARD_TC_FRAGMENT_SEND 0x0U
+#define FORWARD_TC_FRAGMENT_DROP 0x1U
+#define FORWARD_TC_FRAGMENT_DOWN 0x2U
+#define FORWARD_TC_FRAGMENT_TERMINAL_SHIFT 8
+/* In place of an index: the terminal their source MAC names. */
+#define FORWARD_TC_FRAGMENT_OF_SOURCE (0xffffffU << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT)
 #define FORWARD_FLOW_FLAG_FRONT_CLOSING 0x1
 #define FORWARD_FLOW_FLAG_REPLY_SEEN 0x2
 #define FORWARD_FLOW_FLAG_FULL_NAT 0x4
@@ -3590,7 +3603,7 @@ static __always_inline __u32 tc_wire_len_v4(struct __sk_buff *skb, const struct 
  * A first fragment carries the ports the NAT translates by; the later ones of
  * its datagram (same addresses, protocol and IP ID) carry none. Record where
  * the first one went, so handle_ipv4_later_fragment sends the rest the same
- * way, or drops them along with it.
+ * way, or drops them along with it. action is made of FORWARD_TC_FRAGMENT_*.
  */
 static __always_inline void remember_ipv4_fragment(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 out_ifindex, __u32 src_addr, __u32 dst_addr, __u32 action)
 {
@@ -3613,6 +3626,18 @@ static __always_inline void remember_ipv4_fragment(struct __sk_buff *skb, const 
 	value.dst_addr = dst_addr;
 	value.action = action;
 	bpf_map_update_elem(&tc_fragments_v4, &key, &value, BPF_ANY);
+}
+
+/*
+ * For what egress NAT did with a packet from the LAN: when it dropped a first
+ * fragment, for whatever reason, the later ones go with it. The kernel would
+ * forward them as they are, with the LAN's address as their source.
+ */
+static __always_inline int drop_later_fragments_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, int action)
+{
+	if (action == TC_ACT_SHOT && (ctx->ip_flags & (FORWARD_IP_FLAG_FIRST_FRAGMENT | FORWARD_IP_FLAG_DROP_RECORDED)) == FORWARD_IP_FLAG_FIRST_FRAGMENT)
+		remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP | FORWARD_TC_FRAGMENT_OF_SOURCE);
+	return action;
 }
 
 /* The next hop a slow path resolved for this target, if this packet fits it. */
@@ -3775,7 +3800,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 
 	if (!ctx || !target || !target->ifindex)
 		return TC_ACT_SHOT;
-	remember_ipv4_fragment(skb, ctx, target->ifindex, target->src_addr, target->dst_addr, FORWARD_TC_FRAGMENT_SEND);
+	remember_ipv4_fragment(skb, ctx, target->ifindex, target->src_addr, target->dst_addr, FORWARD_TC_FRAGMENT_SEND | target->fragment);
 	if (prefer_redirect_neigh_fast(nat_cfg_flags)) {
 		tc_diag_redirect_neigh_used();
 		act = bpf_redirect_neigh(target->ifindex, 0, 0, 0);
@@ -3912,12 +3937,14 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	}
 	if (known && !known->out_ifindex)
 		bpf_map_delete_elem(&tc_l2_cache_v4, &keys->l2_key);
+	/* Either way this fragment goes nowhere, so the later ones do not. */
+	remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP);
 	if ((ctx->ip_flags & FORWARD_IP_FLAG_DF) != 0) {
 		tc_diag_pmtu_to_stack();
 		return TC_ACT_OK;
 	}
 	tc_diag_oversize_drop();
-	remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP);
+	((struct packet_ctx *)ctx)->ip_flags |= FORWARD_IP_FLAG_DROP_RECORDED;
 	return TC_ACT_SHOT;
 }
 
@@ -5062,6 +5089,8 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 	flow_key->dst_addr = rule->backend_addr;
 	flow_key->src_port = ctx->src_port;
 	flow_key->dst_port = rule->backend_port;
+	/* Where a redirect_target_v4 names the terminal of a fragment: none. */
+	flow_key->proto = 0;
 	{
 		/* These packets have no fast-path record: see TC_REDIRECT_BRIDGE_PORT. */
 		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT | TC_REDIRECT_CONFIRM);
@@ -5389,7 +5418,7 @@ static __always_inline int send_egress_nat_forward(struct __sk_buff *skb, const 
 			tc_diag_redirect_drop();
 			return TC_ACT_SHOT;
 		}
-		remember_ipv4_fragment(skb, ctx, rule->out_ifindex, nat_addr, front_addr, FORWARD_TC_FRAGMENT_SEND);
+		remember_ipv4_fragment(skb, ctx, rule->out_ifindex, nat_addr, front_addr, FORWARD_TC_FRAGMENT_SEND | FORWARD_TC_FRAGMENT_OF_SOURCE);
 		act = bpf_redirect(rule->out_ifindex, 0);
 		if (act == TC_ACT_REDIRECT)
 			return (int)act;
@@ -5404,6 +5433,7 @@ static __always_inline int send_egress_nat_forward(struct __sk_buff *skb, const 
 	redirect.dst_addr = front_addr;
 	redirect.src_port = nat_port;
 	redirect.dst_port = front_port;
+	redirect.fragment = FORWARD_TC_FRAGMENT_OF_SOURCE;
 	return redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, 1);
 }
 
@@ -6849,8 +6879,11 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		*reply_value = *flow;
 	else if (copy_flow_v4(flow, reply_key, reply_value) < 0)
 		return TC_ACT_SHOT;
-	if (!terminal_admit(skb, ctx, &reply_value->terminal, FORWARD_TERMINAL_DOWN))
+	if (!terminal_admit(skb, ctx, &reply_value->terminal, FORWARD_TERMINAL_DOWN)) {
+		remember_ipv4_fragment(skb, ctx, 0, 0, 0,
+			FORWARD_TC_FRAGMENT_DROP | FORWARD_TC_FRAGMENT_DOWN | reply_value->terminal << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT);
 		return TC_ACT_SHOT;
+	}
 	fast = try_fullnat_reply_fast(skb, ctx, reply_key, reply_value, bank, now, nat_cfg_flags);
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
@@ -6985,6 +7018,7 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 	}
 	redirect.dst_addr = reply_value->client_addr;
 	redirect.dst_port = reply_value->client_port;
+	redirect.fragment = FORWARD_TC_FRAGMENT_DOWN | reply_value->terminal << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT;
 	if (full_cone) {
 		redirect.src_addr = bpf_ntohl(ctx->src_addr);
 		redirect.src_port = ctx->src_port;
@@ -7750,7 +7784,7 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
 		 * traffic for this host or its other networks. */
 		if (rule->flags & FORWARD_RULE_FLAG_DROP)
 			return finish_forward_pipeline_v4(skb,
-				egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr) ? TC_ACT_OK : TC_ACT_SHOT);
+				egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr) ? TC_ACT_OK : drop_later_fragments_v4(skb, &dispatch->ctx, TC_ACT_SHOT));
 		/* Keep established egress NAT sessions on the current program across
 		 * hot-restart handoff so they don't depend on a successor-only tail call.
 		 * No flow is created towards a local address or network, and one whose
@@ -7784,7 +7818,8 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
 			if (!full_cone) {
 				if (egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr))
 					return finish_forward_pipeline_v4(skb, TC_ACT_OK);
-				return finish_forward_pipeline_v4(skb, handle_egress_nat_forward_existing(skb, &dispatch->ctx, &dispatch->rule_value, front_flow, dispatch->flow_bank, 0));
+				return finish_forward_pipeline_v4(skb, drop_later_fragments_v4(skb, &dispatch->ctx,
+					handle_egress_nat_forward_existing(skb, &dispatch->ctx, &dispatch->rule_value, front_flow, dispatch->flow_bank, 0)));
 			}
 		}
 		if (egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr))
@@ -9282,7 +9317,7 @@ static __always_inline int handle_forward_ingress_v4_egress_nat(struct __sk_buff
 		return TC_ACT_OK;
 	if (egress_nat_dst_mac_mismatch(skb, &dispatch->rule_value))
 		return TC_ACT_OK;
-	return handle_egress_nat_forward(skb, &dispatch->ctx, &dispatch->rule_value);
+	return drop_later_fragments_v4(skb, &dispatch->ctx, handle_egress_nat_forward(skb, &dispatch->ctx, &dispatch->rule_value));
 }
 
 /*
@@ -9320,10 +9355,11 @@ static __always_inline int handle_forward_ingress_v4_egress_nat_new(struct __sk_
 	}
 	if (is_full_cone_egress_nat_rule(&dispatch->rule_value)) {
 		build_full_cone_front_flow_key(skb, &dispatch->ctx, &front_key);
-		return handle_egress_nat_forward_full_cone_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key);
+		return drop_later_fragments_v4(skb, &dispatch->ctx,
+			handle_egress_nat_forward_full_cone_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key));
 	}
 	build_front_flow_key(skb, &dispatch->ctx, &front_key);
-	return handle_egress_nat_forward_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key);
+	return drop_later_fragments_v4(skb, &dispatch->ctx, handle_egress_nat_forward_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key));
 }
 
 static __always_inline int handle_forward_ingress_v4_fullnat_existing(struct __sk_buff *skb)
@@ -9999,6 +10035,29 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
  * Anything it does not find, or may not handle, continues to the core.
  */
 /*
+ * Counts a later fragment into its datagram's terminal and says whether it
+ * may pass, as terminal_admit does; one that goes with a dropped first
+ * fragment counts as dropped.
+ */
+static __always_inline int terminal_admit_later_fragment(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 action)
+{
+	__u32 direction = (action & FORWARD_TC_FRAGMENT_DOWN) != 0 ? FORWARD_TERMINAL_DOWN : FORWARD_TERMINAL_UP;
+	__u32 terminal = action >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT;
+	struct terminal_stats *stats;
+
+	if (terminal == FORWARD_TC_FRAGMENT_OF_SOURCE >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT)
+		terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+	if ((action & FORWARD_TC_FRAGMENT_DROP) == 0)
+		return terminal_admit(skb, ctx, &terminal, direction);
+	if (terminal != 0) {
+		stats = bpf_map_lookup_elem(&terminal_stats, &terminal);
+		if (stats)
+			stats->dropped[direction] += 1;
+	}
+	return 0;
+}
+
+/*
  * A later fragment of a datagram whose first fragment the NAT translated:
  * give it the addresses the first one got and send it the same way. The
  * fragments of other datagrams pass as before. Only Ethernet ingress, like
@@ -10037,10 +10096,15 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 	frag = bpf_map_lookup_elem(&tc_fragments_v4, &key);
 	if (!frag || bpf_ktime_get_ns() >= frag->expires_ns)
 		return TC_ACT_UNSPEC;
+	/* The path MTU check, which dropped the first one, names no terminal. */
 	if (frag->action == FORWARD_TC_FRAGMENT_DROP) {
 		tc_diag_oversize_drop();
 		return TC_ACT_SHOT;
 	}
+	if (FORWARD_TERMINALS_ON && !terminal_admit_later_fragment(skb, &ctx, frag->action))
+		return TC_ACT_SHOT;
+	if ((frag->action & FORWARD_TC_FRAGMENT_DROP) != 0)
+		return TC_ACT_SHOT;
 	target.ifindex = frag->out_ifindex;
 	target.src_addr = frag->src_addr;
 	target.dst_addr = frag->dst_addr;

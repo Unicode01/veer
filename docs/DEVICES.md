@@ -66,6 +66,8 @@ Bytes and packets are counted as they are on the wire. A large GSO packet counts
 
 This step is on the path by which each packet finally leaves, and is done once per packet: in the two functions for new connections (before the port is chosen, because the code after it has to be verified again for each port attempt); for the forward direction of existing connections, on the fast path shared by the dispatcher and the forward function once it is certain that it will send, and on the full path for packets that fall back to it (for both symmetric and full cone NAT); in the reply function; and on the forward and reply fast paths of the flow cache.
 
+Only the first fragment of an IPv4 datagram has the ports that tell its connection. The later ones count into the device the record of the first one names (`tc_fragments_v4`: by the source MAC for an upload, by the number in the reply entry for a download) and pass the same limiter. When the first one is dropped, because of a block, a limit, an exit that is down or a NAT that has no port for it, the later ones are dropped with it: the kernel would forward them without NAT.
+
 The acceptance of 4b found a gap. In every fast path window, the first packet after the full path had refreshed the entry was sent by the dispatcher on the fast path without being counted (one upload packet per connection per second, so the lower the rate the larger the error, about 0.4% at 3 Mbit/s). The full path of existing full cone connections did not count either, and two packets per connection per second could slip through a block. Both are fixed, and the root tests `root_device_table_counts_every_packet_across_fast_path_windows_*` check both kinds of NAT packet by packet.
 
 ### 2.6 The limiter
