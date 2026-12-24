@@ -12,10 +12,10 @@ A device is one machine on the LAN, told apart by its MAC address. The device ta
 - Speed limits: one upper limit for upload and one for download per device; packets beyond it are dropped.
 - Blocking: all traffic of the device is dropped.
 
-The first version covers only IPv4 egress NAT traffic on the TC engine, that is, traffic of devices going to the Internet through the router. The following is not counted, limited or blocked:
+It covers the traffic of devices that goes to the Internet through the router and comes back: IPv4 through egress NAT on the TC engine, and IPv6, which the kernel routes (section 2.8). The following is not counted, limited or blocked:
 
-- IPv6 traffic.
 - Traffic of port forwards to a device, and traffic between a device and the router itself (DNS, DHCP, the panel).
+- Traffic between devices, also when the router carries it from one LAN to another.
 - Traffic on interfaces without an Ethernet header on the LAN side (tunnel interfaces), where there is no MAC.
 - Traffic on the XDP engine. While the device table is on, egress NAT items are not given to the XDP engine (section 3.5).
 
@@ -62,7 +62,7 @@ For every packet of the forward direction (upload) and the reply direction (down
 4. This direction has a limit: decide as in section 2.6; over the limit, drop and count the dropped packet.
 5. Pass: add the bytes and packets.
 
-Bytes and packets are counted as they are on the wire. A large GSO packet counts as the segments it is split into: packets (and drops) go up by the number of segments, and the bytes are the IPv4 bytes after every segment has its own IP and layer 4 header. The number of segments is the kernel's `gso_segs`; a large packet from a virtual machine's card does not have that number yet, so the payload length is divided by `gso_size`, rounded up.
+Bytes and packets are counted as they are on the wire. A large GSO packet counts as the segments it is split into: packets (and drops) go up by the number of segments, and the bytes are the IP bytes after every segment has its own IP and layer 4 header. The number of segments is the kernel's `gso_segs`; a large packet from a virtual machine's card does not have that number yet, so the payload length is divided by `gso_size`, rounded up.
 
 This step is on the path by which each packet finally leaves, and is done once per packet: in the two functions for new connections (before the port is chosen, because the code after it has to be verified again for each port attempt); for the forward direction of existing connections, on the fast path shared by the dispatcher and the forward function once it is certain that it will send, and on the full path for packets that fall back to it (for both symmetric and full cone NAT); in the reply function; and on the forward and reply fast paths of the flow cache.
 
@@ -85,6 +85,19 @@ The limiter reads the time itself, and only when this device really has a limit 
 ### 2.7 Verifier budget
 
 The core programs are closest to the verifier's limit on 5.15, so the budget was tested first: one build each with clang 14, 18 and 21, loaded on 6.12, 5.10.0-32, 5.15.0-25 and 5.15.0-203, with traffic statistics on and off and the device table on and off. The results are in section 5.
+
+### 2.8 IPv6
+
+The core programs forward no IPv6 of the LAN: there is no NAT for it, and the kernel routes it. Two small programs of their own, `device_ingress_v6` and `device_egress_v6`, therefore see it where it passes the LAN interface, one for each direction. For a bridge they are on the bridge, not on its ports, so traffic between two ports never meets them.
+
+- The device is found by its MAC (the source for an upload, the destination for a download), and what is done per packet is that of section 2.5 with the same maps: a device has one total and one limit for IPv4 and IPv6 together. Bytes are the IPv6 bytes on the wire.
+- When the address on the other side is a local one, the packet is left alone. `terminal_local_nets_v6` (an LPM trie) holds link-local and multicast addresses, the router's own addresses, every network the main routing table reaches through a LAN interface of section 3.2 (a tunnel too), those behind another router there included, and the networks the router has an address in on other interfaces, except its uplinks: the exits of the egress NAT items and the interfaces of the IPv6 default routes. The daemon writes it before the programs are attached, and again within a second when an address of the router or a route of the main table changes. It has room for 1024 networks, not counting those inside another one; the log says when some do not fit, and those count as the Internet.
+- The filters are at priority 9. The one for downloads takes IPv6 only. The one for uploads takes every protocol and its program leaves what is not IPv6 at once, because a filter for IPv6 does not see frames with a priority tag (VLAN 0), which the kernel then takes for untagged ones. The programs of the core are the same bytes with and without them.
+- They are loaded and attached only while the device table is on (`crates/veer-app/src/kernel_device_v6_linux.rs`), on the interfaces of section 3.2 that have an Ethernet header, and replaced in place by a hot restart. When this fails the log says so, and IPv4 is not affected.
+- A version of Veer from before these programs does not know the filters: after a hot restart back to one, they would keep the last limits and blocks for IPv6. Before that, set `device_table` to `false` and restart this version, or stop the service as usual; afterwards, `tc filter del dev <LAN interface> ingress pref 9` and the same with `egress` remove them.
+- A bridge with one of them on its egress keeps its direct ports: the packets the core sends straight to a member port are IPv4, or come from an address of the router.
+
+The number of connections per device (`GET /api/devices?connections=1`) stays that of IPv4, because the kernel's IPv6 routing keeps no connections.
 
 ## 3. Host
 
@@ -146,7 +159,7 @@ Why the burst is 400 milliseconds: the limit works by dropping packets, and afte
 
 The price is that after being idle a device can send 0.4 seconds' worth of the limit at line speed (500 KB at 10 Mbit) before it is held to the setting.
 
-The limit counts IPv4 bytes on the wire, so the useful TCP throughput (without IP and TCP headers) is about 3.5% below the setting.
+The limit counts IP bytes on the wire, so the useful TCP throughput (without IP and TCP headers) is about 3.5% below the setting.
 
 When a policy changes, `tat_ns` is set to zero and the limiter starts from idle.
 
@@ -161,7 +174,7 @@ A limit that drops sends what it lets through at line speed, and a TCP sender ov
 A direction is paced when fq is the root qdisc of every interface it leaves by, or mq is and every queue of it has fq. A VLAN without a queue of its own (noqueue, the default) counts by the interface below it:
 
 - Download leaves by the LAN interfaces. A bridge's packets leave by its ports, so every port needs fq.
-- Upload leaves by the `out_interface` of the egress NAT items of these LAN interfaces and of the egress targets. An item without `out_interface` leaves by the route, and then upload is not paced.
+- Upload leaves by the `out_interface` of the egress NAT items of these LAN interfaces and of the egress targets. An item without `out_interface` leaves by the route, and then upload is not paced. IPv6 is not looked at: when it leaves by another interface than these, that one needs fq as well, or the limit for IPv6 uploads drops with a burst of only the horizon and stays somewhat below its rate (section 5.3).
 
 Other qdiscs ignore the departure time and send the packet at once, so such a direction keeps the dropping limit of section 3.4. With PPPoE through `pppoe_client` the egress NAT sends to the plugin's own interface, whose hook puts the frames on the physical port: upload is paced when the physical port (for a VLAN without a qdisc of its own, its parent) has fq. The plugin says which port that is in its `hook_bindings` (pppoe_client 1.13.8); another plugin that sends frames on in a hook can do the same (`output_interface`, `docs/PLUGIN.md`).
 
@@ -483,7 +496,7 @@ Criteria: the rates of 3 devices differ from the actual traffic by ≤ 2%; the c
 ### 7.2 Where the data comes from
 
 - Names, addresses, ports, online: `GET /api/devices` (section 6).
-- Rates and totals: the counters of the device table (sections 2 and 3), so only with the device table on. The counters are IP bytes and cover only IPv4 egress NAT traffic (the TC engine).
+- Rates and totals: the counters of the device table (sections 2 and 3), so only with the device table on. The counters are IP bytes and cover the traffic of section 1: IPv4 through egress NAT (the TC engine) and IPv6 the kernel routes.
 - Connections: the connections in the dataplane's flow table that carry the number of the device, also only with the device table on.
 
 With the device table off the page still lists the devices; the columns for rates, totals and connections show "—", and at the top of the page there is one quiet note (a neutral background with a small amber dot): the device table is off, these three are not available, and can be seen after turning the device table on (`device_table`) in the configuration file and restarting. The note does not show the name of the configuration field. The number next to "Devices" in the sidebar is the number of devices the router knows; it is read with the other resources when the page loads and on "Refresh" (without counting connections), and on the devices page it is refreshed with the list. The switch needs a restart, so the page has no button for it.
@@ -573,7 +586,7 @@ Three actions on the devices page of section 7: limiting, blocking and reserving
 
 Criteria: a block takes effect within 1 second and existing connections are torn down (not just paused and continued once the block is lifted); new connections work at once after it is lifted; the buttons are disabled in read-only mode; a limit measures close to its setting (as in 2c: 9 to 10.5 Mbit/s with 10 Mbit/s set).
 
-The scope is that of the device table (section 1): limits and blocks concern only IPv4 traffic through egress NAT (the TC engine). IPv6, traffic that comes in through port forwards and traffic to the router itself (DNS, the panel) are not affected, and the confirmation for blocking on the page says so.
+The scope is that of the device table (section 1): limits and blocks concern the Internet traffic of a device, IPv4 and IPv6. Traffic that comes in through port forwards, traffic to the router itself (DNS, the panel) and traffic to the rest of the LAN are not affected, and the confirmation for blocking on the page says so.
 
 ### 8.2 A block tears down existing connections
 

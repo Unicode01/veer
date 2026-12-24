@@ -48,8 +48,8 @@ fn replies_are_counted_on_the_lan_interfaces() {
         nat(1, 0),
         nat(99, KERNEL_RULE_FLAG_EGRESS_NAT),
     ];
-    assert_eq!(local_listener_reply_interfaces(&prepared, &links), BTreeSet::from([4, 10]));
-    assert!(local_listener_reply_interfaces(&[], &links).is_empty());
+    assert_eq!(egress_nat_lan_interfaces(&prepared, &links), BTreeSet::from([4, 10]));
+    assert!(egress_nat_lan_interfaces(&[], &links).is_empty());
 }
 
 #[test]

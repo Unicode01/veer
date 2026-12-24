@@ -18,12 +18,16 @@
 #   reserve    reserve.sh: fixed IPs of a lan_core LAN, set and deleted
 #              through its actions, as DHCPv4 clients see them
 #              (docs/DEVICES.md 8.7); about 1 minute
+#   ipv6       ipv6.sh: IPv6 routed by the kernel counted, cut off and
+#              limited, what stays within the LAN left alone, over a hot
+#              restart and with the table off (docs/DEVICES.md 2.8); about
+#              1 minute
 #
 # Staged next to this file:
 #
 #   inventory.sh, dhcpclient.py, this directory's files
 #   rates.sh, rates.py, flows.py, block.sh,
-#   reserve.sh
+#   reserve.sh, ipv6.sh
 #   netns_wrap.sh                crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                         the daemon (static musl build, with its eBPF
 #                                objects: VEER_EBPF_OBJECT_DIR at build time)
@@ -32,9 +36,9 @@
 #                                for the machine's triple (the probe plugin)
 #
 # The machine needs python3 (with sqlite3), curl and ping; rates also
-# iperf3 and ethtool; block iperf3.
+# iperf3 and ethtool; block and ipv6 iperf3.
 #
-# usage: run.sh [inventory|rates|block|reserve]
+# usage: run.sh [inventory|rates|block|reserve|ipv6]
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".
@@ -46,8 +50,9 @@ inventory) SCRIPT=inventory.sh ;;
 rates) SCRIPT=rates.sh ;;
 block) SCRIPT=block.sh ;;
 reserve) SCRIPT=reserve.sh ;;
+ipv6) SCRIPT=ipv6.sh ;;
 *)
-	echo "usage: run.sh [inventory|rates|block|reserve]"
+	echo "usage: run.sh [inventory|rates|block|reserve|ipv6]"
 	exit 2
 	;;
 esac

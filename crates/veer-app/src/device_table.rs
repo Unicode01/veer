@@ -1448,7 +1448,7 @@ fn attach_device_table_collection(table: &DeviceTable, coll: &veer_ebpf::Collect
 }
 
 impl crate::procmgr::ProcessManager {
-    fn enabled_device_table(&self) -> Option<&DeviceTable> {
+    pub(crate) fn enabled_device_table(&self) -> Option<&DeviceTable> {
         self.device_table.as_ref().filter(|table| table.enabled())
     }
 

@@ -2192,7 +2192,7 @@ Purpose:
 
 ## 11. Device table
 
-The device table records the devices on the LAN by MAC address, and counts, limits and blocks them one by one in the TC dataplane; it concerns only IPv4 egress NAT traffic that goes to the Internet through the router. Counters, speed limits and blocking need `device_table: true` in the configuration (read at start); the list, deleting records and the cleanup do not. The design, scope and limits are in [DEVICES.md](DEVICES.md). Reads work in read-only mode, writes return 423. Errors are `{"error": "..."}` as in the other endpoints.
+The device table records the devices on the LAN by MAC address, and counts, limits and blocks them one by one in the TC dataplane; it concerns the traffic that goes to the Internet through the router, IPv4 through egress NAT and IPv6. Counters, speed limits and blocking need `device_table: true` in the configuration (read at start); the list, deleting records and the cleanup do not. The design, scope and limits are in [DEVICES.md](DEVICES.md). Reads work in read-only mode, writes return 423. Errors are `{"error": "..."}` as in the other endpoints.
 
 ### 11.1 List devices
 
@@ -2245,7 +2245,7 @@ The device table records the devices on the LAN by MAC address, and counts, limi
 - `lease` is the device's DHCPv4 lease (`interface` is the bridge of the DHCPv4 server) and `reservation` its reserved address; the fields are left out when there is none.
 - Devices that are not in the device table have counters of 0 and no policy, and `first_seen` and `last_seen` are empty strings. With the device table on, devices in the neighbour table of a LAN interface are still registered in it; devices that appear only in leases or reservations are not.
 - Listing first has the kernel confirm neighbours on the LAN interfaces that are out of date (STALE), at most once in 30 seconds for the whole process (the API and `devices.list` of plugins together).
-- The counters are totals: the base stored in the database plus the numbers in the dataplane of this run. Bytes are IPv4 bytes on the wire and packets are packets on the wire (a large GSO packet counts by segments); `*_dropped` are packets dropped by a block or over the limit.
+- The counters are totals: the base stored in the database plus the numbers in the dataplane of this run. Bytes are IP bytes on the wire (IPv4 and IPv6 together) and packets are packets on the wire (a large GSO packet counts by segments); `*_dropped` are packets dropped by a block or over the limit.
 - `upload_kbps` and `download_kbps` being 0 means no limit.
 - `last_seen` is the last time the device was seen in a neighbour event, or its counters were found to have moved.
 - With the device table off, `enabled` is `false` and `devices` still lists all devices after merging: those stored in the database have the counters and policy saved last, and the others have counters of 0. Earlier versions listed only the devices stored in the database here.

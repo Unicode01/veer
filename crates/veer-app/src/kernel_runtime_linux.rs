@@ -980,6 +980,8 @@ pub struct TcRuntimeState {
     pub nptv6_attach_failures: BTreeMap<i64, String>,
     /// The programs that hand egress targets' TCP to listeners here.
     pub local_listeners: crate::kernel_local_listener_linux::LocalListeners,
+    /// The programs that count, limit and block the devices' IPv6.
+    pub device_v6: crate::kernel_device_v6_linux::DeviceV6,
     /// Called with each new collection before its programs attach
     /// (crate::device_table); set only while the terminal table is on.
     pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
@@ -1234,6 +1236,9 @@ impl LinuxKernelRuleRuntime {
         let mut metrics = KernelReconcileMetrics { request_entries: rules.len() as i64, ..Default::default() };
         let results = st.reconcile_locked(rules, plugin_catalog_override, &mut metrics);
         st.finish_egress_targets_locked();
+        if let Some(coll) = st.coll.clone() {
+            st.sync_device_v6_locked(&coll);
+        }
         *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
         let coll = st.coll.clone();
@@ -1598,6 +1603,13 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         if self.conf.enable_device_table {
             self.state.lock().device_table_hook = Some(hook);
         }
+    }
+
+    fn refresh_device_nets_v6(&self) {
+        // The routes are read without the lock, which a reconcile waits for.
+        let Some(scope) = self.state.lock().device_v6.net_scope() else { return };
+        let nets = crate::kernel_device_v6_linux::read_device_local_nets_v6(&scope);
+        self.state.lock().device_v6.put_nets(&scope, nets);
     }
 
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
@@ -3324,6 +3336,7 @@ impl TcRuntimeState {
         }
         self.remove_egress_routes_v6_locked();
         self.local_listeners.remove(self.coll.as_deref());
+        self.device_v6.remove();
         self.cleanup_plugin_pipeline_locked();
         clear_kernel_runtime_metadata(KERNEL_ENGINE_TC);
         self.reset_runtime_bookkeeping_locked();
@@ -4388,10 +4401,12 @@ pub fn load_embedded_kernel_collection_spec(enable_traffic_stats: bool) -> Resul
 }
 
 /// The embedded object with the given load-time settings, without what
-/// crate::kernel_local_listener_linux loads when it is needed.
+/// crate::kernel_local_listener_linux and crate::kernel_device_v6_linux
+/// load when it is needed.
 pub fn load_embedded_kernel_collection_spec_with_settings(settings: KernelLoadSettings) -> Result<CollectionSpec> {
     let mut spec = load_embedded_kernel_object_spec(settings)?;
     crate::kernel_local_listener_linux::strip_local_listener_objects(&mut spec);
+    crate::kernel_device_v6_linux::strip_device_v6_objects(&mut spec);
     Ok(spec)
 }
 

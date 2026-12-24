@@ -57,6 +57,8 @@ use veer_sys::netlink::{self, neigh, Link, LinkKind, Ndmsg, Neigh};
 use veer_sys::nlretry;
 
 use crate::gosync::Mutex;
+use crate::kernel_device_v6_linux::is_device_v6_filter;
+use crate::kernel_local_listener_linux::is_local_listener_filter;
 use crate::kernel_tc_flow_cache_linux::{settle_kernel_tc_flow_cache, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME};
 
 pub const KERNEL_TC_BRIDGE_PORTS_MAP_NAME: &str = "tc_bridge_ports";
@@ -175,7 +177,10 @@ pub fn vlan_kernel_skip_reason(link: &Link, egress: &dyn Fn(i32) -> String) -> S
 
 /// What a packet sent on the bridge device passes on its way out, or "":
 /// a qdisc other than the default, a filter or a program on its egress.
-/// `qdiscs` are the qdiscs of every link, which a pass reads once.
+/// `qdiscs` are the qdiscs of every link, which a pass reads once. The
+/// daemon's own two filters there do not count: they take what the kernel
+/// sends (the devices' IPv6, the answers of a listener on this host), never
+/// a packet the core programs redirect.
 pub fn bridge_egress_use(bridge_index: i32, qdiscs: &[tcnl::Qdisc]) -> String {
     let mut clsact = false;
     for qdisc in qdiscs.iter().filter(|qdisc| qdisc.link_index == bridge_index) {
@@ -187,7 +192,7 @@ pub fn bridge_egress_use(bridge_index: i32, qdiscs: &[tcnl::Qdisc]) -> String {
     }
     if clsact {
         match tcnl::filter_list(bridge_index, tcnl::HANDLE_MIN_EGRESS) {
-            Ok(filters) if filters.is_empty() => {}
+            Ok(filters) if filters.iter().all(|filter| is_device_v6_filter(filter) || is_local_listener_filter(filter)) => {}
             Ok(_) => return "a filter on its egress".into(),
             Err(err) => return format!("its egress filters could not be read: {err}"),
         }

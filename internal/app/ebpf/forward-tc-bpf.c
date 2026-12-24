@@ -5886,7 +5886,7 @@ static __always_inline int terminal_admit(struct __sk_buff *skb, const struct pa
 	segs = terminal_packet_segs(skb, ctx, headers);
 	if ((state->flags & FORWARD_TERMINAL_FLAG_BLOCKED) != 0)
 		goto drop;
-	/* The IPv4 bytes on the wire: each segment carries the headers. */
+	/* The IP bytes on the wire: each segment carries the headers. */
 	bytes = ctx->tot_len + (__u64)(segs - 1) * headers;
 	limit = &state->limit[direction];
 	cost = limit->cost_q16;
@@ -10544,6 +10544,91 @@ int local_listener_reply_v4(struct __sk_buff *skb)
 	if (ctx->closing)
 		conn->flags |= FORWARD_LOCAL_CONN_LISTENER_CLOSING;
 	return TC_ACT_UNSPEC;
+}
+
+/*
+ * IPv6 of the terminal table. The core forwards no IPv6 of the LAN, the
+ * kernel does, so a device's IPv6 is counted, limited and blocked where it
+ * passes the LAN interface (the bridge, not its ports), by the MAC address on
+ * the LAN's side: device_ingress_v6 takes what the devices send,
+ * device_egress_v6 what they get, with the maps and the limits of
+ * their IPv4. An address of terminal_local_nets_v6 on the far side (this
+ * host's, the LANs', link-local, multicast) leaves a packet alone: the table
+ * covers what goes to the Internet and what comes from there.
+ *
+ * User space loads the programs and the map beside the core's collection
+ * while the table is on (kernel_device_v6_linux.rs), so nothing else pays
+ * for them.
+ */
+struct terminal_local_net_key_v6 {
+	__u32 prefixlen;
+	__u8 addr[16];
+};
+
+struct bpf_map_def SEC("maps") terminal_local_nets_v6 = {
+	.type = BPF_MAP_TYPE_LPM_TRIE,
+	.key_size = sizeof(struct terminal_local_net_key_v6),
+	.value_size = sizeof(__u32),
+	.max_entries = 1024,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+static __always_inline int device_traffic_v6(struct __sk_buff *skb, __u32 direction)
+{
+	struct {
+		struct ethhdr eth;
+		struct ipv6hdr ip;
+	} __attribute__((packed)) hdr;
+	struct terminal_local_net_key_v6 far = {};
+	struct terminal_id_key device = {};
+	struct packet_ctx ctx = {};
+	const __u32 *index;
+	__u32 terminal;
+	__u32 len;
+	__u8 doff;
+
+	if (bpf_skb_load_bytes(skb, 0, &hdr, sizeof(hdr)) < 0)
+		return TC_ACT_UNSPEC;
+	__builtin_memcpy(device.mac, direction == FORWARD_TERMINAL_UP ? hdr.eth.h_source : hdr.eth.h_dest, ETH_ALEN);
+	index = bpf_map_lookup_elem(&terminal_ids, &device);
+	if (!index || *index == 0)
+		return TC_ACT_UNSPEC;
+	terminal = *index;
+	far.prefixlen = 128;
+	__builtin_memcpy(far.addr, direction == FORWARD_TERMINAL_UP ? hdr.ip.daddr : hdr.ip.saddr, sizeof(far.addr));
+	if (bpf_map_lookup_elem(&terminal_local_nets_v6, &far))
+		return TC_ACT_UNSPEC;
+	ctx.l3_off = sizeof(hdr.eth);
+	ctx.l4_off = sizeof(hdr);
+	len = skb->len - sizeof(hdr.eth);
+	ctx.tot_len = len > 0xffff ? 0xffff : len;
+	/* The headers each segment of a GSO packet repeats. */
+	if (tc_skb_gso_size(skb) != 0) {
+		if (hdr.ip.nexthdr == IPPROTO_UDP)
+			ctx.l4_hdr_len = sizeof(struct udphdr);
+		else if (hdr.ip.nexthdr == IPPROTO_TCP && bpf_skb_load_bytes(skb, sizeof(hdr) + 12, &doff, sizeof(doff)) == 0)
+			ctx.l4_hdr_len = (doff >> 4) * 4;
+	}
+	return terminal_admit(skb, &ctx, &terminal, direction) ? TC_ACT_UNSPEC : TC_ACT_SHOT;
+}
+
+/*
+ * Its filter takes every protocol: one for IPv6 passes over a frame with a
+ * priority tag (VLAN 0), which the kernel takes for an untagged one later.
+ * Those of a VLAN belong to its interface.
+ */
+SEC("classifier/device_ingress_v6")
+int device_ingress_v6(struct __sk_buff *skb)
+{
+	if (skb->protocol != bpf_htons(ETH_P_IPV6) || (skb->vlan_present && (skb->vlan_tci & 0x0fff) != 0))
+		return TC_ACT_UNSPEC;
+	return device_traffic_v6(skb, FORWARD_TERMINAL_UP);
+}
+
+SEC("classifier/device_egress_v6")
+int device_egress_v6(struct __sk_buff *skb)
+{
+	return device_traffic_v6(skb, FORWARD_TERMINAL_DOWN);
 }
 
 char _license[] SEC("license") = "GPL";

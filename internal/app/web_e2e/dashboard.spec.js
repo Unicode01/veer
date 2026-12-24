@@ -5620,7 +5620,7 @@ test('the refresh button of a plugin page follows a language switch', async ({ p
 test('the Devices page says which traffic its figures cover', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'devices');
-  for (const [locale, text] of [['en-US', 'IPv4 traffic through Egress NAT only'], ['zh-CN', '只算经出向 NAT 上网的 IPv4 流量']]) {
+  for (const [locale, text] of [['en-US', 'their Internet traffic (IPv4 and IPv6), connections IPv4 only'], ['zh-CN', '上网流量（IPv4 和 IPv6），连接数只算 IPv4']]) {
     await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
     await expect(page.locator('#pageDescription')).toContainText(text);
     await expect(page.locator('#pageDescription')).toBeVisible();

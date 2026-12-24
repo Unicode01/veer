@@ -340,6 +340,12 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// first packet meets them.
     #[cfg(target_os = "linux")]
     fn set_device_table_hook(&self, _hook: DeviceTableHook) {}
+    /// The IPv6 addresses or routes of this host changed: what the terminal
+    /// table takes for local traffic may be another
+    /// (crate::kernel_device_v6_linux). It reads the routes and blocks, for
+    /// the time of a reconcile too.
+    #[cfg(target_os = "linux")]
+    fn refresh_device_nets_v6(&self) {}
     /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
     /// the TC engine.
     fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {

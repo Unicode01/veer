@@ -99,11 +99,11 @@ pub fn strip_local_listener_objects(spec: &mut CollectionSpec) {
     spec.maps.remove(KERNEL_LOCAL_CONNS_MAP_NAME);
 }
 
-/// The rest of the object: the two programs and the maps they use.
-pub fn local_listener_spec(mut spec: CollectionSpec) -> Result<CollectionSpec> {
+/// Only the programs `names` of the object and the maps they use.
+pub fn spec_of_programs(mut spec: CollectionSpec, names: &[&str]) -> Result<CollectionSpec> {
     let mut programs = BTreeMap::new();
     let mut maps = BTreeMap::new();
-    for name in [KERNEL_LOCAL_LISTENER_PROGRAM_NAME, KERNEL_LOCAL_LISTENER_REPLY_PROGRAM_NAME] {
+    for &name in names {
         let program = spec.programs.remove(name).ok_or_else(|| anyhow!("kernel object has no program {name}"))?;
         for map in program.map_references() {
             if let Some(map_spec) = spec.maps.get(&map) {
@@ -112,13 +112,19 @@ pub fn local_listener_spec(mut spec: CollectionSpec) -> Result<CollectionSpec> {
         }
         programs.insert(name.to_string(), program);
     }
-    let conns = maps.get(KERNEL_LOCAL_CONNS_MAP_NAME).map_or((0, 0), |map| (map.key_size as usize, map.value_size as usize));
-    if conns != (size_of::<LocalConnKeyV4>(), size_of::<LocalConnValueV4>()) {
-        return Err(anyhow!("map {KERNEL_LOCAL_CONNS_MAP_NAME} has unexpected sizes {conns:?}"));
-    }
     spec.variables.retain(|_, variable| maps.contains_key(&variable.section_name));
     spec.programs = programs;
     spec.maps = maps;
+    Ok(spec)
+}
+
+/// The rest of the object: the two programs and the maps they use.
+pub fn local_listener_spec(spec: CollectionSpec) -> Result<CollectionSpec> {
+    let spec = spec_of_programs(spec, &[KERNEL_LOCAL_LISTENER_PROGRAM_NAME, KERNEL_LOCAL_LISTENER_REPLY_PROGRAM_NAME])?;
+    let conns = spec.maps.get(KERNEL_LOCAL_CONNS_MAP_NAME).map_or((0, 0), |map| (map.key_size as usize, map.value_size as usize));
+    if conns != (size_of::<LocalConnKeyV4>(), size_of::<LocalConnValueV4>()) {
+        return Err(anyhow!("map {KERNEL_LOCAL_CONNS_MAP_NAME} has unexpected sizes {conns:?}"));
+    }
     Ok(spec)
 }
 
@@ -150,9 +156,9 @@ pub struct LocalListeners {
     swept: bool,
 }
 
-/// The interfaces the replies to the LAN leave by: the inbound interfaces
-/// of the Egress NATs, a bridge for its port.
-fn local_listener_reply_interfaces(prepared: &[PreparedKernelRule], links: &[Link]) -> BTreeSet<i32> {
+/// The interfaces the LAN's packets pass: the inbound interfaces of the
+/// Egress NATs, a bridge for its port.
+pub fn egress_nat_lan_interfaces(prepared: &[PreparedKernelRule], links: &[Link]) -> BTreeSet<i32> {
     let by_index: BTreeMap<i32, &Link> = links.iter().map(|link| (link.attrs().index, link)).collect();
     let mut out = BTreeSet::new();
     for item in prepared.iter().filter(|item| item.value.flags & KERNEL_RULE_FLAG_EGRESS_NAT != 0) {
@@ -332,7 +338,7 @@ impl LocalListeners {
         }
         let Some(loaded) = self.loaded.as_mut() else { return Ok(()) };
         let links = nlretry::link_list().map_err(|err| err.context("list links"))?;
-        let wanted = local_listener_reply_interfaces(prepared, &links);
+        let wanted = egress_nat_lan_interfaces(prepared, &links);
         let program = loaded.coll.require_program(KERNEL_LOCAL_LISTENER_REPLY_PROGRAM_NAME)?;
         let id = kernel_program_id(Some(program));
         let mut failed = None;
@@ -500,15 +506,18 @@ fn remove_leftover_reply_filter(ifindex: i32) {
     }
 }
 
+/// Whether a filter is the reply program's.
+pub fn is_local_listener_filter(filter: &tcnl::Filter) -> bool {
+    filter.priority == KERNEL_LOCAL_LISTENER_FILTER_PRIO
+        && filter.handle == tcnl::make_handle(0, KERNEL_LOCAL_LISTENER_FILTER_HANDLE)
+        && filter.bpf.as_ref().is_some_and(|bpf| bpf.name == KERNEL_LOCAL_LISTENER_REPLY_PROGRAM_NAME)
+}
+
 /// Whether the interface has the reply program at its position; `id` 0
 /// takes any program of that name.
 fn reply_filter_present(ifindex: i32, id: u32) -> bool {
-    let want = reply_filter(ifindex);
-    tcnl::filter_list(ifindex, tcnl::HANDLE_MIN_EGRESS).unwrap_or_default().iter().any(|filter| {
-        filter.priority == want.priority
-            && filter.handle == want.handle
-            && filter.bpf.as_ref().is_some_and(|bpf| bpf.name == want.name && (id == 0 || bpf.id == id))
-    })
+    let filters = tcnl::filter_list(ifindex, tcnl::HANDLE_MIN_EGRESS).unwrap_or_default();
+    filters.iter().any(|filter| is_local_listener_filter(filter) && (id == 0 || filter.bpf.as_ref().is_some_and(|bpf| bpf.id == id)))
 }
 
 impl TcRuntimeState {

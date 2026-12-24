@@ -892,6 +892,12 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         self.entries.iter().flat_map(|entry| entry.rt.loaded_engine_collections()).collect()
     }
 
+    fn refresh_device_nets_v6(&self) {
+        for entry in &self.entries {
+            entry.rt.refresh_device_nets_v6();
+        }
+    }
+
     fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
         for entry in &self.entries {
             entry.rt.set_device_table_hook(hook.clone());
