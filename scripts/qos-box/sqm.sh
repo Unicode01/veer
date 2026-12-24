@@ -17,8 +17,8 @@
 #
 #   ipoe   wan0 has a static address; the line is given to qos by
 #          interface name (wan0), link "ethernet"
-#   pppoe  srv runs accel-ppp (/opt/accel-ppp, as scripts/router-bench
-#          builds it), pppoe_client dials through wan_core; the line is
+#   pppoe  srv runs accel-ppp (/opt/accel-ppp, as ppp-setup.sh builds
+#          it), pppoe_client dials through wan_core; the line is
 #          given to qos as WAN Core's record "rb", link "auto"
 #
 # usage: sqm.sh

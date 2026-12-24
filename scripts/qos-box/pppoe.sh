@@ -1,11 +1,11 @@
 # shellcheck shell=sh disable=SC2154 # W, OUT, act, check and plugin_state are the caller's
 # A PPPoE line for the runs of this directory, sourced by sqm.sh and
-# limit.sh: accel-ppp (/opt/accel-ppp, as scripts/router-bench builds it) in
+# limit.sh: accel-ppp (/opt/accel-ppp, as ppp-setup.sh builds it) in
 # the server's namespace, and a dial of pppoe_client through wan_core over
 # wan0, with veerl0 as the interface egress NAT sends to.
 pppoe_needs() {
-	[ -x /opt/accel-ppp/sbin/accel-pppd ] || {
-		echo "pppoe needs /opt/accel-ppp (scripts/router-bench/build-accel.sh)"
+	[ -x /opt/accel-ppp/sbin/accel-pppd ] && [ -d /sys/module/pppoe ] || {
+		echo "pppoe needs /opt/accel-ppp and the PPP modules (scripts/qos-box/ppp-setup.sh)"
 		return 1
 	}
 }

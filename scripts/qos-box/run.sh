@@ -27,6 +27,9 @@
 #   plugins/qos/
 #   wakeups_tree.py          sqm: scripts/dns-core-box/wakeups_tree.py
 #
+# QOS_WAN=pppoe needs PPP modules and accel-ppp on the machine:
+# ppp-setup.sh, once.
+#
 # The machine needs tc (iproute2), python3 and curl; api needs sch_cake as
 # a module for the "no sch_cake" check (it is skipped when cake is built
 # in): that check points kernel.modprobe at /bin/false for one call and
