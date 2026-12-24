@@ -18,7 +18,8 @@ test.afterEach(async ({ page }) => {
 });
 
 // Records what is written into the page from now on; takeWrites returns it.
-// The time since the last refresh in the top bar changes by itself.
+// The time since the last refresh in the top bar changes by itself, and the
+// traffic charts take a new point every few seconds.
 const watchWrites = (target) => target.evaluate(() => {
   window.__writes = [];
   const name = (node) => {
@@ -27,7 +28,7 @@ const watchWrites = (target) => target.evaluate(() => {
     return (tab ? '#' + tab.id + ' ' : '') + (el ? el.nodeName.toLowerCase() + (el.classList[0] ? '.' + el.classList[0] : '') : node.nodeName);
   };
   new MutationObserver((records) => records.map((record) => record.type + ' ' + name(record.target))
-    .filter((write) => !write.includes('#lastSyncLabel ')).forEach((write) => window.__writes.push(write)))
+    .filter((write) => !write.includes('#lastSyncLabel ') && !write.endsWith(' svg.sparkline')).forEach((write) => window.__writes.push(write)))
     .observe(document.body, { childList: true, characterData: true, subtree: true });
 });
 const takeWrites = (target) => target.evaluate(async () => {
