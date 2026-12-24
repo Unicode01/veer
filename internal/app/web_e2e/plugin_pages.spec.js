@@ -1166,7 +1166,9 @@ const dialFailures = [
   ['plugin storage is full', 'plugin storage is full', 'plugin storage is full']
 ];
 
-test('PPPoE page says in its own language why a dial failed', async ({ page }, testInfo) => {
+// In two parts: a plugin page may ask the panel 120 times in 10 seconds, and
+// going through all of them at once comes to more on a fast machine.
+for (const [part, failures] of [['', dialFailures.slice(0, 6)], [', and stops redialing', dialFailures.slice(6)]]) test('PPPoE page says in its own language why a dial failed' + part, async ({ page }, testInfo) => {
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
   const profile = { key: 'default', enabled: true, data: { interface: 'eth9', username: 'alice', password: '__redacted__', auth: 'pap', auto_redial: true } };
   let error = '';
@@ -1184,7 +1186,8 @@ test('PPPoE page says in its own language why a dial failed', async ({ page }, t
   const state = frame.locator('.pppoe-runtime-status');
   const toasts = page.locator('#toastStack');
   const now = new Date().toISOString();
-  for (const [raw, chinese, english] of dialFailures) {
+  const expected500 = () => browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  for (const [raw, chinese, english] of failures) {
     error = raw;
     records = [];
     await refresh();
@@ -1198,6 +1201,7 @@ test('PPPoE page says in its own language why a dial failed', async ({ page }, t
     await expect(frame.locator('.pppoe-error-banner')).toContainText(text(chinese, english));
     await expect(state).toHaveText(text('重拨中', 'Redialing'));
   }
+  if (!part) return expected500();
 
   // The profile cannot be changed while it redials, which the page can stop.
   const iface = frame.getByRole('textbox', { name: text('接口', 'Interface'), exact: true });
@@ -1237,7 +1241,7 @@ test('PPPoE page says in its own language why a dial failed', async ({ page }, t
   await expect(state).toHaveText(text('在线', 'Online'));
   expect(calls.filter((call) => call.name === 'disconnect').map((call) => call.payload.redial_only)).toEqual([true, true]);
   await expect(header.getByRole('button', { name: text('断开', 'Disconnect'), exact: true })).toBeEnabled();
-  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+  expected500();
 });
 
 test('Router page says in its own language why a dial failed and what still goes on', async ({ page }, testInfo) => {
