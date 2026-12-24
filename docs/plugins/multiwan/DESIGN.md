@@ -73,10 +73,10 @@ When a pool is selected (`MWAN_CHOICE_POOL` or default), a zero-loop, zero-divis
 
 ### 3.2 Health Probing (`net.icmp.ping`, `tcp`, `http`, `link`)
 
-- **Worker model**: `"worker": "shared"` (no custom sockets or background threads). Probes dispatch via `worker.dispatch("probe_<wan>", "onProbeRun", ...)` scheduled by a single earliest-due one-shot timer (`mwan_probe_tick`).
+- **Worker model**: `"worker": "shared"` (no custom sockets or background threads). Probes dispatch via `worker.dispatch("probe_<wan>", "onProbeRun", ...)` scheduled by a single earliest-due one-shot timer (`mwan_probe_tick`). Intervals and deadlines do not depend on the wall clock being right: setting it back does not stop the probes. A probe gets at most 15 seconds over all its targets; one that never reports counts as a failure.
 - **`ping`**: calls host `net.icmp.ping` (`control.net_icmp.v1`, `net.icmp` permission, dedicated `net_access` `operations: ["icmp"]` entry without `remote_ports`). Executes locally in the Linux worker (`crates/veer-icmp`), passing `local_ip` only when matching the target's address family.
 - **`tcp`**: resolves hostnames via `net.dns.lookup`, opens and immediately closes a connection via `net.socket.open` / `net.socket.close`.
-- **`http`**: calls `net.http.request` (`response_body: "text"`, `max_response_bytes: 4096`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
+- **`http`**: calls `net.http.request` (`response_body: "hex"`, `max_response_bytes: 65536`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
 - **`link`**: checks `net.link.get` `up` state only.
 - Up to 4 targets per WAN with ANY-pass semantics, configurable `rise` / `fall` hysteresis, EWMA RTT, manual `force_state` (`auto`/`up`/`down`), and automatic `dataplane.flows.evict` on IPv4 failover/recovery.
 - Next to the probes, the WAN table shows how long the clients' own TCP connections took to open over each line, when the host times them (config `tcp_latency`, `dataplane.latency.read`, host contract 46). It is shown only; choosing a line does not use it.

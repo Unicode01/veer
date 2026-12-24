@@ -73,10 +73,10 @@ IPv4 包和 IPv6 全球单播包（`2000::/3`）进入被绑定的 LAN 接口后
 
 ### 3.2 健康探测（`net.icmp.ping`、`tcp`、`http`、`link`）
 
-- **worker 模型**：`"worker": "shared"`（没有自己的套接字和后台线程）。探测经 `worker.dispatch("probe_<wan>", "onProbeRun", ...)` 派发，由一个挂在最早到期时刻上的一次性定时器（`mwan_probe_tick`）安排。
+- **worker 模型**：`"worker": "shared"`（没有自己的套接字和后台线程）。探测经 `worker.dispatch("probe_<wan>", "onProbeRun", ...)` 派发，由一个挂在最早到期时刻上的一次性定时器（`mwan_probe_tick`）安排。间隔和期限不依赖系统时间准确：把时间往回调不会让探测停下。一次探测的所有目标合计最多 15 秒，始终没有回报的按失败计。
 - **`ping`**：调用宿主的 `net.icmp.ping`（`control.net_icmp.v1`，`net.icmp` 权限，`net_access` 里单独一条 `operations: ["icmp"]`，不带 `remote_ports`）。在 Linux worker 本地执行（`crates/veer-icmp`），只有地址族与目标一致时才传 `local_ip`。
 - **`tcp`**：用 `net.dns.lookup` 解析主机名，再用 `net.socket.open` / `net.socket.close` 建立连接后立即关闭。
-- **`http`**：调用 `net.http.request`（`response_body: "text"`、`max_response_bytes: 4096`），绑定到该 WAN 的接口和可选的 `source_ip`/`resolver_ip`。
+- **`http`**：调用 `net.http.request`（`response_body: "hex"`、`max_response_bytes: 65536`），绑定到该 WAN 的接口和可选的 `source_ip`/`resolver_ip`。
 - **`link`**：只看 `net.link.get` 的 `up` 状态。
 - 每个 WAN 最多 4 个探测目标，任意一个通过就算通过；`rise` / `fall` 次数可配（回滞），往返延迟取 EWMA，可手动 `force_state`（`auto`/`up`/`down`），IPv4 切换和恢复时自动调用 `dataplane.flows.evict`。
 - 宿主统计握手时延时（配置 `tcp_latency`，`dataplane.latency.read`，宿主 contract 46），WAN 表在探测结果旁边显示客户端自己的 TCP 连接经每条线路建立要多久。只用于显示，选线不参考它。

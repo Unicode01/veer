@@ -35,11 +35,7 @@ fn setup_harness(links: Value, ebpf: Arc<Mutex<MockEbpf>>) -> (Arc<FakeHost>, Ha
     fake.adapter("net.link.list", move |_| Ok(links_clone.clone()));
     let links_get = links.clone();
     fake.adapter("net.link.get", move |args| {
-        let name = args
-            .first()
-            .and_then(|v| v.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let name = args.first().and_then(Value::as_str).ok_or("name is required")?;
         for item in js::array(&links_get) {
             if item.get("name").and_then(Value::as_str) == Some(name) {
                 return Ok(item);
@@ -145,13 +141,13 @@ fn setup_harness(links: Value, ebpf: Arc<Mutex<MockEbpf>>) -> (Arc<FakeHost>, Ha
 
 fn default_links() -> Value {
     json!([
-        {"name": "lo", "index": 1, "kind": "loopback", "up": true},
-        {"name": "eth0", "index": 2, "kind": "device", "up": true},
-        {"name": "eth1", "index": 3, "kind": "device", "up": true},
-        {"name": "eth2", "index": 4, "kind": "device", "up": true},
-        {"name": "br-lan", "index": 10, "kind": "bridge", "up": true, "mac": "02:aa:bb:cc:dd:ee"},
-        {"name": "lan1", "index": 11, "kind": "device", "up": true, "master_index": 10},
-        {"name": "lan2", "index": 12, "kind": "device", "up": true, "master_index": 10}
+        {"name": "lo", "ifindex": 1, "kind": "loopback", "up": true},
+        {"name": "eth0", "ifindex": 2, "kind": "device", "up": true},
+        {"name": "eth1", "ifindex": 3, "kind": "device", "up": true},
+        {"name": "eth2", "ifindex": 4, "kind": "device", "up": true},
+        {"name": "br-lan", "ifindex": 10, "kind": "bridge", "up": true, "mac": "02:aa:bb:cc:dd:ee"},
+        {"name": "lan1", "ifindex": 11, "kind": "device", "up": true, "master_ifindex": 10},
+        {"name": "lan2", "ifindex": 12, "kind": "device", "up": true, "master_ifindex": 10}
     ])
 }
 
@@ -480,7 +476,7 @@ fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
             }))
         }
     });
-    fake.adapter("net.http.request", |_| Ok(json!({"status": 204, "elapsed_ms": 33})));
+    fake.adapter("net.http.request", |_| Ok(json!({"status_code": 204, "status": "204 No Content", "bytes": 0, "body_hex": ""})));
 
     fake.put_record(
         "settings",
@@ -704,7 +700,7 @@ fn tcp_probe_opens_and_closes_socket_cleanly() {
     let (fake, mut h) = setup_harness(default_links(), ebpf.clone());
 
     let closed = Arc::new(Mutex::new(Vec::<String>::new()));
-    fake.adapter("net.dns.lookup", |_| Ok(json!({"addresses": ["1.1.1.1"]})));
+    fake.adapter("net.dns.lookup", |_| Ok(json!({"name": "cloudflare.com", "type": "a", "records": ["1.1.1.1"]})));
     fake.adapter("net.socket.open", |args| {
         assert_eq!(args[0]["network"], json!("tcp4"));
         assert_eq!(args[0]["interface"], json!("eth0"));
@@ -787,4 +783,401 @@ fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
         )
         .unwrap_err();
     assert!(ro.to_string().contains("read_only"));
+}
+
+fn wan(interface: &str, slot: u64, tier: u64, probe: Value) -> Value {
+    js::merge(&json!({"interface": interface, "slot": slot, "tier": tier}), &probe)
+}
+
+/// Two lines behind `br-lan`, the second one a spare, checked by pings.
+struct Lines {
+    ebpf: Arc<Mutex<MockEbpf>>,
+    links: Arc<Mutex<Result<Value, String>>>,
+    fake: Arc<FakeHost>,
+    h: Harness<MultiWanPlugin>,
+}
+
+impl Lines {
+    fn new() -> Self {
+        let ebpf = Arc::new(Mutex::new(MockEbpf { loaded: true, ..Default::default() }));
+        let (fake, h) = setup_harness(default_links(), ebpf.clone());
+        let links = Arc::new(Mutex::new(Ok(default_links())));
+        let listed = links.clone();
+        fake.adapter("net.link.list", move |_| listed.lock().unwrap().clone());
+        fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"], "probe_interval_seconds": 15, "probe_fall": 2}), true);
+        let ping = json!({"probe_mode": "ping", "probe_targets": ["192.0.2.1"]});
+        fake.put_record("wans", "wan1", wan("eth0", 1, 1, ping.clone()), true);
+        fake.put_record("wans", "wan2", wan("eth1", 2, 2, ping), true);
+        Self { ebpf, links, fake, h }
+    }
+
+    fn change_link(&self, name: &str, change: impl Fn(&mut Value)) {
+        let mut links = self.links.lock().unwrap();
+        links.as_mut().unwrap().as_array_mut().unwrap().iter_mut().filter(|link| link["name"] == name).for_each(change);
+    }
+
+    fn summary(&self) -> Value {
+        self.fake.data("status", "summary")
+    }
+
+    fn evicted(&self) -> Vec<Value> {
+        std::mem::take(&mut self.ebpf.lock().unwrap().evictions)
+    }
+
+    fn dispatched(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.ebpf.lock().unwrap().dispatched).into_iter().map(|(name, _, job)| (name, job)).collect()
+    }
+
+    /// Lets the checks that are due start, and end with a result.
+    fn check(&mut self, ok: bool) {
+        self.fake.adapter("net.icmp.ping", move |_| Ok(json!({"sent": 1, "received": u64::from(ok), "lost": u64::from(!ok), "rtt_avg_us": 5000})));
+        self.h.fire_timer("mwan_probe_tick").unwrap();
+        for (_, job) in self.dispatched() {
+            self.h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
+            self.h.fire_timer("mwan_probe_done").unwrap();
+        }
+    }
+}
+
+struct Clocks;
+
+impl Clocks {
+    /// Both clocks go on.
+    fn pass(ms: u64) {
+        crate::CLOCK_SHIFT_MS.with(|shift| shift.set(shift.get() + ms as i64));
+        crate::MONOTONIC_SHIFT_MS.with(|shift| shift.set(shift.get() + ms));
+    }
+
+    /// Somebody sets the wall clock.
+    fn set(ms: i64) {
+        crate::CLOCK_SHIFT_MS.with(|shift| shift.set(shift.get() + ms));
+    }
+}
+
+impl Drop for Clocks {
+    fn drop(&mut self) {
+        crate::CLOCK_SHIFT_MS.with(|shift| shift.set(0));
+        crate::MONOTONIC_SHIFT_MS.with(|shift| shift.set(0));
+    }
+}
+
+/// The names of the host: `ifindex` and `master_ifindex` of a link, the link
+/// by its name alone, `status_code` of an HTTP answer.
+#[test]
+fn the_host_is_read_by_its_own_names() {
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    assert_eq!(l.fake.data("hook_bindings", HOOK)["interfaces"], json!(["lan1", "lan2"]));
+    let listed = l.h.query("interfaces", json!({}));
+    let lan1 = js::array(&listed["interfaces"]).into_iter().find(|link| link["name"] == "lan1").unwrap();
+    assert_eq!((lan1["index"].clone(), lan1["master_index"].clone()), (json!(11), json!(10)));
+
+    let status_code = Arc::new(Mutex::new(204));
+    let answer = status_code.clone();
+    l.fake.adapter("net.http.request", move |_| {
+        let code = *answer.lock().unwrap();
+        Ok(json!({"status_code": code, "status": format!("{code} whatever"), "bytes": 0, "body_hex": ""}))
+    });
+    let job = |mode: &str, targets: Value| json!({"interface": "eth0", "probe_mode": mode, "probe_targets": targets, "timeout_ms": 1000});
+    let run = |l: &Lines, job: Value| crate::probe::execute_probe_job(&l.fake.host(), &job, 1);
+    assert!(run(&l, job("link", json!([]))).ok);
+    assert!(run(&l, job("http", json!(["http://192.0.2.1/"]))).ok);
+    *status_code.lock().unwrap() = 503;
+    let refused = run(&l, job("http", json!(["http://192.0.2.1/"])));
+    assert_eq!((refused.ok, refused.error.as_str()), (false, "unexpected HTTP status 503"));
+}
+
+#[test]
+fn a_link_list_that_cannot_be_read_changes_nothing() {
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    let before = (l.fake.records("egress_target_plans"), l.summary(), l.ebpf.lock().unwrap().maps.clone());
+    *l.links.lock().unwrap() = Err("net.link.list: dump was interrupted".to_string());
+    l.h.fire_timer("mwan_map_check").unwrap();
+    l.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
+    l.h.fire_timer("mwan_reconcile").unwrap();
+    assert_eq!((l.fake.records("egress_target_plans"), l.summary(), l.ebpf.lock().unwrap().maps.clone()), before);
+    assert!(l.evicted().is_empty(), "no line went down");
+    // It is tried again, and an event does not have to wait for that.
+    assert!(l.fake.timer("mwan_retry").is_some());
+    *l.links.lock().unwrap() = Ok(default_links());
+    l.change_link("eth0", |link| link["up"] = json!(false));
+    l.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
+    assert_eq!(l.fake.timer("mwan_reconcile").unwrap()["delay_ms"], json!(crate::DEBOUNCE_MS));
+    l.h.fire_timer("mwan_retry").unwrap();
+    assert_eq!(l.summary()["active_wans"], json!(["wan2"]));
+    assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
+}
+
+/// A failure while a result is taken in must not end the checks.
+#[test]
+fn the_checks_go_on_when_a_sync_fails() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    for _ in 0..3 {
+        Clocks::pass(15_000);
+        *l.links.lock().unwrap() = Err("net.link.list: dump was interrupted".to_string());
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        assert!(l.dispatched().is_empty());
+        assert!(l.fake.timer("mwan_probe_tick").is_some(), "the next check is due");
+    }
+    *l.links.lock().unwrap() = Ok(default_links());
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(l.dispatched().len(), 2);
+    // The results come in while the records cannot be written.
+    l.fake.adapter("ebpf.mapGet", |_| Err("ebpf.mapGet: interrupted".to_string()));
+    l.fake.adapter("ebpf.mapScan", |_| Err("ebpf.mapScan: interrupted".to_string()));
+    l.fake.adapter("net.icmp.ping", |_| Ok(json!({"received": 1, "rtt_avg_us": 5000})));
+    Clocks::pass(60_000);
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(l.dispatched().len(), 2, "started although the state could not be applied");
+    assert!(l.fake.timer("mwan_retry").is_some());
+}
+
+/// The line failed while no instance was there to see it.
+#[test]
+fn a_line_that_fails_during_a_restart_loses_its_connections() {
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.h.restart().unwrap();
+    assert!(l.evicted().is_empty(), "nothing changed");
+    l.change_link("eth0", |link| link["up"] = json!(false));
+    l.h.restart().unwrap();
+    assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
+    l.h.restart().unwrap();
+    assert!(l.evicted().is_empty(), "once");
+}
+
+/// The host stops a handler after 20 s, and with it the result is lost.
+#[test]
+fn a_check_with_many_slow_targets_ends_in_time() {
+    let _clocks = Clocks;
+    let l = Lines::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    for method in ["net.http.request", "net.socket.open", "net.dns.lookup", "net.icmp.ping"] {
+        let asked = asked.clone();
+        l.fake.adapter(method, move |args| {
+            let timeout = args[0]["timeout_ms"].as_u64().unwrap();
+            asked.lock().unwrap().push(timeout);
+            // The answer takes a moment longer than it was given.
+            Clocks::pass(timeout + 5);
+            if method == "net.dns.lookup" { Ok(json!({"records": ["192.0.2.7"]})) } else { Err("i/o timeout".to_string()) }
+        });
+    }
+    let hosts = json!(["a.example", "b.example", "c.example", "d.example"]);
+    for (mode, targets, waits) in [("http", json!(["http://a/", "http://b/", "http://c/", "http://d/"]), 4), ("ping", json!(["192.0.2.1", "192.0.2.2"]), 2), ("tcp", hosts, 8)] {
+        for timeout_ms in [500, 5_000, 15_000] {
+            asked.lock().unwrap().clear();
+            let begun = crate::monotonic_ms();
+            let job = json!({"interface": "eth0", "probe_mode": mode, "probe_targets": targets, "probe_port": 443, "timeout_ms": timeout_ms});
+            let outcome = crate::probe::execute_probe_job(&l.fake.host(), &job, 1);
+            let took = crate::monotonic_ms() - begun;
+            assert!(!outcome.ok && took <= crate::probe::PROBE_BUDGET_MS + 1_000, "{mode} {timeout_ms}: {took} ms");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), waits, "{mode} {timeout_ms}: every target is tried: {asked:?}");
+            if timeout_ms == 500 && mode != "tcp" {
+                assert!(asked.iter().all(|wait| *wait == 500), "{mode}: a short one is left alone: {asked:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_check_that_never_reports_counts_as_failed() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    let first = |l: &Lines| l.summary()["wans"][0].clone();
+    for failed in 1..=2 {
+        Clocks::pass(15_000);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        // Of both lines only the second one's worker answers.
+        let jobs = l.dispatched();
+        assert_eq!(jobs.len(), 2);
+        l.h.run(MsgKind::Event, "onProbeRun", json!({"payload": jobs[1].1})).unwrap();
+        l.h.fire_timer("mwan_probe_done").unwrap();
+        assert_eq!(first(&l)["health"]["consecutive_fail"], json!(failed - 1), "it may still come");
+        let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
+        assert!((5_000..=6_000).contains(&delay), "it is looked for after {delay} ms");
+        Clocks::pass(delay);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        assert_eq!((first(&l)["health"]["consecutive_fail"].clone(), first(&l)["health"]["last_reason"].clone()), (json!(failed), json!("timeout")));
+    }
+    assert_eq!((first(&l)["health"]["state"].clone(), first(&l)["role"].clone()), (json!("down"), json!("down")));
+    assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
+}
+
+/// The host refuses every change of a plugin whose hook is bound only to
+/// interfaces that are gone.
+#[test]
+fn an_apply_gets_past_a_lan_port_that_is_gone() {
+    for (name, change) in [("a new name", json!({"lan_interfaces": ["br-lan"]})), ("switched off", json!({"enabled": false}))] {
+        let mut l = Lines::new();
+        l.fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["eth2"]}), true);
+        l.h.reconcile().unwrap();
+        assert_eq!(l.fake.data("hook_bindings", HOOK)["interfaces"], json!(["eth2"]));
+        l.links.lock().unwrap().as_mut().unwrap().as_array_mut().unwrap().retain(|link| link["name"] != "eth2");
+        let links = l.links.clone();
+        let fake = l.fake.clone();
+        l.fake.adapter("resources.transaction", move |args| {
+            let links = links.lock().unwrap().clone().unwrap();
+            let bound = fake.record("hook_bindings", HOOK).unwrap();
+            let there = js::array(&bound["data"]["interfaces"]).iter().any(|name| js::array(&links).iter().any(|link| link["name"] == *name));
+            if bound["enabled"] == true && !there {
+                return Err("plugin multiwan: interface eth2 is not present".to_string());
+            }
+            fake.call_builtin("resources.transaction", args)
+        });
+        // The line has another address now, so its target changes as well.
+        l.fake.edit_record("wans", "wan1", |wan| wan["source_ip"] = json!("192.0.2.10"));
+        l.fake.edit_record("settings", "default", |settings| *settings = js::merge(settings, &change));
+        l.h.apply_resource("settings").unwrap_or_else(|err| panic!("{name}: {err}"));
+        let bound = l.fake.record("hook_bindings", HOOK).unwrap();
+        if name == "switched off" {
+            assert_eq!(bound["enabled"], false);
+            assert!(l.fake.records("egress_target_plans").is_empty());
+        } else {
+            assert_eq!((bound["enabled"].clone(), bound["data"]["interfaces"].clone()), (json!(true), json!(["lan1", "lan2"])));
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_is_set_back_does_not_stop_the_checks() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    Clocks::set(-8 * 3_600_000);
+    l.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
+    l.h.fire_timer("mwan_reconcile").unwrap();
+    let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
+    assert!(delay <= 15_000, "the next check is {delay} ms away");
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(l.dispatched().len(), 2);
+    // Nor does one that is set while a check runs.
+    Clocks::set(-8 * 3_600_000);
+    Clocks::pass(60_000);
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(l.dispatched().len(), 2);
+}
+
+#[test]
+fn a_wan_that_was_removed_leaves_no_override() {
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.h.action("force_state", json!({"wan": "wan1", "mode": "down"})).unwrap();
+    l.h.action("force_state", json!({"wan": "wan2", "mode": "up"})).unwrap();
+    // A record that is not valid for the moment is not a removed one.
+    let stored = l.fake.data("wans", "wan1");
+    l.fake.edit_record("wans", "wan1", |wan| wan["probe_mode"] = json!("no such mode"));
+    l.h.reconcile().unwrap();
+    l.fake.edit_record("wans", "wan1", |wan| *wan = stored.clone());
+    l.h.reconcile().unwrap();
+    assert_eq!(l.summary()["wans"][0]["health"]["override_mode"], "down");
+
+    l.fake.host().resources_delete("wans", "wan1").unwrap();
+    l.h.apply_resource("wans").unwrap();
+    l.fake.put_record("wans", "wan1", stored, true);
+    l.h.apply_resource("wans").unwrap();
+    let wans = l.summary()["wans"].clone();
+    assert_eq!((wans[0]["health"]["override_mode"].clone(), wans[0]["healthy"].clone()), (json!("auto"), json!(true)), "{wans}");
+    assert_eq!(wans[1]["health"]["override_mode"], "up");
+}
+
+/// A check that still runs when its line is removed says nothing about the
+/// next line with that key, nor does one of the instance before.
+#[test]
+fn a_check_of_a_removed_wan_counts_for_no_other_one() {
+    let _clocks = Clocks;
+    let new_line = |l: &mut Lines| {
+        l.fake.put_record("wans", "wan3", wan("eth2", 3, 1, json!({"probe_mode": "ping", "probe_targets": ["198.51.100.1"]})), true);
+        l.h.apply_resource("wans").unwrap();
+    };
+    let remove = |l: &mut Lines| {
+        l.fake.host().resources_delete("wans", "wan3").unwrap();
+        l.h.apply_resource("wans").unwrap();
+    };
+    let third = |l: &Lines| l.summary()["wans"][2]["health"].clone();
+    let failing = |l: &Lines| l.fake.adapter("net.icmp.ping", |_| Ok(json!({"sent": 1, "received": 0, "lost": 1})));
+    for (what, checked, restart) in [("never checked", false, false), ("checked before", true, false), ("another instance", false, true)] {
+        let mut l = Lines::new();
+        l.h.reconcile().unwrap();
+        new_line(&mut l);
+        if checked {
+            l.check(true);
+            Clocks::pass(15_000);
+        }
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        let job = l.dispatched().into_iter().map(|(_, job)| job).find(|job| job["wan"] == "wan3").unwrap();
+        remove(&mut l);
+        // The worker tells after the line is gone.
+        failing(&l);
+        l.h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
+        l.h.fire_timer("mwan_probe_done").unwrap();
+        if restart {
+            l.h.restart().unwrap();
+        }
+        new_line(&mut l);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        assert_eq!((third(&l)["consecutive_fail"].clone(), third(&l)["state"].clone()), (json!(0), json!("unknown")), "{what}: {}", third(&l));
+
+        // One that never tells leaves nothing either.
+        let mut l = Lines::new();
+        l.h.reconcile().unwrap();
+        new_line(&mut l);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        remove(&mut l);
+        Clocks::pass(60_000);
+        new_line(&mut l);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        assert_eq!(third(&l)["consecutive_fail"], 0, "{what}: {}", third(&l));
+    }
+}
+
+/// The host keeps sixteen worker names of a plugin, for as long as it runs.
+#[test]
+fn the_workers_go_by_the_slot_and_a_refused_one_waits() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    let names: Vec<String> = l.dispatched().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["probe_1", "probe_2"]);
+
+    let mut l = Lines::new();
+    let tried = Arc::new(Mutex::new(0));
+    let count = tried.clone();
+    l.fake.adapter("worker.dispatch", move |_| {
+        *count.lock().unwrap() += 1;
+        Err("plugin worker limit reached: 16".to_string())
+    });
+    l.h.reconcile().unwrap();
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(*tried.lock().unwrap(), 2);
+    let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((14_000..=15_000).contains(&delay), "{delay}");
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(*tried.lock().unwrap(), 2, "not before the next check is due");
+    Clocks::pass(15_000);
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    assert_eq!(*tried.lock().unwrap(), 4);
+
+    // The checks are to come less often meanwhile: the line that waited for
+    // another try is not due, and the timer does not spin.
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    Clocks::pass(15_000);
+    l.fake.adapter("worker.dispatch", |_| Err("plugin worker limit reached: 16".to_string()));
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    l.fake.edit_record("settings", "default", |settings| settings["probe_interval_seconds"] = json!(300));
+    l.h.apply_resource("settings").unwrap();
+    Clocks::pass(15_000);
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((260_000..=270_000).contains(&delay), "{delay}");
 }
