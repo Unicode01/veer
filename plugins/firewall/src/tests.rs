@@ -7,7 +7,7 @@ use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{json, js, Outcome, Value};
 
 use crate::compile as c;
-use crate::Firewall;
+use crate::{Firewall, CFG_ACTIVE, CFG_HAS_L3, CFG_LOADED};
 
 fn cidr(text: &str) -> c::Cidr {
     c::parse_cidr_str(text).unwrap_or_else(|err| panic!("{text}: {err}"))
@@ -530,6 +530,14 @@ struct Env {
     maps: Maps,
     counters: Counters,
     mono: Arc<Mutex<Option<f64>>>,
+    links: Arc<Mutex<Value>>,
+    /// Whether the host has loaded the object; without it no map answers.
+    loaded: Arc<Mutex<bool>>,
+}
+
+fn on_loaded(fake: &FakeHost, loaded: &Arc<Mutex<bool>>, method: &str, mut adapter: impl FnMut(&[Value]) -> Result<Value, String> + Send + 'static) {
+    let loaded = loaded.clone();
+    fake.adapter(method, move |args| if *loaded.lock().unwrap() { adapter(args) } else { Err("plugin runtime target is not loaded".to_string()) });
 }
 
 fn arg(args: &[Value], index: usize) -> String {
@@ -550,31 +558,35 @@ impl Env {
             }
         }
         let maps: Maps = Arc::default();
+        let loaded = Arc::new(Mutex::new(true));
         let counters: Counters = Arc::new(Mutex::new(Box::new(|_| vec!["0000000000000000".to_string()])));
         let mono = Arc::new(Mutex::new(Some(1_000_000.0)));
-        fake.adapter("net.link.get", |args| {
+        let links = Arc::new(Mutex::new(links()));
+        let l = links.clone();
+        fake.adapter("net.link.get", move |args| {
             let name = args.first().map(js::string).unwrap_or_default();
-            Ok(js::array(&links()).into_iter().find(|link| link["name"] == json!(name)).unwrap_or(Value::Null))
+            js::array(&l.lock().unwrap()).into_iter().find(|link| link["name"] == json!(name)).ok_or_else(|| format!("link not found: {name}"))
         });
-        fake.adapter("net.link.list", |_| Ok(links()));
+        let l = links.clone();
+        fake.adapter("net.link.list", move |_| Ok(l.lock().unwrap().clone()));
         let m = maps.clone();
-        fake.adapter("ebpf.mapGet", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapGet", move |args| {
             Ok(m.lock().unwrap().get(&arg(args, 1)).and_then(|map| map.get(&arg(args, 2))).map(|v| json!(v)).unwrap_or(Value::Null))
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapPut", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapPut", move |args| {
             m.lock().unwrap().entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
             Ok(Value::Null)
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapDelete", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapDelete", move |args| {
             if let Some(map) = m.lock().unwrap().get_mut(&arg(args, 1)) {
                 map.remove(&arg(args, 2));
             }
             Ok(Value::Null)
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapTransaction", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapTransaction", move |args| {
             let ops = js::array(&args[0]["operations"]);
             if ops.is_empty() || ops.len() > 256 {
                 return Err("ebpf.mapTransaction operation count must be between 1 and 256".to_string());
@@ -596,7 +608,7 @@ impl Env {
             Ok(json!({"status": "committed"}))
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapScan", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapScan", move |args| {
             let options = &args[2];
             let limit = js::number(&options["limit"]).max(1.0) as usize;
             let cursor = js::string(js::or(&options["cursor"], &json!(""))).to_lowercase();
@@ -616,7 +628,7 @@ impl Env {
             None => Err("not supported".to_string()),
         });
         let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
-        Env { h, maps, counters, mono }
+        Env { h, maps, counters, mono, links, loaded }
     }
 
     fn fake(&self) -> &FakeHost {
@@ -638,8 +650,35 @@ impl Env {
         self.h.reconcile().unwrap();
     }
 
+    /// What a new Veer process has: the same host, a plugin that knows
+    /// nothing.
+    fn new_instance(&mut self) {
+        self.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), self.h.fake.clone());
+    }
+
     fn fire(&mut self, timer: &str) {
         self.h.fire_timer(timer).unwrap();
+    }
+
+    /// An interface goes (None) or comes with this ifindex; the events of it.
+    fn link(&mut self, name: &str, ifindex: Option<u64>) {
+        {
+            let mut links = self.links.lock().unwrap();
+            let mut list = js::array(&links);
+            list.retain(|link| link["name"] != json!(name));
+            if let Some(ifindex) = ifindex {
+                let mac = if name.starts_with("eth") { "02:00:00:00:00:02" } else { "" };
+                list.push(json!({"name": name, "ifindex": ifindex, "kind": "", "mac": mac, "up": true}));
+            }
+            *links = json!(list);
+        }
+        for _ in 0..3 {
+            self.link_event(json!({"name": name, "operation": if ifindex.is_some() { "update" } else { "delete" }}));
+        }
+    }
+
+    fn link_event(&mut self, payload: Value) {
+        assert_eq!(self.h.emit("net.link", payload).unwrap(), 1);
     }
 
     fn map(&self, name: &str) -> BTreeMap<String, String> {
@@ -867,6 +906,247 @@ fn an_l3_interface_is_marked_so_the_program_skips_ethernet_parsing() {
     assert_eq!(env.map("fw_ifaces"), BTreeMap::from([("05000000".to_string(), "01000000".to_string())]));
 }
 
+fn l3_env() -> Env {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "wg0"]}}}}));
+    apply_accepting(&mut env);
+    env.act("confirm", json!({}));
+    env
+}
+
+fn marks(indexes: &[u64]) -> BTreeMap<String, String> {
+    indexes.iter().map(|index| (c::u32le(*index), "01000000".to_string())).collect()
+}
+
+/// A packet of an interface without its mark is parsed as Ethernet and
+/// passes, whatever the policies say.
+#[test]
+fn an_l3_interface_that_is_made_again_gets_its_mark_back() {
+    let mut env = l3_env();
+    let (cfg, snapshot, binding) = (env.cfg(), env.snapshot("applied"), env.binding());
+    env.link("wg0", None);
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[]));
+    assert_eq!(env.cfg().unwrap().1 & 1, 0, "no L3 interface is left");
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+    assert_eq!(env.cfg(), cfg, "the same generation, with its flags");
+    // One event is enough: another name for the old one's place.
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[12]));
+    assert_eq!((env.cfg(), env.snapshot("applied"), env.binding()), (cfg, snapshot, binding), "nothing else changed");
+    // Without an event, as when Veer was not running: the reconcile does it.
+    env.link("wg0", Some(15));
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!(env.map("fw_ifaces"), marks(&[15]));
+}
+
+#[test]
+fn an_l3_interface_that_comes_after_the_start_is_marked() {
+    let mut env = l3_env();
+    env.link("wg0", None);
+    env.clear_maps(); // a cold start, before wg0 is there
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!((env.cfg().unwrap().1, env.map("fw_ifaces")), (CFG_LOADED | CFG_ACTIVE, marks(&[])));
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!((env.cfg().unwrap().1, env.map("fw_ifaces")), (CFG_LOADED | CFG_ACTIVE | CFG_HAS_L3, marks(&[9])));
+}
+
+/// The mark is there before the flag, and before an old one goes: packets
+/// are parsed by it all the time.
+#[test]
+fn marks_are_written_before_the_program_is_told_and_old_ones_go_last() {
+    let mut env = l3_env();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (maps, order) = (env.maps.clone(), seen.clone());
+    env.fake().adapter("ebpf.mapTransaction", move |args| {
+        for op in js::array(&args[0]["operations"]) {
+            order.lock().unwrap().push(format!("{} {}", js::text(&op["op"]), js::text(&op["map"])));
+            let mut maps = maps.lock().unwrap();
+            let map = maps.entry(js::string(&op["map"])).or_default();
+            if op["op"] == json!("put") {
+                map.insert(js::string(&op["key"]), js::string(&op["value"]));
+            } else {
+                map.remove(&js::string(&op["key"]));
+            }
+        }
+        Ok(Value::Null)
+    });
+    let (maps, order) = (env.maps.clone(), seen.clone());
+    env.fake().adapter("ebpf.mapPut", move |args| {
+        order.lock().unwrap().push(format!("put {}", arg(args, 1)));
+        maps.lock().unwrap().entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
+        Ok(Value::Null)
+    });
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_ifaces", "delete fw_ifaces"]);
+    env.link("wg0", None);
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_cfg", "delete fw_ifaces"]);
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_ifaces", "put fw_cfg"]);
+    // Nothing changed: nothing is written.
+    env.link_event(json!({"operation": "resync"}));
+    env.fire("link_sync");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_events_of_bound_interfaces_count() {
+    let mut env = l3_env();
+    env.link("tap7", Some(40));
+    assert!(env.timer("link_sync").is_none());
+    env.link("wg0", Some(9));
+    assert!(env.timer("link_sync").is_some());
+    env.fire("link_sync");
+    // Events may have been lost: look at all of them.
+    env.link_event(json!({"operation": "resync", "reason": "test"}));
+    assert!(env.timer("link_sync").is_some());
+    // Without a rule set in place there is nothing to keep up.
+    let mut empty = Env::new(json!({}));
+    empty.link_event(json!({"operation": "update", "name": "wg0"}));
+    empty.link_event(json!({"operation": "resync"}));
+    assert!(empty.timer("link_sync").is_none());
+}
+
+/// An interface that cannot be looked up is not one that is gone: its mark
+/// stays, and it is tried once more.
+#[test]
+fn a_failed_look_at_an_interface_keeps_its_mark() {
+    let mut env = l3_env();
+    let links = env.links.clone();
+    env.fake().adapter("net.link.get", |_| Err("netlink receive: resource temporarily unavailable".to_string()));
+    env.link_event(json!({"operation": "update", "name": "wg0"}));
+    assert!(env.h.fire_timer("link_sync").is_err());
+    assert_eq!((env.map("fw_ifaces"), env.cfg().unwrap().1 & CFG_HAS_L3), (marks(&[5]), CFG_HAS_L3));
+    env.link("wg0", Some(9));
+    env.fake().remove_timer("link_sync");
+    env.fake().adapter("net.link.get", move |args| {
+        let name = args.first().map(js::string).unwrap_or_default();
+        js::array(&links.lock().unwrap()).into_iter().find(|link| link["name"] == json!(name)).ok_or_else(|| format!("link not found: {name}"))
+    });
+    env.fire("sync_retry");
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+}
+
+/// The host loads the object, with empty maps, once a bound interface is
+/// there. That can be long after the start.
+#[test]
+fn an_interface_that_comes_late_gets_the_rules_however_long_it_took() {
+    let mut env = l3_env();
+    env.clear_maps();
+    *env.loaded.lock().unwrap() = false;
+    env.link("wg0", None);
+    env.link("eth0", None);
+    env.fake().clear_timers();
+    env.reconcile();
+    for attempt in 1..=25 {
+        let delay = env.timer("sync_retry").unwrap_or_else(|| panic!("no retry after attempt {attempt}"))["delay_ms"].clone();
+        assert_eq!(delay, json!(if attempt <= 20 { 3000 } else { 60000 }), "attempt {attempt}");
+        env.fire("sync_retry");
+    }
+    // It comes: a new round of quick tries while the host attaches the hook.
+    env.link("eth0", Some(30));
+    env.fire("link_sync");
+    assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 3000);
+    *env.loaded.lock().unwrap() = true;
+    env.fire("sync_retry");
+    assert_eq!(env.cfg().unwrap().1, CFG_LOADED | CFG_ACTIVE);
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
+    assert!(env.timer("sync_retry").is_none());
+}
+
+/// While the host works on the interface the maps may not answer. That is no
+/// new Veer process: the apply that waits for its confirmation stays.
+#[test]
+fn a_link_event_does_not_take_a_pending_apply_back() {
+    let mut env = l3_env();
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    apply_accepting(&mut env);
+    *env.loaded.lock().unwrap() = false;
+    env.link("wg0", Some(9));
+    for _ in 0..3 {
+        // However long the host takes.
+        assert!(env.h.fire_timer("link_sync").is_err());
+        assert!(js::truthy(&env.state()["pending"]));
+        assert_eq!(env.timer("link_sync").unwrap()["delay_ms"], 3000);
+        assert!(env.timer("sync_retry").is_none());
+    }
+    // Something else happens to the interface: that does not wait so long.
+    env.link("wg0", Some(9));
+    assert_eq!(env.timer("link_sync").unwrap()["delay_ms"], 200);
+    // The next events leave that one where it is.
+    env.fake().edit_timer("link_sync", |timer| timer["set_before"] = json!(true));
+    env.link("wg0", Some(9));
+    assert_eq!(env.timer("link_sync").unwrap()["set_before"], json!(true));
+    *env.loaded.lock().unwrap() = true;
+    env.fire("link_sync");
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+
+    // The host loaded the object again, with empty maps.
+    let deadline = env.state()["pending"]["deadline_ms"].clone();
+    env.clear_maps();
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(env.state()["pending"]["deadline_ms"], deadline);
+    assert_eq!(env.map("fw_ifaces"), marks(&[12]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+    env.fire("confirm_deadline");
+    assert_eq!((env.state()["rollback_reason"].clone(), env.keys_of("fw_ports", env.generation()).len()), (json!("deadline"), 1));
+
+    // A new Veer process also starts the plugin anew. Whether the maps could
+    // be written once more before that makes no difference.
+    for written_back in [true, false] {
+        apply_accepting(&mut env);
+        assert!(js::truthy(&env.state()["pending"]));
+        env.clear_maps();
+        if !written_back {
+            *env.loaded.lock().unwrap() = false;
+            env.reconcile();
+            assert_eq!((js::truthy(&env.state()["pending"]), env.state()["dirty"].clone()), (true, json!(true)));
+            *env.loaded.lock().unwrap() = true;
+        }
+        env.fake().clear_timers();
+        env.new_instance();
+        env.reconcile();
+        assert_eq!((env.state()["pending"].clone(), env.state()["rollback_reason"].clone()), (Value::Null, json!("restart")), "written back: {written_back}");
+        assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
+    }
+
+    // One whose maps could never be written yet goes on where it was.
+    *env.loaded.lock().unwrap() = false;
+    apply_accepting(&mut env);
+    env.fake().clear_timers();
+    env.new_instance();
+    env.reconcile();
+    assert!(js::truthy(&env.state()["pending"]));
+    *env.loaded.lock().unwrap() = true;
+    env.fire("sync_retry");
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+}
+
+/// A sync that fails has used its timer up.
+#[test]
+fn a_sync_that_fails_comes_again() {
+    let mut env = l3_env();
+    env.fake().adapter("net.link.get", |_| Err("netlink receive: resource temporarily unavailable".to_string()));
+    env.link_event(json!({"operation": "update", "name": "wg0"}));
+    assert!(env.h.fire_timer("link_sync").is_err());
+    for _ in 0..2 {
+        assert!(env.h.fire_timer("sync_retry").is_err());
+        assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 60000);
+    }
+}
+
 #[test]
 fn after_a_restart_the_applied_rule_set_returns_an_unconfirmed_one_does_not() {
     let mut env = basic();
@@ -881,6 +1161,7 @@ fn after_a_restart_the_applied_rule_set_returns_an_unconfirmed_one_does_not() {
     env.act("apply", json!({}));
     assert!(js::truthy(&env.state()["pending"]));
     env.clear_maps();
+    env.new_instance();
     env.reconcile();
     let st = env.state();
     assert!(st["pending"].is_null());
@@ -1714,13 +1995,14 @@ fn cut_off_at_every_write(first_apply: bool, fault: Fault) {
         if fault == Fault::PowerCut {
             env.clear_maps();
         }
-        env.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), env.h.fake.clone());
+        env.new_instance();
         env.reconcile();
         assert_confirmed(&env, first_apply, &what);
         if at % 5 == 0 {
             // It stays that way over another restart, and the draft can be
             // applied and confirmed after it.
             env.clear_maps();
+            env.new_instance();
             env.reconcile();
             assert_confirmed(&env, first_apply, &format!("{what}, restarted again"));
             env.act("apply", json!({}));
@@ -1774,7 +2056,7 @@ fn a_rollback_cut_off_at_any_write_is_finished_by_the_next_process() {
             if fault == Fault::PowerCut {
                 env.clear_maps();
             }
-            env.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), env.h.fake.clone());
+            env.new_instance();
             if at > 0 {
                 // Not to be kept any more, and the page is told so.
                 assert!(env.act_err("confirm", json!({})).contains("没有完成"), "{what}");
@@ -1805,6 +2087,7 @@ fn an_undo_the_host_takes_back_with_its_pass_does_not_bring_the_unconfirmed_rule
         let _ = env.h.action("apply", json!({}));
         armed.lock().unwrap().0 = false;
         env.clear_maps();
+        env.new_instance();
         env.fake().clear_timers();
         let stored = env.state();
         let records: Vec<(&str, &str, Value)> = [("snapshots", "applied"), ("hook_bindings", "wan-filter")]
