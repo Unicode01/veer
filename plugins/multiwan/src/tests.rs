@@ -17,7 +17,7 @@ use crate::config::{
     normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan, parse_ipv4_cidr, parse_ipv6_cidr,
     parse_tcp_target, validate_nptv6_pair, EGRESS_BLACKHOLE, RING_SLOTS,
 };
-use crate::probe::{ProbeOutcome, WanHealth};
+use crate::probe::{link_usable, ProbeOutcome, WanHealth};
 use crate::MultiWanPlugin;
 
 #[derive(Default)]
@@ -695,6 +695,48 @@ fn nptv6_tracks_wan_core_pd_prefix_changes_and_lan_core_prefix() {
         h.fire_timer("mwan_reconcile").unwrap();
         assert_eq!(fake.data("egress_target_plans", "wan2")["ipv6"], want, "{pd:?}");
     }
+}
+
+#[test]
+fn a_line_without_a_carrier_is_down() {
+    for (link, want) in [
+        (json!({"up": true, "oper_state": "up"}), true),
+        (json!({"up": true, "oper_state": "unknown"}), true),
+        (json!({"up": true, "oper_state": "dormant"}), true),
+        (json!({"up": true}), true),
+        (json!({"up": false, "oper_state": "up"}), false),
+        (json!({"up": true, "oper_state": "down"}), false),
+        (json!({"up": true, "oper_state": "lower-layer-down"}), false),
+        (json!({"up": true, "oper_state": "not-present"}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(link_usable(&link), want, "{link}");
+    }
+
+    let links = Arc::new(Mutex::new(default_links()));
+    let (fake, mut h) = setup_harness(default_links(), Arc::new(Mutex::new(MockEbpf { loaded: true, ..Default::default() })));
+    let (list, get) = (links.clone(), links.clone());
+    fake.adapter("net.link.list", move |_| Ok(list.lock().unwrap().clone()));
+    fake.adapter("net.link.get", move |args| Ok(js::array(&get.lock().unwrap()).into_iter().find(|l| l["name"] == args[0]).unwrap_or(Value::Null)));
+    fake.put_record("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]}), true);
+    for (key, interface, slot) in [("one", "eth0", 1), ("two", "eth1", 2)] {
+        fake.put_record("wans", key, json!({"name": key, "interface": interface, "slot": slot, "tier": slot, "probe_mode": "link"}), true);
+    }
+    let mut active = |state: &str| {
+        for link in links.lock().unwrap().as_array_mut().unwrap() {
+            if link["name"] == "eth0" {
+                link["oper_state"] = json!(state);
+            }
+        }
+        h.run(MsgKind::Event, "onNetEvent", json!({"events": [{"topic": "net.link"}]})).unwrap();
+        h.fire_timer("mwan_reconcile").unwrap();
+        h.query("status", json!({}))["active_wans"].clone()
+    };
+    // The cable of the first line is pulled and put back: no probe has to
+    // run in between.
+    assert_eq!(active("up"), json!(["one"]));
+    assert_eq!(active("down"), json!(["two"]));
+    assert_eq!(active("up"), json!(["one"]));
 }
 
 #[test]

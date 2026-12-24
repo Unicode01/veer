@@ -214,11 +214,18 @@ fn probe_tcp_target(
     Ok(rtt)
 }
 
+/// Whether an interface can carry traffic: switched on and with a carrier. A
+/// pulled cable leaves `up` as it is and shows in `oper_state` only; links
+/// without a carrier of their own (TUN, PPP, dummy) say "unknown" there.
+pub fn link_usable(link: &Value) -> bool {
+    js::is_true(g(link, "up")) && !matches!(text(link, "oper_state"), "down" | "lower-layer-down" | "not-present")
+}
+
 fn probe_link(host: &Host, interface: &str) -> std::result::Result<u64, String> {
     let link = host
         .call("net.link.get", json!([interface]))
         .map_err(|e| format!("link check failed: {e}"))?;
-    if js::is_true(g(&link, "up")) {
+    if link_usable(&link) {
         Ok(1)
     } else {
         Err(format!("link {interface} is down"))
@@ -270,7 +277,7 @@ pub fn execute_probe_job(host: &Host, job: &Value, checked_at: u64) -> ProbeOutc
 
     // Check link presence first so we fail fast when carrier is absent.
     if let Ok(link) = host.call("net.link.get", json!([interface])) {
-        if !link.is_null() && !js::is_true(g(&link, "up")) {
+        if !link.is_null() && !link_usable(&link) {
             return ProbeOutcome {
                 ok: false,
                 rtt_ms: None,

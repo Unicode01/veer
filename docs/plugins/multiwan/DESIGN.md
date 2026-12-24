@@ -78,7 +78,7 @@ When a pool is selected (`MWAN_CHOICE_POOL` or default), a zero-loop, zero-divis
 - **`ping`**: calls host `net.icmp.ping` (`control.net_icmp.v1`, `net.icmp` permission, dedicated `net_access` `operations: ["icmp"]` entry without `remote_ports`). Executes locally in the Linux worker (`crates/veer-icmp`), passing `local_ip` only when matching the target's address family.
 - **`tcp`**: resolves hostnames via `net.dns.lookup`, opens and immediately closes a connection via `net.socket.open` / `net.socket.close`.
 - **`http`**: calls `net.http.request` (`response_body: "hex"`, `max_response_bytes: 65536`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
-- **`link`**: checks `net.link.get` `up` state only.
+- **`link`**: checks only that the interface is switched on and has a carrier (`up` and `oper_state` of `net.link.get`). The other probes require that too, so a pulled cable takes a line out at once, without waiting for `fall` failures.
 - Up to 4 targets per WAN with ANY-pass semantics, configurable `rise` / `fall` hysteresis, EWMA RTT, manual `force_state` (`auto`/`up`/`down`), and automatic `dataplane.flows.evict` on IPv4 failover/recovery.
 - Next to the probes, the WAN table shows how long the clients' own TCP connections took to open over each line, when the host times them (config `tcp_latency`, `dataplane.latency.read`, host contract 46). It is shown only; choosing a line does not use it.
 

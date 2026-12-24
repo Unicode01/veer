@@ -28,7 +28,7 @@ use crate::config::{
     fail, flag, invalid, normalize_key, normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan,
     parse_mac_bytes, text, MAX_RULES, RING_SLOTS,
 };
-use crate::probe::{execute_probe_job, probe_budget_ms, ProbeOutcome, WanHealth};
+use crate::probe::{execute_probe_job, link_usable, probe_budget_ms, ProbeOutcome, WanHealth};
 
 const SETTINGS_RES: &str = "settings";
 const SETTINGS_KEY: &str = "default";
@@ -450,7 +450,7 @@ impl MultiWanPlugin {
                 } else {
                     link_by_name
                         .get(iface.as_str())
-                        .map(|l| js::is_true(g(l, "up")))
+                        .map(|l| link_usable(l))
                         .unwrap_or(false)
                 };
                 let ipv6_mode = {
@@ -1263,7 +1263,7 @@ impl MultiWanPlugin {
                 json!({
                     "name": g(&l, "name"),
                     "kind": js::or(g(&l, "kind"), &json!("")),
-                    "up": js::is_true(g(&l, "up")),
+                    "up": link_usable(&l),
                     "index": js::number(g(&l, "ifindex")) as u32,
                     "master_index": js::number(g(&l, "master_ifindex")) as u32,
                 })
