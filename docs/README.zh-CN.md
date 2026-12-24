@@ -245,7 +245,7 @@ Authorization: Bearer <api_key>
 | `sdk/` | 插件 SDK：Rust crate、C 头文件、插件 worker、API 契约和页面 bridge 的类型。见 [PLUGIN.md](PLUGIN.zh-CN.md) |
 | `kernel/veer_kfuncs` | 可选内核扩展，见 [KERNEL.md](KERNEL.zh-CN.md) |
 | `release.sh`、`bootstrap.sh`、`deploy.sh` | 发布构建、一键部署，以及它调用的安装脚本 |
-| `scripts/` | 构建的各个部分、打包和发布检查；`*-box` 目录是在 Linux 测试机上运行的测试 |
+| `scripts/` | 构建的各个部分、打包和发布检查；`*-box` 目录是在 Linux 测试机上运行的测试；`router-bench/` 在那里把 Veer 和其他路由方案作对比 |
 | `third_party/` | 两个带有少量自有补丁的 Rust crate |
 | `whmcs/forward` | WHMCS addon 插件 |
 

@@ -245,7 +245,7 @@ Sign in on the web page with the API Key, or with an administrator account of th
 | `sdk/` | The plugin SDK: Rust crate, C header, plugin worker, API contract and types of the page bridge. See [PLUGIN.md](PLUGIN.md) |
 | `kernel/veer_kfuncs` | The optional kernel extension, see [KERNEL.md](KERNEL.md) |
 | `release.sh`, `bootstrap.sh`, `deploy.sh` | The release build, the one-command deployment, and the installation it runs |
-| `scripts/` | Parts of the build, packaging and release checks; the `*-box` directories hold tests for a Linux test machine |
+| `scripts/` | Parts of the build, packaging and release checks; the `*-box` directories hold tests for a Linux test machine, `router-bench/` compares Veer with other routers there |
 | `third_party/` | Two Rust crates with small patches of our own |
 | `whmcs/forward` | The WHMCS addon |
 
