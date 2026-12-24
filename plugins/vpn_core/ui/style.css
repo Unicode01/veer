@@ -51,7 +51,7 @@
 .vpn-advanced summary .veer-tip { margin-left:6px; }
 .vpn-types { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
 .vpn-roles { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; margin-top:12px; }
-.vpn-type { padding:12px 14px; min-width:0; text-align:left; background:transparent; border:1px solid var(--veer-border); border-radius: var(--veer-radius); color:var(--veer-text); cursor:pointer; font:inherit; }
+.vpn-type { display:grid; align-content:start; padding:12px 14px; min-width:0; text-align:left; background:transparent; border:1px solid var(--veer-border); border-radius: var(--veer-radius); color:var(--veer-text); cursor:pointer; font:inherit; }
 .vpn-type[aria-pressed="true"] { border-color:var(--veer-text); background:var(--veer-surface-soft); }
 .vpn-type:disabled { cursor:not-allowed; opacity:.45; }
 .vpn-type strong { font-size: var(--veer-fs-md); display:block; margin-bottom:4px; }
@@ -142,7 +142,7 @@
    subgrid of it, so a longer value or one more button in one row moves the
    column for all rows instead of shifting that row alone. */
 .vpn-clients { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) max-content; gap:10px 12px; }
-.vpn-client { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:center; padding:12px 14px; border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
+.vpn-client { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; row-gap:10px; align-items:center; padding:12px 14px; border:1px solid var(--veer-border); border-radius: var(--veer-radius); }
 .vpn-client-main, .vpn-client-facts { display:grid; gap:4px; min-width:0; overflow-wrap:anywhere; }
 .vpn-client-config { border-top:1px solid var(--veer-border); padding-top:16px; }
 .vpn-client-config > * + * { margin-top:12px; }
@@ -155,7 +155,7 @@
 /* Connections are a table: destination, route (wraps), traffic (two lines
    of tabular figures, as wide as the widest row) and the close button. */
 .vpn-api-conns { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) max-content max-content; column-gap:14px; }
-.vpn-api-conn, .vpn-api-conn-head { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:center; padding:8px 0; border-top:1px solid var(--veer-border); font-size: var(--veer-fs-sm); }
+.vpn-api-conn, .vpn-api-conn-head { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; row-gap:6px; align-items:center; padding:8px 0; border-top:1px solid var(--veer-border); font-size: var(--veer-fs-sm); }
 .vpn-api-conn-head { align-items:end; padding:0 0 6px; border-top:0; color:var(--veer-muted); font-size: var(--veer-fs-xs); font-weight:600; }
 .vpn-api-conn > * { min-width:0; overflow-wrap:anywhere; }
 .vpn-api-traffic { display:grid; gap:2px; font-variant-numeric:tabular-nums; white-space:nowrap; }

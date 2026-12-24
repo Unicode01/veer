@@ -552,7 +552,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
       case 'steering_apply':
         plan = {...payload.plan, rules:payload.plan.rules.map((r, i) => ({...r, id:r.id || 'r' + (i + 1), group:i + 1, remark:r.remark || ''})), next_group:payload.plan.rules.length + 1};
         return answer({result:steeringView()});
-      case 'steering_stats': return answer({result:{rules:plan.rules.map(r => ({id:r.id, group:r.group, forward_packets:10, forward_bytes:1500, reply_packets:8, reply_bytes:9000})), targets:[target], at:Date.now()}});
+      case 'steering_stats': return answer({result:{flow_cache:'new_flows', rules:[], targets:[target], at:Date.now()}});
     }
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
@@ -722,10 +722,9 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect.poll(() => actions.filter(a => a.id === 'steering_apply').map(a => a.payload)).toEqual([{plan:{interfaces:['br-lan'], bypass:['192.168.0.0/16','10.0.0.0/8'],
     rules:[{match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', enabled:true, exit:'hk', ipv6:'block', remark:'laptop'}]}}]);
   const stats = frame.locator('.vpn-stats');
-  await expect(stats.locator('table').first()).toContainText('laptop · aa:bb:cc:dd:ee:ff');
-  await expect(stats.locator('table').first()).toContainText('1.5 KiB · 10 包');
-  await expect(stats.locator('table').last()).toContainText('hk');
-  await expect(stats.locator('table').last()).toContainText('4.0 KiB');
+  await expect(stats.locator('table')).toHaveCount(1);
+  await expect(stats.locator('table')).toContainText('hk');
+  await expect(stats.locator('table')).toContainText('4.0 KiB');
   await expect(frame.locator('.vpn-page')).toContainText('分流在这些接口上生效：br-lan');
   await expect(frame.locator('.vpn-page')).not.toContainText('null');
   await expectNoPageOverflow(page);
@@ -1493,7 +1492,7 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
     if (endpoint === 'actions/steering_get') return route.fulfill({json:{result:{plan:{interfaces:['br-lan'], bypass:[], rules:[{id:'r1', match:'mac', value:'aa:bb:cc:dd:ee:ff', action:'exit', exit:'home', ipv6:'block', enabled:true, group:1}]},
       exits:[{key:'home', egress_id:64001, interface:'veerwg1'}], targets:[{egress_id:64001, record_key:'home', status:'pending', bytes_in:0, bytes_out:0, active_flows:0}],
       interfaces:[{name:'br-lan', kind:'bridge', up:true}], missing:['lan9'], unsteered:['tap300', 'tap301'], active:true, steer_interfaces:['br-lan']}}});
-    if (endpoint === 'actions/steering_stats') return route.fulfill({json:{result:{rules:[{id:'r1', group:1, forward_packets:2, forward_bytes:100, reply_packets:1, reply_bytes:60}], targets:[], at:Date.now()}}});
+    if (endpoint === 'actions/steering_stats') return route.fulfill({json:{result:{flow_cache:'new_flows', rules:[], targets:[{egress_id:64001, record_key:'home', status:'up', bytes_in:100, bytes_out:4096, active_flows:2}], at:Date.now()}}});
     return route.fulfill({status:404, json:{error:'unknown fixture'}});
   });
   await page.evaluate(() => window.VeerApp.loadPlugins());
@@ -1567,10 +1566,12 @@ test('VPN page follows the host locale without losing edits', async ({ page }, t
   await clickFar(frame.getByRole('tab', {name:'Steering', exact:true}));
   await expect(frame.locator('.vpn-flow').first()).toContainText('These interfaces do not exist: lan9');
   await expect(frame.locator('.vpn-flow').first()).toContainText('devices without a rule of their own use the default uplink: tap300, tap301');
-  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 packets');
+  await expect(frame.locator('.vpn-stats th').nth(2)).toHaveText('Sent');
+  await expect(frame.locator('.vpn-stats tbody td').nth(2)).toHaveText('100 B');
   expect(await chinese()).toEqual([]);
   await page.evaluate(() => window.VeerApp.setLocale('zh-CN'));
-  await expect(frame.locator('.vpn-stats')).toContainText('100 B · 2 包');
+  await expect(frame.locator('.vpn-stats th').nth(2)).toHaveText('发出');
+  await expect(frame.locator('.vpn-stats tbody td').nth(2)).toHaveText('100 B');
   await expect(frame.locator('.vpn-inbound')).toContainText('服务器名（SNI）');
 });
 
@@ -2075,9 +2076,9 @@ for (const [part, first] of [['', 0], [', the other five', 5]]) test('bundled pl
   expect([...allowed.router_wizard]).toContain('refresh_status');
   expect([...allowed.vpn_core]).toContain('health_check');
   expect([...allowed.pppoe_client]).toContain('debug_stats');
-  let flag = '1';
   const visited = plugins.slice(first, first + 5);
   expect(visited).toHaveLength(5);
+  let flag = '1';
   const refused = [];
   await openDashboard(page, testInfo);
   await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins }, headers: { 'X-Veer-Read-Only': flag } }));
@@ -2505,7 +2506,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   // DDNS: the summary comes from the status result.
   await navigatePage(page, 'plugin-ddns');
   const ddns = page.frameLocator('#tab-plugin-ddns iframe');
-  await expect(ddns.locator('.veer-stat').filter({ hasText: text('配置数', 'Profiles') }).locator('.veer-stat-value')).toHaveText('7');
+  await expect(ddns.locator('.veer-stat').filter({ hasText: text('任务数', 'Profiles') }).locator('.veer-stat-value')).toHaveText('7');
   await expect(ddns.locator('.veer-stat').filter({ hasText: text('已同步', 'Synced') }).locator('.veer-stat-value')).toHaveText('5');
   // Table cells that hold pills and buttons render them, not their names.
   await expect(ddns.locator('tr').filter({ hasText: 'home.example.com' }).locator('.veer-status').first()).toBeVisible();
@@ -5604,7 +5605,6 @@ test('every list follows a language switch at once', async ({ page }, testInfo) 
   }
 });
 
-test('the traffic statistics say that they are loading or could not be read, and keep what was read', async ({ page }, testInfo) => {
 test('the refresh button of a plugin page follows a language switch', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   await navigatePage(page, 'plugin-firewall');
@@ -5628,6 +5628,7 @@ test('the Devices page says which traffic its figures cover', async ({ page }, t
   await expectNoPageOverflow(page);
 });
 
+test('the traffic statistics say that they are loading or could not be read, and keep what was read', async ({ page }, testInfo) => {
   const zh = !testInfo.project.name.startsWith('mobile');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await installDashboardFixtures(page, zh ? 'zh-CN' : 'en-US');

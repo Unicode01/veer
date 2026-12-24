@@ -1895,7 +1895,10 @@ fn auto_auth_negotiates_pap() {
     assert_eq!(session["auth_method"], "pap");
     assert_eq!(session["auth_ok"], true);
     assert_eq!(session["lcp_ready"], true);
-    assert_eq!(t.data("profiles", "default")["auth"], "auto");
+    let profile = t.data("profiles", "default");
+    assert_eq!(profile["auth"], "auto");
+    // The page learns that a password is kept, not which.
+    assert_eq!((&profile["password_stored"], profile.get("password")), (&json!(true), None), "{profile}");
 }
 
 #[test]

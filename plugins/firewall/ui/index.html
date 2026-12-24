@@ -19,7 +19,7 @@
     .fw-form-actions > .fw-unsaved { margin-right: auto; }
     p.fw-error:empty { display: none; }
     .fw-mono { font-family: var(--veer-mono); font-size: var(--veer-fs-sm); }
-    .fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
     .fw-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .fw-span { grid-column: 1 / -1; }
     /* Interfaces to bind: one checkbox per interface. */
@@ -31,7 +31,7 @@
     }
     .fw-iface:has(input:checked) { border-color: var(--veer-border-strong); background: var(--veer-surface-soft); }
     .fw-iface-name { min-width: 0; font-family: var(--veer-mono); font-weight: 500; overflow-wrap: anywhere; }
-    .fw-iface .veer-muted { margin-left: auto; font-size: var(--veer-fs-xs); text-align: right; overflow-wrap: anywhere; }
+    .fw-iface .veer-muted { margin-left: auto; font-size: var(--veer-fs-xs); text-align: right; word-break: keep-all; }
     .fw-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .fw-limit {
       display: grid; gap: 12px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius);
@@ -49,6 +49,8 @@
     .fw-state.is-off { background: var(--veer-off-bg); color: var(--veer-muted); }
     .fw-row-actions { flex-wrap: nowrap; justify-content: flex-end; }
     .fw-counter { font-family: var(--veer-mono); font-size: var(--veer-fs-sm); font-variant-numeric: tabular-nums; }
+    /* The head of the counters is longer than the figures under it. */
+    .fw-table .veer-table th { white-space: normal; }
     /* Short free-text columns may wrap too, so the row's buttons stay on screen. */
     .fw-table .veer-table td.fw-cell-wrap { min-width: 7em; white-space: normal; overflow-wrap: anywhere; }
     .fw-table .veer-table td:last-child { width: 1%; }
@@ -103,7 +105,7 @@
       newOnly: 'TCP 只判新连接', newOnlyHint: '只拦 SYN（不带 ACK）；已建立连接的包和出站连接的回包都放行，不需要连接跟踪。注意：已经连着的会话不受新规则影响。',
       addToSet: '丢弃的来源写入集合（诱捕）', addToSetHint: '被这条策略丢弃的来源（TCP 只算 SYN）写入集合；集合作为黑名单时，该来源在所有端口都被挡住。', addSet: '集合', addTimeout: '保留（秒）', keepHint: '0 表示一直保留。', addPrefix: 'IPv6 按前缀写入',
       allow: '放行', drop: '丢弃', any: '任意',
-      colName: '名称', colMatch: '匹配', colDefault: '默认', colSources: '来源', colCounters: '放行 / 丢弃 / 信任 / 封禁 / 限速', colEnabled: '状态',
+      colActions: '操作', colName: '名称', colMatch: '匹配', colDefault: '默认', colSources: '来源', colCounters: '放行 / 丢弃 / 信任 / 封禁 / 限速', colEnabled: '状态',
       on: '启用', off: '停用', none: '还没有策略。',
       evasive: '规避解析被丢弃的包', notLoaded: '数据面未加载（还没有挂载接口，或正在挂载）',
       generation: '当前代', applying: '应用中…', confirmed: '已应用并确认。', confirmFailed: '无法确认：规则会在截止时间回滚。',
@@ -168,7 +170,7 @@
       newOnly: 'TCP: new connections only', newOnlyHint: 'Only SYNs without ACK are judged; packets of open connections and replies to outbound ones pass, without connection tracking. Sessions already open are not affected by new rules.',
       addToSet: 'Add dropped sources to a set (honeypot)', addToSetHint: 'Sources this policy drops (for TCP, SYNs only) go into the set; with the set as a blocklist they are cut off on every port.', addSet: 'Set', addTimeout: 'Keep (s)', keepHint: '0 keeps it for good.', addPrefix: 'IPv6 sources as prefix',
       allow: 'Allow', drop: 'Drop', any: 'any',
-      colName: 'Name', colMatch: 'Match', colDefault: 'Default', colSources: 'Sources', colCounters: 'Pass / drop / trusted / banned / limited', colEnabled: 'State',
+      colActions: 'Actions', colName: 'Name', colMatch: 'Match', colDefault: 'Default', colSources: 'Sources', colCounters: 'Pass / drop / trusted / banned / limited', colEnabled: 'State',
       on: 'On', off: 'Off', none: 'No policies yet.',
       evasive: 'Packets dropped for evading the parser', notLoaded: 'Dataplane not loaded (no interface bound yet, or attaching)',
       generation: 'Generation', applying: 'Applying…', confirmed: 'Applied and confirmed.', confirmFailed: 'Could not confirm: the rules roll back at the deadline.',
@@ -224,6 +226,11 @@
     return F.h('div', {className: className}, children);
   }
   var busyAction = false;
+  function dangerButton(label, handler) {
+    var button = writeButton(label, handler, true);
+    button.classList.add('is-danger');
+    return button;
+  }
   function writeButton(label, handler, secondary, disabled, reason) {
     var button = F.button(label, async function () {
       if (readOnly() || busyAction) return;
@@ -319,7 +326,7 @@
     return entry.el;
   }
   function formDirty(slot) { return !!(forms[slot] && forms[slot].dirty); }
-  function dropForm(slot) { forms[slot] = null; }
+  function dropForm(slot) { forms[slot] = null; if (slot === 'set') elementInputs = {}; }
   // Opening another record asks before dropping unsaved edits in the open one.
   async function leaveForm(slot, next) {
     if (!formDirty(slot) || forms[slot].target === next) return true;
@@ -507,7 +514,7 @@
     ]));
     var ck = state.check;
     if (ck && (ck.errors.length || ck.warnings.length)) {
-      var items = ck.errors.length ? ck.errors : ck.warnings.map(function (w) { return w.message; });
+      var items = ck.errors.length ? ck.errors : ck.warnings.map(warningText);
       children.push(notice([
         F.h('strong', {text: ck.errors.length ? t('errorsTitle') : t('warningsTitle')}),
         F.h('ul', {}, items.map(function (text) { return F.h('li', {text: text}); }))
@@ -732,7 +739,7 @@
       F.h('span', {className: 'fw-state' + (record.enabled === false ? ' is-off' : ''), text: record.enabled === false ? t('off') : t('on')}),
       F.h('div', {className: 'fw-row fw-row-actions'}, [
         F.button(t('edit'), function () { return openPolicy(record); }, true),
-        writeButton(t('remove'), async function () {
+        dangerButton(t('remove'), async function () {
           if (!(await F.confirm({title: t('remove'), message: t('deleteConfirm', {name: d.name || record.key}), confirmText: t('remove'), cancelText: t('cancel'), danger: true}))) return;
           try {
             await F.data.delete('policies', record.key);
@@ -886,7 +893,11 @@
   function nodeTable(headers, rows, roles) {
     roles = roles || [];
     return F.h('div', {className: 'fw-table'}, F.h('table', {className: C.table}, [
-      F.h('thead', null, F.h('tr', null, headers.map(function (h) { return cell('th', h); }))),
+      F.h('thead', null, F.h('tr', null, headers.map(function (h, i) {
+        var th = cell('th', h);
+        if (roles[i] === 'actions') th.className = 'veer-cell-actions';
+        return th;
+      }))),
       F.h('tbody', null, rows.map(function (row) {
         return F.h('tr', null, row.map(function (c, i) {
           var td = cell('td', c);
@@ -904,7 +915,7 @@
   function policiesCard() {
     var rows = state.policies.map(policyRow);
     var body = rows.length
-      ? nodeTable([t('colName'), t('colMatch'), t('colDefault'), t('colSources'), t('colLimit'), t('colCounters'), t('colEnabled'), ''], rows,
+      ? nodeTable([t('colName'), t('colMatch'), t('colDefault'), t('colSources'), t('colLimit'), t('colCounters'), t('colEnabled'), t('colActions')], rows,
         ['wrap', null, 'fwrap', null, 'fwrap', 'fwrap', 'status', 'actions'])
       : F.h('p', {className: C.muted + ' fw-empty', text: t('none')});
     return F.card([
@@ -959,7 +970,7 @@
         setUsers(record.key),
         F.h('div', {className: 'fw-row fw-row-actions'}, [
           F.button(t('edit'), function () { return openSet(record); }, true),
-          writeButton(t('remove'), async function () {
+          dangerButton(t('remove'), async function () {
             if (!(await F.confirm({title: t('remove'), message: t('deleteSetConfirm', {name: record.key}), confirmText: t('remove'), cancelText: t('cancel'), danger: true}))) return;
             try {
               await F.data.delete('sets', record.key);
@@ -971,7 +982,7 @@
       ];
     });
     var body = rows.length
-      ? nodeTable([t('colName'), t('colElements'), t('colUsedBy'), ''], rows, [null, null, 'wrap', 'actions'])
+      ? nodeTable([t('colName'), t('colElements'), t('colUsedBy'), t('colActions')], rows, [null, null, 'wrap', 'actions'])
       : F.h('p', {className: C.muted + ' fw-empty', text: t('setsNone')});
     return F.card([
       F.h('div', {className: C.toolbar}, [
@@ -1032,6 +1043,35 @@
     ]);
   }
 
+  // The plugin writes its warnings in Chinese; in English the page says them itself.
+  function warningText(w) {
+    var p = w.params;
+    if (document.documentElement.lang !== 'en-US' || !p) return w.message;
+    var policy = state.policies.filter(function (item) { return item.key === w.policy; })[0];
+    var name = (policy && policy.data && policy.data.name) || w.policy || '';
+    switch (String(w.id || '').split(':')[0]) {
+    case 'lockout':
+      return 'Policy ' + name + ' drops TCP ' + p.ports.map(function (port) {
+        return port + ({22: ' (SSH)', 8006: ' (Proxmox VE)', 8080: ' (the Veer panel\'s default port)'}[port] || '');
+      }).join(', ') + ' by default and there is no trusted source: only allowed sources can still connect.' +
+        (p.new_only ? ' It judges new connections only, so open sessions stay and you can confirm, but you cannot connect again afterwards.' : '');
+    case 'reply_all':
+      return 'Policy ' + name + ' drops all traffic by default while connection tracking is off: replies to connections of this host, or through Veer, are judged by their source too and dropped when the other end is not allowed. Turn on connection tracking to let replies through.';
+    case 'reply_ports':
+      return 'Policy ' + name + ' covers ports that replies to outbound connections come in on: ' + [
+        p.nat && p.nat + ' in the port pool of Veer\'s Egress NAT (20000-32767 by default)',
+        p.ephemeral && p.ephemeral + ' in the ports of this host\'s own connections (32768-60999 by default)'
+      ].filter(Boolean).join(', ') + '. ' + (p.tracking
+        ? 'Connection tracking does not follow UDP flows from ports a UDP policy protects, so replies to outbound UDP there are dropped when the other end is not allowed. Limit the UDP policy to the ports of your services.'
+        : 'With connection tracking off, such replies are dropped when the other end is not allowed, and the connection fails. Turn on connection tracking, or "new connections only" for a TCP policy.');
+    case 'urpf_strict':
+      return 'The strict reverse path check wants the route back to a source to leave through the interface its packet came in on. With several exits, asymmetric routes, or VLAN and PPPoE frames, whose routes are on the sub-interface, good packets are dropped: use the loose mode there.';
+    }
+    return w.message;
+  }
+
+  // What is typed for a set's running entries stays while the page is drawn again.
+  var elementInputs = {};
   function runtimeBlock(name) {
     var parts = [titleRow('strong', t('setRuntime'), t('setRuntimeHint'))];
     if (!setApplied(name)) {
@@ -1042,7 +1082,7 @@
     var items = (runtime.items || []).filter(function (i) { return i.kind !== 'static'; });
     if (runtime.error) parts.push(F.h('p', {className: 'fw-error', text: runtime.error}));
     parts.push(items.length
-      ? nodeTable([t('colSource'), t('colReason'), t('colRemaining'), ''], items.map(function (i) {
+      ? nodeTable([t('colSource'), t('colReason'), t('colRemaining'), t('colActions')], items.map(function (i) {
         return [
           F.h('span', {className: 'fw-mono', text: i.cidr}),
           t('kind_' + (i.kind || 'unknown')),
@@ -1057,8 +1097,8 @@
     if (!runtime.done && runtime.cursor) {
       parts.push(F.button(t('more'), function () { return loadRuntime(name, true); }, true));
     }
-    var addElements = textarea('');
-    var addTimeout = input(0, {type: 'number', min: 0, max: 2592000});
+    var typed = elementInputs[name] = elementInputs[name] || {elements: textarea(''), timeout: input(0, {type: 'number', min: 0, max: 2592000})};
+    var addElements = typed.elements, addTimeout = typed.timeout;
     parts.push(F.h('div', {className: 'fw-grid'}, [field(t('setAddElements'), addElements, t('setAddElementsHint')), field(t('setAddTimeout'), addTimeout, t('keepHint'))]));
     parts.push(F.h('div', {className: C.toolbar}, [
       writeButton(t('setFlush'), async function () {
@@ -1073,6 +1113,7 @@
           if (!elems.length) throw new Error(t('emptyElements'));
           var sec = parseStrictInt(addTimeout.value, 0, 2592000, t('setAddTimeout'), 0);
           await F.action('set_add', {set: name, elements: elems, timeout_seconds: sec});
+          delete elementInputs[name];
           await loadRuntime(name);
         } catch (e) { F.notifyError(e); }
       }, true)
@@ -1100,7 +1141,7 @@
     var head = F.h('div', {className: C.toolbar}, [F.h('h3', {className: C.title, text: t('bans')})]);
     if (items.length) head.appendChild(writeButton(t('unbanAll'), function () { unban({all: true}, t('unbanAllConfirm')); }, true));
     var body = items.length
-      ? nodeTable([t('colSource'), t('colPolicy'), t('colRemaining'), ''], items.map(function (b) {
+      ? nodeTable([t('colSource'), t('colPolicy'), t('colRemaining'), t('colActions')], items.map(function (b) {
         return [
           F.h('span', {className: 'fw-mono', text: b.source}),
           b.policy_name || b.policy || '—',
@@ -1127,7 +1168,7 @@
 
   function logCard() {
     var st = state.status;
-    var parts = [titleRow('h3', t('dropLog'), t('dropLogHint'), C.title)];
+    var parts = [F.h('div', {className: C.toolbar}, [titleRow('h3', t('dropLog'), t('dropLogHint'), C.title)])];
     if (st && st.drop_log) parts.push(F.h('p', {className: C.muted, text: t('logStats', {logged: st.drop_log.logged, lost: st.drop_log.lost})}));
     var events = state.events || [];
     parts.push(events.length

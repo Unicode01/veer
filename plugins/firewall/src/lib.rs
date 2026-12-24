@@ -1126,6 +1126,7 @@ impl<'a> Fw<'a> {
                 id: "urpf_strict".to_string(),
                 policy: None,
                 message: "严格反向路径检查要求回到来源的路由从收包的接口出去：多出口、非对称路由，以及 VLAN、PPPoE 帧（路由在子接口上）会被误丢，这些情况请用宽松模式。".to_string(),
+                params: json!({}),
             });
         }
         let token = compile::warnings_token(&warnings);

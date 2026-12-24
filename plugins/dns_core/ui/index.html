@@ -30,6 +30,13 @@
     .dns-editor-foot { justify-content: space-between; align-items: center; gap: 12px 16px; padding-top: 16px; border-top: 1px solid var(--veer-border); }
     .dns-editor-foot > .dns-row-actions { margin-left: auto; }
     .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
+    /* A name keeps its letters: groups and interfaces tell upper from lower case. */
+    .dns-section-title.dns-named { text-transform: none; letter-spacing: 0; font-size: var(--veer-fs-sm); }
+    /* The servers of every group under the same columns. */
+    @media (min-width: 1000px) {
+      .dns-servers .veer-table { table-layout: fixed; }
+      .dns-servers .veer-table th:first-child { width: 40%; }
+    }
     .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 140px auto; gap: 12px; align-items: end; }
     /* What following the VPN exits comes to, beside its switch: a pill, then a line per exit. */
     .dns-follow-state { display: flex; flex-wrap: wrap; align-items: center; align-self: start; gap: 4px 12px; min-width: 0; padding-block: 5px; color: var(--veer-muted); font-size: var(--veer-fs-sm); }
@@ -132,6 +139,36 @@
           'listen.title': '监听',
           'listen.desc': '每个监听地址的 UDP 和 TCP socket。绑不上的地址每隔一段时间重试。',
           'listen.problems': '问题',
+          'reason.ruleGroupGone': '规则集 {{a}}：上游组 {{b}} 不存在，规则集没有生效',
+          'reason.ruleGroupEmpty': '规则集 {{a}}：上游组 {{b}} 里没有服务器，规则集没有生效',
+          'reason.listUnread': '规则集 {{a}}：保存的列表读不出来（{{b}}），正在重新下载',
+          'reason.groupInterface': '上游组 {{a}}：没有接口 {{b}}，它的查询都会失败',
+          'reason.noAddress': '{{a}}：接口还没有地址',
+          'reason.noInterface': '{{a}}：没有这个接口',
+          'reason.noListen': '没有设置监听接口',
+          'reason.noUpstream': '没有设置上游服务器，只能回答本地名称',
+          'reason.certExpired': '服务器的证书已过期，或者本机时间不对',
+          'reason.certEarly': '服务器的证书还没有生效，或者本机时间不对',
+          'reason.certIssuer': '服务器的证书不是本机信任的机构签发的',
+          'reason.certName': '服务器的证书属于另一个域名',
+          'reason.exitServer': 'VPN 出口 {{a}}：DNS 服务器 {{b}} 不能用',
+          'reason.exitNoServer': 'VPN 出口 {{a}}：没有 DNS 服务器，走它的终端解析不了域名',
+          'reason.exitNotApplied': 'VPN 出口 {{a}} 没有应用，走它的终端解析不了域名',
+          'reason.exitPort': '{{a}} 是 {{b}} 的端口：从查询里看不出终端接在哪个端口，所以它们的域名解析不跟随这条 VPN 规则',
+          'reason.exitsUnread': '读不到哪些终端走 VPN 出口：{{a}}',
+          'reason.exitsStale': '走 VPN 出口的终端名单没能更新，稍后重试',
+          'reason.settingsUnusable': '保存的设置不能用，继续使用上一次可用的设置：{{a}}',
+          'reason.settingsNotApplied': '设置没能应用，稍后重试：{{a}}',
+          'reason.neighbours': '读不到邻居表，按 MAC 识别不了终端：{{a}}',
+          'reason.hostList': '{{a}}：地址要写成列表',
+          'reason.hostAddress': '{{a}}：{{b}} 不是 IP 地址',
+          'reason.hostNoAddress': '{{a}}：没有填地址',
+          'reason.hostName': '{{a}}：不是有效的主机名',
+          'reason.certInvalid': '服务器的证书无效：{{a}}',
+          'reason.noCa': '本机没有 CA 证书，无法校验服务器：请安装 ca-certificates',
+          'reason.refused': '服务器拒绝了这个查询',
+          'reason.closed': '服务器断开了连接',
+          'reason.notAnswer': '服务器发来的不是这个查询的应答',
           'col.interface': '接口',
           'col.address': '地址',
           'col.port': '端口',
@@ -261,6 +298,7 @@
           'error.groupRequired': '请选择上游组。',
           'error.groupMissing': '上游组 {{name}} 不在了，请选择另一个。',
           'value.groupMissing': '{{name}}（组不在了）',
+          'value.groupGone': '未生效',
           'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
           'error.category': 'geosite 分类写成 cn 或 google@ads 这样，逗号分隔，最多 16 个。',
           'error.domainsMax': '最多 2000 个域名。',
@@ -475,6 +513,36 @@
           'listen.title': 'Listening',
           'listen.desc': 'A UDP and a TCP socket on every listening address. An address that cannot be bound is tried again.',
           'listen.problems': 'Problems',
+          'reason.ruleGroupGone': 'Rule set {{a}}: upstream group {{b}} does not exist, so it is not used',
+          'reason.ruleGroupEmpty': 'Rule set {{a}}: upstream group {{b}} has no servers, so it is not used',
+          'reason.listUnread': 'Rule set {{a}}: the stored list could not be read ({{b}}). It is fetched again',
+          'reason.groupInterface': 'Upstream group {{a}}: there is no interface {{b}}, so its queries fail',
+          'reason.noAddress': '{{a}}: the interface has no address yet',
+          'reason.noInterface': '{{a}}: no such interface',
+          'reason.noListen': 'No listen interface is set',
+          'reason.noUpstream': 'No upstream server is set: only local names are answered',
+          'reason.certExpired': 'The server\'s certificate has expired, or this host\'s clock is wrong',
+          'reason.certEarly': 'The server\'s certificate is not valid yet, or this host\'s clock is wrong',
+          'reason.certIssuer': 'The server\'s certificate is not from a CA this host trusts',
+          'reason.certName': 'The server\'s certificate is for another name',
+          'reason.exitServer': 'VPN exit {{a}}: the DNS server {{b}} cannot be used',
+          'reason.exitNoServer': 'VPN exit {{a}}: it has no DNS server, so its clients\' names are not resolved',
+          'reason.exitNotApplied': 'VPN exit {{a}} is not applied, so its clients\' names are not resolved',
+          'reason.exitPort': '{{a}} is a port of {{b}}: queries do not show which clients are on it, so their names do not follow the VPN rule for it',
+          'reason.exitsUnread': 'Which clients use a VPN exit cannot be read: {{a}}',
+          'reason.exitsStale': 'The list of clients that use a VPN exit could not be brought up to date. It is tried again soon',
+          'reason.settingsUnusable': 'The saved settings cannot be used, so the last ones that could stay in force: {{a}}',
+          'reason.settingsNotApplied': 'The settings could not be applied. This is tried again soon: {{a}}',
+          'reason.neighbours': 'The neighbour table cannot be read, so clients are not known by their MAC address: {{a}}',
+          'reason.hostList': '{{a}}: the addresses must be a list',
+          'reason.hostAddress': '{{a}}: {{b}} is not an IP address',
+          'reason.hostNoAddress': '{{a}}: no address',
+          'reason.hostName': '{{a}}: not a valid host name',
+          'reason.certInvalid': 'The server\'s certificate is not valid: {{a}}',
+          'reason.noCa': 'This host has no CA certificates to check the server with: install ca-certificates',
+          'reason.refused': 'The server refused the question',
+          'reason.closed': 'The server closed the connection',
+          'reason.notAnswer': 'The server sent something that is not the answer',
           'col.interface': 'Interface',
           'col.address': 'Address',
           'col.port': 'Port',
@@ -603,6 +671,7 @@
           'error.domainsOrUrl': 'Enter domains, give a list, or name the clients it is for.',
           'error.groupRequired': 'Choose an upstream group.',
           'error.groupMissing': 'The upstream group {{name}} is missing; choose another one.',
+          'value.groupGone': 'Not in effect',
           'value.groupMissing': '{{name}} (missing)',
           'error.url': 'The subscription URL must start with http:// or https://.',
           'error.category': 'Write geosite categories like cn or google@ads, separated by commas, at most 16.',
@@ -949,6 +1018,49 @@
       }
       // Notices close with their own button (F.notice); an older host shows the text. An
       // action error passes onClose to clear itself, so the next failure shows again.
+      // What the plugin finds wrong it says in English. The sentences of its own are
+      // told in the page's language, anything else (a system error) as it comes.
+      const reasons = [
+        [/^rule set (.+): upstream group (.+) does not exist, so it is not used$/, 'reason.ruleGroupGone'],
+        [/^rule set (.+): upstream group (.+) has no servers, so it is not used$/, 'reason.ruleGroupEmpty'],
+        [/^rule set (.+): the stored list could not be read \((.+)\); it is fetched again$/, 'reason.listUnread'],
+        [/^upstream group (.+): no such interface (.+), so its queries fail$/, 'reason.groupInterface'],
+        [/^(.+): the interface has no address yet$/, 'reason.noAddress'],
+        [/^(.+): no such interface$/, 'reason.noInterface'],
+        [/^VPN exit (.+): the DNS server "(.+)" cannot be used$/, 'reason.exitServer'],
+        [/^VPN exit (.+): it has no DNS server, so its clients' names are not resolved$/, 'reason.exitNoServer'],
+        [/^VPN exit (.+) is not applied, so its clients' names are not resolved$/, 'reason.exitNotApplied'],
+        [/^(.+) is a port of (.+): which clients are on it does not show in their queries, so their names do not follow the VPN rule for it$/, 'reason.exitPort'],
+        [/^which clients use a VPN exit cannot be read, so .+? answered: ([^]+)$/, 'reason.exitsUnread'],
+        [/^which clients use a VPN exit cannot be read, so .+? followed: ([^]+)$/, 'reason.exitsUnread'],
+        [/^which clients use a VPN exit could not be brought up to date, which is tried again soon$/, 'reason.exitsStale'],
+        [/^the saved settings cannot be used, so the last ones that could stay in force: ([^]+)$/, 'reason.settingsUnusable'],
+        [/^the settings could not be applied, which is tried again soon: ([^]+)$/, 'reason.settingsNotApplied'],
+        [/^the neighbour table cannot be read, so clients are not known by their MAC address: ([^]+)$/, 'reason.neighbours'],
+        [/^(.+): addresses must be a list$/, 'reason.hostList'],
+        [/^(.+): "(.*)" is not an IP address$/, 'reason.hostAddress'],
+        [/^(.+): no address$/, 'reason.hostNoAddress'],
+        [/^(.+): not a valid host name$/, 'reason.hostName'],
+        [/^the server's certificate is not valid: ([^]+)$/, 'reason.certInvalid'],
+        [/^this host has no CA certificates to check the server with: install ca-certificates$/, 'reason.noCa'],
+        [/^the server refused the question$/, 'reason.refused'],
+        [/^the server closed the connection$/, 'reason.closed'],
+        [/^the server sent something that is not the answer$/, 'reason.notAnswer'],
+        [/^no listen interface is set$/, 'reason.noListen'],
+        [/^no upstream server is set: only local names are answered$/, 'reason.noUpstream'],
+        [/^the server's certificate has expired, or this host's clock is wrong$/, 'reason.certExpired'],
+        [/^the server's certificate is not valid yet, or this host's clock is wrong$/, 'reason.certEarly'],
+        [/^the server's certificate is not from a CA this host trusts$/, 'reason.certIssuer'],
+        [/^the server's certificate is for another name$/, 'reason.certName']
+      ];
+      function reasonText(value) {
+        const text = String(value || '');
+        for (const reason of reasons) {
+          const found = reason[0].exec(text);
+          if (found) return T(reason[1], { a: found[1] || '', b: found[2] || '' });
+        }
+        return text;
+      }
       function note(text, error, onClose) {
         const className = 'dns-note' + (error ? ' is-error' : '');
         if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className, remember: !onClose, onClose });
@@ -1084,6 +1196,7 @@
       // ---- elements -----------------------------------------------------
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const kpiStrip = F.h('div', { className: F.classes.grid });
       const numberFields = {
         port: { label: 'field.port', min: 1, max: 65535, fallback: SETTINGS_DEFAULTS.port },
@@ -1205,7 +1318,7 @@
       const groupEncrypted = encryptedFields(groupServersInput);
       const groupStrategySelect = select(['race', 'order']);
       const groupInterfaceInput = interfaceInput();
-      const groupEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const groupEditorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const groupErrorBody = F.h('div');
       const groupsBody = F.h('div', { className: F.classes.stack });
       const ruleNameInput = input('', 'Ads');
@@ -1224,13 +1337,13 @@
       const ruleProxyUserInput = userInput();
       const ruleProxyPasswordInput = passwordInput();
       const ruleEnabledInput = checkbox(true);
-      const ruleEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const ruleEditorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const ruleErrorBody = F.h('div');
       const rulesBody = F.h('div', { className: F.classes.stack });
       const hostNameInput = mono(input('', 'nas.lan / *.dev.lan'));
       const hostAddressesInput = mono(input('', '192.168.1.10, fd00::10'));
       const hostEnabledInput = checkbox(true);
-      const editorTitle = F.h('h3', { className: 'dns-section-title' });
+      const editorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const editorErrorBody = F.h('div');
       const hostsBody = F.h('div', { className: F.classes.stack });
       const listenBody = F.h('div', { className: F.classes.stack });
@@ -1415,6 +1528,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       // ---- records ------------------------------------------------------
@@ -2245,7 +2359,7 @@
         if (state.state === 'error') parts.push(F.h('span', { className: 'dns-error-text', text: T('list.error', { error: String(state.error || '') }) }));
         const details = [];
         if (data.file) details.push(String(data.file));
-        if (state.revision && state.format) details.push(listFormat(state.format));
+        if (state.revision && state.format && listFormat(state.format) !== data.file) details.push(listFormat(state.format));
         if (state.revision && state.skipped) details.push(T('list.skipped', { count: count(state.skipped) }));
         if (ruleEnabled(record) && state.next_at) details.push(T('list.next', { time: when(state.next_at) }));
         if (details.length) parts.push(F.h('span', { className: F.classes.description, text: details.join(' · ') }));
@@ -2295,6 +2409,13 @@
             const data = ruleData(record);
             const enabled = ruleEnabled(record);
             const action = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
+            // Without its group a rule set does nothing.
+            // As the plugin decides it: its default group always exists, one that is switched off does not.
+            const group = data.upstream === RECORD_KEY ? upstreamRecord : groupRecords.find(function (item) {
+              return item.key === data.upstream && item.enabled !== false && (item.data || {}).enabled !== false;
+            });
+            const groupMissing = action === 'forward' && data.upstream !== RECORD_KEY && !group;
+            const groupGone = action === 'forward' && !(group && group.data && (group.data.servers || []).length);
             const live = { entries: F.h('span'), list: F.h('div'), hits: F.h('span') };
             fillRuleLive(live, record);
             const buttons = [];
@@ -2307,11 +2428,11 @@
                 F.h('span', { text: ruleName(record) }),
                 clients.length ? mono(F.h('span', { className: 'dns-log-below', text: clientsText(clients), attrs: { title: clients.join(', ') } })) : null
               ]),
-              T('value.' + action) + (action === 'forward' ? ' → ' + String(data.upstream || '') : ''),
+              T('value.' + action) + (action === 'forward' ? ' → ' + (groupMissing ? T('value.groupMissing', { name: String(data.upstream || '') }) : String(data.upstream || '')) : ''),
               live.entries,
               live.list,
               live.hits,
-              pill(T(enabled ? 'value.enabled' : 'value.disabled'), enabled ? 'live' : 'off'),
+              pill(T(enabled ? groupGone ? 'value.groupGone' : 'value.enabled' : 'value.disabled'), enabled ? groupGone ? 'warn' : 'live' : 'off'),
               F.h('div', { className: 'dns-row-actions' }, buttons)
             ];
           }),
@@ -2399,7 +2520,7 @@
                 mono(F.h('span', { text: String(listener.port || '—') })),
                 listener.listening ? pill(T('value.listening'), 'live') : pill(T('value.bindFailed'), 'error')
               ];
-              if (failed) row.push(listener.error ? F.h('span', { className: 'dns-error-text', text: String(listener.error) }) : '—');
+              if (failed) row.push(listener.error ? F.h('span', { className: 'dns-error-text', text: reasonText(listener.error) }) : '—');
               return row;
             }),
             ['mono', 'mono wrap', null, 'status', 'wrap']
@@ -2410,7 +2531,7 @@
         const problems = Array.isArray(record.problems) ? record.problems : [];
         if (problems.length) {
           parts.push(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
-          problems.forEach(function (problem) { parts.push(note(String(problem))); });
+          problems.forEach(function (problem) { parts.push(note(reasonText(problem))); });
         }
         redraw(listenBody, parts);
       }
@@ -2442,7 +2563,7 @@
         groups.forEach(function (group) {
           if (groups.length > 1) {
             const title = groupName(group.key) + (group.interface ? ' · ' + group.interface : '');
-            parts.push(F.h('h3', { className: 'dns-section-title', text: title }));
+            parts.push(F.h('h3', { className: 'dns-section-title dns-named', text: title }));
           }
           parts.push(serverTable(Array.isArray(group.upstreams) ? group.upstreams : [], !!exitOfGroup(group.key)));
         });
@@ -2456,7 +2577,7 @@
       }
       function serverTable(servers, exit) {
         if (!servers.length) return empty(T(exit ? 'empty.exitServers' : 'empty.upstreams'));
-        return nodeTable(
+        const table = nodeTable(
           [T('col.server'), T('col.sent'), T('col.answered'), T('col.failed'), T('col.timeouts'), T('col.average'), T('col.last')],
           servers.map(function (server) {
             const answered = Number(server.answered || 0);
@@ -2466,7 +2587,7 @@
                 server.demoted
                   ? F.h('span', { className: F.classes.status + ' dns-demoted', text: T('server.demoted'), attrs: { 'data-tone': 'warn', title: T('server.demotedHint') } })
                   : null,
-                server.error ? F.h('span', { className: 'dns-error-text', text: String(server.error) }) : null
+                server.error ? F.h('span', { className: 'dns-error-text', text: reasonText(server.error) }) : null
               ]),
               count(server.sent),
               count(server.answered),
@@ -2478,6 +2599,8 @@
           }),
           ['wrap']
         );
+        table.className = 'dns-servers';
+        return table;
       }
       // What the switch in the settings comes to: which exits have clients
       // here, and which servers those are asked of. Saved settings only.

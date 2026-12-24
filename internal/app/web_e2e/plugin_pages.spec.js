@@ -67,6 +67,22 @@ async function layoutIssues(frame) {
       }
       if (style.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && !el.closest('[title]')) issues.push(name(el) + ' ends in an ellipsis without a title');
     });
+    // On a wide screen every column of a table is in view.
+    document.querySelectorAll('table').forEach((el) => {
+      const box = el.parentElement;
+      if (el.checkVisibility() && width >= 1100 && box.scrollWidth > box.clientWidth + 1) issues.push('the table ' + name(el.tHead || el) + ' is ' + (box.scrollWidth - box.clientWidth) + ' px wider than its card');
+    });
+    // A check box looks like the panel's, not like the browser's own blue one,
+    // and the dashed box of an empty list keeps its distance from the title.
+    document.querySelectorAll('input[type="checkbox"]').forEach((el) => {
+      const style = getComputedStyle(el);
+      if (el.checkVisibility() && style.appearance !== 'none' && style.accentColor === 'auto') issues.push('the browser draws the check box of ' + name(el.closest('label, td, div') || el));
+    });
+    document.querySelectorAll('.veer-card p').forEach((el) => {
+      if (!el.checkVisibility() || getComputedStyle(el).borderTopStyle !== 'dashed') return;
+      const above = Math.max(...[...el.closest('.veer-card').querySelectorAll('h2, h3')].map((title) => title.getBoundingClientRect().bottom).filter((bottom) => bottom <= el.getBoundingClientRect().top + 1));
+      if (el.getBoundingClientRect().top - above < 8) issues.push(name(el) + ' touches the title above it');
+    });
     // A <details> with a border on both sides keeps its summary text and every
     // visible control at least 8 px from the border; open, its last content
     // also stays 8 px above the bottom border.
@@ -98,6 +114,15 @@ async function layoutIssues(frame) {
 async function expectCleanLayout(page, frame, label) {
   await page.evaluate(() => document.fonts.ready);
   expect.soft(await layoutIssues(frame), label).toEqual([]);
+  if (page.viewportSize().width >= 1200) {
+    // The words of the other language are longer or shorter. What is typed stays.
+    const html = frame.locator('html'), locale = await html.getAttribute('lang'), other = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+    for (const next of [other, locale]) {
+      await page.evaluate((next) => window.VeerApp.setLocale(next), next);
+      await expect(html).toHaveAttribute('lang', next);
+      if (next === other) expect.soft(await layoutIssues(frame), label + ' in ' + other).toEqual([]);
+    }
+  }
   expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), label + ': dashboard scrolls sideways').toBeLessThanOrEqual(1);
 }
 
@@ -272,7 +297,7 @@ test('VPN page holds many outlets with long names, keys, IPv6 prefixes and error
       }
       case 'sub_list': return { result: { items: subs } };
       case 'steering_get': return { result: { plan, exits: exitsView, targets, interfaces: [{ name: 'br-lan', kind: 'bridge', up: true }, { name: 'br-guest-network-0', kind: 'bridge', up: true }, { name: 'eth1', kind: 'ether', up: false }], missing: ['lan9-removed-port'], active: true, steer_interfaces: plan.interfaces, direct } };
-      case 'steering_stats': return { result: { rules: plan.rules.map((r) => ({ id: r.id, group: r.group, forward_packets: 123456789, forward_bytes: 98765432101, reply_packets: 87654321, reply_bytes: 123456789012 })), targets, at: Date.now() } };
+      case 'steering_stats': return { result: { flow_cache: 'new_flows', rules: [], targets, at: Date.now() } };
       case 'health_check': case 'apply': case 'teardown': return { status: 'completed' };
     }
     return undefined;
@@ -1140,7 +1165,8 @@ test('Router page asks before it cuts something off and tells a partial apply fr
   }
   await stillRuns(says('plugin restart backoff active for 500ms (until 2026-12-23T12:00:00Z)'));
   await refresh.click();
-  await expect(context).toContainText(text('空闲', 'Idle'));
+  // With nothing under way there is no pill: "Idle" would read as the state of the router.
+  await expect(context.locator('.veer-status')).toBeHidden();
   // With nothing under way the same answer is a failure.
   await toasts.evaluate((el) => el.replaceChildren());
   await page.route(refreshed, says('plugin control execution timed out for router_wizard'));
@@ -1405,7 +1431,7 @@ test('DDNS page keeps many long profiles readable and guards unsaved edits when 
     expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
   }
   await page.screenshot({ path: testInfo.outputPath('ddns.png'), fullPage: true });
-  await expectTip(page, frame, frame.locator('main > .veer-stack > .ddns-title-row .veer-tip'), 'Cloudflare');
+  await expectTip(page, frame, frame.locator('main > .veer-stack > .veer-context .ddns-title-row .veer-tip'), 'Cloudflare');
   await expect(frame.getByRole('button', { name: text('全部立即更新', 'Update All'), exact: true })).toBeEnabled();
 
   // Edit on the last row: the editor comes into view with its name field focused.
@@ -1680,6 +1706,8 @@ test('DDNS page keeps the headers of a webhook and an API address for each provi
   ], ddnsStatus(['hook', 'cloud']));
   const provider = rig.field('服务商', 'Provider'), api = rig.field('API 地址', 'API Base URL'), domain = rig.field('主域名 / 完整域名', 'Domain / FQDN');
   await rig.edit('hook');
+  // A webhook has its URL and no use for an API address.
+  await expect(api).toBeHidden();
   await domain.fill('hook2.example.com');
   await rig.save();
   await expect(rig.editor).toBeHidden();
@@ -1693,6 +1721,7 @@ test('DDNS page keeps the headers of a webhook and an API address for each provi
   expect(rig.writes[1].data).not.toHaveProperty('webhook_headers');
 
   await rig.edit('cloud');
+  await expect(api).toBeVisible();
   await expect(api).toHaveValue('https://proxy.example/cf');
   await provider.selectOption('dnspod');
   await expect(api).toHaveValue('');
@@ -1785,7 +1814,7 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
     warnings: ['WAN ' + longKey + ': NPTv6 waiting for wan_core pd_prefix ' + fullV6Prefix], missing_interfaces: ['br-guest-' + longKey.slice(0, 20)],
     wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, wan_id: w.data.wan_id, egress_id: 63001 + i, tier: w.data.tier, weight: w.data.weight,
       share_percent: Math.round(100 / 8), ring_slots: 32, role: ['active', 'standby', 'down', 'disabled'][i % 4], probe_mode: w.data.probe_mode, probe_targets: w.data.probe_targets,
-      ipv6_mode: w.data.ipv6_mode, ipv6_prefix: w.data.ipv6_prefix, egress_target: { bytes: 123456789 * (i + 1), ipv6: { status: 'waiting' } },
+      ipv6_mode: w.data.ipv6_mode, ipv6_prefix: w.data.ipv6_prefix, egress_target: { bytes_in: i === 3 ? 0 : 123456789 * (i + 1), bytes_out: i === 3 ? 0 : 987654321 * (i + 1), active_flows: 12, ipv6: { status: 'pending' } },
       tcp_latency: i % 2 ? undefined : { samples: 12345, late: 67, median_us: 23400, p90_us: 181000 },
       health: { ewma_rtt_ms: 12 + i, last_error: i % 4 === 2 ? longError : '', override_mode: i === 3 ? 'down' : 'auto' } })),
     events: Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 60000, kind: i % 2 ? 'failover' : 'probe_down', wan: wans[i % 8].key + '-' + longKey, detail: longError })) };
@@ -1809,15 +1838,30 @@ test('Multi-WAN page keeps long members, rules and events readable and guards ed
   await expect(ruleRows).toHaveCount(15);
   await expect(frame.locator('tbody').nth(2).locator('tr')).toHaveCount(20);
   await expectCleanLayout(page, frame, 'multiwan with long data');
+  // What went up and down over the line. The host counts only when told to: a
+  // line without figures shows none, not "0 B", and says where to turn them on.
+  const traffic = (row) => wanRows.nth(row).locator('.mwan-traffic');
+  await expect(traffic(0).locator('span')).toHaveText(['↑ 118 MiB', '↓ 942 MiB']);
+  await expect(traffic(0).locator('.veer-tip')).toHaveCount(0);
+  await expect(traffic(3)).toHaveText('- ?');
+  await expectTip(page, frame, traffic(3).locator('.veer-tip'), text('内核流量统计', 'Kernel traffic counters'));
   for (const box of await frame.locator('div:has(> .veer-table)').all()) {
     expect(await box.evaluate((el) => el.scrollWidth - el.clientWidth), 'table scrolls sideways').toBeLessThanOrEqual(1);
   }
   await page.screenshot({ path: testInfo.outputPath('multiwan.png'), fullPage: true });
-  await expectTip(page, frame, frame.locator('main > .veer-stack > .mwan-title-row .veer-tip'), 'new_flows');
+  await expectTip(page, frame, frame.locator('main > .veer-stack > .veer-context .mwan-title-row .veer-tip'), 'new_flows');
   await expect(frame.locator('.mwan-note.is-error')).toContainText(text('找不到这些 LAN 接口', 'LAN interfaces not found'));
 
-  // Unsaved settings survive a refresh and say so.
+  // Every row of the settings is full: no hole beside or between the fields.
   const lan = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true });
+  const holes = await frame.locator('.mwan-form-grid').filter({ has: lan }).evaluate((grid) => {
+    const edge = grid.getBoundingClientRect(), rows = new Map();
+    [...grid.children].forEach((el) => { const r = el.getBoundingClientRect(), key = Math.round(r.bottom); rows.set(key, Math.max(rows.get(key) || 0, r.right)); });
+    return [...rows.values()].filter((right) => right < edge.right - 1).length;
+  });
+  expect(holes).toBe(0);
+
+  // Unsaved settings survive a refresh and say so.
   await expect(lan).toHaveValue('br-lan, br-guest');
   await lan.fill('br-lan');
   await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
@@ -2823,7 +2867,7 @@ test('DNS page logs queries, turns names into rules and takes encrypted upstream
   await clickFar(page.locator('#tab-plugin-dns .plugin-header-actions').getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }));
   await expect.poll(() => writes.length).toBe(4);
   expect(writes[3].data).toMatchObject({ stale_seconds: 3600, prefetch: true, query_log: true });
-  await expect(frame.locator('.dns-error-text')).toHaveText(["the server's certificate is for another name"]);
+  await expect(frame.locator('.dns-error-text')).toHaveText([text('服务器的证书属于另一个域名', "The server's certificate is for another name")]);
   await expectCleanLayout(page, frame, 'dns statistics of encrypted servers');
 });
 
@@ -3007,7 +3051,7 @@ async function openDns(page, testInfo, records, answers = {}) {
       return {};
     }
     if (kind === 'files') return { area: 'rulesets', files: [] };
-    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: [], restarts: 0 }, stats: null, exits: { state: 'active', error: '' }, updating: {}, lists: {} } };
+    if (name === 'status') return { result: { status: { state: 'running', listeners: [], problems: answers.problems || [], restarts: 0 }, stats: null, exits: { state: 'active', error: '' }, updating: {}, lists: {} } };
     if (name === 'interfaces') return { result: { interfaces: [] } };
     return answers[name] ? { result: answers[name](payload) } : undefined;
   }, locale);
@@ -3067,6 +3111,23 @@ test('DNS page names the rule set of an answer and says its own errors in the la
   await rig.speak(otherLocale(testInfo));
   await expectErrors();
   expect(rig.writes).toEqual([]);
+});
+
+test('DNS page shows a rule set without its upstream group as not in effect and tells problems in its own language', async ({ page }, testInfo) => {
+  const rig = await openDns(page, testInfo, { rules: [dnsRule('work', { name: 'Work Names', action: 'forward', upstream: 'gone', domains: ['corp.example'] }), dnsRule('ads', { name: 'Ads', action: 'block', domains: ['ads.example'] })] }, {
+    problems: ['rule set work: upstream group gone does not exist, so it is not used', 'eth9: no such interface', 'something the page has no words for']
+  });
+  const { text, frame } = rig;
+  const rules = rig.card('添加规则集', 'Add Rule Set');
+  const work = rig.row(rules, 'Work Names'), pill = work.locator('.veer-status').last();
+  await expect(work).toContainText(text('gone（组不在了）', 'gone (missing)'));
+  await expect(pill).toHaveText(text('未生效', 'Not in effect'));
+  await expect(pill).toHaveAttribute('data-tone', 'warn');
+  await expect(rig.row(rules, 'Ads').locator('.veer-status').last()).toHaveAttribute('data-tone', 'live');
+  const main = frame.locator('main');
+  await expect(main).toContainText('something the page has no words for');
+  await expect(main).toContainText(text('规则集 work：上游组 gone 不存在，规则集没有生效', 'Rule set work: upstream group gone does not exist, so it is not used'));
+  await expect(main).toContainText(text('eth9：没有这个接口', 'eth9: no such interface'));
 });
 
 test('DNS rule editor follows the upstream groups and keeps the one it had', async ({ page }, testInfo) => {
@@ -3423,7 +3484,7 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   const rules = [{ key: 'r1', enabled: true, data: { name: 'bank', enabled: true, priority: 100, match_type: 'source_cidr', match_value: '192.168.1.0/24', action: 'wan', target_wan: 'wan1', fallback: 'pool' } }];
   const status = () => ({ enabled: true, active: true, healthy_wans: 2, enabled_wans: 2, active_tier: 1, active_rules: 1, total_rules: 1, steer_interfaces: ['br-lan'], warnings: [], missing_interfaces: [], events: [],
     wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, egress_id: 63001 + i, tier: 1, weight: 10, share_percent: 50, ring_slots: 128, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'],
-      egress_target: { bytes: 1048576 * (polls + 1) }, health: { ewma_rtt_ms: 10.1 + polls * 0.7, override_mode: i === 0 ? override : 'auto' } })) });
+      egress_target: { bytes_in: 1048576 * (polls + 1), bytes_out: 0 }, health: { ewma_rtt_ms: 10.1 + polls * 0.7, override_mode: i === 0 ? override : 'auto' } })) });
   const failures = [];
   const { frame } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
     if (kind === 'resources' && method === 'GET') return { records: name === 'wans' ? wans : name === 'rules' ? rules : name === 'settings' ? [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'] } }] : [] };
@@ -3440,10 +3501,13 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   const ruleEdit = await frame.locator('tbody').nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).elementHandle();
   await edit.focus();
   const before = await wanRows.first().locator('.mwan-sub').last().innerText();
+  const counted = await wanRows.first().locator('.mwan-traffic').innerText();
+  expect(counted).toMatch(/^↑ \d+\.0 MiB\s+↓ 0 B$/);
   const seen = polls;
   await expect.poll(() => polls, { timeout: 12000 }).toBeGreaterThan(seen + 1);
   // Traffic and RTT moved on; the row, its buttons and the focus stayed.
   await expect(wanRows.first().locator('.mwan-sub').last()).not.toHaveText(before);
+  expect(await wanRows.first().locator('.mwan-traffic').innerText()).not.toBe(counted);
   // The smoothed RTT is a float (10.1 + 0.7 n): one decimal, never the raw value.
   await expect(wanRows.first().locator('.mwan-sub').last()).toHaveText(/^RTT: \d+\.\d ms$/);
   expect(await keptAcrossPolls(edit)).toBe(true);

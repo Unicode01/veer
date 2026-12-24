@@ -247,7 +247,7 @@ TCP SYN 且无 ACK 且策略有限速：窗口计数 +1，超限写封禁 ... DR
 | `settings` | 资源 | 记录 `default`：`interfaces`、`trusted_sources`、`confirm_timeout_seconds`（30–600，默认 120）、`log_per_second`（0–1000，默认 10） |
 | `snapshots` | 资源，界面只读 | 记录 `applied` 和 `confirmed`：各是一份完整规则集（策略记录加设置），单条最大 1 MiB，一次写入即原子替换；Veer 重启后按它重建 map |
 | `hook_bindings` | 资源，界面只读 | 挂载接口，记录对应 Hook `wan-filter`；只由 apply 和回滚写入 |
-| `check` | 动作，`runtime_query` | 校验草稿，不写任何东西：返回阻止应用的错误、需要确认的提示（第 5.3、5.4 节）和这组提示的 token |
+| `check` | 动作，`runtime_query` | 校验草稿，不写任何东西：返回阻止应用的错误、需要确认的提示（第 5.3、5.4 节）和这组提示的 token。每条提示有 `id`、所属策略的 key、中文的 `message`，以及带具体数值的 `params`，页面用它按面板语言拼出句子 |
 | `apply` | 动作，`runtime_apply` | 校验草稿（有提示时 `accept_warnings` 必须等于 `check` 返回的 token）、绑定接口、写入非活动代并切换，启动确认计时器 |
 | `confirm` | 动作，`runtime_apply` | 取消计时器，把这次规则集记为已确认 |
 | `rollback` | 动作，`runtime_apply` | 回到上一次已确认的规则集 |

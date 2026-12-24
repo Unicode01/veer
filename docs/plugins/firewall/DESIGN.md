@@ -247,7 +247,7 @@ The sampled log of drops needs the permission `worker` and the feature `ebpf.rin
 | `settings` | Resource | Record `default`: `interfaces`, `trusted_sources`, `confirm_timeout_seconds` (30–600, default 120), `log_per_second` (0–1000, default 10) |
 | `snapshots` | Resource, read-only in the page | Records `applied` and `confirmed`: a complete rule set each (policy records plus settings), at most 1 MiB per record, so one write replaces it atomically; after a restart of Veer the maps are rebuilt from it |
 | `hook_bindings` | Resource, read-only in the page | The interfaces it is attached to, for the hook `wan-filter`; written only by apply and rollback |
-| `check` | Action, `runtime_query` | Checks the draft and writes nothing: it returns the errors that prevent an apply, the warnings that need consent (sections 5.3 and 5.4) and a token for this set of warnings |
+| `check` | Action, `runtime_query` | Checks the draft and writes nothing: it returns the errors that prevent an apply, the warnings that need consent (sections 5.3 and 5.4) and a token for this set of warnings. A warning has an `id`, the key of its policy, a `message` in Chinese and `params` with its figures, from which the page builds the sentence in the language of the panel |
 | `apply` | Action, `runtime_apply` | Checks the draft (with warnings, `accept_warnings` has to equal the token that `check` returned), binds the interfaces, writes the inactive generation and switches, and starts the confirmation timer |
 | `confirm` | Action, `runtime_apply` | Cancels the timer and records this rule set as confirmed |
 | `rollback` | Action, `runtime_apply` | Back to the rule set confirmed last |

@@ -43,14 +43,14 @@
     .router-multi-select { position: relative; width: 100%; min-width: 0; }
     .router-multi-button {
       display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 32px;
-      padding: 4px 12px; border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius);
-      background: var(--veer-surface); color: var(--veer-text); font: inherit; font-size: var(--veer-fs-md); font-weight: 500;
+      padding: 4px 9px; border: 1px solid var(--veer-border-strong); border-radius: var(--veer-radius);
+      background: var(--veer-surface); color: var(--veer-text); font: inherit; font-size: var(--veer-fs-md);
       text-align: left; cursor: pointer;
     }
     .router-multi-button:hover, .router-multi-select.is-open .router-multi-button { border-color: var(--veer-muted); }
+    /* The same triangle as the selects beside it. */
     .router-multi-button::after {
-      flex: 0 0 auto; width: 6px; height: 6px; margin-right: 4px; border-right: 1.5px solid var(--veer-muted);
-      border-bottom: 1.5px solid var(--veer-muted); transform: translateY(-2px) rotate(45deg); content: "";
+      flex: 0 0 auto; margin-right: 1px; border: 5px solid transparent; border-top-color: var(--veer-soft); border-bottom: 0; content: "";
     }
     .router-multi-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .router-multi-options {
@@ -80,6 +80,7 @@
       row-gap: 4px; align-items: center;
       padding: 12px 0; border-bottom: 1px solid var(--veer-border);
     }
+    .router-step > .veer-status, .router-plugin-row > .veer-status { justify-self: start; }
     @supports not (grid-template-columns: subgrid) {
       .router-step, .router-plugin-row { grid-template-columns: minmax(120px, .9fr) minmax(0, 1.5fr) 9em; column-gap: 12px; }
     }
@@ -132,7 +133,7 @@
           'ph.passwordStored': '已保存，留空则不变',
           'ph.redirect': '留空 / prepared_l2',
           'title': 'Router',
-          'desc': '单 WAN / LAN 配置入口：WAN 选择系统已有出口或 PPPoE，LAN 创建 bridge 并生成 Egress NAT。',
+          'desc': '单 WAN / LAN 配置入口：WAN 选择系统已有出口或 PPPoE，LAN 创建 bridge 并生成出向 NAT。',
           'badge.control': 'control only',
           'badge.single': 'single config',
           'section.wan': 'WAN',
@@ -155,7 +156,7 @@
           'field.macAddress': '指定 MAC',
           'field.username': 'PPPoE 用户名',
           'field.password': 'PPPoE 密码',
-          'field.service': 'Service',
+          'field.service': '服务名',
           'field.auth': '认证',
           'field.ipv6': '协商 IPv6',
           'field.pd': '请求 DHCPv6-PD',
@@ -165,13 +166,13 @@
           'field.ports': 'LAN 端口',
           'field.addresses': '网关 CIDR',
           'field.lanMtu': 'LAN MTU',
-          'field.autoNat': '自动 Egress NAT',
+          'field.autoNat': '自动出向 NAT',
           'field.dhcpv4': '启用 DHCPv4',
           'field.dnsMode': 'DNS 下发',
           'field.dnsServers': '手动 DNS',
           'field.protocol': 'NAT 协议',
           'field.natType': 'NAT 类型',
-          'field.redirect': 'Redirect Mode',
+          'field.redirect': '重定向模式',
           'protocol.none': '至少选择一个协议',
           'hint.egress': '系统已有 WAN 时必填，例如 eth0、pppoe-wan。PPPoE 插件模式通常留空。',
           'hint.sourceIP': '可选。需要指定 NAT 源地址时填写。',
@@ -242,7 +243,7 @@
           'warning.lan_ports_offload': '有 LAN 端口的网卡卸载设置失败：{{items}}',
           'warning.lan_dns_missing': 'LAN 设备没有拿到 DNS：还不知道 WAN 的 DNS 服务器。',
           'warning.lan_dns_no_ipv4': 'LAN 设备通过 DHCPv4 拿不到 DNS：手动填写的服务器里没有 IPv4 地址。',
-          'warning.lan_nat_off': 'LAN 还不能上网：Egress NAT 没有启用，WAN 出口可能还没有就绪。',
+          'warning.lan_nat_off': 'LAN 还不能上网：出向 NAT 没有启用，WAN 出口可能还没有就绪。',
           'stat.phase': '阶段',
           'stat.mode': 'WAN',
           'stat.lan': 'LAN',
@@ -277,6 +278,23 @@
           'phase.idle': '空闲',
           'phase.redial_wait': '等待重拨',
           'phase.tearing': '拆除中',
+          'phase.up': '在线',
+          'phase.down': '已断开',
+          'phase.closed': '已断开',
+          'phase.disconnected': '已断开',
+          'phase.deactivated': '已停用',
+          'phase.peer_terminated': '已被运营商断开',
+          'phase.redialing': '正在重拨',
+          'phase.redial_retry': '重拨失败，稍后重试',
+          'phase.handoff_error': '接入失败',
+          'phase.timeout': '拨号超时',
+          'phase.keepalive_confirm_timeout': '链路检测无应答',
+          'phase.keepalive_confirm_error': '链路检测出错',
+          'phase.prepared': '已准备',
+          'phase.prepared_partial': '准备不完整',
+          'phase.delete_partial': '拆除不完整',
+          'phase.delete_failed': '拆除失败',
+          'phase.skipped': '已跳过',
           'plugin.wan': 'wan_core',
           'plugin.lan': 'lan_core',
           'plugin.egress': 'egress_nat',
@@ -450,6 +468,23 @@
           'phase.idle': 'Idle',
           'phase.redial_wait': 'Waiting to redial',
           'phase.tearing': 'Tearing down',
+          'phase.up': 'Online',
+          'phase.down': 'Disconnected',
+          'phase.closed': 'Disconnected',
+          'phase.disconnected': 'Disconnected',
+          'phase.deactivated': 'Disabled',
+          'phase.peer_terminated': 'Ended by the provider',
+          'phase.redialing': 'Redialing',
+          'phase.redial_retry': 'Redial failed, trying again',
+          'phase.handoff_error': 'Could not be connected',
+          'phase.timeout': 'Dial timed out',
+          'phase.keepalive_confirm_timeout': 'No answer to keepalives',
+          'phase.keepalive_confirm_error': 'Keepalive error',
+          'phase.prepared': 'Prepared',
+          'phase.prepared_partial': 'Partly prepared',
+          'phase.delete_partial': 'Teardown incomplete',
+          'phase.delete_failed': 'Teardown failed',
+          'phase.skipped': 'Skipped',
           'plugin.wan': 'wan_core',
           'plugin.lan': 'lan_core',
           'plugin.egress': 'egress_nat',
@@ -482,9 +517,10 @@
       }
       function textNode(tag, opts, key, params) { return bindText(F.h(tag, opts || {}), key, params); }
       function i18nButton(key, handler, secondary) { return bindText(F.button(T(key), handler, secondary), key); }
-      function setStatus(key) { statusKey = key; status.textContent = T(key); }
+      function setStatus(key) { statusKey = key; status.textContent = T(key); status.hidden = key === 'status.idle'; }
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const topologyBody = F.h('div', { className: 'veer-route router-topology' });
       const statusBody = F.h('div', { className: F.classes.stack });
       const stepsBody = F.h('div', { className: 'router-step-list' });
@@ -545,13 +581,18 @@
         const text = T(key);
         return text === key ? String(phase || '') : text;
       }
+      // Green is for what is known to be well: a state without a word here is grey.
+      const phaseTones = {
+        live: ['ok', 'applied', 'unchanged', 'refreshed', 'established', 'up', 'rolled_back'],
+        warn: ['pending', 'applying', 'partial', 'redial_wait', 'redial_retry', 'redialing', 'teardown_partial', 'delete_partial', 'rollback_partial', 'prepared_partial'],
+        error: ['error', 'failed', 'handoff_error', 'delete_failed', 'timeout', 'keepalive_confirm_timeout', 'keepalive_confirm_error']
+      };
+      function phaseTone(phase) {
+        return Object.keys(phaseTones).find(function (tone) { return phaseTones[tone].includes(phase); }) || 'off';
+      }
       // A status pill: translated word, tone by meaning.
       function phasePill(phase) {
-        const node = F.status(phaseText(phase).replace(/_/g, ' '));
-        if (phase === 'error' || phase === 'failed') node.dataset.tone = 'error';
-        else if (phase === 'not_configured' || phase === 'not_used' || phase === 'disabled' || phase === 'idle') node.dataset.tone = 'off';
-        else if (phase === 'pending' || phase === 'applying' || phase === 'partial' || phase === 'redial_wait') node.dataset.tone = 'warn';
-        return node;
+        return F.status(phaseText(phase), phaseTone(phase));
       }
       function input(value, placeholder, type) {
         return F.h('input', { className: F.classes.input, attrs: { type: type || 'text', value, placeholder } });
@@ -1195,7 +1236,7 @@
         const steps = [];
         status.push(F.h('div', { className: F.classes.grid }, [
           F.stat(T('stat.phase'), phaseText(lastStatus.running === 'teardown' ? 'tearing' : lastStatus.running ? 'applying' : lastStatus.phase) || '—'),
-          F.stat(T('stat.mode'), lastStatus.wan_mode || '—'),
+          F.stat(T('stat.mode'), lastStatus.wan_mode ? T({ existing: 'value.existing', pppoe: 'value.pppoe' }[lastStatus.wan_mode] || String(lastStatus.wan_mode)) : '—'),
           F.stat(T('stat.lan'), [lastStatus.lan_id, lastStatus.lan_bridge].filter(Boolean).join(' / ') || '—'),
           F.stat(T('stat.egress'), lastStatus.wan_egress_interface || '—'),
           timeStat(T('stat.updated'), lastStatus.updated_at)
@@ -1244,7 +1285,8 @@
           item.parent_interface ? 'parent=' + item.parent_interface : '',
           item.out_interface ? 'out=' + item.out_interface : '',
           item.source_ip ? 'src=' + item.source_ip : '',
-          failureText(item.last_error) || item.note || ''
+          // A note explains what does not work; one that does needs none.
+          failureText(item.last_error) || (phaseTone(phase) === 'live' ? '' : item.note) || ''
         ].filter(Boolean).join(' | ');
         return F.h('div', { className: 'router-plugin-row' }, [
           F.h('div', { className: 'router-plugin-main', text: label || '—' }),

@@ -46,7 +46,7 @@
   function label(text,help) { return h('span',{className:'vpn-label'},[node('span','',text),help?tip(help):null]); }
   function titleRow(tag,text,help,headClass) { return h('div',{className:'vpn-title-row'},[node(tag,headClass || 'vpn-section-title veer-section-title',text),help?tip(help):null]); }
   function field(label_,el,help,wide) { return h('label',{className:F.classes.field+(wide?' vpn-wide':'')},[label(label_,help),el]); }
-  function checkbox(label,checked) { const el=h('input',{attrs:{type:'checkbox'}});el.checked=!!checked;return bind(el,'aria-label',label); }
+  function checkbox(label,checked) { const el=h('input',{className:F.classes.input,attrs:{type:'checkbox'}});el.checked=!!checked;return bind(el,'aria-label',label); }
   function checkField(text,el,help) { return h('div',{className:F.classes.field+' vpn-check'},[h('div',{className:'vpn-check-line'},[h('label',{className:'vpn-check-row'},[el,node('span','',text)]),help?tip(help):null])]); }
   // A select whose options are rebuilt with the text of the current locale.
   function choice(label,options,value,change) {
@@ -79,7 +79,9 @@
   // One line for a toast: the explanation, what to do and the original text (shortened).
   function errorLine(info) {
     const detail=info.detail.length>300?info.detail.slice(0,300)+'…':info.detail;
-    return [info.title,info.hint,detail?T('err.detail',{text:detail}):''].filter(Boolean).join(' ');
+    // The titles are headings elsewhere and carry no full stop.
+    const parts=[info.title,info.hint,detail?T('err.detail',{text:detail}):''].filter(Boolean);
+    return parts.map((text,i)=>i===parts.length-1 || /[.!?\u2026\u3002\uff01\uff1f]$/.test(text)?text:T('err.sentence',{text})).join(I.locale()==='en-US'?' ':'');
   }
   function failed(error) { return notify(errorLine(errorInfo(F.errorText(error))),'error'); }
   const errorInfo=(text,code) => I.explain(text,code);
@@ -124,11 +126,12 @@
   const kpis=h('div',{className:F.classes.grid+' vpn-kpis'});
   function renderKpis() {
     const states=records.map(r=>(statuses[r.key] || {}).phase), ready=states.filter(p=>p==='applied' || p==='configured').length;
-    const attention=states.filter(p=>p==='error' || p==='failed').length;
+    // Whatever the list below shows in red: a failed start, an egress target that is down, a link that fails its check.
+    const attention=records.filter((r,i)=>['error','failed'].includes(states[i]) || (targetFor(r.key) || {}).status==='down' || (healthStates[r.key] || {}).state==='unhealthy').length;
     let sent=0, received=0, known=false;
     Object.values(runtime).forEach(view=>{if(view && view.traffic){known=true;sent+=Number(view.traffic.tx_bytes) || 0;received+=Number(view.traffic.rx_bytes) || 0;}});
     redraw(kpis,F.stat(T('kpi.outlets'),String(records.length)),F.stat(T('kpi.ready'),ready+' / '+records.length),
-      F.stat(T('kpi.attention'),String(attention)),F.stat(T('kpi.traffic'),known?T('kpi.trafficValue',{tx:bytes(sent),rx:bytes(received)}):'—'));
+      F.stat(T('kpi.attention'),String(attention)),F.stat(T('kpi.traffic'),known?T('kpi.trafficValue',{tx:bytes(sent).replace(' ','\u00a0'),rx:bytes(received).replace(' ','\u00a0')}):'—'));
     kpis.hidden=!records.length;
   }
   // The banner: the host's quiet notice look and a close button (which drops the open
@@ -504,7 +507,7 @@
         },true)])]));
     }
     if (kinds.udp.includes(v.type)) {
-      const udp=h('input',{attrs:{type:'checkbox','aria-label':T('inbound.udp')}});udp.checked=v.udp!==false;
+      const udp=h('input',{className:F.classes.input,attrs:{type:'checkbox','aria-label':T('inbound.udp')}});udp.checked=v.udp!==false;
       udp.addEventListener('change',()=>{v.udp=udp.checked;});
       fields.push(checkField(T('inbound.udp'),udp));
     }
@@ -871,7 +874,9 @@
         }
         else {storedMode='links';if(imported){nodeOptions(S.metadata(imported).nodes,imported.selected,imported.via);storedNodes=nodeNames.length;}}
       } else if(managed && text) {await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),...(yaml?{driver:currentDriver}:{}),value:text});storedMode='native';}
-    } finally {privateKey.value='';peers.forEach(p=>{p.psk.value='';});coreConfig.value='';shareLinks.value='';overlayInput.value='';}
+      // Refused, what was pasted stays to be corrected; closing the editor clears it.
+      coreConfig.value='';shareLinks.value='';overlayInput.value='';
+    } finally {privateKey.value='';peers.forEach(p=>{p.psk.value='';});}
     await F.data.upsert('profiles',key,profile,{enabled:true});
     original=M.copy(profile);editing=true;savedDriver=currentDriver;keyInput.readOnly=true;dirty=false;
     if (apply) {
@@ -921,7 +926,7 @@
     clearTimeout(healthPoll);
     const response=await F.action('health_status',{});
     healthStates={};((response.result || {}).items || []).forEach(value=>{healthStates[value.key]=value;});
-    records.forEach(r=>fillState(r.key));
+    records.forEach(r=>fillState(r.key));renderKpis();
     const values=Object.values(healthStates), checking=values.some(v=>v.state==='checking');
     if(checking || values.some(v=>v.settings.enabled))healthPoll=later(pollHealth,checking?1000:5000);
     F.requestResize();
@@ -956,6 +961,8 @@
   }
   function mono(text) { return h('span',{className:F.classes.mono,text:text == null || text === '' ? '—' : String(text)}); }
   // F.table turns every cell into text; mark address-like columns after the fact.
+  // A column of free text (remarks, node names) wraps instead of pushing the figures out of view.
+  function wrapFirst(table,more) { table.querySelectorAll('tbody tr').forEach(row=>[0,...(more || [])].forEach(c=>row.cells[c] && row.cells[c].classList.add(F.classes.cellWrap || 'veer-cell-wrap')));return h('div',{},[table]); }
   function monoColumns(table,columns) { table.querySelectorAll('tbody tr').forEach(row=>columns.forEach(c=>row.cells[c] && row.cells[c].classList.add(F.classes.mono))); return table; }
   // An upstream that is another applied exit's WAN boundary also names that exit.
   function upstreamCell(name) {
@@ -1002,7 +1009,7 @@
       const tcp=t.status==='running' && t.tcp_listener, parts=[t.active_flows!=null?T('target.flows',{count:t.active_flows}):''];
       if (tcp && tcp.status==='running') parts.push(T('target.kernelTCP',{count:tcp.active_connections || 0}));
       show(slot.target,targetPhases[t.status] || ['target.unknown','off'],parts.filter(Boolean).join(' · '),
-        t.error || (tcp && tcp.status==='down'?T('target.kernelTCP.down',{error:tcp.error || ''}):''));
+        (t.error?T('err.detail',{text:t.error}):'') || (tcp && tcp.status==='down'?T('target.kernelTCP.down',{error:tcp.error || ''}):''));
     }
     else show(slot.target);
     if (!health) {show(slot.health);return;}
@@ -1026,7 +1033,7 @@
     const exit=((steering || {}).exits || []).find(e=>e.key===key);
     return targets.find(t=>t.record_key===key || (exit && t.egress_id===exit.egress_id && !t.record_key));
   }
-  function fillTargets() { slots.forEach((slot,key)=>fillState(key)); }
+  function fillTargets() { slots.forEach((slot,key)=>fillState(key));renderKpis(); }
   // Egress targets of the applied exits; a page without the steering actions shows none.
   async function refreshTargets() {
     const live=records.some(r=>M.role(r.data)==='exit' && statuses[r.key] && ['applied','configured'].includes(statuses[r.key].phase));
@@ -1758,6 +1765,22 @@
   bypassInput.classList.add('vpn-rule-input');bypassInput.placeholder='192.168.0.0/16\n10.0.0.0/8';
   const steerIfaces=h('datalist',{attrs:{id:'vpn-steer-ifaces'}});
   steerPanel.append(steerBody,statsBody);
+  // The draft as text, and as it was when the stored plan was last drawn (null: not yet).
+  let steerStored=null;
+  // The plan as it is sent. What does not change it, such as the order of the interfaces, makes no draft.
+  function steerOut() {
+    const text=value => String(value == null?'':value).trim();
+    const plan={interfaces:steerInterfaces,bypass:M.list(bypassInput.value),rules:steerRules.map(r=>{
+      const out={match:r.match || 'mac',value:text(r.value),action:r.action || 'exit',enabled:r.enabled!==false};
+      if (r.id) out.id=r.id;
+      if (out.action==='exit') {out.exit=r.exit || '';out.ipv6=r.ipv6 || 'block';}
+      if (text(r.remark)) out.remark=text(r.remark);
+      return out;
+    })};
+    if (steerSets.length) plan.bypass_sets=steerSets.map(s=>needsCountry(s.file)?{file:s.file,value:text(s.value)}:{file:s.file});
+    return plan;
+  }
+  const steerDraft=()=>{const plan=steerOut();return JSON.stringify({...plan,interfaces:[...plan.interfaces].sort()});};
   function steerPlan(plan) {
     plan=plan || {};
     steerInterfaces=[...(plan.interfaces || [])];bypassInput.value=(plan.bypass || []).join('\n');steerRules=(plan.rules || []).map(r=>({...r}));
@@ -1766,13 +1789,15 @@
   async function loadSteering() {
     const [view,area]=await Promise.all([F.action('steering_get',{}),fileArea('rulesets')?F.files.list('rulesets'):null]);
     const r=view.result || {};if(area)ruleArea=area;
-    steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
-    renderSteering();fillTargets();
+    // Another tab was open: a plan that was not applied yet is still the draft.
+    const edited=steerStored!==null && steerDraft()!==steerStored;
+    steering=r;targets=Array.isArray(r.targets)?r.targets:targets;if(!edited)steerPlan(r.plan);
+    renderSteering();if(!edited)steerStored=steerDraft();fillTargets();
     await loadStats();settled('steering');
   }
   function steerRow(rule,index,exits,applied) {
     const placeholders={interface:'eth1',mac:'aa:bb:cc:dd:ee:ff',source:'192.168.1.10/32'}, exitRule=(rule.action || 'exit')==='exit';
-    const enabled=h('input',{attrs:{type:'checkbox','aria-label':T('steer.enabled',{index:index+1})}});enabled.checked=rule.enabled!==false;
+    const enabled=h('input',{className:F.classes.input,attrs:{type:'checkbox','aria-label':T('steer.enabled',{index:index+1})}});enabled.checked=rule.enabled!==false;
     enabled.addEventListener('change',()=>{rule.enabled=enabled.checked;});
     const match=choice(T('steer.match'),[['interface',T('steer.match.interface')],['mac',T('steer.match.mac')],['source',T('steer.match.source')]],rule.match || 'mac',v=>{rule.match=v;renderSteering();});
     const value=input(T('steer.value'),rule.value || '');value.classList.add(F.classes.mono);value.placeholder=placeholders[rule.match || 'mac'];
@@ -1824,7 +1849,7 @@
     steerInterfaces.forEach(n=>{if(!names.has(n))names.set(n,{name:n,missing:true});});
     steerIfaces.replaceChildren(...[...names.values()].filter(i=>!i.missing).map(i=>h('option',{attrs:{value:i.name}})));
     const ifaces=h('div',{className:'vpn-steer-ifaces'},[...names.values()].map(i=>{
-      const box=h('input',{attrs:{type:'checkbox','aria-label':i.name}});box.checked=steerInterfaces.includes(i.name);
+      const box=h('input',{className:F.classes.input,attrs:{type:'checkbox','aria-label':i.name}});box.checked=steerInterfaces.includes(i.name);
       box.addEventListener('change',()=>{steerInterfaces=box.checked?[...steerInterfaces,i.name]:steerInterfaces.filter(n=>n!==i.name);});
       return h('label',{className:'vpn-check-row vpn-steer-iface'},[box,mono(i.name),node('span','vpn-caption',i.missing?T('steer.missing'):[i.kind,T(i.up?'field.upstream.up':'field.upstream.down')].filter(Boolean).join(' · '))]);
     }));
@@ -1849,20 +1874,11 @@
     F.requestResize();
   }
   async function applySteering() {
-    const text=value => String(value == null?'':value).trim();
-    const plan={interfaces:steerInterfaces,bypass:M.list(bypassInput.value),rules:steerRules.map(r=>{
-      const out={match:r.match || 'mac',value:text(r.value),action:r.action || 'exit',enabled:r.enabled!==false};
-      if (r.id) out.id=r.id;
-      if (out.action==='exit') {out.exit=r.exit || '';out.ipv6=r.ipv6 || 'block';}
-      if (text(r.remark)) out.remark=text(r.remark);
-      return out;
-    })};
-    if (steerSets.length) plan.bypass_sets=steerSets.map(s=>needsCountry(s.file)?{file:s.file,value:text(s.value)}:{file:s.file});
     // The host returns no result for an apply action: read the view back.
-    await F.action('steering_apply',{plan});
+    await F.action('steering_apply',{plan:steerOut()});
     const r=(await F.action('steering_get',{})).result || {};
     steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
-    renderSteering();fillTargets();say('steer.applied');
+    renderSteering();steerStored=steerDraft();fillTargets();say('steer.applied');
     await loadStats();
   }
   async function loadStats() {
@@ -1871,27 +1887,16 @@
     renderStats();fillTargets();
   }
   function renderStats() {
-    const s=steerStats || {}, counted=s.rules || [], rules=new Map((((steering || {}).plan || {}).rules || []).map(r=>[r.id,r]));
+    const s=steerStats || {};
     const own=targets.filter(t=>t.record_key && (!t.plugin_id || t.plugin_id==='vpn_core'));
     const parts=[h('div',{className:'vpn-heading'},[node('h2','',T('steer.stats')),button(T('steer.refreshStats'),loadStats,true)])];
-    if (counted.length) {
-      parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
-      parts.push(F.table([T('steer.rule'),T('steer.exit'),T('steer.sent'),T('steer.received')],counted.map(c=>{
-        const r=rules.get(c.id) || {};
-        return [[r.remark,r.value || c.id].filter(Boolean).join(' · '),r.action==='direct'?T('steer.action.direct'):r.exit || '—',
-          bytes(c.forward_bytes)+' · '+T('steer.packets',{count:c.forward_packets}),bytes(c.reply_bytes)+' · '+T('steer.packets',{count:c.reply_packets})];
-      })));
-    } else if (s.flow_cache==='new_flows') {
-      parts.push(titleRow('h3',T('steer.byRule'),T('steer.newFlowsNote')),node('p','vpn-subtle',T('steer.noStats')));
-    } else {
-      parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byRule')));
-      parts.push(node('p','vpn-subtle',T('steer.noStats')));
-    }
-    parts.push(node('h3','vpn-section-title veer-section-title',T('steer.byExit')));
-    if (own.length) parts.push(F.table([T('steer.exit'),T('target.label'),T('steer.sent'),T('steer.received'),T('steer.flows')],own.map(t=>[
+    // The host counts per exit only with its traffic counters on: without them busy exits have zeros.
+    const figures=own.some(t=>Number(t.bytes_in)>0 || Number(t.bytes_out)>0), figure=v=>figures?bytes(v):'—';
+    parts.push(titleRow('h3',T('steer.byExit'),own.length && !figures?T('steer.exitUncounted'):''));
+    if (own.length) parts.push(wrapFirst(F.table([T('steer.exit'),T('target.label'),T('steer.sent'),T('steer.received'),T('steer.flows')],own.map(t=>[
       t.record_key,
-      T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+t.error:'')+(t.ipv6 && t.ipv6.mode && t.ipv6.mode!=='off'?' · IPv6 '+t.ipv6.mode+':'+(t.ipv6.status || 'pending'):''),
-      bytes(t.bytes_out),bytes(t.bytes_in),t.active_flows==null?'—':String(t.active_flows)])));
+      T((targetPhases[t.status] || ['target.unknown'])[0])+(t.error?' · '+T('err.detail',{text:t.error}):'')+(t.ipv6 && t.ipv6.mode && t.ipv6.mode!=='off'?' · IPv6 '+t.ipv6.mode+':'+(t.ipv6.status || 'pending'):''),
+      figure(t.bytes_in),figure(t.bytes_out),t.active_flows==null?'—':String(t.active_flows)])),[1]));
     else parts.push(node('p','vpn-subtle',T('steer.noTargets')));
     if (s.at) parts.push(node('p','vpn-field-help',T('steer.at',{time:new Date(s.at).toLocaleTimeString(I.locale())})));
     redraw(statsBody,...parts);F.requestResize();
@@ -2130,21 +2135,21 @@
     );
     subEditorBox.hidden=false;F.requestResize();
   }
+  function driverName(id) { return (M.drivers[id] || {}).name || String(id || ''); }
   function openSubApply(item) {
     subApplying=item;subEditorBox.hidden=true;
     const proxyProfiles=records.filter(r=>M.cores.includes(r.data && r.data.driver));
     if (!proxyProfiles.length) { say('sub.noProfile',null,'error'); return; }
-    const targetSel=h('select',{className:F.classes.input},proxyProfiles.map(r=>h('option',{attrs:{value:r.key},text:r.key+' ('+(r.data.driver || '')+')'})));
+    const targetSel=h('select',{className:F.classes.input},proxyProfiles.map(r=>h('option',{attrs:{value:r.key},text:r.key+' ('+driverName(r.data.driver)+')'})));
     const presetSel=h('select',{className:F.classes.input},['select_auto','select_fallback','select_balance','select','none'].map(p=>h('option',{attrs:{value:p},text:T('sub.preset.'+p)})));
     refill(subApplyBox,
       node('h3','vpn-section-title veer-section-title',T('sub.applyTitle',{name:item.name || item.key})),
       h('div',{className:'vpn-fields'},[field(T('sub.targetProfile'),targetSel),field(T('sub.groupPreset'),presetSel)]),
       actions([
         writeButton(T('sub.applyAction'),async()=>{
-          const res=await F.action('sub_apply_to_profile',{subscription:item.key,profile:targetSel.value,group_preset:presetSel.value});
-          const count=(res && res.result && res.result.node_count) || item.node_count || 0;
+          await F.action('sub_apply_to_profile',{subscription:item.key,profile:targetSel.value,group_preset:presetSel.value});
           subApplyBox.hidden=true;subApplying=null;
-          say('sub.applied',{profile:targetSel.value,count});
+          say('sub.applied',{profile:targetSel.value});
         }),
         button(T('action.cancel'),async()=>{subApplyBox.hidden=true;subApplying=null;},true)
       ])
@@ -2181,16 +2186,16 @@
       if (item.userinfo && item.userinfo.total>0) {
         const used=(item.userinfo.upload || 0)+(item.userinfo.download || 0);
         const pct=Math.min(100,Math.round(used*100/item.userinfo.total));
-        const exp=item.userinfo.expire?new Date(item.userinfo.expire*1000).toLocaleDateString():'—';
+        const exp=item.userinfo.expire?new Date(item.userinfo.expire*1000).toLocaleDateString(I.locale()):'—';
         parts.push(node('p','vpn-caption',T('sub.userinfo',{used:bytes(used),total:bytes(item.userinfo.total),expire:exp})));
         parts.push(h('div',{className:'vpn-sub-bar'},[h('span',{attrs:{style:'width:'+pct+'%'}})]));
       }
-      if (item.last_sync && item.last_sync.at) parts.push(node('p','vpn-caption',T('sub.lastSync',{time:new Date(item.last_sync.at).toLocaleString(),result:T(...subSyncMessage(item.last_sync))})));
+      if (item.last_sync && item.last_sync.at) parts.push(node('p','vpn-caption',T('sub.lastSync',{time:new Date(item.last_sync.at).toLocaleString(I.locale()),result:T(...subSyncMessage(item.last_sync))})));
       if (item.last_error) parts.push(errorView(errorInfo(item.last_error)));
       if (subPreviewKey===item.key && Array.isArray(item.nodes) && item.nodes.length) {
-        parts.push(monoColumns(F.table([T('sub.col.name'),T('sub.col.protocol'),T('sub.col.endpoint'),T('sub.col.drivers')],item.nodes.slice(0,50).map(n=>[
-          n.name || '',n.protocol || '',(n.server || '')+':'+(n.port || ''),(n.compatible_drivers || []).join(', ')
-        ])),[2]));
+        parts.push(wrapFirst(monoColumns(F.table([T('sub.col.name'),T('sub.col.protocol'),T('sub.col.endpoint'),T('sub.col.drivers')],item.nodes.slice(0,50).map(n=>[
+          n.name || '',n.protocol || '',(n.server || '')+':'+(n.port || ''),(n.compatible_drivers || []).map(driverName).join(', ')
+        ])),[2]),[2]));
         if ((item.node_count || 0)>item.nodes.length) parts.push(node('p','vpn-caption',T('sub.nodesFirst',{shown:item.nodes.length,total:item.node_count})));
       }
       const card=h('div',{className:'vpn-sub-card'},parts);

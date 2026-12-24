@@ -1039,13 +1039,17 @@ fn compact_record(record: &Value) -> Value {
     }
     let mut data = js::or(g(record, "data"), &json!({})).clone();
     strip_passwords_recursive(&mut data);
-    let phase = first_text(&[g(&data, "phase"), g(&data, "state")]);
+    let mut phase = first_text(&[g(&data, "phase"), g(&data, "state")]);
+    if phase.is_empty() {
+        // A plan has no phase: it is in force or switched off.
+        phase = if js::is_false(g(&data, "enabled")) { "disabled" } else { "applied" }.to_string();
+    }
     let plan_out = g(g(&data, "egress_nat_plan"), "out_interface");
     json!({
         "available": !js::is_false(g(&data, "available")),
         "configured": phase != "not_configured" && phase != "not_used" && phase != "unavailable",
         "enabled": !js::is_false(g(record, "enabled")),
-        "phase": if phase.is_empty() { "available".to_string() } else { phase.clone() },
+        "phase": phase,
         "interface": first_text(&[g(&data, "interface"), g(&data, "local_interface"), g(&data, "wan_interface"), g(&data, "bridge"), g(&data, "out_interface")]),
         "parent_interface": first_text(&[g(&data, "veer_parent_interface"), g(&data, "egress_nat_parent_interface"), g(&data, "parent_interface")]),
         "out_interface": first_text(&[g(&data, "out_interface"), plan_out]),

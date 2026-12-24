@@ -27,7 +27,6 @@
     .ddns-editor-head > :first-child { min-width: 0; }
     .ddns-editor h4 { margin: 0; overflow-wrap: anywhere; }
     .ddns-page .veer-table td.ddns-cell-wrap { min-width: 9em; white-space: normal; overflow-wrap: anywhere; }
-    .ddns-page .veer-table th.veer-cell-actions { text-align: right; }
     /* One long message does not squeeze the names and addresses of every row:
        a common domain fits a line, on a wide page half an IPv6 address too. */
     .ddns-page .veer-table td.ddns-cell-name { min-width: 11em; }
@@ -35,6 +34,7 @@
     .ddns-page .ddns-unread { margin-bottom: 12px; }
     .ddns-cell-wrap .veer-mono, .ddns-cell-wrap strong { overflow-wrap: anywhere; }
     .ddns-row-actions { min-width: 13em; }
+    @media (min-width: 1240px) { .ddns-row-actions { min-width: 18.5em; } }
     /* On a phone a cell is a grid row: a badge keeps its own width. */
     .ddns-page .veer-table td > .veer-status { justify-self: start; }
     .ddns-check label span { overflow-wrap: anywhere; }
@@ -67,7 +67,7 @@
           'status.saveFailed': '保存失败',
           'status.unread': '读不到任务状态：{{error}}',
           'desc': '动态域名：地址变化时把 IPv4 / IPv6 同步到 DNS 服务商或 Webhook。',
-          'kpi.total': '配置数',
+          'kpi.total': '任务数',
           'kpi.synced': '已同步',
           'kpi.waiting': '待配置 / 等待',
           'kpi.errors': '异常',
@@ -105,7 +105,7 @@
           'ipver.both': '双栈 IPv4 + IPv6',
           'profiles.title': 'DDNS 任务',
           'profiles.desc': '每个任务跟踪一个域名或 Webhook；地址变化后自动合并触发更新。',
-          'profiles.empty': '还没有 DDNS 任务。点击“添加任务”创建一个配置。',
+          'profiles.empty': '还没有 DDNS 任务。点击“添加任务”创建一个。',
           'profiles.new': '添加 DDNS 任务',
           'profiles.edit': '编辑任务：{{name}}',
           'creds.title': '配置加密凭据：{{name}}',
@@ -651,7 +651,7 @@
 
       function rowButton(labelKey, onClick, danger, writes) {
         const isWrite = writes !== false;
-        const btn = F.button(T(labelKey), onClick, !danger);
+        const btn = F.button(T(labelKey), onClick, true);
         F.setButtonState(btn, {
           disabled: (isWrite && readOnly()) || busy,
           title: (isWrite && readOnly()) ? T('hint.readOnly') : '',
@@ -684,7 +684,7 @@
         bindText(opt, 'provider.' + p);
         pProvider.appendChild(opt);
       });
-      const pEnabled = F.h('input', { attrs: { type: 'checkbox', checked: true } });
+      const pEnabled = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox', checked: true } });
       const pDomain = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'example.com' } });
       const pRecord = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'home' } });
       const pSource = F.h('select', { className: F.classes.input });
@@ -701,10 +701,10 @@
         bindText(opt, 'ipver.' + v);
         pIpVersion.appendChild(opt);
       });
-      const pAllowPrivate = F.h('input', { attrs: { type: 'checkbox' } });
+      const pAllowPrivate = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const pTtl = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 1, max: 86400 } });
       const pInterval = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 0, max: 86400 } });
-      const pProxied = F.h('input', { attrs: { type: 'checkbox' } });
+      const pProxied = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const pZoneId = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text' } });
       const pLine = F.h('input', { className: F.classes.input, attrs: { type: 'text', placeholder: '默认' } });
       const pDirty = F.h('span', { className: F.classes.status, attrs: { hidden: true, 'data-tone': 'warn' } });
@@ -723,6 +723,7 @@
       const pWebhookBody = F.h('textarea', { className: F.classes.input + ' veer-mono', attrs: { rows: 3 } });
 
       const fWanId = fieldBox('field.wanId', pWanId);
+      const fApiBase = fieldBox('field.apiBase', pApiBase, 'ddns-wide', 'help.apiBase');
       const fZoneId = fieldBox('field.zoneId', pZoneId, '', 'help.zoneId');
       const fLine = fieldBox('field.line', pLine, '', 'help.line');
       const fProxied = checkBox(pProxied, 'field.proxied');
@@ -749,6 +750,7 @@
         fProxied.hidden = prov !== 'cloudflare';
         fLine.hidden = prov !== 'dnspod';
         const isWh = prov === 'webhook';
+        fApiBase.hidden = isWh;
         fWebhookUrl.hidden = !isWh;
         fWebhookMethod.hidden = !isWh;
         fWebhookContentType.hidden = !isWh;
@@ -801,7 +803,7 @@
         fZoneId,
         fProxied,
         fLine,
-        fieldBox('field.apiBase', pApiBase, 'ddns-wide', 'help.apiBase'),
+        fApiBase,
         fIpCheckV4,
         fIpCheckV6,
         fWebhookUrl,
@@ -1229,7 +1231,7 @@
           const sourceCell = F.h('div', null, [
             F.h('span', { text: T('provider.' + (d.provider || 'cloudflare')) }),
             F.h('span', { className: 'ddns-sub', text: sourceLabel }),
-            F.h('span', { className: 'ddns-sub veer-mono', text: sourceSub + ' · ' + (d.ip_version || 'ipv4').toUpperCase() })
+            F.h('span', { className: 'ddns-sub veer-mono', text: sourceSub + ' · ' + familyText(d.ip_version || 'ipv4') })
           ]);
           const ipLines = [];
           const cur4 = st.current_ipv4 || st.last_ipv4 || '';
@@ -1300,7 +1302,7 @@
               rec.message || ''
             ];
           });
-          items.push(nodeTable([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows, [null, 'wrap', 'wrap', 'status', 'wrap']));
+          items.push(nodeTable([T('col.family'), T('col.ip'), 'DNS', T('col.result'), T('col.message')], rows, [null, 'name', 'name', 'status', 'wrap']));
         }
         const closeTest = F.button(T('action.close'), function () {
           lastTestResult = null;
@@ -1311,6 +1313,7 @@
         F.requestResize();
       }
 
+      function familyText(name) { return { ipv4: 'IPv4', ipv6: 'IPv6', both: 'IPv4 + IPv6' }[name] || String(name || '—').toUpperCase(); }
       function triggerText(name) { return messages['en-US']['trigger.' + name] ? T('trigger.' + name) : name || '—'; }
       function renderHistory() {
         const list = (statusData && statusData.history) || [];
@@ -1326,7 +1329,7 @@
               F.h('span', { className: 'ddns-sub veer-mono', text: item.fqdn || '' })
             ]),
             triggerText(item.trigger),
-            (item.family || '—').toUpperCase(),
+            familyText(item.family),
             F.h('span', { className: 'veer-mono', text: item.ip || '—' }),
             F.h('span', { className: F.classes.status, text: T('result.' + (item.result || 'error')), attrs: { 'data-tone': stateTone(item.result) } }),
             item.message || ''
@@ -1422,9 +1425,9 @@
         cardHead('history.title', 'history.desc'),
         historyBody
       ]);
-      document.body.appendChild(F.h('main', { className: F.classes.page + ' ddns-page' }, [F.stack([intro, kpiStrip, profilesCard, testResultWrap, historyCard])]));
+      document.body.appendChild(F.h('main', { className: F.classes.page + ' ddns-page' }, [F.stack([F.h('section', { className: 'veer-context' }, [F.h('div', { className: F.classes.toolbar }, [intro])]), kpiStrip, profilesCard, testResultWrap, historyCard])]));
       if (typeof F.headerActions === 'function') {
-        F.headerActions([addButton, refreshButton]);
+        F.headerActions([refreshButton, addButton]);
       }
 
       F.onReadOnlyChange(function () { syncButtons(); renderProfiles(); });

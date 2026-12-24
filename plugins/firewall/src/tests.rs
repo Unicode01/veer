@@ -204,6 +204,8 @@ fn warnings_name_drop_policies_that_lock_out_or_drop_replies() {
     let web = c::find_warnings(&[drop_policy("web", json!({"ports": ["8000-8100"]}))], &[], false);
     let message = &web[0].message;
     assert!(message.find("8006").is_some_and(|at| message[at..].contains("8080")), "{message}");
+    // The page says it in English from these.
+    assert_eq!(web[0].to_value()["params"], json!({"ports": [8006, 8080], "new_only": false}));
     assert!(ids(&[drop_policy("dns", json!({"protocol": "udp", "ports": ["22"]}))], &[]).is_empty());
     assert!(ids(&[drop_policy("open", json!({"ports": ["22"], "default_action": "allow"}))], &[]).is_empty());
     // Reply ports: any port in the NAT pool, ranges in the ephemeral ports.
@@ -213,6 +215,7 @@ fn warnings_name_drop_policies_that_lock_out_or_drop_replies() {
     assert!(ids(&[drop_policy("low", json!({"ports": ["1000-19999"]}))], &trusted).is_empty());
     let all = c::find_warnings(&[drop_policy("all", json!({"ports": ["1-65535"]}))], &[], false);
     assert_eq!(all.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["lockout:all", "reply_ports:all"]);
+    assert_eq!(all[1].params, json!({"nat": "20000-32767", "ephemeral": "32768-60999", "tracking": false}));
     let text = &all[1].message;
     let nat = text.find("20000-32767 在 Veer 出向 NAT").expect(text);
     assert!(text[nat..].contains("32768-60999 在宿主"), "{text}");

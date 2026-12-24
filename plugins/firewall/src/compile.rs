@@ -912,11 +912,13 @@ pub struct Warning {
     pub id: String,
     pub policy: Option<String>,
     pub message: String,
+    /// What the message says besides the policy, for a page in another language.
+    pub params: Value,
 }
 
 impl Warning {
     pub fn to_value(&self) -> Value {
-        json!({"id": self.id, "policy": self.policy, "message": self.message})
+        json!({"id": self.id, "policy": self.policy, "message": self.message, "params": self.params})
     }
 }
 
@@ -949,6 +951,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                     id: format!("lockout:{}", p.key),
                     policy: Some(p.key.clone()),
                     message: format!("{label} 默认丢弃 tcp {ports}，且没有信任来源：只有放行的来源还能连上。{new_only}"),
+                    params: json!({"ports": hit.iter().map(|(port, _)| *port).collect::<Vec<_>>(), "new_only": p.new_only}),
                 });
             }
         }
@@ -962,6 +965,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                 message: format!(
                     "{label} 是默认丢弃的全部流量策略，但没开连接跟踪：本机和经 Veer 出站的连接，回包都按来源判断，对端不在放行列表里时被丢弃。开启连接跟踪后回包自动放行。"
                 ),
+                params: json!({}),
             });
             continue;
         }
@@ -996,6 +1000,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                 id: format!("reply_ports:{}", p.key),
                 policy: Some(p.key.clone()),
                 message: format!("{label} 的端口 {}{tail}", parts.join("，")),
+                params: json!({"nat": nat.map(port_text), "ephemeral": ephemeral.map(port_text), "tracking": ct}),
             });
         }
     }

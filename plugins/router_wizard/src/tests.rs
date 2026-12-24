@@ -1518,6 +1518,14 @@ fn a_page_that_may_write_nothing_reads_the_status_as_it_is_now() {
     assert_eq!(status["downstream"]["lan_core"]["phase"], "disabled");
     assert_eq!(h.fake.data("status", CONFIG_KEY), stored);
 
+    // A plan has no phase of its own: it is in force or switched off.
+    for (enabled, phase) in [(true, "applied"), (false, "disabled")] {
+        d.lock().unwrap().put("lan_core", "egress_nat_plans", "default", json!({"parent_interface": "br-lan", "enabled": enabled, "note": "why"}));
+        let ctx = json!({"kind": "action", "action": {"id": "read_status"}, "payload": {}, "request": {"source": "api", "read_only": true}});
+        let Outcome::Value(status) = h.run(veer_plugin::MsgKind::Action, "onAction", ctx).unwrap() else { panic!("no answer") };
+        assert_eq!(status["downstream"]["egress_nat"]["phase"], phase);
+    }
+
     let manifest: Value = include_str!("../plugin.json").parse().unwrap();
     let action = manifest["control"]["register"]["actions"].as_array().unwrap().iter().find(|action| action["id"] == "read_status").expect("read_status is not declared");
     assert_eq!(action["runtime_update"], "runtime_query");

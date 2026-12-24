@@ -8,11 +8,11 @@
     /* QoS */
     .qos-line { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .qos-line-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
-    .qos-line-name { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .qos-line-name { display: flex; flex-direction: column; justify-content: center; gap: 4px; min-width: 0; min-height: 32px; }
     .qos-line-name strong { color: var(--veer-text); font-size: var(--veer-fs-md); overflow-wrap: anywhere; }
     .qos-advanced-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding-top: 8px; align-items: end; }
     .qos-line-actions { display: flex; justify-content: flex-end; }
-    .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
+    .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; align-items: end; }
     .qos-check { display: flex; align-items: center; min-height: 32px; }
     .qos-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     /* A title or label with its "?" help beside it. */
@@ -491,6 +491,7 @@
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
               if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              if (roles[index] === 'wrap') cell.className = F.classes.cellWrap || 'veer-cell-wrap';
               return cell;
             }));
           }))
@@ -505,8 +506,9 @@
       // ---- elements -----------------------------------------------------
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const kpiStrip = F.h('div', { className: F.classes.grid });
-      const warningsBody = F.h('div', { className: F.classes.stack });
+      const warningsBody = F.h('div', { className: F.classes.stack, attrs: { hidden: true } });
       const shapedBody = F.h('div', { className: F.classes.stack });
       const linesBody = F.h('div', { className: F.classes.stack });
       const sharesBody = F.h('div', { className: F.classes.stack });
@@ -590,6 +592,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       // ---- records ------------------------------------------------------
@@ -644,6 +647,8 @@
           if (!rows.some(function (row) { return row.wan === record.key; })) rows.push(newRow({ wan: record.key }));
         });
         renderLines();
+        // The stored shares, not what the fields held before.
+        shareInputs = {};
         renderShares();
       }
 
@@ -841,6 +846,7 @@
           if (names.length) notes.push(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
         });
         redraw(warningsBody, notes);
+        warningsBody.hidden = !notes.length;
       }
       // Who gets an equal part on an interface, from the options in force.
       function fairText(name) {
@@ -871,7 +877,7 @@
                 message ? F.h('span', { className: 'qos-message', text: message }) : '—'
               ];
             }),
-            [null, null, null, 'status', null]
+            [null, null, null, 'status', 'wrap']
           )
         ] : []);
       }
@@ -896,7 +902,7 @@
               entry.message ? F.h('span', { className: 'qos-message', text: String(entry.message) }) : '—'
             ];
           }),
-          [null, null, null, null, null, null, 'status', null]
+          [null, null, 'wrap', null, null, null, 'status', 'wrap']
         )]);
       }
       function renderLive() {

@@ -97,8 +97,8 @@
           'status.noAnswer': '没有收到结果',
           'status.disableFailed': '禁用失败',
           'title': 'LAN Core',
-          'desc': '管理 LAN 网桥、端口、出站 NAT 与 IPv6 前缀。',
-          'desc.more': '创建或管理 Linux bridge，记录托管 LAN 口，并将出站 NAT 与 WAN 下发的 IPv6 PD 接入核心运行时。',
+          'desc': '管理 LAN 网桥、端口、出向 NAT 与 IPv6 前缀。',
+          'desc.more': '创建或管理 Linux bridge，记录托管 LAN 口，并将出向 NAT 与 WAN 下发的 IPv6 PD 接入核心运行时。',
           'badge.netAdmin': 'net.admin',
           'badge.bridge': 'bridge',
           'stat.bridge': 'Bridge',
@@ -106,9 +106,9 @@
           'stat.ports': '端口',
           'stat.ports.value': '自动检测',
           'stat.ports.detail': '显示 Bridge 的全部实际成员；拆除时仍只移除本插件实际加入的端口。',
-          'stat.coreNat': '出站 NAT',
+          'stat.coreNat': '出向 NAT',
           'stat.coreNat.value': '核心接入',
-          'stat.coreNat.detail': '核心运行时消费生成的出站 NAT 配置，不改写已保存规则。',
+          'stat.coreNat.detail': '核心运行时消费生成的出向 NAT 配置，不改写已保存规则。',
           'profile.title': 'LAN 配置',
           'profile.new': '新建 LAN...',
           'profile.newPlaceholder': '输入新 LAN 名称',
@@ -154,7 +154,7 @@
           'field.ports': 'LAN 端口',
           'field.addresses': '网关 CIDR',
           'field.mtu': 'MTU',
-          'field.autoNat': '自动接入出站 NAT',
+          'field.autoNat': '自动接入出向 NAT',
           'field.autoIPv6PD': '自动下放 IPv6 PD',
           'field.dhcpv4': '启用 DHCPv4',
           'field.dnsMode': 'DNS 下发',
@@ -174,7 +174,7 @@
           'hint.bridge': 'Veer Core 可见的 Linux bridge，例如 br-lan。',
           'hint.ports': '需要由插件加入 Bridge 的接口，逗号分隔。状态区会另外显示 Bridge 的全部实际成员。',
           'hint.addresses': '逗号分隔的 bridge 地址。',
-          'hint.autoNat': '只在 WAN 出口可解析时启用生成的出站 NAT 配置。',
+          'hint.autoNat': '只在 WAN 出口可解析时启用生成的出向 NAT 配置。',
           'hint.autoIPv6PD': 'WAN Core 发布 PD 后，自动选择一个 /64 配置到 LAN，并启动路由与 RA。',
           'hint.dhcpv4': '在现有 LAN bridge 上提供 DHCPv4；网关取第一个 IPv4 网关 CIDR。',
           'hint.dnsMode': '自动继承 WAN Core DNS、手动指定，或下发本机地址由 DNS 插件应答；禁用仅停止下发 DNS，不会关闭 DHCP。',
@@ -182,10 +182,10 @@
           'hint.pool': '可选。留空时根据 LAN IPv4 网段自动选择地址池。',
           'hint.ipv6SubnetID': '从 WAN 下发前缀中选择第几个 /64；单 LAN 通常保持 0。',
           'hint.natType': 'symmetric 是默认路由器 NAT；full_cone 会允许外部复用已建立映射回连。',
-          'hint.protocol': '选择需要由出站 NAT 处理的四层协议。',
+          'hint.protocol': '选择需要由出向 NAT 处理的四层协议。',
           'hint.preserveBridge': '启用后拆除 LAN 时保留 Bridge；vmbr* 默认受保护。',
           'hint.wanRef': '选择 wan_core 已发布的有效会话；只有特殊场景才手动输入。',
-          'hint.egress': '可选覆盖。留空时按 WAN Ref 从 wan_core 状态解析。',
+          'hint.egress': '可选覆盖。留空时按 WAN 会话从 wan_core 状态解析。',
           'hint.sourceIP': '可选源 IP 覆盖。留空可继承 wan_core IPv4 metadata。',
           'hint.redirect': '留空使用普通 TC。prepared_l2 只用于已验证的宿主命名空间 veth handoff peer。',
           'action.load': '加载配置',
@@ -202,7 +202,7 @@
           'confirm.teardownTitle': '确认拆除 LAN 网络',
           'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置。如果这个面板是用这个 LAN 的地址打开的，之后就连不上了。是否继续？',
           'empty.status': '还没有已应用的 LAN 状态。',
-          'empty.plan': '还没有生成出站 NAT 配置。',
+          'empty.plan': '还没有生成出向 NAT 配置。',
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
           'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
           'error.keyRequired': '请输入新 LAN 名称。',
@@ -222,6 +222,14 @@
           'toast.disabledPartial': 'LAN 网络已禁用，但没有全部清理干净：见“最后状态”。',
           'toast.teardownNoAnswer': '没有收到应答：LAN 网络应该已经禁用，打开面板用的地址可能也一起移除了。',
           'stat.phase': '阶段',
+          'phase.applied': '已应用',
+          'phase.applying': '应用中',
+          'phase.partial': '部分应用',
+          'phase.deleted': '已拆除',
+          'phase.delete_partial': '拆除不完整',
+          'phase.disabled': '已停用',
+          'phase.skipped': '已跳过',
+          'phase.error': '失败',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': '实际成员',
           'stat.configuredPorts': '配置成员',
@@ -231,16 +239,15 @@
           'status.members': 'Bridge 成员',
           'status.addresses': '网关地址',
           'status.dns': '有效 DNS',
-          'stat.wanRef': 'WAN Ref',
+          'stat.wanRef': 'WAN 会话',
           'stat.statusMtu': 'MTU',
           'stat.updated': '更新时间',
-          'stat.enabled': '启用',
           'stat.parent': '父接口',
           'stat.out': '出口',
           'stat.source': '源 IP',
           'stat.protocol': '协议',
           'stat.natType': 'NAT 类型',
-          'stat.redirect': 'Redirect',
+          'stat.redirect': '重定向模式',
           'stat.pdParent': 'WAN PD',
           'stat.pdAssigned': 'LAN /64',
           'stat.pdGateway': 'LAN / RA 接口',
@@ -284,6 +291,15 @@
           'action.discard': '放弃修改',
           'action.keepEditing': '继续编辑',
           'note.missingPorts': '找不到这些端口：{{ports}}',
+          'note.plan.noAddress': '网桥没有 IPv4 地址，DHCPv4 没有启用。',
+          'note.plan.noDNS': 'WAN 还没有给出 DNS 服务器。',
+          'note.plan.wanDown': 'WAN 还没有连通，出向 NAT 等它连通后启用。',
+          'note.plan.noWAN': '还没有 WAN 出口接口，出向 NAT 没有启用。',
+          'note.plan.noPrefix': 'WAN 还没有拿到 IPv6 前缀。',
+          'note.plan.noSubnet': '委派到的前缀里分不出所选的 /64 子网。',
+          'note.wan.noStatus': 'WAN 状态记录不存在或已停用。',
+          'note.wan.disabled': 'WAN 已准备好，但它的状态是停用。',
+          'note.wan.noService': 'WAN 插件没有提供状态。',
           'ph.sourceIP': '可选，如 203.0.113.7',
           'ph.redirect': '留空 = 普通 TC'
         },
@@ -302,8 +318,8 @@
           'status.noAnswer': 'No result arrived',
           'status.disableFailed': 'Disable failed',
           'title': 'LAN Core',
-          'desc': 'LAN bridge, ports, outbound NAT and IPv6 prefixes.',
-          'desc.more': 'Creates or manages a Linux bridge, tracks LAN ports, and connects outbound NAT plus WAN delegated IPv6 prefixes to the core runtime.',
+          'desc': 'LAN bridge, ports, egress NAT and IPv6 prefixes.',
+          'desc.more': 'Creates or manages a Linux bridge, tracks LAN ports, and connects egress NAT plus WAN delegated IPv6 prefixes to the core runtime.',
           'badge.netAdmin': 'net.admin',
           'badge.bridge': 'bridge',
           'stat.bridge': 'Bridge',
@@ -311,9 +327,9 @@
           'stat.ports': 'Ports',
           'stat.ports.value': 'detected',
           'stat.ports.detail': 'Shows every actual bridge member; teardown still detaches only ports attached by this plugin.',
-          'stat.coreNat': 'Outbound NAT',
+          'stat.coreNat': 'Egress NAT',
           'stat.coreNat.value': 'core handoff',
-          'stat.coreNat.detail': 'Core consumes the generated outbound NAT config at runtime without mutating saved rules.',
+          'stat.coreNat.detail': 'Core consumes the generated egress NAT config at runtime without mutating saved rules.',
           'profile.title': 'LAN Profile',
           'profile.new': 'New LAN...',
           'profile.newPlaceholder': 'Enter a new LAN name',
@@ -359,7 +375,7 @@
           'field.ports': 'LAN Ports',
           'field.addresses': 'Gateway CIDRs',
           'field.mtu': 'MTU',
-          'field.autoNat': 'Auto Outbound NAT',
+          'field.autoNat': 'Auto Egress NAT',
           'field.autoIPv6PD': 'Auto IPv6 PD',
           'field.dhcpv4': 'Enable DHCPv4',
           'field.dnsMode': 'DNS Distribution',
@@ -379,7 +395,7 @@
           'hint.bridge': 'Linux bridge visible to Veer Core, e.g. br-lan.',
           'hint.ports': 'Comma-separated interfaces that this plugin should attach. Runtime status separately shows every actual bridge member.',
           'hint.addresses': 'Comma-separated bridge addresses.',
-          'hint.autoNat': 'Enable generated outbound NAT only when WAN egress is known.',
+          'hint.autoNat': 'Enable generated egress NAT only when WAN egress is known.',
           'hint.autoIPv6PD': 'When WAN Core publishes a delegated prefix, select a /64 for this LAN and enable routing plus RA.',
           'hint.dhcpv4': 'Serve DHCPv4 on the existing LAN bridge. The first IPv4 gateway CIDR supplies the server address.',
           'hint.dnsMode': 'Inherit WAN Core DNS automatically, specify it manually, hand out this router answered by the DNS plugin, or stop distributing DNS while keeping DHCP enabled.',
@@ -387,10 +403,10 @@
           'hint.pool': 'Optional. Leave blank to derive a pool from the LAN IPv4 subnet.',
           'hint.ipv6SubnetID': 'Select the /64 index inside the WAN delegated prefix. Keep 0 for a single LAN.',
           'hint.natType': 'symmetric is the default router NAT; full_cone allows external peers to reuse an established mapping.',
-          'hint.protocol': 'Select the L4 protocols handled by outbound NAT.',
+          'hint.protocol': 'Select the L4 protocols handled by egress NAT.',
           'hint.preserveBridge': 'Keep the bridge when tearing down this LAN. vmbr* bridges are protected by default.',
           'hint.wanRef': 'Select a session published by wan_core. Enter a key manually only for special cases.',
-          'hint.egress': 'Optional override. Leave blank to resolve from wan_core status by WAN Ref.',
+          'hint.egress': 'Optional override. Leave blank to resolve from wan_core status by WAN session.',
           'hint.sourceIP': 'Optional source IP override. Blank can inherit wan_core IPv4 metadata.',
           'hint.redirect': 'Leave blank for normal TC. Use prepared_l2 only for verified veth handoff peers in the host namespace.',
           'action.load': 'Load Profile',
@@ -407,7 +423,7 @@
           'confirm.teardownTitle': 'Teardown LAN network?',
           'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration. If you opened this panel on an address of this LAN, it is out of reach afterwards.',
           'empty.status': 'No applied LAN status yet.',
-          'empty.plan': 'No generated outbound NAT config yet.',
+          'empty.plan': 'No generated egress NAT config yet.',
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
           'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
           'error.keyRequired': 'Enter a new LAN name.',
@@ -427,6 +443,14 @@
           'toast.disabledPartial': 'LAN network disabled, but not everything could be removed: see Last Status.',
           'toast.teardownNoAnswer': 'No answer arrived: the LAN network has probably been disabled, perhaps along with the address this panel was open on.',
           'stat.phase': 'Phase',
+          'phase.applied': 'Applied',
+          'phase.applying': 'Applying',
+          'phase.partial': 'Partly applied',
+          'phase.deleted': 'Torn down',
+          'phase.delete_partial': 'Teardown incomplete',
+          'phase.disabled': 'Disabled',
+          'phase.skipped': 'Skipped',
+          'phase.error': 'Failed',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': 'Actual Members',
           'stat.configuredPorts': 'Configured Members',
@@ -436,16 +460,15 @@
           'status.members': 'Bridge Members',
           'status.addresses': 'Gateway Addresses',
           'status.dns': 'Effective DNS',
-          'stat.wanRef': 'WAN Ref',
+          'stat.wanRef': 'WAN Session',
           'stat.statusMtu': 'MTU',
           'stat.updated': 'Updated',
-          'stat.enabled': 'Enabled',
           'stat.parent': 'Parent',
           'stat.out': 'Out',
           'stat.source': 'Source IP',
           'stat.protocol': 'Protocols',
           'stat.natType': 'NAT Type',
-          'stat.redirect': 'Redirect',
+          'stat.redirect': 'Redirect Mode',
           'stat.pdParent': 'WAN PD',
           'stat.pdAssigned': 'LAN /64',
           'stat.pdGateway': 'LAN / RA Interface',
@@ -489,6 +512,15 @@
           'action.discard': 'Discard',
           'action.keepEditing': 'Keep Editing',
           'note.missingPorts': 'Ports not found: {{ports}}',
+          'note.plan.noAddress': 'The bridge has no IPv4 address, so DHCPv4 is off.',
+          'note.plan.noDNS': 'The WAN has not given any DNS servers yet.',
+          'note.plan.wanDown': 'The WAN is not up yet. Egress NAT starts with it.',
+          'note.plan.noWAN': 'There is no WAN interface yet, so Egress NAT is off.',
+          'note.plan.noPrefix': 'The WAN has no delegated IPv6 prefix yet.',
+          'note.plan.noSubnet': 'The delegated prefix has no room for the chosen /64.',
+          'note.wan.noStatus': 'The WAN status record is missing or disabled.',
+          'note.wan.disabled': 'The WAN is prepared, but its status is disabled.',
+          'note.wan.noService': 'The WAN plugin does not give its status.',
           'ph.sourceIP': 'Optional, e.g. 203.0.113.7',
           'ph.redirect': 'Empty = plain TC'
         }
@@ -571,6 +603,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       function refreshI18n() {
@@ -592,6 +625,7 @@
       }
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const stateBody = F.h('div', { className: F.classes.stack });
       const planBody = F.h('div', { className: F.classes.stack });
       const trafficBody = F.h('div', { className: F.classes.stack });
@@ -671,6 +705,41 @@
         const className = 'lan-runtime-note' + (extraClass ? ' ' + extraClass : '');
         if (F.notice) return F.notice(text, { tone: 'warn', className });
         return F.h('p', { className, text });
+      }
+      // What a plan says about itself. Why it does nothing, or what it lacks, is worth a
+      // line; that it does its work, or is switched off, the figures above say already.
+      // The plugin puts the WAN's own error after its sentence: that part is shown as it is,
+      // unless it is one of the plugin's own sentences too.
+      const wanNotes = {
+        'WAN status record is unavailable or disabled': 'note.wan.noStatus',
+        'WAN handoff is prepared but the WAN status is disabled': 'note.wan.disabled',
+        'WAN adapter service does not expose status': 'note.wan.noService',
+        'WAN status does not publish an egress interface': ''
+      };
+      const planNotes = [
+        [/^(?:Serve DHCPv4 on|Route and advertise the selected|DHCPv4 is disabled for|Automatic IPv6 PD assignment is disabled|disabled(?: because| by|$))/, ''],
+        [/^Apply generated outbound NAT to core: .*?=WAN egress\.(?: ([^]+))?$/, ''],
+        [/^DHCPv4 requires an IPv4 gateway CIDR/, 'note.plan.noAddress'],
+        [/^WAN Core has not published usable DNS/, 'note.plan.noDNS'],
+        [/^WAN handoff exists but is not available; .*? active status\.(?: ([^]+))?$/, 'note.plan.wanDown'],
+        [/^WAN egress interface is not set yet; .*? publishes one\.(?: ([^]+))?$/, 'note.plan.noWAN'],
+        [/^WAN Core has not published both an egress interface and delegated IPv6 prefix yet\.(?: ([^]+))?$/, 'note.plan.noPrefix']
+      ];
+      function appendPlanNote(box, data) {
+        const text = String(data.note || '');
+        if (data.last_error) {
+          box.appendChild(runtimeNote((/^Delegated prefix cannot provide/.test(text) ? T('note.plan.noSubnet') + ' ' : '') + data.last_error));
+          return;
+        }
+        let words = text;
+        for (const item of planNotes) {
+          const found = item[0].exec(text);
+          if (!found) continue;
+          const own = wanNotes[found[1]];
+          words = [item[1] && T(item[1]), own === undefined ? found[1] : own && T(own)].filter(Boolean).join(' ');
+          break;
+        }
+        if (words) box.appendChild(F.h('p', { className: F.classes.description, text: words }));
       }
       function input(value, placeholder, type) {
         return F.h('input', {
@@ -1263,6 +1332,13 @@
         else parent.replaceChildren.apply(parent, nodes);
       }
 
+      // The plugin's word for a phase, or its code when the page has no word for it.
+      function phaseText(phase) {
+        const key = 'phase.' + phase;
+        const text = T(key);
+        return !phase ? '—' : text === key ? String(phase) : text;
+      }
+
       function renderStatus() {
         redrawWith(stateBody, function (box) {
           syncOverviewBridge();
@@ -1278,7 +1354,7 @@
           const configuredPorts = Array.isArray(data.configured_ports) ? data.configured_ports : (Array.isArray(data.ports) ? data.ports : []);
           const memberGRO = data.member_gro || null;
           box.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.phase'), data.phase || '—'),
+            F.stat(T('stat.phase'), phaseText(data.phase)),
             F.stat(T('stat.statusBridge'), data.bridge || '—'),
             F.stat(T('stat.statusPorts'), bridgeMembers.length),
             F.stat(T('stat.configuredPorts'), configuredPorts.length),
@@ -1489,24 +1565,22 @@
               F.stat(T('stat.dnsServers'), dns),
               F.stat(T('stat.pool'), pool)
             ]));
-            if (data.note || data.last_error) {
-              box.appendChild(runtimeNote(data.last_error || data.note));
-            }
+            appendPlanNote(box, data);
           }
           if (lastPlanData) {
             const data = lastPlanData;
             box.appendChild(F.h('div', { className: F.classes.grid }, [
-              F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no')),
+              F.stat(T('stat.coreNat'), data.enabled ? T('value.yes') : T('value.no')),
               F.stat(T('stat.parent'), data.parent_interface || '—'),
               F.stat(T('stat.out'), data.out_interface || '—'),
               F.stat(T('stat.source'), data.out_source_ip || '—'),
               F.stat(T('stat.protocol'), data.protocol || '—'),
-              F.stat(T('stat.natType'), data.nat_type || '—'),
+              F.stat(T('stat.natType'), data.nat_type ? T({ symmetric: 'value.symmetric', full_cone: 'value.fullCone' }[data.nat_type] || String(data.nat_type)) : '—'),
               F.stat(T('stat.redirect'), data.redirect_mode || '—')
             ]));
-            if (data.note || data.last_error) {
-              box.appendChild(runtimeNote(data.last_error || data.note));
-            }
+            // Switched off by the user, it waits for nothing.
+            const profile = recordData('profiles', data.lan_id);
+            if (!profile || profile.auto_egress_nat !== false) appendPlanNote(box, data);
           }
           if (lastIPv6PlanData) {
             const data = lastIPv6PlanData;
@@ -1514,11 +1588,9 @@
               F.stat(T('stat.pdParent'), data.parent_prefix || '—'),
               F.stat(T('stat.pdAssigned'), data.assigned_prefix || '—'),
               F.stat(T('stat.pdGateway'), data.target_interface || '—'),
-              F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no'))
+              F.stat('IPv6 PD', data.enabled ? T('value.yes') : T('value.no'))
             ]));
-            if (data.note || data.last_error) {
-              box.appendChild(runtimeNote(data.last_error || data.note));
-            }
+            appendPlanNote(box, data);
           }
         });
       }

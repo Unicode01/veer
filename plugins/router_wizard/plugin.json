@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "router_wizard",
   "name": "Router Wizard",
-  "version": "0.6.8",
+  "version": "0.6.9",
   "kind": "control",
   "stability": "lab",
   "description": "Single WAN/LAN router configuration page. It owns no dataplane program, reads which interfaces the host has and otherwise only calls explicitly granted plugin resources/actions.",

@@ -263,7 +263,7 @@ impl<'a> Ctx<'a> {
         let c = self.health_config(key)?;
         let p = self.probe_path(key, false);
         if !truthy(&p) {
-            bail!("出口尚未就绪，请先应用并等待本机接口就绪");
+            return Err(crate::fail("health_not_ready", "出口尚未就绪，请先应用并等待本机接口就绪"));
         }
         let old = self.health_operation(key);
         let started = now();

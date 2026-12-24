@@ -57,7 +57,7 @@
           'desc': '创建一个系统可见的 Linux L3 边界，将本机流量双向接入插件 pipeline。',
           'badge.netAdmin': 'net.admin',
           'badge.dummy': 'dummy',
-          'stat.handoff': 'Handoff',
+          'stat.handoff': '接入边界',
           'stat.handoff.value': 'local0 <-> pipeline',
           'stat.handoff.detail': '不创建 veth peer，同一个接口承担出站和回包注入边界。',
           'stat.direction': '方向',
@@ -105,6 +105,15 @@
           'error.addressInvalid': '本地地址必须使用 CIDR 格式（如 192.0.2.2/32）。',
           'error.routeDestination': '每条静态路由都必须填写目标 CIDR。',
           'stat.phase': '阶段',
+          'phase.applied': '已应用',
+          'phase.applying': '应用中',
+          'phase.partial': '部分应用',
+          'phase.deleted': '已拆除',
+          'phase.delete_partial': '拆除不完整',
+          'phase.delete_failed': '拆除失败',
+          'phase.disabled': '已停用',
+          'phase.skipped': '已跳过',
+          'phase.error': '失败',
           'stat.local': '本地接口',
           'stat.mtu': 'MTU',
           'stat.addresses': '地址',
@@ -182,6 +191,15 @@
           'error.addressInvalid': 'Local addresses must use CIDR notation (e.g. 192.0.2.2/32).',
           'error.routeDestination': 'Every static route requires a destination CIDR.',
           'stat.phase': 'Phase',
+          'phase.applied': 'Applied',
+          'phase.applying': 'Applying',
+          'phase.partial': 'Partly applied',
+          'phase.deleted': 'Torn down',
+          'phase.delete_partial': 'Teardown incomplete',
+          'phase.delete_failed': 'Teardown failed',
+          'phase.disabled': 'Disabled',
+          'phase.skipped': 'Skipped',
+          'phase.error': 'Failed',
           'stat.local': 'Local Interface',
           'stat.mtu': 'MTU',
           'stat.addresses': 'Addresses',
@@ -269,6 +287,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
       function setBusy(button, busy, text) {
         pendingButton = busy ? button : null;
@@ -331,6 +350,7 @@
       }
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const stateBody = F.h('div', { className: F.classes.stack });
       const profilePicker = F.recordPicker({
         newLabel: function () { return T('profile.new'); },
@@ -571,6 +591,13 @@
         else parent.replaceChildren.apply(parent, nodes);
       }
 
+      // The plugin's word for a phase, or its code when the page has no word for it.
+      function phaseText(phase) {
+        const key = 'phase.' + phase;
+        const text = T(key);
+        return !phase ? '—' : text === key ? String(phase) : text;
+      }
+
       function renderStatus() {
         redrawWith(stateBody, function (box) {
           const data = lastStatusData;
@@ -579,7 +606,7 @@
             return;
           }
           box.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.phase'), data.phase || '—'),
+            F.stat(T('stat.phase'), phaseText(data.phase)),
             F.stat(T('stat.local'), (data.local_interface || '—') + (data.local_ifindex ? ' #' + data.local_ifindex : '')),
             F.stat(T('stat.mtu'), data.mtu || '—'),
             F.stat(T('stat.addresses'), Array.isArray(data.addresses) ? data.addresses.length : 0),

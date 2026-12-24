@@ -284,6 +284,8 @@ impl<'a> Ctx<'a> {
                 map.remove(key);
             }
         }
+        // The password itself is in the secret store; the page says that there is one.
+        data["password_stored"] = json!(!s(profile, "password").is_empty());
         self.res_set_enabled("profiles", &s(profile, "profile_key"), &data, true)
     }
 
