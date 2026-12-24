@@ -181,10 +181,13 @@ fn planned(settings: &HostSettings, d: &ApiDeps, r: &Request, revision: &str, ch
 }
 
 /// Refuses the panel settings of a backup that would turn away whoever
-/// restores it, or whose port something else has. An address that is not
-/// on this host is none of these: the LAN the restore brings back may make
-/// it before the panel listens.
+/// restores it or take the panel away, or whose port something else has. An
+/// address that is not on this host is none of these: the LAN the restore
+/// brings back may make it before the panel listens.
 pub(super) fn panel_settings_usable(d: &ApiDeps, r: &Request, next: &Config) -> Result<()> {
+    if crate::edition::WEB_UI && d.cfg.web_ui_enabled() && !next.web_ui_enabled() {
+        return Err(locked_out("web_ui_enabled", "the backup comes from a host whose panel is turned off"));
+    }
     if crate::edition::NET_API && address_on_this_host(&next.web_bind) {
         free_to_listen(&api_listen_addr(Some(&d.cfg)), &api_listen_addr(Some(next)))?;
     }

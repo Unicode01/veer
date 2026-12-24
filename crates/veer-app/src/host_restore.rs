@@ -14,6 +14,7 @@ use veer_gocompat::json;
 use veer_gocompat::time::GoTime;
 use veer_store::{query_rows, Db, RuleStore, ToSql};
 
+use crate::api_tls::load_x509_key_pair;
 use crate::config::{go_trim_space, load_config_data};
 use crate::config_document::ConfigDocument;
 use crate::host_backup::{
@@ -81,8 +82,8 @@ pub struct RestoredConfig {
     pub data: Vec<u8>,
     /// `data` as the daemon loads it.
     pub cfg: Config,
-    /// The certificate files the backup's config names are not here, so the
-    /// panel goes on with a self-signed certificate.
+    /// The certificate files the backup's config names are not here or do
+    /// not load, so the panel goes on with a self-signed certificate.
     pub certificate_missing: bool,
     pub warnings: Vec<String>,
 }
@@ -112,14 +113,15 @@ pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access
     let mut cfg = load(&doc)?;
     let mut certificate_missing = false;
     if panel_access && !cfg.web_tls_cert_file.is_empty() {
-        let there = |file: &str| {
+        let restored = |file: &str| {
             let path = paths::clean(&crate::api_tls::resolve_panel_tls_path(&host.base_dir, file));
             match path.strip_prefix(&format!("{}/", host.tls_dir())) {
-                Some(name) => std::path::Path::new(&paths::join(&opened.payload, &format!("tls/{name}"))).is_file(),
-                None => std::path::Path::new(&path).is_file(),
+                Some(name) => paths::join(&opened.payload, &format!("tls/{name}")),
+                None => path,
             }
         };
-        if !there(&cfg.web_tls_cert_file) || !there(&cfg.web_tls_key_file) {
+        // With a pair that does not load no start gets as far as the panel.
+        if load_x509_key_pair(&restored(&cfg.web_tls_cert_file), &restored(&cfg.web_tls_key_file)).is_err() {
             certificate_missing = true;
             doc = doc.without("web_tls_cert_file")?.without("web_tls_key_file")?;
             cfg = load(&doc)?;
@@ -129,11 +131,12 @@ pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access
     Ok(RestoredConfig { data: doc.data, cfg, certificate_missing, warnings })
 }
 
-/// Whether the panel could listen on `bind` now: an address of this host,
-/// a name, or all addresses (binding it to port 0 tells). An address
-/// LAN Core makes is not here before its plugin has started.
+/// Whether the panel could listen on `bind` now: an address of this host, a
+/// name of one, or all addresses (binding it to port 0 tells). An address
+/// LAN Core makes is not here before its plugin has started. A name is
+/// looked up, which blocks.
 pub fn address_on_this_host(bind: &str) -> bool {
-    bind.parse::<std::net::IpAddr>().map_or(true, |ip| std::net::UdpSocket::bind((ip, 0)).is_ok())
+    std::net::UdpSocket::bind((bind, 0)).is_ok()
 }
 
 fn journal_path(database: &str) -> String {

@@ -165,10 +165,9 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
         let _ = writeln!(stderr, "warning: config.json: {warning}");
     }
     if config.certificate_missing {
-        let _ = writeln!(stderr, "warning: the certificate files the backup names are not on this host: the panel will use a self-signed certificate");
+        let _ = writeln!(stderr, "warning: the certificate files the backup names are missing here or do not load: the panel will use a self-signed certificate");
     }
-    // Without a database there is nothing to save: a new installation, or
-    // one whose broken database was moved aside.
+    // None: a new installation, or one whose broken database was moved aside.
     let db = match std::fs::symlink_metadata(&host.database) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         _ => Some(open_database(&host).map_err(|err| cannot_save(&host, &err))?),
@@ -189,9 +188,21 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
         };
     }
     let safety_backup = match &db {
+        // The configuration, the plugins' data and the keys are replaced all
+        // the same, and the keys may be all that reads the database moved
+        // aside. What cannot be saved does not hold up mending it.
         None => {
-            let _ = writeln!(stdout, "there is no {} here, so no state to save", host.database);
-            String::new()
+            let _ = writeln!(stdout, "there is no {} here to save", host.database);
+            match OpenDb::current(&paths::join(&work.0, "empty.db")).and_then(|empty| make_safety_backup(&empty.0, &host, here)) {
+                Ok(name) => {
+                    let _ = writeln!(stdout, "the rest of the present state is saved in {}", paths::join(&host.backup_dir(), &name));
+                    name
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "warning: the rest of the present state is not saved: {err:#}");
+                    String::new()
+                }
+            }
         }
         Some(db) => {
             let name = make_safety_backup(&db.0, &host, here).map_err(|err| cannot_save(&host, &err))?;
@@ -201,11 +212,14 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
     };
     drop(db);
     stage_host_restore(&opened, &host, &HostRestoreChoice { config: config.data, panel_access, safety_backup })?;
-    if panel_access {
+    if panel_access && !crate::edition::NET_API {
+        let _ = writeln!(stderr, "warning: this build of Veer has no panel on the network: those settings of the backup change nothing here");
+    } else if panel_access {
         let scheme = if config.cfg.web_tls_enabled() { "https" } else { "http" };
-        let _ = writeln!(stdout, "the panel will be at {scheme}://{}, with the API key of the backup", api_listen_addr(Some(&config.cfg)));
+        let what = if config.cfg.web_ui_enabled() { "panel" } else { "API (the backup turns the panel off)" };
+        let _ = writeln!(stdout, "the {what} will be at {scheme}://{}, with the API key of the backup", api_listen_addr(Some(&config.cfg)));
         if !api_bind_exposes_remote_clients(Some(&config.cfg)) {
-            let _ = writeln!(stderr, "warning: that is only for this host: from another one the panel cannot be reached");
+            let _ = writeln!(stderr, "warning: that is only for this host: from another one it cannot be reached");
         } else if !address_on_this_host(&config.cfg.web_bind) {
             let _ = writeln!(stderr, "warning: this host does not have that address now: unless the restored settings bring it up, the restore is undone");
         }

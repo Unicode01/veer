@@ -140,7 +140,7 @@ fn a_file_that_cannot_be_trusted_accepts_no_key_and_is_not_overwritten() {
 // ---- requests ----
 
 struct Host {
-    install: Install,
+    _install: Install,
     handlers: ApiHandlers,
     auth: Arc<WebAuth>,
     keys: Arc<ReadOnlyKeys>,
@@ -181,7 +181,7 @@ impl Host {
         let auth = Arc::new(new_web_auth(Arc::clone(&cfg), install.db.clone(), None, options));
         let pm = Arc::new(ProcessManager::bare());
         let handlers = build_api_handlers(cfg, install.db.clone(), Some(Arc::clone(&pm)), Arc::clone(&auth), Some(Arc::clone(&mode)), Some(settings));
-        Host { install, handlers, auth, keys, mode, pm, logs }
+        Host { _install: install, handlers, auth, keys, mode, pm, logs }
     }
 
     fn send(&self, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Answer {

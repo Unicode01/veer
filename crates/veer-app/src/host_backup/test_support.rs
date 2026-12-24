@@ -9,7 +9,8 @@ use crate::plugin_control_runtime::test_support::TempDir;
 pub const WEB_TOKEN: &str = "fixture-web-token-000001";
 
 pub struct Install {
-    pub dir: TempDir,
+    /// Removed with this.
+    pub _dir: TempDir,
     pub host: HostPaths,
     pub db: Option<Db>,
 }
@@ -52,7 +53,7 @@ impl Install {
         std::fs::write(paths::join(&host.tls_dir(), "panel.key"), format!("key {marker}")).unwrap();
         std::fs::write(paths::join(&host.tls_dir(), "panel.crt"), format!("cert {marker}")).unwrap();
         std::fs::write(paths::join(&host.tls_dir(), ".panel.crt.tmp-1"), "leftover").unwrap();
-        Install { dir, host, db: Some(db) }
+        Install { _dir: dir, host, db: Some(db) }
     }
 
     pub fn db(&self) -> &Db {

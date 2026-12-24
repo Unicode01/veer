@@ -58,12 +58,19 @@ fn a_broken_database_is_moved_aside_first() {
     std::fs::rename(&database, format!("{database}.broken")).unwrap();
     let (result, stdout, _) = run(&["restore", "--install-dir", &dir, &file]);
     result.unwrap();
-    assert!(stdout.contains("no state to save") && stdout.contains("waits for the next start"), "{stdout}");
+    assert!(stdout.contains("here to save") && stdout.contains("waits for the next start"), "{stdout}");
+    // What else was here is saved, the key of the plugin secrets above all.
+    let saved = stdout.lines().find_map(|line| line.strip_prefix("the rest of the present state is saved in ")).expect("a safety backup");
+    let opened = open_host_backup(saved, &target.path("saved"), &target.host).unwrap();
+    assert!(std::fs::read_to_string(opened.config()).unwrap().contains("web_port"));
+    let key = |dir: &str| std::fs::read(format!("{dir}/forward.db{}", crate::plugin_secrets::PLUGIN_SECRET_KEY_FILE_SUFFIX)).unwrap();
+    assert_eq!(key(&format!("{}/database", opened.payload)), key(&dir));
     recover_pending_host_restore(&target.host.database, &target.host.config_path).unwrap().expect("applied").confirm();
     assert_eq!(target.state().0, "source-marker");
 }
 
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn the_command_warns_like_the_panel() {
     let source = Install::new("source-marker");
     let mut target = Install::new("target");
@@ -84,6 +91,25 @@ fn the_command_warns_like_the_panel() {
         assert!(stderr.contains(want), "{want}: {stderr}");
     }
     assert!(stdout.contains("the panel will be at http://127.0.0.1:8443"), "{stdout}");
+}
+
+/// README, "When Veer does not start any more": an empty config.json gets a
+/// key first, then the restore runs.
+#[test]
+fn an_emptied_config_needs_a_key_first() {
+    let source = Install::new("source-marker");
+    let mut target = Install::new("target");
+    let (file, _) = source.backup(true);
+    target.close();
+    let (dir, config) = (target.host.base_dir.clone(), target.host.config_path.clone());
+    std::fs::write(&config, "{}").unwrap();
+    let restore = || run(&["restore", "--panel-access", "--install-dir", &dir, &file]);
+    assert!(restore().0.unwrap_err().to_string().contains("api_key"));
+    let args: Vec<String> = ["token", "reset", "--config", &config].map(String::from).into();
+    let (handled, result) = crate::token_cli::run_token_cli(&args, &mut Vec::new(), &mut Vec::new());
+    assert!(handled);
+    result.unwrap();
+    restore().0.unwrap();
 }
 
 #[test]

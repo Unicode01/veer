@@ -203,6 +203,15 @@ fn panel_settings_that_would_lock_out_do_not_come_along() {
     assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("port_in_use"), &Value::from("web_port")), "{access}");
     drop(taken);
 
+    let candidate = look("\"web_bind\": \"0.0.0.0\", \"web_ui_enabled\": false");
+    let access = &candidate["panel_access"];
+    assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("lockout"), &Value::from("web_ui_enabled")), "{access}");
+
+    // A name no one knows here is no port in use.
+    let candidate = look("\"web_bind\": \"no such host\", \"web_port\": 8443");
+    let access = &candidate["panel_access"];
+    assert_eq!((&access["available"], &access["address_here"]), (&Value::from(true), &Value::from(false)), "{access}");
+
     // An address the LAN of the backup may bring back is only pointed out.
     let candidate = look("\"web_bind\": \"192.0.2.77\", \"web_port\": 8443, \"web_tls\": true");
     let access = &candidate["panel_access"];

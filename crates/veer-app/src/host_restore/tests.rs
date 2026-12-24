@@ -267,6 +267,27 @@ fn a_restore_for_another_config_stops_the_start() {
     assert_eq!(target.state(), four("target"));
 }
 
+/// The panel's certificate comes along from the backup if it loads: with one
+/// that does not, no start would get as far as the panel.
+#[test]
+fn a_certificate_that_does_not_load_stays_out() {
+    let source = Install::new("source-marker");
+    let target = Install::new("target");
+    std::fs::write(&source.host.config_path, "{\"api_key\": \"source-web-token-0000001\", \"web_tls\": true, \"web_tls_cert_file\": \"tls/panel.crt\", \"web_tls_key_file\": \"tls/panel.key\", \"plugins_dir\": \"plugins\"}").unwrap();
+    let certificate = |name: &str| {
+        let (archive, _) = source.backup(true);
+        let opened = open_host_backup(&archive, &target.path(name), &target.host).unwrap();
+        std::fs::remove_file(archive).unwrap();
+        let config = restored_config(&opened, &target.host, true).unwrap();
+        (config.certificate_missing, config.cfg.web_tls_cert_file)
+    };
+    // The fixture's files hold no certificate.
+    assert_eq!(certificate("broken"), (true, String::new()));
+    let (cert, key) = (source.path("tls/panel.crt"), source.path("tls/panel.key"));
+    crate::api_tls::write_self_signed_panel_certificate(&cert, &key, &Default::default(), &GoTime::now()).unwrap();
+    assert_eq!(certificate("whole"), (false, "tls/panel.crt".to_string()));
+}
+
 #[test]
 fn the_config_keeps_what_belongs_to_the_host() {
     let source = Install::new("source-marker");
