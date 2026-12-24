@@ -11,7 +11,8 @@
 //! - ReadTimeout over the whole request: a body read past it fails with
 //!   "i/o timeout";
 //! - WriteTimeout from the end of the request header: a response not sent
-//!   by then is lost and the connection closed (an HTTP/2 stream reset);
+//!   by then is lost and the connection closed (for an HTTP/2 stream the
+//!   time starts again with each part of the response the client takes);
 //! - MaxHeaderBytes (+4096 like Go) on the request head: 431;
 //! - the TLS handshake bounded by the shortest of the three timeouts.
 //!
@@ -523,6 +524,14 @@ pub(crate) struct RespBody {
 /// How much of a file one frame carries.
 const FILE_FRAME_BYTES: u64 = 256 << 10;
 
+/// How much of a response in memory is handed to an HTTP/2 stream at once:
+/// the rest waits here, where [`Streams`] sees that the client takes none.
+const H2_FRAME_BYTES: usize = 64 << 10;
+
+/// How long an HTTP/2 client that was told to go has to answer once it has
+/// everything (Go's goAwayTimeout).
+const H2_GOODBYE: Duration = Duration::from_secs(1);
+
 /// A body read from a file on the blocking pool, a frame at a time.
 struct FileSender {
     file: Arc<std::fs::File>,
@@ -566,7 +575,7 @@ impl FileSender {
 
 enum DoneGuard {
     H1(Arc<ConnTimers>),
-    H2(Arc<StreamCount>),
+    H2(Arc<Streams>, u64),
 }
 
 impl Drop for DoneGuard {
@@ -575,7 +584,7 @@ impl Drop for DoneGuard {
             DoneGuard::H1(timers) => {
                 timers.set(Phase::AwaitingHead { since: Instant::now(), first_byte: None, first_request: false });
             }
-            DoneGuard::H2(count) => count.end(),
+            DoneGuard::H2(streams, id) => streams.end(*id),
         }
     }
 }
@@ -585,6 +594,12 @@ impl hyper::body::Body for RespBody {
     type Error = io::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if let Some(DoneGuard::H2(streams, id)) = &self._done {
+            streams.sending(*id);
+            if let Some(data) = self.data.as_mut().filter(|data| data.len() > H2_FRAME_BYTES) {
+                return Poll::Ready(Some(Ok(Frame::data(data.split_to(H2_FRAME_BYTES)))));
+            }
+        }
         if let Some(file) = &mut self.file {
             return file.poll_frame(cx);
         }
@@ -603,30 +618,131 @@ impl hyper::body::Body for RespBody {
     }
 }
 
-struct StreamCount {
-    active: Mutex<(usize, Instant)>,
+/// The open streams of an HTTP/2 connection.
+struct Streams {
+    state: Mutex<StreamsState>,
     changed: Notify,
 }
 
-impl StreamCount {
-    fn begin(&self) {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
-        self.changed.notify_waiters();
+struct StreamsState {
+    next: u64,
+    open: usize,
+    /// When one last ended, or the connection began.
+    ended: Instant,
+    /// When the client last took something. A stream has ended once all of
+    /// its response is handed to h2, which may still hold hundreds of
+    /// kilobytes of it.
+    written: Instant,
+    /// Those with a response on its way, and when h2 last took a part of it.
+    sending: Vec<(u64, Instant)>,
+}
+
+/// The connection of an HTTP/2 client, which notes what the client takes.
+struct WatchedIo<T> {
+    inner: T,
+    streams: Arc<Streams>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WatchedIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WatchedIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.streams.wrote(&res);
+        res
     }
 
-    fn end(&self) {
-        let mut a = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        a.0 = a.0.saturating_sub(1);
-        if a.0 == 0 {
-            a.1 = Instant::now();
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.streams.wrote(&res);
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl Streams {
+    fn new() -> Arc<Streams> {
+        let now = Instant::now();
+        let state = StreamsState { next: 0, open: 0, ended: now, written: now, sending: Vec::new() };
+        Arc::new(Streams { state: Mutex::new(state), changed: Notify::new() })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StreamsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn begin(self: &Arc<Self>) -> DoneGuard {
+        let mut state = self.state();
+        state.open += 1;
+        state.next += 1;
+        let id = state.next;
+        drop(state);
+        self.changed.notify_waiters();
+        DoneGuard::H2(Arc::clone(self), id)
+    }
+
+    /// The client took something of what waits for it. No timer needs to
+    /// know: the one that runs finds it.
+    fn wrote(&self, res: &Poll<io::Result<usize>>) {
+        if matches!(res, Poll::Ready(Ok(n)) if *n > 0) {
+            self.state().written = Instant::now();
         }
-        drop(a);
+    }
+
+    /// The response of a stream is ready, or a part of it is taken.
+    fn sending(&self, id: u64) {
+        let mut state = self.state();
+        let now = Instant::now();
+        // A later moment needs no other timer: the one that runs finds it.
+        match state.sending.iter_mut().find(|(stream, _)| *stream == id) {
+            Some((_, since)) => *since = now,
+            None => {
+                state.sending.push((id, now));
+                drop(state);
+                self.changed.notify_waiters();
+            }
+        }
+    }
+
+    fn end(&self, id: u64) {
+        let mut state = self.state();
+        state.open = state.open.saturating_sub(1);
+        state.sending.retain(|(stream, _)| *stream != id);
+        state.ended = Instant::now();
+        drop(state);
         self.changed.notify_waiters();
     }
 
-    fn idle_since(&self) -> Option<Instant> {
-        let a = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        (a.0 == 0).then_some(a.1)
+    /// When to tell the client to go: nothing was asked for a while, or it
+    /// takes no more of a response. Once it was `told`, when to close the
+    /// connection: nothing on it moves any more, and what other streams
+    /// left behind is out. A client that is asleep or gone would never
+    /// answer, and never end it.
+    fn due(&self, params: &ServerParams, told: Option<Instant>) -> Option<Instant> {
+        let state = self.state();
+        let taken = state.sending.iter().map(|(_, since)| *since);
+        match told {
+            None if state.open == 0 => Some(state.ended + params.idle()?),
+            None => Some(taken.min()? + params.write_timeout?),
+            Some(told) if state.open == 0 => Some(told.max(state.ended).max(state.written) + H2_GOODBYE),
+            Some(_) if state.sending.len() < state.open => None,
+            Some(told) => Some((told + H2_GOODBYE).max(taken.max()?.max(state.ended).max(state.written) + params.write_timeout?)),
+        }
     }
 }
 
@@ -805,6 +921,9 @@ async fn handle(
     let mut r = match build_request(req, &info, body_deadline) {
         Ok(r) => r,
         Err(mut res) => {
+            if let DoneGuard::H2(streams, id) = &done {
+                streams.sending(*id);
+            }
             res.body_mut()._done = Some(done);
             return Ok(res);
         }
@@ -812,7 +931,7 @@ async fn handle(
     let _cancel = CancelOnDrop(r.ctx.clone());
     let timers = match &done {
         DoneGuard::H1(timers) => Some(Arc::clone(timers)),
-        DoneGuard::H2(_) => None,
+        DoneGuard::H2(..) => None,
     };
     let shared = Arc::clone(&r.body.shared);
     if let Some(timers) = timers.clone() {
@@ -898,6 +1017,9 @@ async fn handle(
     }
     let data = if f.body.is_empty() { None } else { Some(Bytes::from(f.body)) };
     let file = f.file.map(|file| FileSender { file: file.file, left: file.len, reading: None, timers });
+    if let DoneGuard::H2(streams, id) = &done {
+        streams.sending(*id);
+    }
     let mut res = hyper::Response::new(RespBody { data, file, exact, _done: Some(done) });
     *res.status_mut() = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = res.headers_mut();
@@ -1005,22 +1127,18 @@ async fn serve_http2<IO>(
 {
     let params = shared.cfg.params;
     let info = Arc::new(ConnInfo { remote, peer: None, local, tls: Some(tls), params, handler, h2: true });
-    let streams = Arc::new(StreamCount { active: Mutex::new((0, Instant::now())), changed: Notify::new() });
+    let streams = Streams::new();
     let svc_streams = Arc::clone(&streams);
-    let service = hyper::service::service_fn(move |req| {
-        svc_streams.begin();
-        let done = DoneGuard::H2(Arc::clone(&svc_streams));
-        handle(req, Arc::clone(&info), Instant::now(), done)
-    });
+    let service = hyper::service::service_fn(move |req| handle(req, Arc::clone(&info), Instant::now(), svc_streams.begin()));
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new()).max_header_list_size((params.max_header() + 10 * 32) as u32);
-    let conn = builder.serve_connection(TokioIo::new(io), service);
+    let conn = builder.serve_connection(TokioIo::new(WatchedIo { inner: io, streams: Arc::clone(&streams) }), service);
     tokio::pin!(conn);
-    let mut graceful = false;
+    let mut told = None;
     loop {
-        if !graceful && *state.borrow() == STATE_SHUTDOWN {
+        if told.is_none() && *state.borrow() == STATE_SHUTDOWN {
             conn.as_mut().graceful_shutdown();
-            graceful = true;
+            told = Some(Instant::now());
         }
         if *state.borrow() == STATE_CLOSED {
             return;
@@ -1028,13 +1146,16 @@ async fn serve_http2<IO>(
         let changed = streams.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let idle_deadline = params.idle().and_then(|d| streams.idle_since().map(|s| s + d));
+        let due = streams.due(&params, told);
         tokio::select! {
             _ = conn.as_mut() => return,
-            _ = async { match idle_deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
-                if params.idle().and_then(|d| streams.idle_since().map(|s| s + d)).map(|d| d <= Instant::now()).unwrap_or(false) && !graceful {
+            _ = async { match due { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
+                if streams.due(&params, told).is_some_and(|d| d <= Instant::now()) {
+                    if told.is_some() {
+                        return;
+                    }
                     conn.as_mut().graceful_shutdown();
-                    graceful = true;
+                    told = Some(Instant::now());
                 }
             }
             _ = changed => {}
@@ -1044,5 +1165,40 @@ async fn serve_http2<IO>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When an HTTP/2 connection is told to go and when it is closed, in
+    /// seconds. Data of a stream that ended may still wait for a slow
+    /// client: what is written counts, not what was handed over.
+    #[test]
+    fn an_h2_connection_ends_when_nothing_on_it_moves() {
+        let params = ServerParams { idle_timeout: Some(Duration::from_secs(120)), write_timeout: Some(Duration::from_secs(30)), ..Default::default() };
+        let begin = Instant::now();
+        let at = |n: u64| begin + Duration::from_secs(n);
+        let due = |open: usize, sending: &[u64], (ended, written): (u64, u64), told: Option<u64>| {
+            let sending = sending.iter().enumerate().map(|(id, since)| (id as u64, at(*since))).collect();
+            let state = StreamsState { next: 9, open, ended: at(ended), written: at(written), sending };
+            let streams = Streams { state: Mutex::new(state), changed: Notify::new() };
+            streams.due(&params, told.map(at)).map(|due| due.duration_since(begin).as_secs())
+        };
+        // Nothing open: told after the idle time, closed a second later.
+        assert_eq!(due(0, &[], (10, 5), None), Some(130));
+        assert_eq!(due(0, &[], (10, 130), Some(130)), Some(131));
+        // The rest of the last answer is still on its way.
+        assert_eq!(due(0, &[], (129, 140), Some(130)), Some(141));
+        // A handler at work is waited for, however long it takes.
+        assert_eq!((due(1, &[], (0, 0), None), due(1, &[], (0, 0), Some(500))), (None, None));
+        assert_eq!(due(2, &[100], (0, 100), Some(130)), None);
+        // An answer has 30 s for each part. One that is stuck has the client
+        // told, and the connection closed once the others are out as well.
+        assert_eq!(due(2, &[100, 129], (0, 129), None), Some(130));
+        assert_eq!(due(2, &[100, 129], (0, 129), Some(130)), Some(159));
+        assert_eq!(due(1, &[100], (200, 150), Some(130)), Some(230));
+        assert_eq!(due(1, &[100], (200, 215), Some(130)), Some(245));
     }
 }

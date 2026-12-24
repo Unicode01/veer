@@ -162,7 +162,7 @@ pub fn handle_plugin_files_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Co
     }
     let name = parts[3].clone();
     match r.method.as_str() {
-        "GET" | "HEAD" => serve_plugin_file(w, r, &store, &plugin_id, &area, &name),
+        "GET" | "HEAD" => serve_plugin_file(w, &store, &plugin_id, &area, &name),
         "PUT" => {
             if crate::api_read_only::api_request_read_only(r) {
                 return crate::api_read_only::write_read_only_refusal(w);
@@ -183,8 +183,8 @@ fn request_source(r: &Request) -> String {
     crate::api_read_only::api_call_source(r).map(|source| source.source.clone()).unwrap_or_else(|| "api".to_string())
 }
 
-fn serve_plugin_file(w: &mut ResponseWriter, r: &Request, store: &PluginFileStore, plugin_id: &str, area: &PluginFileArea, name: &str) {
-    let (info, mut file) = match store.open(plugin_id, &area.area, name) {
+fn serve_plugin_file(w: &mut ResponseWriter, store: &PluginFileStore, plugin_id: &str, area: &PluginFileArea, name: &str) {
+    let (info, file) = match store.open(plugin_id, &area.area, name) {
         Ok(Some(found)) => found,
         Ok(None) => return write_error(w, 404, "file not found"),
         Err(err) => return write_file_error(w, &err),
@@ -193,25 +193,10 @@ fn serve_plugin_file(w: &mut ResponseWriter, r: &Request, store: &PluginFileStor
     header.set("Content-Type", "application/octet-stream");
     header.set("X-Content-Type-Options", "nosniff");
     header.set("Cache-Control", "no-store");
-    header.set("Content-Length", &info.bytes.to_string());
     header.set("ETag", &format!("\"{}\"", info.sha256));
     header.set(PLUGIN_FILE_SHA256_HEADER, &info.sha256);
     header.set("Content-Disposition", &format!("attachment; filename=\"{}\"", info.name));
-    w.write_header(200);
-    if r.method == "HEAD" {
-        return;
-    }
-    let mut buf = vec![0u8; PLUGIN_FILE_COPY_BUFFER_BYTES];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if w.write(&buf[..n]).is_err() {
-                    break;
-                }
-            }
-        }
-    }
+    w.send_file(file, info.bytes.max(0) as u64);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,6 +223,8 @@ fn put_plugin_file(
         Ok(upload) => upload,
         Err(err) => return write_file_error(w, &err),
     };
+    // A rule set or a core may take longer than one request is given.
+    r.body.allow_slow();
     // The connection closes after the answer when a client sends more than
     // the area takes.
     r.body.limit(area.max_bytes.saturating_add(1));

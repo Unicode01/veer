@@ -1811,6 +1811,12 @@ exports.onAction = function (ctx) {
         use sha2::Digest;
         sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
     };
+    let content = |rec: &ResponseWriter| {
+        use std::io::Read as _;
+        let mut data = Vec::new();
+        (&*rec.file_body().expect("sent from the file").file).read_to_end(&mut data).unwrap();
+        data
+    };
 
     let good = b"DOMAIN-SUFFIX,example.com\n";
     let rec = put("good.txt", good, &[]);
@@ -1818,7 +1824,7 @@ exports.onAction = function (ctx) {
     assert!(body_has(&rec, &sha(good)), "{}", rec.body_string());
     let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", ""));
     assert_eq!(rec.code(), 200);
-    assert_eq!(rec.body(), good);
+    assert_eq!(content(&rec), good);
     assert_eq!(rec.result_header().get("X-Veer-File-Sha256"), sha(good));
     assert_eq!(rec.result_header().get("Content-Type"), "application/octet-stream");
     let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files", ""));
@@ -1839,7 +1845,37 @@ exports.onAction = function (ctx) {
     assert_eq!(put("third.txt", b"x", &[]).code(), 409);
     // A replace keeps the count and swaps the content.
     assert_eq!(put("good.txt", b"replaced", &[]).code(), 200);
-    assert_eq!(serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", "")).body(), b"replaced");
+    assert_eq!(content(&serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", ""))), b"replaced");
+
+    // Over the network a file may take longer than one request is given, as
+    // long as the client goes on: a rule set over a slow uplink.
+    {
+        use std::io::Write as _;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let _enter = rt.enter();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = Some(Duration::from_millis(700));
+        let params = crate::gohttp::server::ServerParams { read_timeout: wait, write_timeout: wait, ..api_server_params() };
+        let api = crate::api_listener::serve_api_listener(listener, Arc::clone(&handler), None, None, params).unwrap();
+        let slow = b"a rule set, sent in pieces";
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream, "PUT /api/plugins/files_plugin/files/rules/good.txt HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slow.len()).unwrap();
+        for piece in slow.chunks(6) {
+            std::thread::sleep(Duration::from_millis(300));
+            stream.write_all(piece).unwrap();
+        }
+        let answer = crate::gohttp::testclient::read_response(&mut std::io::BufReader::new(stream), false).unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body_string());
+        for (method, body) in [("GET", &slow[..]), ("HEAD", b"")] {
+            let ask = format!("{method} /api/plugins/files_plugin/files/rules/good.txt HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n");
+            let answer = crate::gohttp::testclient::raw_exchange(addr, ask.as_bytes(), method == "HEAD").unwrap();
+            assert_eq!((answer.status, answer.body_string().as_bytes()), (200, body), "{method}");
+            assert_eq!(answer.header("Content-Length"), slow.len().to_string(), "{method}");
+        }
+        api.close();
+    }
 
     // Deletes ask the plugin too.
     let rec = serve(&handler, bearer_request("DELETE", "/api/plugins/files_plugin/files/rules/locked.txt", ""));

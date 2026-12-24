@@ -398,6 +398,190 @@ fn large_bodies_are_timed_by_their_waits() {
     server.close();
 }
 
+/// An HTTP/2 client spoken by hand, so that it answers nothing it is not
+/// told to.
+struct RawH2 {
+    tls: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+    next_stream: u32,
+}
+
+impl RawH2 {
+    /// Ends the TLS handshake and says nothing more.
+    fn silent(addr: SocketAddr) -> RawH2 {
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let config = crate::gohttp::testclient::insecure_client_config(&[b"h2"]);
+        let mut conn = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).unwrap();
+        }
+        assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
+        RawH2 { tls: rustls::StreamOwned::new(conn, tcp), next_stream: 1 }
+    }
+
+    /// A client that lets each stream have `window` bytes.
+    fn open(addr: SocketAddr, window: u32) -> RawH2 {
+        let mut client = RawH2::silent(addr);
+        std::io::Write::write_all(&mut client.tls, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        // SETTINGS_INITIAL_WINDOW_SIZE.
+        client.frame(4, 0, 0, &[&4u16.to_be_bytes()[..], &window.to_be_bytes()].concat());
+        client
+    }
+
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        let mut out = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        out.extend([kind, flags]);
+        out.extend(stream.to_be_bytes());
+        out.extend(payload);
+        std::io::Write::write_all(&mut self.tls, &out).unwrap();
+    }
+
+    fn get(&mut self, path: &str) {
+        // GET, https, then `:path` and `:authority` as plain literals.
+        let mut head = vec![0x82, 0x87, 0x04, path.len() as u8];
+        head.extend(path.as_bytes());
+        head.extend(b"\x01\x05panel");
+        self.frame(1, 0x5, self.next_stream, &head);
+        self.next_stream += 2;
+    }
+}
+
+/// The panel port with both kinds of answers, and 300 ms for a client to
+/// take a part of one or to ask for something.
+fn h2_test_server(rt: &tokio::runtime::Runtime, dir: &TempDir, data: &[u8]) -> (ApiServer, SocketAddr) {
+    let _enter = rt.enter();
+    let panel = Arc::new(setup_panel_tls(Some(&Config { web_tls_setting: Some(Box::new(true)), ..Default::default() }), &dir.0.to_string_lossy()).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let file = dir.0.join("large");
+    std::fs::write(&file, data).unwrap();
+    let (text, size) = (data[..200 << 10].to_vec(), data.len() as u64);
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| match r.url.path.as_str() {
+        "/file" => {
+            w.header().set("Content-Type", "application/octet-stream");
+            w.send_file(std::fs::File::open(&file).unwrap(), size);
+        }
+        "/text" => w.write_str(std::str::from_utf8(&text).unwrap()),
+        "/slow" => {
+            r.body.allow_slow();
+            std::thread::sleep(Duration::from_millis(1200));
+            w.write_str("late");
+        }
+        _ => w.write_str("ok"),
+    });
+    let timeout = Some(Duration::from_millis(300));
+    let params = ServerParams { write_timeout: timeout, idle_timeout: timeout, ..Default::default() };
+    (serve_api_listener(listener, handler, Some(panel), None, params).unwrap(), addr)
+}
+
+/// How long the connections take to be gone, at most `limit`.
+fn until_closed(server: &ApiServer, limit: Duration) -> Duration {
+    let begin = Instant::now();
+    while server.open_connections() > 0 && begin.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    begin.elapsed()
+}
+
+/// A laptop that sleeps, a browser frozen in the background, somebody who
+/// only opens connections: none of them answers when it is told to go.
+#[test]
+fn an_idle_h2_client_that_answers_nothing_is_let_go() {
+    let rt = runtime();
+    let dir = TempDir::new();
+    let (server, addr) = h2_test_server(&rt, &dir, &vec![b'a'; 200 << 10]);
+    for what in ["without a preface", "after an answer"] {
+        let client = if what == "without a preface" {
+            RawH2::silent(addr)
+        } else {
+            let mut client = RawH2::open(addr, 65_535);
+            client.get("/");
+            client
+        };
+        assert_eq!(server.open_connections(), 1, "{what}");
+        let took = until_closed(&server, Duration::from_secs(5));
+        assert!(took < Duration::from_secs(3), "{what}: open after {took:?}");
+        drop(client);
+    }
+
+    // Nor does one hold up the end of the daemon.
+    let _client = RawH2::silent(addr);
+    let begin = Instant::now();
+    rt.block_on(server.shutdown(Duration::from_secs(10))).unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(3), "Shutdown took {:?}", begin.elapsed());
+}
+
+/// A client that takes no more of an answer does not keep the answer, the
+/// file and the connection for good; one that is only slow gets all of it.
+#[test]
+fn an_h2_client_that_takes_nothing_is_let_go_and_a_slow_one_is_not() {
+    use http_body_util::BodyExt;
+    let rt = runtime();
+    let dir = TempDir::new();
+    let data: Vec<u8> = (0..24usize << 20).map(|i| b'a' + (i / 7 % 26) as u8).collect();
+    let (server, addr) = h2_test_server(&rt, &dir, &data);
+    for (path, window) in [("/text", 0), ("/text", 1), ("/file", 0), ("/file", 65_535)] {
+        let mut client = RawH2::open(addr, window);
+        client.get(path);
+        client.get(path);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(server.open_connections(), 1, "{path} {window}");
+        let took = until_closed(&server, Duration::from_secs(5));
+        assert!(took < Duration::from_secs(3), "{path} with a window of {window}: open after {took:?}");
+    }
+
+    let handshake = || async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(crate::gohttp::testclient::insecure_client_config(&[b"h2"]));
+        let tls = connector.connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+        let io = hyper_util::rt::TokioIo::new(tls);
+        let (sender, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io).await.unwrap();
+        (sender, tokio::spawn(conn))
+    };
+    let request = |path: &str| hyper::Request::get(format!("https://{addr}{path}")).body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap();
+    rt.block_on(async {
+        let (mut sender, conn) = handshake().await;
+        let mut body = sender.send_request(request("/file")).await.unwrap().into_body();
+        let (begin, mut got) = (Instant::now(), Vec::new());
+        while let Some(frame) = body.frame().await {
+            let before = got.len() >> 21;
+            got.extend_from_slice(frame.unwrap().data_ref().unwrap());
+            if got.len() >> 21 > before {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(got == data && begin.elapsed() > Duration::from_millis(900), "{} bytes after {:?}", got.len(), begin.elapsed());
+
+        // A handler that takes its time is no client that takes nothing,
+        // and one that answers is told to go in good order.
+        drop((sender, conn));
+        let (mut sender, conn) = handshake().await;
+        let answer = sender.send_request(request("/slow")).await.unwrap();
+        assert_eq!(answer.into_body().collect().await.unwrap().to_bytes(), "late");
+        assert!(tokio::time::timeout(Duration::from_secs(3), conn).await.expect("still open").unwrap().is_ok());
+
+        // One answer nobody takes ends the connection, but none of what the
+        // others on it still have to get.
+        let (mut sender, conn) = handshake().await;
+        let left = sender.send_request(request("/file")).await.unwrap().into_body();
+        let late = tokio::spawn(sender.send_request(request("/slow")));
+        let mut body = sender.send_request(request("/file")).await.unwrap().into_body();
+        let mut got = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let before = got.len() >> 20;
+            got.extend_from_slice(frame.unwrap().data_ref().unwrap());
+            if got.len() >> 20 > before {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        assert!(got == data, "{} bytes beside an answer nobody takes", got.len());
+        assert_eq!(late.await.unwrap().unwrap().into_body().collect().await.unwrap().to_bytes(), "late");
+        assert!(tokio::time::timeout(Duration::from_secs(3), conn).await.is_ok(), "still open");
+        drop(left);
+    });
+    server.close();
+}
+
 /// A handler of a request without a body runs on the connection's own
 /// thread (block_in_place); one whose body is still arriving goes to the
 /// blocking pool, since HTTP/1's connection task feeds that body. Slow
