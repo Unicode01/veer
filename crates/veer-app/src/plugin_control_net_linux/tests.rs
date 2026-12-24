@@ -1345,7 +1345,16 @@ fn root_qdisc_without_sch_cake_reports_it() {
     }
     let loaded = std::fs::read_to_string("/proc/modules").unwrap_or_default().lines().any(|line| line.starts_with("sch_cake "));
     if loaded {
-        let out = Command::new("rmmod").arg("sch_cake").output();
+        // The kernel frees the qdiscs of a namespace another test has just
+        // left on its own time.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let out = loop {
+            let out = Command::new("rmmod").arg("sch_cake").output();
+            if matches!(&out, Ok(out) if out.status.success()) || std::time::Instant::now() > deadline {
+                break out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         if !matches!(&out, Ok(out) if out.status.success()) {
             eprintln!("skipped: sch_cake is loaded and cannot be unloaded: {out:?}");
             return;

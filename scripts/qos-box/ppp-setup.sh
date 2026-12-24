@@ -24,8 +24,14 @@ if ! modprobe -a ppp_generic pppoe 2>/dev/null; then
 		apt-get install -y -q build-essential curl "linux-headers-$KV" >/dev/null
 		mkdir -p "$PM"
 		git=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain
+		# 6.12.57+deb12-cloud-amd64 names its stable release; 6.1.0-28-cloud-amd64
+		# names an ABI, and the release stands in the version (Debian 6.1.119-1).
+		case $KV in
+		*+*) tag=v${KV%%+*} ;;
+		*) tag=v$(uname -v | sed -n 's/.*Debian \([0-9.]*\)-.*/\1/p') ;;
+		esac
 		for f in ppp/ppp_generic.c ppp/ppp_async.c ppp/ppp_synctty.c ppp/pppox.c ppp/pppoe.c slip/slhc.c; do
-			curl -fsS -m 60 -o "$PM/$(basename "$f")" "$git/drivers/net/$f?h=v${KV%%+*}"
+			curl -fsS -m 60 -o "$PM/$(basename "$f")" "$git/drivers/net/$f?h=$tag"
 		done
 		cat >"$PM/Kbuild" <<'K'
 ccflags-y += -DCONFIG_PPPOE_HASH_BITS=4

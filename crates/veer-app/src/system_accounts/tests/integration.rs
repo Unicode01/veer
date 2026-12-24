@@ -53,7 +53,7 @@ impl Drop for RemoveUsers {
 
 #[test]
 #[ignore = "root: creates and removes two host accounts (VEER_RUN_SYSTEM_ACCOUNT_TEST=1)"]
-fn system_account_login_linux_integration() {
+fn root_system_account_login_linux_integration() {
     if std::env::var("VEER_RUN_SYSTEM_ACCOUNT_TEST").as_deref() != Ok("1") {
         eprintln!("set VEER_RUN_SYSTEM_ACCOUNT_TEST=1 to create temporary host accounts");
         return;

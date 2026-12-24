@@ -218,7 +218,7 @@ need_go_driver() {
 	new_temp_dir
 	log "build the Go black-box driver (the Go tests that start a daemon)"
 	GO_DRIVER="$TMP_DIR/veer-go-driver.test"
-	sh "$GOCOMPAT/go_driver_build.sh" "$GO_DRIVER"
+	sh "$GOCOMPAT/go_driver_build.sh" "$GO_DRIVER" vet
 }
 
 # build <dir>: what the root profiles and scripts/verify-vpn-cores.sh run,
@@ -546,7 +546,7 @@ clippy_edition() {
 }
 
 # Lints, advisories, the deployment scripts, the SDK and the plugin
-# packages. The Go driver is built and vetted once, by run_build.
+# packages. The Go driver is vetted where it is built.
 run_portable_checks() {
 	for command_name in git python3 sh tar cmp cargo; do
 		require_command "$command_name"
@@ -960,15 +960,18 @@ run_core_dataplane() {
 
 # The root tests that need more than this gate gives them, which are run by
 # hand: the first two the veer_kfuncs module (VEER_RUN_KFUNCS_TESTS), the
-# third a delegated cgroup of its own; the others are the Rust half of a
+# third a delegated cgroup of its own, the fourth accounts it makes on the
+# host (VEER_RUN_SYSTEM_ACCOUNT_TEST); the others are the Rust half of a
 # comparison with the Go daemon and do nothing without the other half.
 root_tests_by_hand='
 	kernel_tc_flow_cache_linux::root_tests::root_bridge_kfunc_follows_vlan_filtering_and_spanning_tree_ports
 	kernel_tc_flow_cache_linux::root_tests::root_bridge_kfunc_tags_replies_for_a_vlan_device_on_the_bridge
 	plugin_host_sandbox_linux::tests::root_delegated_cgroup_with_handed_over_workers
+	system_accounts::tests::integration::root_system_account_login_linux_integration
 	kernel_plugin_xdp_linux::live_tests::root_kernel_plugin_live
 	kernel_runtime_hotrestart_linux::tests::handoff::root_hot_restart_interop_with_go
 	plugin_control_net_journal::linux_tests::root_journal_interop
+	plugin_control_net_linux::tests::root_live_admin_sequence_matches_go
 	plugin_host_preflight::tests::root_plugin_host_feature_availability_matches_go
 	procmgr_workers::live_tests::root_live_go_rust_userspace_hand_off'
 
@@ -977,6 +980,7 @@ root_tests_by_hand='
 # anywhere. Parts take turns over the sorted names.
 run_root_tests() {
 	require_core_dataplane
+	require_command ethtool
 	need_app_test
 	part=${1:-1/1}
 	case "$part" in
