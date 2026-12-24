@@ -97,7 +97,16 @@
   app.authFetch = async function authFetch(path, init, options) {
     const request = Object.assign({ credentials: 'same-origin' }, init || {});
     request.headers = app.authHeaders(request.method || 'GET', request.headers, options);
-    const response = await fetch(path, request);
+    let response;
+    try {
+      response = await fetch(path, request);
+      // A proxy in front of the panel answers for a host that is down; the host's own answers have the header.
+      app.hostReached = ![502, 503, 504].includes(response.status) || !!(response.headers && typeof response.headers.get === 'function' && response.headers.get('X-Veer-Read-Only'));
+    } catch (error) {
+      // Nobody answered at all; a request the page gave up says nothing.
+      if (error.name !== 'AbortError') app.hostReached = false;
+      throw error;
+    }
     const readOnly = response && response.headers && typeof response.headers.get === 'function' ? response.headers.get('X-Veer-Read-Only') : null;
     if (readOnly === '1' || readOnly === '0') app.setReadOnly(readOnly === '1');
     if (response.status === 401) {

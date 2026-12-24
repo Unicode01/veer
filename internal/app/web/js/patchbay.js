@@ -66,7 +66,9 @@
   function portLabel(parts) {
     const label = node('span', { className: 'port-label' });
     if (parts[0]) label.appendChild(node('span', { className: 'port-interface', text: parts[0] }));
-    label.appendChild(node('span', { className: 'port-address', text: parts[1] || '—' }));
+    // A long IPv6 address breaks between its groups, not inside one.
+    const address = String(parts[1] || '—').match(/[^:]*:|[^:]+$/g) || [];
+    label.appendChild(node('span', { className: 'port-address', children: address.length > 2 ? address.flatMap((group) => [document.createTextNode(group), node('wbr')]) : [document.createTextNode(parts[1] || '—')] }));
     if (parts[2]) label.appendChild(node('strong', { className: 'port-number', text: ':' + parts[2] }));
     label.title = parts.filter(Boolean).join(' · ');
     return label;
@@ -115,6 +117,7 @@
         items.push(...part);
         total = part.length && !Array.isArray(payload) ? Number(payload.total) || 0 : 0;
       }
+      await readCounting().catch(() => {});
       const seen = new Set();
       let totalIn = 0;
       let totalOut = 0;
@@ -172,6 +175,20 @@
     return svg;
   }
 
+  // Kernel-forwarded traffic is only counted with the setting on. Without it a
+  // busy row has zeros too, so a zero is no figure. The flag is read apart from
+  // the diagnostics page's view, and again now and then: a restart changes it.
+  const counting = { at: 0, off: false };
+  async function readCounting() {
+    if (Date.now() - counting.at < 60000) return;
+    counting.at = Date.now();
+    const response = await app.authFetch('/api/kernel/runtime', { cache: 'no-store' }, { background: true });
+    if (response.ok) counting.off = (await response.json()).traffic_stats === false;
+  }
+  function uncounted(cfg, item) {
+    return counting.off && (cfg.state === 'egressNATs' || (cfg.state !== 'sites' && item.effective_engine === 'kernel'));
+  }
+
   function trafficNode(cfg, item) {
     const slot = trafficFor(cfg).byId.get(Number(item.id));
     const flowing = !!(slot && slot.rate > 0 && item.enabled !== false);
@@ -181,7 +198,7 @@
       return box;
     }
     box.appendChild(sparkline(slot ? slot.samples : [], { live: flowing }));
-    box.appendChild(node('span', { className: 'traffic-rate mono' + (flowing ? '' : ' is-idle'), text: slot ? (flowing ? app.formatSpeed(slot.rate) : text('patchbay.traffic.idle')) : '—' }));
+    box.appendChild(node('span', { className: 'traffic-rate mono' + (flowing ? '' : ' is-idle'), text: slot ? (flowing ? app.formatSpeed(slot.rate) : text(uncounted(cfg, item) ? 'patchbay.traffic.uncounted' : 'patchbay.traffic.idle')) : '—', attrs: { title: uncounted(cfg, item) ? text('patchbay.traffic.uncountedHint') : '' } }));
     return box;
   }
 
@@ -224,8 +241,11 @@
     const items = [];
     if (cfg.stats) {
       const store = trafficFor(cfg);
-      items.push(kpiNode(text('patchbay.kpi.throughput'), store.ready ? app.formatSpeed(store.in + store.out) : '—', {
-        detail: store.ready ? text('patchbay.kpi.inOut', { in: app.formatSpeed(store.in), out: app.formatSpeed(store.out) }) : '',
+      const none = store.ready && !(store.in + store.out > 0) && rows.some((item) => item.enabled !== false && uncounted(cfg, item));
+      // "In" is what the clients of a forward send to it, and what the LAN sends out through an Egress NAT.
+      const directions = cfg.state === 'egressNATs' ? 'patchbay.kpi.upDown' : 'patchbay.kpi.inOut';
+      items.push(kpiNode(text('patchbay.kpi.throughput'), store.ready && !none ? app.formatSpeed(store.in + store.out) : '—', {
+        detail: none ? text('patchbay.traffic.uncounted') : store.ready ? text(directions, { in: app.formatSpeed(store.in), out: app.formatSpeed(store.out) }) : '',
         className: 'kpi-hero route-' + cfg.color,
         chart: sparkline(store.total, { width: 160, height: 32, live: store.in + store.out > 0 })
       }));
@@ -560,6 +580,7 @@
     const caps = app.state.kernelRuntime && app.state.kernelRuntime.data && app.state.kernelRuntime.data.kernel_capabilities;
     const host = app.hostSummary || caps || {};
     const platform = [host.os, host.arch].filter(Boolean).join(' / ');
+    shell.host.classList.toggle('is-unread', !app.hostAnswered || app.hostReached === false);
     app.setText(app.$('hostName'), host.name || window.location.hostname || 'Veer');
     app.$('hostName').title = app.$('hostName').textContent;
     app.setText(app.$('hostPlatform'), platform || '—');
@@ -794,6 +815,9 @@
       const status = cells[cells.length - 2];
       status.className = 'resource-status';
       status.dataset.label = text('patchbay.column.status');
+      // A network says what the figures above count it as, not only that it is switched on.
+      const networkStatus = { live: ['badge-running', 'status.running'], attention: ['badge-error', 'status.error'] }[state];
+      if (cfg.state === 'managedNetworks' && networkStatus) status.replaceChildren(app.createBadgeNode(networkStatus[0], text(networkStatus[1])));
       // Name cell: a fixed first line (name, id, tag) and at most one second line, the runtime
       // reason when there is one, otherwise a single line of detail tags. Rows never exceed two lines.
       const label = item.remark || item.name || item.domain || '';
@@ -810,7 +834,7 @@
         // Tags come from the network itself; the CIDR is already in the route, so it is not repeated.
         const children = Array.isArray(item.child_interfaces) ? item.child_interfaces.length : Number(item.child_interface_count) || 0;
         meta.push(text('managedNetwork.list.targets') + ' ' + children);
-        if (item.ipv4_enabled !== false && (item.ipv4_pool_start || item.ipv4_pool_end)) meta.push('DHCPv4');
+        if (item.ipv4_enabled !== false && item.ipv4_cidr) meta.push('DHCPv4');
         if (item.ipv6_enabled !== false) meta.push('IPv6 ' + (item.ipv6_assignment_mode === 'prefix_64' ? '/64' : '/128'));
         if (item.auto_egress_nat !== false && item.generated_egress_nat) meta.push(text('managedNetwork.form.autoEgressNAT'));
         if (item.remark) meta.push(item.remark);

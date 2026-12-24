@@ -95,6 +95,8 @@
 .nav-group { color: var(--ink-3); font-size: 10.5px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; }
 .patchbay .tab.active { font-weight: 600; }
 .host-card strong { display: flex; align-items: center; gap: 8px; }
+/* The dot is live only while the host answers. */
+.host-card.is-unread strong::before { background: var(--line-strong); box-shadow: none; }
 .host-card strong::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: var(--r-pill); background: var(--live); box-shadow: 0 0 0 3px var(--live-soft); }
 
 @media (max-width: 859px) {
@@ -109,6 +111,7 @@
     .patchbay .resource-table .cell-select input { margin-top: 6px; }
     .patchbay .resource-table .resource-name { padding-top: 4px; }
     /* No tooltip under a finger: the reason has up to four lines here. */
+    .resource-meta { height: auto; }
     .resource-reason { display: -webkit-box; overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
     .patchbay .resource-table tbody tr:hover:not(:has(input:checked)) { background: transparent; }
     .patchbay .resource-table tbody tr:has(input:checked) { box-shadow: -8px 0 var(--accent-soft), 8px 0 var(--accent-soft); }
@@ -225,6 +228,7 @@
 .patchbay .plugin-header-actions button { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 14px; border-radius: var(--r-md); font-size: var(--fs-md); font-weight: 500; }
 .patchbay .plugin-header-actions .mini-btn { border-color: var(--line-strong); background: var(--surface); color: var(--ink); }
 .patchbay .plugin-header-actions .mini-btn:hover { background: var(--surface-2); color: var(--ink); }
+.patchbay .plugin-header-actions .mini-btn-danger, .patchbay .plugin-header-actions .mini-btn-danger:hover { border-color: var(--danger-border); color: var(--danger); }
 /* Mirrored plugin buttons look disabled the way they do inside the page. */
 .patchbay .plugin-header-actions button:disabled { opacity: .52; cursor: not-allowed; }
 .patchbay .plugin-header-actions .mini-btn:disabled:hover { background: var(--surface); }
@@ -344,6 +348,7 @@
 .plugin-manager-body :is(.mini-btn, .ghost-btn, .btn-cancel) { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 12px; }
 
 /* Diagnostics summary: hairline-separated cells like the KPI strip, status as a dot and a word. */
+.kernel-runtime-summary:empty { display: none; }
 .kernel-runtime-summary { gap: 0; margin: 0 0 20px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); align-items: stretch; }
 .kernel-runtime-card { gap: 6px; padding: 16px 20px; border: 0; border-left: 1px solid var(--line); border-radius: 0; background: transparent; box-shadow: none; }
 .kernel-runtime-card:first-child { padding-left: 0; border-left: 0; }
@@ -475,7 +480,7 @@
 /* A long name breaks between its words before the table outgrows the page. */
 .patchbay .stats-table:not(#egressNATStatsTable) td:nth-child(2) { min-width: 120px; max-width: 280px; font-weight: 500; overflow-wrap: anywhere; white-space: normal; }
 .stats-table .stats-inline-compact { display: inline; }
-.stats-target-cell { max-width: 260px; }
+.stats-target-cell { max-width: 290px; }
 .stats-target-sub { font-size: var(--fs-xs); }
 #egressNATStatsTable td:first-child > span { display: block; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
 
@@ -534,8 +539,9 @@
     #devicesTable .device-cell { grid-column: 1 / 8; grid-row: 1; }
     #devicesTable .device-name { max-width: none; overflow-wrap: anywhere; white-space: normal; }
     #devicesTable .device-state { grid-column: 8 / -1; grid-row: 1; justify-self: end; margin-right: 36px; }
-    #devicesTable tr:has(.device-status > :nth-child(2)) .device-cell { grid-column-end: 6; }
-    #devicesTable tr:has(.device-status > :nth-child(2)) .device-state { grid-column-start: 6; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) .device-cell { grid-column-end: 10; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) .device-state { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin-right: 0; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) :is(.device-addresses, .device-interface) { grid-row: 3; }
     #devicesTable tr:has(> .cell-actions:empty) .device-state { margin-right: 0; }
     #devicesTable .device-status { flex-wrap: wrap; justify-content: flex-end; min-height: 28px; align-items: center; }
     #devicesTable .cell-actions { grid-column: 10 / -1; grid-row: 1; justify-self: end; }

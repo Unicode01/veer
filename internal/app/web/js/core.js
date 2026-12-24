@@ -880,6 +880,7 @@
       const resp = await app.apiCall('GET', '/api/host-network');
       app.hostNetworkInterfaces = Array.isArray(resp && resp.interfaces) ? resp.interfaces : [];
       app.hostSummary = resp && resp.host || null;
+      app.hostAnswered = true;
       if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
       if (typeof app.refreshManagedNetworkInterfaceSelectors === 'function') {
         app.refreshManagedNetworkInterfaceSelectors({ preservePrefix: true });
@@ -888,6 +889,7 @@
         app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: true });
       }
     } catch (e) {
+      app.hostAnswered = false;
       if (e.message !== 'unauthorized') console.error('load host network:', e);
     }
   };

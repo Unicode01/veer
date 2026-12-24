@@ -2056,8 +2056,8 @@ test('LAN page offers this router as DNS only where DNS Core serves the bridge a
   await page.screenshot({ path: testInfo.outputPath('lan-local-dns.png'), fullPage: true });
 });
 
-test('bundled plugin pages turn off their write buttons in read-only mode', async ({ page }, testInfo) => {
-  // Ten pages, each with every enabled button clicked: about 35 s on a phone viewport.
+// In two halves: ten pages, each with every enabled button clicked, take about 35 s on a phone viewport.
+for (const [part, first] of [['', 0], [', the other five', 5]]) test('bundled plugin pages turn off their write buttons in read-only mode' + part, async ({ page }, testInfo) => {
   test.setTimeout(70000);
   const ids = ['router_wizard', 'wan_core', 'lan_core', 'pppoe_client', 'vtolocal', 'packet_observer', 'firewall', 'vpn_core', 'dns_core', 'qos'];
   // What the host still runs in read-only mode: runtime queries and actions
@@ -2076,6 +2076,8 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
   expect([...allowed.vpn_core]).toContain('health_check');
   expect([...allowed.pppoe_client]).toContain('debug_stats');
   let flag = '1';
+  const visited = plugins.slice(first, first + 5);
+  expect(visited).toHaveLength(5);
   const refused = [];
   await openDashboard(page, testInfo);
   await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins }, headers: { 'X-Veer-Read-Only': flag } }));
@@ -2099,7 +2101,7 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
   await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(true);
   const hint = /veer readonly off/;
   const disabledOn = {};
-  for (const plugin of plugins) {
+  for (const plugin of visited) {
     const tab = 'plugin-' + plugin.ui.page;
     await navigatePage(page, tab);
     const panel = page.locator('#tab-' + tab);
@@ -2138,7 +2140,7 @@ test('bundled plugin pages turn off their write buttons in read-only mode', asyn
   await page.route('**/api/tags', (route) => route.fulfill({ json: [], headers: { 'X-Veer-Read-Only': '0' } }));
   await page.evaluate(() => window.VeerApp.authFetch('/api/tags'));
   await expect.poll(() => page.evaluate(() => window.VeerApp.state.readOnly)).toBe(false);
-  for (const plugin of plugins) {
+  for (const plugin of visited) {
     const tab = 'plugin-' + plugin.ui.page;
     await navigatePage(page, tab);
     const panel = page.locator('#tab-' + tab);
@@ -3269,7 +3271,7 @@ test('devices page shows rates from two samples, connections and host names as t
   await page.evaluate(() => window.VeerApp.loadDevices());
   const notice = page.locator('#devicesNotice');
   await expect(notice).toBeVisible();
-  await expect(notice).toHaveText(zh ? '终端表未开启，速率、累计流量和连接数暂不可用；在配置文件中开启终端表并重启后即可查看。' : 'The device table is off, so rates, totals and connections are unavailable. Turn it on in the configuration file and restart to see them.');
+  await expect(notice).toHaveText(zh ? '终端表未开启，速率、累计流量和连接数暂不可用；在“设置”里打开“按终端统计”并重启后即可查看。' : 'The device table is off, so rates, totals and connections are unavailable. Turn on "Per-device accounting" under Settings and restart to see them.');
   await expect(notice).not.toContainText('device_table');
   // A quiet hint: as wide as its text, in the page's neutral colours.
   const look = await notice.evaluate((el) => {
@@ -3288,7 +3290,7 @@ test('devices page shows rates from two samples, connections and host names as t
   await page.screenshot({ path: testInfo.outputPath('devices-page-table-off-dark.png'), fullPage: true });
   await page.evaluate(() => window.VeerApp.setTheme('light'));
   await expect(page.locator('#devicesBody td.device-connections')).toHaveText(['-', '-', '-']);
-  await expect(kpis.nth(1)).toHaveText('-');
+  await expect(kpis.nth(1)).toHaveText('—');
   await expectNoPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('devices-page-table-off.png'), fullPage: true });
   // The cross puts the notice away, and it stays away when the page refreshes.
@@ -3297,7 +3299,7 @@ test('devices page shows rates from two samples, connections and host names as t
   await closeNotice.click();
   await expect(notice).toBeHidden();
   await page.evaluate(() => window.VeerApp.loadDevices());
-  await expect(kpis.nth(1)).toHaveText('-');
+  await expect(kpis.nth(1)).toHaveText('—');
   await expect(notice).toBeHidden();
 
   // The page has its own address.
@@ -3398,7 +3400,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await page.locator('#deviceLimitDownload').press('Enter');
   await expect(dialog).toBeHidden();
   expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: false } });
-  await expect(laptop.locator('.device-status .badge-warning')).toHaveText(L('限速 ↑2.5 ↓10', 'Limited ↑2.5 ↓10'));
+  await expect(laptop.locator('.device-status .badge-warning')).toHaveText(L('限速 ↑2.5 ↓10 Mbit/s', 'Limited ↑2.5 ↓10 Mbit/s'));
   // Escape closes the dialog without a write.
   await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
   await expect(page.locator('#deviceLimitUpload')).toHaveValue('2.5');
@@ -5603,6 +5605,29 @@ test('every list follows a language switch at once', async ({ page }, testInfo) 
 });
 
 test('the traffic statistics say that they are loading or could not be read, and keep what was read', async ({ page }, testInfo) => {
+test('the refresh button of a plugin page follows a language switch', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await navigatePage(page, 'plugin-firewall');
+  // Seen on a page that has no buttons of its own there, and while a page starts.
+  const button = page.locator('#tab-plugin-firewall .plugin-page-toolbar .btn-reload-plugin-page');
+  await holdPolling(page);
+  for (const [locale, label] of [['en-US', 'Refresh Plugins'], ['zh-CN', '刷新插件']]) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    await expect(button).toHaveText(label);
+  }
+});
+
+test('the Devices page says which traffic its figures cover', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await navigatePage(page, 'devices');
+  for (const [locale, text] of [['en-US', 'IPv4 traffic through Egress NAT only'], ['zh-CN', '只算经出向 NAT 上网的 IPv4 流量']]) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    await expect(page.locator('#pageDescription')).toContainText(text);
+    await expect(page.locator('#pageDescription')).toBeVisible();
+  }
+  await expectNoPageOverflow(page);
+});
+
   const zh = !testInfo.project.name.startsWith('mobile');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await installDashboardFixtures(page, zh ? 'zh-CN' : 'en-US');
@@ -5670,4 +5695,44 @@ test('the traffic statistics say that they are loading or could not be read, and
     await expect(page.locator('#' + hint)).toBeHidden();
   }
   allowMissingFixtures(page, /status of 500|statistics are down/);
+});
+
+test('the kernel card says that it could not be read and tries again', async ({ page }, testInfo) => {
+  const zh = !testInfo.project.name.startsWith('mobile');
+  let down = true;
+  await openDashboard(page, testInfo);
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: {} }));
+  await page.route('**/api/kernel/runtime', (route) => down
+    ? route.fulfill({ status: 500, json: { error: 'the runtime is starting' } })
+    : route.fulfill({ json: { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: false, engines: [{ name: 'tc', available: true, loaded: true, active_entries: 2 }] } }));
+  await navigatePage(page, 'diagnostics');
+  await page.evaluate(() => window.VeerApp.loadKernelRuntime());
+  const empty = page.locator('#noKernelRuntime');
+  await expect(empty.locator('.empty-title')).toHaveText(zh ? /没有读取成功/ : /could not be read/);
+  await expect(page.locator('#kernelRuntimeSummary')).toBeHidden();
+  down = false;
+  await empty.getByRole('button', { name: zh ? '重试' : 'Retry' }).click();
+  await expect(empty).toBeHidden();
+  await expect(page.locator('#kernelRuntimeBody tr')).toHaveCount(1);
+  await expect(page.locator('#kernelRuntimeSummary')).toBeVisible();
+  allowMissingFixtures(page, /status of 500|the runtime is starting/);
+});
+
+test('the host card has no green light before the host answers', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const card = page.locator('.host-card');
+  await expect(card).not.toHaveClass(/is-unread/);
+  await page.route('**/api/host-network', (route) => route.fulfill({ status: 500, json: { error: 'the database file is locked' } }));
+  await page.reload();
+  await expect(card).toHaveClass(/is-unread/);
+  const colour = await card.evaluate((el) => {
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--live)';
+    const green = getComputedStyle(probe).color;
+    probe.remove();
+    return { dot: getComputedStyle(el.querySelector('strong'), '::before').backgroundColor, green };
+  });
+  expect(colour.dot).not.toBe(colour.green);
+  expect(colour.dot).toMatch(/^rgb/);
+  allowMissingFixtures(page, /status of 500|database file is locked/);
 });

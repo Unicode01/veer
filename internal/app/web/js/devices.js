@@ -318,7 +318,7 @@
         if (counted(device) && device.connections != null) connections = (connections || 0) + Number(device.connections);
       });
     }
-    const none = app.t('common.dash');
+    const none = '—';
     app.patchChildren(box, [
       kpi(app.t('devices.kpi.online'), app.listUnread(app.el.noDevices) ? none : online.toLocaleString() + ' / ' + list.length.toLocaleString()),
       kpi(app.t('devices.kpi.upload'), up == null ? none : app.formatSpeed(up)),

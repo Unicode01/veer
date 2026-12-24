@@ -242,6 +242,16 @@ function createHarness() {
         return params[name] == null ? '' : String(params[name]);
       });
     },
+    updateEmptyState(node, options) {
+      node.textContent = options.message || '';
+      node.style.display = 'block';
+    },
+    hideEmptyState(node) {
+      node.style.display = 'none';
+    },
+    noteListLoad() {
+      return false;
+    },
     translateRuntimeReason(value) {
       return String(value || '').trim();
     },

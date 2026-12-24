@@ -161,3 +161,79 @@ test('a long name of the panel certificate breaks inside its card', async ({ pag
     expect(at, 'at ' + width).toEqual({ outside: 0, short: [1, 1], page: 0 });
   }
 });
+
+// Traffic the kernel forwards is only counted when the settings say so. Then
+// its zeros are no figures: the row says that nothing was counted, not "Idle".
+test('a list tells traffic that is not counted from none', async ({ page }, testInfo) => {
+  await openLists(page, testInfo, 'en-US');
+  const rules = listFixtures()['/api/rules']().slice(1, 4).map((rule, i) => ({ ...rule, effective_engine: i === 1 ? 'userspace' : 'kernel', effective_kernel_engine: i === 1 ? '' : 'tc' }));
+  let counted = false, busy = false;
+  const flows = (key, items) => ({ page: 1, page_size: 500, total: items.length, items: items.map((item) => ({ [key]: item.id, total_conns: 9, speed_in: busy ? 1e6 : 0, speed_out: busy ? 3e6 : 0, bytes_in: 0, bytes_out: 0 })) });
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: { available: true, traffic_stats: counted, engines: [] } }));
+  await page.route('**/api/rules', (route) => route.fulfill({ json: rules }));
+  await page.route('**/api/rules/stats**', (route) => route.fulfill({ json: flows('rule_id', rules) }));
+  await page.route('**/api/egress-nats/stats**', (route) => route.fulfill({ json: flows('egress_nat_id', listFixtures()['/api/egress-nats']()) }));
+  await page.reload();
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  const zh = testInfo.project.name.startsWith('desktop'), L = (a, b) => zh ? a : b;
+  const show = async (tab) => {
+    await page.evaluate((tab) => window.VeerApp.activateTab(tab, { persist: false }), tab);
+    await page.evaluate(() => window.VeerApp.refreshActiveTab());
+  };
+  await show('rules');
+  const rate = (table, row) => page.locator('#' + table + ' tbody tr').nth(row).locator('.traffic-rate');
+  await expect(rate('rulesTable', 0)).toHaveText(L('未统计', 'Not counted'));
+  await expect(rate('rulesTable', 0)).toHaveAttribute('title', L(/设置/, /Settings/));
+  // A rule served outside the kernel is counted either way.
+  await expect(rate('rulesTable', 1)).toHaveText(L('无流量', 'Idle'));
+  const throughput = page.locator('.kpi').filter({ visible: true }).first();
+  await expect(throughput).toContainText('—');
+  await expect(throughput).toContainText(L('未统计', 'Not counted'));
+
+  // An Egress NAT sends out what the LAN uploads, and its strip says so.
+  counted = busy = true;
+  await page.reload();
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await show('egress-nats');
+  await expect(rate('egressNATsTable', 0)).toHaveText('3.8 MB/s');
+  await expect(throughput).toContainText(/↑ 5\.7 MB\/s\s+↓ 17 MB\/s/);
+});
+
+test('a managed network that runs says so, and one that failed too', async ({ page }, testInfo) => {
+  await openLists(page, testInfo, 'en-US');
+  const networks = listFixtures()['/api/managed-networks']();
+  networks[1].ipv4_runtime_status = 'error';
+  networks[1].ipv4_runtime_detail = 'dhcpv4: bind: address already in use';
+  networks[2].enabled = false;
+  await page.route('**/api/managed-networks', (route) => route.fulfill({ json: networks }));
+  await showList(page, 'managed-networks');
+  const badge = (row) => page.locator('#managedNetworksTable tbody tr').nth(row).locator('.badge').first();
+  await expect(badge(0)).toHaveText('Running');
+  await expect(badge(1)).toHaveText('Error');
+  await expect(badge(2)).toHaveText('Disabled');
+});
+
+test('on a phone the badges of a device leave its name, addresses and menu alone', async ({ page }, testInfo) => {
+  await openLists(page, testInfo, 'zh-CN');
+  for (const locale of ['zh-CN', 'en-US']) {
+    await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+    for (const width of [360, 390, 430]) {
+      await page.setViewportSize({ width, height: 844 });
+      await showList(page, 'devices');
+      const touching = await page.locator('#devicesTable tbody tr').evaluateAll((rows) => rows.flatMap((row) => {
+        const status = row.querySelector('.device-status').closest('td');
+        // The boxes of the text and the buttons of the other cells.
+        const others = [...row.cells].filter((cell) => cell !== status && cell.checkVisibility()).flatMap((cell) => {
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          return [...range.getClientRects()].map((r) => ({ r, text: cell.textContent.trim() }));
+        });
+        return [...status.querySelectorAll('.badge')].flatMap((badge) => {
+          const a = badge.getBoundingClientRect();
+          return others.filter(({ r }) => Math.min(a.right, r.right) - Math.max(a.left, r.left) > 1 && Math.min(a.bottom, r.bottom) - Math.max(a.top, r.top) > 1).map((b) => badge.textContent + ' over ' + b.text);
+        });
+      }));
+      expect.soft(touching, locale + ' at ' + width).toEqual([]);
+    }
+  }
+});

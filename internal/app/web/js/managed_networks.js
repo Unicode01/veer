@@ -762,7 +762,12 @@
     const button = app.el.managedNetworkRuntimeStatusBtn;
     if (!button) return;
 
-    const status = app.state.managedNetworkRuntimeReloadStatus || {};
+    // Not read (yet): nothing is known, not even that there was no reload.
+    if (!app.state.managedNetworkRuntimeReloadStatus) {
+      button.hidden = true;
+      return;
+    }
+    const status = app.state.managedNetworkRuntimeReloadStatus;
     const badge = managedNetworkRuntimeReloadBadgeInfo(status);
     const detailText = managedNetworkRuntimeReloadTooltipLines(status).join('\n');
 
@@ -1241,7 +1246,7 @@
     const reservationCount = managedNetworkReservationCount(item);
     const badges = [];
     const runtime = runtimeStatusInfo(item.ipv4_runtime_status, item.enabled !== false);
-    if (item.ipv4_pool_start || item.ipv4_pool_end) {
+    if (item.ipv4_cidr) {
       badges.push(app.createBadgeNode('badge-' + runtime.badge, 'DHCP', title));
     }
     if (reservationCount > 0) {

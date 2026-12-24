@@ -73,6 +73,22 @@
     return params.toString();
   }
 
+  // Without the kernel's counters a busy entry has zeros too: no figure then,
+  // and the reason in the tip. What a proxy process forwards is always counted.
+  function trafficCell(value, format, kernel) {
+    const runtime = app.state.kernelRuntime && app.state.kernelRuntime.data;
+    if (Number(value) > 0 || !kernel || !runtime || runtime.traffic_stats !== false) return app.createCell(format(value));
+    const none = app.emptyCellNode('stat-muted');
+    none.title = app.t('patchbay.traffic.uncountedHint');
+    return app.createCell(none);
+  }
+  function trafficCells(stats, kernel) {
+    return [
+      trafficCell(stats.speed_in, app.formatSpeed, kernel), trafficCell(stats.speed_out, app.formatSpeed, kernel),
+      trafficCell(stats.bytes_in, app.formatBytes, kernel), trafficCell(stats.bytes_out, app.formatBytes, kernel)
+    ];
+  }
+
   function findRuleConfig(ruleID) {
     const list = app.state && app.state.rules && Array.isArray(app.state.rules.data)
       ? app.state.rules.data
@@ -1941,7 +1957,7 @@
       app.patchChildren(el.kernelRuntimeSummary, []);
       app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
       pruneKernelRuntimeDismissedNotes({});
-      el.noKernelRuntime.style.display = 'block';
+      app.updateEmptyState(el.noKernelRuntime, { message: app.t('kernel.runtime.empty') });
       app.toggleTableVisibility('kernelRuntimeTable', false);
       return;
     }
@@ -2157,12 +2173,12 @@
 
     if (!engines.length) {
       app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
-      el.noKernelRuntime.style.display = 'block';
+      app.updateEmptyState(el.noKernelRuntime, { message: app.t('kernel.runtime.empty') });
       app.toggleTableVisibility('kernelRuntimeTable', false);
       return;
     }
 
-    el.noKernelRuntime.style.display = 'none';
+    app.hideEmptyState(el.noKernelRuntime);
     app.toggleTableVisibility('kernelRuntimeTable', true);
 
     const rows = engines.map((engine) => {
@@ -2217,10 +2233,7 @@
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
       tr.appendChild(app.createCell(String(s.rejected_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
+      trafficCells(s, !!rule && rule.effective_engine === 'kernel').forEach((cell) => tr.appendChild(cell));
       return tr;
     });
     app.renderRows('ruleStats', el.ruleStatsBody, rows);
@@ -2252,10 +2265,7 @@
       tr.appendChild(app.createCell(siteStatsTargetCellNode(site)));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
+      trafficCells(s, false).forEach((cell) => tr.appendChild(cell));
       return tr;
     });
     app.renderRows('siteStats', el.siteStatsBody, rows);
@@ -2288,10 +2298,7 @@
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
       tr.appendChild(app.createCell(String(s.rejected_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
+      trafficCells(s, !!range && range.effective_engine === 'kernel').forEach((cell) => tr.appendChild(cell));
       return tr;
     });
     app.renderRows('rangeStats', el.rangeStatsBody, rows);
@@ -2342,10 +2349,7 @@
       ));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
+      trafficCells(s, true).forEach((cell) => tr.appendChild(cell));
       return tr;
     });
     app.renderRows('egressNATStats', el.egressNATStatsBody, rows);
@@ -2408,12 +2412,22 @@
     // The memory view is only read for the diagnostics page, in step with the runtime view.
     const memoryLoad = app.state.activeTab === 'diagnostics' ? readKernelMemory() : Promise.resolve();
     try {
+      const counted = (data) => !data || data.traffic_stats !== false;
+      const before = counted(app.state.kernelRuntime.data);
       app.state.kernelRuntime.data = await app.apiCall('GET', '/api/kernel/runtime');
+      // The tables below tell traffic that is not counted from none (trafficCell).
+      if (before !== counted(app.state.kernelRuntime.data)) {
+        app.renderRuleStatsTable();
+        app.renderRangeStatsTable();
+        app.renderEgressNATStatsTable();
+      }
       await memoryLoad;
       app.applyKernelFeatureVisibility(app.state.kernelRuntime.data);
       syncKernelRuntimeDismissedNotes(app.state.kernelRuntime.data);
+      app.noteListLoad(app.el.noKernelRuntime);
       app.renderKernelRuntime();
     } catch (e) {
+      if (app.noteListLoad(app.el.noKernelRuntime, e)) app.renderKernelRuntime();
       if (e.message !== 'unauthorized') console.error('load kernel runtime:', e);
     }
   };

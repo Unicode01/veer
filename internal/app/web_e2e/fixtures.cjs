@@ -214,6 +214,7 @@ const apiFixtures = new Map([
   ['/api/egress-nats', []],
   ['/api/ipv6-assignments', []],
   ['/api/devices', { enabled: false, capacity: 0, sampled_at_ms: 0, devices: [] }],
+  ['/api/kernel/runtime', { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: true, engines: [] }],
   ['/api/plugins', pluginCatalog],
   ['/api/workers', { binary_hash: '0123456789abcdef', workers: [] }]
 ]);

@@ -30,7 +30,7 @@
             document.documentElement.style.colorScheme = resolved;
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=20261223-9">
+    <link rel="stylesheet" href="style.css?v=20261224-1">
 </head>
 <body>
     <div id="tokenModal" class="modal auth-modal" aria-hidden="true">
@@ -927,7 +927,7 @@
                     </div>
                     <div class="form-row">
                         <div class="form-group form-actions">
-                            <button type="submit" id="egressNATSubmitBtn" data-i18n="egressNAT.form.submit.add">Add Takeover</button>
+                            <button type="submit" id="egressNATSubmitBtn" data-i18n="egressNAT.form.submit.add">Add Egress NAT</button>
                             <button type="button" id="egressNATCancelBtn" class="btn-cancel" style="display:none" data-i18n="common.cancelEdit">Cancel</button>
                         </div>
                     </div>
@@ -935,7 +935,7 @@
             </section>
 
             <section class="rule-list">
-                <h2 data-i18n="egressNAT.list.title">Egress NAT Takeover</h2>
+                <h2 data-i18n="egressNAT.list.title">Egress NAT</h2>
                 <div class="table-toolbar">
                     <div class="table-toolbar-main">
                         <input type="search" id="egressNATsSearchInput" class="table-search" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="search" aria-controls="egressNATsTable" data-i18n-placeholder="search.egressNATs.placeholder" placeholder="Search parent, child, uplink, source IP...">
@@ -964,7 +964,7 @@
                 <div id="egressNATsPagination" class="table-pagination" hidden></div>
                 <div id="noEgressNATs" class="empty-hint" data-load="loadEgressNATs">
                     <p class="empty-title" data-i18n="common.loading">Loading...</p>
-                    <button type="button" id="emptyAddEgressNATBtn" class="mini-btn" hidden data-i18n="empty.action.egressNAT">Create First Takeover</button>
+                    <button type="button" id="emptyAddEgressNATBtn" class="mini-btn" hidden data-i18n="empty.action.egressNAT">Create First Egress NAT</button>
                 </div>
             </section>
         </div>
@@ -1159,7 +1159,9 @@
                         <tbody id="kernelRuntimeBody"></tbody>
                     </table>
                 </div>
-                <p id="noKernelRuntime" class="empty-hint" data-i18n="kernel.runtime.empty">No kernel engine runtime details are available right now.</p>
+                <div id="noKernelRuntime" class="empty-hint" data-load="loadKernelRuntime">
+                    <p class="empty-title" data-i18n="common.loading">Loading...</p>
+                </div>
             </section>
 
             <section class="rule-list">
@@ -1257,10 +1259,10 @@
                                 <th class="sortable" data-table="egressNATStats" data-sort="nat_type" data-i18n="egressNAT.form.natType">NAT Type</th>
                                 <th class="sortable" data-table="egressNATStats" data-sort="current_conns" data-i18n="stats.conns">Conns</th>
                                 <th class="sortable" data-table="egressNATStats" data-sort="total_conns" data-i18n="stats.totalConns">Total Conns</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="speed_in" data-i18n="stats.speedIn">Speed In</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="speed_out" data-i18n="stats.speedOut">Speed Out</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_in" data-i18n="stats.bytesIn">Total In</th>
-                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_out" data-i18n="stats.bytesOut">Total Out</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="speed_in" data-i18n="stats.egressNATs.upload">Upload</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="speed_out" data-i18n="stats.egressNATs.download">Download</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_in" data-i18n="stats.egressNATs.uploaded">Total Upload</th>
+                                <th class="sortable" data-table="egressNATStats" data-sort="bytes_out" data-i18n="stats.egressNATs.downloaded">Total Download</th>
                             </tr>
                         </thead>
                         <tbody id="egressNATStatsBody"></tbody>
@@ -1353,24 +1355,24 @@
         </div>
     </div>
 
-    <script defer src="js/core.js?v=20261223-4"></script>
+    <script defer src="js/core.js?v=20261224-1"></script>
     <script defer src="js/dom.js?v=20261220-3"></script>
-    <script defer src="js/i18n.js?v=20261223-9"></script>
+    <script defer src="js/i18n.js?v=20261224-1"></script>
     <script defer src="js/ui.js?v=20261223-2"></script>
     <script defer src="js/rules.js?v=20261223-3"></script>
     <script defer src="js/sites.js?v=20261223-2"></script>
     <script defer src="js/ranges.js?v=20261223-2"></script>
     <script defer src="js/egress_nats.js?v=20261223-2"></script>
     <script defer src="js/ipv6_assignments.js?v=20261223-2"></script>
-    <script defer src="js/devices.js?v=20261223-5"></script>
-    <script defer src="js/managed_networks.js?v=20261223-3"></script>
+    <script defer src="js/devices.js?v=20261224-1"></script>
+    <script defer src="js/managed_networks.js?v=20261224-1"></script>
     <script defer src="js/workers.js?v=20261222-1"></script>
-    <script defer src="js/plugins.js?v=20261223-4"></script>
+    <script defer src="js/plugins.js?v=20261224-1"></script>
     <script defer src="js/plugin_manager.js?v=20261223-1"></script>
-    <script defer src="js/stats.js?v=20261223-1"></script>
+    <script defer src="js/stats.js?v=20261224-1"></script>
     <script defer src="js/settings.js?v=20261223-1"></script>
-    <script defer src="js/patchbay.js?v=20261223-1"></script>
-    <script defer src="js/auth.js?v=20261223-2"></script>
+    <script defer src="js/patchbay.js?v=20261224-1"></script>
+    <script defer src="js/auth.js?v=20261224-1"></script>
     <script defer src="js/init.js?v=20261223-6"></script>
 </body>
 </html>

@@ -1608,22 +1608,26 @@ select.veer-input {
 :where(details[open] > summary) { margin-bottom: 4px; }
 :where(details[open]) { padding-bottom: 16px; }
 .veer-badge { min-height: 20px; padding: 0 6px; border-radius: var(--veer-radius); background: transparent; color: var(--veer-muted); font: 500 var(--veer-fs-xs) var(--veer-mono); }
-.veer-status { gap: 6px; min-height: 22px; border: 0; }
+.veer-status { gap: 6px; min-height: 22px; border: 0; font-family: var(--veer-sans); }
 .veer-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .veer-status[data-tone="off"] { background: var(--veer-off-bg); color: var(--veer-muted); }
 .veer-status[data-tone="warn"] { background: var(--veer-warn-bg); color: var(--veer-warn); }
 .veer-status[data-tone="error"] { background: var(--veer-danger-soft); color: var(--veer-danger); }
 .veer-table { border: 0; border-radius: 0; background: transparent; }
+.veer-table th.veer-cell-actions { text-align: right; }
 .veer-table th { padding: 10px; background: transparent; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
 .veer-table td { padding: 12px 10px; font-size: var(--veer-fs-md); }
 .veer-table tbody tr:hover td { background: var(--veer-surface-soft); }
 .veer-collection-row { padding: 12px 44px 12px 12px; background: transparent; }
 .veer-empty { padding: 40px 16px; }
 .veer-collection-empty { padding: 4px 0; border: 0; border-radius: 0; background: transparent; color: var(--veer-muted); font-size: var(--veer-fs-sm); }
-.veer-button { font-weight: 500; font-size: var(--veer-fs-md); padding: 0 12px; }
+.veer-button { font-family: inherit; font-weight: 500; font-size: var(--veer-fs-md); padding: 0 12px; }
 .veer-button.secondary { color: var(--veer-text); border-color: var(--veer-border-strong); }
 .veer-button.secondary:hover, .veer-button.secondary:focus { color: var(--veer-text); }
 .veer-input { font-size: var(--veer-fs-md); border-color: var(--veer-border-strong); }
+/* An example is paler than a value, and a locked list as dark as a locked field. */
+.veer-input::placeholder { opacity: .7; }
+.veer-input:disabled { opacity: 1; }
 .veer-input:focus { border-color: var(--veer-muted); box-shadow: 0 0 0 3px var(--veer-primary-soft); }
 @media (max-width: 720px) {
   .veer-page { padding: 0 0 4px; }
@@ -1647,6 +1651,8 @@ select.veer-input {
 .veer-page > .veer-stack > .veer-grid > .veer-stat { padding: 0 16px; border-left: 1px solid var(--veer-border); }
 .veer-page > .veer-stack > .veer-grid > .veer-stat:first-child { padding-left: 0; border-left: 0; }
 .veer-page > .veer-stack > .veer-grid .veer-stat-value { font-size: var(--veer-fs-lg); }
+/* A neighbour with more lines does not pull a label and its value apart. */
+.veer-stat { align-content: start; }
 /* Values are addresses, interfaces and numbers: monospace, and never cut off. */
 .veer-stat-value {
   font-family: var(--veer-mono); font-weight: 500; font-variant-numeric: tabular-nums;
@@ -1667,7 +1673,7 @@ select.veer-input {
 .veer-record-picker:has(> [hidden]) { grid-template-columns: minmax(0, 1fr); }
 textarea.veer-input { min-height: 88px; line-height: 1.6; }
 /* An empty result reads as a dashed box, not a stray line. */
-.veer-card .veer-stack > .veer-desc:only-child {
+.veer-card .veer-stack > .veer-desc:only-child, .veer-card p.veer-empty {
   padding: 16px; border: 1px dashed var(--veer-border-strong); border-radius: var(--veer-radius); text-align: center;
 }
 /* Checkboxes (§6.3): settings that take effect on save use a plain checkbox. */
@@ -1715,6 +1721,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 @media (max-width: 720px) {
   .veer-card > .veer-toolbar:last-child:not(:first-child) .veer-button { flex: 1 1 calc(50% - 4px); }
   .veer-record-picker { grid-template-columns: minmax(0, 1fr); }
+  .veer-card > .veer-toolbar:first-child > div:first-child { flex-basis: 120px; }
 }
 /* Below 680px a table becomes stacked cards (§3.1): the first cell and the status
    cell head the card, the labelled cells follow, the actions close it. */
@@ -1729,7 +1736,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     display: grid; grid-template-columns: minmax(88px, 36%) minmax(0, 1fr); gap: 8px; grid-column: 1 / -1;
     padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere;
   }
-  .veer-table td::before { color: var(--veer-muted); content: attr(data-label); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+  .veer-table td::before { color: var(--veer-muted); content: attr(data-label); font-family: var(--veer-sans); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
   .veer-table td:not([data-label]), .veer-table td[data-label=""] { display: block; }
   .veer-table td:not([data-label])::before, .veer-table td[data-label=""]::before,
   .veer-table td:first-child::before, .veer-table td.veer-cell-status::before, .veer-table td.veer-cell-actions::before { content: none; }
@@ -1761,10 +1768,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 /* Notices (F.notice): a quiet line on the page's own ground. A dot carries the tone, the text keeps
    the secondary ink in both themes, and a close button puts it away. */
 .veer-notice {
-  display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; width: fit-content; max-width: 100%; margin: 0;
+  display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; width: fit-content; max-width: 100%;
   padding: 4px 4px 4px 10px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius);
   background: var(--veer-surface-soft); color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5;
 }
+.veer-notice:not(:has(> .veer-notice-close)) { padding-right: 10px; }
 .veer-notice[hidden] { display: none; }
 .veer-notice::before {
   content: ''; flex: none; width: 6px; height: 6px; margin-top: calc(0.75em + 2px - 3px);
@@ -2241,7 +2249,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     headerTimer = window.setTimeout(function () {
       headerTimer = 0;
       var actions = headerButtons.map(function (button, index) {
-        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), disabled: button.disabled, hidden: button.hidden, title: String(button.title || '').slice(0, 300) };
+        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), danger: button.classList.contains('is-danger'), disabled: button.disabled, hidden: button.hidden, title: String(button.title || '').slice(0, 300) };
       });
       var signature = JSON.stringify(actions);
       if (signature === headerSignature) return;
@@ -2465,16 +2473,19 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return host.h('span', { className: host.classes.badge, text: text, title: title || '' });
   };
   // The pill's tone follows its text, and keeps following it when a page rewrites the label later.
+  // A page that knows the tone gives it: 'live', 'off', 'warn' or 'error'.
   function statusTone(value) {
     var text = String(value || '').toLowerCase();
     if (/error|fail|invalid|conflict|失败|错误|异常|冲突/.test(text)) return 'error';
-    if (/warn|degrad|retry|partial|警告|降级|重试/.test(text)) return 'warn';
-    if (/not[ _]configured|idle|disabled|stopped|inactive|pending|unknown|ing$|空闲|未|已停止|已禁用|已拆除|中$/.test(text)) return 'off';
+    if (/warn|degrad|retry|partial|partly|incomplete|redial|no result|leftover|警告|降级|重试|部分|不完整|重拨|没有收到|残留/.test(text)) return 'warn';
+    if (/(^|[ _])not[ _]|unsaved|idle|disabled|disconnected|stopped|inactive|pending|unknown|deleted|removed|torn down|^(tearing|saving|installing)|ing$|空闲|未|已停止|已禁用|已断开|已拆除|已删除|中$/.test(text)) return 'off';
     return 'live';
   }
-  host.status = function (text) {
+  host.status = function (text, tone) {
     var node = host.h('span', { className: host.classes.status, text: String(text || '').replace(/_/g, ' ') });
-    var sync = function () { node.setAttribute('data-tone', statusTone(node.textContent)); };
+    // The given tone is an attribute too: F.patch takes it to the pill on the page with the new text.
+    if (tone) node.setAttribute('data-tone-set', tone);
+    var sync = function () { node.setAttribute('data-tone', node.getAttribute('data-tone-set') || statusTone(node.textContent)); };
     sync();
     if (typeof MutationObserver === 'function') new MutationObserver(sync).observe(node, { childList: true, characterData: true, subtree: true });
     return node;
@@ -3817,13 +3828,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         return true;
       }
       const actions = payload.actions;
-      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean' || (action.title != null && (typeof action.title !== 'string' || action.title.length > 300))) || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
+      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || (action.danger != null && typeof action.danger !== 'boolean') || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean' || (action.title != null && (typeof action.title !== 'string' || action.title.length > 300))) || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
       const panel = frame.closest && frame.closest('.plugin-page-tab-content');
       const container = panel && panel.querySelector('.plugin-header-actions');
       if (!container) throw pluginRPCFailure('plugin header is unavailable', 409, 'plugin_ui_unavailable');
       app.patchChildren(container, actions.map((action) => {
         const button = app.createNode('button', {
-          className: action.primary ? 'primary-button' : 'mini-btn',
+          className: action.danger ? 'mini-btn mini-btn-danger' : action.primary ? 'primary-button' : 'mini-btn',
           text: action.label,
           attrs: { type: 'button' },
           on: {
@@ -4005,7 +4016,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           app.createNode('button', {
             className: 'mini-btn btn-reload-plugin-page',
             text: app.t('plugins.refresh'),
-            dataset: { pluginTab: page.tabID }
+            dataset: { pluginTab: page.tabID, i18n: 'plugins.refresh' }
           })
         ]
       }),
@@ -4013,11 +4024,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         className: 'plugin-page-notice',
         attrs: { role: 'alert', hidden: '' },
         children: [
-          app.createNode('span', { text: app.t('plugins.page.notLoaded') }),
+          app.createNode('span', { text: app.t('plugins.page.notLoaded'), dataset: { i18n: 'plugins.page.notLoaded' } }),
           app.createNode('button', {
             className: 'mini-btn btn-reload-plugin-page',
             text: app.t('plugins.page.reload'),
-            dataset: { pluginTab: page.tabID }
+            dataset: { pluginTab: page.tabID, i18n: 'plugins.page.reload' }
           })
         ]
       })
@@ -4647,9 +4658,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const update = plugin._pendingUpdate;
       const appliedVersion = update && update.applied_version || plugin.version || '';
       const detectedVersion = update && update.detected_version || '';
-      const versionText = appliedVersion && detectedVersion && appliedVersion !== detectedVersion
+      const knownVersion = appliedVersion && detectedVersion && appliedVersion !== detectedVersion
         ? appliedVersion + ' -> ' + detectedVersion
         : (detectedVersion || appliedVersion);
+      const versionText = knownVersion === 'builtin' ? app.t('plugins.status.builtin') : knownVersion;
       tr.appendChild(app.createCell(versionText ? app.createNode('span', {
         className: 'plugin-text-truncate',
         text: versionText,

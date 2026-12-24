@@ -1787,8 +1787,8 @@ tr.row-pending td {
 .resource-actions > .quick-edit { margin-right: 4px; }
 .resource-actions button { font-size: var(--fs-sm); }
 .resource-row.is-paused .resource-name-line > strong { color: var(--ink-2); }
-.resource-status .badge { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-pill); padding: 3px 8px; font-size: var(--fs-xs); font-weight: 500; }
-.resource-status .badge::before { content: ''; width: 5px; height: 5px; background: currentColor; border-radius: var(--r-pill); flex: 0 0 auto; }
+:is(.resource-status, .device-status) .badge { display: inline-flex; align-items: center; gap: 6px; min-height: 22px; border: 0; border-radius: var(--r-pill); padding: 3px 8px; font-size: var(--fs-xs); font-weight: 500; }
+:is(.resource-status, .device-status) .badge::before { content: ''; width: 5px; height: 5px; background: currentColor; border-radius: var(--r-pill); flex: 0 0 auto; }
 .patch-route { display: flex; align-items: center; min-width: 0; gap: 0; }
 .port-label { display: inline-flex; align-items: baseline; flex-wrap: wrap; min-width: 0; padding: 4px 6px; border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface-2); font: 400 var(--fs-sm)/1.5 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
 .port-interface { color: var(--ink-2); padding-right: 6px; border-right: 1px solid var(--line-strong); margin-right: 6px; overflow-wrap: anywhere; }
