@@ -2421,6 +2421,8 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 | `403` | `locked` | `web_ui_enabled` |
 | `409` | `unavailable` | 当前版本类型没有这个设置 |
 | `422` | `invalid_value`、`invalid_config` | 值超出范围，或者文件改后 Veer 无法加载（例如 `kernel_nat_port_min` 大于 `kernel_nat_port_max`） |
+| `422` | `port_in_use` | 面板无法监听新的 `web_port`，或无法在新的 `web_bind` 上沿用现在的端口：主机上已有别的监听占用 |
+| `422` | `certificate_unreadable` | 要开启 `web_tls`，但 `web_tls_cert_file` 和 `web_tls_key_file` 指向的文件缺失或不能配对 |
 | `409` | `lockout` | 改后会挡住这个请求自己的进入方式：它的登录方式、新的管理员组或 root 设置下的系统账号、它经过的代理、系统账号从其他主机登录所需的 HTTPS，或者请求来自其他主机而面板将只在本机监听。本地套接字（`veer api`）从不被拒绝 |
 
 `POST /api/settings/restart` 重启 Veer，使等待中的设置生效：能热重启时热重启（`kind: hot`，转发不中断），否则重启服务（`cold`）。需要服务管理器（没有时返回 `409` `no_service_manager`）。之后轮询 `GET /readyz`。等待中的恢复也由这次重启完成。

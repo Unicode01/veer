@@ -1166,4 +1166,13 @@ test('risky changes are confirmed and refusals are shown at the setting', async 
   await expect(page.locator('#toastStack')).toContainText('配置文件刚被改过');
   await expect(page.locator('#settingsSaveBar')).toBeVisible();
   await expect.poll(() => asked(server, 'GET config').length).toBeGreaterThan(reads);
+  // A port something else listens on: said under the setting.
+  server.configRefusal = { status: 422, code: 'port_in_use', field: 'web_port', reason: 'is in use on this host' };
+  await page.locator('#cfg-web-port').fill('9443');
+  await page.locator('#settingsSave').click();
+  await expect(page.locator('#toastStack')).toContainText('这个端口在主机上已被占用。');
+  await expect(page.locator('#settingsGeneralBody').getByRole('alert')).toContainText('这个端口在主机上已被占用。');
+  await page.locator('#cfg-web-port').fill('9444');
+  await page.locator('#cfg-web-port').press('Tab');
+  await expect(page.locator('#settingsGeneralBody').getByRole('alert')).toHaveCount(0);
 });

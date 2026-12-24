@@ -2421,6 +2421,8 @@ Refusals have `code` and, for one setting, `field`:
 | `403` | `locked` | `web_ui_enabled` |
 | `409` | `unavailable` | Not in this edition |
 | `422` | `invalid_value`, `invalid_config` | A value out of range, or a file Veer would not load (for example `kernel_nat_port_min` above `kernel_nat_port_max`) |
+| `422` | `port_in_use` | The panel could not listen on the new `web_port`, or on the new `web_bind` with its present port: something else on this host already does |
+| `422` | `certificate_unreadable` | `web_tls` would be turned on, but the files of `web_tls_cert_file` and `web_tls_key_file` are missing or no pair |
 | `409` | `lockout` | The change would turn the request's own way in away: its sign-in method, a system account under the new groups or root setting, the proxy it comes through, HTTPS for a system account from another host, or a panel that would listen only on this host for a request from another one. The local socket (`veer api`) is never refused |
 
 `POST /api/settings/restart` restarts Veer to apply what waits: a hot restart (`kind: hot`, forwarding keeps running) where one is possible, else the service restarts (`cold`). It needs a service manager (`409` `no_service_manager` without one). Then poll `GET /readyz`. A staged restore is applied by the same restart.

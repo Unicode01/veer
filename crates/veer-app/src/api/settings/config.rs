@@ -5,7 +5,7 @@
 //! and other secrets are neither shown nor touched. A change that would
 //! lock out whoever makes it is refused.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,8 +13,9 @@ use veer_gocompat::json::GoValue;
 use veer_gocompat::time::GoTime;
 
 use super::{read_body, reply};
-use crate::api::ApiDeps;
+use crate::api::{api_listen_addr, listen_tcp, ApiDeps};
 use crate::api_listener::api_addr_ip;
+use crate::api_tls::{load_x509_key_pair, resolve_panel_tls_path};
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::host_config::{self as hc, Apply, AutoValues, Field, Kind, LiveConfig};
@@ -154,8 +155,19 @@ fn planned(settings: &HostSettings, d: &ApiDeps, r: &Request, revision: &str, ch
         return Err(refusal(409, "changed", "config.json changed since the page read it: look at it again"));
     }
     let (data, next) = hc::plan_changes(&settings.paths.config_path, &file.data, changes)?;
-    if changes.iter().any(|(key, _)| key == "web_bind") {
+    let changed = |name: &str| changes.iter().any(|(key, _)| key == name);
+    if changed("web_bind") {
         host_address(&next.web_bind)?;
+    }
+    if crate::edition::NET_API {
+        // Without either Veer ends each start before anyone can reach it,
+        // and the service manager starts it again, without end.
+        if changed("web_port") || changed("web_bind") {
+            free_to_listen(&api_listen_addr(Some(&d.cfg)), &api_listen_addr(Some(&next)))?;
+        }
+        if changed("web_tls") && next.web_tls_enabled() {
+            named_certificate(&settings.paths.base_dir, &next)?;
+        }
     }
     // Only a way in the change takes away: one already closed (a session
     // that came in some other way) does not hold up other changes.
@@ -167,13 +179,75 @@ fn planned(settings: &HostSettings, d: &ApiDeps, r: &Request, revision: &str, ch
     Ok((data, next))
 }
 
-/// A listen address this host has (binding it to port 0 tells).
+/// A listen address this host has (binding it to port 0 tells). `::` is
+/// none without IPv6.
 fn host_address(bind: &str) -> Result<()> {
     let Ok(ip) = bind.parse::<IpAddr>() else { return Ok(()) };
-    if ip.is_unspecified() || std::net::UdpSocket::bind((ip, 0)).is_ok() {
+    if std::net::UdpSocket::bind((ip, 0)).is_ok() {
         return Ok(());
     }
     Err(hc::refuse_change(422, "invalid_value", "web_bind", "is not an address of this host"))
+}
+
+/// Whether the panel, which listens on `now`, could listen on `next`.
+fn free_to_listen(now: &str, next: &str) -> Result<()> {
+    if now == next || listen_tcp(next).is_ok() {
+        return Ok(());
+    }
+    let mut field = "web_port";
+    if let (Ok(now), Ok(next)) = (now.parse::<SocketAddr>(), next.parse::<SocketAddr>()) {
+        if now.port() == next.port() {
+            // The panel itself may be all that is in the way.
+            let table = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
+            if !taken_by_another(&[table("/proc/net/tcp"), table("/proc/net/tcp6")], now, next.ip()) {
+                return Ok(());
+            }
+            field = "web_bind";
+        }
+    }
+    Err(hc::refuse_change(422, "port_in_use", field, "is in use on this host"))
+}
+
+/// Whether anything but the panel on `now` keeps `next` from being listened
+/// on with the same port. A listener on `::` beside the panel's own takes
+/// IPv6 only: with IPv4 as well the two could not both be there.
+fn taken_by_another(tables: &[String], now: SocketAddr, next: IpAddr) -> bool {
+    let listeners = tables.iter().flat_map(|table| table.lines()).filter_map(proc_net_listener);
+    listeners.filter(|listener| listener.port() == now.port() && listener.ip() != now.ip()).any(|listener| {
+        let ip = listener.ip();
+        let same_family = ip.is_ipv4() == next.is_ipv4();
+        (next.is_unspecified() && (same_family || next.is_ipv6())) || (same_family && (ip == next || ip.is_unspecified()))
+    })
+}
+
+/// The listener of a line of /proc/net/tcp or tcp6: its address in hex, as
+/// the kernel's 32-bit words in memory, a colon and the port; state 0A.
+fn proc_net_listener(line: &str) -> Option<SocketAddr> {
+    let mut fields = line.split_whitespace().skip(1);
+    let (address, port) = fields.next()?.split_once(':')?;
+    if fields.nth(1)? != "0A" {
+        return None;
+    }
+    let word = |at: usize| u32::from_str_radix(address.get(at..at + 8)?, 16).ok().map(u32::to_ne_bytes);
+    let ip = match address.len() {
+        8 => IpAddr::from(word(0)?),
+        32 => IpAddr::from(<[u8; 16]>::try_from([word(0)?, word(8)?, word(16)?, word(24)?].concat()).ok()?).to_canonical(),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+}
+
+/// The certificate files config.json names, if it does: with those Veer
+/// makes none of its own.
+fn named_certificate(base_dir: &str, next: &Config) -> Result<()> {
+    if next.web_tls_cert_file.is_empty() {
+        return Ok(());
+    }
+    let path = |file: &str| resolve_panel_tls_path(base_dir, file);
+    match load_x509_key_pair(&path(&next.web_tls_cert_file), &path(&next.web_tls_key_file)) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(hc::refuse_change(422, "certificate_unreadable", "web_tls", &format!("{err:#}"))),
+    }
 }
 
 fn locked_out(field: &str, message: &str) -> anyhow::Error {
@@ -278,4 +352,55 @@ pub(super) fn route(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps, settin
 
 pub(super) fn known(parts: &[&str]) -> bool {
     matches!(parts, ["config"] | ["config", "check"] | ["restart"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines as Linux writes them on a little-endian host, where the panel
+    /// listens on 127.0.0.1:8080.
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn another_listener_on_the_port_is_told_from_the_panel() {
+        let line = |address: &str, state: &str| format!("   0: {address}:1F90 00000000:0000 {state} 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n");
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n".to_string();
+        let now: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let panel = head.clone() + &line("0100007F", "0A");
+        let taken = |v4: &str, v6: &str, next: &str| taken_by_another(&[panel.clone() + v4, head.clone() + v6], now, next.parse().unwrap());
+        for next in ["0.0.0.0", "::", "192.0.2.1", "::1"] {
+            assert!(!taken("", "", next), "{next}: only the panel is there");
+            // A connection on the port is no listener.
+            assert!(!taken(&line("010200C0", "01"), "", next), "{next}");
+        }
+        // 192.0.2.1
+        let lan = line("010200C0", "0A");
+        assert_eq!(["0.0.0.0", "::", "192.0.2.1", "192.0.2.2", "::1"].map(|next| taken(&lan, "", next)), [true, true, true, false, false]);
+        // ::, which cannot take IPv4 beside the panel, and ::1.
+        let all = line(&"0".repeat(32), "0A");
+        assert_eq!(["0.0.0.0", "::", "192.0.2.1", "::1"].map(|next| taken("", &all, next)), [false, true, false, true]);
+        let local = line("00000000000000000000000001000000", "0A");
+        assert_eq!(["0.0.0.0", "::", "2001:db8::1", "::1"].map(|next| taken("", &local, next)), [false, true, false, true]);
+        assert_eq!(proc_net_listener(&line("0000000000000000FFFF0000010200C0", "0A")), Some("192.0.2.1:8080".parse().unwrap()));
+        assert_eq!((proc_net_listener(&head), proc_net_listener("")), (None, None));
+    }
+
+    /// The same with real listeners.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_panel_moves_to_every_address_only_when_nothing_else_has_its_port() {
+        let panel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let now = panel.local_addr().unwrap();
+        let every = format!("0.0.0.0:{}", now.port());
+        free_to_listen(&now.to_string(), &every).unwrap();
+        let other = std::net::TcpListener::bind(("127.0.0.2", now.port())).unwrap();
+        for next in [every.clone(), format!("127.0.0.2:{}", now.port())] {
+            let refused = free_to_listen(&now.to_string(), &next).unwrap_err();
+            let refused = refused.downcast_ref::<hc::ChangeRefusal>().unwrap();
+            assert_eq!((refused.code, refused.field.as_str()), ("port_in_use", "web_bind"), "{next}");
+        }
+        free_to_listen(&now.to_string(), &format!("127.0.0.3:{}", now.port())).unwrap();
+        drop(other);
+        free_to_listen(&now.to_string(), &every).unwrap();
+    }
 }

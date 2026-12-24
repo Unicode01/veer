@@ -1250,6 +1250,10 @@
       st.fieldErrors[field.key] = payload.reason || failure(error);
       return t('error.invalid_value', { field: label(field) });
     }
+    if (payload.code === 'port_in_use' || payload.code === 'certificate_unreadable') {
+      st.fieldErrors[field.key] = t('error.' + payload.code, { message: payload.reason || '' });
+      return st.fieldErrors[field.key];
+    }
     if (payload.code === 'lockout') {
       st.fieldErrors[field.key] = optional('lockout.' + field.key) || payload.reason || '';
       return t('error.lockout', { field: label(field) });

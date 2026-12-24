@@ -284,6 +284,47 @@ fn change(revision: &Value, changes: Value) -> String {
     serde_json::json!({ "revision": revision, "changes": changes }).to_string()
 }
 
+/// With either Veer would end each start before the panel answers, and the
+/// service manager would start it again without end.
+#[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
+fn a_port_in_use_and_a_certificate_that_is_gone_are_refused_before_the_restart() {
+    let panel = Panel::new("alpha", "\n  \"web_bind\": \"0.0.0.0\",\n  \"web_tls\": false,\n  \"web_tls_cert_file\": \"own/cert.pem\",\n  \"web_tls_key_file\": \"own/key.pem\",");
+    let path = panel.install.host.config_path.clone();
+    let before = std::fs::read(&path).unwrap();
+    let refused = |changes: Value, code: &str, key: &str| {
+        for (method, route) in [("POST", "/api/settings/config/check"), ("PUT", "/api/settings/config")] {
+            let answer = panel.send(method, route, change(&Value::Null, changes.clone()).as_bytes());
+            assert_eq!((answer.code, answer.body["code"].as_str(), answer.body["field"].as_str()), (422, Some(code), Some(key)), "{method} {changes}: {}", answer.raw.body_string());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    };
+    let saved = |changes: Value| {
+        let answer = panel.send("PUT", "/api/settings/config", change(&Value::Null, changes.clone()).as_bytes());
+        assert_eq!(answer.code, 200, "{changes}: {}", answer.raw.body_string());
+    };
+
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    refused(serde_json::json!({ "web_port": port }), "port_in_use", "web_port");
+    refused(serde_json::json!({ "web_tls": true }), "certificate_unreadable", "web_tls");
+    let own = std::path::PathBuf::from(panel.install.path("own"));
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("cert.pem"), "no certificate").unwrap();
+    std::fs::write(own.join("key.pem"), "no key").unwrap();
+    refused(serde_json::json!({ "web_tls": true }), "certificate_unreadable", "web_tls");
+
+    // Other settings are changed all the same, and these once it is mended.
+    saved(serde_json::json!({"tags": ["edge"]}));
+    let now = GoTime::now().unix_sec();
+    let names = crate::api_tls::PanelCertificateNameSet { dns: vec!["panel.example".into()], ips: Vec::new() };
+    let (cert, key) = crate::api_tls::x509::generate_self_signed("panel.example", &names, now - 3600, now + 86400).unwrap();
+    std::fs::write(own.join("cert.pem"), cert).unwrap();
+    std::fs::write(own.join("key.pem"), key).unwrap();
+    drop(taken);
+    saved(serde_json::json!({"web_port": port, "web_tls": true}));
+}
+
 #[test]
 fn config_json_is_read_checked_and_saved() {
     // The test request comes from another host, to a panel on every address.
@@ -310,16 +351,17 @@ fn config_json_is_read_checked_and_saved() {
 
     // A check writes nothing.
     let before = std::fs::read(&path).unwrap();
-    let checked = panel.post("/api/settings/config/check", &change(&config["revision"], serde_json::json!({"web_port": 9443})));
+    let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    let checked = panel.post("/api/settings/config/check", &change(&config["revision"], serde_json::json!({"web_port": free})));
     assert_eq!((checked.code, &checked.body["ok"]), (200, &Value::from(true)), "{}", checked.raw.body_string());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 
     let saved = panel.send("PUT", "/api/settings/config", change(&config["revision"], serde_json::json!({
-        "web_port": 9443, "tags": ["edge", "lab"], "web_session_idle_minutes": 5, "plugins_resource_limits.control_pids": 80,
+        "web_port": free, "tags": ["edge", "lab"], "web_session_idle_minutes": 5, "plugins_resource_limits.control_pids": 80,
     })).as_bytes());
     assert_eq!(saved.code, 200, "{}", saved.raw.body_string());
     let written = std::fs::read_to_string(&path).unwrap();
-    assert!(written.contains("\"web_port\": 9443") && written.contains(&format!("\"api_key\": \"{WEB_TOKEN}\"")), "{written}");
+    assert!(written.contains(&format!("\"web_port\": {free}")) && written.contains(&format!("\"api_key\": \"{WEB_TOKEN}\"")), "{written}");
     assert!(written.contains("\"unknown_setting\": {\"kept\": [1, 2]}"), "{written}");
     assert!(written.contains("\"plugins_resource_limits\": {\"control_pids\":80}"), "{written}");
     let config = saved.body;
