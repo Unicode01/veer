@@ -28,7 +28,7 @@ Status: the first phase is implemented as described here, the second is a design
 ## 1. Present state (0.14.0)
 
 - Resources: `profiles` (≤8, drafts of exits), `status`, `hook_bindings` (≤2: `tunnel-links`, `tunnel-direct-out`). Leases (`lease_<key>`) and the last apply (`applied_<key>`) are in KV, keys and core configurations in Secrets.
-- Dataplane: the `tunnel_adapter` object translates in both directions between the tunnel interface and the pipeline end of the WAN boundary (a segmented veth or kfuncs direct), and packets without a mapping are dropped.
+- Dataplane: the `tunnel_adapter` object translates in both directions between the tunnel interface and the pipeline end of the WAN boundary (a segmented veth or kfuncs direct), and packets without a mapping are dropped. Since `0.24.4` its map is declared in `state_maps` with `preserve`. Before that it was empty from the moment a hot restart loaded the object until the plugin had started again, and the exits stood still that long: with six plugins 3.4 seconds for an open TCP connection, now 34 milliseconds (`scripts/plugins-box/run.sh together`).
 - An exit gets traffic only when the user chooses the `veerwgN` / `veervpnN` boundary in egress NAT.
 - Proxy cores: sharing links generate a "node + direct" configuration, or native JSON (with listeners, controls, experimental and endpoints removed).
 - Management of cores: downloading, checking, switching and rolling back official releases of Mihomo / sing-box (the host's binary store, raw / gzip / tar.gz).

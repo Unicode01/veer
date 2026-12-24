@@ -28,7 +28,7 @@
 ## 1. 现状（0.14.0）
 
 - 资源：`profiles`（≤8，出口草稿）、`status`、`hook_bindings`（≤2：`tunnel-links`、`tunnel-direct-out`）。租约（`lease_<key>`）、上次应用（`applied_<key>`）在 KV，密钥和核心配置在 Secret。
-- 数据面：`tunnel_adapter` 对象在隧道接口和 WAN 边界的 pipeline 端做双向转接（veth 分段或 kfuncs direct），映射丢失即丢包。
+- 数据面：`tunnel_adapter` 对象在隧道接口和 WAN 边界的 pipeline 端做双向转接（veth 分段或 kfuncs direct），映射丢失即丢包。从 `0.24.4` 起，它的 map 在 `state_maps` 里声明为 `preserve`。在此之前，热重启加载对象后这张 map 是空的，要等插件重新启动才写入，出口在这段时间里不通：装有六个插件时，一条已建立的 TCP 连接停 3.4 秒，现在是 34 毫秒（`scripts/plugins-box/run.sh together`）。
 - 出口要靠用户在出向 NAT 里选 `veerwgN` / `veervpnN` 边界才有流量。
 - 代理核心：分享链接生成"节点 + direct"配置，或原生 JSON（删掉监听、控制、实验、endpoints）。
 - 核心管理：Mihomo / sing-box 官方 Release 下载、校验、切换、回滚（宿主二进制仓库，raw / gzip / tar.gz）。

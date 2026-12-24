@@ -262,6 +262,13 @@
               "type": "tc"
             }
           ],
+          "state_maps": [
+            {
+              "name": "tunnel_links",
+              "policy": "preserve",
+              "schema_version": 1
+            }
+          ],
           "when": {
             "not_feature": "dataplane.kfuncs.handoff.v1"
           }
@@ -274,6 +281,13 @@
               "id": "tc_adapter",
               "section": "tc/veer/pre_forward",
               "type": "tc"
+            }
+          ],
+          "state_maps": [
+            {
+              "name": "tunnel_links",
+              "policy": "preserve",
+              "schema_version": 1
             }
           ],
           "when": {
@@ -289,6 +303,13 @@
               "id": "tc_adapter",
               "section": "tc/veer/pre_forward",
               "type": "tc"
+            }
+          ],
+          "state_maps": [
+            {
+              "name": "tunnel_links",
+              "policy": "preserve",
+              "schema_version": 1
             }
           ],
           "when": {

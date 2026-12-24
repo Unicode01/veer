@@ -152,6 +152,23 @@
               "type": "tc"
             }
           ],
+          "state_maps": [
+            {
+              "name": "pppoe_tunnel_config",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "pppoe_traffic_stats",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "pppoe_session_events",
+              "policy": "preserve",
+              "schema_version": 1
+            }
+          ],
           "when": {
             "not_feature": "dataplane.kfuncs.handoff.v1"
           }
@@ -165,6 +182,23 @@
               "id": "tc_tunnel",
               "section": "tc/veer/pre_forward",
               "type": "tc"
+            }
+          ],
+          "state_maps": [
+            {
+              "name": "pppoe_tunnel_config",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "pppoe_traffic_stats",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "pppoe_session_events",
+              "policy": "preserve",
+              "schema_version": 1
             }
           ],
           "when": {

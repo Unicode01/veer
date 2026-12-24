@@ -45,6 +45,8 @@
 | `mwan_src_v4` / `mwan_src_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key`（8 字节）/ `mwan_lpm_v6_key`（20 字节） | `mwan_choice_v1`（8 字节） | 按源 IPv4/IPv6 网段的策略规则 |
 | `mwan_ifaces` | `HASH(64)` | `u32 ifindex` | `mwan_choice_v1`（8 字节） | 按入口 LAN 接口的策略规则（IPv4 和 IPv6 都适用） |
 
+这些 map 都在 `state_maps` 里声明为 `preserve`（`0.1.8`）：热重启时内容保留，直到插件重新启动并完成同步，期间新连接仍按规则走。
+
 ### 2.4 查找顺序与粘滞哈希（IPv4 与 IPv6）
 
 IPv4 包和 IPv6 全球单播包（`2000::/3`）进入被绑定的 LAN 接口后，依次查：

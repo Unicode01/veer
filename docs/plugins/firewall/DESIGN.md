@@ -409,7 +409,7 @@ Problems of the host that were found and fixed while testing:
 
 Items 1, 6, 7 and 9 are done; the others block nothing:
 
-1. ~~Keeping plugin maps over a hot restart of Veer~~: implemented. The maps of TC pipeline, XDP and Netfilter plugins that declare `preserve` are pinned by the old process in the hot restart directory, taken over by the new process by the contract of `state_maps`, and released after the reconcile at the start. `tunnel_links` of vpn_core does not declare `state_maps` and is still written again by the control plane.
+1. ~~Keeping plugin maps over a hot restart of Veer~~: implemented. The maps of TC pipeline, XDP and Netfilter plugins that declare `preserve` are pinned by the old process in the hot restart directory, taken over by the new process by the contract of `state_maps`, and released after the reconcile at the start. `tunnel_links` of vpn_core declares it too since vpn_core `0.24.4`; before that the control plane wrote it again after each hot restart.
 2. **Reading the core's forwarding rules**: at present plugins can only write `forward_rule_plans` and cannot read the rules the user configured in the core. "Importing from Veer's rules" in P2 needs a read-only resource or a host API.
 3. **The window of NAT ports and `ip_local_port_range`**: for exact checks in section 5.4 instead of warnings by default values.
 4. **The caller's address in action handlers**: with it one could tell before applying whether new rules block the present administrator.

@@ -409,7 +409,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 
 第 1、6、7、9 项已完成；其余不阻塞：
 
-1. ~~插件 map 跨 Veer 热重启保留~~：已实现。声明 `preserve` 的 TC pipeline、XDP、Netfilter 插件 map 由旧进程 pin 到热重启目录，新进程按 `state_maps` 契约接管，启动 reconcile 后释放。vpn_core 的 `tunnel_links` 没有声明 `state_maps`，仍由控制面重写。
+1. ~~插件 map 跨 Veer 热重启保留~~：已实现。声明 `preserve` 的 TC pipeline、XDP、Netfilter 插件 map 由旧进程 pin 到热重启目录，新进程按 `state_maps` 契约接管，启动 reconcile 后释放。vpn_core 的 `tunnel_links` 从 vpn_core `0.24.4` 起也已声明；之前每次热重启后由控制面重写。
 2. **只读获取核心转发规则**：插件目前只能写 `forward_rule_plans`，读不到用户在核心里配的规则。P2 的"从 Veer 规则导入"需要一个只读资源或宿主 API。
 3. **获取 NAT 端口窗口和 `ip_local_port_range`**：用于第 5.4 节的精确校验，替代按默认值警告。
 4. **动作处理函数拿到调用者地址**：可以在应用前就判断新规则会不会挡住当前管理员。

@@ -45,6 +45,8 @@ When a steered LAN interface is a Linux bridge with member ports, `multiwan` bin
 | `mwan_src_v4` / `mwan_src_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key` (8B) / `mwan_lpm_v6_key` (20B) | `mwan_choice_v1` (8B) | Source IPv4/IPv6 CIDR policy rules |
 | `mwan_ifaces` | `HASH(64)` | `u32 ifindex` | `mwan_choice_v1` (8B) | Ingress LAN interface policy rules (applies to IPv4 & IPv6) |
 
+All of them are declared in `state_maps` with `preserve` (`0.1.8`): a hot restart keeps their contents until the plugin has started again and synced, so new connections go by the rules meanwhile.
+
 ### 2.4 Lookup Precedence & Stickiness Hashing (IPv4 & IPv6)
 
 For IPv4 packets and IPv6 global unicast packets (`2000::/3`) entering a bound LAN interface:

@@ -160,6 +160,53 @@
               "section": "tc/veer/pre_forward",
               "type": "tc"
             }
+          ],
+          "state_maps": [
+            {
+              "name": "mwan_config",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_ports",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_rings",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_dst_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_dst_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_macs",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_src_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_src_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_ifaces",
+              "policy": "preserve",
+              "schema_version": 1
+            }
           ]
         }
       ],
