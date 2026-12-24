@@ -825,6 +825,45 @@ mod linux {
         assert!(!listed.contains("echo_every"), "after clear: {listed}");
     }
 
+    /// A worker timer that takes longer than its interval (a keepalive that
+    /// waits for an answer) is due again at once: the host is served in
+    /// between, and so is the timer while the host has one message after
+    /// another.
+    #[test]
+    fn a_worker_timer_that_is_always_due_leaves_the_host_its_turn() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        h.rt.set_execution_timeout(Duration::from_secs(5));
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_slow", 10, {"ms": 40}]}"#).unwrap();
+        wait_for("the first tick", || h.kv("woke").contains("echo_slow"));
+        for round in 0..5 {
+            h.query("echo", "{}").unwrap_or_else(|err| panic!("echo {round} behind the worker timer: {err:#}"));
+        }
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_slow"]}"#).unwrap();
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_busy", 10, {"ms": 40}]}"#).unwrap();
+        let started = Instant::now();
+        while !h.kv("woke").contains("echo_busy") {
+            assert!(started.elapsed() < Duration::from_secs(5), "no tick while the host has messages");
+            h.query("echo", "{}").unwrap_or_else(|err| panic!("echo between the ticks: {err:#}"));
+        }
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_busy"]}"#).unwrap();
+    }
+
+    /// Several worker timers that are due at the same time do not run one
+    /// after the other while the host waits.
+    #[test]
+    fn the_host_gets_its_turn_between_two_worker_timers() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        h.query("echo", "{}").unwrap();
+        h.rt.set_execution_timeout(Duration::from_secs(2));
+        for n in 0..8 {
+            let args = format!(r#"{{"method": "timer.local.setTimeout", "args": ["echo_{n}", 300, {{"ms": 500}}]}}"#);
+            h.query("host_call", &args).unwrap();
+        }
+        wait_for("the first timer", || h.kv("woke").contains("echo_0"));
+        h.query("echo", "{}").unwrap_or_else(|err| panic!("echo behind eight worker timers: {err:#}"));
+        assert!(!h.kv("woke").contains("echo_7"), "the timers ran before the host's message");
+    }
+
     /// The PID of the worker that runs the echo plugin (0 when none does).
     fn echo_worker_pid(h: &EchoHarness) -> i64 {
         let pool = h.rt.ext.native_pool.clone().unwrap();

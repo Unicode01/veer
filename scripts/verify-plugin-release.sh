@@ -712,6 +712,9 @@ run_privileged_plugins() {
 		plugin_native_engine::tests::linux::native_plugin_post_delivers_wake
 		plugin_native_engine::tests::linux::native_plugin_dispatch_runs_on_its_own_instance
 		plugin_native_engine::tests::linux::native_plugin_timer_fires
+		plugin_native_engine::tests::linux::native_plugin_worker_timer_fires_in_the_worker
+		plugin_native_engine::tests::linux::a_worker_timer_that_is_always_due_leaves_the_host_its_turn
+		plugin_native_engine::tests::linux::the_host_gets_its_turn_between_two_worker_timers
 		plugin_native_engine::tests::linux::native_plugin_message_latency
 		plugin_native_engine::tests::linux::native_plugin_event_latency
 		plugin_native_engine::tests::linux::native_plugin_raw_exchange_latency

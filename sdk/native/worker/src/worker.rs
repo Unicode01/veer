@@ -41,8 +41,6 @@ const MAX_KEPT_READ_BUFFER: usize = 256 << 10;
 const MAX_QUEUED_FDS: usize = 16;
 /// The deadline of an onLocalTimer handler.
 const LOCAL_HANDLER_DEADLINE_MS: u64 = 5_000;
-/// Worker timers run per wake-up before the socket is looked at again.
-const LOCAL_TIMERS_PER_WAKE: usize = 8;
 /// Request ids of onLocalTimer handlers (never sent to the host).
 const LOCAL_REQUEST: u64 = 1 << 63;
 const MSG_TIMER: u32 = 4;
@@ -743,20 +741,24 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, source: 
 
     let mut reply = veer_buf { data: std::ptr::null_mut(), len: 0, cap: 0 };
     let mut sequence = 0u64;
+    let mut ran_timer = false;
     loop {
         let next = ctx.deferred.borrow_mut().pop_front();
         let incoming = match next {
             Some(incoming) => incoming,
             None => {
-                if !wait_for_host(ctx) {
-                    for _ in 0..LOCAL_TIMERS_PER_WAKE {
-                        let due = ctx.local.timers.borrow_mut().take_due(crate::local::monotonic_ms());
-                        let Some(timer) = due else { break };
+                if !wait_for_host(ctx, ran_timer) {
+                    let due = ctx.local.timers.borrow_mut().take_due(crate::local::monotonic_ms());
+                    if let Some(timer) = due {
+                        let name = timer.name.clone();
                         sequence += 1;
                         run_local_timer(ctx, state, handle, &mut reply, sequence, timer);
+                        ctx.local.timers.borrow_mut().ended(&name, crate::local::monotonic_ms());
+                        ran_timer = true;
                     }
                     continue;
                 }
+                ran_timer = false;
                 match ctx.channel.borrow_mut().receive() {
                     Ok(incoming) => incoming,
                     Err(_) => break,
@@ -820,7 +822,10 @@ fn run_instance(load: Frame, socket: UnixStream, control: Arc<Control>, source: 
 
 /// Waits until the host has written to the instance socket (true) or a
 /// worker timer is due (false). With no timer set it waits for the host.
-fn wait_for_host(ctx: &HostCtx) -> bool {
+/// `host_first`, after a timer, serves what the host has written before
+/// another one that is due: with timers that take long there always is one,
+/// and the host's messages would wait for ever.
+fn wait_for_host(ctx: &HostCtx, host_first: bool) -> bool {
     loop {
         let fd = {
             let channel = ctx.channel.borrow();
@@ -832,11 +837,11 @@ fn wait_for_host(ctx: &HostCtx) -> bool {
         let timeout = match ctx.local.timers.borrow().next_due() {
             None => -1,
             Some(due) => {
-                let now = crate::local::monotonic_ms();
-                if due <= now {
+                let left = due.saturating_sub(crate::local::monotonic_ms());
+                if left == 0 && !host_first {
                     return false;
                 }
-                (due - now).min(i32::MAX as u64) as c_int
+                left.min(i32::MAX as u64) as c_int
             }
         };
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -848,8 +853,8 @@ fn wait_for_host(ctx: &HostCtx) -> bool {
             // The read reports what went wrong.
             return true;
         }
-        if ready > 0 {
-            return true;
+        if ready > 0 || timeout == 0 {
+            return ready > 0;
         }
     }
 }

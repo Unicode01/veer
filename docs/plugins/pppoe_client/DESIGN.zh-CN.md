@@ -32,7 +32,7 @@ PPPoE 会话在线、没有流量时，Veer 主进程和插件 worker 合计每�
 worker 在插件实例的投递线程上计时，到期后直接在 worker 里调用插件的 `onLocalTimer`，不经过宿主。这是 [PLUGIN_NATIVE_DESIGN.md](../../PLUGIN_NATIVE_DESIGN.zh-CN.md) 5.5 节原本的设计；计时用 `poll` 的超时，不另开 timerfd。
 
 - 方法：`timer.local.setInterval(name, delayMs, payload)`、`timer.local.setTimeout(name, delayMs, payload)`、`timer.local.clear(name)`、`timer.local.list()`，都由 worker 执行（列入 contract 的 `worker_methods`），调用后立即生效。
-- 投递：handler `onLocalTimer`，消息类型 `TIMER`，上下文 `ctx.timer = {name, kind, delay_ms, payload, fired_at, local: true}`。投递线程空闲时用 `poll` 等实例 socket，超时取最近一个定时器的到期时间；宿主消息和本地定时器串行执行，不会并发调用插件。一次唤醒最多执行 8 个到期定时器，然后先看宿主消息。
+- 投递：handler `onLocalTimer`，消息类型 `TIMER`，上下文 `ctx.timer = {name, kind, delay_ms, payload, fired_at, local: true}`。投递线程空闲时用 `poll` 等实例 socket，超时取最近一个定时器的到期时间；宿主消息和本地定时器串行执行，不会并发调用插件。每执行完一个定时器，先处理已在等待的宿主消息，再执行下一个到期的；周期定时器在自己的 handler 结束时又已到期的，从结束时重新计时。
 - `onLocalTimer` 里只能调用 worker 自己执行的方法（`net.link.*`、`net.l2.*`、`net.udp.*`、`crypto.*`、`timer.local.*`、已打开句柄的 map 读取）以及 `log`、`post`；调用其他宿主方法会立即失败。需要宿主的工作用 `host.post` 投递一条 wake 消息，在 `onWake` 里完成。
 - 截止时间 5 秒：L2/UDP 等待受它约束。handler 出错时 worker 把错误写进插件日志，定时器照常继续；返回 `Unhandled` 时清除该定时器并记一条警告。
 - 定时器只在实例内存里：不进入 handler 的 timer 事务，不出现在 `timer.list` 和宿主的定时器视图里，实例卸载、升级或 worker 退出后消失。插件在 `onReconcile` 等宿主 handler 里重新设定。每个实例最多 32 个，间隔 10 ms 到 24 小时。

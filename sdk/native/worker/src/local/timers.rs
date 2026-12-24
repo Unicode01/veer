@@ -95,6 +95,15 @@ impl LocalTimers {
         Some(fired)
     }
 
+    /// The handler of the timer `name` ended. An interval that is due again
+    /// by then starts over: what the handler told the host with a post may
+    /// set the timer anew, and gets the interval to do so.
+    pub fn ended(&mut self, name: &str, now_ms: u64) {
+        if let Some(timer) = self.timers.get_mut(name).filter(|timer| timer.interval && timer.due_ms <= now_ms) {
+            timer.due_ms = now_ms.saturating_add(timer.delay_ms);
+        }
+    }
+
     pub fn list(&self, now_ms: u64) -> Value {
         Value::Array(
             self.timers
@@ -197,6 +206,29 @@ mod tests {
         // Late by more than a period: the missed periods are skipped.
         assert_eq!(timers.take_due(4500).unwrap().due_ms, 2000);
         assert_eq!(timers.next_due(), Some(5500));
+    }
+
+    #[test]
+    fn an_interval_shorter_than_its_handler_starts_over_when_that_ends() {
+        let mut timers = LocalTimers::default();
+        timers.set(timer("slow", true, 500, 1000)).unwrap();
+        timers.set(timer("other", true, 500, 1200)).unwrap();
+        assert_eq!(timers.take_due(1000).unwrap().name, "slow");
+        timers.ended("slow", 1650);
+        assert_eq!(timers.next_due(), Some(1200), "only the one that ran");
+        timers.clear("other");
+        assert_eq!(timers.next_due(), Some(2150));
+        // One that ends in time keeps its period, and one that its handler
+        // set again or cleared stays as it is.
+        assert_eq!(timers.take_due(2150).unwrap().name, "slow");
+        timers.ended("slow", 2300);
+        assert_eq!(timers.next_due(), Some(2650));
+        timers.set(timer("slow", true, 9000, 11300)).unwrap();
+        timers.ended("slow", 2300);
+        assert_eq!(timers.next_due(), Some(11300));
+        timers.clear("slow");
+        timers.ended("slow", 2300);
+        assert!(timers.is_empty());
     }
 
     #[test]
