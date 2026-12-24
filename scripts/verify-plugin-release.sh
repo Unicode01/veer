@@ -224,11 +224,12 @@ need_go_driver() {
 # build <dir>: what the root profiles and scripts/verify-vpn-cores.sh run,
 # built once: the eBPF objects, native plugins and worker in the tree, the
 # veer-app, veer-netservice and vpn_core test binaries, the daemon, the echo
-# plugin and the Go driver. The test-binary builds, the release builds and
-# the driver build run side by side. <dir>/gate.env names the binaries (the
-# inputs above, absolute paths: the binaries stay where cargo put them) and
-# <dir>/files lists, relative to the checkout, everything another checkout
-# of this commit needs to run the profiles with VEER_GATE_PREBUILT=1.
+# plugin and the Go driver, which is vetted too. The test-binary builds,
+# the release builds and the driver build run side by side. <dir>/gate.env
+# names the binaries (the inputs above, absolute paths: the binaries stay
+# where cargo put them) and <dir>/files lists, relative to the checkout,
+# everything another checkout of this commit needs to run the profiles
+# with VEER_GATE_PREBUILT=1.
 run_build() {
 	out=${1:-}
 	[ -n "$out" ] || fail "usage: $0 build <output directory>"
@@ -265,7 +266,7 @@ run_build() {
 		printf '%s\n' "$NATIVE_ECHO" >"$TMP_DIR/echo.path"
 	) >"$TMP_DIR/build-release.log" 2>&1 &
 	release_pid=$!
-	sh "$GOCOMPAT/go_driver_build.sh" "$out/veer-go-driver.test" >"$TMP_DIR/build-driver.log" 2>&1 &
+	sh "$GOCOMPAT/go_driver_build.sh" "$out/veer-go-driver.test" vet >"$TMP_DIR/build-driver.log" 2>&1 &
 	driver_pid=$!
 	failed=
 	for part in tests:$tests_pid release:$release_pid driver:$driver_pid; do
@@ -544,10 +545,10 @@ clippy_edition() {
 	(cd "$ROOT_DIR" && cargo clippy --locked -p veer -p veer-app --lib --bins --tests "$@" -- -D clippy::correctness)
 }
 
-# Lints, advisories, the deployment scripts, the Go driver's vet, the SDK
-# and the plugin packages.
+# Lints, advisories, the deployment scripts, the SDK and the plugin
+# packages. The Go driver is built and vetted once, by run_build.
 run_portable_checks() {
-	for command_name in go git python3 sh tar cmp cargo patch; do
+	for command_name in git python3 sh tar cmp cargo; do
 		require_command "$command_name"
 	done
 	cargo audit --version >/dev/null 2>&1 || fail "required command is unavailable: cargo audit (cargo install --locked cargo-audit)"
@@ -585,9 +586,6 @@ run_portable_checks() {
 	(cd "$ROOT_DIR" && cargo build --locked -p veer)
 	verify_binary="$TMP_DIR/veer-plugin-verify$exe"
 	cp "$(target_dir)/debug/veer$exe" "$verify_binary"
-
-	log "Go black-box driver: vet and build"
-	GOOS=linux sh "$GOCOMPAT/go_driver_build.sh" "$TMP_DIR/veer-go-driver.test" vet
 
 	log "SDK contract"
 	"$verify_binary" plugin contract --check "$ROOT_DIR/sdk/plugin/api-contract.json"

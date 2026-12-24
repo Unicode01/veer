@@ -116,23 +116,14 @@ jobs:
     if: needs.changes.outputs.code == 'true' || needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     # Clippy, cargo-audit, a debug veer for the SDK and plugin package
-    # checks, the Go driver's vet, the deployment scripts.
+    # checks, the deployment scripts.
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          # Go builds only the black-box driver, from the Go baseline's
-          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
-          # go_source.sh): this tree has no go.mod. The baseline's go.mod
-          # says go 1.26.11.
-          go-version: "1.26.11"
-          cache: true
-          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - name: Install eBPF build and script check dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev php-cli python3 shellcheck patch
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev php-cli python3 shellcheck
       - name: Install the Rust toolchain and clippy
         run: |
           rustup toolchain install stable --profile minimal --component clippy
