@@ -3937,12 +3937,15 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	}
 	if (known && !known->out_ifindex)
 		bpf_map_delete_elem(&tc_l2_cache_v4, &keys->l2_key);
-	/* Either way this fragment goes nowhere, so the later ones do not. */
-	remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP);
+	/*
+	 * The stack gets the later fragments too: where it puts datagrams
+	 * together first, it answers for a whole one only.
+	 */
 	if ((ctx->ip_flags & FORWARD_IP_FLAG_DF) != 0) {
 		tc_diag_pmtu_to_stack();
 		return TC_ACT_OK;
 	}
+	remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP);
 	tc_diag_oversize_drop();
 	((struct packet_ctx *)ctx)->ip_flags |= FORWARD_IP_FLAG_DROP_RECORDED;
 	return TC_ACT_SHOT;
@@ -10036,13 +10039,15 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
  */
 /*
  * Counts a later fragment into its datagram's terminal and says whether it
- * may pass, as terminal_admit does; one that goes with a dropped first
- * fragment counts as dropped.
+ * may pass, as terminal_admit does. One that goes with a dropped first
+ * fragment counts as dropped where the terminal is blocked or limited; else
+ * it was the NAT that dropped that one, which counts for no terminal.
  */
 static __always_inline int terminal_admit_later_fragment(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 action)
 {
 	__u32 direction = (action & FORWARD_TC_FRAGMENT_DOWN) != 0 ? FORWARD_TERMINAL_DOWN : FORWARD_TERMINAL_UP;
 	__u32 terminal = action >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT;
+	struct terminal_state *state;
 	struct terminal_stats *stats;
 
 	if (terminal == FORWARD_TC_FRAGMENT_OF_SOURCE >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT)
@@ -10050,8 +10055,9 @@ static __always_inline int terminal_admit_later_fragment(struct __sk_buff *skb, 
 	if ((action & FORWARD_TC_FRAGMENT_DROP) == 0)
 		return terminal_admit(skb, ctx, &terminal, direction);
 	if (terminal != 0) {
+		state = bpf_map_lookup_elem(&terminals, &terminal);
 		stats = bpf_map_lookup_elem(&terminal_stats, &terminal);
-		if (stats)
+		if (state && stats && ((state->flags & FORWARD_TERMINAL_FLAG_BLOCKED) != 0 || state->limit[direction].cost_q16 != 0))
 			stats->dropped[direction] += 1;
 	}
 	return 0;

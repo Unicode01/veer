@@ -46,6 +46,9 @@ const BACKEND_V6: &str = "2001:db8:b::2";
 /// A network behind another router of the LAN, and an address in it.
 const BEHIND_LAN_V6: &str = "2001:db8:c::/64";
 const NEIGHBOUR_V6: &str = "2001:db8:c::2";
+/// Behind the backend: an exit that is gone holds back what is not on a
+/// network of this host.
+const FAR: &str = "203.0.113.9";
 
 fn egress_nat_rule(t: &EgressNATIntegrationTopology) -> Rule {
     egress_nat_rule_of(t, "tcp", EGRESS_NAT_TYPE_SYMMETRIC)
@@ -559,13 +562,18 @@ fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
     }
 }
 
+/// A counter of a namespace's kernel, as `protocol` ("Ip: ") and `name`.
+fn snmp_counter(ns: &str, protocol: &str, name: &str) -> u64 {
+    let snmp = in_named_netns(ns, || std::fs::read_to_string("/proc/thread-self/net/snmp").expect("read the kernel's counters"));
+    let mut lines = snmp.lines().filter_map(|line| line.strip_prefix(protocol));
+    let (names, values) = (lines.next().expect("names"), lines.next().expect("values"));
+    let at = names.split(' ').position(|other| other == name).unwrap_or_else(|| panic!("no counter {name}"));
+    values.split(' ').nth(at).and_then(|value| value.parse().ok()).expect("a count")
+}
+
 /// The IPv4 fragments the backend's kernel was given to put together.
 fn fragments_at_backend(t: &EgressNATIntegrationTopology) -> u64 {
-    let snmp = in_named_netns(&t.backend_ns, || std::fs::read_to_string("/proc/thread-self/net/snmp").expect("read the backend's counters"));
-    let mut lines = snmp.lines().filter_map(|line| line.strip_prefix("Ip: "));
-    let (names, values) = (lines.next().expect("names"), lines.next().expect("values"));
-    let at = names.split(' ').position(|name| name == "ReasmReqds").expect("ReasmReqds");
-    values.split(' ').nth(at).and_then(|value| value.parse().ok()).expect("a count")
+    snmp_counter(&t.backend_ns, "Ip: ", "ReasmReqds")
 }
 
 /// docs/DEVICES.md 2.5: the later fragments of a datagram count into its
@@ -576,7 +584,7 @@ fn counts_fragments_and_drops_refused_datagrams_whole(nat_type: &str) {
     const FRAGMENTS: u64 = 3;
     let t = setup_egress_nat_integration_topology();
     seed_egress_nat_integration_neighbor(&t);
-    let (rt, _rule) = tc_running_rule(true, egress_nat_rule_of(&t, "udp", nat_type));
+    let (rt, rule) = tc_running_rule(true, egress_nat_rule_of(&t, "udp", nat_type));
     let echo = udp_echo(&t, 8);
     let backend: IpAddr = EGRESS_NAT_BACKEND_ADDR.parse().unwrap();
     assert_eq!(udp_round_trips(&t, 1, Duration::ZERO), 1, "the echo answers before the table is on");
@@ -618,6 +626,16 @@ fn counts_fragments_and_drops_refused_datagrams_whole(nat_type: &str) {
     eprintln!("{nat_type}: {passed} of 300 fragments passed the limit, {dropped} dropped, {} arrived", arrived_after - arrived);
     assert!(passed > 0 && dropped > 0 && passed + dropped == 100 * FRAGMENTS, "{nat_type}: {before:?} -> {after:?}");
     assert_eq!(arrived_after - arrived, passed, "{nat_type}: fragments left the router uncounted");
+
+    // What an exit that is gone holds back is no drop of the device's.
+    table.delete_policy(&net, EGRESS_NAT_CLIENT_ADDR).expect("unlimit");
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.backend_ns, "addr", "add", FAR, "dev", "lo"]);
+    must_run_dataplane_perf_cmd(&["ip", "route", "add", FAR, "via", EGRESS_NAT_BACKEND_ADDR, "dev", &t.uplink_host_if]);
+    let gone = Rule { out_interface: "fwgone0".into(), ..rule };
+    rt.reconcile(std::slice::from_ref(&gone)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    let (before, arrived) = look();
+    assert_eq!(udp_round_trips_to(&t, FAR.parse().unwrap(), SIZE, 1, Duration::ZERO), 0);
+    assert_eq!(look(), (before, arrived), "{nat_type}: neither dropped by the device table nor sent");
     drop(echo);
     rt.close().expect("close the runtime");
 }
@@ -645,9 +663,6 @@ fn root_device_table_leaves_no_fragment_behind_its_first_one() {
     const FRAGMENTS: u64 = 3;
     const COUNT: u64 = 10;
     const FRONT_PORT: u16 = 24013;
-    // Behind the backend: an exit that is gone holds back what is not on a
-    // network of this host.
-    const FAR: &str = "203.0.113.9";
     let t = setup_egress_nat_integration_topology();
     seed_egress_nat_integration_neighbor(&t);
     must_run_dataplane_perf_cmd(&["ip", "-n", &t.backend_ns, "addr", "add", FAR, "dev", "lo"]);
@@ -690,6 +705,48 @@ fn root_device_table_leaves_no_fragment_behind_its_first_one() {
         assert_eq!(echo.join().unwrap(), COUNT as usize, "table {device_table}: whole datagrams at the backend");
         rt.close().expect("close the runtime");
     }
+}
+
+/// Fragments that are too long for the exit and may not be fragmented again:
+/// the stack gets them all. With connection tracking it puts the datagram
+/// together first, and says "fragmentation needed" for the whole one.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_device_table_leaves_a_df_datagram_to_the_stack_whole() {
+    if !std::process::Command::new("nft").arg("--version").output().is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: no nft to turn connection tracking on with");
+        return;
+    }
+    const FIRST: usize = 1480;
+    let t = setup_egress_nat_integration_topology();
+    seed_egress_nat_integration_neighbor(&t);
+    must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.uplink_host_if, "mtu", "1400"]);
+    must_run_dataplane_perf_cmd(&["nft", "add table ip track; add chain ip track pre { type filter hook prerouting priority 0; }; add rule ip track pre ct state new accept"]);
+    let (rt, _rule) = tc_running_rule(true, egress_nat_rule_of(&t, "udp", EGRESS_NAT_TYPE_SYMMETRIC));
+    let refused = || snmp_counter(&t.client_ns, "Icmp: ", "InDestUnreachs");
+    let before = refused();
+    in_named_netns(&t.client_ns, || {
+        let addr = |text: &str| text.parse::<std::net::Ipv4Addr>().unwrap();
+        let (from, to) = (addr(EGRESS_NAT_CLIENT_ADDR), addr(EGRESS_NAT_BACKEND_ADDR));
+        let mut datagram = vec![0x5a; 1700];
+        datagram[..2].copy_from_slice(&40000u16.to_be_bytes());
+        datagram[2..4].copy_from_slice(&ECHO_PORT.to_be_bytes());
+        datagram[4..6].copy_from_slice(&1700u16.to_be_bytes());
+        datagram[6..8].fill(0);
+        // IPPROTO_RAW: the packets come with their headers.
+        let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::RAW, Some(socket2::Protocol::from(255))).expect("raw socket");
+        for (data, place) in [(&datagram[..FIRST], 0x6000), (&datagram[FIRST..], 0x4000 | (FIRST / 8) as u16)] {
+            let (len, place) = ((20 + data.len()) as u16, place.to_be_bytes());
+            let mut packet = vec![0x45, 0, len.to_be_bytes()[0], len.to_be_bytes()[1], 0x12, 0x34, place[0], place[1], 64, 17, 0, 0];
+            packet.extend(from.octets());
+            packet.extend(to.octets());
+            packet.extend(data);
+            sock.send_to(&packet, &SocketAddr::new(to.into(), 0).into()).expect("send a fragment");
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(refused(), before + 1, "the client hears that its datagram is too long");
+    rt.close().expect("close the runtime");
 }
 
 /// IPv6 routed by the kernel between the topology's client and backend, and
@@ -810,6 +867,17 @@ fn root_device_table_counts_blocks_and_limits_ipv6() {
     let counted = device_counters(&table, mac).bytes[1] - before.bytes[1];
     assert!((2 << 20..(2 << 20) * 11 / 10).contains(&counted), "a 2 MiB download counts {counted} bytes");
 
+    // Another program clears the bridge's qdisc, and the filters with it;
+    // the monitor's check puts them back.
+    must_run_dataplane_perf_cmd(&["tc", "qdisc", "del", "dev", &t.bridge_if, "clsact"]);
+    assert_eq!(device_v6_filters(&t.bridge_if), (0, 0), "they go with the qdisc");
+    rt.0.repair_device_v6();
+    assert_eq!(device_v6_filters(&t.bridge_if), (1, 1), "the check puts them back");
+    let before = device_counters(&table, mac);
+    assert_eq!(udp_round_trips_to(&t, v6(BACKEND_V6), 512, 5, Duration::from_millis(5)), 5);
+    let after = device_counters(&table, mac);
+    assert_eq!((after.packets[0] - before.packets[0], after.packets[1] - before.packets[1]), (5, 5), "and they count: {before:?} -> {after:?}");
+
     // A process with the table off takes away what another left; the next
     // reconcile of this one puts it back.
     DeviceV6::default().remove();
@@ -823,6 +891,6 @@ fn root_device_table_counts_blocks_and_limits_ipv6() {
     let (rt, _rule) = tc_running(&t, false);
     assert_eq!(device_v6_filters(&t.bridge_if), (0, 0), "none without the table");
     rt.close().expect("close the runtime");
-    assert!(internet.join().unwrap() >= 22 && neighbour.join().unwrap() == 11);
+    assert!(internet.join().unwrap() >= 27 && neighbour.join().unwrap() == 11);
     run_dataplane_perf_cmd(&["ip", "netns", "del", &station]);
 }

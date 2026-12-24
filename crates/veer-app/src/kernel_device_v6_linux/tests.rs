@@ -111,9 +111,9 @@ fn route_changes_that_concern_the_local_networks() {
     assert!(change(route(RT_TABLE_LOCAL, RTN_LOCAL, 3, Some("2001:db8::1/128"))));
     assert!(!change(route(RT_TABLE_LOCAL, 5, 3, Some("ff00::/8"))));
     assert!(change(route(RT_TABLE_MAIN, 1, 3, Some("2001:db8::/64"))));
-    // A router's advertisements refresh the default route again and again.
-    assert!(!change(route(RT_TABLE_MAIN, 1, 3, None)));
-    assert!(!change(route(RT_TABLE_MAIN, 1, 3, Some("::/0"))));
+    // By its interface, a default route makes an uplink of it.
+    assert!(change(route(RT_TABLE_MAIN, 1, 3, None)));
+    assert!(change(route(RT_TABLE_MAIN, 1, 3, Some("::/0"))));
     assert!(!change(route(12001, 1, 3, Some("2001:db8::/64"))));
     assert!(!change(Route { family: veer_sys::netlink::AF_INET, ..route(RT_TABLE_LOCAL, RTN_LOCAL, 3, None) }));
 }

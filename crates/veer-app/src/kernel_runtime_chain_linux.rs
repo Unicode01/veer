@@ -898,6 +898,12 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    fn repair_device_v6(&self) {
+        for entry in &self.entries {
+            entry.rt.repair_device_v6();
+        }
+    }
+
     fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {
         for entry in &self.entries {
             entry.rt.set_device_table_hook(hook.clone());

@@ -26,7 +26,8 @@ use veer_sys::nlretry;
 use crate::kernel_load_settings_linux::KernelLoadSettings;
 use crate::kernel_local_listener_linux::egress_nat_lan_interfaces;
 use crate::kernel_runtime_linux::{
-    coll_map, ensure_clsact_qdisc, kernel_program_id, load_embedded_kernel_object_spec, PreparedKernelRule, TcRuntimeState, KERNEL_RULE_FLAG_EGRESS_NAT,
+    coll_map, ensure_clsact_qdisc, kernel_program_id, load_embedded_kernel_object_spec, LinuxKernelRuleRuntime, PreparedKernelRule, TcRuntimeState,
+    KERNEL_RULE_FLAG_EGRESS_NAT,
 };
 
 pub const KERNEL_DEVICE_INGRESS_V6_PROGRAM_NAME: &str = "device_ingress_v6";
@@ -210,6 +211,13 @@ pub fn device_local_nets_v6(local: &[Route], main: &[Route], scope: &DeviceNetSc
     widest_nets(fixed.chain(host).chain(near).filter_map(|net| net_key(&net)).collect())
 }
 
+/// The interfaces where one of `attachments` (the program's ID at its
+/// position) is not in its place, though the interface is there. It blocks.
+fn interfaces_without(attachments: &[(Position, u32)]) -> BTreeSet<i32> {
+    let lost = |(position, id): &(Position, u32)| attached_program(*position).is_ok_and(|attached| attached != Some(*id)) && veer_sys::netlink::link_by_index(position.0).is_ok();
+    attachments.iter().filter(|attachment| lost(attachment)).map(|(position, _)| position.0).collect()
+}
+
 /// Reads the routes for [`device_local_nets_v6`]. It blocks.
 pub fn read_device_local_nets_v6(scope: &DeviceNetScope) -> Result<BTreeSet<TerminalLocalNetKeyV6>> {
     let table = |table: i32| {
@@ -219,15 +227,14 @@ pub fn read_device_local_nets_v6(scope: &DeviceNetScope) -> Result<BTreeSet<Term
     Ok(device_local_nets_v6(&table(RT_TABLE_LOCAL)?, &table(RT_TABLE_MAIN)?, scope))
 }
 
-/// Whether a route change may move what counts as local. A default route
-/// alone does not say so: a router's advertisements refresh it again and
-/// again, and an uplink's own network comes along with it.
+/// Whether a route change may move what counts as local; a default route
+/// too, which says what is an uplink.
 pub fn device_nets_v6_route_change(update: &RouteUpdate) -> bool {
     let route = &update.route;
     route.family == AF_INET6
         && match route.table {
             RT_TABLE_LOCAL => matches!(route.ty, RTN_LOCAL | RTN_ANYCAST),
-            RT_TABLE_MAIN => route_net(route).is_some(),
+            RT_TABLE_MAIN => true,
             _ => false,
         }
 }
@@ -377,6 +384,11 @@ impl DeviceV6 {
         }
     }
 
+    /// The programs attached, by their IDs.
+    fn attachments(&self) -> Vec<(Position, u32)> {
+        self.loaded.iter().flat_map(|loaded| &loaded.filters).map(|(position, filter)| (*position, filter.id)).collect()
+    }
+
     /// Whose networks the loaded programs take for local.
     pub fn net_scope(&self) -> Option<DeviceNetScope> {
         self.loaded.as_ref().map(|loaded| loaded.scope.clone())
@@ -438,6 +450,29 @@ impl TcRuntimeState {
     /// Brings the devices' IPv6 programs in step with the prepared rules.
     pub fn sync_device_v6_locked(&mut self, core: &Collection) {
         self.device_v6.sync(core, self.conf.load_settings(), &self.prepared_rules);
+    }
+}
+
+impl LinuxKernelRuleRuntime {
+    /// Attaches the devices' IPv6 programs again where something else took
+    /// them away, a cleared qdisc for one. One that never got its place is
+    /// left to the next reconcile.
+    pub fn repair_device_v6_attachments(&self) {
+        let attachments = self.state.lock().device_v6.attachments();
+        if interfaces_without(&attachments).is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        let Some(core) = st.coll.clone() else { return };
+        // A reconcile may have been first.
+        let lost = interfaces_without(&st.device_v6.attachments());
+        if lost.is_empty() {
+            return;
+        }
+        st.sync_device_v6_locked(&core);
+        if interfaces_without(&st.device_v6.attachments()).is_empty() {
+            log::printf!("kernel dataplane self-heal: the devices' IPv6 programs were gone from ifindex {lost:?} and are attached again");
+        }
     }
 }
 

@@ -3,8 +3,10 @@
 # kernel routes c0's IPv6 to srv, and the table counts it both ways, cuts it
 # off and limits it; IPv6 within the LAN, to the router and to a network
 # behind another router of the LAN does not count, that one also when its
-# route comes later; everything goes on over a hot restart and is gone from
-# the interfaces once the table is off. Runs as root inside netns_wrap.sh.
+# route comes later, while the network of an uplink does once a default route
+# makes it one; everything goes on over a hot restart, comes back when the
+# bridge's qdisc is cleared and is gone from the interfaces once the table is
+# off. Runs as root inside netns_wrap.sh.
 # run.sh starts it ("run.sh ipv6").
 #
 #   c0 02:..:03:0a 2001:db8:1::10 -- lan0 \  [br-lan 2001:db8:1::1]  wan0 -- srv 2001:db8:f::1
@@ -141,14 +143,14 @@ start() {
 		sleep 0.2
 	done
 }
-wait_for() { # what want command...: up to 15 s
+wait_for() { # what want command...: up to 20 s
 	what=$1
 	want=$2
 	shift 2
 	i=0
 	until [ "$("$@")" = "$want" ]; do
 		i=$((i + 1))
-		[ $i -lt 75 ] || break
+		[ $i -lt 100 ] || break
 		sleep 0.2
 	done
 	check "$what" "$("$@")" "$want"
@@ -200,13 +202,39 @@ ip netns exec c0 sysctl -qw net.ipv6.conf.eth0.accept_redirects=0
 check "c0 reaches the network behind c1" "$(echoes c0 2001:db8:2::1 50 1000)" 50
 check "...which is no Internet traffic" "$(moved "$b" "$(counters $M0)")" "0 0 0 0 0 0"
 
+# A second way to srv, IPv6 only. This host is on its network, which is a
+# local one until a default route leaves by it.
+ip link add wan6 type veth peer name eth1 netns srv
+sysctl -qw net.ipv6.conf.wan6.disable_ipv6=0
+ip link set wan6 up
+ip -n srv link set eth1 up
+ip -6 addr add 2001:db8:e::2/64 dev wan6 nodad
+addr6 srv 2001:db8:e::1/64 eth1
+sleep 3
+b=$(counters $M0)
+check "c0 reaches a network of the router" "$(echoes c0 2001:db8:e::1 50 1000)" 50
+check "...which is local" "$(moved "$b" "$(counters $M0)")" "0 0 0 0 0 0"
+ip -6 route add default via 2001:db8:e::1 dev wan6
+sleep 1.5
+b=$(counters $M0)
+check "c0 reaches it once it is an uplink's" "$(echoes c0 2001:db8:e::1 50 1000)" 50
+check "...which counts" "$(moved "$b" "$(counters $M0)")" "52400 50 52400 50 0 0"
+
 # --- block -------------------------------------------------------------------------
+b=$(counters $M0)
 api PUT "/api/devices/$M0/policy" '{"blocked":true}' >/dev/null
 check "block: HTTP" "$(cat "$W/code")" 200
 check "blocked: no echo comes back from srv" "$(echoes c0 $SRV 20 1000)" 0
 check "blocked: the other device goes on" "$(echoes c1 $SRV 20 1000)" 20
 check "blocked: c0 still reaches the router" "$(echoes c0 2001:db8:1::1 20 1000)" 20
 check "blocked: 20 dropped uploads" "$(moved "$b" "$(counters $M0)")" "0 0 0 0 20 0"
+
+# --- qdisc cleared -------------------------------------------------------------------
+# The filters go with it. The daemon looks every 15 seconds.
+tc qdisc del dev br-lan clsact
+check "the qdisc of the bridge is cleared: no programs" "$(filters)" 0
+wait_for "...and they come back" 2 filters
+check "...with the block" "$(echoes c0 $SRV 10 1000)" 0
 
 # --- hot restart --------------------------------------------------------------------
 b=$(counters $M0)

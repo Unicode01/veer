@@ -346,6 +346,11 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// the time of a reconcile too.
     #[cfg(target_os = "linux")]
     fn refresh_device_nets_v6(&self) {}
+    /// Puts back the devices' IPv6 programs that lost their place, which the
+    /// engine's own attachment health does not cover: without them only
+    /// what the terminal table does for IPv6 stands still.
+    #[cfg(target_os = "linux")]
+    fn repair_device_v6(&self) {}
     /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
     /// the TC engine.
     fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {

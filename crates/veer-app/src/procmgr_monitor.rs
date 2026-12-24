@@ -546,6 +546,8 @@ impl ProcessManager {
                 attempt_kernel_attachment_heal = attempt;
                 k.kernel_attachment_heal_at = heal_at;
                 drop(st);
+                #[cfg(target_os = "linux")]
+                rt.repair_device_v6();
                 let hook_links = rt.plugin_hook_links();
                 let unhooked = self.state.lock().kernel.note_plugin_hook_links(hook_links, &now);
                 if !unhooked.is_empty() {

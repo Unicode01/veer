@@ -1612,6 +1612,10 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.state.lock().device_v6.put_nets(&scope, nets);
     }
 
+    fn repair_device_v6(&self) {
+        self.repair_device_v6_attachments();
+    }
+
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
         LinuxKernelRuleRuntime::plugin_object_refs(self)
     }
