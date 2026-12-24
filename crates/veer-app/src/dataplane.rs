@@ -443,10 +443,6 @@ impl RuleDataplanePlanner {
         RULE_ENGINE_AUTO.to_string()
     }
 
-    /// Go `PlanAll`.
-    pub fn plan_all(&self, rules: &[Rule]) -> BTreeMap<i64, RuleDataplanePlan> {
-        rules.iter().map(|rule| (rule.id, self.plan(rule))).collect()
-    }
 }
 
 /// Go `kernelLocalBackendFallbackReason`.

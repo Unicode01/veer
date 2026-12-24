@@ -22,38 +22,6 @@
     return (app.interfaces || []).find((iface) => iface && iface.name === target) || null;
   }
 
-  function hasOptionValue(sel, value) {
-    return !!(sel && value && Array.from(sel.options || []).some((option) => option.value === value));
-  }
-
-  function normalizedInterfaceQuery(query) {
-    return String(query || '').trim().toLowerCase();
-  }
-
-  function interfaceSearchText(iface) {
-    if (!iface) return '';
-    return [
-      iface.name,
-      iface.kind,
-      iface.parent,
-      interfaceLabel(iface),
-      ...(Array.isArray(iface.addrs) ? iface.addrs : [])
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-  }
-
-  function filterInterfacesByQuery(items, query) {
-    const tokens = normalizedInterfaceQuery(query).split(/\s+/).filter(Boolean);
-    const list = Array.isArray(items) ? items : [];
-    if (!tokens.length) return sortInterfacesByName(list);
-    return sortInterfacesByName(list.filter((iface) => {
-      const haystack = interfaceSearchText(iface);
-      return tokens.every((token) => haystack.indexOf(token) >= 0);
-    }));
-  }
-
   function isLikelyGlobalIPv6(addr) {
     const text = String(addr || '').trim().toLowerCase();
     if (!app.isValidIPv6(text)) return false;

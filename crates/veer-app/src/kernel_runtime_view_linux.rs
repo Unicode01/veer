@@ -822,23 +822,6 @@ pub fn kernel_attachment_keys(expected: &[KernelAttachmentExpectation]) -> Vec<K
     expected.iter().map(|item| item.key).collect()
 }
 
-/// Go `expectedKernelAttachmentsForRuleSets`: the expectations of the
-/// plans for `sets`. `complete` is the runtime's
-/// `completeAttachmentPrograms` (called with a collection only).
-pub fn expected_kernel_attachments_for_rule_sets(
-    coll: Option<&Collection>,
-    prepared: &[PreparedKernelRule],
-    sets: &KernelAttachmentRuleSets,
-    mode: KernelTCAttachmentProgramMode,
-    complete: &dyn Fn(&mut KernelAttachmentPrograms<'_>, &Collection),
-) -> Vec<KernelAttachmentExpectation> {
-    let mut programs = kernel_attachment_programs_for_prepared_rules(coll, prepared, mode, mode == KernelTCAttachmentProgramMode::PipelineV4);
-    if let Some(coll) = coll {
-        complete(&mut programs, coll);
-    }
-    expected_kernel_attachments(&desired_kernel_attachment_plans_for_rule_sets(sets, &programs))
-}
-
 /// Go `kernelAttachmentObservationMatchesExpectation`: present, BPF,
 /// direct action, and the same program by id and name where both are
 /// known.

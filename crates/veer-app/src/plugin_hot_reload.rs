@@ -1267,11 +1267,6 @@ impl ProcessManager {
         true
     }
 
-    /// Go `applyPluginCatalogUpdate`: every pending update.
-    pub fn apply_plugin_catalog_update(&self) -> Result<()> {
-        self.apply_plugin_catalog_update_selection(None)
-    }
-
     /// Go `applyPluginCatalogUpdateSelection`: a new snapshot (or, with a
     /// selection that leaves updates out, the applied one with the selected
     /// plugins merged in), validated with registration, applied with a full

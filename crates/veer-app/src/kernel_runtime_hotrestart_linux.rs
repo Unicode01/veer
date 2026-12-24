@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use veer_ebpf::hotrestart::{self, LayoutRule, MapSource, TcPosition};
 use veer_ebpf::layout_copy::LayoutCopy;
 use veer_ebpf::netlink as tcnl;
-use veer_ebpf::{CollectionSpec, Map, MapDescriptor, MapSpec};
+use veer_ebpf::{CollectionSpec, Map, MapDescriptor};
 use veer_gocompat::json::{self, GoSlice};
 use veer_gocompat::log;
 use veer_gocompat::os::PathError;
@@ -566,11 +566,6 @@ pub fn kernel_hot_restart_skip_stats_requested() -> bool {
     hotrestart::skip_stats_requested()
 }
 
-/// Go `kernelHotRestartStateRoot`: the bpffs root.
-pub fn kernel_hot_restart_state_root() -> PathBuf {
-    hotrestart::state_root()
-}
-
 /// Go `kernelMetadataStateRoot`: the JSON metadata root.
 pub fn kernel_metadata_state_root() -> PathBuf {
     hotrestart::metadata_root()
@@ -589,11 +584,6 @@ pub fn kernel_hot_restart_state_exists(engine: &str) -> bool {
 /// Go `kernelHotRestartPinPath`.
 pub fn kernel_hot_restart_pin_path(engine: &str, map_name: &str) -> PathBuf {
     hotrestart::pin_path(engine, map_name)
-}
-
-/// Go `kernelHotRestartProgramPinPath`.
-pub fn kernel_hot_restart_program_pin_path(engine: &str, prog_name: &str) -> PathBuf {
-    hotrestart::program_pin_path(engine, prog_name)
 }
 
 /// Go `kernelHotRestartMetadataPath`.
@@ -883,11 +873,6 @@ pub fn load_pinned_kernel_map(path: &str) -> Result<Option<Map>> {
         Ok(_) => {}
     }
     Ok(Some(Map::load_pinned(path)?))
-}
-
-/// Go `kernelHotRestartMapDescriptorFromSpec`.
-pub fn kernel_hot_restart_map_descriptor_from_spec(spec: Option<&MapSpec>) -> Result<MapDescriptor> {
-    spec.map(MapSpec::descriptor).ok_or_else(|| anyhow!("map spec is missing"))
 }
 
 /// Go `kernelHotRestartMapDescriptorFromMap`: the kernel's view of the map.

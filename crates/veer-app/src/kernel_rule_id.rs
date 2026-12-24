@@ -180,11 +180,6 @@ pub fn stabilize_kernel_candidate_rule_ids(candidates: &mut [KernelCandidateRule
     Ok(())
 }
 
-/// Go `compareKernelCandidateIdentity`.
-pub fn compare_kernel_candidate_identity(a: &KernelCandidateIdentity, b: &KernelCandidateIdentity) -> std::cmp::Ordering {
-    kernel_candidate_identity_sort_key(a).cmp(&kernel_candidate_identity_sort_key(b))
-}
-
 /// Go `kernelCandidateIdentitySortKey`: the 15 identity fields joined by
 /// NUL (Go's `%s`, `%d` and `%t`).
 pub fn kernel_candidate_identity_sort_key(identity: &KernelCandidateIdentity) -> String {

@@ -168,11 +168,6 @@ impl ProcessManager {
     }
 }
 
-/// Go `clonePluginCatalog` (a deep copy).
-pub fn clone_plugin_catalog(catalog: &PluginCatalog) -> PluginCatalog {
-    catalog.clone()
-}
-
 /// Items of plugin_runtime.go and plugin_hot_reload.go (3c-3) the catalog
 /// modules use, under their old paths.
 pub mod pending {

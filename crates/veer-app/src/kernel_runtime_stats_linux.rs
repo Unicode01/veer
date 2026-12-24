@@ -2040,17 +2040,6 @@ pub fn prune_stale_kernel_flows_v6_in_collection(
     prune_stale_flows_v6(rules_map, flows_map, nat, Some(state), budget, tcp_idle_timeout_ns)
 }
 
-/// Go `pruneStaleKernelFlowsV6InCollection(..., nil, ...)`: a full scan.
-pub fn prune_stale_kernel_flows_v6_full(
-    rules_map: Option<&Map>,
-    flows_map: &Map,
-    nat: KernelNATBankMaps<'_>,
-    budget: i64,
-    tcp_idle_timeout_ns: u64,
-) -> (BTreeMap<u32, KernelRuleStats>, KernelFlowPruneMetrics, Result<()>) {
-    prune_stale_flows_v6(rules_map, flows_map, nat, None, budget, tcp_idle_timeout_ns)
-}
-
 fn prune_stale_flows_v6(
     rules_map: Option<&Map>,
     flows_map: &Map,

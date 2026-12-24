@@ -1131,12 +1131,6 @@ impl PluginControlManager {
         self.mu.lock().plugins.as_ref().and_then(|plugins| plugins.get(plugin_id)).cloned().unwrap_or_default()
     }
 
-    /// The running subscription `subscription_id` of `plugin_id` (tests and
-    /// the native engine's latency probe read its counters).
-    pub fn plugin_event_subscription(&self, plugin_id: &str, subscription_id: &str) -> Option<Arc<PluginControlEventSubscriptionRuntime>> {
-        self.ext.events.subscriptions.lock().get(&subscription_key(plugin_id, subscription_id)).cloned()
-    }
-
     /// The running subscriptions of `plugin_id`.
     pub fn plugin_event_subscriptions(&self, plugin_id: &str) -> Vec<Arc<PluginControlEventSubscriptionRuntime>> {
         self.ext.events.subscriptions.lock().values().filter(|sub| sub.plugin_id == plugin_id).cloned().collect()

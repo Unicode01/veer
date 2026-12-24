@@ -504,14 +504,6 @@ pub struct KernelRuleMapDiff {
     pub deletes: Vec<TcRuleKeyV4>,
 }
 
-/// Go `kernelRuleMapSnapshot`.
-#[derive(Debug, Clone, Copy)]
-pub struct KernelRuleMapSnapshot {
-    pub key: TcRuleKeyV4,
-    pub value: TcRuleValueV4,
-    pub exists: bool,
-}
-
 /// Go `kernelRuleMapEntryV6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelRuleMapEntryV6 {
@@ -524,14 +516,6 @@ pub struct KernelRuleMapEntryV6 {
 pub struct KernelRuleMapDiffV6 {
     pub upserts: Vec<KernelRuleMapEntryV6>,
     pub deletes: Vec<TcRuleKeyV6>,
-}
-
-/// Go `kernelRuleMapSnapshotV6`.
-#[derive(Debug, Clone, Copy)]
-pub struct KernelRuleMapSnapshotV6 {
-    pub key: TcRuleKeyV6,
-    pub value: TcRuleValueV6,
-    pub exists: bool,
 }
 
 /// Go `kernelDualStackRuleMapDiff`.

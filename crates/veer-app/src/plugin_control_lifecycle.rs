@@ -539,22 +539,6 @@ fn plugin_sync_call_path(graph: &HashMap<String, HashMap<String, i64>>, from: &s
 
 
 impl PluginControlManager {
-    /// Go `pluginControlWorkerUpgradesLocked`: the plugin's workers by name.
-    pub fn plugin_control_worker_upgrades_locked(st: &crate::plugin_control_runtime::PluginControlManagerState, plugin_id: &str) -> Vec<WorkerUpgrade> {
-        let mut out: Vec<WorkerUpgrade> = st
-            .plugin_workers
-            .as_ref()
-            .map(|workers| {
-                workers
-                    .iter()
-                    .filter(|(key, _)| key.plugin_id == plugin_id)
-                    .map(|(key, vm)| WorkerUpgrade { key: key.clone(), old: vm.clone(), candidate: None })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort_by(|a, b| a.key.name.cmp(&b.key.name));
-        out
-    }
 
     /// Go `preparePluginControlWorkerUpgrade`: a registered candidate for
     /// one worker, with the old worker's state restored into it.

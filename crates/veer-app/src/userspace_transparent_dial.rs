@@ -175,12 +175,6 @@ pub fn userspace_dial_lookups() -> Arc<UserspaceDialLookups> {
     dial_lookups_slot().read().clone()
 }
 
-/// Replaces the process-wide lookups (tests; Go tests swap the package
-/// variables).
-pub fn set_userspace_dial_lookups(lookups: Arc<UserspaceDialLookups>) {
-    *dial_lookups_slot().write() = lookups;
-}
-
 /// Go `planUserspaceTransparentDial`.
 pub fn plan_userspace_transparent_dial(client: Option<&IpAddr>, backend: Option<&IpAddr>, out_iface: &str) -> UserspaceTransparentDialPlan {
     userspace_dial_lookups().plan(client, backend, out_iface)

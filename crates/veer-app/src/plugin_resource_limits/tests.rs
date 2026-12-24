@@ -11,7 +11,7 @@ use veer_ebpf::spec::MapSection;
 use veer_ebpf::{MapSpec, MapType, PinType};
 
 use super::*;
-use crate::model::PluginCatalog;
+use crate::model::PluginObjectResourceUsage;
 use crate::plugin_control_runtime::test_support::{load_plugin_catalog_with_control_registration_for_test, plugin_by_id_for_test, plugins_enabled_test_config, write_test_plugin, TempDir};
 use crate::plugin_object_summary::{PluginObjectMapSummary, PluginObjectSpecSummary};
 

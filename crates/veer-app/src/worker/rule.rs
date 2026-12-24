@@ -172,16 +172,6 @@ pub async fn start_rule_binding_with_degraded_state(_worker_index: i64, rule: &R
     Ok((Arc::new(RuleBinding { rule: rule.clone(), stats, group: Some(group) }), degraded))
 }
 
-/// Go `startRuleBinding`.
-pub async fn start_rule_binding(worker_index: i64, rule: &Rule, stats: Option<Arc<RuleStats>>) -> Result<Arc<RuleBinding>> {
-    start_rule_binding_with_degraded_state(worker_index, rule, stats).await.map(|(binding, _)| binding)
-}
-
-/// Go `buildRuleConfigMap`.
-pub fn build_rule_config_map(rules: &[Rule]) -> BTreeMap<i64, Rule> {
-    rules.iter().map(|r| (r.id, r.clone())).collect()
-}
-
 /// The result of a diff (Go's four return values): IDs kept running,
 /// items to start, IDs to stop (sorted) and the new running set.
 #[derive(Debug, Clone, PartialEq)]

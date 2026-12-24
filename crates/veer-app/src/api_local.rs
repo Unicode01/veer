@@ -30,12 +30,6 @@ pub struct LocalApiRequest {
     pub peer: UnixPeer,
 }
 
-/// The local peer of `r`, when it came in on the local socket and passed
-/// [`local_api_middleware`].
-pub fn local_api_request(r: &Request) -> Option<Arc<LocalApiRequest>> {
-    r.ctx_value::<LocalApiRequest>()
-}
-
 /// The socket in `base_dir`.
 pub fn local_api_socket_path(base_dir: &str) -> String {
     let dir = if base_dir.is_empty() { "." } else { base_dir };

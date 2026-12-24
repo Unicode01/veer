@@ -435,11 +435,6 @@ pub fn plugin_version_satisfies(version: &str, constraint: &str) -> bool {
     constraint.check(&version)
 }
 
-/// Go `pluginStringSliceContains`.
-pub fn plugin_string_slice_contains(values: &[String], target: &str) -> bool {
-    values.iter().any(|value| value == target)
-}
-
 /// Go `pluginAvailableForRelationship`.
 pub fn plugin_available_for_relationship(plugin: &LoadedPlugin) -> bool {
     !plugin.builtin && plugin.enabled && plugin.status == PLUGIN_STATUS_ACTIVE

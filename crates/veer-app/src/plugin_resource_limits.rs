@@ -4,12 +4,12 @@
 //! map memory estimate.
 
 use anyhow::{anyhow, Result};
-use veer_ebpf::{CollectionSpec, MapSpec, MapType, PinType};
+use veer_ebpf::{MapSpec, MapType, PinType};
 use veer_gocompat::json::GoSlice;
 use veer_store::RuleStore;
 
 use crate::config::normalize_bounded_config_value;
-use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginObjectResourceUsage, PluginResourceLimitConfig, PluginResourceLimits, PluginResourceUsage};
+use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginResourceLimitConfig, PluginResourceLimits, PluginResourceUsage};
 use crate::plugin_runtime::{invalid_plugin_runtime_state, PLUGIN_STATUS_ACTIVE, PLUGIN_STATUS_ERROR};
 
 pub const PLUGIN_DEFAULT_MAX_OBJECTS_PER_PLUGIN: i64 = 16;
@@ -318,12 +318,6 @@ pub fn apply_plugin_database_resource_usage(catalog: &mut PluginCatalog, db: &dy
     } else {
         catalog.runtime.resource_usage.limit_warnings = GoSlice::default();
     }
-}
-
-/// Go `pluginObjectResourceUsageFromSpec`.
-pub fn plugin_object_resource_usage_from_spec(spec: Option<&CollectionSpec>, limits: &PluginResourceLimits) -> Result<PluginObjectResourceUsage> {
-    let Some(spec) = spec else { return Ok(PluginObjectResourceUsage::default()) };
-    crate::plugin_object_summary::summarize_plugin_object_spec(spec).resource_usage(limits)
 }
 
 /// Go `pluginObjectCPUs`: the CPU count per-CPU maps are estimated for (Go's

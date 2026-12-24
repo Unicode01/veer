@@ -116,16 +116,6 @@ td {
     font-variant-numeric: tabular-nums;
 }
 
-.info-card.compact {
-    margin: 10px 0 14px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-lg);
-    background: var(--surface-soft);
-    color: var(--text-muted);
-    font-size: var(--fs-md);
-}
-
 .plugin-meta-grid {
     display: grid;
     grid-template-columns: minmax(260px, 0.72fr) minmax(360px, 1.28fr);
@@ -1805,10 +1795,6 @@ tr.row-pending td {
 .route-off .patch-cable { background: transparent; border-top: 2px dotted var(--off); }
 .route-off .patch-cable::after { top: -4px; border-left-color: var(--off); }
 .patchbay .pagination { border-top-color: var(--line); font-size: var(--fs-xs); }
-.patchbay .empty-state { padding: 48px 20px; border: 0; background: transparent; }
-.patchbay .empty-state::before { content: '□ ┄┄→ □'; display: block; color: var(--off); font: 400 var(--fs-2xl) var(--font-mono); margin-bottom: 16px; }
-.patchbay .empty-state .empty-title { font-size: var(--fs-lg); font-weight: 500; }
-.patchbay .empty-state button { background: var(--surface); color: var(--ink); border-color: var(--line-strong); }
 @media (min-width: 680px) and (max-width: 1079px) { .patchbay .resource-table .resource-protocol { display: none; } }
 @media (max-width: 679px) {
     .patchbay .resource-table, .patchbay .resource-table tbody { display: block !important; }

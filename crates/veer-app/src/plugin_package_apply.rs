@@ -694,11 +694,6 @@ pub fn valid_plugin_package_history_id(value: &str) -> bool {
     value.chars().all(|r| r.is_ascii_digit() || ('a'..='f').contains(&r) || matches!(r, 'T' | 'Z' | '.' | '-'))
 }
 
-/// Go `equalPluginPackageStrings`.
-pub fn equal_plugin_package_strings(left: &[String], right: &[String]) -> bool {
-    left == right
-}
-
 /// Go `filepath.Clean` with the platform's rules.
 pub fn clean_path(path: &str) -> String {
     if cfg!(unix) {

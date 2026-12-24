@@ -561,43 +561,6 @@ pub fn collect_managed_network_used_ipv6_prefixes(items: &[IPv6Assignment]) -> V
     out
 }
 
-/// Go `buildManagedNetworkIPv6Assignments`.
-pub fn build_managed_network_ipv6_assignments(
-    network: &ManagedNetwork,
-    child_names: &[String],
-    explicit_targets: Option<&BTreeMap<String, Vec<ManagedNetworkExplicitIPv6Target>>>,
-    claimed_targets: &mut BTreeSet<String>,
-    used_prefixes: &[IpNet],
-) -> (Vec<IPv6Assignment>, Vec<String>) {
-    let (assignments, warnings, _) = build_managed_network_ipv6_assignments_detailed(network, child_names, explicit_targets, claimed_targets, used_prefixes, None);
-    (assignments, warnings)
-}
-
-/// Go `buildManagedNetworkIPv6AssignmentsDetailed`.
-pub fn build_managed_network_ipv6_assignments_detailed(
-    network: &ManagedNetwork,
-    child_names: &[String],
-    explicit_targets: Option<&BTreeMap<String, Vec<ManagedNetworkExplicitIPv6Target>>>,
-    claimed_targets: &mut BTreeSet<String>,
-    used_prefixes: &[IpNet],
-    used_prefix_index: Option<&mut ManagedNetworkUsedIPv6PrefixIndex>,
-) -> (Vec<IPv6Assignment>, Vec<String>, Vec<IpNet>) {
-    let (parent_interface, parent_prefix_text, parent_prefix, mut warnings) = prepare_managed_network_ipv6_parent(network);
-    let (assignments, more, allocated) = build_managed_network_ipv6_assignments_prepared(
-        network,
-        child_names,
-        &parent_interface,
-        &parent_prefix_text,
-        parent_prefix.as_ref(),
-        explicit_targets,
-        claimed_targets,
-        used_prefixes,
-        used_prefix_index,
-    );
-    warnings.extend(more);
-    (assignments, warnings, allocated)
-}
-
 /// Go `prepareManagedNetworkIPv6Parent`: the parent interface, the
 /// normalized parent prefix and its network, or the warning why not.
 pub fn prepare_managed_network_ipv6_parent(network: &ManagedNetwork) -> (String, String, Option<IpNet>, Vec<String>) {
@@ -773,11 +736,6 @@ pub fn managed_network_prefix_address(prefix_text: &str) -> String {
         Some(idx) if idx > 0 => prefix_text[..idx].to_string(),
         _ => prefix_text.to_string(),
     }
-}
-
-/// Go `managedNetworkIPv6PrefixOverlaps`.
-pub fn managed_network_ipv6_prefix_overlaps(prefix: Option<&IpNet>, used: &[IpNet]) -> bool {
-    veer_managednet::ipv6_prefix_overlaps_any(prefix, used)
 }
 
 /// Go `newManagedNetworkUsedIPv6PrefixIndex`.

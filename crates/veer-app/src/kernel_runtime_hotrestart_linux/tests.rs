@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use veer_ebpf::spec::MapSection;
-use veer_ebpf::{MapType, PinType};
+use veer_ebpf::{MapSpec, MapType, PinType};
 use veer_gocompat::json::{self, GoSlice};
 
 use super::*;

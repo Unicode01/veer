@@ -1522,11 +1522,6 @@ pub fn kernel_plugin_pipeline_cmp(a: &KernelPluginPipelineHookPlan, b: &KernelPl
     ))
 }
 
-/// Go `kernelPluginPipelineLess`.
-pub fn kernel_plugin_pipeline_less(a: &KernelPluginPipelineHookPlan, b: &KernelPluginPipelineHookPlan) -> bool {
-    kernel_plugin_pipeline_cmp(a, b) == std::cmp::Ordering::Less
-}
-
 /// Go `applyKernelPluginPipelineOrdering`: resolves before/after into
 /// each hook's order and sorts the hooks; plugins with invalid ordering
 /// fail and the rest are ordered again without them.

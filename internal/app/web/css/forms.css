@@ -142,12 +142,6 @@
     font-size: var(--fs-md);
 }
 
-.interface-filter-input {
-    margin-top: 8px;
-    min-height: 36px;
-    font-size: var(--fs-sm);
-}
-
 .form-group-checkbox {
     flex: 0 0 auto;
     min-width: auto;

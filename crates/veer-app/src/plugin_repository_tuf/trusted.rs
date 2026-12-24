@@ -176,11 +176,6 @@ impl TrustedMetadata {
         Ok(())
     }
 
-    /// Go `UpdateTargets`.
-    pub fn update_targets(&mut self, targets_data: &[u8]) -> Result<()> {
-        self.update_delegated_targets(targets_data, TARGETS, ROOT)
-    }
-
     /// Go `UpdateDelegatedTargets` for the top-level targets role (the only
     /// one the repository updater loads; see the module docs of
     /// plugin_repository_tuf).

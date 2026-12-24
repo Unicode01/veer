@@ -208,15 +208,6 @@ impl PluginControlManager {
         });
     }
 
-    /// Go `clearPluginControlCircuits`.
-    pub fn clear_plugin_control_circuits(&self, plugin_id: &str) {
-        self.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
-    }
-
-    /// Go `clearAllPluginControlCircuits`.
-    pub fn clear_all_plugin_control_circuits(&self) {
-        self.ext.circuits.lock().clear();
-    }
 }
 
 /// Go `pluginControlCircuitTracks`: registration, deactivation, migrations

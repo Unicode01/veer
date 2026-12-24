@@ -24,15 +24,6 @@ pub struct NetworkInterfaceMissingState {
     pub full_confirmations: i64,
 }
 
-/// Go `cloneInterfaceInfo`: a deep copy (Rust's `clone` already is one).
-pub fn clone_interface_info(info: &InterfaceInfo) -> InterfaceInfo {
-    info.clone()
-}
-
-pub fn clone_interface_info_map(src: &BTreeMap<String, InterfaceInfo>) -> BTreeMap<String, InterfaceInfo> {
-    src.clone()
-}
-
 /// Go `interfaceInfoMapToSortedSlice`: the infos sorted by name (the map's
 /// order); empty for an empty map (Go returns nil).
 pub fn interface_info_map_to_sorted_slice(src: &BTreeMap<String, InterfaceInfo>) -> Vec<InterfaceInfo> {

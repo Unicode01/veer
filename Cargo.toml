@@ -49,10 +49,7 @@ serde_json = "1"
 # Shared by the Rust rewrite of the daemon (crates/veer*); see docs/riir/CONVENTIONS.md.
 anyhow = "1"
 libc = "0.2"
-parking_lot = "0.12"
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
 
 # The lint baseline the release gate starts from (docs/riir/phase4.md §10;

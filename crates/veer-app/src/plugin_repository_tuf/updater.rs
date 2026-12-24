@@ -10,7 +10,6 @@
 use std::io::Write;
 
 use anyhow::{anyhow, Result};
-use veer_gocompat::json::GoMap;
 
 use super::metadata::{hex_string, Metadata, TargetFiles, TargetsType, ROOT, SNAPSHOT, TARGETS, TIMESTAMP};
 use super::trusted::TrustedMetadata;
@@ -321,10 +320,6 @@ impl Updater {
         std::fs::read(join(&self.cfg.local_metadata_dir, &format!("{role_name}.json")))
     }
 
-    /// Go `GetTopLevelTargets`.
-    pub fn top_level_targets(&self) -> Option<&GoMap<String, Option<TargetFiles>>> {
-        self.trusted.targets.get(TARGETS).map(|targets| &targets.signed.targets)
-    }
 }
 
 fn join(dir: &str, name: &str) -> String {
