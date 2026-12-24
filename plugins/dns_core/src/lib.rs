@@ -107,6 +107,8 @@ struct Job {
     id: String,
     key: String,
     url_hash: String,
+    /// Whether it asks if the stored list has changed.
+    conditional: bool,
     /// When its last step reported back.
     progress_ms: u64,
     /// What was read by then, and of how much (0: not known).
@@ -138,6 +140,12 @@ pub struct DnsCore {
     /// those vpn_core steers at besides.
     interfaces: Vec<String>,
     elsewhere: Vec<String>,
+    /// The listen interfaces of the settings as saved. They count for events
+    /// also while the settings cannot be used: an address may be the reason.
+    watched: Vec<String>,
+    /// The interfaces of upstream groups, and whether each was there: the
+    /// queries follow on their own, the status does not.
+    group_interfaces: BTreeMap<String, bool>,
     /// Of the settings in force, for following on when newer ones cannot be
     /// used: the addresses listened on, the number of upstream groups, and
     /// whether the default one is marked `through_exit`.
@@ -190,6 +198,8 @@ impl Plugin for DnsCore {
             follow: false,
             said: None,
             interfaces: Vec::new(),
+            watched: Vec::new(),
+            group_interfaces: BTreeMap::new(),
             elsewhere: Vec::new(),
             listen: Vec::new(),
             groups: 0,
@@ -585,7 +595,8 @@ fn host_has(host: &Host, wanted: &str) -> bool {
 }
 
 impl DnsCore {
-    /// An address or link event on an interface the server listens on.
+    /// An address or link event on an interface the server listens on, or one
+    /// that takes away or brings back the interface of an upstream group.
     fn concerns(&self, event: &Value) -> bool {
         let topic = js::text(g(event, "topic"));
         if topic != "net.addr" && topic != "net.link" {
@@ -594,12 +605,16 @@ impl DnsCore {
         let payload = g(event, "payload");
         // Events were lost (a netlink overrun): any listen interface may
         // have changed.
-        if js::text(g(payload, "operation")) == "resync" {
-            return !self.interfaces.is_empty();
+        let operation = js::text(g(payload, "operation"));
+        if operation == "resync" {
+            return !self.interfaces.is_empty() || !self.watched.is_empty() || !self.group_interfaces.is_empty();
         }
         let interface = js::text(js::or(g(payload, "interface"), g(payload, "name")));
+        if self.interfaces.contains(&interface) || self.watched.contains(&interface) {
+            return true;
+        }
         // A port vpn_core steers at may have joined a bridge listened on.
-        self.interfaces.contains(&interface) || topic == "net.link" && self.elsewhere.contains(&interface)
+        topic == "net.link" && (self.elsewhere.contains(&interface) || self.group_interfaces.get(&interface).is_some_and(|there| *there == (operation == "delete")))
     }
 
     fn forget_settings(&mut self) {
@@ -607,6 +622,8 @@ impl DnsCore {
         self.said = None;
         self.interfaces.clear();
         self.elsewhere.clear();
+        self.watched.clear();
+        self.group_interfaces.clear();
         self.listen.clear();
     }
 
@@ -756,6 +773,7 @@ impl DnsCore {
                 _ => problems.push(format!("{interface}: no such interface")),
             }
         }
+        self.watched = settings.listen_interfaces.clone();
         let own = |server: &SocketAddr| follow::listens_at(&listen, server);
         for upstream in groups.iter().map(|group| &group.upstream) {
             if let Some(server) = upstream.servers.iter().find(|server| server.address().as_ref().is_some_and(own)) {
@@ -773,9 +791,12 @@ impl DnsCore {
         if groups[0].upstream.servers.is_empty() {
             problems.push("no upstream server is set: only local names are answered".to_string());
         }
+        self.group_interfaces.clear();
         for group in groups.iter().filter(|group| !group.upstream.interface.is_empty()) {
             let interface = &group.upstream.interface;
-            if !host.call("net.link.get", json!([interface])).is_ok_and(|link| js::is_object(&link)) {
+            let there = host.call("net.link.get", json!([interface])).is_ok_and(|link| js::is_object(&link));
+            self.group_interfaces.insert(interface.clone(), there);
+            if !there {
                 problems.push(format!("upstream group {}: no such interface {interface}, so its queries fail", group.key));
             }
         }
@@ -1035,7 +1056,8 @@ impl DnsCore {
         if let Err(err) = host.call("worker.dispatch", json!([lists::WORKER, lists::STEP_HANDLER, payload])) {
             return self.list_finished(host, &subscription.key, &subscription.url_hash, Finished::Failed(format!("the download could not be started: {err}")));
         }
-        self.job = Some(Job { id, key: subscription.key.clone(), url_hash: subscription.url_hash.clone(), progress_ms: now_ms(), bytes: 0, total: 0 });
+        let conditional = ["etag", "last_modified"].iter().any(|name| js::truthy(g(&payload, name)));
+        self.job = Some(Job { id, key: subscription.key.clone(), url_hash: subscription.url_hash.clone(), conditional, progress_ms: now_ms(), bytes: 0, total: 0 });
         host.timer_set_timeout(LISTS_TIMER, LIST_WATCHDOG_MS, &json!({}))
     }
 
@@ -1080,8 +1102,19 @@ impl DnsCore {
             }
             return host.timer_set_timeout(LISTS_TIMER, LIST_WATCHDOG_MS, &json!({}));
         }
+        let conditional = job.conditional;
         self.job = None;
-        self.list_finished(host, &key, &url_hash, Finished::from_json(g(report, "result")))
+        let mut finished = Finished::from_json(g(report, "result"));
+        if finished == Finished::Unchanged && number(&host.resources_data("list_state", &key)?, "revision") == 0 {
+            if conditional {
+                // The list it asked about went meanwhile: its address was
+                // changed and changed back. It is due again, in full.
+                self.tried.remove(&key);
+                return self.apply(host);
+            }
+            finished = Finished::Failed("the server says the list has not changed, but none is stored".to_string());
+        }
+        self.list_finished(host, &key, &url_hash, finished)
     }
 
     /// Records how a check ended in `list_state`, then applies: a new table

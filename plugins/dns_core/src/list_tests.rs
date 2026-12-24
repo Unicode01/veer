@@ -1165,3 +1165,37 @@ fn files_are_looked_at_before_they_are_kept_or_deleted() {
     }
     assert_eq!(looks, FILE_LOOKS);
 }
+
+/// The address goes to another one and back while the server is asked
+/// whether the list changed: what it had is gone by the time it says no.
+#[test]
+fn an_unchanged_list_that_is_gone_meanwhile_is_fetched_again() {
+    let mut e = env();
+    e.publish(hosts_list(100, "ads.example"), "\"s\"");
+    e.subscribe("ads", block_list(URL));
+    e.check();
+    assert!(e.blocks(1, "h0.ads.example"));
+    shift_clock(25 * 3_600_000);
+    e.f.h.fire_timer(LISTS_TIMER).unwrap();
+    assert!(js::truthy(&e.jobs.lock().unwrap()[0]["etag"]), "it asks whether the list changed");
+    e.subscribe("ads", block_list("http://lists.example/other.txt"));
+    e.subscribe("ads", block_list(URL));
+    e.pump();
+    assert_eq!((e.state("ads")["state"].clone(), e.state("ads")["revision"].clone()), (json!("never"), json!(0)));
+    assert_eq!(e.lists_delay(), 10, "there is no list to keep");
+    e.check();
+    assert_eq!((e.state("ads")["state"].clone(), e.state("ads")["revision"].clone()), (json!("ok"), json!(1)));
+    assert!(e.blocks(2, "h0.ads.example"));
+}
+
+/// A server that says "not changed" without having been asked.
+#[test]
+fn an_unchanged_answer_without_a_stored_list_is_a_failure() {
+    let mut e = env();
+    e.f.h.fake.adapter("net.http.request", |_| Ok(json!({"status_code": 304, "headers": {}, "body_hex": "", "bytes": 0, "body_text": ""})));
+    e.subscribe("ads", block_list(URL));
+    e.check();
+    let state = e.state("ads");
+    assert_eq!((state["state"].clone(), state["failures"].clone()), (json!("error"), json!(1)), "{state}");
+    assert!((299_000..=300_000).contains(&e.lists_delay()), "tried again like any failure: {}", e.lists_delay());
+}

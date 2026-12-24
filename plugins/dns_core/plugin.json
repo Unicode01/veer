@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "dns_core",
   "name": "DNS Core",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "kind": "control",
   "stability": "lab",
   "description": "A caching DNS forwarder for the LAN with local names, domain blocking, rules per client, subscribed and uploaded lists, split upstream groups, encrypted upstreams (DoT, DoH) and names that follow each client's VPN exit, served from the plugin's own worker process.",

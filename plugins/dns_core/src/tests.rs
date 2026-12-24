@@ -209,6 +209,52 @@ fn an_upstream_on_the_servers_own_address_is_refused() {
     assert_eq!(f.status()["upstreams"], json!(["192.0.2.53:53"]), "the status keeps the configuration in force");
 }
 
+/// The settings cannot be used while the upstream is an address of the
+/// interface. That ends without a change of the records.
+#[test]
+fn a_server_refused_for_its_own_address_starts_once_the_address_moved() {
+    let mut f = fixture();
+    f.h.fake.put_record("upstreams", RECORD_KEY, json!({"servers": [format!("127.0.0.1:{}", f.port)]}), true);
+    let settings = f.settings(&["lo"]);
+    let err = f.write("settings", settings).unwrap_err();
+    assert!(err.to_string().ends_with("is this server's own address"), "{err}");
+    assert!(f.h.plugin.service.is_none() && f.h.fake.timer(RETRY_TIMER).is_none());
+    f.h.emit("net.addr", json!({"operation": "update", "interface": "eth7"})).unwrap();
+    assert!(f.h.fake.timer(ADDRESS_TIMER).is_none(), "not its interface");
+    f.links.lock().unwrap().insert("lo".into(), json!({"ifindex": 1, "addresses": ["127.0.0.2/8"]}));
+    f.h.emit("net.addr", json!({"operation": "update", "interface": "lo"})).unwrap();
+    // 127.0.0.2 is no address of a Mac; everywhere else it needs no setup.
+    f.h.fire_timer(ADDRESS_TIMER).unwrap();
+    assert_eq!(f.status()["state"], "running", "{}", f.status());
+    assert_eq!(f.status()["listeners"][0]["address"], "127.0.0.2");
+}
+
+#[test]
+fn the_status_follows_the_interface_of_an_upstream_group() {
+    let mut f = fixture();
+    f.h.fake.put_record("upstreams", "office", json!({"servers": ["192.0.2.54"], "interface": "ppp0"}), true);
+    let settings = f.settings(&["lo"]);
+    f.write("settings", settings).unwrap();
+    let missing = json!(["upstream group office: no such interface ppp0, so its queries fail"]);
+    assert_eq!((f.status()["state"].clone(), f.status()["problems"].clone()), (json!("degraded"), missing.clone()));
+    f.h.emit("net.link", json!({"operation": "delete", "name": "ppp0"})).unwrap();
+    f.h.emit("net.link", json!({"operation": "update", "name": "ppp1"})).unwrap();
+    assert!(f.h.fake.timer(ADDRESS_TIMER).is_none(), "nothing new");
+
+    f.links.lock().unwrap().insert("ppp0".into(), json!({"ifindex": 7, "addresses": ["10.0.0.2/32"]}));
+    f.h.emit("net.link", json!({"operation": "update", "name": "ppp0"})).unwrap();
+    f.h.fire_timer(ADDRESS_TIMER).unwrap();
+    assert_eq!((f.status()["state"].clone(), f.status()["problems"].clone()), (json!("running"), json!([])));
+    f.h.emit("net.link", json!({"operation": "update", "name": "ppp0"})).unwrap();
+    f.h.emit("net.addr", json!({"operation": "update", "interface": "ppp0"})).unwrap();
+    assert!(f.h.fake.timer(ADDRESS_TIMER).is_none(), "it is known to be there");
+
+    f.links.lock().unwrap().remove("ppp0");
+    f.h.emit("net.link", json!({"operation": "delete", "name": "ppp0"})).unwrap();
+    f.h.fire_timer(ADDRESS_TIMER).unwrap();
+    assert_eq!((f.status()["state"].clone(), f.status()["problems"].clone()), (json!("degraded"), missing));
+}
+
 #[test]
 fn encrypted_upstreams_are_checked_and_shown_without_secrets() {
     let mut f = fixture();
