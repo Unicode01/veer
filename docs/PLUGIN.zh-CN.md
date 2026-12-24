@@ -1245,13 +1245,13 @@ generic XDP 要求 skb 线性并留出 XDP 头部空间，所以每个 GRO 聚�
 
 XDP Hook 只看得到进来的包。需要知道绑定接口上发出去了什么的插件（例如防火墙的连接跟踪：记下本机和 Veer 转发出去的连接，放行它们的回包），可以用 `tc_egress: "object:program"` 指定同一 object 里的另一个 tc 程序：
 
-- 宿主把它挂在 Hook 绑定的每个接口的 TC egress 最前面，不管 Hook 在入口是由 Dispatcher（driver 或 generic）还是 `tc_fallback` 执行。挂载方式与 `tc_fallback` 相同：tcx 列表头，或 cls_bpf 优先级 1–8（egress 与 ingress 各自一张过滤器表），排在核心可能挂的 egress 程序之前。
-- 它只观察：必须返回 `TC_ACT_UNSPEC`（-1），不丢包、不改包。看到的是离开接口时的包：Veer 核心转发（包括连接缓存快路径、`bpf_redirect_neigh`）、出向 NAT 之后的地址、本机协议栈发出的包都会经过；XDP_REDIRECT/XDP_TX、AF_XDP 和开启 `PACKET_QDISC_BYPASS` 的 AF_PACKET 发出的包不经过 TC egress，看不到。核心使用 XDP 转发引擎时它转发的包也看不到；只要有 XDP 插件 Hook 在运行，核心就固定走 TC，所以目前不受影响。
+- 宿主把它挂在 Hook 绑定的每个接口的 TC egress 最前面，不管 Hook 在入口是由 Dispatcher（driver 或 generic）还是 `tc_fallback` 执行。挂载方式与 `tc_fallback` 相同：tcx 列表头，或 cls_bpf 优先级 3–8（egress 与 ingress 各自一张过滤器表），排在核心可能挂的 egress 程序之前。唯一的例外是 NPTv6 出口的程序：它最先运行，所以 Hook 看到的是包离开时的地址，也就是回包要送达的地址。一个接口上最多放 6 个带 `tc_egress` 的 Hook。
+- 它只观察：必须返回 `TC_ACT_UNSPEC`（-1），不丢包、不改包。看到的是离开接口时的包：Veer 核心转发（包括连接缓存快路径、`bpf_redirect_neigh`）、出向 NAT 和 NPTv6 出口转换前缀之后的地址、本机协议栈发出的包都会经过；XDP_REDIRECT/XDP_TX、AF_XDP 和开启 `PACKET_QDISC_BYPASS` 的 AF_PACKET 发出的包不经过 TC egress，看不到。核心使用 XDP 转发引擎时它转发的包也看不到；只要有 XDP 插件 Hook 在运行，核心就固定走 TC，所以目前不受影响。
 - 本机 TCP 发出的 skb 是 clone：程序只读头部，不要 `bpf_skb_pull_data()`，那会复制一份。头部不在线性区时跳过即可。
 - 入口和出口成对：出口程序挂载失败等同 Hook 挂载失败，整次 reconcile 报错（与 `tc_fallback` 相同），不会出现只有入口在跑的状态。
 - `hook_bindings` 记录可以写 `tc_egress: false`，只在这次绑定里不挂出口程序（例如防火墙关闭连接跟踪时），不写或写 `true` 时挂载；没有绑定记录的 Hook 总是挂载。
 - `plugin.attachments()` 为每个接口多报一条 `attach: "egress"`、`xdp_mode: "tc"` 的记录。
-- 热重启与 `tc_fallback` 相同：tcx link 由旧进程 pin 住、cls_bpf filter 保持原位，新进程原地替换程序。**降级风险**：不认识出口位置的旧版本 Veer 接管时会忽略它们；tcx link 随 pin 释放，cls_bpf 内核（5.10/5.15/6.1）上则留下一个孤立的 egress 过滤器，直到接口删除或手动 `tc filter del`。降级前先在插件里关闭用到它的功能。
+- 热重启与 `tc_fallback` 相同：tcx link 由旧进程 pin 住、cls_bpf filter 保持原位，新进程原地替换程序。如果旧进程的版本还把它们放在 NPTv6 程序之前，新进程先把自己的程序挂到 NPTv6 程序后面，再摘掉旧的。**降级风险**：不认识出口位置的旧版本 Veer 接管时会忽略它们；tcx link 随 pin 释放，cls_bpf 内核（5.10/5.15/6.1）上则留下一个孤立的 egress 过滤器，直到接口删除或手动 `tc filter del`。降级前先在插件里关闭用到它的功能。
 - 不用的人零开销：没有 Hook 声明 `tc_egress` 时不挂任何东西；挂上后只有绑定接口的发送路径多一个程序，其他接口不受影响。
 - 需要宿主 feature `dataplane.xdp_tc_egress.v1`（SDK 契约 18）。插件可以先查 `plugin.host().available_features`，在旧宿主上不声明 `tc_egress`，照常以无出口的方式运行。
 

@@ -856,3 +856,165 @@ fn root_ipv6_egress_targets_nptv6_translate_on_their_exits() {
     assert_eq!(programs_on(&tunnel), 0, "programs left on the tunnel");
     assert_eq!(programs_on(&late), 0, "programs left on the late exit");
 }
+
+/// The firewall plugin's object with its hook on `interface`, as its worker
+/// declares them, in `root`.
+fn firewall_plugin(root: &Path, object: &[u8], interface: &str) -> crate::model::LoadedPlugin {
+    use crate::kernel_plugin_pipeline_linux::tests::{loaded_plugin, manifest, object as plugin_object};
+    use crate::model::{PluginHook, PluginManifest, PluginObjectProgram};
+    std::fs::write(root.join("firewall.o"), object).unwrap();
+    let program = |id: &str, section: &str, kind: &str| PluginObjectProgram { id: id.into(), section: section.into(), r#type: kind.into(), ..Default::default() };
+    let programs = vec![
+        program("xdp_firewall", "xdp/veer/firewall", "xdp"),
+        program("tc_firewall", "tc/veer/firewall", "tc"),
+        program("tc_firewall_egress", "tc/veer/firewall_egress", "tc"),
+    ];
+    loaded_plugin(
+        PluginManifest { name: "Firewall".into(), version: "1.0.0".into(), stability: "lab".into(), ..manifest("firewall") },
+        vec![plugin_object("firewall", "firewall.o", &crate::plugin_object::sha256_hex(object), programs)],
+        vec![PluginHook {
+            id: "firewall".into(),
+            engine: "xdp".into(),
+            attach: "ingress".into(),
+            stage: "pre_forward".into(),
+            priority: 10,
+            program: "firewall:xdp_firewall".into(),
+            tc_fallback: "firewall:tc_firewall".into(),
+            tc_egress: "firewall:tc_firewall_egress".into(),
+            mode: "drop".into(),
+            interfaces: vec![interface.to_string()].into(),
+            ..Default::default()
+        }],
+        &root.to_string_lossy(),
+    )
+}
+
+/// The firewall on an exit that translates prefixes: the connections it
+/// records are those of the line, whose replies it lets in. Whichever of the
+/// two came to the exit first, with both attach APIs, and with the
+/// firewall's ingress in XDP and at TC.
+#[test]
+#[ignore = "root: needs clang and the wrapper's namespaces"]
+fn root_ipv6_egress_targets_nptv6_replies_pass_a_firewall_on_the_exit() {
+    use crate::kernel_plugin_xdp_linux::new_kernel_xdp_plugin_pipeline_runtime;
+    use crate::kernel_plugin_xdp_tc_fallback_linux::tests::root::{mode_name, tcx_modes, test_catalog};
+    use crate::plugin_firewall_prog_linux_tests::{firewall_object, firewall_replies_only_entries};
+    if !require_commands(&["ip", "sysctl", "ping"]) {
+        return;
+    }
+    let object = match firewall_object() {
+        Ok(object) => object,
+        Err(reason) => {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+    };
+    let topology = Topology::setup();
+    let t = &topology;
+    let isp2 = &t.isps[1];
+    ns_cmd(&isp2.ns, &["ip", "-6", "route", "del", "2001:db8:a::/64"]);
+    ns_cmd(&isp2.ns, &["ip", "-6", "route", "add", "2001:db8:b2::/56", "via", "2001:db8:f2::1", "dev", &isp2.ns_if]);
+    let target = nptv6_target(2, &isp2.host_if, "2001:db8:a::/64", "2001:db8:b2::/56");
+    let line = translated(&target, CLIENT_ISP2);
+    let mut failures = Vec::new();
+    for tcx in tcx_modes() {
+        for firewall_first in [true, false] {
+            let name = format!("{}, {} first", mode_name(tcx), if firewall_first { "the firewall" } else { "NPTv6" });
+            // veth has no native XDP with this MTU: the ingress goes to TC.
+            let mtu = if firewall_first { "1500" } else { "9000" };
+            must_run_dataplane_perf_cmd(&["ip", "link", "set", &isp2.host_if, "mtu", mtu]);
+            ns_cmd(&isp2.ns, &["ip", "link", "set", &isp2.ns_if, "mtu", mtu]);
+
+            let state = TempDir::new();
+            let _env = crate::kernel_plugin_xdp_linux::tests::root::EnvGuard::set(&[(
+                crate::kernel_runtime_hotrestart_linux::VEER_RUNTIME_STATE_DIR_ENV,
+                &*state.0.to_string_lossy(),
+            )]);
+            let plugins_root = TempDir::new();
+            if !write_steer6_plugin(&plugins_root.0, &t.lan_if) {
+                return;
+            }
+            let mut cfg = pipeline_cfg(&plugins_root.0);
+            if !tcx {
+                cfg.experimental.insert(crate::config::EXPERIMENTAL_FEATURE_KERNEL_TC_LEGACY_ATTACH.to_string(), true);
+            }
+            let firewall_root = TempDir::new();
+            let plugin = firewall_plugin(&firewall_root.0, object, &isp2.host_if);
+            let firewall = new_kernel_xdp_plugin_pipeline_runtime(Some(std::sync::Arc::new(cfg.clone())));
+            let attach_firewall = || {
+                let state = firewall.reconcile(&test_catalog(&plugin)).state_for(plugin.id()).unwrap_or_default();
+                assert!(state.error.is_empty() && state.attachment_count == 2, "{name}: firewall state = {state:?}");
+                let ingress = state.attachments.iter().find(|item| item.attach == "ingress").map(|item| item.xdp_mode.clone());
+                assert_eq!(ingress.as_deref(), Some(if firewall_first { "driver" } else { "tc" }), "{name}: the firewall's ingress");
+            };
+            if firewall_first {
+                attach_firewall();
+            }
+            let rt = Tc::new(&cfg);
+            rt.set_egress_targets(vec![target.clone()]);
+            rt.reconcile(&[]).unwrap_or_else(|err| panic!("{name}: Reconcile() error = {err:#}"));
+            steer(&rt, CLIENT_ISP2, 2);
+            assert_eq!(ipv6_status(&rt, 2).status, "running", "{name}: target 2");
+            if !firewall_first {
+                attach_firewall();
+            }
+            let servers = Servers::start(t);
+            assert_eq!(peer_seen(t, &servers, 1, CLIENT_ISP2).unwrap(), IpAddr::V6(line), "{name}: without rules");
+
+            for (map, key, value) in firewall_replies_only_entries() {
+                let st = firewall.state.lock();
+                let map = st.loaded.iter().find_map(|item| item.map(map)).unwrap_or_else(|| panic!("firewall.o has no map {map}"));
+                map.put_raw(&key, &value).unwrap_or_else(|err| panic!("{name}: write the rules: {err}"));
+            }
+            let mut check = |what: &str, ok: bool| {
+                if !ok {
+                    failures.push(format!("{name}: {what}"));
+                }
+            };
+            // What the line sends on its own does not get in...
+            let to_client: SocketAddr = SocketAddr::new(IpAddr::V6(line), PORT_UDP + 3);
+            let listener = in_named_netns(&t.client_ns, move || UdpSocket::bind(SocketAddr::new(CLIENT_ISP2.parse().unwrap(), PORT_UDP + 3))).unwrap();
+            listener.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let stranger = in_named_netns(&isp2.ns, move || UdpSocket::bind(format!("[{SERVER}]:0").parse::<SocketAddr>().unwrap())).unwrap();
+            stranger.send_to(b"hello", to_client).unwrap();
+            let mut buf = [0u8; 64];
+            check("a datagram nobody asked for is dropped", listener.recv(&mut buf).is_err());
+            // ...the answers to the LAN do.
+            check("TCP", peer_seen(t, &servers, 1, CLIENT_ISP2).is_ok_and(|peer| peer == IpAddr::V6(line)));
+            let server_addr: SocketAddr = format!("[{SERVER}]:{PORT_UDP}").parse().unwrap();
+            let server = in_named_netns(&isp2.ns, move || UdpSocket::bind(server_addr)).unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let source: SocketAddr = format!("[{CLIENT_ISP2}]:0").parse().unwrap();
+            let client = in_named_netns(&t.client_ns, move || UdpSocket::bind(source)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            client.send_to(b"ping", server_addr).unwrap();
+            let (n, peer) = server.recv_from(&mut buf).expect("ISP2 got the datagram");
+            server.send_to(&buf[..n], peer).unwrap();
+            check("UDP", client.recv(&mut buf).is_ok_and(|n| &buf[..n] == b"ping"));
+            let ping = std::process::Command::new("ip")
+                .args(["netns", "exec", &t.client_ns, "ping", "-6", "-c", "1", "-W", "1", "-I", CLIENT_ISP2, SERVER])
+                .output()
+                .unwrap();
+            check("ICMPv6 Echo", ping.status.success());
+            // An error quotes the packet the line's side saw.
+            let closed: SocketAddr = format!("[{SERVER}]:{}", PORT_UDP + 1).parse().unwrap();
+            client.connect(closed).unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            client.send(b"closed").unwrap();
+            check("an ICMPv6 error", client.recv(&mut buf).is_err_and(|err| err.kind() == ErrorKind::ConnectionRefused));
+            // The router's own connections by the line's address.
+            let own: SocketAddr = "[2001:db8:f2::1]:0".parse().unwrap();
+            let router = UdpSocket::bind(own).unwrap();
+            router.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let answered = in_named_netns(&isp2.ns, || UdpSocket::bind("[2001:db8:f2::2]:24215".parse::<SocketAddr>().unwrap())).unwrap();
+            answered.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            router.send_to(b"router", "[2001:db8:f2::2]:24215".parse::<SocketAddr>().unwrap()).unwrap();
+            let (n, peer) = answered.recv_from(&mut buf).expect("ISP2 got the router's datagram");
+            answered.send_to(&buf[..n], peer).unwrap();
+            check("the router's own UDP", router.recv(&mut buf).is_ok());
+            drop(rt);
+            firewall.close().unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "failed:\n  {}", failures.join("\n  "));
+}

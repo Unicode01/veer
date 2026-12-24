@@ -159,7 +159,7 @@ fn firewall_map_keys_match_compiler() {
 /// build left it, else firewall.bpf.c compiled with build.sh's flags (once
 /// per process). Err: why there is none (the compile skip printed its own
 /// line too; with `VEER_TEST_REQUIRE_CLANG=1` it panicked instead).
-fn firewall_object() -> Result<&'static [u8], String> {
+pub(crate) fn firewall_object() -> Result<&'static [u8], String> {
     static OBJECT: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     OBJECT
         .get_or_init(|| {
@@ -187,6 +187,19 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         (_, Some(text)) => text.clone(),
         _ => "panic".to_string(),
     }
+}
+
+/// The map entries of rules that drop all but the replies to what this side
+/// opens (generation 0: a catch-all policy that drops, connection tracking
+/// on), as map, key and value; the last one turns them on.
+pub(crate) fn firewall_replies_only_entries() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let (generation, flags) = (0u32.to_le_bytes(), (FW_CFG_ACTIVE | FW_CFG_LOADED).to_le_bytes());
+    vec![
+        ("fw_class", 1u32.to_ne_bytes().to_vec(), vec![1, 0, 0, 0]),
+        ("fw_policy", 1u32.to_ne_bytes().to_vec(), vec![1, 1, 0, 0]),
+        ("fw_gcfg", 0u32.to_ne_bytes().to_vec(), ext::gcfg_value(ext::FW_G_CT, 1, &[]).to_vec()),
+        ("fw_cfg", 0u32.to_ne_bytes().to_vec(), [generation, flags].concat()),
+    ]
 }
 
 // ---- the rig ----

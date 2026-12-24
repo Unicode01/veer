@@ -61,6 +61,13 @@ fn kernel_xdp_plugin_tc_fallback_keys_round_trip() {
 // TestKernelXDPPluginTCEgressKeys.
 #[test]
 fn kernel_xdp_plugin_tc_egress_keys_stay_apart_from_ingress() {
+    // After the NPTv6 program, ahead of the devices' IPv6 filter (whose
+    // protocol differs, so no other filter can have its priority) and the
+    // core.
+    let first = kernel_xdp_plugin_tc_position_key(9, KERNEL_XDP_PLUGIN_TC_EGRESS_FIRST, false, true);
+    let last = kernel_xdp_plugin_tc_position_key(9, KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE - 1, false, true);
+    assert_eq!((first.priority, first.handle), (crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_PRIO + 1, 0xfa02));
+    assert!(last.priority < crate::kernel_device_v6_linux::KERNEL_DEVICE_V6_FILTER_PRIO && last.priority < KERNEL_REPLY_FILTER_PRIO);
     for tcx in [false, true] {
         for position in 0..KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE {
             let key = kernel_xdp_plugin_tc_position_key(9, position, tcx, true);

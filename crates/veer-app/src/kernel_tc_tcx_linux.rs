@@ -82,8 +82,12 @@ pub fn find_kernel_tcx_slot(key: &KernelAttachmentKey, attachments: &[&[KernelAt
 /// Go `kernelTCXAnchor`: keeps the core programs of one hook in priority
 /// order, as the cls_bpf priorities do: reply before forward, IPv4 before
 /// IPv6. Only links the kernel still lists for the hook are used as
-/// anchors.
+/// anchors. The NPTv6 program goes to the head of an egress list, ahead of
+/// the egress programs of XDP plugins (kernel_plugin_xdp_tc_fallback_linux).
 pub fn kernel_tcx_anchor(key: &KernelAttachmentKey, attachments: &[&[KernelAttachment]]) -> Result<Option<Anchor>> {
+    if key.is_nptv6() && key.parent == tcnl::HANDLE_MIN_EGRESS {
+        return Ok(Some(Anchor::Head));
+    }
     let result = bpflink::query_programs(key.link_index as i32, kernel_tcx_attach_type(key.parent))?;
     let attached: BTreeSet<u32> = result.programs.iter().filter_map(|prog| prog.link_id()).collect();
     let mut before: Option<(u16, u32)> = None;
