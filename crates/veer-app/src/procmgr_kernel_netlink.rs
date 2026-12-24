@@ -803,6 +803,12 @@ impl ProcessManager {
                 // A link that changed may have lost its attachments; a
                 // neighbour, FDB or address change cannot detach a program.
                 st.kernel.kernel_attachment_check_at = GoTime::default();
+                // A plugin hook on it may filter: the check comes now, not
+                // with the monitor's next pass.
+                let hooked = |name: &String| trigger.link_neighbor_interfaces.contains(&normalize_kernel_transient_fallback_interface(name));
+                if st.kernel.plugin_hook_links.iter().any(hooked) {
+                    self.wake_monitor();
+                }
             }
             if self.kernel_runtime.is_some() {
                 redistribute_in = st.redistribute_for_host_change_locked(&trigger, &now);

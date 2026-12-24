@@ -365,6 +365,9 @@ pub struct KernelPluginPipelineDesiredPlugin {
     pub plugin: LoadedPlugin,
     pub hooks: Vec<KernelPluginPipelineHookPlan>,
     pub warnings: Vec<String>,
+    /// The interfaces of the hooks left out because none of theirs exists.
+    /// Not in Go.
+    pub waiting: Vec<String>,
 }
 
 /// Go `kernelPluginPipelineHookPlan`.
@@ -465,12 +468,15 @@ impl LinuxKernelRuleRuntime {
         if no_prepared_rules {
             desired = kernel_plugin_pipeline_filter_no_rule_plugins(desired);
         }
+        let wanted = kernel_plugin_pipeline_explicit_interfaces(&desired);
         let (desired, states, attachment_targets) = kernel_plugin_pipeline_resolve_explicit_attach_targets(desired, states);
         if self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(&desired) && attachment_targets.has_targets() {
             let _ = self.reconcile_with_plugin_catalog_override(&[], Some(&catalog));
         }
 
         let mut st = self.state.lock();
+        st.plugin_pipeline_waiting =
+            if self.conf.plugin_pipeline_enabled { kernel_plugin_pipeline_left_out_interfaces(wanted, &desired) } else { Vec::new() };
         st.plugin_pipeline_active = self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(&desired);
         if !st.plugin_pipeline_active {
             if let Err(err) = st.clear_plugin_pipeline_programs_from_collection_locked() {
@@ -660,6 +666,8 @@ impl TcRuntimeState {
         let fingerprint = kernel_plugin_pipeline_fingerprint(desired, &states, core);
         if fingerprint == self.plugin_pipeline_fingerprint && self.plugin_pipeline_prog_chain == chain && !self.plugin_pipeline_loaded.is_empty() {
             refresh_plugin_object_versions(&mut self.plugin_pipeline_loaded, &plugin_versions(desired.iter().map(|item| &item.plugin)));
+            // The same hooks, but maybe another set of missing interfaces.
+            self.plugin_pipeline_desired = desired.to_vec();
             self.plugin_runtime_snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
             return clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
         }
@@ -1255,7 +1263,8 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
     let mut targets = KernelAttachmentRuleSets::default();
     let mut filtered = Vec::with_capacity(desired.len());
     for original in desired {
-        let mut item = KernelPluginPipelineDesiredPlugin { plugin: original.plugin, hooks: Vec::new(), warnings: original.warnings };
+        let mut item =
+            KernelPluginPipelineDesiredPlugin { plugin: original.plugin, hooks: Vec::new(), warnings: original.warnings, waiting: original.waiting };
         let mut item_targets = KernelAttachmentRuleSets::default();
         let mut resolution_errors: Vec<String> = Vec::new();
         for mut hook in original.hooks {
@@ -1299,6 +1308,8 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
             }
             if !hook.interface_indexes.is_empty() {
                 item.hooks.push(hook);
+            } else {
+                item.waiting.extend(hook.interfaces);
             }
         }
         if item.hooks.is_empty() {
@@ -1310,6 +1321,47 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
         filtered.push(item);
     }
     (filtered, targets)
+}
+
+/// The interfaces each hook names, with the ifindexes it runs on; none for
+/// the hooks that wait for theirs (not in Go).
+pub fn kernel_plugin_pipeline_named_interfaces(desired: &[KernelPluginPipelineDesiredPlugin]) -> Vec<(Vec<String>, Vec<u32>)> {
+    let mut out = Vec::new();
+    for item in desired {
+        out.extend(item.hooks.iter().map(|hook| (hook.interfaces.clone(), hook.interface_indexes.clone())));
+        out.push((item.waiting.clone(), Vec::new()));
+    }
+    out
+}
+
+/// The interfaces the hooks of each plugin name.
+pub fn kernel_plugin_pipeline_explicit_interfaces(desired: &[KernelPluginPipelineDesiredPlugin]) -> BTreeMap<String, Vec<String>> {
+    desired.iter().map(|item| (item.plugin.id().to_string(), item.hooks.iter().flat_map(|hook| hook.interfaces.clone()).collect())).collect()
+}
+
+/// Of the interfaces `wanted`, those of the plugins that are not in
+/// `resolved` because none of theirs exists: a plugin that runs keeps its
+/// own list ([`KernelPluginPipelineDesiredPlugin::waiting`]).
+pub fn kernel_plugin_pipeline_left_out_interfaces(mut wanted: BTreeMap<String, Vec<String>>, resolved: &[KernelPluginPipelineDesiredPlugin]) -> Vec<String> {
+    for item in resolved {
+        wanted.remove(item.plugin.id());
+    }
+    wanted.into_values().flatten().collect()
+}
+
+/// The interfaces of the hooks that were resolved to an ifindex which is
+/// `gone` by now, with those the other hooks of the same plugin wait for.
+pub fn kernel_plugin_pipeline_vanished_interfaces(desired: &[KernelPluginPipelineDesiredPlugin], gone: &dyn Fn(i64) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in desired {
+        let vanished = item.hooks.iter().filter(|hook| hook.interface_indexes.iter().any(|index| gone(i64::from(*index))));
+        let names: Vec<String> = vanished.flat_map(|hook| hook.interfaces.clone()).collect();
+        if !names.is_empty() {
+            out.extend(names);
+            out.extend(item.waiting.iter().cloned());
+        }
+    }
+    out
 }
 
 /// Go `kernelPluginPipelineResolveExplicitAttachRuleSets`: the

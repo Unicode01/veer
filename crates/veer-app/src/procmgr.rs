@@ -564,6 +564,12 @@ pub struct KernelState {
     pub last_kernel_attachment_issue: String,
     pub last_kernel_attachment_heal_summary: String,
     pub last_kernel_attachment_heal_error: String,
+    /// The interfaces the plugin hooks name, from the last attachment check.
+    pub plugin_hook_links: BTreeSet<String>,
+    /// The interfaces a full re-evaluation was last asked for because their
+    /// plugin hook was missing, with their ifindexes, and when.
+    pub unhooked_links: BTreeMap<String, i64>,
+    pub unhooked_links_at: GoTime,
     pub kernel_pressure_snapshot: KernelRuntimePressureSnapshot,
 }
 

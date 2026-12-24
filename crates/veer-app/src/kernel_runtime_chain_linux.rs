@@ -559,6 +559,10 @@ impl OrderedKernelRuleRuntime {
             }
         };
         self.core_pinned_to_tc.store(pinned, Ordering::SeqCst);
+        if catalog.is_some() && !pinned {
+            // An engine without rules may get no catalog in this reconcile.
+            entries.iter().for_each(|entry| entry.rt.forget_waiting_plugin_hooks());
+        }
         if !pinned {
             return entries;
         }
@@ -739,6 +743,17 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
 
     fn forwarding_link_indexes(&self) -> Vec<i64> {
         self.entries.iter().flat_map(|item| item.rt.forwarding_link_indexes()).collect()
+    }
+
+    fn plugin_hook_links(&self) -> crate::kernel_runtime::PluginHookLinks {
+        let mut links = crate::kernel_runtime::PluginHookLinks::default();
+        for item in &self.entries {
+            links.merge(item.rt.plugin_hook_links());
+        }
+        if let Some(xdp_plugins) = &self.xdp_plugins {
+            links.merge(xdp_plugins.hook_links());
+        }
+        links
     }
 
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {

@@ -76,7 +76,7 @@ fn base_desired() -> Vec<KernelXDPPluginDesiredPlugin> {
             interface_indexes: vec![2u32].into(),
             ..Default::default()
         }],
-        warnings: Vec::new(),
+        ..Default::default()
     }]
 }
 
@@ -95,6 +95,39 @@ fn kernel_xdp_plugin_can_preserve_desired_requires_same_hook_topology() {
     let mut changed_mode = base.clone();
     changed_mode[0].hooks[0].mode = "observe".into();
     assert!(!kernel_xdp_plugin_can_preserve_desired(&base, &changed_mode));
+}
+
+/// The chain on eth0 is worth keeping when wg0 was made again and cannot be
+/// attached, but not when the plugin is bound to other interfaces.
+#[test]
+fn a_chain_is_kept_over_an_interface_that_was_made_again() {
+    let bound = |hooks: &[(&str, &[(&str, u32)])], waiting: &[&str]| {
+        let mut desired = base_desired();
+        let plan = desired[0].hooks[0].clone();
+        desired[0].hooks = hooks
+            .iter()
+            .map(|(id, links)| KernelXDPPluginHookPlan {
+                hook_id: id.to_string(),
+                interfaces: links.iter().map(|(name, _)| name.to_string()).collect(),
+                interface_indexes: links.iter().map(|(_, index)| *index).collect(),
+                ..plan.clone()
+            })
+            .collect();
+        desired[0].waiting = waiting.iter().map(|name| name.to_string()).collect();
+        desired
+    };
+    let keeps = |a: &[KernelXDPPluginDesiredPlugin], b: &[KernelXDPPluginDesiredPlugin]| {
+        let kept = kernel_xdp_plugin_can_preserve_desired(a, b);
+        assert_eq!(kept, kernel_xdp_plugin_can_preserve_desired(b, a));
+        kept
+    };
+    let both = bound(&[("in", &[("eth0", 2), ("wg0", 5)])], &[]);
+    assert!(keeps(&both, &bound(&[("in", &[("eth0", 2), ("wg0", 9)])], &[])), "another ifindex");
+    assert!(keeps(&both, &bound(&[("in", &[("eth0", 2)])], &["wg0"])), "gone, or back");
+    assert!(!keeps(&both, &bound(&[("in", &[("eth0", 2)])], &[])), "not wanted on wg0 any more");
+    assert!(!keeps(&both, &bound(&[("in", &[("eth0", 2), ("wg0", 5)])], &["tap0"])), "wanted on tap0 as well");
+    let split = bound(&[("a", &[("eth0", 2)]), ("b", &[("wg0", 5)])], &[]);
+    assert!(!keeps(&split, &bound(&[("a", &[("wg0", 5)]), ("b", &[("eth0", 2)])], &[])), "each on the other's");
 }
 
 // TestKernelSupportsXDPPluginReplace.

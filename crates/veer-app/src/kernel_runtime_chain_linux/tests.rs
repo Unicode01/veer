@@ -335,6 +335,43 @@ fn ordered_kernel_runtime_does_not_fallback_to_xdp_when_runtime_tc_plugin_hooks_
     assert_reconcile_call_prefix(&tc.reconcile_calls.lock(), &[&[1]]);
 }
 
+/// A plugin whose hook has no interface yet attaches nothing, so without
+/// rules the TC engine is drained in the same reconcile. What the hook waits
+/// for stays known until no plugin has such a hook any more.
+#[test]
+fn a_drained_tc_engine_still_knows_what_a_plugin_hook_waits_for() {
+    use crate::kernel_plugin_pipeline_linux::tests::{catalog, enabled_config, object, program, stable_tc_hook_plugin_for_order_test};
+    use crate::kernel_runtime_hotrestart_linux::tests::{temp_dir, HotRestartTestEnv, ENV_LOCK};
+    // The drain clears the TC engine's hot restart state.
+    let _lock = ENV_LOCK.lock();
+    let _env = HotRestartTestEnv::new(&temp_dir("drained-bpf"), &temp_dir("drained-state"));
+    let dir = crate::db::test_support::TempDir::new();
+    std::fs::write(dir.join("observer.o"), "never loaded").unwrap();
+    let cfg = enabled_config();
+    let xdp = Arc::new(MockKernelRuntime { available: true, ..Default::default() });
+    let mut rt = OrderedKernelRuleRuntime::with_entries(vec![
+        OrderedKernelRuntimeEntry { name: KERNEL_ENGINE_XDP.into(), rt: xdp.clone() },
+        OrderedKernelRuntimeEntry { name: KERNEL_ENGINE_TC.into(), rt: Arc::new(new_tc_kernel_rule_runtime(Some(&cfg))) },
+    ]);
+    rt.cfg = Some(Arc::new(cfg));
+    let bound = |name: &str| {
+        let mut plugin = stable_tc_hook_plugin_for_order_test();
+        plugin.root_dir = dir.0.to_string_lossy().into_owned();
+        plugin.objects = vec![object("observer", "observer.o", "abc", vec![program("tc_observe", "tc/veer/pre_forward", KERNEL_ENGINE_TC)])].into();
+        plugin.hooks[0].interfaces = vec![name.to_string()].into();
+        catalog(vec![plugin])
+    };
+    let waits_for = |rt: &OrderedKernelRuleRuntime| rt.plugin_hook_links().names.into_iter().collect::<Vec<_>>();
+    for name in ["veerabsent0", "veerabsent0", "veerabsent1"] {
+        rt.reconcile_with_plugin_catalog(&[], &bound(name)).unwrap();
+        assert_eq!(waits_for(&rt), [name]);
+        assert!(rt.plugin_hook_links().unhooked.is_empty(), "it does not exist");
+    }
+    rt.reconcile_with_plugin_catalog(&[], &catalog(Vec::new())).unwrap();
+    assert!(waits_for(&rt).is_empty(), "nobody waits any more");
+    assert_kernel_runtime_only_cleanup_calls(&xdp.reconcile_calls.lock());
+}
+
 // TestOrderedKernelRuntimeMigratesRetainedXDPAssignmentsWhenRuntimeTCPluginHooksActive.
 #[test]
 fn ordered_kernel_runtime_migrates_retained_xdp_assignments_when_runtime_tc_plugin_hooks_active() {

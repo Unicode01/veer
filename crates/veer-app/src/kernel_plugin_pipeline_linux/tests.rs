@@ -31,7 +31,7 @@ pub(crate) fn manifest(id: &str) -> PluginManifest {
     PluginManifest { id: id.to_string(), name: id.to_string(), version: "0.1.0".to_string(), kind: "pipeline".to_string(), ..Default::default() }
 }
 
-fn program(id: &str, section: &str, kind: &str) -> PluginObjectProgram {
+pub(crate) fn program(id: &str, section: &str, kind: &str) -> PluginObjectProgram {
     PluginObjectProgram { id: id.to_string(), section: section.to_string(), r#type: kind.to_string(), ..Default::default() }
 }
 
@@ -375,7 +375,7 @@ fn kernel_plugin_pipeline_missing_interface_preserves_other_bindings() {
                 interface_indexes: vec![999],
                 ..Default::default()
             }],
-            warnings: Vec::new(),
+            ..Default::default()
         }];
         let (desired, states, targets) = kernel_plugin_pipeline_resolve_explicit_attach_targets(original.clone(), BTreeMap::new());
         assert!(desired.len() == 1 && desired[0].hooks.len() == 1 && states.is_empty(), "{attach}");
@@ -870,7 +870,7 @@ fn fingerprint_plan() -> Vec<KernelPluginPipelineDesiredPlugin> {
             priority: 10,
             ..Default::default()
         }],
-        warnings: Vec::new(),
+        ..Default::default()
     }]
 }
 
@@ -1363,4 +1363,52 @@ fn tc_plugin_config_mirror_carries_the_new_flows_mask() {
     assert_eq!(&bytes[124..128], &0b11u32.to_ne_bytes());
     let back: KernelTCPluginConfigV4 = veer_ebpf::pod::from_bytes(bytes).expect("decode config");
     assert_eq!(back, config);
+}
+
+#[test]
+fn a_hook_without_any_of_its_interfaces_waits_for_them() {
+    let mut desired = fingerprint_plan();
+    desired[0].hooks[0].interfaces = vec!["eth0".into(), "tap0".into()];
+    let mut second = desired[0].hooks[0].clone();
+    second.hook_id = "late".into();
+    second.interfaces = vec!["wg0".into()];
+    desired[0].hooks.push(second);
+    let mut states = BTreeMap::new();
+    let (desired, _) = kernel_plugin_pipeline_resolve_explicit_attach_targets_with(desired, &mut states, &|name| match name {
+        "eth0" => Ok(2),
+        _ => Err(anyhow!("route ip+net: no such network interface")),
+    });
+    assert_eq!(desired[0].hooks.len(), 1, "the hook on wg0 is left out");
+    let mut links = crate::kernel_runtime::PluginHookLinks::default();
+    for (names, indexes) in kernel_plugin_pipeline_named_interfaces(&desired) {
+        links.add(&names, |index| indexes.contains(&(index as u32)), |name| (name != "tap0").then_some(if name == "eth0" { 2 } else { 7 }));
+    }
+    assert_eq!(links.names, ["eth0", "tap0", "wg0"].map(String::from).into());
+    assert_eq!(links.unhooked, [("wg0".to_string(), 7)].into(), "wg0 is there now");
+}
+
+/// A plugin with none of its interfaces is not among the running ones; the
+/// runtime still knows what it waits for.
+#[test]
+fn a_plugin_without_any_of_its_interfaces_is_waited_for() {
+    let mut desired = fingerprint_plan();
+    desired[0].hooks[0].interfaces = vec!["wg0".into()];
+    let mut other = desired[0].clone();
+    other.plugin.set_manifest(crate::model::PluginManifest { id: "other".into(), ..Default::default() });
+    other.hooks[0].interfaces = vec!["eth0".into(), "tap0".into()];
+    let mut late = other.hooks[0].clone();
+    late.hook_id = "late".into();
+    late.interfaces = vec!["tun0".into()];
+    other.hooks.push(late);
+    desired.push(other);
+    let wanted = kernel_plugin_pipeline_explicit_interfaces(&desired);
+    let mut states = BTreeMap::new();
+    let (desired, _) = kernel_plugin_pipeline_resolve_explicit_attach_targets_with(desired, &mut states, &|name| match name {
+        "eth0" => Ok(2),
+        _ => Err(anyhow!("route ip+net: no such network interface")),
+    });
+    assert_eq!(desired.len(), 1);
+    assert_eq!(kernel_plugin_pipeline_left_out_interfaces(wanted, &desired), ["wg0"], "tap0 is missing on a plugin that runs");
+    assert_eq!(kernel_plugin_pipeline_vanished_interfaces(&desired, &|index| index == 2), ["eth0", "tap0", "tun0"]);
+    assert!(kernel_plugin_pipeline_vanished_interfaces(&desired, &|index| index == 3).is_empty());
 }

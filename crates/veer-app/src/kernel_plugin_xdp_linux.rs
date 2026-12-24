@@ -96,6 +96,9 @@ pub const KERNEL_XDP_PLUGIN_HOOKS_MAP_NAME: &str = "xdp_plugin_hooks";
 /// Hooks live in the dispatcher's own xdp_plugin_hooks table at
 /// `bank*KERNEL_XDP_PLUGIN_MAX_HOOKS + position`.
 pub const KERNEL_XDP_PLUGIN_MAX_HOOKS: u32 = PLUGIN_XDP_PIPELINE_HOOK_CAPACITY as u32;
+/// How many times a reconcile starts over because an interface went away
+/// under it.
+const KERNEL_XDP_PLUGIN_GONE_INTERFACE_RETRIES: usize = 2;
 pub const KERNEL_XDP_PLUGIN_BANK0_BASE: u32 = 0;
 pub const KERNEL_XDP_PLUGIN_BANK1_BASE: u32 = KERNEL_XDP_PLUGIN_MAX_HOOKS;
 pub const KERNEL_XDP_PLUGIN_HOOK_SLOTS: u32 = 2 * KERNEL_XDP_PLUGIN_MAX_HOOKS;
@@ -205,6 +208,8 @@ pub struct KernelXDPPluginDesiredPlugin {
     pub plugin: LoadedPlugin,
     pub hooks: Vec<KernelXDPPluginHookPlan>,
     pub warnings: Vec<String>,
+    /// The interfaces its hooks name that do not exist. Not in Go.
+    pub waiting: Vec<String>,
 }
 
 /// Go `loadedKernelXDPPluginProgram`: a hook's XDP program, its
@@ -268,9 +273,34 @@ impl KernelXDPPluginPipelineRuntime {
 
     /// Go `Reconcile`.
     pub fn reconcile(&self, catalog: &PluginCatalog) -> PluginRuntimeSnapshot {
+        self.reconcile_with(catalog, &plugin_hook_link)
+    }
+
+    /// [`Self::reconcile`] with the interface lookup given, as for
+    /// [`build_kernel_xdp_plugin_desired_with`]. An interface that is gone
+    /// by the time the dispatcher is to go on it does not keep the others
+    /// from the update (not in Go): the pass starts over without it.
+    pub fn reconcile_with(&self, catalog: &PluginCatalog, lookup: &dyn Fn(&str) -> Result<(i64, String)>) -> PluginRuntimeSnapshot {
         let mut st = self.state.lock();
+        for _ in 0..KERNEL_XDP_PLUGIN_GONE_INTERFACE_RETRIES {
+            if let Some(snapshot) = self.reconcile_locked(&mut st, catalog, lookup, true) {
+                return snapshot;
+            }
+        }
+        self.reconcile_locked(&mut st, catalog, lookup, false).unwrap_or_default()
+    }
+
+    /// One pass; None when it is worth another one, which only a pass that
+    /// `may_retry` says.
+    fn reconcile_locked(
+        &self,
+        st: &mut XdpPluginState,
+        catalog: &PluginCatalog,
+        lookup: &dyn Fn(&str) -> Result<(i64, String)>,
+        may_retry: bool,
+    ) -> Option<PluginRuntimeSnapshot> {
         if st.handed_off {
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
         if !self.enabled() {
             st.release_predecessor_locked();
@@ -278,13 +308,13 @@ impl KernelXDPPluginPipelineRuntime {
                 log::printf!("xdp plugin pipeline cleanup while disabled: {err:#}");
             }
             st.snapshot = kernel_plugin_pipeline_manifest_only_snapshot(catalog);
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
 
-        let (desired, mut states) = build_kernel_xdp_plugin_desired(catalog, self.cfg.as_deref());
+        let (desired, mut states) = build_kernel_xdp_plugin_desired_with(catalog, lookup);
         if let Some(preserved) = st.preserve_catalog_failure_locked(catalog, &desired, &states) {
             st.snapshot = preserved;
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
         let fingerprint = kernel_xdp_plugin_fingerprint(&desired, &states);
         if fingerprint == st.fingerprint && st.dispatcher.is_some() && st.attachments_healthy_locked(&desired) {
@@ -294,7 +324,7 @@ impl KernelXDPPluginPipelineRuntime {
             if let Some(dispatcher) = st.dispatcher.as_ref() {
                 populate_kernel_xdp_plugin_metrics(&mut snapshot, dispatcher.maps.get(KERNEL_XDP_PLUGIN_METRICS_MAP_NAME));
             }
-            return snapshot;
+            return Some(snapshot);
         }
 
         if desired.is_empty() {
@@ -308,13 +338,13 @@ impl KernelXDPPluginPipelineRuntime {
             }
             st.fingerprint = fingerprint;
             st.snapshot = complete_kernel_plugin_snapshot(catalog, states);
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
 
         if !st.orphan_checked {
             if let Err(err) = st.recover_predecessor_locked() {
                 st.snapshot = st.failure_snapshot(catalog, &desired, states, &err.context("recover xdp plugin runtime"));
-                return clone_plugin_runtime_snapshot(&st.snapshot);
+                return Some(clone_plugin_runtime_snapshot(&st.snapshot));
             }
             st.orphan_checked = true;
         }
@@ -325,7 +355,7 @@ impl KernelXDPPluginPipelineRuntime {
                 Ok(dispatcher) => (Arc::new(dispatcher), true),
                 Err(err) => {
                     st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-                    return clone_plugin_runtime_snapshot(&st.snapshot);
+                    return Some(clone_plugin_runtime_snapshot(&st.snapshot));
                 }
             },
         };
@@ -333,7 +363,7 @@ impl KernelXDPPluginPipelineRuntime {
             Ok(pieces) => pieces,
             Err(err) => {
                 st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-                return clone_plugin_runtime_snapshot(&st.snapshot);
+                return Some(clone_plugin_runtime_snapshot(&st.snapshot));
             }
         };
 
@@ -343,7 +373,7 @@ impl KernelXDPPluginPipelineRuntime {
             drop(programs);
             drop(loaded);
             st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
 
         let desired_if_indexes = collect_kernel_xdp_plugin_interfaces(&programs);
@@ -360,7 +390,7 @@ impl KernelXDPPluginPipelineRuntime {
                 Ok(next) => bank = next,
                 Err(err) => {
                     st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-                    return clone_plugin_runtime_snapshot(&st.snapshot);
+                    return Some(clone_plugin_runtime_snapshot(&st.snapshot));
                 }
             }
             installed = true;
@@ -370,7 +400,7 @@ impl KernelXDPPluginPipelineRuntime {
             Ok(handoff) => handoff,
             Err(err) => {
                 st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-                return clone_plugin_runtime_snapshot(&st.snapshot);
+                return Some(clone_plugin_runtime_snapshot(&st.snapshot));
             }
         };
 
@@ -400,11 +430,16 @@ impl KernelXDPPluginPipelineRuntime {
         if let Err(err) = result {
             let restore_err = handoff.as_mut().map(|h| h.restore(&adopted_attachments, pieces.dispatcher)).unwrap_or(Ok(()));
             let detach_err = st.rollback_added_attachments_locked(&added_attachments, program_id, &dispatcher, created_dispatcher);
+            let rolled_back = restore_err.is_ok() && detach_err.is_ok();
             let err = join_errors(Some(err), [restore_err.err(), detach_err.err()]);
             drop(loaded);
             drop(handoff);
+            if may_retry && rolled_back && desired_if_indexes.iter().any(|ifindex| crate::kernel_flow_purge_retry_linux::kernel_link_index_gone(*ifindex)) {
+                log::printf!("xdp plugin pipeline: an interface went away before its hooks were attached, starting over without it: {err:#}");
+                return None;
+            }
             st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-            return clone_plugin_runtime_snapshot(&st.snapshot);
+            return Some(clone_plugin_runtime_snapshot(&st.snapshot));
         }
 
         // Hooks that run their tc fallback on an interface where the
@@ -422,7 +457,7 @@ impl KernelXDPPluginPipelineRuntime {
                     drop(loaded);
                     drop(handoff);
                     st.snapshot = st.failure_snapshot(catalog, &desired, states, &err);
-                    return clone_plugin_runtime_snapshot(&st.snapshot);
+                    return Some(clone_plugin_runtime_snapshot(&st.snapshot));
                 }
             }
         }
@@ -487,7 +522,7 @@ impl KernelXDPPluginPipelineRuntime {
 
         let mut snapshot = clone_plugin_runtime_snapshot(&st.snapshot);
         populate_kernel_xdp_plugin_metrics(&mut snapshot, Some(pieces.metrics));
-        snapshot
+        Some(snapshot)
     }
 
     /// Go `Snapshot`.
@@ -530,6 +565,31 @@ impl KernelXDPPluginPipelineRuntime {
             return Err(anyhow!("xdp plugin dispatcher attachment disappeared; awaiting dataplane reconcile"));
         }
         Ok(())
+    }
+
+    /// Where the hooks run (not in Go): on the interfaces whose dispatcher or
+    /// tc position is still there.
+    pub fn hook_links(&self) -> crate::kernel_runtime::PluginHookLinks {
+        let mut links = crate::kernel_runtime::PluginHookLinks::default();
+        let mut hooks: Vec<(Vec<String>, Vec<u32>)> = Vec::new();
+        let (attachments, program_id, tc_fallbacks) = {
+            let st = self.state.lock();
+            if st.handed_off || st.dispatcher.is_none() {
+                return links;
+            }
+            for item in &st.desired {
+                hooks.extend(item.hooks.iter().map(|hook| (hook.interfaces.to_vec(), hook.interface_indexes.to_vec())));
+                hooks.push((item.waiting.clone(), Vec::new()));
+            }
+            (st.attachments.clone(), st.program_id, kernel_xdp_plugin_tc_fallback_interfaces(&st.tc_fallbacks))
+        };
+        let present = |index: i64| {
+            tc_fallbacks.contains(&index) || attachments.iter().any(|att| att.ifindex == index && xdp_attachment_exists(att, program_id))
+        };
+        for (names, indexes) in &hooks {
+            links.add(names, |index| indexes.contains(&(index as u32)) && present(index), plugin_hook_link_index);
+        }
+        links
     }
 
     /// Go `pluginObjectRefs` (plugin_map_handoff_linux.go).
@@ -1122,7 +1182,27 @@ const EEXIST: i32 = 17;
 
 /// Go `kernelXDPPluginCanPreserveDesired`: the same hooks in the same
 /// places, so the previous chain is still what the catalog asks for.
+///
+/// Go wanted the same ifindexes too, and dropped the chain from every
+/// interface when one that was made again could not be attached. The names
+/// have to be the same, those that do not exist included: the previous
+/// chain then runs only where the catalog wants it.
 pub fn kernel_xdp_plugin_can_preserve_desired(current: &[KernelXDPPluginDesiredPlugin], next: &[KernelXDPPluginDesiredPlugin]) -> bool {
+    let waiting = |desired: &[KernelXDPPluginDesiredPlugin]| -> BTreeSet<(String, String)> {
+        desired.iter().flat_map(|item| item.waiting.iter().map(|name| (item.plugin.id().to_string(), name.clone()))).collect()
+    };
+    let (current_waiting, next_waiting) = (waiting(current), waiting(next));
+    let names = |desired: &[KernelXDPPluginDesiredPlugin], waiting: &BTreeSet<(String, String)>| -> BTreeSet<(String, String)> {
+        let hooks = desired.iter().flat_map(|item| item.hooks.iter());
+        hooks.flat_map(|hook| hook.interfaces.iter().map(|name| (hook.plugin_id.clone(), name.clone()))).chain(waiting.iter().cloned()).collect()
+    };
+    if names(current, &current_waiting) != names(next, &next_waiting) {
+        return false;
+    }
+    // Every interface of one hook is on the other, or does not exist there.
+    let covers = |hook: &KernelXDPPluginHookPlan, other: &KernelXDPPluginHookPlan, waiting: &BTreeSet<(String, String)>| {
+        other.interfaces.iter().all(|name| hook.interfaces.contains(name) || waiting.contains(&(hook.plugin_id.clone(), name.clone())))
+    };
     let current_hooks = flatten_kernel_xdp_plugin_hooks(current);
     let next_hooks = flatten_kernel_xdp_plugin_hooks(next);
     if current_hooks.is_empty() || current_hooks.len() != next_hooks.len() {
@@ -1141,8 +1221,8 @@ pub fn kernel_xdp_plugin_can_preserve_desired(current: &[KernelXDPPluginDesiredP
             && left.mode == right.mode
             && left.before == right.before
             && left.after == right.after
-            && left.interfaces.as_slice() == right.interfaces.as_slice()
-            && left.interface_indexes.as_slice() == right.interface_indexes.as_slice()
+            && covers(left, right, &current_waiting)
+            && covers(right, left, &next_waiting)
     })
 }
 
@@ -1168,7 +1248,18 @@ pub fn complete_kernel_plugin_snapshot(catalog: &PluginCatalog, states: BTreeMap
 /// rejected on its own; the rest are ordered again without it, since
 /// their before/after constraints may name it.
 pub fn build_kernel_xdp_plugin_desired(catalog: &PluginCatalog, _cfg: Option<&Config>) -> (Vec<KernelXDPPluginDesiredPlugin>, BTreeMap<String, PluginRuntimeState>) {
-    build_kernel_xdp_plugin_desired_with(catalog, &|name| plugin_control_net_link_by_name(name).map(|link| (link.attrs().index as i64, link.attrs().name.clone())))
+    build_kernel_xdp_plugin_desired_with(catalog, &plugin_hook_link)
+}
+
+/// The ifindex and the name of an interface a hook names.
+fn plugin_hook_link(name: &str) -> Result<(i64, String)> {
+    plugin_control_net_link_by_name(name).map(|link| (link.attrs().index as i64, link.attrs().name.clone()))
+}
+
+/// The ifindex of an interface a hook names, None when it cannot be found
+/// now.
+pub fn plugin_hook_link_index(name: &str) -> Option<i64> {
+    plugin_hook_link(name).ok().map(|(index, _)| index).filter(|index| *index > 0)
 }
 
 /// [`build_kernel_xdp_plugin_desired`] with the interface lookup given
@@ -1242,9 +1333,7 @@ pub fn build_kernel_xdp_plugin_desired_with(
 
 /// Go `buildKernelXDPPluginDesiredPlugin`.
 pub fn build_kernel_xdp_plugin_desired_plugin(plugin: &LoadedPlugin) -> (KernelXDPPluginDesiredPlugin, PluginRuntimeState) {
-    build_kernel_xdp_plugin_desired_plugin_with(plugin, &|name| {
-        plugin_control_net_link_by_name(name).map(|link| (link.attrs().index as i64, link.attrs().name.clone()))
-    })
+    build_kernel_xdp_plugin_desired_plugin_with(plugin, &plugin_hook_link)
 }
 
 fn build_kernel_xdp_plugin_desired_plugin_with(
@@ -1323,6 +1412,7 @@ fn build_kernel_xdp_plugin_desired_plugin_with(
                     // not switch the hook off on the interfaces that do exist.
                     // The next link event reconciles it back in.
                     resolution_errors.push(format!("hook {} interface {}: {err:#}", hook.id, quote(name)));
+                    item.waiting.push(name.clone());
                     continue;
                 }
             };

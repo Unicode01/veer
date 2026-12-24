@@ -12,7 +12,7 @@
 //! [`crate::kernel_runtime_linux`]; on other systems
 //! [`new_kernel_rule_runtime`] returns [`UnavailableKernelRuleRuntime`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
@@ -160,6 +160,34 @@ pub struct BridgeFdbEntry {
     pub forwards: bool,
 }
 
+/// Where the plugin hooks that name their interfaces run (not in Go).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginHookLinks {
+    /// Every interface the running plugins' hooks name.
+    pub names: BTreeSet<String>,
+    /// Those that exist without the hook, by name with their ifindex: the
+    /// interface was made again, or came after the hook was attached.
+    pub unhooked: BTreeMap<String, i64>,
+}
+
+impl PluginHookLinks {
+    /// Takes in one hook: the interfaces it names and whether it runs on an
+    /// ifindex. `resolve` is the ifindex of a name, None without the link.
+    pub fn add(&mut self, names: &[String], runs_on: impl Fn(i64) -> bool, resolve: impl Fn(&str) -> Option<i64>) {
+        for name in names {
+            self.names.insert(name.clone());
+            if let Some(index) = resolve(name).filter(|index| !runs_on(*index)) {
+                self.unhooked.insert(name.clone(), index);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: PluginHookLinks) {
+        self.names.extend(other.names);
+        self.unhooked.extend(other.unhooked);
+    }
+}
+
 /// Go `kernelRuleRuntime`, with the optional interfaces Go finds by type
 /// assertion as `as_*` accessors.
 pub trait KernelRuleRuntime: Send + Sync {
@@ -187,6 +215,14 @@ pub trait KernelRuleRuntime: Send + Sync {
     fn forwarding_link_indexes(&self) -> Vec<i64> {
         Vec::new()
     }
+    /// Not in Go: where the plugin hooks run, looked up now (netlink). It
+    /// may wait for a reconcile.
+    fn plugin_hook_links(&self) -> PluginHookLinks {
+        PluginHookLinks::default()
+    }
+    /// Not in Go: no plugin of the catalog has a hook that would run here,
+    /// so there is no interface to wait for either.
+    fn forget_waiting_plugin_hooks(&self) {}
     /// Not in Go: a link's root qdisc, or a filter on one, was added,
     /// changed or deleted, so a shaper may have started or stopped telling
     /// LAN hosts apart (crate::lan_sender_mark_linux).

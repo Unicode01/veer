@@ -949,6 +949,9 @@ pub struct TcRuntimeState {
     pub plugin_pipeline_active: bool,
     pub plugin_pipeline_loaded: Vec<LoadedPluginObjectRef>,
     pub plugin_pipeline_desired: Vec<KernelPluginPipelineDesiredPlugin>,
+    /// The interfaces of the plugins the last reconcile left out because
+    /// none of theirs exists. Not in Go.
+    pub plugin_pipeline_waiting: Vec<String>,
     pub plugin_pipeline_fingerprint: String,
     /// Go `pluginPipelineProgChain`: the kernel ID of the chain map the
     /// plugin pipeline was built on (Go compared the map pointers); 0 for
@@ -1515,6 +1518,24 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         self.attached_link_indexes()
     }
 
+    fn plugin_hook_links(&self) -> crate::kernel_runtime::PluginHookLinks {
+        let hooks = {
+            let st = self.state.lock();
+            let mut hooks = crate::kernel_plugin_pipeline_linux::kernel_plugin_pipeline_named_interfaces(&st.plugin_pipeline_desired);
+            hooks.push((st.plugin_pipeline_waiting.clone(), Vec::new()));
+            hooks
+        };
+        let mut links = crate::kernel_runtime::PluginHookLinks::default();
+        for (names, indexes) in &hooks {
+            links.add(names, |index| indexes.contains(&(index as u32)), crate::kernel_plugin_xdp_linux::plugin_hook_link_index);
+        }
+        links
+    }
+
+    fn forget_waiting_plugin_hooks(&self) {
+        self.state.lock().plugin_pipeline_waiting.clear();
+    }
+
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
     }
@@ -1887,6 +1908,9 @@ impl TcRuntimeState {
         if prepared.is_empty() {
             plugin_desired = kernel_plugin_pipeline_filter_no_rule_plugins(plugin_desired);
         }
+        // A drain without a catalog, as of an engine that got no rules in the
+        // reconcile that has just named them, leaves them.
+        let mut waiting = if plugin_catalog_override.is_some() { Vec::new() } else { std::mem::take(&mut self.plugin_pipeline_waiting) };
         if conf.plugin_pipeline_enabled {
             if let Some((preserved, preserved_states)) =
                 self.plugin_pipeline_desired_for_catalog_failure(&plugin_catalog, &plugin_desired, &plugin_states)
@@ -1897,14 +1921,22 @@ impl TcRuntimeState {
                     plugin_desired = kernel_plugin_pipeline_filter_no_rule_plugins(plugin_desired);
                 }
             }
+            let wanted = kernel_plugin_pipeline_explicit_interfaces(&plugin_desired);
             (plugin_desired, plugin_states, plugin_attachment_targets) =
                 kernel_plugin_pipeline_resolve_explicit_attach_targets(plugin_desired, plugin_states);
+            waiting.extend(kernel_plugin_pipeline_left_out_interfaces(wanted, &plugin_desired));
             self.plugin_pipeline_active = kernel_plugin_pipeline_desired_has_hooks(&plugin_desired);
         }
         merge_kernel_plugin_pipeline_attachment_rule_sets(&mut attachment_rule_sets, &plugin_attachment_targets);
         attachment_rule_sets = attachment_rule_sets.without_gone_links(&kernel_link_index_gone);
         self.log_vanished_attach_links_locked(&attachment_rule_sets);
         let plugin_only_pipeline = prepared.is_empty() && self.plugin_pipeline_active && attachment_rule_sets.has_targets();
+        if prepared.is_empty() && !plugin_only_pipeline {
+            waiting.extend(kernel_plugin_pipeline_vanished_interfaces(&plugin_desired, &kernel_link_index_gone));
+        }
+        waiting.sort();
+        waiting.dedup();
+        self.plugin_pipeline_waiting = waiting;
         if prepared.is_empty() {
             if plugin_only_pipeline {
                 self.state_log.log("kernel dataplane reconcile: no prepared rules, using explicit plugin pipeline attachment(s)".into());
@@ -6036,7 +6068,9 @@ pub mod pending {
 
     pub use crate::kernel_plugin_pipeline_linux::{
         build_kernel_plugin_pipeline_desired_for_runtime, kernel_attachment_rule_sets_for_prepared, kernel_plugin_pipeline_desired_has_hooks,
-        kernel_plugin_pipeline_filter_no_rule_plugins, kernel_plugin_pipeline_resolve_explicit_attach_targets,
+        kernel_plugin_pipeline_explicit_interfaces, kernel_plugin_pipeline_filter_no_rule_plugins, kernel_plugin_pipeline_left_out_interfaces,
+        kernel_plugin_pipeline_vanished_interfaces,
+        kernel_plugin_pipeline_resolve_explicit_attach_targets,
         merge_kernel_plugin_pipeline_attachment_rule_sets, KernelAttachmentRuleSets, KernelPluginPipelineCoreConfig,
         KernelPluginPipelineDesiredPlugin, KernelPluginPipelineRebuildRestore, KERNEL_PLUGIN_PIPELINE_ATTACH_EGRESS,
         KERNEL_PLUGIN_PIPELINE_ATTACH_INGRESS, KERNEL_TC_PLUGIN_CONFIG_ENTRIES,
