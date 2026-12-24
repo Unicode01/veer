@@ -56,6 +56,9 @@ const TIMER_MAP_CHECK: &str = "mwan_map_check";
 const DEBOUNCE_MS: u64 = 250;
 const MAP_CHECK_MS: u64 = 60_000;
 const RETRY_MS: u64 = 15_000;
+/// The longest time between two checks of a line whose carrier is back and
+/// that waits for one to pass: its own may be an hour.
+const RETURNING_INTERVAL_MS: u64 = 15_000;
 const PROBE_GRACE_MS: u64 = 3_000;
 const MAX_EVENTS: usize = 50;
 const TX_LIMIT: usize = 256;
@@ -108,6 +111,20 @@ type WrittenMaps = (
     u32,
 );
 
+/// A line that was seen without a carrier. The carrier is back long before a
+/// modem that restarts has its uplink: unless the carrier is all the line is
+/// checked for, it carries traffic again only once a check has passed.
+#[derive(Default)]
+struct LinkLoss {
+    /// Whether the list of events tells of it.
+    told: bool,
+    /// Whether the carrier is back.
+    back: bool,
+    /// Whether a check was begun since then, and whether one passed.
+    asked: bool,
+    proven: bool,
+}
+
 #[derive(Default)]
 pub struct MultiWanPlugin {
     map_written: Option<WrittenMaps>,
@@ -125,6 +142,8 @@ pub struct MultiWanPlugin {
     /// Whether the timer that looks after the maps runs.
     watching_maps: bool,
     in_flight: BTreeMap<String, InFlightProbe>,
+    /// By WAN, from the loss of the carrier until traffic goes there again.
+    link_losses: BTreeMap<String, LinkLoss>,
     /// WANs whose probe could not be started, and when to try again, by
     /// `monotonic_ms`.
     probe_retry_at: BTreeMap<String, u64>,
@@ -262,8 +281,10 @@ impl MultiWanPlugin {
 
     /// Reads `wan_core` statuses via the `wan.adapter` typed service contract
     /// (falling back to direct `plugins.resources.list` when typed service
-    /// discovery is not configured in a minimal host/test fixture).
-    fn load_wan_adapter_status(&self, host: &Host) -> BTreeMap<String, Value> {
+    /// discovery is not configured in a minimal host/test fixture): those of
+    /// the lines that are up, and those of lines between two sessions, which
+    /// keep the interface they leave by.
+    fn load_wan_adapter_status(&self, host: &Host) -> [BTreeMap<String, Value>; 2] {
         let mut provider_plugin = "wan_core".to_string();
         if let Ok(resolved) = host.call(
             "plugins.services.resolve",
@@ -273,26 +294,28 @@ impl MultiWanPlugin {
                 .iter()
                 .any(|r| r.as_str() == Some("status"));
             if !exposes_status {
-                return BTreeMap::new();
+                return Default::default();
             }
             let pid = text(&resolved, "provider");
             if !pid.is_empty() {
                 provider_plugin = pid.to_string();
             }
         }
-        let mut out = BTreeMap::new();
+        let [mut out, mut idle] = [BTreeMap::new(), BTreeMap::new()];
         if let Ok(list) = host.call("plugins.resources.list", json!([provider_plugin, "status"])) {
             for rec in js::array(&list) {
-                if js::is_false(g(&rec, "enabled")) {
+                let (key, data) = (text(&rec, "key").to_string(), g(&rec, "data").clone());
+                if key.is_empty() {
                     continue;
                 }
-                let key = text(&rec, "key").to_string();
-                if !key.is_empty() {
-                    out.insert(key, g(&rec, "data").clone());
+                if !js::is_false(g(&rec, "enabled")) {
+                    out.insert(key, data);
+                } else if text(&data, "phase") != "deleted" {
+                    idle.insert(key, data);
                 }
             }
         }
-        out
+        [out, idle]
     }
 
     /// Discovers a fallback LAN IPv6 prefix from `lan_core/status` when
@@ -406,9 +429,10 @@ impl MultiWanPlugin {
         health: &BTreeMap<String, WanHealth>,
         links: &[Value],
     ) -> Vec<(ResolvedWan, bool)> {
-        let wan_core = self.load_wan_adapter_status(host);
+        let [wan_core, idle] = self.load_wan_adapter_status(host);
         let default_lan_v6 = self.discover_lan_ipv6_prefix(host, settings);
         let link_by_name: BTreeMap<&str, &Value> = links.iter().map(|l| (text(l, "name"), l)).collect();
+        let usable = |name: &str| link_by_name.get(name).is_some_and(|link| link_usable(link));
 
         wans.iter()
             .map(|(key, cfg)| {
@@ -416,8 +440,10 @@ impl MultiWanPlugin {
                 let mut source_ip = text(cfg, "source_ip").to_string();
                 let mut pd_prefix = String::new();
                 let wan_id = text(cfg, "wan_id");
+                let mut record = None;
                 if !wan_id.is_empty() {
-                    if let Some(wc) = wan_core.get(wan_id) {
+                    record = wan_core.get(wan_id);
+                    if let Some(wc) = record {
                         if iface.is_empty() {
                             let veer_core = g(wc, "veer_core");
                             for cand in [
@@ -445,14 +471,13 @@ impl MultiWanPlugin {
                         pd_prefix = Self::extract_pd_prefix(wc);
                     }
                 }
-                let link_up = if iface.is_empty() {
-                    false
-                } else {
-                    link_by_name
-                        .get(iface.as_str())
-                        .map(|l| link_usable(l))
-                        .unwrap_or(false)
-                };
+                // PPPoE and the like leave by a virtual interface that never
+                // loses its carrier, and stays between two sessions: the port
+                // below it does.
+                let leaves_by = |wc: &&Value| ["egress_nat_parent_interface", "local_interface"].iter().any(|name| text(wc, name) == iface);
+                let record = record.or_else(|| wan_core.values().chain(idle.values()).find(leaves_by));
+                let port = record.map_or("", |wc| text(wc, "real_interface"));
+                let link_up = !iface.is_empty() && usable(&iface) && (port.is_empty() || usable(port));
                 let ipv6_mode = {
                     let m = text(cfg, "ipv6_mode");
                     if m.is_empty() { "off".to_string() } else { m.to_string() }
@@ -475,7 +500,8 @@ impl MultiWanPlugin {
                     }
                 };
                 let h = health.get(key).cloned().unwrap_or_default();
-                let healthy = h.effective_healthy(link_up);
+                let unproven = h.override_mode != "up" && text(cfg, "probe_mode") != "link" && self.link_losses.get(key).is_some_and(|loss| !loss.proven);
+                let healthy = h.effective_healthy(link_up) && !unproven;
                 let slot = js::number(g(cfg, "slot")) as u64;
                 let resolved = ResolvedWan {
                     key: key.clone(),
@@ -865,6 +891,20 @@ impl MultiWanPlugin {
         (last > 0).then(|| now.checked_sub(last)).flatten()
     }
 
+    /// Whether a line has its carrier back and no check since.
+    fn carrier_is_back(&self, key: &str) -> bool {
+        self.link_losses.get(key).is_some_and(|loss| loss.back && !loss.asked)
+    }
+
+    fn check_interval_ms(&self, key: &str, cfg: &Value, settings: &Value) -> u64 {
+        let interval_ms = effective_interval(cfg, settings) * 1000;
+        if self.link_losses.get(key).is_some_and(|loss| loss.back) {
+            interval_ms.min(RETURNING_INTERVAL_MS)
+        } else {
+            interval_ms
+        }
+    }
+
     fn arm_timers(
         &mut self,
         host: &Host,
@@ -887,8 +927,10 @@ impl MultiWanPlugin {
             let later = self.in_flight.get(key).map(|flight| flight.deadline).or_else(|| self.probe_retry_at.get(key).copied());
             let delay = if let Some(at) = later {
                 at.saturating_sub(monotonic)
+            } else if self.carrier_is_back(key) {
+                0
             } else {
-                let interval_ms = effective_interval(cfg, settings) * 1000;
+                let interval_ms = self.check_interval_ms(key, cfg, settings);
                 match Self::since_check(health, key, now) {
                     Some(since) => interval_ms.saturating_sub(since),
                     None => DEBOUNCE_MS,
@@ -922,14 +964,21 @@ impl MultiWanPlugin {
     }
 
     /// What the instance before this one last told about the lines: one that
-    /// failed since then still has the connections it had.
+    /// failed since then still has the connections it had, and one that was
+    /// out for its carrier still has to pass a check.
     fn recall(&mut self, host: &Host) -> Result<()> {
         if self.recalled {
             return Ok(());
         }
         let told = host.resources_data(STATUS_RES, STATUS_KEY)?;
         for wan in js::array(g(&told, "wans")) {
-            self.prev_healthy.insert(text(&wan, "key").to_string(), flag(&wan, "healthy"));
+            let (key, healthy, health) = (text(&wan, "key").to_string(), flag(&wan, "healthy"), g(&wan, "health"));
+            // Out, and neither the checks nor anybody by hand took it out.
+            let without_carrier = !healthy && text(health, "state") != "down" && text(health, "override_mode") != "down";
+            if without_carrier && flag(&told, "enabled") && flag(&wan, "enabled") {
+                self.link_losses.entry(key.clone()).or_insert(LinkLoss { told: text(health, "state") == "up", ..LinkLoss::default() });
+            }
+            self.prev_healthy.insert(key, healthy);
         }
         self.prev_active_tier = g(&told, "active_tier").as_u64();
         self.recalled = true;
@@ -939,7 +988,8 @@ impl MultiWanPlugin {
     /// Forgets the health and the override of WANs that were removed: one
     /// that gets the same key later is another line.
     fn forget_removed_wans(&mut self, host: &Host, health: &mut BTreeMap<String, WanHealth>, wan_keys: &BTreeSet<String>) -> Result<()> {
-        let known: BTreeSet<String> = health.keys().chain(self.in_flight.keys()).chain(self.probe_retry_at.keys()).cloned().collect();
+        let known: BTreeSet<String> =
+            health.keys().chain(self.in_flight.keys()).chain(self.probe_retry_at.keys()).chain(self.link_losses.keys()).cloned().collect();
         if known.is_subset(wan_keys) {
             return Ok(());
         }
@@ -950,11 +1000,42 @@ impl MultiWanPlugin {
             health.remove(*key);
             self.in_flight.remove(*key);
             self.probe_retry_at.remove(*key);
+            self.link_losses.remove(*key);
         }
         if !removed.is_empty() {
             self.save_health(host, health.clone())?;
         }
         Ok(())
+    }
+
+    /// Keeps what became of the carriers, against `prev_healthy`: the state
+    /// of the checks changes only with their results, and tells nothing of a
+    /// line that is out for less.
+    fn note_links(&mut self, host: &Host, enabled: bool, health: &BTreeMap<String, WanHealth>, resolved: &[(ResolvedWan, bool)]) {
+        for (wan, link_up) in resolved {
+            if *link_up {
+                if !wan.healthy {
+                    if let Some(loss) = self.link_losses.get_mut(&wan.key) {
+                        loss.back = true;
+                    }
+                } else if self.link_losses.remove(&wan.key).is_some_and(|loss| loss.told) {
+                    self.push_event(host, "recovery", &wan.key, &format!("down -> up (interface {} is back)", wan.interface));
+                }
+                continue;
+            }
+            // A check may have seen it first, and told of it.
+            let told_by_check = health.get(&wan.key).is_some_and(|health| health.state == "down" && health.override_mode != "up");
+            let carried = enabled && wan.enabled && !told_by_check && self.prev_healthy.get(&wan.key) == Some(&true);
+            let loss = self.link_losses.entry(wan.key.clone()).or_default();
+            *loss = LinkLoss { told: loss.told || carried, ..LinkLoss::default() };
+            if carried {
+                let what = match wan.interface.as_str() {
+                    "" => "WAN interface is not resolved".to_string(),
+                    name => format!("interface {name} or the port below it is down"),
+                };
+                self.push_event(host, "failover", &wan.key, &format!("up -> down (reason: link_down, err: {what})"));
+            }
+        }
     }
 
     fn sync_all(&mut self, host: &Host, read_only: bool, strict: bool) -> Result<Value> {
@@ -1020,6 +1101,7 @@ impl MultiWanPlugin {
             if !recovery_evict_egress.is_empty() {
                 Self::evict_egress_flows(host, &recovery_evict_egress);
             }
+            self.note_links(host, flag(&settings, "enabled"), &health, &resolved_pairs);
             self.prev_active_tier = compiled.active_tier;
             self.prev_healthy = resolved_wans.iter().map(|w| (w.key.clone(), w.healthy)).collect();
         }
@@ -1069,14 +1151,14 @@ impl MultiWanPlugin {
             }
             self.in_flight.remove(key);
 
-            let interval_ms = effective_interval(cfg, &settings) * 1000;
+            let interval_ms = self.check_interval_ms(key, cfg, &settings);
             if force_wan.is_none() {
                 let waiting = self.probe_retry_at.get(key).is_some_and(|at| monotonic < *at);
                 // Its time is over also when the interval says no yet.
                 if !waiting {
                     self.probe_retry_at.remove(key);
                 }
-                if waiting || Self::since_check(&health, key, now).is_some_and(|since| since < interval_ms) {
+                if waiting || (!self.carrier_is_back(key) && Self::since_check(&health, key, now).is_some_and(|since| since < interval_ms)) {
                     continue;
                 }
             }
@@ -1112,6 +1194,9 @@ impl MultiWanPlugin {
                         },
                     );
                     self.probe_retry_at.remove(key);
+                    if let Some(loss) = self.link_losses.get_mut(key) {
+                        loss.asked = loss.back;
+                    }
                     dispatched += 1;
                 }
                 Err(err) => {
@@ -1133,6 +1218,7 @@ impl MultiWanPlugin {
         let mut health = self.load_health(host)?;
         let mut changed_health = false;
         let mut state_transition = false;
+        let mut proven = false;
 
         for (key, cfg) in &wans_cfg {
             let probe_id = js::number(g(report, "probe_id")) as u64;
@@ -1163,8 +1249,19 @@ impl MultiWanPlugin {
             let rise = effective_rise(cfg, &settings);
             let fall = effective_fall(cfg, &settings);
             let entry = health.entry(key.clone()).or_default();
-            if let Some((old_st, new_st)) = entry.apply_outcome(&outcome, rise, fall) {
-                state_transition = true;
+            let transition = entry.apply_outcome(&outcome, rise, fall);
+            let mut told = false;
+            if let Some(loss) = self.link_losses.get_mut(key) {
+                told = loss.told;
+                if outcome.ok && loss.asked && !loss.proven {
+                    loss.proven = true;
+                    proven = true;
+                }
+            }
+            state_transition |= transition.is_some();
+            // One outage is one entry: that of a carrier stands there, and
+            // its end follows when the line carries traffic again.
+            if let Some((old_st, new_st)) = transition.filter(|_| !told) {
                 let detail = if new_st == "down" {
                     format!(
                         "{old_st} -> down (reason: {}, target: {}, err: {})",
@@ -1197,7 +1294,8 @@ impl MultiWanPlugin {
         }
         // An instance the host started for this check alone has yet to look
         // after the maps.
-        if state_transition || (changed_health && !self.recalled) {
+        if state_transition || proven || (changed_health && !self.recalled) {
+            self.health = Some(health);
             self.sync_or_retry(host);
         } else if changed_health {
             self.arm_timers(host, &settings, &wans_cfg, &health);
@@ -1419,6 +1517,7 @@ impl MultiWanPlugin {
         }
         self.in_flight.clear();
         self.probe_retry_at.clear();
+        self.link_losses.clear();
         self.active = false;
         self.watching_maps = false;
         let _ = self.sync_hook_bindings(host, &[]);

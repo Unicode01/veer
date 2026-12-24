@@ -739,6 +739,218 @@ fn a_line_without_a_carrier_is_down() {
     assert_eq!(active("up"), json!(["one"]));
 }
 
+impl Lines {
+    /// The state of an interface changes, and the plugin hears of it.
+    fn carrier(&mut self, name: &str, state: &str) {
+        self.change_link(name, |link| link["oper_state"] = json!(state));
+        self.linked();
+    }
+
+    fn linked(&mut self) {
+        self.h.run(MsgKind::Event, "onNetEvent", json!({"events": [{"topic": "net.link"}]})).unwrap();
+        self.h.fire_timer("mwan_reconcile").unwrap();
+    }
+
+    fn active(&self) -> Value {
+        self.stored()["active_wans"].clone()
+    }
+
+    fn next_check(&self) -> u64 {
+        self.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap()
+    }
+
+    /// What the list tells of the first line, the latest first, without the
+    /// `before` oldest.
+    fn told(&mut self, before: usize) -> Vec<String> {
+        let all = js::array(&self.h.query("events", json!({}))["events"]);
+        let mut told: Vec<String> = all.iter().filter(|event| event["wan"] == "wan1").map(|event| js::text(&event["kind"])).collect();
+        told.truncate(told.len() - before);
+        told
+    }
+}
+
+/// A modem that restarts gives the carrier back long before its uplink.
+#[test]
+fn a_line_whose_carrier_is_back_waits_for_a_check() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    let checked = l.told(0).len();
+
+    // Out at once, and the checks do not run faster while it is gone.
+    l.carrier("eth0", "down");
+    assert_eq!(l.active(), json!(["wan2"]));
+    assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
+    assert!(l.next_check() > 10_000);
+    assert_eq!(l.told(checked), ["failover"]);
+
+    // The carrier is back, the uplink is not: a check starts at once, and
+    // the line is neither used nor are its connections cut again.
+    l.carrier("eth0", "up");
+    assert_eq!(l.active(), json!(["wan2"]));
+    assert_eq!(l.next_check(), 100);
+    l.check(false);
+    assert_eq!(l.active(), json!(["wan2"]));
+    assert!(l.next_check() > 10_000, "the next one at its time");
+    assert!(l.evicted().is_empty());
+
+    // The uplink is there: the first check that passes brings the line back.
+    Clocks::pass(15_000);
+    l.check(true);
+    assert_eq!(l.active(), json!(["wan1"]));
+    assert_eq!(l.told(checked), ["recovery", "failover"]);
+
+    // A check that was begun before the loss says nothing about the line.
+    Clocks::pass(15_000);
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    let before = l.dispatched();
+    l.carrier("eth0", "lower-layer-down");
+    l.carrier("eth0", "up");
+    for (_, job) in before {
+        run_check(&mut l.h, &job);
+    }
+    assert_eq!(l.active(), json!(["wan2"]));
+    assert_eq!(l.next_check(), 100);
+    l.check(true);
+    assert_eq!(l.active(), json!(["wan1"]));
+
+    // Forced up by hand it does not wait.
+    l.h.action("force_state", json!({"wan": "wan1", "mode": "up"})).unwrap();
+    l.carrier("eth0", "down");
+    assert_eq!(l.active(), json!(["wan2"]));
+    l.carrier("eth0", "up");
+    assert_eq!(l.active(), json!(["wan1"]));
+}
+
+/// The carrier and the checks may both find out about one outage.
+#[test]
+fn an_outage_is_told_once() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    let checked = l.told(0).len();
+    // The carrier first, and long enough for the checks.
+    l.carrier("eth0", "down");
+    for _ in 0..3 {
+        l.round([false, true]);
+    }
+    assert_eq!(l.states(), ["down", "up"]);
+    l.carrier("eth0", "up");
+    l.check(true);
+    assert_eq!(l.active(), json!(["wan2"]), "as many checks as it takes for a line that is down");
+    l.round([true, true]);
+    assert_eq!(l.active(), json!(["wan1"]));
+    assert_eq!(l.told(checked), ["recovery", "failover"]);
+
+    // A check that ends before the plugin has looked at the links.
+    let checked = l.told(0).len();
+    l.round([false, true]);
+    l.change_link("eth0", |link| link["oper_state"] = json!("down"));
+    l.round([false, true]);
+    assert_eq!((l.active(), l.states()), (json!(["wan2"]), vec!["down".to_string(), "up".to_string()]));
+    l.linked();
+    assert_eq!(l.told(checked), ["failover"]);
+    l.carrier("eth0", "up");
+    l.check(true);
+    l.round([true, true]);
+    assert_eq!(l.active(), json!(["wan1"]));
+    assert_eq!(l.told(checked), ["recovery", "failover"]);
+}
+
+/// The interval of a line may be an hour, and its uplink back in a minute.
+#[test]
+fn a_line_that_waits_for_a_check_gets_one_soon() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.fake.edit_record("settings", "default", |settings| settings["probe_interval_seconds"] = json!(3600));
+    l.h.reconcile().unwrap();
+    l.check(true);
+    assert!(l.next_check() > 3_500_000);
+    l.carrier("eth0", "down");
+    assert!(l.next_check() > 3_500_000);
+    l.carrier("eth0", "up");
+    for ok in [false, true] {
+        assert_eq!(l.active(), json!(["wan2"]));
+        l.check(ok);
+        assert_eq!(l.dispatched(), []);
+        Clocks::pass(15_000);
+    }
+    assert_eq!(l.active(), json!(["wan1"]));
+    assert!(l.next_check() > 3_500_000);
+}
+
+/// The instance that saw the carrier go may not be the one that sees it back.
+#[test]
+fn a_restart_does_not_spare_the_line_its_check() {
+    let _clocks = Clocks;
+    for back_before in [true, false] {
+        let mut l = Lines::new();
+        l.h.reconcile().unwrap();
+        l.check(true);
+        l.check(true);
+        let checked = l.told(0).len();
+        assert_eq!(l.states(), ["up", "up"]);
+        l.carrier("eth0", "down");
+        if back_before {
+            l.carrier("eth0", "up");
+        }
+        l.h.restart().unwrap();
+        if !back_before {
+            l.carrier("eth0", "up");
+        }
+        assert_eq!(l.active(), json!(["wan2"]), "{back_before}");
+        assert_eq!(l.next_check(), 100, "{back_before}");
+        l.check(true);
+        assert_eq!(l.active(), json!(["wan1"]), "{back_before}");
+        assert_eq!(l.told(checked), ["recovery", "failover"], "{back_before}");
+        l.h.restart().unwrap();
+        assert_eq!(l.active(), json!(["wan1"]), "{back_before}");
+    }
+}
+
+/// A PPPoE line leaves by a virtual boundary, whose carrier says nothing.
+#[test]
+fn the_port_below_a_pppoe_line_counts() {
+    for named in [json!({"wan_id": "home"}), json!({"interface": "veerl0"})] {
+        let mut l = Lines::new();
+        let mut links = default_links();
+        links.as_array_mut().unwrap().push(json!({"name": "veerl0", "ifindex": 30, "kind": "veth", "up": true, "oper_state": "up"}));
+        *l.links.lock().unwrap() = Ok(links);
+        let session = Arc::new(Mutex::new(true));
+        let enabled = session.clone();
+        l.fake.adapter("plugins.resources.list", move |args| {
+            let line = json!({"egress_nat_parent_interface": "veerl0", "local_interface": "veerl0", "real_interface": "eth0", "ipv4": "192.0.2.9"});
+            let status = json!([{"key": "home", "enabled": *enabled.lock().unwrap(), "data": line}]);
+            Ok(if args[0] == "wan_core" { status } else { json!([]) })
+        });
+        l.fake.put_record("wans", "wan1", js::merge(&json!({"slot": 1, "tier": 1, "probe_mode": "link"}), &named), true);
+        l.h.reconcile().unwrap();
+        assert_eq!(l.active(), json!(["wan1"]), "{named}");
+        assert_eq!(l.stored()["wans"][0]["interface"], "veerl0");
+
+        // The session ends some time after the carrier. What it left by
+        // stays, and says nothing about the cable.
+        l.carrier("eth0", "down");
+        assert_eq!(l.active(), json!(["wan2"]), "{named}");
+        *session.lock().unwrap() = false;
+        l.linked();
+        assert_eq!(l.active(), json!(["wan2"]), "{named}");
+        *session.lock().unwrap() = true;
+        l.carrier("eth0", "up");
+        assert_eq!(l.active(), json!(["wan1"]), "{named}");
+
+        // The port is gone altogether: a USB one, or a VLAN.
+        l.change_link("eth0", |link| link["name"] = json!("gone"));
+        l.linked();
+        assert_eq!(l.active(), json!(["wan2"]), "{named}");
+        l.change_link("gone", |link| link["name"] = json!("eth0"));
+        l.linked();
+        assert_eq!(l.active(), json!(["wan1"]), "{named}");
+    }
+}
+
 #[test]
 fn tcp_probe_opens_and_closes_socket_cleanly() {
     let ebpf = Arc::new(Mutex::new(MockEbpf {

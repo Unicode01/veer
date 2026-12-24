@@ -80,7 +80,7 @@ IPv4 包和 IPv6 全球单播包（`2000::/3`）进入被绑定的 LAN 接口后
 - **`ping`**：调用宿主的 `net.icmp.ping`（`control.net_icmp.v1`，`net.icmp` 权限，`net_access` 里单独一条 `operations: ["icmp"]`，不带 `remote_ports`）。在 Linux worker 本地执行（`crates/veer-icmp`），只有地址族与目标一致时才传 `local_ip`。
 - **`tcp`**：用 `net.dns.lookup` 解析主机名，再用 `net.socket.open` / `net.socket.close` 建立连接后立即关闭。
 - **`http`**：调用 `net.http.request`（`response_body: "hex"`、`max_response_bytes: 65536`），绑定到该 WAN 的接口和可选的 `source_ip`/`resolver_ip`。
-- **`link`**：只看网卡已启用而且有载波（`net.link.get` 的 `up` 和 `oper_state`）。其他探测方式也有这个前提，所以拔掉网线后线路立刻退出，不用等 `fall` 次失败。
+- **`link`**：只看网卡已启用而且有载波（`net.link.get` 的 `up` 和 `oper_state`）。其他探测方式也有这个前提，所以拔掉网线后线路立刻退出，不用等 `fall` 次失败。WAN Core 的线路如果从虚拟接口出去（PPPoE），下面的物理口也要有载波。载波恢复后，使用其他探测方式的线路会立刻探测一次，没通过就最多每 15 秒再试，通过之后才重新承载流量：光猫重启时，载波比上行早恢复很多。
 - 每个 WAN 最多 4 个探测目标，任意一个通过就算通过；`rise` / `fall` 次数可配（回滞），往返延迟取 EWMA，可手动 `force_state`（`auto`/`up`/`down`），IPv4 切换和恢复时自动调用 `dataplane.flows.evict`。
 - 宿主统计握手时延时（配置 `tcp_latency`，`dataplane.latency.read`，宿主 contract 46），WAN 表在探测结果旁边显示客户端自己的 TCP 连接经每条线路建立要多久。只用于显示，选线不参考它。
 
