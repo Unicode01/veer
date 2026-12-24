@@ -2380,13 +2380,13 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 
 ### 12.4 恢复
 
-1. `POST /api/settings/backup/upload?name=<文件名>`，请求体为文件本身（`application/gzip`）。服务端解包并核对每个摘要，返回的 `candidate` 包含：来源和生成时间、现在与备份里的数量 `counts`、与已安装插件的对比 `plugins`、`panel_access`（能否一并恢复面板自身的设置）和 `warnings`（`newer_version`、`other_host`、`lost_secrets`、`config`）。此时还没有任何改动。它保留 30 分钟，对同一路径 `DELETE` 可提前丢弃。
-2. `POST /api/settings/backup/restore`，内容为 `{"id": "<candidate 的 id>", "panel_access": false}`：保存当前状态，让恢复在下次启动时生效，并重启服务。返回 `id`、`safety_backup` 和 `restarting`；没有服务管理器会重新拉起 Veer 时 `restarting` 为 `false`，需要自行重启。
-3. 轮询 `GET /readyz`，再轮询 `GET /api/settings/backup`，直到 `last_restore.id` 等于该 id。`last_restore.outcome` 为 `applied`、`failed`（没有任何改动）或 `rolled_back`（Veer 没能启动，已换回原来的状态）。
+1. `POST /api/settings/backup/upload?name=<文件名>`，请求体为文件本身（`application/gzip`）。服务端解包并核对每个摘要，返回的 `candidate` 包含：来源和生成时间、现在与备份里的数量 `counts`、与已安装插件的对比 `plugins`、`panel_access` 和 `warnings`（`newer_version`、`other_host`、`lost_secrets`、`config`）。此时还没有任何改动。它保留 30 分钟，对同一路径 `DELETE` 可提前丢弃。`panel_access.available` 表示能否一并恢复面板自身的设置。可以时，`bind`、`port`、`https` 是恢复后面板所在的位置，`address_here` 表示这台主机现在是否有这个地址，`certificate_missing` 表示是否会改用自签名证书。不可以时，`error` 是原因；`code` 为 `lockout`（请求者会进不了面板）或 `port_in_use`，对应的设置在 `field`。
+2. `POST /api/settings/backup/restore`，内容为 `{"id": "<candidate 的 id>", "panel_access": false}`：同样拒绝上述面板设置，保存当前状态，让恢复在下次启动时生效，并重启服务。返回 `id`、`safety_backup` 和 `restarting`；没有服务管理器会重新拉起 Veer 时 `restarting` 为 `false`，需要自行重启。
+3. 轮询 `GET /readyz`，再轮询 `GET /api/settings/backup`，直到 `last_restore.id` 等于该 id。`last_restore.outcome` 为 `applied`、`failed`（没有任何改动）或 `rolled_back`（Veer 没能启动，已换回原来的状态）；原因在 `last_restore.error`。
 
 `GET /api/settings/backup` 还有 `pending`（有恢复在等待，`DELETE /api/settings/backup/restore` 可取消）、`saved`（此前各次恢复前保存的状态）和 `upload_max_bytes`。`POST /api/settings/backup/saved/{name}/open` 把某个保存的状态作为 candidate，`.../download` 像导出一样返回 `url`，`DELETE` 删除它。
 
-错误代码：`busy`、`restarting`、`pending`、`no_candidate`、`other_candidate`（其间有人上传了另一份）、`invalid_backup`、`too_large`、`upload_failed`。
+错误代码：`busy`、`restarting`、`pending`、`no_candidate`、`other_candidate`（其间有人上传了另一份）、`invalid_backup`、`too_large`、`upload_failed`、`lockout`、`port_in_use`。
 
 ### 12.5 config.json
 

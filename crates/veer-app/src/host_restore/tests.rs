@@ -111,8 +111,73 @@ fn a_daemon_that_does_not_come_up_gets_its_state_back() {
     assert_eq!(target.state(), four("target"));
     assert_eq!(std::fs::read_to_string(target.path("tls/panel.key")).unwrap(), "key target");
     let record = last_host_restore(&target.host).unwrap();
-    assert_eq!(record.outcome, HOST_RESTORE_ROLLED_BACK);
+    assert_eq!((record.outcome.as_str(), record.error.as_str()), (HOST_RESTORE_ROLLED_BACK, "Veer did not start with the restored state"));
     assert_eq!(leftovers(&target), Vec::<String>::new());
+
+    // A start that knows why it ends leaves the reason, the last one counts.
+    std::fs::remove_file(source.path("backup-true.tar.gz")).unwrap();
+    std::fs::remove_dir_all(target.path("opened")).unwrap_or_default();
+    stage(&source, &mut target, true, true);
+    for step in ["load config", "start api"] {
+        start(&target).unwrap().unwrap().note_failure(&format!("{step}: no"));
+    }
+    assert!(start(&target).unwrap().is_none());
+    let record = last_host_restore(&target.host).unwrap();
+    assert_eq!((record.outcome.as_str(), record.error.as_str()), (HOST_RESTORE_ROLLED_BACK, "Veer did not start with the restored state: start api: no"));
+    assert_eq!(target.state(), four("target"));
+}
+
+#[test]
+fn a_restore_goes_where_no_database_is() {
+    let source = Install::new("source-marker");
+    let mut target = Install::new("target");
+    target.close();
+    let before = std::fs::read(&target.host.config_path).unwrap();
+    for suffix in ["", PLUGIN_SECRET_KEY_FILE_SUFFIX] {
+        std::fs::remove_file(format!("{}{suffix}", target.host.database)).unwrap();
+    }
+    stage(&source, &mut target, true, false);
+    let mut session = start(&target).unwrap().expect("applied");
+    let db = crate::db::init_db(&target.host.database).unwrap();
+    session.carry_host_tables(&db).unwrap();
+    db.close().unwrap();
+    assert_eq!(target.state(), four("source-marker"));
+    drop(session);
+
+    // Undone, there is none again.
+    assert!(start(&target).unwrap().is_some());
+    assert!(start(&target).unwrap().is_none());
+    assert!(!std::path::Path::new(&target.host.database).exists());
+    assert_eq!(std::fs::read(&target.host.config_path).unwrap(), before);
+    assert_eq!(leftovers(&target), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn stages_nothing_speaks_of_go_after_a_while() {
+    let old = std::time::SystemTime::now() - ABANDONED_AFTER;
+    let source = Install::new("source-marker");
+    let mut target = Install::new("target");
+    let work = |install: &Install, name: &str, old_one: bool| {
+        std::fs::create_dir_all(install.path(name)).unwrap();
+        std::fs::write(install.path(&format!("{name}/config.json")), "{}").unwrap();
+        if old_one {
+            std::fs::File::open(install.path(name)).unwrap().set_modified(old).unwrap();
+        }
+    };
+    let (cut_off, under_way) = (format!("{PLUGIN_STATE_RESTORE_STAGE_PREFIX}{}", "a".repeat(32)), format!("{PLUGIN_STATE_RESTORE_STAGE_PREFIX}{}", "b".repeat(32)));
+    work(&target, &cut_off, true);
+    work(&target, &under_way, false);
+    work(&target, &format!("{PLUGIN_STATE_RESTORE_STAGE_PREFIX}mine"), true);
+    let id = stage(&source, &mut target, true, false);
+    let staged = format!("{PLUGIN_STATE_RESTORE_STAGE_PREFIX}{id}");
+    std::fs::File::open(target.path(&staged)).unwrap().set_modified(old).unwrap();
+    remove_abandoned_stages(&target.host);
+    assert!(std::path::Path::new(&target.path(&staged)).is_dir() && std::path::Path::new(&target.path(&cut_off)).is_dir(), "not beside a journal");
+    assert!(cancel_host_restore(&target.host.database).unwrap());
+    remove_abandoned_stages(&target.host);
+    let left = |name: &str| std::path::Path::new(&target.path(name)).is_dir();
+    assert!(!left(&cut_off) && left(&under_way) && left(&format!("{PLUGIN_STATE_RESTORE_STAGE_PREFIX}mine")));
 }
 
 #[test]

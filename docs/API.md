@@ -2380,13 +2380,13 @@ curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
 
 ### 12.4 Restore
 
-1. `POST /api/settings/backup/upload?name=<file name>` with the file as the body (`application/gzip`). It is unpacked, every digest is checked, and the answer has a `candidate`: where and when it was made, `counts` now and in the backup, the `plugins` compared with those installed, `panel_access` (whether the panel's own settings can come along) and `warnings` (`newer_version`, `other_host`, `lost_secrets`, `config`). Nothing is changed yet. It is kept for 30 minutes; `DELETE` on the same path drops it.
-2. `POST /api/settings/backup/restore` with `{"id": "<candidate id>", "panel_access": false}` saves the present state, makes the restore wait for the next start and restarts the service. It returns `id`, `safety_backup` and `restarting`; `restarting` is `false` when no service manager would start Veer again, and then you have to restart it.
-3. Poll `GET /readyz`, then `GET /api/settings/backup` until `last_restore.id` is that id. `last_restore.outcome` is `applied`, `failed` (nothing was changed) or `rolled_back` (Veer did not come up, and the previous state is back).
+1. `POST /api/settings/backup/upload?name=<file name>` with the file as the body (`application/gzip`). It is unpacked, every digest is checked, and the answer has a `candidate`: where and when it was made, `counts` now and in the backup, the `plugins` compared with those installed, `panel_access` and `warnings` (`newer_version`, `other_host`, `lost_secrets`, `config`). Nothing is changed yet. It is kept for 30 minutes; `DELETE` on the same path drops it. `panel_access.available` says whether the panel's own settings can come along. If so, `bind`, `port` and `https` are where the panel will be, `address_here` whether this host has that address now, and `certificate_missing` whether it will use a self-signed certificate instead. If not, `error` says why; `code` is `lockout` (whoever asks could not get in any more) or `port_in_use`, with the setting in `field`.
+2. `POST /api/settings/backup/restore` with `{"id": "<candidate id>", "panel_access": false}` refuses panel settings like that too, saves the present state, makes the restore wait for the next start and restarts the service. It returns `id`, `safety_backup` and `restarting`; `restarting` is `false` when no service manager would start Veer again, and then you have to restart it.
+3. Poll `GET /readyz`, then `GET /api/settings/backup` until `last_restore.id` is that id. `last_restore.outcome` is `applied`, `failed` (nothing was changed) or `rolled_back` (Veer did not come up, and the previous state is back); `last_restore.error` is the reason.
 
 `GET /api/settings/backup` also has `pending` (a restore waits; `DELETE /api/settings/backup/restore` cancels it), `saved` (the states saved before earlier restores) and `upload_max_bytes`. `POST /api/settings/backup/saved/{name}/open` makes a saved state the candidate, `.../download` returns a `url` like an export, and `DELETE` deletes it.
 
-Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someone uploaded another one meanwhile), `invalid_backup`, `too_large`, `upload_failed`.
+Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someone uploaded another one meanwhile), `invalid_backup`, `too_large`, `upload_failed`, `lockout`, `port_in_use`.
 
 ### 12.5 config.json
 

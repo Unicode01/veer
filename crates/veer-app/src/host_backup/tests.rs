@@ -108,6 +108,34 @@ fn damaged_and_foreign_archives_are_refused() {
     assert!(check(&|m| m.files.as_vec_mut().retain(|file| file.path != HOST_BACKUP_CONFIG_PATH)).contains("no config.json"));
 }
 
+/// The manifest of a later format may have members this build does not
+/// know; what it says is still to update Veer.
+#[test]
+fn a_later_format_is_named_before_its_unknown_members() {
+    let install = Install::new("alpha-marker");
+    let (_, made) = install.backup(false);
+    let manifest = String::from_utf8(veer_gocompat::json::marshal(&made.manifest).unwrap()).unwrap();
+    let refused = |manifest: &str| {
+        let archive = install.path("later.tar.gz");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(std::fs::File::create(&archive).unwrap(), flate2::Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o600);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, crate::plugin_state_backup::PLUGIN_STATE_BACKUP_MANIFEST_PATH, manifest.as_bytes()).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+        let payload = install.path("refused");
+        let err = format!("{:#}", open_host_backup(&archive, &payload, &install.host).unwrap_err());
+        let _ = std::fs::remove_dir_all(&payload);
+        err
+    };
+    let unknown = manifest.replacen('{', "{\"since_format_3\":{\"a\":1},", 1);
+    let later = unknown.replacen("\"format_version\":2", "\"format_version\":3", 1);
+    assert_ne!(later, unknown);
+    assert!(refused(&later).contains("update Veer first"));
+    assert!(refused(&unknown).contains("unknown field"));
+}
+
 #[test]
 fn file_names_say_where_and_when() {
     let name = host_backup_file_name("veer-backup", "gw 1.example", true);

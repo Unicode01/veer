@@ -9,13 +9,16 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::flag::FlagSet;
 use veer_gocompat::fmt::quote;
 
+use crate::api::{api_bind_exposes_remote_clients, api_listen_addr};
 use crate::cli_main::{cli_flag_error, BuildStamp};
 use crate::config::load_config;
 use crate::host_backup::{
     create_host_backup, host_backup_file_name, host_backup_info, installed_plugins, open_host_backup, HostBackupOptions, HostPaths, OpenDb, WorkDir,
 };
-use crate::host_restore::{cancel_host_restore, last_host_restore, pending_host_restore, restored_config, stage_host_restore, HostRestoreChoice};
-use crate::host_settings::make_safety_backup;
+use crate::host_restore::{
+    address_on_this_host, cancel_host_restore, last_host_restore, pending_host_restore, restored_config, stage_host_restore, HostRestoreChoice,
+};
+use crate::host_settings::{compare_plugins, is_newer_release, make_safety_backup};
 use crate::kernel_module_cli::kernel_helper_cli_install_dir;
 use crate::model::Config;
 use crate::plugin_state_backup::paths;
@@ -62,6 +65,8 @@ Without --output the file goes into the current directory.
 restore checks FILE, saves the present state under <install-dir>/backups/ and
 makes the restore wait for the next start of the service. This host's ports,
 tokens and certificates stay, unless --panel-access takes the backup's.
+When the database here is broken, stop the service and move forward.db aside
+(with forward.db-wal and forward.db-shm) first.
 status shows whether a restore waits and how the last one ended; cancel drops
 a waiting one.
 ",
@@ -162,13 +167,60 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
     if config.certificate_missing {
         let _ = writeln!(stderr, "warning: the certificate files the backup names are not on this host: the panel will use a self-signed certificate");
     }
-    let db = open_database(&host)?;
-    let safety_backup = make_safety_backup(&db.0, &host, host_backup_info(stamp, installed_plugins(&cfg, &host, Some(&db.0))))?;
+    // Without a database there is nothing to save: a new installation, or
+    // one whose broken database was moved aside.
+    let db = match std::fs::symlink_metadata(&host.database) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(open_database(&host).map_err(|err| cannot_save(&host, &err))?),
+    };
+    let here = host_backup_info(stamp, installed_plugins(&cfg, &host, db.as_ref().map(|db| &db.0)));
+    if is_newer_release(&info.veer_version, &here.veer_version) {
+        let _ = writeln!(stderr, "warning: the backup is of the newer Veer {}: update this host first, or Veer may not start with it", info.veer_version);
+    }
+    if info.hostname != here.hostname {
+        let _ = writeln!(stderr, "warning: the backup is of another host: check the names of interfaces and the addresses afterwards");
+    }
+    for compared in compare_plugins(&info.plugins, &here.plugins) {
+        let (id, version, installed) = (&compared.plugin.id, &compared.plugin.version, &compared.installed_version);
+        let _ = match compared.state {
+            "missing" => writeln!(stderr, "warning: the plugin {id} {version} is not installed here: its data waits until it is"),
+            "older" => writeln!(stderr, "warning: the plugin {id} is {installed} here and {version} in the backup: update it first, or it may not take the data"),
+            _ => Ok(()),
+        };
+    }
+    let safety_backup = match &db {
+        None => {
+            let _ = writeln!(stdout, "there is no {} here, so no state to save", host.database);
+            String::new()
+        }
+        Some(db) => {
+            let name = make_safety_backup(&db.0, &host, here).map_err(|err| cannot_save(&host, &err))?;
+            let _ = writeln!(stdout, "the present state is saved in {}", paths::join(&host.backup_dir(), &name));
+            name
+        }
+    };
     drop(db);
-    let _ = writeln!(stdout, "the present state is saved in {}", paths::join(&host.backup_dir(), &safety_backup));
     stage_host_restore(&opened, &host, &HostRestoreChoice { config: config.data, panel_access, safety_backup })?;
+    if panel_access {
+        let scheme = if config.cfg.web_tls_enabled() { "https" } else { "http" };
+        let _ = writeln!(stdout, "the panel will be at {scheme}://{}, with the API key of the backup", api_listen_addr(Some(&config.cfg)));
+        if !api_bind_exposes_remote_clients(Some(&config.cfg)) {
+            let _ = writeln!(stderr, "warning: that is only for this host: from another one the panel cannot be reached");
+        } else if !address_on_this_host(&config.cfg.web_bind) {
+            let _ = writeln!(stderr, "warning: this host does not have that address now: unless the restored settings bring it up, the restore is undone");
+        }
+    }
     let _ = writeln!(stdout, "the restore waits for the next start: restart the veer service to apply it, or drop it with `veer backup cancel`");
     Ok(())
+}
+
+/// The state here cannot be saved before the restore, which may be to mend
+/// just that: how to go on without it.
+fn cannot_save(host: &HostPaths, err: &anyhow::Error) -> anyhow::Error {
+    let database = &host.database;
+    anyhow!(
+        "the present state cannot be saved, so nothing was changed: {err:#}\nIf the database is broken, stop the veer service, move {database} aside together with {database}-wal and {database}-shm, and run this again"
+    )
 }
 
 fn status(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<()> {

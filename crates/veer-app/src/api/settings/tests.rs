@@ -170,6 +170,47 @@ fn a_backup_is_looked_at_and_restored() {
     assert_eq!(last_host_restore(&host).unwrap().outcome, "applied");
 }
 
+/// The backup's own panel settings are looked at before they come along:
+/// what would shut out whoever restores them, or cannot be listened on.
+#[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
+fn panel_settings_that_would_lock_out_do_not_come_along() {
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let target = Panel::new("target", "\n  \"web_bind\": \"0.0.0.0\",");
+    let source = Panel::new("source-marker", "");
+    let config = source.install.host.config_path.clone();
+    let look = |settings: &str| {
+        std::fs::write(&config, format!("{{{settings}, \"api_key\": \"another-web-token-0000001\", \"plugins_dir\": \"plugins\"}}")).unwrap();
+        let made = source.post("/api/settings/backup/export", r#"{"include_secrets": true}"#);
+        let archive = source.fetch(made.body["url"].as_str().unwrap());
+        let status = target.send("POST", "/api/settings/backup/upload", &archive);
+        assert_eq!(status.code, 200, "{}", status.raw.body_string());
+        status.body["candidate"].clone()
+    };
+    let restore = |id: &Value, access: bool| target.post("/api/settings/backup/restore", &serde_json::json!({"id": id, "panel_access": access}).to_string());
+
+    // The panel is used from another host here.
+    let candidate = look("\"web_port\": 8443");
+    let access = &candidate["panel_access"];
+    assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("lockout"), &Value::from("web_bind")), "{access}");
+    let refused = restore(&candidate["id"], true);
+    assert_eq!((refused.code, &refused.body["code"], &refused.body["field"]), (409, &Value::from("lockout"), &Value::from("web_bind")));
+    assert_eq!(target.get("/api/settings/backup")["pending"], false);
+
+    let candidate = look(&format!("\"web_bind\": \"0.0.0.0\", \"web_port\": {port}"));
+    let access = &candidate["panel_access"];
+    assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("port_in_use"), &Value::from("web_port")), "{access}");
+    drop(taken);
+
+    // An address the LAN of the backup may bring back is only pointed out.
+    let candidate = look("\"web_bind\": \"192.0.2.77\", \"web_port\": 8443, \"web_tls\": true");
+    let access = &candidate["panel_access"];
+    assert_eq!((&access["available"], &access["bind"], &access["port"]), (&Value::from(true), &Value::from("192.0.2.77"), &Value::from(8443)), "{access}");
+    assert_eq!((&access["https"], &access["address_here"]), (&Value::from(true), &Value::from(false)), "{access}");
+    assert_eq!(restore(&candidate["id"], true).code, 200);
+}
+
 #[test]
 fn the_state_before_a_restore_can_come_back() {
     let panel = Panel::new("alpha", "");

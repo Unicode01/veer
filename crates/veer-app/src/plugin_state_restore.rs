@@ -750,7 +750,13 @@ pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, chec
     let mut decoder = json::Decoder::new(manifest_data.as_slice());
     decoder.disallow_unknown_fields();
     let mut manifest = PluginStateBackupManifest::default();
-    decoder.decode(&mut manifest).map_err(|err| anyhow!("decode backup manifest: {err}"))?;
+    decoder.decode(&mut manifest).map_err(|err| {
+        // A later format may have members this build does not know: what it
+        // says about itself comes first.
+        let mut known = PluginStateBackupManifest::default();
+        let refused = json::unmarshal(&manifest_data, &mut known).ok().and_then(|()| check(&known).err());
+        refused.unwrap_or_else(|| anyhow!("decode backup manifest: {err}"))
+    })?;
     let mut trailing = GoValue::Nil;
     match decoder.decode(&mut trailing) {
         Err(err) if err.is_eof() => {}

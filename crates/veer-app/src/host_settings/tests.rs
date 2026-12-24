@@ -3,9 +3,10 @@ use crate::host_backup::test_support::Install;
 
 #[test]
 fn versions_compare_only_as_releases() {
-    assert!(is_newer("v0.8.0", "v0.7.0") && is_newer("v0.10.0", "v0.9.9") && is_newer("v1.0.0-rc1", "v0.9.0"));
-    assert!(!is_newer("v0.7.0", "v0.7.0") && !is_newer("v0.6.9", "v0.7.0"));
-    assert!(!is_newer("v0.8.0", "0123456789ab") && !is_newer("0123456789ab", "v0.1.0") && !is_newer("v1.0", "v0.1.0"));
+    let newer = is_newer_release;
+    assert!(newer("v0.8.0", "v0.7.0") && newer("v0.10.0", "v0.9.9") && newer("v1.0.0-rc1", "v0.9.0"));
+    assert!(!newer("v0.7.0", "v0.7.0") && !newer("v0.6.9", "v0.7.0"));
+    assert!(!newer("v0.8.0", "0123456789ab") && !newer("0123456789ab", "v0.1.0") && !newer("v1.0", "v0.1.0"));
 }
 
 #[test]
@@ -13,16 +14,11 @@ fn plugins_are_compared_by_version() {
     let plugin = |id: &str, version: &str| HostBackupPlugin { id: id.into(), name: id.to_uppercase(), version: version.into(), enabled: true };
     let backup = [plugin("a", "1.0.0"), plugin("b", "1.2.0"), plugin("c", "2.0.0"), plugin("d", "1.0.0")];
     let installed = [plugin("a", "1.0.0"), plugin("b", "1.10.0"), plugin("c", "1.9.0"), plugin("e", "3.0.0")];
-    let text = |value: &GoValue| String::from_utf8(veer_gocompat::json::marshal(value).unwrap()).unwrap();
-    let states: Vec<(String, String)> = compare_plugins(&backup, &installed)
-        .iter()
-        .map(|value| {
-            let value: serde_json::Value = serde_json::from_str(&text(value)).unwrap();
-            (value["id"].as_str().unwrap().to_string(), value["state"].as_str().unwrap().to_string())
-        })
-        .collect();
-    let want = [("a", "same"), ("b", "newer"), ("c", "older"), ("d", "missing"), ("e", "extra")];
-    assert_eq!(states, want.map(|(id, state)| (id.to_string(), state.to_string())));
+    let compared = compare_plugins(&backup, &installed);
+    let states: Vec<(&str, &str)> = compared.iter().map(|compared| (compared.plugin.id.as_str(), compared.state)).collect();
+    assert_eq!(states, [("a", "same"), ("b", "newer"), ("c", "older"), ("d", "missing"), ("e", "extra")]);
+    let extra = String::from_utf8(veer_gocompat::json::marshal(&plugin_value(&compared[4])).unwrap()).unwrap();
+    assert!(extra.contains("\"version\":\"\"") && extra.contains("\"installed_version\":\"3.0.0\""), "{extra}");
 }
 
 #[test]

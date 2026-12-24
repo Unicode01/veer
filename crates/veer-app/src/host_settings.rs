@@ -19,12 +19,14 @@ use veer_store::Db;
 use crate::api_tls::PanelTls;
 use crate::cli_main::BuildStamp;
 use crate::gosync::Mutex;
+use crate::host_config::ChangeRefusal;
 use crate::host_backup::{
     configuration_counts, create_host_backup, ensure_free_space, free_space, host_backup_file_name, host_backup_info, host_backup_source_bytes,
     installed_plugins, open_host_backup, HostBackupOptions, HostPaths, OpenedHostBackup, WorkDir,
 };
 use crate::host_restore::{
-    cancel_host_restore, last_host_restore, pending_host_restore, restored_config, stage_host_restore, HostRestoreChoice, HostRestoreRecord,
+    abandoned, address_on_this_host, cancel_host_restore, last_host_restore, pending_host_restore, remove_abandoned_stages, restored_config,
+    stage_host_restore, HostRestoreChoice, HostRestoreRecord, RestoredConfig,
 };
 use crate::model::{Config, HostBackupInfo, HostBackupPlugin};
 use crate::plugin_state_backup::{fsx, paths};
@@ -157,13 +159,16 @@ impl HostSettings {
         })
     }
 
-    /// Removes what an earlier daemon left unfinished.
+    /// Removes what an earlier daemon left unfinished, and what a command
+    /// that was cut off left (`.cli-`, a restore half staged).
     pub fn remove_leftovers(&self) {
+        remove_abandoned_stages(&self.paths);
         let dir = self.paths.backup_dir();
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if [".export-", ".upload-", ".work-"].iter().any(|prefix| name.starts_with(prefix)) {
+            let ours = [".export-", ".upload-", ".work-"].iter().any(|prefix| name.starts_with(prefix));
+            if ours || (name.starts_with(".cli-") && abandoned(&entry)) {
                 let _ = fsx::remove_all(&paths::join(&dir, &name));
             }
         }
@@ -361,21 +366,22 @@ impl HostSettings {
     }
 
     /// Restores the opened backup `id`: saves the state as it is, stages
-    /// the backup and restarts the daemon, which applies it.
-    pub fn restore(self: &Arc<Self>, id: &str, panel_access: bool) -> Result<RestoreStarted> {
+    /// the backup and restarts the daemon, which applies it. `usable`
+    /// judges the panel settings of the backup when they are to come along.
+    pub fn restore(self: &Arc<Self>, id: &str, panel_access: bool, usable: &PanelSettingsCheck<'_>) -> Result<RestoreStarted> {
         self.expire();
         let _busy = self.begin("restore")?;
         let Some(candidate) = self.work.lock().candidate.take() else {
             return Err(refusal(409, "no_candidate", "no backup is open for a restore: choose the file again"));
         };
-        let restored = self.restore_candidate(&candidate, id, panel_access);
+        let restored = self.restore_candidate(&candidate, id, panel_access, usable);
         if restored.is_err() {
             self.work.lock().candidate = Some(candidate);
         }
         restored
     }
 
-    fn restore_candidate(&self, candidate: &Candidate, id: &str, panel_access: bool) -> Result<RestoreStarted> {
+    fn restore_candidate(&self, candidate: &Candidate, id: &str, panel_access: bool, usable: &PanelSettingsCheck<'_>) -> Result<RestoreStarted> {
         if candidate.id != id {
             return Err(refusal(409, "other_candidate", "another backup was opened since: look at it again"));
         }
@@ -383,6 +389,9 @@ impl HostSettings {
             return Err(refusal(409, "pending", "a restore already waits for the next start of Veer"));
         }
         let config = restored_config(&candidate.opened, &self.paths, panel_access).map_err(|err| refusal(422, "invalid_backup", format!("{err:#}")))?;
+        if panel_access {
+            usable(&config.cfg)?;
+        }
         let safety_backup = make_safety_backup(self.database()?, &self.paths, self.info())?;
         let choice = HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() };
         let id = stage_host_restore(&candidate.opened, &self.paths, &choice)?;
@@ -401,8 +410,9 @@ impl HostSettings {
         }
     }
 
-    /// The state of backups and restores, for the page.
-    pub fn backup_status(&self) -> Result<GoValue> {
+    /// The state of backups and restores, for the page; `usable` as for
+    /// [`HostSettings::restore`].
+    pub fn backup_status(&self, usable: &PanelSettingsCheck<'_>) -> Result<GoValue> {
         self.expire();
         let current = configuration_counts(self.database()?)?;
         let pending = pending_host_restore(&self.paths.database)?.is_some();
@@ -426,17 +436,17 @@ impl HostSettings {
             status.push(("free_bytes", GoValue::Int(free.min(i64::MAX as u64) as i64)));
         }
         if let Some(candidate) = &work.candidate {
-            status.push(("candidate", self.candidate_value(candidate, &current, &installed)));
+            status.push(("candidate", self.candidate_value(candidate, &current, &installed, usable)));
         }
         Ok(object(status))
     }
 
-    fn candidate_value(&self, candidate: &Candidate, current: &[(&'static str, i64)], installed: &[HostBackupPlugin]) -> GoValue {
+    fn candidate_value(&self, candidate: &Candidate, current: &[(&'static str, i64)], installed: &[HostBackupPlugin], usable: &PanelSettingsCheck<'_>) -> GoValue {
         let (opened, info) = (&candidate.opened, candidate.opened.info());
         let here = host_backup_info(&self.stamp, Vec::new());
         let config = restored_config(opened, &self.paths, false).unwrap_or_default();
         let mut warnings: Vec<GoValue> = Vec::new();
-        if is_newer(&info.veer_version, &here.veer_version) {
+        if is_newer_release(&info.veer_version, &here.veer_version) {
             warnings.push(object(vec![("code", GoValue::from("newer_version")), ("version", GoValue::from(info.veer_version.as_str()))]));
         }
         if info.hostname != here.hostname {
@@ -451,12 +461,22 @@ impl HostSettings {
             warnings.push(object(vec![("code", GoValue::from("config")), ("message", GoValue::from(text.as_str()))]));
         }
         // The panel's own settings can come along only from a backup that
-        // has its tokens, and only if they load here.
-        let access = info.includes_secrets.then(|| restored_config(opened, &self.paths, true));
+        // has its tokens, and only if they load here and leave the way in
+        // of whoever asks.
+        let access = info.includes_secrets.then(|| {
+            let config = restored_config(opened, &self.paths, true)?;
+            usable(&config.cfg).map(|()| config)
+        });
         let access = match access {
             None => object(vec![("available", GoValue::Bool(false))]),
-            Some(Err(err)) => object(vec![("available", GoValue::Bool(false)), ("error", GoValue::from(format!("{err:#}").as_str()))]),
-            Some(Ok(config)) => object(vec![("available", GoValue::Bool(true)), ("certificate_missing", GoValue::Bool(config.certificate_missing))]),
+            Some(Err(err)) => {
+                let mut entries = vec![("available", GoValue::Bool(false)), ("error", GoValue::from(format!("{err:#}").as_str()))];
+                if let Some(refused) = err.downcast_ref::<ChangeRefusal>() {
+                    entries.extend([("code", GoValue::from(refused.code)), ("field", GoValue::from(refused.field.as_str()))]);
+                }
+                object(entries)
+            }
+            Some(Ok(config)) => panel_access_value(&config),
         };
         object(vec![
             ("id", GoValue::from(candidate.id.as_str())),
@@ -470,11 +490,27 @@ impl HostSettings {
             ("edition", GoValue::from(info.edition.as_str())),
             ("includes_secrets", GoValue::Bool(info.includes_secrets)),
             ("counts", counts_value(current, Some(&opened.counts))),
-            ("plugins", GoValue::Array(compare_plugins(&info.plugins, installed))),
+            ("plugins", GoValue::Array(compare_plugins(&info.plugins, installed).iter().map(plugin_value).collect())),
             ("panel_access", access),
             ("warnings", GoValue::Array(warnings)),
         ])
     }
+}
+
+/// Whether the panel settings of a backup would do on this host, for the
+/// one who asks.
+pub type PanelSettingsCheck<'a> = dyn Fn(&Config) -> Result<()> + 'a;
+
+/// Where the panel will be with the backup's own settings.
+fn panel_access_value(config: &RestoredConfig) -> GoValue {
+    object(vec![
+        ("available", GoValue::Bool(true)),
+        ("certificate_missing", GoValue::Bool(config.certificate_missing)),
+        ("bind", GoValue::from(config.cfg.web_bind.as_str())),
+        ("port", GoValue::Int(config.cfg.web_port)),
+        ("https", GoValue::Bool(config.cfg.web_tls_enabled())),
+        ("address_here", GoValue::Bool(address_on_this_host(&config.cfg.web_bind))),
+    ])
 }
 
 /// Saves the state as it is, with its keys, before a restore replaces it;
@@ -511,7 +547,7 @@ fn discard(download: Option<Download>) {
 
 /// Whether the release `a` is newer than the release `b`; false for builds
 /// that are no release.
-fn is_newer(a: &str, b: &str) -> bool {
+pub fn is_newer_release(a: &str, b: &str) -> bool {
     let parse = |version: &str| -> Option<Vec<u64>> {
         let version = version.strip_prefix('v')?;
         let core = version.split(['-', '+']).next()?;
@@ -521,19 +557,31 @@ fn is_newer(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
 }
 
-/// The plugins of a backup against the installed ones: `same`, `newer` or
+/// A plugin of a backup against the one installed here: `same`, `newer` or
 /// `older` (the installed one), `missing` here, or `extra` here.
-fn compare_plugins(backup: &[HostBackupPlugin], installed: &[HostBackupPlugin]) -> Vec<GoValue> {
-    let value = |plugin: &HostBackupPlugin, here: &str, state: &str| {
-        object(vec![
-            ("id", GoValue::from(plugin.id.as_str())),
-            ("name", GoValue::from(plugin.name.as_str())),
-            ("version", GoValue::from(if state == "extra" { "" } else { plugin.version.as_str() })),
-            ("installed_version", GoValue::from(here)),
-            ("enabled", GoValue::Bool(plugin.enabled)),
-            ("state", GoValue::from(state)),
-        ])
-    };
+#[derive(Debug, Clone, Default)]
+pub struct ComparedPlugin {
+    /// As the backup has it, or the installed one of an `extra`.
+    pub plugin: HostBackupPlugin,
+    pub installed_version: String,
+    pub state: &'static str,
+}
+
+fn plugin_value(compared: &ComparedPlugin) -> GoValue {
+    let plugin = &compared.plugin;
+    object(vec![
+        ("id", GoValue::from(plugin.id.as_str())),
+        ("name", GoValue::from(plugin.name.as_str())),
+        ("version", GoValue::from(if compared.state == "extra" { "" } else { plugin.version.as_str() })),
+        ("installed_version", GoValue::from(compared.installed_version.as_str())),
+        ("enabled", GoValue::Bool(plugin.enabled)),
+        ("state", GoValue::from(compared.state)),
+    ])
+}
+
+/// The plugins of a backup against the installed ones.
+pub fn compare_plugins(backup: &[HostBackupPlugin], installed: &[HostBackupPlugin]) -> Vec<ComparedPlugin> {
+    let value = |plugin: &HostBackupPlugin, here: &str, state| ComparedPlugin { plugin: plugin.clone(), installed_version: here.to_string(), state };
     let mut out = Vec::new();
     for plugin in backup {
         let Some(here) = installed.iter().find(|here| here.id == plugin.id) else {

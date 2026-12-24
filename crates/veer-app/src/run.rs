@@ -375,6 +375,15 @@ pub(crate) fn adapt_to_edition(cfg: &mut Config, db: &veer_store::Db) {
     }
 }
 
+/// Ends a start that failed at `step`. With a restored state the reason is
+/// kept for the record of its undoing.
+fn start_failed(restored: &mut Option<crate::host_restore::HostRestoreSession>, step: &str, err: &anyhow::Error) -> ! {
+    if let Some(session) = restored {
+        session.note_failure(&format!("{step}: {err:#}"));
+    }
+    log::fatalf!("{step}: {err:#}")
+}
+
 /// The daemon half of Go `Main`: startup in Go's order, serve until
 /// SIGINT/SIGTERM, then Go's shutdown order (readiness off, the API with
 /// its 15 s timeout, `stopAll`, the deferred kernel module release and
@@ -400,7 +409,7 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
 
     let mut cfg = match crate::config::load_config(config_path) {
         Ok(cfg) => cfg,
-        Err(err) => log::fatalf!("load config: {err:#}"),
+        Err(err) => start_failed(&mut restored, "load config", &err),
     };
     for warning in crate::config::remote_management_token_warnings(Some(&cfg)).iter() {
         log::printf!("security warning: {warning}");
@@ -420,7 +429,7 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     if edition::PLUGIN_HOST {
         let restore = match crate::plugin_state_restore::recover_pending_plugin_state_restore(VEER_CLI_DATABASE_FILE, &cfg.plugins_dir) {
             Ok(result) => result,
-            Err(err) => log::fatalf!("recover plugin state restore: {err:#}"),
+            Err(err) => start_failed(&mut restored, "recover plugin state restore", &err),
         };
         if restore.applied {
             log::printf!("plugin state restore {} applied", restore.id);
@@ -433,12 +442,10 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     phase_started_at = GoTime::now();
     let db = match crate::db::init_db(VEER_CLI_DATABASE_FILE) {
         Ok(db) => db,
-        Err(err) => log::fatalf!("init db: {err:#}"),
+        Err(err) => start_failed(&mut restored, "init db", &err),
     };
-    if let Some(session) = &mut restored {
-        if let Err(err) = session.carry_host_tables(&db) {
-            log::fatalf!("restore {}: {err:#}", session.id());
-        }
+    if let Some(Err(err)) = restored.as_mut().map(|session| session.carry_host_tables(&db)) {
+        start_failed(&mut restored, "keep what describes this host", &err);
     }
     log_startup_phase("init db", &phase_started_at, &startup_started_at);
     adapt_to_edition(&mut cfg, &db);
@@ -458,7 +465,7 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     let cfg = Arc::new(cfg);
     let pm = match crate::procmgr::new_process_manager(db.clone(), Arc::clone(&cfg), &bin_hash) {
         Ok(pm) => pm,
-        Err(err) => log::fatalf!("init process manager: {err:#}"),
+        Err(err) => start_failed(&mut restored, "init process manager", &err),
     };
     log_startup_phase("init process manager", &phase_started_at, &startup_started_at);
     // Before plugins start: they read it in plugin.host() (the API, which
@@ -482,7 +489,7 @@ pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     let host = crate::host_settings::ApiHost { base_dir: ".".into(), config_path: config_path.into(), stamp: stamp.clone() };
     let api_server = match crate::api::start_api(Arc::clone(&cfg), Some(db.clone()), Some(Arc::clone(&pm)), host) {
         Ok(server) => server,
-        Err(err) => log::fatalf!("start api: {err:#}"),
+        Err(err) => start_failed(&mut restored, "start api", &err),
     };
     log_startup_phase("start api", &phase_started_at, &startup_started_at);
     pm.set_ready(true);

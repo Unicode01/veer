@@ -20,7 +20,7 @@ use crate::host_backup::{
     ensure_free_space, manifest_files, validate_host_backup_manifest, HostPaths, OpenDb, OpenedHostBackup, WorkDir, CARRIED_TABLES, HOST_BACKUP_CONFIG_PATH,
     HOST_BACKUP_DIR_NAME,
 };
-use crate::model::{HostBackupInfo, HostRestoreJournal, PluginStateBackupManifest, PluginStateRestoreItem, PluginStateRestoreJournal};
+use crate::model::{Config, HostBackupInfo, HostRestoreJournal, PluginStateBackupManifest, PluginStateRestoreItem, PluginStateRestoreJournal};
 use crate::plugin_secrets::{PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
 use crate::plugin_state_backup::{
     add_backup_directory, add_plugin_state_backup_file, bounded_regular_file_exists, finish_backup_sources, fsx, paths, write_backup_archive,
@@ -38,6 +38,8 @@ pub const HOST_RESTORE_FORMAT_VERSION: i64 = 2;
 const PHASE_CONFIRMED: &str = "confirmed";
 /// Starts with the restored state that may fail before it is put back.
 pub const HOST_RESTORE_MAX_ATTEMPTS: i64 = 2;
+/// How long a work directory a command may be using is left alone.
+const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 /// The outcome of the last restore, in the backup directory.
 pub const HOST_RESTORE_RECORD_NAME: &str = "last-restore.json";
 
@@ -77,6 +79,8 @@ fn panel_config_key(key: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct RestoredConfig {
     pub data: Vec<u8>,
+    /// `data` as the daemon loads it.
+    pub cfg: Config,
     /// The certificate files the backup's config names are not here, so the
     /// panel goes on with a self-signed certificate.
     pub certificate_missing: bool,
@@ -122,7 +126,14 @@ pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access
         }
     }
     let warnings = crate::config_check::check_config(&doc.data, &cfg).warnings;
-    Ok(RestoredConfig { data: doc.data, certificate_missing, warnings })
+    Ok(RestoredConfig { data: doc.data, cfg, certificate_missing, warnings })
+}
+
+/// Whether the panel could listen on `bind` now: an address of this host,
+/// a name, or all addresses (binding it to port 0 tells). An address
+/// LAN Core makes is not here before its plugin has started.
+pub fn address_on_this_host(bind: &str) -> bool {
+    bind.parse::<std::net::IpAddr>().map_or(true, |ip| std::net::UdpSocket::bind((ip, 0)).is_ok())
 }
 
 fn journal_path(database: &str) -> String {
@@ -276,6 +287,29 @@ pub fn cancel_host_restore(database: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Removes the stages no journal speaks of: a restore was cut off before
+/// its journal was written, or after it was removed. One a command may
+/// still be writing to stays.
+pub fn remove_abandoned_stages(host: &HostPaths) {
+    if std::fs::symlink_metadata(journal_path(&host.database)).is_ok() {
+        return;
+    }
+    let dir = paths::dir(&host.database);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.strip_prefix(PLUGIN_STATE_RESTORE_STAGE_PREFIX).is_some_and(valid_plugin_package_id) && abandoned(&entry) {
+            let _ = fsx::remove_all(&paths::join(&dir, &name));
+        }
+    }
+}
+
+/// Whether nothing was added to or taken from a work directory for an hour.
+pub(crate) fn abandoned(entry: &std::fs::DirEntry) -> bool {
+    let changed = entry.metadata().and_then(|info| info.modified());
+    changed.is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
+}
+
 /// The journal must be one [`stage_host_restore`] wrote for this daemon.
 fn check_journal(journal: &PluginStateRestoreJournal, database: &str, config_path: &str) -> Result<()> {
     let ours = journal.format_version == HOST_RESTORE_FORMAT_VERSION && valid_plugin_package_id(&journal.id);
@@ -333,7 +367,11 @@ pub fn recover_pending_host_restore(database: &str, config_path: &str) -> Result
             Ok(None)
         }
         PLUGIN_STATE_RESTORE_PHASE_APPLIED if session.attempts() >= HOST_RESTORE_MAX_ATTEMPTS => {
-            session.put_back(HOST_RESTORE_ROLLED_BACK, "Veer did not start with the restored state")?;
+            let mut error = "Veer did not start with the restored state".to_string();
+            if !session.journal.last_error.is_empty() {
+                error = format!("{error}: {}", session.journal.last_error);
+            }
+            session.put_back(HOST_RESTORE_ROLLED_BACK, &error)?;
             Ok(None)
         }
         PLUGIN_STATE_RESTORE_PHASE_APPLIED => {
@@ -361,6 +399,15 @@ impl HostRestoreSession {
 
     fn save(&self) -> Result<()> {
         write_plugin_package_json_atomic(&self.journal_path, &self.journal, true)
+    }
+
+    /// Keeps why this start ends before it serves: the record of a restore
+    /// that is put back has the reason.
+    pub fn note_failure(&mut self, reason: &str) {
+        self.journal.last_error = reason.to_string();
+        if let Err(err) = self.save() {
+            veer_gocompat::log::printf!("restore {}: keep the reason: {err:#}", self.journal.id);
+        }
     }
 
     fn count_attempt(&mut self) -> Result<()> {

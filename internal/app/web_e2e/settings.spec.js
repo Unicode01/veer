@@ -52,7 +52,7 @@ function candidate(overrides) {
       { id: 'dns_core', name: 'DNS Core', version: '0.6.0', installed_version: '0.5.0', enabled: true, state: 'older' },
       { id: 'ddns', name: 'DDNS', version: '0.2.0', installed_version: '', enabled: true, state: 'missing' }
     ],
-    panel_access: { available: true, certificate_missing: false },
+    panel_access: { available: true, certificate_missing: false, bind: '0.0.0.0', port: 8443, https: true, address_here: true },
     warnings: [{ code: 'other_host', hostname: 'pve-node-01' }],
     ...overrides
   };
@@ -543,9 +543,10 @@ test('a backup is looked at before it replaces anything', async ({ page }, testI
   expect(asked(server, 'POST backup/restore')).toHaveLength(0);
 
   await page.getByLabel('同时恢复面板的地址、登录方式和证书').check();
+  await expect(box).toContainText('https://127.0.0.1:8443');
   await page.locator('#settingsRestoreBackup').click();
   await expect(page.locator('#confirmMessage')).toContainText('自动保存当前状态');
-  await expect(page.locator('#confirmMessage')).toContainText('重新登录');
+  await expect(page.locator('#confirmMessage')).toContainText('https://127.0.0.1:8443，你可能需要重新登录');
   await expect(page.locator('#confirmSubmitBtn')).toHaveClass(/is-danger/);
   await shots(page, testInfo, 'confirm', page.locator('#confirmModal'));
   await page.locator('#confirmSubmitBtn').click();
@@ -560,6 +561,40 @@ test('a backup is looked at before it replaces anything', async ({ page }, testI
   await expect(progress.getByRole('button', { name: '重新载入面板' })).toBeFocused();
   await progress.getByRole('button', { name: '重新载入面板' }).click();
   await expect(page.locator('#settingsBackupBody')).toContainText(/上次恢复成功|Last restore succeeded/);
+});
+
+test('the panel settings of a backup say where they lead or why they stay out', async ({ page }, testInfo) => {
+  const server = await openSettings(page, testInfo, {}, 'backup');
+  const box = page.locator('#settingsCandidate');
+  const look = async (access) => {
+    server.candidate = candidate({ panel_access: access });
+    await page.locator('#settingsBackupFile').setInputFiles(backupFile);
+    await expect(box).toBeVisible();
+  };
+  await look({ available: true, certificate_missing: true, bind: '2001:db8::1', port: 8080, https: false, address_here: false });
+  await expect(box).toContainText('面板保持现在的地址');
+  await page.locator('#settingsPanelAccess').check();
+  await expect(box).toContainText('http://[2001:db8::1]:8080');
+  await expect(box).toContainText('改用自签名证书');
+  await expect(box).toContainText('这台主机现在没有这个地址');
+  await expectNoPageOverflow(page);
+  await shots(page, testInfo, 'access', box);
+  await page.locator('#settingsDiscardBackup').click();
+
+  // Ticked before, but this one cannot come along.
+  await look({ available: false, code: 'lockout', field: 'web_bind', error: 'web_bind: it would shut you out' });
+  await expect(page.locator('#settingsPanelAccess')).toHaveCount(0);
+  await expect(box).toContainText('面板不能改成只在本机监听');
+  await page.locator('#settingsRestoreBackup').click();
+  await expect(page.locator('#confirmMessage')).not.toContainText('重新登录');
+  await page.locator('#confirmCancelBtn').click();
+  await page.locator('#settingsDiscardBackup').click();
+
+  await look({ available: false, code: 'port_in_use', field: 'web_port', error: 'web_port: address in use' });
+  await expect(box).toContainText('面板端口已被这台主机上的其他程序占用');
+  await page.locator('#settingsDiscardBackup').click();
+  await look({ available: false });
+  await expect(box).toContainText('这份备份不含密钥');
 });
 
 test('a restore that did not work says so', async ({ page }, testInfo) => {

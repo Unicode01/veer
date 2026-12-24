@@ -13,12 +13,13 @@ use veer_gocompat::json::GoValue;
 use veer_gocompat::time::GoTime;
 
 use super::{read_body, reply};
-use crate::api::{api_listen_addr, listen_tcp, ApiDeps};
+use crate::api::{api_bind_exposes_remote_clients, api_listen_addr, listen_tcp, ApiDeps};
 use crate::api_listener::api_addr_ip;
 use crate::api_tls::{load_x509_key_pair, resolve_panel_tls_path};
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::host_config::{self as hc, Apply, AutoValues, Field, Kind, LiveConfig};
+use crate::host_restore::address_on_this_host;
 use crate::host_settings::{object, refusal, HostSettings};
 use crate::model::Config;
 use crate::system_accounts::SystemLoginPolicy;
@@ -179,11 +180,23 @@ fn planned(settings: &HostSettings, d: &ApiDeps, r: &Request, revision: &str, ch
     Ok((data, next))
 }
 
-/// A listen address this host has (binding it to port 0 tells). `::` is
-/// none without IPv6.
+/// Refuses the panel settings of a backup that would turn away whoever
+/// restores it, or whose port something else has. An address that is not
+/// on this host is none of these: the LAN the restore brings back may make
+/// it before the panel listens.
+pub(super) fn panel_settings_usable(d: &ApiDeps, r: &Request, next: &Config) -> Result<()> {
+    if crate::edition::NET_API && address_on_this_host(&next.web_bind) {
+        free_to_listen(&api_listen_addr(Some(&d.cfg)), &api_listen_addr(Some(next)))?;
+    }
+    match lockout(d, r, next) {
+        Some((field, message)) if lockout(d, r, &d.cfg).is_none_or(|(before, _)| before != field) => Err(locked_out(field, &message)),
+        _ => Ok(()),
+    }
+}
+
+/// A listen address this host has. `::` is none without IPv6.
 fn host_address(bind: &str) -> Result<()> {
-    let Ok(ip) = bind.parse::<IpAddr>() else { return Ok(()) };
-    if std::net::UdpSocket::bind((ip, 0)).is_ok() {
+    if address_on_this_host(bind) {
         return Ok(());
     }
     Err(hc::refuse_change(422, "invalid_value", "web_bind", "is not an address of this host"))
@@ -269,7 +282,7 @@ fn lockout(d: &ApiDeps, r: &Request, next: &Config) -> Option<(&'static str, Str
     }
     let peer = api_addr_ip(&r.remote_addr);
     let remote = !peer.is_some_and(|ip| veer_sys::goip::is_loopback(&ip));
-    if remote && next.web_bind.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+    if remote && !api_bind_exposes_remote_clients(Some(next)) {
         return Some(("web_bind", "the panel would listen only on this host, and you are using it from another one".to_string()));
     }
     let auth = d.auth.as_ref()?;

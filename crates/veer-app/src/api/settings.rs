@@ -111,19 +111,19 @@ pub fn handle_settings(w: &mut ResponseWriter, r: &mut Request, d: &ApiDeps) {
         (["certificate", "check"], "POST") => check_uploaded_certificate(w, r, &settings),
         (["certificate", "upload"], "POST") => install_certificate(w, r, &settings, d),
         (["certificate", "self-signed"], "POST") => use_self_signed(w, r, &settings, d),
-        (["backup"], "GET") => reply(w, settings.backup_status()),
+        (["backup"], "GET") => reply(w, backup_status(&settings, d, r)),
         (["backup", "export"], "POST") => export(w, r, &settings),
         (["backup", "download", id], "GET" | "HEAD") => send_download(w, &settings, id),
-        (["backup", "upload"], "POST") => upload(w, r, &settings),
-        (["backup", "upload"], "DELETE") => reply(w, settings.discard_candidate().and_then(|()| settings.backup_status())),
-        (["backup", "restore"], "POST") => restore(w, r, &settings),
-        (["backup", "restore"], "DELETE") => reply(w, settings.cancel_restore().and_then(|()| settings.backup_status())),
+        (["backup", "upload"], "POST") => upload(w, r, &settings, d),
+        (["backup", "upload"], "DELETE") => reply(w, settings.discard_candidate().and_then(|()| backup_status(&settings, d, r))),
+        (["backup", "restore"], "POST") => restore(w, r, &settings, d),
+        (["backup", "restore"], "DELETE") => reply(w, settings.cancel_restore().and_then(|()| backup_status(&settings, d, r))),
         (["backup", "saved", name, "download"], "POST") => reply(w, settings.download_saved(name).map(|download| download_value(&download))),
         (["backup", "saved", name, "open"], "POST") => {
             r.body.allow_slow();
-            reply(w, settings.open_saved(name).and_then(|()| settings.backup_status()))
+            reply(w, settings.open_saved(name).and_then(|()| backup_status(&settings, d, r)))
         }
-        (["backup", "saved", name], "DELETE") => reply(w, settings.delete_saved(name).and_then(|()| settings.backup_status())),
+        (["backup", "saved", name], "DELETE") => reply(w, settings.delete_saved(name).and_then(|()| backup_status(&settings, d, r))),
         (parts, _) if known(parts) => method_not_allowed(w),
         _ => not_found(w, r),
     }
@@ -289,6 +289,10 @@ fn use_self_signed(w: &mut ResponseWriter, r: &mut Request, settings: &HostSetti
 
 // ---- backups ----
 
+fn backup_status(settings: &HostSettings, d: &ApiDeps, r: &Request) -> anyhow::Result<GoValue> {
+    settings.backup_status(&|next| config::panel_settings_usable(d, r, next))
+}
+
 fn download_value(download: &Download) -> GoValue {
     object(vec![
         ("id", GoValue::from(download.id.as_str())),
@@ -317,7 +321,7 @@ fn send_download(w: &mut ResponseWriter, settings: &HostSettings, id: &str) {
     w.send_file(file, download.bytes);
 }
 
-fn upload(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>) {
+fn upload(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>, d: &ApiDeps) {
     if r.content_length > UPLOAD_MAX_BYTES {
         return write_failure(w, &refusal(413, "too_large", "the file is larger than a backup may be"));
     }
@@ -345,13 +349,15 @@ fn upload(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>)
             }
         }
     };
-    reply(w, settings.upload(&name, length, &mut receive).and_then(|()| settings.backup_status()));
+    let uploaded = settings.upload(&name, length, &mut receive);
+    reply(w, uploaded.and_then(|()| backup_status(settings, d, r)));
 }
 
-fn restore(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>) {
+fn restore(w: &mut ResponseWriter, r: &mut Request, settings: &Arc<HostSettings>, d: &ApiDeps) {
     let Some(request) = read_body::<BackupRestoreRequest>(w, r, 1 << 10) else { return };
     r.body.allow_slow();
-    let started = settings.restore(&request.id, request.panel_access).map(|started| {
+    let usable = |next: &crate::model::Config| config::panel_settings_usable(d, r, next);
+    let started = settings.restore(&request.id, request.panel_access, &usable).map(|started| {
         object(vec![
             ("id", GoValue::from(started.id.as_str())),
             ("safety_backup", GoValue::from(started.safety_backup.as_str())),

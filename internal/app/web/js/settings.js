@@ -51,13 +51,19 @@
     return app.apiCall(method, '/api/settings/' + path, body);
   }
 
+  function panelUrl(https, host, port) {
+    const bracketed = host.includes(':') && !host.startsWith('[');
+    return (https ? 'https://' : 'http://') + (bracketed ? '[' + host + ']' : host) + ':' + port;
+  }
+
   // What went wrong, in the panel's language where the server sent a code
   // the page knows.
   function failure(error) {
     const code = error && error.payload && error.payload.code;
     const message = error && error.message ? error.message : String(error);
     const key = 'settings.error.' + code;
-    const text = code ? app.t(key, { message }) : key;
+    const field = error && error.payload && error.payload.field;
+    const text = code ? app.t(key, { message, field: field ? t('cfg.' + field) : '' }) : key;
     return text === key ? message : text;
   }
 
@@ -416,7 +422,7 @@
     if (!candidate) return;
     const access = st.panelAccess && candidate.panel_access.available;
     const parts = [t('restore.confirm.message', { time: when(candidate.created_at), host: candidate.hostname || t('unknownHost') })];
-    if (access) parts.push(t('restore.confirm.access'));
+    if (access) parts.push(t('restore.confirm.access', { address: restoredAddress(candidate.panel_access) }));
     parts.push(t('restore.confirm.safety'));
     const confirmed = await app.confirmAction({ title: t('restore.confirm.title'), message: parts.join('\n\n'), confirmText: t('restore.confirm.submit'), danger: true });
     if (!confirmed) return;
@@ -502,6 +508,28 @@
     ]);
   }
 
+  // Where the panel will be with the settings of the backup. One that
+  // listens on every address keeps the name it is open under now.
+  function restoredAddress(access) {
+    const everywhere = access.bind === '0.0.0.0' || access.bind === '::';
+    return panelUrl(access.https, everywhere ? window.location.hostname : access.bind, access.port);
+  }
+
+  function accessHint(access) {
+    if (!st.panelAccess) return t('access.off');
+    const parts = [t('access.on', { address: restoredAddress(access) })];
+    if (access.certificate_missing) parts.push(t('access.selfSigned'));
+    if (!access.address_here) parts.push(t('access.elsewhere'));
+    return parts.join(' ');
+  }
+
+  // Why the panel settings of the backup stay out.
+  function accessRefusal(access) {
+    if (!access.error) return t('access.none');
+    const known = access.code === 'port_in_use' ? t('access.portInUse') : access.code === 'lockout' ? optional('lockout.' + access.field) : '';
+    return t('access.unusable', { message: known || access.error });
+  }
+
   function candidateBox(candidate) {
     const counts = (candidate.counts || []).filter((count) => count.current || count.backup);
     const plugins = candidate.plugins || [];
@@ -528,8 +556,8 @@
         ]) : null
       ]),
       access.available
-        ? check('settingsPanelAccess', st.panelAccess, t('access.label'), t(st.panelAccess ? (access.certificate_missing ? 'access.onSelfSigned' : 'access.on') : 'access.off'), (value) => { st.panelAccess = value; render(); }, { changes: true })
-        : h('p', 'settings-hint', access.error ? t('access.unusable', { message: access.error }) : t('access.none')),
+        ? check('settingsPanelAccess', st.panelAccess, t('access.label'), accessHint(access), (value) => { st.panelAccess = value; render(); }, { changes: true })
+        : h('p', 'settings-hint', accessRefusal(access)),
       h('div', 'settings-candidate-actions', [
         button('settingsDiscardBackup', t('candidate.discard'), discardCandidate, { changes: true }),
         button('settingsRestoreBackup', t('candidate.restore'), restoreCandidate, { changes: true, danger: true, busy: st.busy === 'restore' })
@@ -1329,8 +1357,7 @@
     if (!pending.length) return '';
     const tls = fieldOf('web_tls');
     const port = fieldOf('web_port');
-    const host = window.location.hostname.includes(':') ? '[' + window.location.hostname + ']' : window.location.hostname;
-    const url = (tls && tls.value ? 'https://' : 'http://') + host + ':' + (port ? port.value : window.location.port) + '/';
+    const url = panelUrl(tls && tls.value, window.location.hostname, port ? port.value : window.location.port) + '/';
     return url === window.location.origin + '/' ? '' : url;
   }
 
