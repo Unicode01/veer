@@ -667,9 +667,12 @@ impl<'a> Ctx<'a> {
         let offered = dhcpv6_lease_data(&reply.options);
         let server_id = first_dhcpv6_option_hex(&reply.options, DHCPV6_OPT_SERVERID);
         let result = merge(&json!({"phase": dhcpv6_message_phase(reply.message_type), "transaction_id": reply.transaction_id, "server_id": server_id}), &offered);
+        // What is only offered is not ours to use.
+        let unbound = merge(&result, &json!({"address": "", "addresses": [], "advertise_addresses": offered["addresses"], "prefix": "", "prefixes": [],
+            "advertise_prefixes": offered["prefixes"], "dns_servers": [], "ia_na_hex": "", "ia_pd_hex": "", "ia_states": []}));
         if let Some((code, message)) = dhcpv6_top_level_status(&reply.options) {
             if code != 0 {
-                return Ok(merge(&result, &json!({"phase": "advertise_status_error", "status_code": code, "status_message": message})));
+                return Ok(merge(&unbound, &json!({"phase": "advertise_status_error", "status_code": code, "status_message": message})));
             }
         }
         if reply.message_type != DHCPV6_ADVERTISE || !flag(profile, "dhcpv6_request") {
@@ -684,29 +687,32 @@ impl<'a> Ctx<'a> {
             ia_pd.clear();
         }
         if server_id.is_empty() || (ia_na.is_empty() && ia_pd.is_empty()) {
-            return Ok(merge(&result, &json!({"phase": "advertise_incomplete"})));
+            return Ok(merge(&unbound, &json!({"phase": "advertise_incomplete"})));
         }
         let request_xid = self.random_hex(3)?;
         let request = dhcpv6_stateful_request(DHCPV6_REQUEST, &request_xid, &client_id, &server_id, &ia_na, &ia_pd);
         let Some(request_frame) = self.exchange_dhcpv6(profile, peer, session_id, &src, dst, &request, &request_xid)? else {
-            return Ok(merge(&result, &json!({"phase": "request_timeout", "request_transaction_id": request_xid})));
+            return Ok(merge(&unbound, &json!({"phase": "request_timeout", "request_transaction_id": request_xid})));
         };
         let final_reply = match parse_dhcpv6_reply_frame(&request_frame, &request_xid)? {
-            Err(error) => return Ok(merge(&result, &error)),
+            Err(error) => return Ok(merge(&unbound, &error)),
             Ok(reply) => reply,
         };
         if final_reply.message_type != DHCPV6_REPLY {
-            return Ok(merge(&result, &json!({"phase": "request_unexpected_message", "request_message_type": final_reply.message_type})));
+            return Ok(merge(&unbound, &json!({"phase": "request_unexpected_message", "request_message_type": final_reply.message_type})));
         }
         if let Some((code, message)) = dhcpv6_top_level_status(&final_reply.options) {
             if code != 0 {
-                return Ok(merge(&result, &json!({"phase": "request_status_error", "status_code": code, "status_message": message})));
+                return Ok(merge(&unbound, &json!({"phase": "request_status_error", "status_code": code, "status_message": message})));
             }
         }
         let leased = dhcpv6_lease_data(&final_reply.options);
         let or_list = |a: &Value, b: &Value| if js::array(a).is_empty() { b.clone() } else { a.clone() };
-        let addresses = or_list(&leased["addresses"], &offered["addresses"]);
-        let prefixes = or_list(&leased["prefixes"], &offered["prefixes"]);
+        // What the Reply says about a kind of binding stands, also that there
+        // is none. The offer stands in for a kind it does not mention.
+        let bound_by = |code: u64| if final_reply.options.iter().any(|option| option.code == code) { &leased } else { &offered };
+        let (ia_na, ia_pd) = (bound_by(DHCPV6_OPT_IA_NA), bound_by(DHCPV6_OPT_IA_PD));
+        let (addresses, prefixes) = (ia_na["addresses"].clone(), ia_pd["prefixes"].clone());
         let has_addresses = !js::array(&addresses).is_empty();
         let has_prefixes = !js::array(&prefixes).is_empty();
         let final_server = first_dhcpv6_option_hex(&final_reply.options, DHCPV6_OPT_SERVERID);
@@ -716,8 +722,8 @@ impl<'a> Ctx<'a> {
             "address": if has_addresses { addresses[0]["address"].clone() } else { json!("") }, "addresses": addresses, "advertise_addresses": offered["addresses"],
             "prefix": if has_prefixes { prefixes[0]["prefix"].clone() } else { json!("") }, "prefixes": prefixes, "advertise_prefixes": offered["prefixes"],
             "dns_servers": or_list(&leased["dns_servers"], &offered["dns_servers"]),
-            "ia_na_hex": if has_addresses { js::first(&[g(&leased, "ia_na_hex"), g(&offered, "ia_na_hex"), &json!("")]).clone() } else { json!("") },
-            "ia_pd_hex": if has_prefixes { js::first(&[g(&leased, "ia_pd_hex"), g(&offered, "ia_pd_hex"), &json!("")]).clone() } else { json!("") },
+            "ia_na_hex": if has_addresses { ia_na["ia_na_hex"].clone() } else { json!("") },
+            "ia_pd_hex": if has_prefixes { ia_pd["ia_pd_hex"].clone() } else { json!("") },
             "ia_states": merge_by_type(&leased["ia_states"], &offered["ia_states"]),
             "ia_statuses": merge_by_type(&leased["ia_statuses"], &offered["ia_statuses"]),
             "renew_attempts": 0, "rebind_attempts": 0, "last_renew_error": "",

@@ -93,6 +93,18 @@ struct Opts {
     ipcp_reject_dns: bool,
     omit_iana: bool,
     dhcpv6_no_address: bool,
+    // The messages (2 Advertise, 7 Reply) that refuse a prefix.
+    dhcpv6_no_prefix: Vec<u64>,
+    // The Replies name the prefix with no lifetime left, and an address too.
+    dhcpv6_prefix_withdrawn: bool,
+    /// A Renew is told that there is no binding for the prefix it asks for;
+    /// a Request makes one.
+    dhcpv6_binds_on_request: bool,
+    /// The address and its IA have this lifetime, and T1 and T2 of 0.
+    dhcpv6_address_lifetime: Option<u64>,
+    dhcpv6_address_withdrawn: bool,
+    // The prefix that is leased besides, or in place of a withdrawn one.
+    dhcpv6_new_prefix: bool,
     dhcpv6_timeout_types: Vec<u64>,
     dhcpv6_t1: Option<u64>,
     dhcpv6_t2: Option<u64>,
@@ -384,15 +396,33 @@ impl World {
         let (preferred, valid) = (3600, 7200);
         let t1 = self.o.dhcpv6_t1.unwrap_or(1800);
         let t2 = self.o.dhcpv6_t2.unwrap_or(2880);
-        let ia_address = format!("20010db8abcd00000000000000000010{}{}", u32hex(preferred), u32hex(valid));
+        let left = |withdrawn: bool| if withdrawn && message_type == 7 { (0, 0) } else { (preferred, valid) };
+        let (mut address, prefix) = (left(self.o.dhcpv6_address_withdrawn), left(self.o.dhcpv6_prefix_withdrawn));
+        let mut na_timers = (t1, t2);
+        if let Some(lifetime) = self.o.dhcpv6_address_lifetime {
+            (address, na_timers) = ((lifetime, lifetime), (0, 0));
+        }
+        let ia_address = format!("20010db8abcd00000000000000000010{}{}", u32hex(address.0), u32hex(address.1));
         let ia_na_data = if self.o.dhcpv6_no_address {
             dhcpv6_option(13, &format!("{}{}", u16hex(2), string_hex("NOADDRS-AVAIL")))
         } else {
             dhcpv6_option(5, &ia_address)
         };
-        let ia_na = format!("{}{}{}{ia_na_data}", u32hex(1), u32hex(t1), u32hex(t2));
-        let ia_prefix = format!("{}{}3820010db8123400000000000000000000", u32hex(preferred), u32hex(valid));
-        let ia_pd = format!("{}{}{}{}", u32hex(1), u32hex(t1), u32hex(t2), dhcpv6_option(26, &ia_prefix));
+        let ia_na = format!("{}{}{}{ia_na_data}", u32hex(1), u32hex(na_timers.0), u32hex(na_timers.1));
+        let asks_in_renew = self.dhcpv6.last().is_some_and(|dhcp| {
+            dhcp.message_type == 5 && dhcp.options.iter().any(|option| option.code == 25 && option.value_hex.len() == 24)
+        });
+        let mut ia_pd_data = if self.o.dhcpv6_binds_on_request && asks_in_renew {
+            dhcpv6_option(13, &format!("{}{}", u16hex(3), string_hex("NO-BINDING")))
+        } else if self.o.dhcpv6_no_prefix.contains(&message_type) {
+            dhcpv6_option(13, &format!("{}{}", u16hex(6), string_hex("NOPREFIX-AVAIL")))
+        } else {
+            dhcpv6_option(26, &format!("{}{}3820010db8123400000000000000000000", u32hex(prefix.0), u32hex(prefix.1)))
+        };
+        if self.o.dhcpv6_new_prefix {
+            ia_pd_data += &dhcpv6_option(26, &format!("{}{}3820010db8567800000000000000000000", u32hex(preferred), u32hex(valid)));
+        }
+        let ia_pd = format!("{}{}{}{ia_pd_data}", u32hex(1), u32hex(t1), u32hex(t2));
         let dns = "2001486048600000000000000000888824003200000000000000000000000001";
         let iana = if self.o.omit_iana { String::new() } else { dhcpv6_option(3, &ia_na) };
         let payload = format!(
@@ -530,7 +560,8 @@ impl World {
             } else if self.o.dhcpv6_no_address {
                 assert!(!has_option(&dhcp, 3), "failed IA_NA must be omitted after Solicit");
             }
-            assert!(has_option(&dhcp, 25), "DHCPv6 should request IA_PD");
+            let refused = dhcp.message_type == 3 && self.o.dhcpv6_no_prefix.contains(&2);
+            assert_eq!(has_option(&dhcp, 25), !refused, "DHCPv6 should request IA_PD, also again in a renewal without one");
             if self.o.dhcpv6_timeout_types.contains(&dhcp.message_type) {
                 return vec![];
             }
@@ -1503,6 +1534,289 @@ fn dhcpv6_partial_ia_na_status_keeps_the_pd_lease() {
     assert_eq!(session["dhcpv6_pd"]["phase"], "renew_reply");
     assert_eq!(session["dhcpv6_pd"]["prefix"], "2001:db8:1234::/56");
     assert!(t.has_timer("dhcpv6_lease"));
+}
+
+/// Fires the lease timer with the renewal `renew` ms, the rebind `rebind`
+/// ms and the end `expires` ms from now.
+fn lease_timer(t: &mut T, renew: f64, rebind: f64, expires: f64) -> Value {
+    let mut session = edit_lease(t, renew, rebind, expires);
+    session["dhcpv6_pd"]["next_retry_at_ms"] = json!(0);
+    t.set("sessions", "last", session);
+    t.refire("dhcpv6_lease");
+    assert!(t.has_timer("dhcpv6_lease"), "the lease is looked after further on");
+    t.data("sessions", "last")["dhcpv6_pd"].clone()
+}
+
+const RENEW: (f64, f64, f64) = (-1.0, 60000.0, 120000.0);
+const EXPIRED: (f64, f64, f64) = (-3000.0, -2000.0, -1.0);
+
+fn pd_prefix(t: &T) -> Value {
+    t.data("wan_links", "default")["pd_prefix"].clone()
+}
+
+/// A line that has only a prefix or only an address from the start is
+/// renewed like any other, for as long as the session lives.
+#[test]
+fn a_lease_without_a_kind_the_provider_never_gave_is_renewed() {
+    let kinds = [("an address without a word", Opts { omit_iana: true, ..auth("pap") }), ("no prefix", Opts { dhcpv6_no_prefix: vec![2, 7], ..auth("pap") })];
+    for (name, opts) in kinds {
+        let mut t = T::new(Opts { echo_replies: true, ..opts });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let first = t.data("sessions", "last")["dhcpv6_pd"].clone();
+        assert_eq!(first["partial_binding"], true, "{name}: {first}");
+        for (what, (renew, rebind, expires), phase) in [("renew", RENEW, "renew_reply"), ("rebind", (-2000.0, -1.0, 120000.0), "rebind_reply"), ("reacquire", EXPIRED, "reply")] {
+            let lease = lease_timer(&mut t, renew, rebind, expires);
+            assert_eq!(lease["phase"], phase, "{name}, {what}: {lease}");
+            assert_eq!((&lease["prefix"], &lease["address"], &lease["partial_ias"]), (&first["prefix"], &first["address"], &first["partial_ias"]), "{name}, {what}");
+            assert!(js::number(&lease["expires_at_ms"]) > now() + 7_000_000.0, "{name}, {what}");
+        }
+        assert_eq!(pd_prefix(&t), first["prefix"], "{name}");
+        // The provider has prefixes again.
+        if name == "no prefix" {
+            t.w().o.dhcpv6_no_prefix.clear();
+            let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            assert_eq!((&lease["prefix"], &lease["partial_ias"]), (&json!("2001:db8:1234::/56"), &json!([])));
+            assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+        }
+    }
+}
+
+/// An answer without the prefix the line had does not take its place: it
+/// would be renewed without one for the rest of the session.
+#[test]
+fn a_prefix_the_line_had_is_asked_for_until_it_is_back() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_no_prefix = vec![2, 7];
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"]), (&json!("renew_retry"), &json!("2001:db8:1234::/56")), "what is leased stays leased");
+    for _ in 0..2 {
+        let lease = lease_timer(&mut t, EXPIRED.0, EXPIRED.1, EXPIRED.2);
+        assert_eq!((&lease["phase"], &lease["prefix"]), (&json!("reacquire_retry"), &json!("")));
+    }
+    t.w().o.dhcpv6_no_prefix.clear();
+    assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["prefix"], "2001:db8:1234::/56");
+    // An address is not worth the prefix.
+    t.w().o.dhcpv6_no_address = true;
+    let lease = lease_timer(&mut t, EXPIRED.0, EXPIRED.1, EXPIRED.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("reply"), &json!("2001:db8:1234::/56"), &json!("")));
+}
+
+/// A provider renumbers a line: the old prefix comes with no lifetime left.
+#[test]
+fn a_withdrawn_prefix_is_given_up_at_once() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    t.w().o.dhcpv6_new_prefix = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], js::array(&lease["prefixes"]).len()), (&json!("renew_reply"), &json!("2001:db8:5678::/56"), 1));
+    assert_eq!(lease["valid_seconds"], 7200, "the old prefix does not count");
+    assert_eq!(pd_prefix(&t), "2001:db8:5678::/56");
+
+    // Or there is no other one yet: the address, renewed by the same answer,
+    // stays, and a prefix is asked for again soon.
+    let address = t.data("wan_links", "default")["ipv6"].clone();
+    assert_ne!(address, "");
+    t.w().o.dhcpv6_new_prefix = false;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("renew_reply"), &json!(""), &json!("2001:db8:abcd::10")), "{lease}");
+    assert_eq!((pd_prefix(&t), t.data("wan_links", "default")["ipv6"].clone()), (json!(""), address));
+    assert!(t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap() <= 10_000.0);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    assert_eq!(lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2)["phase"], "renew_reply");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+
+    // With nothing left of the lease a new one is asked for.
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    t.w().o.dhcpv6_address_withdrawn = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("reacquire_retry"), &json!(""), &json!("")), "{lease}");
+    assert_eq!(pd_prefix(&t), "");
+    assert!(t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap() <= 5000.0);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    t.w().o.dhcpv6_address_withdrawn = false;
+    assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["phase"], "reply");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+
+    // Without its address a line keeps the prefix.
+    t.w().o.dhcpv6_address_withdrawn = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("renew_reply"), &json!("2001:db8:1234::/56"), &json!("")));
+}
+
+/// However long it takes the provider to have another prefix, and whether it
+/// names the old one again, has none or says nothing of it in between.
+#[test]
+fn a_prefix_that_was_taken_back_is_asked_for_until_there_is_another() {
+    let answers: [(&str, fn(&mut Opts)); 2] = [
+        ("the old one, taken back", |_| {}),
+        ("none", |o| {
+            o.dhcpv6_prefix_withdrawn = false;
+            o.dhcpv6_no_prefix = vec![2, 7];
+        }),
+    ];
+    for (name, answer) in answers {
+        // The address by itself would be renewed much later, or never.
+        for lifetime in [7200, u32::MAX as u64] {
+            let what = format!("{name}, {lifetime}");
+            let mut t = T::new(Opts { echo_replies: true, dhcpv6_address_lifetime: Some(lifetime), ..auth("pap") });
+            t.run("traffic_probe", dhcpv6_payload(json!({})));
+            t.w().o.dhcpv6_prefix_withdrawn = true;
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            let delay = |t: &T| t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap();
+            let mut last = delay(&t);
+            assert!((1900.0..=2000.0).contains(&last), "{what}: {last}");
+            answer(&mut t.w().o);
+            for round in 0..9 {
+                let mut session = t.data("sessions", "last");
+                session["dhcpv6_pd"]["renew_at_ms"] = at(-1.0);
+                t.set("sessions", "last", session);
+                t.refire("dhcpv6_lease");
+                let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+                assert_eq!((&lease["phase"], &lease["address"], &lease["prefix"]), (&json!("renew_reply"), &json!("2001:db8:abcd::10"), &json!("")), "{what}, {round}");
+                let next = delay(&t);
+                assert!(next <= 300_000.0 && (next > last * 1.8 || next > 250_000.0), "{what}, {round}: {last} then {next}");
+                last = next;
+            }
+            // Nobody answers for a while; that changes nothing.
+            t.w().o.dhcpv6_timeout_types = vec![5];
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            t.w().o.dhcpv6_timeout_types.clear();
+            t.w().o.dhcpv6_prefix_withdrawn = false;
+            t.w().o.dhcpv6_no_prefix.clear();
+            let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{what}");
+            assert_eq!(lease["prefix_attempts"], Value::Null, "{what}");
+            assert!(delay(&t) > 1_700_000.0, "{what}: the usual renewal");
+        }
+    }
+}
+
+/// A server that makes no new binding in a renewal says so, and is asked for
+/// one with a Request: after it took the prefix back, and for a line that
+/// never had one.
+#[test]
+fn a_prefix_the_server_has_no_binding_for_is_requested() {
+    for never_had_one in [false, true] {
+        let mut o = Opts { echo_replies: true, dhcpv6_binds_on_request: true, ..auth("pap") };
+        if never_had_one {
+            o.dhcpv6_no_prefix = vec![2, 7];
+        }
+        let mut t = T::new(o);
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        if !never_had_one {
+            t.w().o.dhcpv6_prefix_withdrawn = true;
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            t.w().o.dhcpv6_prefix_withdrawn = false;
+        }
+        t.w().o.dhcpv6_no_prefix.clear();
+        let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!((&lease["address"], &lease["prefix"]), (&json!("2001:db8:abcd::10"), &json!("")), "{never_had_one}");
+        let delay = t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap();
+        assert!(delay <= 4000.0, "{never_had_one}: {delay}");
+        let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!((&lease["address"], pd_prefix(&t)), (&json!("2001:db8:abcd::10"), json!("2001:db8:1234::/56")), "{never_had_one}");
+        let sent: Vec<u64> = t.w().dhcpv6.iter().map(|dhcp| dhcp.message_type).collect();
+        assert_eq!(sent[sent.len() - 2..], [5, 3], "{never_had_one}");
+        // What is bound is renewed.
+        lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!(t.w().dhcpv6.last().unwrap().message_type, 5, "{never_had_one}");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{never_had_one}");
+    }
+}
+
+/// The time to ask for the prefix again may pass while nothing runs, and
+/// that is the only deadline of an address that never ends.
+#[test]
+fn a_renewal_that_was_due_during_a_restart_is_made_up_for() {
+    let mut t = T::new(Opts { echo_replies: true, dhcpv6_address_lifetime: Some(u32::MAX as u64), ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    let mut session = t.data("sessions", "last");
+    assert_eq!((&session["dhcpv6_pd"]["rebind_at_ms"], &session["dhcpv6_pd"]["expires_at_ms"]), (&json!(0), &json!(0)));
+    session["dhcpv6_pd"]["renew_at_ms"] = at(-5000.0);
+    t.set("sessions", "last", session);
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(t.has_timer("dhcpv6_lease"), "the renewal is due");
+    t.refire("dhcpv6_lease");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+}
+
+/// A lease without a deadline that is not for ever, as an older version
+/// stored one, is not kept for ever either.
+#[test]
+fn a_lease_without_a_deadline_is_renewed() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    let mut session = edit_lease(&t, 0.0, 0.0, 0.0);
+    for (key, value) in [("renew_at_ms", json!(0)), ("rebind_at_ms", json!(0)), ("expires_at_ms", json!(0)), ("ia_states", json!([{"type": "ia_pd", "valid_lifetime": 0}]))] {
+        session["dhcpv6_pd"][key] = value;
+    }
+    t.set("sessions", "last", session.clone());
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(t.has_timer("dhcpv6_lease"));
+    t.refire("dhcpv6_lease");
+    assert_eq!(t.data("sessions", "last")["dhcpv6_pd"]["phase"], "renew_reply");
+    session["dhcpv6_pd"]["ia_states"][0]["valid_lifetime"] = json!(4294967295u32);
+    t.set("sessions", "last", session);
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(!t.has_timer("dhcpv6_lease"), "one that never ends needs no renewal");
+
+    // Nobody knows of it: it is not used any longer, and one is asked for.
+    for (name, refuse) in [("no answer", Opts { dhcpv6_timeout_types: vec![5], dhcpv6_no_address: true, ..auth("pap") }), ("no such binding", Opts { dhcpv6_no_prefix: vec![7], dhcpv6_no_address: true, ..auth("pap") })] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let mut session = edit_lease(&t, 0.0, 0.0, 0.0);
+        // Only the prefix was asked for in the end.
+        let prefix_only = [("address", json!("")), ("addresses", json!([])), ("ia_na_hex", json!(""))];
+        let no_deadline = [("renew_at_ms", json!(0)), ("rebind_at_ms", json!(0)), ("expires_at_ms", json!(0)), ("ia_states", json!([{"type": "ia_pd", "valid_lifetime": 0}]))];
+        for (key, value) in prefix_only.into_iter().chain(no_deadline) {
+            session["dhcpv6_pd"][key] = value;
+        }
+        t.set("sessions", "last", session);
+        t.h.fake.clear_timers();
+        t.reconcile();
+        let before = t.w().o.clone();
+        t.w().o = Opts { echo_replies: true, ..refuse };
+        t.refire("dhcpv6_lease");
+        assert_eq!((t.data("sessions", "last")["dhcpv6_pd"]["phase"].clone(), pd_prefix(&t)), (json!("reacquire_retry"), json!("")), "{name}");
+        t.w().o = before;
+        assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["phase"], "reply", "{name}");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{name}");
+    }
+}
+
+/// Only a Reply makes an offered prefix ours.
+#[test]
+fn a_prefix_that_was_only_offered_is_not_used() {
+    for (name, opts) in [
+        ("the Reply is lost", Opts { dhcpv6_timeout_types: vec![3], ..auth("pap") }),
+        ("the Reply refuses the prefix", Opts { dhcpv6_no_prefix: vec![7], dhcpv6_no_address: true, ..auth("pap") }),
+    ] {
+        let mut t = T::new(Opts { echo_replies: true, ..opts });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+        assert_eq!((&lease["prefix"], &lease["address"]), (&json!(""), &json!("")), "{name}: {lease}");
+        assert_eq!(lease["advertise_prefixes"][0]["prefix"], "2001:db8:1234::/56", "{name}");
+        assert_eq!(pd_prefix(&t), "", "{name}");
+        // It is asked for again, also when the same happens again.
+        t.refire("dhcpv6_lease");
+        assert_eq!(pd_prefix(&t), "", "{name}");
+        assert!(t.has_timer("dhcpv6_lease"), "{name}");
+        t.w().o.dhcpv6_timeout_types.clear();
+        t.w().o.dhcpv6_no_prefix.clear();
+        let mut session = t.data("sessions", "last");
+        session["dhcpv6_pd"]["next_retry_at_ms"] = json!(0);
+        t.set("sessions", "last", session);
+        t.refire("dhcpv6_lease");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{name}");
+    }
 }
 
 #[test]
@@ -3564,6 +3878,53 @@ fn the_worker_keepalive_sends_with_the_session_identity() {
     assert_eq!(t.local_tick(), 1);
     assert_eq!(t.w().link("eth0")["promiscuous"], true);
     assert_eq!(t.local_tick(), 0, "back in the worker");
+}
+
+/// Two ticks can come before the host takes the first one's result, as when
+/// another handler runs: they miss the same echo, and count once.
+#[test]
+fn a_keepalive_tick_that_ran_twice_counts_once() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3, "auto_redial": true}));
+    t.w().o.echo_replies = false;
+    let twice = |t: &mut T| {
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        t.h.fire_local_timer("lcp_echo").unwrap();
+    };
+    for failures in [1, 2] {
+        twice(&mut t);
+        assert_eq!(t.h.deliver_posts().unwrap(), 2);
+        assert_eq!(t.local_payload()["keepalive_failures"], failures);
+        assert_eq!(t.data("sessions", "keepalive")["keepalive_failures"], failures);
+    }
+    // The third is confirmed with an echo the server answers. The tick
+    // behind it is no reason to ask again, and none to redial.
+    twice(&mut t);
+    t.w().o.echo_replies = true;
+    let before = t.w().l2_exchanges.len();
+    assert_eq!(t.h.deliver_posts().unwrap(), 2);
+    assert_eq!(t.w().l2_exchanges.len(), before + 1, "one confirmation");
+    assert_eq!(t.local_payload()["keepalive_failures"], 0);
+    assert_eq!(t.data("sessions", "keepalive")["keepalive_confirmation"], "recovered");
+}
+
+/// The answer of the second of two such ticks is no repeat of the miss
+/// before it: misses that are not in a row do not add up to a redial.
+#[test]
+fn an_answer_behind_a_miss_with_the_same_count_ends_the_count() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3, "auto_redial": true, "keepalive_adaptive": false}));
+    for _ in 0..3 {
+        t.w().o.echo_replies = false;
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        assert_eq!(t.h.deliver_posts().unwrap(), 1);
+        assert_eq!(t.local_payload()["keepalive_failures"], 1);
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        t.w().o.echo_replies = true;
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        assert_eq!(t.h.deliver_posts().unwrap(), 2);
+        assert_eq!(t.local_payload()["keepalive_failures"], 0);
+        let kept = t.data("sessions", "keepalive");
+        assert_eq!((&kept["phase"], &kept["keepalive_failures"]), (&json!("keepalive_ok"), &json!(0)));
+    }
 }
 
 #[test]

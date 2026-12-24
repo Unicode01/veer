@@ -87,34 +87,38 @@ fn dhcpv6_next_timer_deadline(lease: &Value, now_ms: f64) -> f64 {
     if renew > now_ms {
         return renew;
     }
-    if rebind > now_ms && dhcpv6_lease_has_binding(lease) {
-        return now_ms + 10.0;
-    }
-    if expires > now_ms && dhcpv6_lease_has_binding(lease) {
-        return now_ms + 10.0;
-    }
-    if expires > 0.0 && expires <= now_ms {
+    // Overdue, as after a restart: also one that has no other deadline.
+    if (dhcpv6_lease_has_binding(lease) && renew.max(rebind).max(expires) > 0.0) || (expires > 0.0 && expires <= now_ms) {
         return now_ms + 10.0;
     }
     0.0
 }
 
-fn dhcpv6_lease_satisfies_profile(profile: &Value, lease: &Value) -> bool {
-    if !truthy(lease) || truthy(g(lease, "lease_timer_error")) {
+/// Whether the outcome of an exchange takes the place of the `current`
+/// lease. An address or a prefix may be missing if it was before, as in a
+/// dial. One the line had is asked for again until it is back: stored without
+/// it, the lease would be renewed without it. Only an address does not hold
+/// up the prefix, once the server refuses it or the lease is over anyway.
+fn dhcpv6_result_replaces(current: &Value, result: &Value, renewing: bool) -> bool {
+    if truthy(g(result, "lease_timer_error")) || !dhcpv6_lease_has_binding(result) {
         return false;
     }
-    let addresses = js::array(g(lease, "addresses"));
-    let prefixes = js::array(g(lease, "prefixes"));
-    if flag(profile, "request_pd") && prefixes.is_empty() {
-        return false;
-    }
-    if flag(profile, "request_ipv6_address")
-        && addresses.is_empty()
-        && !(flag(profile, "request_pd") && !prefixes.is_empty() && dhcpv6_ia_status_error(lease, "ia_na").is_some())
-    {
-        return false;
-    }
-    dhcpv6_lease_has_binding(lease)
+    js::array(g(result, "partial_ias")).iter().map(js::string).all(|ia| {
+        let refused = dhcpv6_ia_status_error(result, &ia).is_some() || dhcpv6_ia_withdrawn(result, &ia);
+        !dhcpv6_lease_had(current, &ia) || (ia == "ia_na" && (!renewing || refused))
+    })
+}
+
+/// Whether the server knows of no binding for that type of IA.
+fn dhcpv6_no_binding(lease: &Value, ia: &str) -> bool {
+    dhcpv6_ia_status_error(lease, ia).is_some_and(|status| js::number(g(&status, "code")) == 3.0)
+}
+
+/// Whether the lease holds an IA of that type, or did before it expired.
+fn dhcpv6_lease_had(lease: &Value, ia: &str) -> bool {
+    let missing = g(lease, "partial_ias");
+    let bound = js::array(g(lease, if ia == "ia_na" { "addresses" } else { "prefixes" }));
+    !bound.is_empty() || (missing.is_array() && !js::array(missing).iter().any(|missing| js::string(missing) == ia))
 }
 
 fn expired_dhcpv6_lease(lease: &Value, message: &str) -> Value {
@@ -622,6 +626,9 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         let payload = js::or(g(post, "payload"), &json!({})).clone();
+        if s(g(post, "result"), "phase") != "keepalive_ok" && self.keepalive_tick_is_counted(&payload)? {
+            return Ok(());
+        }
         let posted = num(post, "posted_ms");
         let lag = if posted > 0.0 { crate::now() - posted } else { 0.0 };
         self.worker.wake_lag_ms.set(if lag >= WAKE_LAG_FLOOR_MS { lag } else { 0.0 });
@@ -634,16 +641,29 @@ impl<'a> Ctx<'a> {
         outcome
     }
 
+    /// The payload of the worker's keepalive timer, when that is one of the
+    /// session `payload` names.
+    fn worker_keepalive_of(&self, payload: &Value) -> Result<Option<Value>> {
+        let armed = self.host.timer_local_list()?.into_iter().find(|timer| s(timer, "name") == "lcp_echo");
+        Ok(armed.map(|timer| g(&timer, "payload").clone()).filter(|current| {
+            let same = |key: &str| js::string(g(current, key)) == js::string(g(payload, key));
+            same("session_id") && same("ac_mac") && timer_generation(g(current, "session_generation")) == timer_generation(g(payload, "session_generation"))
+        }))
+    }
+
+    /// Whether the host has taken the count further than the worker tick
+    /// with `payload` knew. A tick can run again before the host took the
+    /// result of the one before, with the same count: a second miss is the
+    /// same one. An answer always counts, it is the newer of the two.
+    fn keepalive_tick_is_counted(&self, payload: &Value) -> Result<bool> {
+        let failures = |payload: &Value| clamp_int(g(payload, "keepalive_failures"), 0.0, 1000000.0, 0.0);
+        Ok(self.worker_keepalive_of(payload)?.is_some_and(|current| failures(&current) != failures(payload)))
+    }
+
     /// A worker tick of a session that is no longer current: stop its
     /// timer, unless a newer session already set its own.
     fn drop_stale_worker_keepalive(&self, payload: &Value) -> Result<()> {
-        let armed = self.host.timer_local_list()?.into_iter().find(|timer| s(timer, "name") == "lcp_echo");
-        let Some(armed) = armed else {
-            return Ok(());
-        };
-        let current = g(&armed, "payload");
-        let same = |key: &str| js::string(g(current, key)) == js::string(g(payload, key));
-        if same("session_id") && same("ac_mac") && timer_generation(g(current, "session_generation")) == timer_generation(g(payload, "session_generation")) {
+        if self.worker_keepalive_of(payload)?.is_some() {
             self.host.timer_local_clear("lcp_echo")?;
         }
         Ok(())
@@ -767,7 +787,9 @@ impl<'a> Ctx<'a> {
         let now_ms = now();
         let mut deadline = dhcpv6_next_timer_deadline(&lease, now_ms);
         if deadline == 0.0 {
-            if dhcpv6_lease_has_binding(&lease) {
+            // One that has no end needs no timer. Any other without a deadline
+            // is a lease that nothing would ever renew.
+            if dhcpv6_lease_has_binding(&lease) && dhcpv6_lease_never_ends(&lease) {
                 return Ok(());
             }
             deadline = now_ms + dhcpv6_retry_delay_ms(js::or(g(&lease, "reacquire_attempts"), &json!(0)));
@@ -782,7 +804,7 @@ impl<'a> Ctx<'a> {
         if !self.session_timer_is_current(payload)? {
             return Ok(());
         }
-        let Some(session) = self.stored_last_session()? else {
+        let Some(mut session) = self.stored_last_session()? else {
             return Ok(());
         };
         let prepared = (|| -> Result<Value> {
@@ -827,10 +849,31 @@ impl<'a> Ctx<'a> {
         if !self.session_timer_is_current(payload)? {
             return Ok(());
         }
-        if !dhcpv6_lease_satisfies_profile(&profile, &result) {
+        // With the prefix taken back and the address kept, the line goes on
+        // with that and asks for another prefix until it has one. So it does
+        // when the server knows of no binding for one, see the renewal.
+        let only_address = dhcpv6_ia_withdrawn(&result, "ia_pd") && dhcpv6_lease_has_binding(&result) && !truthy(g(&result, "lease_timer_error"));
+        if !only_address && !dhcpv6_result_replaces(&lease, &result, mode != "reacquire") {
+            if ["ia_na", "ia_pd"].iter().any(|ia| dhcpv6_ia_withdrawn(&result, ia)) {
+                // The provider takes back what the line has. Nothing may use
+                // it any longer, and a new lease is asked for at once.
+                session["dhcpv6_pd"]["expires_at_ms"] = js::num(now());
+                return self.record_dhcpv6_lease_failure(Some(&profile), &session, "reacquire", "the provider withdrew the lease");
+            }
             let message = js::string(js::first(&[g(&result, "status_message"), g(&result, "message"), g(&result, "phase"),
                 &json!("DHCPv6 exchange returned no usable binding")]));
             return self.record_dhcpv6_lease_failure(Some(&profile), &session, mode, &message);
+        }
+        let asked = clamp_int(g(&lease, "prefix_attempts"), 0.0, 1000000.0, 0.0);
+        let unbound = only_address || dhcpv6_no_binding(&result, "ia_pd");
+        if flag(&profile, "request_pd") && js::array(g(&result, "prefixes")).is_empty() && (unbound || asked > 0.0) {
+            let soon = now() + dhcpv6_retry_delay_ms(&js::num(asked + 1.0));
+            let renew = normalize_timestamp_ms(g(&result, "renew_at_ms"), 0.0);
+            if renew == 0.0 || renew > soon {
+                result["renew_at_ms"] = js::num(soon);
+                result["renew_at"] = json!(iso_at(soon));
+            }
+            result["prefix_attempts"] = js::num(asked + 1.0);
         }
         result["phase"] = json!(match mode {
             "renew" => "renew_reply",
@@ -875,9 +918,18 @@ impl<'a> Ctx<'a> {
         }
         let xid = self.random_hex(3)?;
         let ia_na = js::string(js::or(g(&previous, "ia_na_hex"), &json!("")));
-        let ia_pd = js::string(js::or(g(&previous, "ia_pd_hex"), &json!("")));
+        let mut ia_pd = js::string(js::or(g(&previous, "ia_pd_hex"), &json!("")));
+        if ia_pd.is_empty() && flag(profile, "request_pd") {
+            // The provider had no prefix so far. One that has some again says
+            // so only when asked (RFC 8415, 18.2.4).
+            ia_pd = format!("{}{}{}", u32hex(num(profile, "dhcpv6_iaid") as u64), u32hex(0), u32hex(0));
+        }
         let request = if mode == "renew" {
-            dhcpv6_stateful_request(DHCPV6_RENEW, &xid, &client_id, &server_id, &ia_na, &ia_pd)
+            // A server that makes no new binding in a renewal has said so the
+            // last time, and makes one when requested (RFC 8415, 18.2.10.1).
+            let unbound = !ia_pd.is_empty() && !truthy(g(&previous, "ia_pd_hex")) && dhcpv6_no_binding(&previous, "ia_pd");
+            let message = if unbound { DHCPV6_REQUEST } else { DHCPV6_RENEW };
+            dhcpv6_stateful_request(message, &xid, &client_id, &server_id, &ia_na, &ia_pd)
         } else {
             dhcpv6_stateful_request(DHCPV6_REBIND, &xid, &client_id, "", &ia_na, &ia_pd)
         };
@@ -947,7 +999,10 @@ impl<'a> Ctx<'a> {
         };
         lease[counter] = js::num(clamp_int(g(&lease, counter), 0.0, 1000000.0, 0.0) + 1.0);
         let expires = normalize_timestamp_ms(g(&lease, "expires_at_ms"), 0.0);
-        if expires > 0.0 && now_ms >= expires {
+        // One without a deadline was never confirmed: versions before 1.13.12
+        // stored what was only offered. Refused now, it is no lease.
+        let unconfirmed = expires == 0.0 && matches!(mode, "renew" | "rebind") && dhcpv6_lease_has_binding(&lease) && !dhcpv6_lease_never_ends(&lease);
+        if unconfirmed || (expires > 0.0 && now_ms >= expires) {
             lease = expired_dhcpv6_lease(&lease, message);
         }
         let mut retry_at = now_ms + dhcpv6_retry_delay_ms(g(&lease, counter));

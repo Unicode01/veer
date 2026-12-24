@@ -820,24 +820,27 @@ pub fn dhcpv6_ia_states(options: &[Dhcp6Option]) -> Vec<Value> {
         if bytes.len() < 12 {
             continue;
         }
-        let mut valid = Vec::new();
-        let mut preferred = Vec::new();
+        let mut lifetimes = Vec::new();
         for nested in &option.options {
             let nb = hex_to_bytes(&nested.value_hex);
             if option.code == DHCPV6_OPT_IA_NA && nested.code == DHCPV6_OPT_IAADDR && nb.len() >= 24 {
-                preferred.push(u32_at(&nb, 16));
-                valid.push(u32_at(&nb, 20));
+                lifetimes.push((u32_at(&nb, 16), u32_at(&nb, 20)));
             }
             if option.code == DHCPV6_OPT_IA_PD && nested.code == DHCPV6_OPT_IAPREFIX && nb.len() >= 25 {
-                preferred.push(u32_at(&nb, 0));
-                valid.push(u32_at(&nb, 4));
+                lifetimes.push((u32_at(&nb, 0), u32_at(&nb, 4)));
             }
         }
+        // One without a valid lifetime is taken back, and says nothing about
+        // how long the others last.
+        let named = !lifetimes.is_empty();
+        lifetimes.retain(|(_, valid)| *valid > 0);
+        let (preferred, valid): (Vec<u64>, Vec<u64>) = lifetimes.into_iter().unzip();
         out.push(json!({
             "type": if option.code == DHCPV6_OPT_IA_NA { "ia_na" } else { "ia_pd" },
             "code": option.code,
             "iaid": u32_at(&bytes, 0), "t1": u32_at(&bytes, 4), "t2": u32_at(&bytes, 8),
             "preferred_lifetime": minimum_lifetime(&preferred), "valid_lifetime": minimum_lifetime(&valid),
+            "withdrawn": named && valid.is_empty(),
             "value_hex": option.value_hex,
         }));
     }
@@ -857,12 +860,14 @@ pub fn dhcpv6_ia_statuses(options: &[Dhcp6Option]) -> Vec<Value> {
     out
 }
 
+/// The addresses the server leases, without those it takes back (a valid
+/// lifetime of zero).
 pub fn dhcpv6_addresses(options: &[Dhcp6Option]) -> Vec<Value> {
     let mut out = Vec::new();
     for option in options.iter().filter(|o| o.code == DHCPV6_OPT_IA_NA) {
         for nested in option.options.iter().filter(|n| n.code == DHCPV6_OPT_IAADDR) {
             let bytes = hex_to_bytes(&nested.value_hex);
-            if bytes.len() < 24 {
+            if bytes.len() < 24 || u32_at(&bytes, 20) == 0 {
                 continue;
             }
             out.push(json!({"address": ipv6_bytes_to_text(&bytes[0..16]), "preferred_lifetime": u32_at(&bytes, 16), "valid_lifetime": u32_at(&bytes, 20)}));
@@ -884,12 +889,13 @@ pub fn dhcpv6_dns_servers(options: &[Dhcp6Option]) -> Vec<Value> {
     out
 }
 
+/// The prefixes the server delegates, without those it takes back.
 pub fn dhcpv6_prefixes(options: &[Dhcp6Option]) -> Vec<Value> {
     let mut out = Vec::new();
     for option in options.iter().filter(|o| o.code == DHCPV6_OPT_IA_PD) {
         for nested in option.options.iter().filter(|n| n.code == DHCPV6_OPT_IAPREFIX) {
             let bytes = hex_to_bytes(&nested.value_hex);
-            if bytes.len() < 25 {
+            if bytes.len() < 25 || u32_at(&bytes, 4) == 0 {
                 continue;
             }
             let prefix = ipv6_bytes_to_text(&bytes[9..25]);
@@ -920,15 +926,27 @@ pub fn dhcpv6_ia_status_error(lease: &Value, ty: &str) -> Option<Value> {
     js::array(g(lease, "ia_statuses")).into_iter().find(|s| js::string(g(s, "type")) == ty && js::number(g(s, "code")) != 0.0)
 }
 
+/// Whether the server took back all it had leased of that IA type.
+pub fn dhcpv6_ia_withdrawn(lease: &Value, ty: &str) -> bool {
+    js::array(g(lease, "ia_states")).iter().any(|state| js::string(g(state, "type")) == ty && js::is_true(g(state, "withdrawn")))
+}
+
 pub fn dhcpv6_lease_has_binding(lease: &Value) -> bool {
     !js::array(g(lease, "addresses")).is_empty() || !js::array(g(lease, "prefixes")).is_empty()
+}
+
+const INFINITE_LIFETIME: f64 = 4294967295.0;
+
+/// Whether the lease holds something that never has to be renewed.
+pub fn dhcpv6_lease_never_ends(lease: &Value) -> bool {
+    js::array(g(lease, "ia_states")).iter().any(|state| js::number(g(state, "valid_lifetime")) == INFINITE_LIFETIME)
 }
 
 /// Seconds until renew, rebind and expiry from the IA timers, or an error.
 pub fn dhcpv6_lease_timing(lease: &Value) -> std::result::Result<(f64, f64, f64), String> {
     let states = js::array(g(lease, "ia_states"));
     let (mut renew, mut rebind, mut expires) = (Vec::new(), Vec::new(), Vec::new());
-    const INFINITE: f64 = 4294967295.0;
+    const INFINITE: f64 = INFINITE_LIFETIME;
     for state in &states {
         let valid = js::number(js::or(g(state, "valid_lifetime"), &json!(0)));
         if !valid.is_finite() || valid <= 0.0 {
