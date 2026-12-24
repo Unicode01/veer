@@ -194,6 +194,164 @@ fn an_update_restores_exits_whose_core_is_stopping_or_has_ended() {
     assert_eq!(h.status("default")["phase"], "failed");
 }
 
+/// What the host commits to its disk, or starts.
+fn changes(h: &Env) -> Vec<String> {
+    const READS: [&str; 5] = ["kv.get", "kv.list", "secret.get", "resources.get", "resources.list"];
+    let changing = |name: &String| ["kv.", "secret.", "resources.", "plugins.resources.set", "process.start", "process.stop"].iter().any(|kind| name.starts_with(kind));
+    h.fake().call_names().into_iter().filter(|name| changing(name) && !READS.contains(&name.as_str())).collect()
+}
+
+/// The host gives an ended core back as it is, whatever is asked: checking
+/// it once a second changed nothing and never ended.
+#[test]
+fn a_core_that_ended_for_good_is_left_alone_until_an_apply() {
+    for service in [false, true] {
+        let mut h = if service {
+            vpn_with("mihomo", json!({"role": "service", "slot": null, "addresses": null, "upstream_interface": null}), Opts::default())
+        } else {
+            vpn("mihomo")
+        };
+        h.apply();
+        h.proc_mut("default", |p| *p = merge(p.clone(), json!({"state": "exited", "exit_code": 2, "starts": 4})));
+        fire_event(&mut h);
+        assert_eq!((h.status("default")["phase"].clone(), h.status("default")["error_code"].clone()), (json!("failed"), json!("core_exited")));
+        assert!(!h.timers().contains_key("tunnel_retry"), "service {service}: {:?}", h.timers());
+        let told = h.status("default");
+        for check in ["tunnel_event", "tunnel_repair"] {
+            h.fake().clear_calls();
+            h.timer(check);
+            assert_eq!(changes(&h), [""; 0], "service {service}, {check}");
+            assert!(!h.timers().contains_key("tunnel_retry"), "service {service}, {check}");
+        }
+        assert_eq!(h.status("default"), told);
+        h.apply();
+        assert_eq!((h.status("default")["phase"].clone(), h.proc("default")["state"].clone()), (json!("applied"), json!("running")), "service {service}");
+        // The next one that ends is told as well.
+        h.proc_mut("default", |p| p["state"] = json!("failed"));
+        fire_event(&mut h);
+        assert_eq!(h.status("default")["phase"], "failed", "service {service}");
+    }
+}
+
+/// The host tells that a core changed its state.
+fn fire_event(h: &mut Env) {
+    h.h.emit("process.state", json!({"id": "vpn_default", "state": "exited"})).unwrap();
+    fire(h, "tunnel_event");
+}
+
+/// An apply starts from the beginning: the new core gets its time to make a
+/// TUN, and is checked while it does.
+#[test]
+fn an_exit_applied_again_after_its_core_ended_is_watched_as_a_new_one() {
+    let mut h = vpn("mihomo");
+    h.apply();
+    h.proc_mut("default", |p| p["state"] = json!("exited"));
+    fire_event(&mut h);
+    assert!(!h.timers().contains_key("tunnel_retry"));
+    h.st().delayed = true;
+    h.drop_link("vtundefault");
+    assert_eq!(h.apply()["phase"], "starting");
+    let started = crate::now() - 31_000.0;
+    h.proc_mut("default", |p| p["started_at"] = js::num(started));
+    fire(&mut h, "tunnel_retry");
+    assert_eq!(h.proc("default")["starts"], 2, "the start took too long");
+}
+
+/// The host takes back what a failed pass over all plugins wrote, and a
+/// pass at a bad moment writes another error over the reason.
+#[test]
+fn an_ended_core_is_told_again_when_the_records_say_something_else() {
+    let mut h = vpn("mihomo");
+    h.apply();
+    let applied = (h.status_record("default"), h.session("vpn_default"));
+    h.proc_mut("default", |p| p["state"] = json!("exited"));
+    fire_event(&mut h);
+    let told = h.status("default");
+    assert_eq!(told["error_code"], "core_exited");
+    for status in [applied.0["data"].clone(), json!({"phase": "error", "error_code": "upstream_exit_down", "error": "VPN exit A is not ready"})] {
+        h.fake().put_record("status", "default", status, true);
+        h.st().sessions.insert("vpn_default".to_string(), applied.1.clone());
+        h.repair();
+        assert_eq!((h.status("default")["phase"].clone(), h.status("default")["error_code"].clone()), (json!("failed"), json!("core_exited")));
+        assert_eq!(h.session("vpn_default")["enabled"], false);
+        assert_eq!(h.proc("default")["starts"], 1);
+    }
+}
+
+/// A front made anew is a new network: a core that gave up behind the old
+/// one is started again.
+#[test]
+fn a_core_that_ended_behind_a_front_starts_again_when_the_front_is_made_anew() {
+    let mut h = chain_fixture();
+    h.act("set_key", json!({"value": private()}));
+    for key in ["default", "bmid", "aback"] {
+        h.act("apply", json!({"key": key}));
+    }
+    h.proc_mut("aback", |p| p["state"] = json!("exited"));
+    fire_event(&mut h);
+    h.repair();
+    assert_eq!((h.status("aback")["error_code"].clone(), h.proc("aback")["state"].clone()), (json!("core_exited"), json!("exited")));
+    let old = h.st().links.iter().find(|l| l["ifname"] == "veervpn2").unwrap().clone();
+    h.st().links.retain(|l| l["ifname"] != "veervpn2" && l["ifindex"] != old["link_index"]);
+    h.repair();
+    assert_eq!((h.status("aback")["phase"].clone(), h.proc("aback")["state"].clone()), (json!("applied"), json!("running")));
+}
+
+/// While the host holds the records back nothing is wrong with an exit: it
+/// is tried every second, and comes up right after.
+#[test]
+fn an_exit_the_host_holds_back_is_not_backed_off() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { delayed: true, ..Opts::default() });
+    h.apply();
+    let held = Arc::new(AtomicBool::new(true));
+    hold_records(&h, held.clone());
+    add_tun(&h, "default");
+    for _ in 0..4 {
+        assert_eq!(h.timers()["tunnel_retry"]["delay_ms"], 1_000);
+        fire(&mut h, "tunnel_retry");
+    }
+    held.store(false, Ordering::SeqCst);
+    fire(&mut h, "tunnel_retry");
+    assert_published(&h, "after the pass");
+}
+
+/// The host still holds the records back when the new instance comes to a
+/// core that ended before: that one has yet to be started.
+#[test]
+fn an_update_starts_an_ended_core_also_when_it_has_to_wait_for_the_records() {
+    let mut h = vpn("mihomo");
+    h.apply();
+    h.proc_mut("default", |p| p["state"] = json!("exited"));
+    fire_event(&mut h);
+    assert_eq!(h.status("default")["error_code"], "core_exited");
+    let held = Arc::new(AtomicBool::new(true));
+    hold_records(&h, held.clone());
+    h.st().instance += 1;
+    let _ = h.h.restart();
+    held.store(false, Ordering::SeqCst);
+    fire(&mut h, "tunnel_retry");
+    assert_eq!(h.proc("default")["state"], "running");
+    assert_published(&h, "after the pass");
+}
+
+/// A core that runs without its TUN and may not be restarted any more: each
+/// try waits longer, up to a minute.
+#[test]
+fn an_exit_that_cannot_come_back_is_tried_less_and_less() {
+    let mut h = vpn("mihomo");
+    h.apply();
+    h.proc_mut("default", |p| p["starts"] = json!(4));
+    h.drop_link("vtundefault");
+    h.repair();
+    assert!(js::string(&h.status("default")["error"]).contains("budget exhausted"));
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        waits.push(h.timers()["tunnel_retry"]["delay_ms"].as_u64().unwrap());
+        fire(&mut h, "tunnel_retry");
+    }
+    assert_eq!(waits, [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+}
+
 #[test]
 fn a_core_still_running_for_another_configuration_is_not_stopped() {
     let mut h = vpn("mihomo");

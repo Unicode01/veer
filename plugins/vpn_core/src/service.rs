@@ -351,6 +351,9 @@ impl Ctx<'_> {
                     status["error"] = json!(format!("Core exited with code {} after {} start(s)", js::string(g(&proc, "exit_code")), js::string(g(&proc, "starts"))));
                 }
                 self.set_status(key, &status, true)?;
+                if stopped {
+                    self.st.ended.insert(key.to_string(), g(&proc, "started_at").clone());
+                }
                 return Ok(status);
             }
             let status = json!({"phase": "applied", "role": "service", "driver": p["driver"], "process": process_summary(&proc),
@@ -377,6 +380,9 @@ impl Ctx<'_> {
 
     /// Returns false when the service could not be repaired.
     pub(crate) fn repair_service(&mut self, key: &str, lease: &Value) -> Result<bool> {
+        if self.core_ended(key, lease)? {
+            return Ok(true);
+        }
         let proc = self.proc_status(key)?;
         if !flag(lease, "pending") && text(&proc, "state") == "running" && crate::eq(g(&proc, "started_at"), g(lease, "process_started_at")) && self.applied(key)? {
             return Ok(true);

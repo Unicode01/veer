@@ -662,7 +662,7 @@ impl Upnp {
                 earliest_expiry = Some(earliest_expiry.map_or(exp, |cur| cur.min(exp)));
             }
             // Persist mapping metadata for UI & restart recovery.
-            set_record_if_changed(host, "mappings", &key, &m.to_json(now), true)?;
+            set_record_if_changed(host, "mappings", &key, &m.to_record(), true)?;
 
             // Publish Veer core forward_rule_plan when WAN IPv4 is ready.
             if let Some(wan_ip) = self.active_wan_ip {

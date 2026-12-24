@@ -73,7 +73,8 @@ IPv4 包和 IPv6 全球单播包（`2000::/3`）进入被绑定的 LAN 接口后
 
 ### 3.2 健康探测（`net.icmp.ping`、`tcp`、`http`、`link`）
 
-- **worker 模型**：`"worker": "shared"`（没有自己的套接字和后台线程）。探测经 `worker.dispatch("probe_<wan>", "onProbeRun", ...)` 派发，由一个挂在最早到期时刻上的一次性定时器（`mwan_probe_tick`）安排。间隔和期限不依赖系统时间准确：把时间往回调不会让探测停下。一次探测的所有目标合计最多 15 秒，始终没有回报的按失败计。
+- **worker 模型**：`"worker": "shared"`（没有自己的套接字和后台线程）。探测经 `worker.dispatch("probe_<slot>", "onProbeRun", ...)` 派发，由一个挂在最早到期时刻上的一次性定时器（`mwan_probe_tick`）安排。间隔和期限不依赖系统时间准确：把时间往回调不会让探测停下。一次探测的所有目标合计最多 15 秒，始终没有回报的按失败计。
+- **存什么**：探测结果放在一次性定时器的载荷里交回，计数和往返延迟只留在插件内存里（升级插件时会传给新实例）。只有线路上线或下线、手动覆盖和重置才写库，所以线路正常时探测不写盘。`status` 记录因此只有每条线路的状态，当前的探测数值由 `status` 动作给出。
 - **`ping`**：调用宿主的 `net.icmp.ping`（`control.net_icmp.v1`，`net.icmp` 权限，`net_access` 里单独一条 `operations: ["icmp"]`，不带 `remote_ports`）。在 Linux worker 本地执行（`crates/veer-icmp`），只有地址族与目标一致时才传 `local_ip`。
 - **`tcp`**：用 `net.dns.lookup` 解析主机名，再用 `net.socket.open` / `net.socket.close` 建立连接后立即关闭。
 - **`http`**：调用 `net.http.request`（`response_body: "hex"`、`max_response_bytes: 65536`），绑定到该 WAN 的接口和可选的 `source_ip`/`resolver_ip`。

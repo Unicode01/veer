@@ -9,7 +9,8 @@
 //! checks the core, the tunnel, the boundary and the TC map entries of every
 //! exit and repairs what differs. An exit that is still negotiating its TUN
 //! offloads is checked again every PENDING_RETRY_MS, a failed repair with
-//! backoff from RETRY_MIN_MS to RETRY_MAX_MS, and REPAIR_TIMER checks
+//! backoff from RETRY_MIN_MS to RETRY_MAX_MS, a core that ended for good not
+//! before the next explicit apply, and REPAIR_TIMER checks
 //! everything every SAFETY_REPAIR_MS in case an event was lost. The TC map
 //! entries have no event: MAP_TIMER reads them every MAP_CHECK_MS and puts
 //! back what the last check or install wrote (two map reads per exit, no
@@ -129,6 +130,14 @@ pub struct VpnCore {
     expected_maps: BTreeMap<String, Expected>,
     /// Retry delay per exit key whose last repair failed.
     retry_delays: BTreeMap<String, u64>,
+    /// When the core of an exit or service started that ended for good: it
+    /// stays so until an explicit apply, and checking it again changes
+    /// nothing. Not taken from the status record, which an instance before
+    /// this one may have written about a core this one has yet to start.
+    ended: BTreeMap<String, Value>,
+    /// Exits whose check the host refused only because it holds the records
+    /// back: that says nothing about them, and they are not backed off.
+    held: BTreeSet<String>,
     /// The vpn_steer entries last written or found, or None when unknown.
     steer_written: Option<BTreeMap<(String, String), String>>,
     /// The generation written to steer_config with them.
@@ -197,6 +206,8 @@ impl Plugin for VpnCore {
             changing: false,
             expected_maps: BTreeMap::new(),
             retry_delays: BTreeMap::new(),
+            ended: BTreeMap::new(),
+            held: BTreeSet::new(),
             steer_written: None,
             steer_generation: 0,
             steer_active: false,
@@ -713,14 +724,15 @@ impl<'a> Ctx<'a> {
 
     /// The error of a repair on the exit's status. A refused write must not
     /// end the check: the other exits and the retry come after it.
-    fn note_failure(&self, key: &str, p: &Value, err: &Error) {
+    fn note_failure(&mut self, key: &str, p: &Value, err: &Error) {
         self.note_failure_with(key, p, err, Value::Null);
     }
 
-    fn note_failure_with(&self, key: &str, p: &Value, err: &Error, extra: Value) {
+    fn note_failure_with(&mut self, key: &str, p: &Value, err: &Error, extra: Value) {
         // The host takes no record from a timer or event while it brings all
         // plugins up to date; the retry comes back when it does.
         if held_back(err) {
+            self.st.held.insert(key.to_string());
             return;
         }
         if let Err(write) = self.error_status(key, p, err, extra).and_then(|status| self.set_status(key, &status, true)) {
@@ -829,7 +841,32 @@ impl<'a> Ctx<'a> {
     }
 
     fn set_lease(&self, key: &str, lease: &Value) -> Result<()> {
-        self.host.kv_set(&format!("lease_{key}"), lease)
+        let name = format!("lease_{key}");
+        // The host commits every write, also one that changes nothing.
+        if self.host.kv_get(&name)?.is_some_and(|stored| eq(g(&stored, "data"), lease)) {
+            return Ok(());
+        }
+        self.host.kv_set(&name, lease)
+    }
+
+    /// Whether nothing changed since the core of `key` ended for good: it is
+    /// still that one, the status says so (the host may have taken that
+    /// back), and the front it was started behind was not made anew.
+    fn core_ended(&mut self, key: &str, lease: &Value) -> Result<bool> {
+        let Some(started) = self.st.ended.get(key).cloned() else {
+            return Ok(false);
+        };
+        let proc = self.proc_status(key)?;
+        let mut ended = matches!(text(&proc, "state"), "exited" | "failed") && eq(g(&proc, "started_at"), &started);
+        ended = ended && self.status_record(key)?.is_some_and(|status| text(g(&status, "data"), "error_code") == "core_exited");
+        if ended && !g(lease, "upstream_ifindex").is_null() {
+            let front = self.link(text(g(lease, "plan"), "upstream_interface"))?;
+            ended = front.is_none_or(|front| eq(g(&front, "ifindex"), g(lease, "upstream_ifindex")));
+        }
+        if !ended {
+            self.st.ended.remove(key);
+        }
+        Ok(ended)
     }
 
     // -------------------------------------------------------- handlers
@@ -1389,20 +1426,28 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// An exit still negotiating its TUN offloads is checked again soon; a
-    /// failed repair waits longer each time, since no event may follow it.
-    /// Each exit backs off on its own.
+    /// Whether an exit is on its way up: it waits for its core, or for the
+    /// offloads of its TUN.
+    fn is_starting(&self, key: &str, lease: &Value) -> bool {
+        flag(lease, "active") && flag(lease, "pending") && !self.st.ended.contains_key(key)
+    }
+
+    /// An exit on its way up is checked again soon, and so is one the host
+    /// held back; a failed repair waits longer each time, since no event may
+    /// follow it. Each exit backs off on its own.
     fn arm_retry(&mut self, failed: &[String]) -> Result<()> {
+        let held = std::mem::take(&mut self.st.held);
+        let (held, failed): (Vec<&String>, Vec<&String>) = failed.iter().partition(|key| held.contains(*key));
         let leases = self.all_leases()?;
-        let pending = leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending"));
+        let pending = !held.is_empty() || leases.iter().any(|(key, lease)| self.is_starting(key, lease) && !failed.contains(&key));
         let mut next = BTreeMap::new();
         let mut delay = if pending { PENDING_RETRY_MS } else { 0 };
         for key in failed {
-            let value = match self.st.retry_delays.get(key) {
+            let value = match self.st.retry_delays.get(key.as_str()) {
                 Some(previous) if *previous > 0 => (previous * 2).min(RETRY_MAX_MS),
                 _ => RETRY_MIN_MS,
             };
-            next.insert(key.clone(), value);
+            next.insert(key.to_string(), value);
             delay = if delay > 0 { delay.min(value) } else { value };
         }
         self.st.retry_delays = next;
@@ -1454,6 +1499,7 @@ impl<'a> Ctx<'a> {
         self.health_arm()?;
         let leases = self.all_leases()?;
         self.st.expected_maps.retain(|k, _| leases.get(k).map(|lease| flag(lease, "active")).unwrap_or(false));
+        self.st.ended.retain(|k, _| leases.contains_key(k));
         if leases.values().any(|lease| flag(lease, "active")) {
             self.host.timer_set_interval(REPAIR_TIMER, SAFETY_REPAIR_MS, &json!({}))?;
             // A service has no TC map entries; steering re-arms the check itself.
@@ -1464,7 +1510,7 @@ impl<'a> Ctx<'a> {
             }
             // Whatever was just applied gets one check soon: a TUN that is
             // still negotiating or an apply that failed is then retried from there.
-            if leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending")) {
+            if leases.iter().any(|(key, lease)| self.is_starting(key, lease)) {
                 self.host.timer_set_timeout(RETRY_TIMER, PENDING_RETRY_MS, &json!({}))?;
             }
         } else {
@@ -2063,6 +2109,8 @@ impl<'a> Ctx<'a> {
         if explicit {
             self.health_invalidate(key)?;
         }
+        // Whether its core ended for good is found out anew.
+        self.st.ended.remove(key);
         let before = self.st.changing;
         self.st.changing = true;
         let outcome = (|| -> Result<Value> {
@@ -2618,6 +2666,9 @@ impl<'a> Ctx<'a> {
                         waiting["error"] = json!(format!("Core exited with code {} after {} start(s)", js::string(g(&proc, "exit_code")), js::string(g(&proc, "starts"))));
                     }
                     self.set_status(key, &waiting, true)?;
+                    if stopped {
+                        self.st.ended.insert(key.to_string(), g(&proc, "started_at").clone());
+                    }
                     return Ok(json!({"phase": "starting", "driver": p["driver"], "wan_id": p["wan_id"], "wan_addresses": p["addresses"], "process": proc}));
                 }
                 let cur = current.as_ref().unwrap();
@@ -2728,6 +2779,9 @@ impl<'a> Ctx<'a> {
     fn repair_tun(&mut self, key: &str, lease: &Value) -> bool {
         let p = g(lease, "plan").clone();
         let outcome = (|| -> Result<()> {
+            if self.core_ended(key, lease)? {
+                return Ok(());
+            }
             let current = self.link(text(&p, "interface"))?;
             let proc = if text(&p, "driver") == "tun" { Value::Null } else { self.proc_status(key)? };
             let mut tunnel_ok = !flag(lease, "pending")

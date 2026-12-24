@@ -265,6 +265,9 @@ impl<'a> Ctx<'a> {
         if !truthy(&p) {
             return Err(crate::fail("health_not_ready", "出口尚未就绪，请先应用并等待本机接口就绪"));
         }
+        // The worker goes by the slot: the host keeps every name it was
+        // given, sixteen at most, and a deleted exit would leave its own.
+        let slot = js::string(g(g(self.all_leases()?.get(key).unwrap_or(&Value::Null), "plan"), "slot"));
         let old = self.health_operation(key);
         let started = now();
         if active(&old) && started - js::number(&old["input"]["started_at"]) < js::number(&old["input"]["config"]["timeout_ms"]) + HEALTH_GRACE_MS {
@@ -279,7 +282,7 @@ impl<'a> Ctx<'a> {
         let op = self.host.call("operations.begin", json!([{"key": format!("health_{key}"), "kind": "vpn_health", "restart": true, "input": input}]))?;
         let op = self.host.call("operations.claim", json!([op["id"], op["revision"]]))?;
         self.host.kv_delete(&format!("health_result_{key}"))?;
-        let dispatched = self.host.call("worker.dispatch", json!([format!("health_{key}"), "onHealthProbe", {"id": op["id"], "revision": op["revision"], "input": op["input"]}]));
+        let dispatched = self.host.call("worker.dispatch", json!([format!("health_{slot}"), "onHealthProbe", {"id": op["id"], "revision": op["revision"], "input": op["input"]}]));
         if dispatched.is_err() {
             let current = self.host.call("operations.get", json!([op["id"]])).unwrap_or(Value::Null);
             let _ = self.health_cancel(&current);

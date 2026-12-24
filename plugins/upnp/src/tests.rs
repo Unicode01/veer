@@ -688,3 +688,43 @@ fn host_read_only_guards_raced_wake_and_updates_disabled_status() {
     h.deactivate().unwrap();
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
 }
+
+/// A client renews its own mapping every few minutes: that is no reason to
+/// store all the others again.
+#[test]
+fn a_renewal_stores_the_renewed_mapping_only() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((Some(0), Some(0))));
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.77"}));
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
+    env.fake.put_record("settings", "default", json!({"enabled": true, "wan_id": "default", "lan_interfaces": ["br-lan"]}), true);
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    let map = |h: &mut Harness<Upnp>, port: u16| {
+        let posts = env.fake.posts().len();
+        let answer = soap_call(
+            addr,
+            "AddPortMapping",
+            &format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>game</NewPortMappingDescription><NewLeaseDuration>600</NewLeaseDuration>"),
+        );
+        assert!(answer.contains("200 OK"), "{answer}");
+        wait_for_post(&env.fake, posts + 1);
+        let post = env.fake.posts().last().unwrap().clone();
+        h.run(MsgKind::Wake, "onWake", json!({"payload": post})).unwrap();
+    };
+    for port in [15000, 15001, 15002] {
+        map(&mut h, port);
+    }
+    std::thread::sleep(Duration::from_millis(1_100));
+    env.fake.clear_calls();
+    map(&mut h, 15001);
+    let stored: Vec<Value> = env.fake.calls_to("resources.set").into_iter().filter(|args| args[0] == "mappings").map(|args| args[1].clone()).collect();
+    assert_eq!(stored, [json!("upnp_tcp_15001")]);
+    // The page still counts down.
+    let shown = h.query("status", json!({}));
+    let left: Vec<u64> = shown["mappings"].as_array().unwrap().iter().map(|mapping| mapping["remaining_seconds"].as_u64().unwrap()).collect();
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|seconds| (590..=600).contains(seconds)) && left.iter().any(|seconds| *seconds < 600), "{left:?}");
+}

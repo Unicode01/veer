@@ -16,7 +16,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use veer_plugin::js::{self, get as g};
-use veer_plugin::netconf::{arm_once, events};
+use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};
 
 use crate::compile::{
@@ -42,14 +42,15 @@ const HOOKS_RES: &str = "hook_bindings";
 const KV_MAP_STATE: &str = "mwan_map_state";
 const KV_HEALTH: &str = "mwan_health";
 const KV_EVENTS: &str = "mwan_events";
-const KV_PROBE_RESULT_PREFIX: &str = "mwan_probe_result_";
 
 const TIMER_RECONCILE: &str = "mwan_reconcile";
 /// Runs a sync that failed again. Its own timer: an event in between has the
 /// other one to itself.
 const TIMER_RETRY: &str = "mwan_retry";
 const TIMER_PROBE_TICK: &str = "mwan_probe_tick";
-const TIMER_PROBE_DONE: &str = "mwan_probe_done";
+/// Brings the result of a check from its worker. One for each slot: a timer
+/// that is set again before it ran has only the later payload.
+const TIMER_PROBE_DONE: &str = "mwan_probe_done_";
 const TIMER_MAP_CHECK: &str = "mwan_map_check";
 
 const DEBOUNCE_MS: u64 = 250;
@@ -115,6 +116,14 @@ pub struct MultiWanPlugin {
     prev_rings: BTreeMap<u16, [u32; RING_SLOTS]>,
     prev_healthy: BTreeMap<String, bool>,
     prev_active_tier: Option<u64>,
+    /// What the checks found. Stored only when a line goes down or up, or is
+    /// set to by hand: the numbers in it change with every check.
+    health: Option<BTreeMap<String, WanHealth>>,
+    /// Whether the state of a line could not be stored; the next check tries
+    /// again.
+    health_unsaved: bool,
+    /// Whether the timer that looks after the maps runs.
+    watching_maps: bool,
     in_flight: BTreeMap<String, InFlightProbe>,
     /// WANs whose probe could not be started, and when to try again, by
     /// `monotonic_ms`.
@@ -203,22 +212,33 @@ impl MultiWanPlugin {
         Ok(out)
     }
 
-    fn load_health(&self, host: &Host) -> BTreeMap<String, WanHealth> {
-        let mut map = BTreeMap::new();
-        if let Value::Object(entries) = Self::kv_get_data(host, KV_HEALTH) {
-            for (k, v) in entries {
-                map.insert(k, WanHealth::from_json(&v));
-            }
-        }
-        map
+    fn health_from_json(stored: &Value) -> BTreeMap<String, WanHealth> {
+        stored.as_object().into_iter().flatten().map(|(key, health)| (key.clone(), WanHealth::from_json(health))).collect()
     }
 
-    fn save_health(&self, host: &Host, health: &BTreeMap<String, WanHealth>) -> Result<()> {
-        let mut obj = serde_json::Map::new();
-        for (k, v) in health {
-            obj.insert(k.clone(), v.to_json());
+    fn health_to_json(health: &BTreeMap<String, WanHealth>) -> Value {
+        Value::Object(health.iter().map(|(key, health)| (key.clone(), health.to_json())).collect())
+    }
+
+    fn load_health(&mut self, host: &Host) -> Result<BTreeMap<String, WanHealth>> {
+        if self.health.is_none() {
+            let stored = host.kv_get(KV_HEALTH)?.unwrap_or(Value::Null);
+            let mut health = Self::health_from_json(g(&stored, "data"));
+            // Counts of the day another line went down: what came after them
+            // was not stored.
+            for line in health.values_mut() {
+                (line.consecutive_ok, line.consecutive_fail) = (0, 0);
+            }
+            self.health = Some(health);
         }
-        host.kv_set(KV_HEALTH, &Value::Object(obj))
+        Ok(self.health.clone().unwrap_or_default())
+    }
+
+    fn save_health(&mut self, host: &Host, health: BTreeMap<String, WanHealth>) -> Result<()> {
+        host.kv_set(KV_HEALTH, &Self::health_to_json(&health))?;
+        self.health = Some(health);
+        self.health_unsaved = false;
+        Ok(())
     }
 
     fn load_events(&self, host: &Host) -> Vec<Value> {
@@ -816,8 +836,26 @@ impl MultiWanPlugin {
         })
     }
 
+    /// The record says which lines carry traffic and why. What moves all the
+    /// time, the traffic and the numbers of the checks, only the action tells.
     fn write_status_resource(&self, host: &Host, summary: &Value) {
-        let _ = host.resources_set(STATUS_RES, STATUS_KEY, summary, true);
+        let mut stored = summary.clone();
+        if let Some(stored) = stored.as_object_mut() {
+            stored.remove("targets");
+        }
+        for wan in stored["wans"].as_array_mut().into_iter().flatten() {
+            let health = json!({
+                "state": g(g(wan, "health"), "state"),
+                "override_mode": g(g(wan, "health"), "override_mode"),
+                "last_transition_at": g(g(wan, "health"), "last_transition_at"),
+            });
+            if let Some(wan) = wan.as_object_mut() {
+                wan.remove("egress_target");
+                wan.remove("in_flight");
+                wan.insert("health".to_string(), health);
+            }
+        }
+        let _ = set_record_if_changed(host, STATUS_RES, STATUS_KEY, &stored, true);
     }
 
     /// How long ago a WAN was checked. None before the first check, and when
@@ -828,7 +866,7 @@ impl MultiWanPlugin {
     }
 
     fn arm_timers(
-        &self,
+        &mut self,
         host: &Host,
         settings: &Value,
         wans_cfg: &[(String, Value)],
@@ -837,6 +875,7 @@ impl MultiWanPlugin {
         if !flag(settings, "enabled") || wans_cfg.is_empty() {
             let _ = host.timer_clear(TIMER_PROBE_TICK);
             let _ = host.timer_clear(TIMER_MAP_CHECK);
+            self.watching_maps = false;
             return;
         }
         let (now, monotonic) = (now_ms(), monotonic_ms());
@@ -863,10 +902,14 @@ impl MultiWanPlugin {
         } else {
             let _ = host.timer_clear(TIMER_PROBE_TICK);
         }
-        if self.active {
-            let _ = host.timer_set_interval(TIMER_MAP_CHECK, MAP_CHECK_MS, &json!({}));
-        } else {
-            let _ = host.timer_clear(TIMER_MAP_CHECK);
+        // Set again it would start anew, and with a check of a line every
+        // few seconds never run.
+        if self.active != self.watching_maps {
+            self.watching_maps = if self.active {
+                host.timer_set_interval(TIMER_MAP_CHECK, MAP_CHECK_MS, &json!({})).is_ok()
+            } else {
+                host.timer_clear(TIMER_MAP_CHECK).is_err()
+            };
         }
     }
 
@@ -907,10 +950,9 @@ impl MultiWanPlugin {
             health.remove(*key);
             self.in_flight.remove(*key);
             self.probe_retry_at.remove(*key);
-            host.kv_delete(&format!("{KV_PROBE_RESULT_PREFIX}{key}"))?;
         }
         if !removed.is_empty() {
-            self.save_health(host, health)?;
+            self.save_health(host, health.clone())?;
         }
         Ok(())
     }
@@ -920,7 +962,7 @@ impl MultiWanPlugin {
         let wans_cfg = self.load_wans(host, strict)?;
         let wan_keys: BTreeSet<String> = wans_cfg.iter().map(|(k, _)| k.clone()).collect();
         let rules = self.load_rules(host, &wan_keys, strict)?;
-        let mut health = self.load_health(host);
+        let mut health = self.load_health(host)?;
         if !read_only {
             self.recall(host)?;
             self.forget_removed_wans(host, &mut health, &wan_keys)?;
@@ -1008,7 +1050,7 @@ impl MultiWanPlugin {
             return Ok(0);
         }
         let wans_cfg = self.load_wans(host, false)?;
-        let health = self.load_health(host);
+        let health = self.load_health(host)?;
         let links = Self::list_links(host)?;
         let resolved_pairs = self.resolve_wans(host, &settings, &wans_cfg, &health, &links);
         let (now, monotonic) = (now_ms(), monotonic_ms());
@@ -1046,6 +1088,7 @@ impl MultiWanPlugin {
             let job = json!({
                 "probe_id": probe_id,
                 "wan": key,
+                "slot": res.slot,
                 "interface": res.interface,
                 "source_ip": res.source_ip,
                 "probe_mode": text(cfg, "probe_mode"),
@@ -1081,33 +1124,27 @@ impl MultiWanPlugin {
         Ok(dispatched)
     }
 
-    /// Counts the results of the probes that run, and as a failure each one
+    /// Counts the `report` of a check that runs, and as a failure each one
     /// that is overdue: its handler was stopped before it could tell. Another
-    /// result was counted already, or is that of a line which was removed.
-    fn collect_probe_results(&mut self, host: &Host) -> Result<bool> {
+    /// report was counted already, or is that of a line which was removed.
+    fn collect_probe_results(&mut self, host: &Host, report: &Value) -> Result<()> {
         let settings = self.load_settings(host)?;
         let wans_cfg = self.load_wans(host, false)?;
-        let mut health = self.load_health(host);
+        let mut health = self.load_health(host)?;
         let mut changed_health = false;
         let mut state_transition = false;
 
         for (key, cfg) in &wans_cfg {
-            let kv_key = format!("{KV_PROBE_RESULT_PREFIX}{key}");
-            let raw = Self::kv_get_data(host, &kv_key);
-            let outcome = if raw.is_object() {
-                let _ = host.kv_delete(&kv_key);
-                let probe_id = js::number(g(&raw, "probe_id")) as u64;
-                if self.in_flight.get(key).is_none_or(|flight| flight.id != probe_id) {
-                    continue;
-                }
+            let probe_id = js::number(g(report, "probe_id")) as u64;
+            let outcome = if text(report, "wan") == key && self.in_flight.get(key).is_some_and(|flight| flight.id == probe_id) {
                 self.in_flight.remove(key);
                 ProbeOutcome {
-                    ok: flag(&raw, "ok"),
-                    rtt_ms: g(&raw, "rtt_ms").as_u64(),
-                    target: text(&raw, "target").to_string(),
-                    reason: text(&raw, "reason").to_string(),
-                    error: text(&raw, "error").to_string(),
-                    checked_at: js::number(g(&raw, "checked_at")) as u64,
+                    ok: flag(report, "ok"),
+                    rtt_ms: g(report, "rtt_ms").as_u64(),
+                    target: text(report, "target").to_string(),
+                    reason: text(report, "reason").to_string(),
+                    error: text(report, "error").to_string(),
+                    checked_at: js::number(g(report, "checked_at")) as u64,
                 }
             } else if let Some(flight) = self.in_flight.get(key).filter(|flight| monotonic_ms() >= flight.deadline) {
                 let started = now_ms().saturating_sub(monotonic_ms() - flight.started_at);
@@ -1150,11 +1187,23 @@ impl MultiWanPlugin {
             changed_health = true;
         }
 
-        if changed_health {
-            self.save_health(host, &health)?;
-            self.sync_or_retry(host);
+        if state_transition || (changed_health && self.health_unsaved) {
+            // The line is down whether or not that can be stored.
+            self.health = Some(health.clone());
+            self.health_unsaved = true;
+            if let Err(err) = self.save_health(host, health.clone()) {
+                host.error(&format!("Multi-WAN could not store the state of its lines: {err}"));
+            }
         }
-        Ok(state_transition)
+        // An instance the host started for this check alone has yet to look
+        // after the maps.
+        if state_transition || (changed_health && !self.recalled) {
+            self.sync_or_retry(host);
+        } else if changed_health {
+            self.arm_timers(host, &settings, &wans_cfg, &health);
+            self.health = Some(health);
+        }
+        Ok(())
     }
 
     fn handle_probe_worker(&self, host: &Host, payload: &Value) -> Result<Outcome> {
@@ -1164,24 +1213,25 @@ impl MultiWanPlugin {
             return Ok(Outcome::Done);
         }
         let outcome = execute_probe_job(host, payload, now_ms());
-        let kv_key = format!("{KV_PROBE_RESULT_PREFIX}{wan_key}");
-        host.kv_set(
-            &kv_key,
-            &json!({
-                "probe_id": probe_id,
-                "ok": outcome.ok,
-                "rtt_ms": outcome.rtt_ms,
-                "target": outcome.target,
-                "reason": outcome.reason,
-                "error": outcome.error,
-                "checked_at": outcome.checked_at,
-            }),
-        )?;
-        let _ = host.timer_set_timeout(TIMER_PROBE_DONE, 10, &json!({}));
+        let report = json!({
+            "wan": wan_key,
+            "probe_id": probe_id,
+            "ok": outcome.ok,
+            "rtt_ms": outcome.rtt_ms,
+            "target": outcome.target,
+            "reason": outcome.reason,
+            "error": outcome.error.chars().take(500).collect::<String>(),
+            "checked_at": outcome.checked_at,
+        });
+        host.timer_set_timeout(&format!("{TIMER_PROBE_DONE}{}", js::number(g(payload, "slot")) as u64), 10, &report)?;
         Ok(Outcome::Done)
     }
 
     fn handle_map_check(&mut self, host: &Host) -> Result<()> {
+        if !self.recalled {
+            self.sync_or_retry(host);
+            return Ok(());
+        }
         if !self.active || self.generation == 0 {
             return Ok(());
         }
@@ -1238,7 +1288,7 @@ impl MultiWanPlugin {
                 let wans_cfg = self.load_wans(host, false)?;
                 let wan_keys: BTreeSet<String> = wans_cfg.iter().map(|(k, _)| k.clone()).collect();
                 let rules = self.load_rules(host, &wan_keys, false)?;
-                let health = self.load_health(host);
+                let health = self.load_health(host)?;
                 let links = Self::list_links(host)?;
                 let resolved_pairs = self.resolve_wans(host, &settings, &wans_cfg, &health, &links);
                 let resolved_wans: Vec<ResolvedWan> = resolved_pairs.iter().map(|(r, _)| r.clone()).collect();
@@ -1299,11 +1349,11 @@ impl MultiWanPlugin {
                 if !matches!(mode.as_str(), "auto" | "up" | "down") {
                     return Err(invalid("mode must be auto, up, or down"));
                 }
-                let mut health = self.load_health(host);
+                let mut health = self.load_health(host)?;
                 let entry = health.entry(wan_key.clone()).or_default();
                 entry.override_mode = mode.clone();
                 entry.last_transition_at = now_ms();
-                self.save_health(host, &health)?;
+                self.save_health(host, health)?;
                 self.push_event(host, "override", &wan_key, &format!("manual override set to {mode}"));
                 let summary = self.sync_all(host, false, false)?;
                 Ok(Outcome::Value(summary))
@@ -1342,7 +1392,7 @@ impl MultiWanPlugin {
                 }
                 self.in_flight.clear();
                 self.probe_retry_at.clear();
-                host.kv_set(KV_HEALTH, &json!({}))?;
+                self.save_health(host, BTreeMap::new())?;
                 self.push_event(host, "reset", "*", "health counters and manual overrides cleared");
                 let summary = self.sync_all(host, false, false)?;
                 Ok(Outcome::Value(summary))
@@ -1364,12 +1414,13 @@ impl MultiWanPlugin {
     }
 
     fn handle_deactivate(&mut self, host: &Host) -> Result<Outcome> {
-        for timer in [TIMER_RECONCILE, TIMER_RETRY, TIMER_PROBE_TICK, TIMER_PROBE_DONE, TIMER_MAP_CHECK] {
+        for timer in [TIMER_RECONCILE, TIMER_RETRY, TIMER_PROBE_TICK, TIMER_MAP_CHECK] {
             let _ = host.timer_clear(timer);
         }
         self.in_flight.clear();
         self.probe_retry_at.clear();
         self.active = false;
+        self.watching_maps = false;
         let _ = self.sync_hook_bindings(host, &[]);
         let _ = self.sync_egress_targets(host, &BTreeMap::new(), &[]);
         let empty = compile(&default_settings(), &[], &[], &BTreeMap::new(), &|_| None);
@@ -1408,7 +1459,7 @@ impl Plugin for MultiWanPlugin {
                     TIMER_RECONCILE | TIMER_RETRY => self.sync_or_retry(host),
                     // Whatever fails, the next check has to come.
                     TIMER_PROBE_TICK => {
-                        if let Err(err) = self.collect_probe_results(host) {
+                        if let Err(err) = self.collect_probe_results(host, &Value::Null) {
                             host.error(&format!("Multi-WAN could not take in the results of its checks: {err}"));
                         }
                         if let Err(err) = self.dispatch_due_probes(host, None) {
@@ -1416,8 +1467,8 @@ impl Plugin for MultiWanPlugin {
                             host.timer_set_timeout(TIMER_PROBE_TICK, RETRY_MS, &json!({}))?;
                         }
                     }
-                    TIMER_PROBE_DONE => {
-                        let _ = self.collect_probe_results(host)?;
+                    done if done.starts_with(TIMER_PROBE_DONE) => {
+                        self.collect_probe_results(host, g(g(ctx, "timer"), "payload"))?;
                     }
                     TIMER_MAP_CHECK => {
                         self.handle_map_check(host)?;
@@ -1448,12 +1499,14 @@ impl Plugin for MultiWanPlugin {
             "onUpgradeSnapshot" => Ok(Outcome::Value(json!({
                 "generation": self.generation,
                 "active": self.active,
+                "health": self.health.as_ref().map(Self::health_to_json),
             }))),
             "onUpgradeRestore" => {
                 let st = g(g(ctx, "upgrade"), "state");
                 if st.is_object() {
                     self.generation = js::number(g(st, "generation")) as u64;
                     self.active = flag(st, "active");
+                    self.health = g(st, "health").as_object().map(|_| Self::health_from_json(g(st, "health")));
                 }
                 Ok(Outcome::Done)
             }

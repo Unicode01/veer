@@ -1583,6 +1583,36 @@ fn exit_requests_ask_the_exit_dns_list() {
     assert!(logs.iter().all(|t| !t.contains("s3cret") && !t.contains("sub.example.com")), "{logs:?}");
 }
 
+/// The host keeps sixteen worker names of a plugin for as long as it runs,
+/// and an exit may be deleted and made anew any number of times.
+#[test]
+fn the_health_workers_go_by_the_slot() {
+    let mut h = vpn("mihomo");
+    let names = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let (known, w) = (names.clone(), h.w.clone());
+    h.fake().adapter("worker.dispatch", move |args| {
+        let mut known = known.lock().unwrap();
+        if known.len() == 16 && !known.contains(&js::string(&args[0])) {
+            return Err("plugin worker limit reached: 16".to_string());
+        }
+        known.insert(js::string(&args[0]));
+        w.lock().unwrap().dispatched.push(args[2].clone());
+        Ok(json!({"queued": true, "worker": args[0], "handler": args[1]}))
+    });
+    h.fake().adapter("net.http.request", |_| Ok(json!({"status_code": 204})));
+    let config = h.fake().data("profiles", "default");
+    for round in 0..20 {
+        let key = format!("exit{round}");
+        h.st().secrets.insert(format!("core_{key}"), core_config("mihomo"));
+        h.set_profile(&key, config.clone(), true);
+        h.act("apply", json!({"key": key}));
+        h.act("health_check", json!({"key": key}));
+        h.act("teardown", json!({"key": key}));
+        h.act("delete_profile", json!({"key": key}));
+    }
+    assert_eq!(names.lock().unwrap().iter().cloned().collect::<Vec<_>>(), ["health_1"]);
+}
+
 #[test]
 fn health_uses_the_applied_wan_and_does_not_mutate_forwarding() {
     for driver in ["wireguard", "mihomo", "sing_box"] {

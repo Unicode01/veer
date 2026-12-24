@@ -534,8 +534,7 @@ fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
     // Run 1 passing IPv6 ping probe on wan1: must call net.icmp.ping WITHOUT mismatched IPv4 local_ip!
     let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
     let job_ok = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job_ok.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
+    run_check(&mut h, &job_ok.2);
     {
         let calls = ping_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -583,8 +582,7 @@ fn host_icmp_ping_probe_failover_eviction_readonly_and_deactivate() {
     for _ in 0..2 {
         let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
         let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
-        h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
-        h.fire_timer("mwan_probe_done").unwrap();
+        run_check(&mut h, &job.2);
     }
     let after_fail = h.query("status", json!({}));
     assert_eq!(after_fail["active_tier"], json!(2));
@@ -732,8 +730,7 @@ fn tcp_probe_opens_and_closes_socket_cleanly() {
     h.reconcile().unwrap();
     let _ = h.action("probe_now", json!({"wan": "wan1"})).unwrap();
     let job = ebpf.lock().unwrap().dispatched.pop().unwrap();
-    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job.2})).unwrap();
-    h.fire_timer("mwan_probe_done").unwrap();
+    run_check(&mut h, &job.2);
 
     assert_eq!(*closed.lock().unwrap(), vec!["sock-42".to_string()]);
     let st = h.query("status", json!({}));
@@ -789,6 +786,12 @@ fn wan(interface: &str, slot: u64, tier: u64, probe: Value) -> Value {
     js::merge(&json!({"interface": interface, "slot": slot, "tier": tier}), &probe)
 }
 
+/// Lets the worker of a check run, and its result come in.
+fn run_check(h: &mut Harness<MultiWanPlugin>, job: &Value) {
+    h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
+    h.fire_timer(&format!("mwan_probe_done_{}", job["slot"])).unwrap();
+}
+
 /// Two lines behind `br-lan`, the second one a spare, checked by pings.
 struct Lines {
     ebpf: Arc<Mutex<MockEbpf>>,
@@ -816,7 +819,11 @@ impl Lines {
         links.as_mut().unwrap().as_array_mut().unwrap().iter_mut().filter(|link| link["name"] == name).for_each(change);
     }
 
-    fn summary(&self) -> Value {
+    fn summary(&mut self) -> Value {
+        self.h.query("status", json!({}))
+    }
+
+    fn stored(&self) -> Value {
         self.fake.data("status", "summary")
     }
 
@@ -833,8 +840,7 @@ impl Lines {
         self.fake.adapter("net.icmp.ping", move |_| Ok(json!({"sent": 1, "received": u64::from(ok), "lost": u64::from(!ok), "rtt_avg_us": 5000})));
         self.h.fire_timer("mwan_probe_tick").unwrap();
         for (_, job) in self.dispatched() {
-            self.h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
-            self.h.fire_timer("mwan_probe_done").unwrap();
+            run_check(&mut self.h, &job);
         }
     }
 }
@@ -891,12 +897,12 @@ fn the_host_is_read_by_its_own_names() {
 fn a_link_list_that_cannot_be_read_changes_nothing() {
     let mut l = Lines::new();
     l.h.reconcile().unwrap();
-    let before = (l.fake.records("egress_target_plans"), l.summary(), l.ebpf.lock().unwrap().maps.clone());
+    let before = (l.fake.records("egress_target_plans"), l.stored(), l.ebpf.lock().unwrap().maps.clone());
     *l.links.lock().unwrap() = Err("net.link.list: dump was interrupted".to_string());
     l.h.fire_timer("mwan_map_check").unwrap();
     l.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
     l.h.fire_timer("mwan_reconcile").unwrap();
-    assert_eq!((l.fake.records("egress_target_plans"), l.summary(), l.ebpf.lock().unwrap().maps.clone()), before);
+    assert_eq!((l.fake.records("egress_target_plans"), l.stored(), l.ebpf.lock().unwrap().maps.clone()), before);
     assert!(l.evicted().is_empty(), "no line went down");
     // It is tried again, and an event does not have to wait for that.
     assert!(l.fake.timer("mwan_retry").is_some());
@@ -905,7 +911,7 @@ fn a_link_list_that_cannot_be_read_changes_nothing() {
     l.h.emit("net.link", json!({"operation": "update", "name": "eth0"})).unwrap();
     assert_eq!(l.fake.timer("mwan_reconcile").unwrap()["delay_ms"], json!(crate::DEBOUNCE_MS));
     l.h.fire_timer("mwan_retry").unwrap();
-    assert_eq!(l.summary()["active_wans"], json!(["wan2"]));
+    assert_eq!(l.stored()["active_wans"], json!(["wan2"]));
     assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
 }
 
@@ -926,13 +932,14 @@ fn the_checks_go_on_when_a_sync_fails() {
     *l.links.lock().unwrap() = Ok(default_links());
     l.h.fire_timer("mwan_probe_tick").unwrap();
     assert_eq!(l.dispatched().len(), 2);
-    // The results come in while the records cannot be written.
+    // Both lines fail while the maps cannot be written.
     l.fake.adapter("ebpf.mapGet", |_| Err("ebpf.mapGet: interrupted".to_string()));
     l.fake.adapter("ebpf.mapScan", |_| Err("ebpf.mapScan: interrupted".to_string()));
-    l.fake.adapter("net.icmp.ping", |_| Ok(json!({"received": 1, "rtt_avg_us": 5000})));
-    Clocks::pass(60_000);
-    l.h.fire_timer("mwan_probe_tick").unwrap();
-    assert_eq!(l.dispatched().len(), 2, "started although the state could not be applied");
+    for _ in 0..2 {
+        Clocks::pass(60_000);
+        l.h.fire_timer("mwan_probe_tick").unwrap();
+        assert_eq!(l.dispatched().len(), 2, "started although the state could not be applied");
+    }
     assert!(l.fake.timer("mwan_retry").is_some());
 }
 
@@ -990,23 +997,22 @@ fn a_check_that_never_reports_counts_as_failed() {
     let mut l = Lines::new();
     l.h.reconcile().unwrap();
     l.check(true);
-    let first = |l: &Lines| l.summary()["wans"][0].clone();
+    let first = |l: &mut Lines| l.summary()["wans"][0].clone();
     for failed in 1..=2 {
         Clocks::pass(15_000);
         l.h.fire_timer("mwan_probe_tick").unwrap();
         // Of both lines only the second one's worker answers.
         let jobs = l.dispatched();
         assert_eq!(jobs.len(), 2);
-        l.h.run(MsgKind::Event, "onProbeRun", json!({"payload": jobs[1].1})).unwrap();
-        l.h.fire_timer("mwan_probe_done").unwrap();
-        assert_eq!(first(&l)["health"]["consecutive_fail"], json!(failed - 1), "it may still come");
+        run_check(&mut l.h, &jobs[1].1);
+        assert_eq!(first(&mut l)["health"]["consecutive_fail"], json!(failed - 1), "it may still come");
         let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
         assert!((5_000..=6_000).contains(&delay), "it is looked for after {delay} ms");
         Clocks::pass(delay);
         l.h.fire_timer("mwan_probe_tick").unwrap();
-        assert_eq!((first(&l)["health"]["consecutive_fail"].clone(), first(&l)["health"]["last_reason"].clone()), (json!(failed), json!("timeout")));
+        assert_eq!((first(&mut l)["health"]["consecutive_fail"].clone(), first(&mut l)["health"]["last_reason"].clone()), (json!(failed), json!("timeout")));
     }
-    assert_eq!((first(&l)["health"]["state"].clone(), first(&l)["role"].clone()), (json!("down"), json!("down")));
+    assert_eq!((first(&mut l)["health"]["state"].clone(), first(&mut l)["role"].clone()), (json!("down"), json!("down")));
     assert_eq!(l.evicted(), [json!({"egress_id": 63001})]);
 }
 
@@ -1101,7 +1107,7 @@ fn a_check_of_a_removed_wan_counts_for_no_other_one() {
         l.fake.host().resources_delete("wans", "wan3").unwrap();
         l.h.apply_resource("wans").unwrap();
     };
-    let third = |l: &Lines| l.summary()["wans"][2]["health"].clone();
+    let third = |l: &mut Lines| l.summary()["wans"][2]["health"].clone();
     let failing = |l: &Lines| l.fake.adapter("net.icmp.ping", |_| Ok(json!({"sent": 1, "received": 0, "lost": 1})));
     for (what, checked, restart) in [("never checked", false, false), ("checked before", true, false), ("another instance", false, true)] {
         let mut l = Lines::new();
@@ -1116,14 +1122,13 @@ fn a_check_of_a_removed_wan_counts_for_no_other_one() {
         remove(&mut l);
         // The worker tells after the line is gone.
         failing(&l);
-        l.h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
-        l.h.fire_timer("mwan_probe_done").unwrap();
+        run_check(&mut l.h, &job);
         if restart {
             l.h.restart().unwrap();
         }
         new_line(&mut l);
         l.h.fire_timer("mwan_probe_tick").unwrap();
-        assert_eq!((third(&l)["consecutive_fail"].clone(), third(&l)["state"].clone()), (json!(0), json!("unknown")), "{what}: {}", third(&l));
+        assert_eq!((third(&mut l)["consecutive_fail"].clone(), third(&mut l)["state"].clone()), (json!(0), json!("unknown")), "{what}: {}", third(&mut l));
 
         // One that never tells leaves nothing either.
         let mut l = Lines::new();
@@ -1134,7 +1139,7 @@ fn a_check_of_a_removed_wan_counts_for_no_other_one() {
         Clocks::pass(60_000);
         new_line(&mut l);
         l.h.fire_timer("mwan_probe_tick").unwrap();
-        assert_eq!(third(&l)["consecutive_fail"], 0, "{what}: {}", third(&l));
+        assert_eq!(third(&mut l)["consecutive_fail"], 0, "{what}: {}", third(&mut l));
     }
 }
 
@@ -1180,4 +1185,159 @@ fn the_workers_go_by_the_slot_and_a_refused_one_waits() {
     l.h.fire_timer("mwan_probe_tick").unwrap();
     let delay = l.fake.timer("mwan_probe_tick").unwrap()["delay_ms"].as_u64().unwrap();
     assert!((260_000..=270_000).contains(&delay), "{delay}");
+}
+
+/// A line that is checked every few seconds must not keep the disk busy:
+/// each commit is a write and an fsync.
+#[test]
+fn checks_that_change_nothing_store_nothing() {
+    const STORES: [&str; 5] = ["kv.set", "kv.delete", "resources.set", "resources.delete", "resources.transaction"];
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.check(true);
+    assert_eq!(l.stored()["wans"][0]["health"]["state"], "up");
+    let round = |l: &mut Lines, ok: bool| {
+        l.fake.clear_calls();
+        Clocks::pass(15_000);
+        l.check(ok);
+        let names = l.fake.call_names();
+        assert!(!names.iter().any(|name| name == "timer.setInterval"), "the look at the maps would never come");
+        assert!(l.fake.timer("mwan_probe_tick").is_some());
+        STORES.iter().map(|store| names.iter().filter(|name| name == store).count()).sum::<usize>()
+    };
+    for _ in 0..5 {
+        assert_eq!(round(&mut l, true), 0);
+    }
+    let health = l.summary()["wans"][0]["health"].clone();
+    assert_eq!((health["total_probes"].clone(), health["last_rtt_ms"].clone()), (json!(6), json!(5)), "the page has the numbers");
+    assert!(l.fake.timer("mwan_map_check").is_some());
+
+    // The first failure may be a lost packet, the second one is the end.
+    assert_eq!(round(&mut l, false), 0);
+    assert!(round(&mut l, false) > 0);
+    assert_eq!((l.stored()["wans"][0]["healthy"].clone(), l.evicted().len()), (json!(false), 2));
+    assert_eq!(round(&mut l, false), 0);
+
+    // Another instance knows which lines are down, also without the numbers.
+    l.h.restart().unwrap();
+    let wans = l.summary()["wans"].clone();
+    assert_eq!((wans[0]["health"]["state"].clone(), wans[1]["role"].clone()), (json!("down"), json!("down")));
+    assert!(l.evicted().is_empty());
+}
+
+#[test]
+fn an_update_goes_on_with_the_numbers_of_the_checks() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    for ok in [true, true, true, false] {
+        l.check(ok);
+        Clocks::pass(15_000);
+    }
+    let Outcome::Value(state) = l.h.run(MsgKind::Event, "onUpgradeSnapshot", json!({})).unwrap() else { panic!("no state") };
+    let before = l.summary()["wans"][0]["health"].clone();
+    assert_eq!((before["total_probes"].clone(), before["consecutive_fail"].clone()), (json!(4), json!(1)));
+    let mut next = Harness::<MultiWanPlugin>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), l.fake.clone());
+    next.run(MsgKind::Event, "onUpgradeRestore", json!({"upgrade": {"state": state}})).unwrap();
+    assert_eq!(next.query("status", json!({}))["wans"][0]["health"], before);
+}
+
+/// Both workers end before the plugin gets to either of them.
+#[test]
+fn results_that_come_together_all_count() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.fake.adapter("net.icmp.ping", |_| Ok(json!({"received": 1, "rtt_avg_us": 5000})));
+    l.h.fire_timer("mwan_probe_tick").unwrap();
+    let jobs = l.dispatched();
+    for (_, job) in &jobs {
+        l.h.run(MsgKind::Event, "onProbeRun", json!({"payload": job})).unwrap();
+    }
+    for (_, job) in &jobs {
+        l.h.fire_timer(&format!("mwan_probe_done_{}", job["slot"])).unwrap();
+    }
+    let wans = l.summary()["wans"].clone();
+    assert_eq!((wans[0]["health"]["state"].clone(), wans[1]["health"]["state"].clone()), (json!("up"), json!("up")));
+}
+
+impl Lines {
+    /// One round of checks with a result for each line.
+    fn round(&mut self, ok: [bool; 2]) {
+        Clocks::pass(15_000);
+        self.h.fire_timer("mwan_probe_tick").unwrap();
+        let mut jobs = self.dispatched();
+        jobs.sort_by_key(|(_, job)| job["wan"].to_string());
+        assert_eq!(jobs.len(), 2);
+        for ((_, job), ok) in jobs.iter().zip(ok) {
+            self.fake.adapter("net.icmp.ping", move |_| Ok(json!({"sent": 1, "received": u64::from(ok), "lost": u64::from(!ok), "rtt_avg_us": 5000})));
+            run_check(&mut self.h, job);
+        }
+    }
+
+    fn states(&mut self) -> Vec<String> {
+        js::array(&self.summary()["wans"]).iter().map(|wan| js::text(&wan["health"]["state"])).collect()
+    }
+}
+
+/// The state of one line is stored with what the other one's counts were at
+/// that moment. They are no failures of the next day.
+#[test]
+fn counts_of_an_earlier_day_take_no_line_down() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    for ok in [[true, true], [false, false], [false, true]] {
+        l.round(ok);
+    }
+    assert_eq!(l.states(), ["down", "up"]);
+    l.h.restart().unwrap();
+    l.round([false, false]);
+    assert_eq!(l.states(), ["down", "up"], "one lost packet");
+    l.round([false, false]);
+    assert_eq!(l.states(), ["down", "down"]);
+}
+
+/// The host starts a new instance for the next timer alone when the one
+/// before ended with another plugin of its process.
+#[test]
+fn an_instance_started_by_a_timer_looks_after_the_maps() {
+    let _clocks = Clocks;
+    for timer in ["mwan_map_check", "mwan_probe_tick"] {
+        let mut l = Lines::new();
+        l.h.reconcile().unwrap();
+        l.round([true, true]);
+        let maps = l.ebpf.lock().unwrap().maps.clone();
+        assert!(!maps.is_empty());
+        l.h = Harness::<MultiWanPlugin>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), l.fake.clone());
+        l.ebpf.lock().unwrap().maps.clear();
+        if timer == "mwan_map_check" {
+            l.h.fire_timer(timer).unwrap();
+        } else {
+            l.round([true, true]);
+        }
+        assert_eq!(l.ebpf.lock().unwrap().maps.keys().collect::<Vec<_>>(), maps.keys().collect::<Vec<_>>(), "{timer}");
+    }
+}
+
+/// A disk that is full for a moment.
+#[test]
+fn a_state_that_could_not_be_stored_is_stored_with_the_next_check() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    l.round([true, true]);
+    l.fake.adapter("kv.set", |_| Err("database or disk is full".to_string()));
+    let err = l.h.action("force_state", json!({"wan": "wan1", "mode": "down"})).unwrap_err().to_string();
+    assert!(err.contains("disk is full"), "{err}");
+    l.round([false, true]);
+    l.round([false, true]);
+    let wans = l.summary()["wans"].clone();
+    assert_eq!((wans[0]["health"]["state"].clone(), wans[0]["health"]["override_mode"].clone()), (json!("down"), json!("auto")), "refused, and down all the same");
+    let fake = l.fake.clone();
+    l.fake.adapter("kv.set", move |args| fake.call_builtin("kv.set", args));
+    l.round([false, true]);
+    l.h.restart().unwrap();
+    assert_eq!(l.states(), ["down", "up"]);
 }
