@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use veer_plugin::testing::{FakeHost, Harness};
+use veer_plugin::testing::{interrupt_everywhere, FakeHost, Harness};
 use veer_plugin::{json, Value};
 
 use super::*;
@@ -58,6 +58,9 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
         let master = args[0]["master"].as_str().unwrap().to_string();
         let master_index = n.links.get(&master).map(|link| link["ifindex"].clone()).unwrap_or(json!(0));
         let link = n.links.get_mut(args[0]["link"].as_str().unwrap()).ok_or("link not found")?;
+        if link.get("master_name").is_some_and(|held| *held != master) {
+            return Err(format!("link {} is already enslaved to {}", link["name"], link["master_name"]));
+        }
         link["master_name"] = json!(master);
         link["master_ifindex"] = master_index;
         link["up"] = json!(true);
@@ -90,6 +93,8 @@ fn fixture(wan_status: Option<Value>) -> (Arc<Mutex<Net>>, Harness<LanCore>) {
     });
     let m = net.clone();
     fake.adapter("net.link.release", move |args| Ok(json!(m.lock().unwrap().owned.remove(args[0].as_str().unwrap()))));
+    let m = net.clone();
+    fake.adapter("net.link.owned", move |_| Ok(json!(m.lock().unwrap().owned.iter().map(|name| json!({"name": name, "namespace": "host"})).collect::<Vec<_>>())));
     let m = net.clone();
     fake.adapter("net.link.getOffloads", move |args| {
         let (n, name) = (m.lock().unwrap(), args[0].as_str().unwrap());
@@ -1259,4 +1264,455 @@ fn the_reservation_limit_fits_the_records() {
         let size = h.fake.data(id, "default").to_string().len() as u64;
         assert!(size < resource["max_record_bytes"].as_u64().unwrap(), "{id}: {size} bytes");
     }
+}
+
+/// A LAN of this router on a WAN with a lower MTU, over links that keep their
+/// addresses, with a bridge `vmbr9` that was there before.
+fn interruptible_lan() -> (Arc<Mutex<Net>>, Harness<LanCore>) {
+    let wan = json!({"enabled": true, "data": {"phase": "applied", "egress_nat_parent_interface": "veerlocal0", "mtu": 1492, "pd_prefix": "2001:db8:100::/56", "ipv4": "198.51.100.2"}});
+    let (net, h) = fixture(Some(wan));
+    net.lock().unwrap().links.insert("vmbr9".into(), json!({"name": "vmbr9", "ifindex": 90, "kind": "bridge", "up": true, "addresses": ["10.9.9.1/24"]}));
+    for (method, add) in [("net.addr.replace", true), ("net.addr.delete", false)] {
+        let m = net.clone();
+        h.fake.adapter(method, move |args| {
+            let (name, cidr) = (args[0]["interface"].as_str().unwrap(), &args[0]["cidr"]);
+            let mut n = m.lock().unwrap();
+            let link = n.links.get_mut(name).ok_or_else(|| format!("inspect current state: link not found: {name}"))?;
+            let mut addresses = js::array(&link["addresses"]);
+            addresses.retain(|held| held != cidr);
+            if add {
+                addresses.push(cidr.clone());
+            }
+            link["addresses"] = json!(addresses);
+            Ok(Value::Null)
+        });
+    }
+    let m = net.clone();
+    h.fake.adapter("net.link.delete", move |args| {
+        let mut n = m.lock().unwrap();
+        let name = args[0].as_str().unwrap();
+        if !n.owned.remove(name) {
+            return Err("net.link.delete: only links created and owned by this plugin may be deleted".to_string());
+        }
+        n.links.remove(name);
+        for link in n.links.values_mut().filter(|link| link["master_name"] == name) {
+            link.as_object_mut().unwrap().remove("master_name");
+        }
+        Ok(Value::Null)
+    });
+    (net, h)
+}
+
+/// What the kernel holds of it, and what the host serves on it.
+fn lan_holds(net: &Arc<Mutex<Net>>, h: &Harness<LanCore>) -> Value {
+    let n = net.lock().unwrap();
+    let links: Vec<Value> = n.links.values().map(|link| json!([link["name"], link.get("master_name"), js::array(&link["addresses"]), n.gro.get(link["name"].as_str().unwrap())])).collect();
+    let plans = ["egress_nat_plans", "dhcpv4_plans", "ipv6_assignment_plans"].map(|plans| {
+        let record = h.fake.record(plans, "default").unwrap_or(Value::Null);
+        if record["enabled"] == true { record["data"].clone() } else { Value::Null }
+    });
+    json!([links, plans])
+}
+
+type Step<'a> = &'a dyn Fn(&mut Harness<LanCore>) -> Result<()>;
+
+fn applied(payload: Value) -> impl Fn(&mut Harness<LanCore>) -> Result<()> {
+    move |h| h.action("apply_network", js::merge(&json!({"lan_id": "default", "dhcpv4_enabled": true}), &payload)).map(|_| ())
+}
+
+/// `step` interrupted at every host call: with the same change or another one
+/// after it the LAN is what that one makes of it, and after a teardown it is
+/// as before the first apply.
+fn interrupted_anywhere(steps: &[Step], step: Step, bridge: &str) {
+    let last = applied(json!({"bridge": bridge, "preserve_bridge": false, "ports": ["lanp1"], "addresses": ["10.0.2.1/24"]}));
+    let teardown = |h: &mut Harness<LanCore>| h.action("teardown", json!({"lan_id": "default"})).map(|_| ());
+    let before = {
+        let (net, h) = interruptible_lan();
+        lan_holds(&net, &h)
+    };
+    let start = || {
+        let (net, mut h) = interruptible_lan();
+        for step in steps {
+            step(&mut h).unwrap();
+        }
+        (net, h)
+    };
+    for (then, next) in [("again", Some(step)), ("another", Some(&last as Step)), ("teardown", None)] {
+        let expected = next.map(|next| {
+            let (net, mut h) = start();
+            step(&mut h).unwrap();
+            next(&mut h).unwrap();
+            lan_holds(&net, &h)
+        });
+        interrupt_everywhere(start, |h| drop(step(h)), |net, h, at| {
+            let at = format!("then {then}, {at}");
+            if let Some(next) = next {
+                next(h).unwrap_or_else(|err| panic!("{at}: {err}"));
+                if h.fake.timer(REPAIR_TIMER).is_some() {
+                    h.fire_timer(REPAIR_TIMER).unwrap();
+                }
+                assert_eq!(Some(lan_holds(net, h)), expected, "{at}: {}", h.fake.data("status", "default"));
+            }
+            for _ in 0..2 {
+                teardown(h).unwrap_or_else(|err| panic!("{at}: teardown: {err}"));
+            }
+            assert_eq!(lan_holds(net, h), before, "{at}: {}", h.fake.data("status", "default"));
+        });
+    }
+}
+
+fn own_bridge() -> impl Fn(&mut Harness<LanCore>) -> Result<()> {
+    applied(json!({"bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"]}))
+}
+
+/// One that was there before.
+fn shared_bridge() -> impl Fn(&mut Harness<LanCore>) -> Result<()> {
+    applied(json!({"bridge": "vmbr9", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"], "preserve_bridge": false}))
+}
+
+#[test]
+fn a_first_apply_interrupted_anywhere_is_caught_up_with() {
+    interrupted_anywhere(&[], &own_bridge(), "brlan0");
+}
+
+#[test]
+fn a_first_apply_on_a_bridge_that_was_there_interrupted_anywhere_is_caught_up_with() {
+    interrupted_anywhere(&[], &shared_bridge(), "vmbr9");
+}
+
+#[test]
+fn other_ports_and_addresses_interrupted_anywhere_are_caught_up_with() {
+    let other = applied(json!({"ports": ["lanp0", "lanp1"], "addresses": ["10.0.1.1/24", "fd00::1/64"]}));
+    interrupted_anywhere(&[&own_bridge()], &other, "brlan0");
+    interrupted_anywhere(&[&shared_bridge()], &other, "vmbr9");
+}
+
+#[test]
+fn a_move_off_the_own_bridge_interrupted_anywhere_is_caught_up_with() {
+    interrupted_anywhere(&[&own_bridge()], &shared_bridge(), "vmbr9");
+}
+
+#[test]
+fn a_move_to_an_own_bridge_interrupted_anywhere_is_caught_up_with() {
+    interrupted_anywhere(&[&shared_bridge()], &own_bridge(), "brlan0");
+}
+
+#[test]
+fn a_teardown_interrupted_anywhere_is_caught_up_with() {
+    let teardown = |h: &mut Harness<LanCore>| h.action("teardown", json!({"lan_id": "default"})).map(|_| ());
+    interrupted_anywhere(&[&own_bridge()], &teardown, "brlan0");
+    interrupted_anywhere(&[&shared_bridge()], &teardown, "vmbr9");
+}
+
+/// A second LAN with everything a LAN has.
+fn guest(h: &mut Harness<LanCore>) {
+    h.action("apply_network", json!({"lan_id": "guest", "bridge": "brguest", "ports": ["lanp1"], "addresses": ["10.1.0.1/24"], "dhcpv4_enabled": true})).unwrap();
+}
+
+/// The API takes a profile away and no handler runs for it.
+#[test]
+fn a_lan_whose_profile_was_deleted_is_taken_down() {
+    let plans = |h: &Harness<LanCore>, key: &str| ["egress_nat_plans", "dhcpv4_plans", "ipv6_assignment_plans"].map(|plans| h.fake.record(plans, key).unwrap()["enabled"] == true);
+    let deleted = json!({"plugin_id": "lan_core", "resource_id": "profiles", "operation": "delete", "key": "guest"});
+    for (name, another) in [("next to another LAN", true), ("the only LAN", false)] {
+        let (net, mut h) = interruptible_lan();
+        if another {
+            h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"], "dhcpv4_enabled": true})).unwrap();
+        }
+        guest(&mut h);
+        assert_eq!(plans(&h, "guest"), [true; 3], "{name}");
+        h.fake.host().resources_delete("profiles", "guest").unwrap();
+        h.emit("resource.changed", deleted.clone()).unwrap();
+        h.fire_timer(EVENT_TIMER).unwrap();
+        assert_eq!(plans(&h, "guest"), [false; 3], "{name}");
+        assert_eq!(h.fake.data("status", "guest")["phase"], "deleted", "{name}");
+        assert!(h.fake.record("profiles", "guest").is_none(), "{name}: the profile stays deleted");
+        let n = net.lock().unwrap();
+        assert!(!n.links.contains_key("brguest") && n.links["lanp1"].get("master_name").is_none(), "{name}: {:?}", n.links);
+        assert_eq!(n.links.contains_key("brlan0"), another);
+        drop(n);
+        if another {
+            assert_eq!(plans(&h, "default"), [true; 3]);
+        }
+        assert_eq!(h.fake.timer(REPAIR_TIMER).is_some(), another, "{name}: nothing is left to repair");
+    }
+}
+
+/// What could not be taken down is tried again, and a restart or switching
+/// the plugin off finds such a LAN as well.
+#[test]
+fn a_lan_without_a_profile_is_found_later() {
+    for way in ["repair", "restart", "deactivate"] {
+        let (net, mut h) = interruptible_lan();
+        guest(&mut h);
+        h.fake.host().resources_delete("profiles", "guest").unwrap();
+        let fake = h.fake.clone();
+        h.fake.adapter("net.link.clearMaster", |_| Err("net.link.clearMaster: device or resource busy".to_string()));
+        h.fire_timer(REPAIR_TIMER).unwrap();
+        assert_eq!(h.fake.data("status", "guest")["phase"], "delete_partial", "{way}");
+        assert!(h.fake.timer(REPAIR_TIMER).is_some(), "{way}: there is something left to do");
+        let m = net.clone();
+        fake.adapter("net.link.clearMaster", move |args| {
+            m.lock().unwrap().links.get_mut(args[0].as_str().unwrap()).unwrap().as_object_mut().unwrap().remove("master_name");
+            Ok(Value::Null)
+        });
+        match way {
+            "repair" => h.fire_timer(REPAIR_TIMER).unwrap(),
+            "restart" => {
+                h.restart().unwrap();
+                h.reconcile().unwrap()
+            }
+            _ => h.deactivate().unwrap(),
+        };
+        assert_eq!(h.fake.data("status", "guest")["phase"], "deleted", "{way}");
+        assert!(h.fake.timers().is_empty(), "{way}");
+    }
+}
+
+/// While the host brings all plugins up to date it refuses writes to the
+/// records this plugin wrote in that pass. The LAN is fine: its plans stay.
+#[test]
+fn a_repair_whose_records_are_held_back_leaves_the_plans_alone() {
+    let (net, mut h) = interruptible_lan();
+    let plans = |h: &Harness<LanCore>| ["egress_nat_plans", "dhcpv4_plans", "ipv6_assignment_plans"].map(|plans| h.fake.record(plans, "default").unwrap()["enabled"] == true);
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"], "dhcpv4_enabled": true})).unwrap();
+    for held in ["status", "dhcpv4_plans"] {
+        let fake = h.fake.clone();
+        h.fake.adapter("resources.set", move |args| {
+            if args[0] == held { Err(format!("plugin resource migration is pending: lan_core/{held}")) } else { fake.call_builtin("resources.set", args) }
+        });
+        {
+            let mut n = net.lock().unwrap();
+            let state = json!(format!("changed while {held} is held back"));
+            n.links.get_mut("lanp0").unwrap()["oper_state"] = state;
+        }
+        h.fake.edit_record("dhcpv4_plans", "default", |plan| plan["note"] = json!("an older one"));
+        h.emit("net.link", json!({"operation": "resync"})).unwrap();
+        h.fire_timer(EVENT_TIMER).unwrap();
+        assert_eq!(plans(&h), [true; 3], "{held}");
+        assert_eq!(h.fake.timer(EVENT_TIMER).expect("another try")["delay_ms"], json!(HELD_BACK_DELAY_MS), "{held}");
+        let fake = h.fake.clone();
+        h.fake.adapter("resources.set", move |args| fake.call_builtin("resources.set", args));
+        h.fire_timer(EVENT_TIMER).unwrap();
+        assert_eq!(plans(&h), [true; 3], "{held}");
+        assert_eq!(h.fake.data("status", "default")["bridge_members"][0]["oper_state"], format!("changed while {held} is held back"));
+        assert!(h.fake.timer(EVENT_TIMER).is_none(), "{held}");
+    }
+}
+
+#[test]
+fn an_apply_of_something_in_place_writes_no_record() {
+    let (_, mut h) = interruptible_lan();
+    for payload in [json!({"bridge": "brlan0", "ports": ["lanp0", "lanp1"], "addresses": ["10.0.0.1/24", "fd00::1/64"]}), json!({"bridge": "vmbr9", "ports": ["lanp1"]})] {
+        h.action("apply_network", js::merge(&json!({"lan_id": "default", "dhcpv4_enabled": true}), &payload)).unwrap();
+        h.fire_timer(REPAIR_TIMER).unwrap();
+        h.fake.clear_calls();
+        h.fire_timer(REPAIR_TIMER).unwrap();
+        assert!(h.fake.calls_to("resources.set").is_empty(), "{payload}: {:?}", h.fake.call_names());
+    }
+
+    // Nor one that fails the same way each time.
+    let (net, mut h) = interruptible_lan();
+    h.fake.adapter("net.link.setMaster", |_| Err("net.link.setMaster: device or resource busy".to_string()));
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"]})).unwrap();
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "partial");
+    h.fake.clear_calls();
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    assert!(h.fake.calls_to("resources.set").is_empty(), "{:?}", h.fake.call_names());
+
+    // The port was never LAN Core's: whoever took it meanwhile keeps it.
+    net.lock().unwrap().links.get_mut("lanp0").unwrap()["master_name"] = json!("vmbr9");
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert_eq!(net.lock().unwrap().links["lanp0"]["master_name"], "vmbr9");
+    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
+}
+
+/// A port that left the bridge by somebody else's hand is theirs.
+#[test]
+fn a_port_somebody_put_elsewhere_stays_there() {
+    for (what, next) in [("dropped from the profile", json!({"ports": ["lanp1"]})), ("the bridge renamed", json!({"bridge": "brlan1", "ports": ["lanp1"]}))] {
+        let (net, mut h) = interruptible_lan();
+        h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0", "lanp1"]})).unwrap();
+        net.lock().unwrap().links.get_mut("lanp0").unwrap()["master_name"] = json!("vmbr9");
+        h.action("apply_network", js::merge(&json!({"lan_id": "default"}), &next)).unwrap();
+        assert_eq!(net.lock().unwrap().links["lanp0"]["master_name"], "vmbr9", "{what}");
+        assert_eq!(h.fake.data("status", "default")["managed_ports"], json!(["lanp1"]), "{what}");
+    }
+}
+
+/// Two LANs on one bridge, one of LAN Core's or one that was there before:
+/// whichever goes first, and wherever that is cut off, takes only what the
+/// other does not have, and the last one takes the rest.
+#[test]
+fn a_lan_leaves_what_another_one_on_its_bridge_has() {
+    let apply = |lan: &'static str, payload: Value| move |h: &mut Harness<LanCore>| h.action("apply_network", js::merge(&json!({"lan_id": lan, "preserve_bridge": false}), &payload)).map(|_| ());
+    let teardown = |lan: &'static str| move |h: &mut Harness<LanCore>| h.action("teardown", json!({"lan_id": lan})).map(|_| ());
+    let without_profile = |lan: &'static str| move |h: &mut Harness<LanCore>| {
+        h.fake.delete_record("profiles", lan);
+        h.reconcile().map(|_| ())
+    };
+    let before = {
+        let (net, h) = interruptible_lan();
+        lan_holds(&net, &h)
+    };
+    for bridge in ["brlan0", "vmbr9"] {
+        let first = apply("default", json!({"bridge": bridge, "ports": ["lanp0", "lanp1"], "addresses": ["10.0.0.1/24", "10.0.9.1/24"]}));
+        let second = apply("guest", json!({"bridge": bridge, "ports": ["lanp1"], "addresses": ["10.0.0.1/24", "10.1.0.1/24"]}));
+        let moved = apply("default", json!({"bridge": "brlan7", "ports": ["lanp0"], "addresses": ["10.0.9.1/24"]}));
+        // What is on the shared bridge once the first LAN is gone.
+        let shared = |net: &Arc<Mutex<Net>>| {
+            let n = net.lock().unwrap();
+            let mut addresses: Vec<String> = js::array(&n.links.get(bridge).unwrap_or(&Value::Null)["addresses"]).iter().map(js::text).filter(|cidr| cidr != "10.9.9.1/24").collect();
+            addresses.sort();
+            let ports: Vec<String> = n.links.values().filter(|link| link["master_name"] == bridge).map(|link| js::text(&link["name"])).collect();
+            json!([addresses, ports])
+        };
+        let start = || {
+            let (net, mut h) = interruptible_lan();
+            first(&mut h).unwrap();
+            second(&mut h).unwrap();
+            (net, h)
+        };
+        let (down, gone) = (teardown("default"), without_profile("default"));
+        let steps: [(&str, Step); 3] = [("taken down", &down), ("profile deleted", &gone), ("moved to another bridge", &moved)];
+        for (what, step) in steps {
+            interrupt_everywhere(start, |h| drop(step(h)), |net, h, at| {
+                let at = format!("{bridge}, {what}, {at}");
+                step(h).unwrap_or_else(|err| panic!("{at}: {err}"));
+                assert_eq!(shared(net), json!([["10.0.0.1/24", "10.1.0.1/24"], ["lanp1"]]), "{at}: {}", h.fake.data("status", "default"));
+                teardown("guest")(h).unwrap();
+                assert_eq!(shared(net), json!([[], []]), "{at}: {}", h.fake.data("status", "guest"));
+                teardown("default")(h).unwrap();
+                assert_eq!(lan_holds(net, h), before, "{at}: {}", h.fake.data("status", "guest"));
+            });
+        }
+        // The other one first.
+        interrupt_everywhere(start, |h| drop(teardown("guest")(h)), |net, h, at| {
+            teardown("guest")(h).unwrap();
+            assert_eq!(shared(net), json!([["10.0.0.1/24", "10.0.9.1/24"], ["lanp0", "lanp1"]]), "{bridge}, {at}: {}", h.fake.data("status", "guest"));
+            teardown("default")(h).unwrap();
+            assert_eq!(lan_holds(net, h), before, "{bridge}, {at}");
+        });
+    }
+}
+
+/// A LAN that was taken down keeps its profile, and nothing by it.
+#[test]
+fn a_lan_that_is_down_holds_no_bridge() {
+    let (net, mut h) = interruptible_lan();
+    let before = lan_holds(&net, &h);
+    for lan in ["default", "guest"] {
+        h.action("apply_network", json!({"lan_id": lan, "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"]})).unwrap();
+    }
+    for lan in ["guest", "default"] {
+        h.action("teardown", json!({"lan_id": lan})).unwrap();
+    }
+    assert_eq!(lan_holds(&net, &h), before);
+    assert_eq!(h.fake.data("status", "guest")["bridge_delete_skip_reason"], "another LAN uses this bridge");
+
+    // One that never was up neither, while one that only got disabled does,
+    // on the bridge it was up on.
+    for (guest_was_up, guest_bridge, left) in [(false, "brlan0", false), (true, "brlan0", true), (true, "brguest", false)] {
+        let (net, mut h) = interruptible_lan();
+        let guest = json!({"lan_id": "guest", "bridge": guest_bridge, "ports": ["lanp1"], "addresses": ["10.0.1.1/24"]});
+        h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"]})).unwrap();
+        if guest_was_up {
+            h.action("apply_network", guest.clone()).unwrap();
+        }
+        let mut profile = h.fake.record("profiles", "guest").map_or(guest, |record| record["data"].clone());
+        profile["bridge"] = json!("brlan0");
+        h.fake.put_record("profiles", "guest", profile, false);
+        h.reconcile().unwrap();
+        assert_eq!(h.fake.data("status", "guest")["phase"], "disabled");
+        h.action("teardown", json!({"lan_id": "default"})).unwrap();
+        let on = |bridge: &str| net.lock().unwrap().links.contains_key(bridge);
+        assert_eq!(on("brlan0"), left, "guest was up: {guest_was_up} on {guest_bridge}, {}", h.fake.data("status", "default"));
+        assert_eq!(on("brguest"), guest_bridge == "brguest", "it is still the guest's");
+    }
+}
+
+/// A bridge that is to stay is nobody's to delete, the host's included, when
+/// the plugin goes: also when its first apply was cut off or failed.
+#[test]
+fn a_preserved_bridge_is_given_up_however_the_first_apply_ended() {
+    let keep = applied(json!({"bridge": "brkeep", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"], "preserve_bridge": true}));
+    let check = |net: &Arc<Mutex<Net>>, h: &mut Harness<LanCore>, at: &str| {
+        keep(h).unwrap();
+        assert!(net.lock().unwrap().owned.is_empty(), "{at}: {}", h.fake.data("status", "default"));
+        h.action("teardown", json!({"lan_id": "default"})).unwrap();
+        assert!(net.lock().unwrap().links.contains_key("brkeep"), "{at}");
+    };
+    interrupt_everywhere(interruptible_lan, |h| drop(keep(h)), |net, h, at| check(net, h, at));
+
+    let (net, mut h) = interruptible_lan();
+    let release = h.fake.clone();
+    release.adapter("net.link.release", |_| Err("net.link.release: database is locked".to_string()));
+    assert!(keep(&mut h).is_err());
+    let m = net.clone();
+    release.adapter("net.link.release", move |args| Ok(json!(m.lock().unwrap().owned.remove(args[0].as_str().unwrap()))));
+    check(&net, &mut h, "after a failed apply");
+
+    // The teardown does it too, when no apply comes any more.
+    let release = |net: &Arc<Mutex<Net>>, h: &Harness<LanCore>, works: bool| {
+        let m = net.clone();
+        h.fake.adapter("net.link.release", move |args| match works {
+            true => Ok(json!(m.lock().unwrap().owned.remove(args[0].as_str().unwrap()))),
+            false => Err("net.link.release: database is locked".to_string()),
+        });
+    };
+    let created = applied(json!({"bridge": "brkeep", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"], "preserve_bridge": false}));
+    for (what, apply) in [("a first apply that failed", &keep as Step), ("a teardown that says so first", &created as Step)] {
+        let (net, mut h) = interruptible_lan();
+        release(&net, &h, false);
+        drop(apply(&mut h));
+        assert!(!net.lock().unwrap().owned.is_empty(), "{what}");
+        for (works, phase) in [(false, "delete_partial"), (true, "deleted")] {
+            release(&net, &h, works);
+            h.action("teardown", json!({"lan_id": "default", "preserve_bridge": true})).unwrap();
+            assert_eq!(h.fake.data("status", "default")["phase"], phase, "{what}");
+        }
+        let n = net.lock().unwrap();
+        assert!(n.owned.is_empty() && n.links.contains_key("brkeep"), "{what}");
+    }
+}
+
+/// An address or a port the kernel would not let go of when the profile
+/// moved on is tried again, not forgotten.
+#[test]
+fn what_could_not_be_removed_is_tried_again() {
+    let (net, mut h) = interruptible_lan();
+    let before = lan_holds(&net, &h);
+    let fake = h.fake.clone();
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "vmbr9", "ports": ["lanp0", "lanp1"], "addresses": ["10.0.0.1/24"], "preserve_bridge": false})).unwrap();
+    for method in ["net.addr.delete", "net.link.clearMaster"] {
+        h.fake.adapter(method, move |_| Err(format!("{method}: device or resource busy")));
+    }
+    h.action("apply_network", json!({"lan_id": "default", "bridge": "brlan0", "ports": ["lanp0"], "addresses": ["10.0.0.1/24"]})).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!(status["phase"], "partial", "{status}");
+    let m = net.clone();
+    fake.adapter("net.addr.delete", move |args| {
+        let mut n = m.lock().unwrap();
+        let link = n.links.get_mut(args[0]["interface"].as_str().unwrap()).unwrap();
+        let mut addresses = js::array(&link["addresses"]);
+        addresses.retain(|held| *held != args[0]["cidr"]);
+        link["addresses"] = json!(addresses);
+        Ok(Value::Null)
+    });
+    let m = net.clone();
+    fake.adapter("net.link.clearMaster", move |args| {
+        m.lock().unwrap().links.get_mut(args[0].as_str().unwrap()).unwrap().as_object_mut().unwrap().remove("master_name");
+        Ok(Value::Null)
+    });
+    h.fire_timer(REPAIR_TIMER).unwrap();
+    let status = h.fake.data("status", "default");
+    assert_eq!((status["phase"].clone(), status.get("pending"), status.get("left_bridges")), (json!("applied"), None, None), "{status}");
+    {
+        let n = net.lock().unwrap();
+        assert_eq!((n.links["lanp0"]["master_name"].clone(), n.links["lanp1"].get("master_name")), (json!("brlan0"), None));
+        assert_eq!(n.links["vmbr9"]["addresses"], json!(["10.9.9.1/24"]));
+    }
+    h.action("teardown", json!({"lan_id": "default"})).unwrap();
+    assert_eq!(lan_holds(&net, &h), before);
 }
