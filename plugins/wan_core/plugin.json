@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "wan_core",
   "name": "WAN Core",
-  "version": "1.8.8",
+  "version": "1.8.9",
   "kind": "control",
   "stability": "stable",
   "description": "Protocol-neutral WAN adapter with direct and kernel-segmented Linux L3 handoff modes.",
@@ -120,7 +120,7 @@
           ],
           "runtime_update": "manual",
           "max_records": 32,
-          "max_record_bytes": 32768
+          "max_record_bytes": 262144
         }
       ],
       "actions": [

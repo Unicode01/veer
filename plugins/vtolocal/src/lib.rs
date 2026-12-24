@@ -109,32 +109,35 @@ fn teardown_link(host: &Host, teardown: &Value) -> Result<()> {
     let key = js::text(&teardown["profile_key"]);
     let previous = previous_status(host, &key)?;
     host.resources_set("links", &key, teardown, false)?;
-    let previous_teardown = teardown_previous_state(&previous);
-    let teardown_target = if !safe_iface_name(g(&previous_teardown, "local_interface")).is_empty() {
-        teardown_profile(&previous_teardown)
-    } else {
-        teardown_profile(teardown)
-    };
-    let cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_target);
+    let link = boundary(&previous);
+    let local = js::text(&link["name"]);
+    let managed = link_managed(host, &previous)?;
+    let mut held = held(&previous);
+    held.remove(host);
     let mut delete_error = String::new();
-    let delete_target = if managed_link_proven(&previous_teardown) { safe_iface_name(g(&previous_teardown, "local_interface")) } else { String::new() };
-    let delete_skipped = delete_target.is_empty();
-    if !delete_target.is_empty() {
-        if let Err(err) = host.call("net.link.delete", json!([delete_target])) {
-            delete_error = err.to_string();
+    if managed {
+        match delete_link(host, &local) {
+            Ok(()) => held.forget_link(&local),
+            Err(err) => delete_error = err.to_string(),
         }
     }
+    held.remove_links(host, &link)?;
+    let cleanup_errors = held.errors();
     let mut status = json!({
         "phase": "deleted",
         "profile_key": key,
-        "local_interface": if delete_target.is_empty() { teardown["local_interface"].clone() } else { json!(delete_target) },
+        "local_interface": if managed { json!(local) } else { teardown["local_interface"].clone() },
         "cleanup_errors": cleanup_errors,
-        "managed_link": js::is_true(g(&previous_teardown, "managed_link")) || !delete_target.is_empty(),
-        "link_delete_skipped": delete_skipped,
+        // Until it is deleted: a repeat has nothing to look for then.
+        "managed_link": managed && !delete_error.is_empty(),
+        "link_delete_skipped": !managed,
     });
-    if delete_skipped {
-        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
+    if !managed {
+        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous));
     }
+    let mut own = Installed::default();
+    own.add_link(link);
+    held.without(&own).set_pending(&mut status);
     if !delete_error.is_empty() {
         status["phase"] = json!("delete_failed");
         status["last_error"] = json!(delete_error);
@@ -210,12 +213,18 @@ fn load_profile(host: &Host, payload: &Value) -> Result<Value> {
 fn apply_profile(host: &Host, profile: &Value) -> Result<()> {
     let key = js::text(&profile["profile_key"]);
     let local_interface = js::text(&profile["local_interface"]);
-    let previous = previous_status(host, &key)?;
+    let mut wanted = Installed::listed(&local_interface, profile);
+    wanted.add_link(boundary(profile));
+    let previous = claim(host, profile, previous_status(host, &key)?, &wanted)?;
+    let changed = boundary(&previous) != boundary(profile);
+    let same_managed_link = !changed && managed_link_proven(&previous);
     let result = host.call("net.link.ensureDummy", json!([{"name": local_interface, "mtu": profile["mtu"], "up": true}]))?;
     let created = js::is_true(g(&result, "created"));
-    let same_managed_link = managed_link_proven(&previous) && safe_iface_name(g(&previous, "local_interface")) == local_interface;
-    let changed = managed_link_changed(&previous, profile);
-    let mut cleanup_errors = if !changed { cleanup_managed_state(host, &previous, profile) } else { Vec::new() };
+    let managed = created || same_managed_link || owns_link(host, &local_interface)?;
+    let mut stale = held(&previous).without(&wanted);
+    if !changed {
+        stale.remove(host);
+    }
     let configured = replace_addrs(host, &local_interface, &js::array(&profile["addresses"]))
         .and_then(|()| replace_routes(host, &local_interface, &js::array(&profile["routes"])));
     if let Err(err) = configured {
@@ -224,11 +233,12 @@ fn apply_profile(host: &Host, profile: &Value) -> Result<()> {
         }
         return Err(err);
     }
+    // The old link carries the traffic until the new one is there.
+    stale.remove_links(host, &Value::Null)?;
     if changed {
-        cleanup_errors.extend(cleanup_managed_state(host, &previous, profile));
-        cleanup_errors.extend(cleanup_managed_link_replacement(host, &previous, profile));
+        stale.remove(host);
     }
-    let status = json!({
+    let mut status = json!({
         "phase": "applied",
         "profile_key": key,
         "local_interface": result["link"]["name"],
@@ -236,12 +246,13 @@ fn apply_profile(host: &Host, profile: &Value) -> Result<()> {
         "mtu": profile["mtu"],
         "addresses": profile["addresses"],
         "routes": profile["routes"],
-        "cleanup_errors": cleanup_errors,
-        "managed_link": created || same_managed_link,
+        "cleanup_errors": stale.errors(),
+        "managed_link": managed,
         "route_count": js::array(&profile["routes"]).len(),
         "pipeline_ingress_interface": local_interface,
         "pipeline_egress_interface": local_interface,
     });
+    stale.set_pending(&mut status);
     set_record_if_changed(host, "status", &key, &status, true)
 }
 
@@ -249,38 +260,54 @@ fn previous_status(host: &Host, key: &str) -> Result<Value> {
     host.resources_data("status", key)
 }
 
-fn cleanup_managed_state(host: &Host, previous: &Value, profile: &Value) -> Vec<String> {
-    let mut errors = Vec::new();
-    let phase = js::text(g(previous, "phase"));
-    if phase != "applied" && phase != "error" {
-        return errors;
-    }
-    cleanup_removed_addrs(host, g(previous, "local_interface"), g(previous, "addresses"), g(profile, "local_interface"), g(profile, "addresses"), &mut errors);
-    cleanup_removed_routes(host, g(previous, "local_interface"), g(previous, "routes"), g(profile, "local_interface"), g(profile, "routes"), &mut errors);
-    errors
+/// The dummy a profile or a status names.
+fn boundary(data: &Value) -> Value {
+    json!({"name": safe_iface_name(g(data, "local_interface"))})
 }
 
-fn cleanup_managed_link_replacement(host: &Host, previous: &Value, profile: &Value) -> Vec<String> {
-    let mut errors = Vec::new();
-    if !managed_link_proven(previous) || !managed_link_changed(previous, profile) {
-        return errors;
+/// Whether VToLocal created the dummy the status names. The host's books say
+/// so also when the apply that created it was cut off before its status.
+fn link_managed(host: &Host, status: &Value) -> Result<bool> {
+    let local = safe_iface_name(g(status, "local_interface"));
+    if local.is_empty() || js::text(g(status, "phase")) == "deleted" {
+        return Ok(false);
     }
-    let local = safe_iface_name(g(previous, "local_interface"));
-    if local.is_empty() {
-        return errors;
-    }
-    if let Err(err) = host.call("net.link.delete", json!([local])) {
-        errors.push(format!("old dummy {local}: {err}"));
-    }
-    errors
+    Ok(managed_link_proven(status) || owns_link(host, &local)?)
 }
 
-fn managed_link_changed(previous: &Value, profile: &Value) -> bool {
-    let previous_local = safe_iface_name(g(previous, "local_interface"));
-    if previous_local.is_empty() {
-        return false;
+/// What may be in the kernel for the link of `status`: what it lists, and
+/// what an unfinished run was about to add or could not remove.
+fn held(status: &Value) -> Installed {
+    let mut held = Installed::pending(status);
+    if js::text(g(status, "phase")) != "deleted" {
+        held.extend(Installed::listed(&safe_iface_name(g(status, "local_interface")), status));
+        held.add_link(boundary(status));
     }
-    previous_local != safe_iface_name(g(profile, "local_interface"))
+    held
+}
+
+/// Stores what is about to be added, before it is added: the handler may be
+/// cut off at any host call from here on, and the next one starts from this.
+/// Returns the status as it is stored then; with nothing new it writes
+/// nothing.
+fn claim(host: &Host, profile: &Value, previous: Value, wanted: &Installed) -> Result<Value> {
+    let key = js::text(&profile["profile_key"]);
+    let fresh = safe_iface_name(g(&previous, "local_interface")).is_empty() || js::text(g(&previous, "phase")) == "deleted";
+    let mut claimed = if fresh {
+        json!({"phase": "applying", "profile_key": key, "local_interface": profile["local_interface"], "managed_link": false})
+    } else {
+        previous.clone()
+    };
+    let new = wanted.clone().without(&held(&claimed)).without(&held(&previous));
+    if !fresh && new.is_empty() {
+        return Ok(previous);
+    }
+    let mut pending = Installed::pending(&previous);
+    pending.extend(new);
+    pending.set_pending(&mut claimed);
+    let enabled = !fresh && host.resources_get("status", &key)?.is_some_and(|record| !js::is_false(g(&record, "enabled")));
+    set_record_if_changed(host, "status", &key, &claimed, enabled)?;
+    Ok(claimed)
 }
 
 fn managed_link_proven(previous: &Value) -> bool {
@@ -288,24 +315,10 @@ fn managed_link_proven(previous: &Value) -> bool {
 }
 
 fn link_delete_skip_reason(previous: &Value) -> &'static str {
-    if js::is_true(g(previous, "managed_link")) && js::text(g(previous, "phase")) == "deleted" {
+    if js::text(g(previous, "phase")) == "deleted" {
         return "previous vtolocal status already deleted this plugin-managed dummy";
     }
     "no previous vtolocal status proves this dummy was plugin-managed"
-}
-
-fn teardown_profile(profile: &Value) -> Value {
-    json!({"local_interface": profile["local_interface"], "addresses": [], "routes": []})
-}
-
-fn teardown_previous_state(previous: &Value) -> Value {
-    json!({
-        "phase": js::or(g(previous, "phase"), &json!("")),
-        "managed_link": js::is_true(g(previous, "managed_link")),
-        "local_interface": js::or(g(previous, "local_interface"), &json!("")),
-        "addresses": js::array(g(previous, "addresses")),
-        "routes": js::array(g(previous, "routes")),
-    })
 }
 
 fn validate_local_iface(value: &str) -> Result<String> {
@@ -388,16 +401,18 @@ fn normalize_profile(key: &str, raw: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
-    use veer_plugin::testing::{FakeHost, Harness};
+    use veer_plugin::testing::{interrupt_everywhere, FakeHost, Harness};
 
     use super::*;
 
     #[derive(Default)]
     struct Kernel {
         links: BTreeMap<String, (u64, i64, Vec<String>)>,
+        /// The host's books: the links this plugin created.
+        owned: BTreeSet<String>,
         routes: BTreeMap<String, Value>,
         next: u64,
     }
@@ -415,6 +430,7 @@ mod tests {
                 let index = k.next;
                 k.next += 1;
                 k.links.insert(name.clone(), (index, mtu, Vec::new()));
+                k.owned.insert(name.clone());
             }
             let link = k.links.get_mut(&name).unwrap();
             link.1 = mtu;
@@ -422,7 +438,23 @@ mod tests {
         });
         let m = k.clone();
         fake.adapter("net.link.delete", move |args| {
-            m.lock().unwrap().links.remove(args[0].as_str().unwrap()).map(|_| Value::Null).ok_or_else(|| "link not found".to_string())
+            let mut k = m.lock().unwrap();
+            if !k.owned.remove(args[0].as_str().unwrap()) {
+                return Err("net.link.delete: only links created and owned by this plugin may be deleted".to_string());
+            }
+            k.routes.retain(|_, route| route["dev"] != args[0]);
+            k.links.remove(args[0].as_str().unwrap());
+            Ok(Value::Null)
+        });
+        let m = k.clone();
+        fake.adapter("net.link.get", move |args| {
+            let k = m.lock().unwrap();
+            let link = k.links.get(args[0].as_str().unwrap()).ok_or("link not found")?;
+            Ok(json!({"name": args[0], "ifindex": link.0, "mtu": link.1}))
+        });
+        let m = k.clone();
+        fake.adapter("net.link.owned", move |_| {
+            Ok(json!(m.lock().unwrap().owned.iter().map(|name| json!({"name": name, "namespace": "host"})).collect::<Vec<_>>()))
         });
         let m = k.clone();
         fake.adapter("net.addr.replace", move |args| {
@@ -562,9 +594,10 @@ mod tests {
 
     #[test]
     fn teardown_marks_delete_partial_on_unmanaged_cleanup_error_and_disabled_errors_are_isolated() {
-        let (_, mut h) = fixture();
+        let (k, mut h) = fixture();
         h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"]})).unwrap();
         h.fake.edit_record("status", "lab", |data| data["managed_link"] = json!(false));
+        k.lock().unwrap().owned.clear();
         h.fake.adapter("net.addr.delete", |_| Err("EPERM".to_string()));
         h.action("teardown", json!({"profile_key": "lab"})).unwrap();
         let status = h.fake.data("status", "lab");
@@ -579,5 +612,92 @@ mod tests {
         h.reconcile().unwrap();
         assert_eq!(h.fake.data("status", "bad_disabled")["phase"], "error");
         assert_eq!(h.fake.data("status", "good")["phase"], "applied");
+    }
+
+    /// The host refuses to delete a link that is not in its books, also one
+    /// that is gone because an earlier teardown deleted it.
+    #[test]
+    fn a_teardown_of_a_dummy_that_is_gone_is_done() {
+        let (k, mut h) = fixture();
+        h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"]})).unwrap();
+        let mut gone = k.lock().unwrap();
+        gone.links.clear();
+        gone.owned.clear();
+        drop(gone);
+        h.action("teardown", json!({"profile_key": "lab"})).unwrap();
+        let status = h.fake.data("status", "lab");
+        assert_eq!((status["phase"].clone(), status["managed_link"].clone()), (json!("deleted"), json!(false)), "{status}");
+    }
+
+    #[test]
+    fn an_apply_of_something_in_place_writes_no_record() {
+        let (_, mut h) = fixture();
+        h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"], "routes": [{"dst": "10.9.0.0/24"}]})).unwrap();
+        h.fake.clear_calls();
+        h.fire_timer(REPAIR_TIMER).unwrap();
+        assert!(h.fake.calls_to("resources.set").is_empty(), "{:?}", h.fake.call_names());
+    }
+
+    /// What is about to be added is stored beside what is there.
+    #[test]
+    fn a_link_with_as_many_routes_as_its_record_takes_fits_the_status() {
+        let (k, mut h) = fixture();
+        for net in [100, 110] {
+            let routes: Vec<Value> = (0..640).map(|index| json!({"dst": format!("{net}.{}.{}.0/24", index / 256, index % 256)})).collect();
+            h.action("apply", json!({"profile_key": "lab", "local_interface": "veerl0", "addresses": ["169.254.1.1/32"], "routes": routes})).unwrap();
+            assert_eq!((h.fake.data("status", "lab")["phase"].clone(), k.lock().unwrap().routes.len()), (json!("applied"), 640));
+        }
+        assert!(h.fake.data("links", "lab").to_string().len() > 14_000);
+    }
+
+    /// Every way of changing a link, interrupted at every host call: with
+    /// the same change or another one after it the kernel holds that one,
+    /// and after a teardown nothing.
+    #[test]
+    fn a_change_interrupted_anywhere_is_caught_up_with() {
+        let apply = |payload: Value| move |h: &mut Harness<VToLocal>| h.action("apply", js::merge(&json!({"profile_key": "lab"}), &payload)).map(|_| ());
+        let first = apply(json!({"local_interface": "veerl0", "addresses": ["169.254.1.1/32"], "routes": [{"dst": "10.9.0.0/24"}]}));
+        let other = apply(json!({"addresses": ["169.254.1.2/32", "169.254.1.3/32"], "routes": [{"dst": "10.8.0.0/24"}]}));
+        let moved = apply(json!({"local_interface": "veerl1", "addresses": ["169.254.1.2/32"]}));
+        let last = apply(json!({"local_interface": "veerl0", "addresses": ["169.254.1.9/32"], "routes": [{"dst": "10.7.0.0/24"}]}));
+        let teardown = |h: &mut Harness<VToLocal>| h.action("teardown", json!({"profile_key": "lab"})).map(|_| ());
+        type Step<'a> = &'a dyn Fn(&mut Harness<VToLocal>) -> Result<()>;
+        let holds = |k: &Arc<Mutex<Kernel>>| {
+            let k = k.lock().unwrap();
+            let links: Vec<Value> = k.links.iter().map(|(name, (_, mtu, addresses))| json!([name, mtu, addresses])).collect();
+            json!([links, k.routes.keys().collect::<Vec<_>>()])
+        };
+        let cases: [(&[Step], Step); 4] = [(&[], &first), (&[&first], &other), (&[&first], &moved), (&[&first], &teardown)];
+        for (before, step) in cases {
+            let start = || {
+                let (k, mut h) = fixture();
+                for step in before {
+                    step(&mut h).unwrap();
+                }
+                (k, h)
+            };
+            for next in [Some(step), Some(&last as Step), None] {
+                let expected = next.map(|next| {
+                    let (k, mut h) = start();
+                    step(&mut h).unwrap();
+                    next(&mut h).unwrap();
+                    holds(&k)
+                });
+                interrupt_everywhere(start, |h| drop(step(h)), |k, h, at| {
+                    if let Some(next) = next {
+                        next(h).unwrap_or_else(|err| panic!("{at}: next: {err}"));
+                        // The safety repair, when there is one.
+                        if h.fake.timer(REPAIR_TIMER).is_some() {
+                            h.fire_timer(REPAIR_TIMER).unwrap();
+                        }
+                        assert_eq!(Some(holds(k)), expected, "{at}: {}", h.fake.data("status", "lab"));
+                    }
+                    for _ in 0..2 {
+                        teardown(h).unwrap_or_else(|err| panic!("{at}: teardown: {err}"));
+                    }
+                    assert_eq!(holds(k), json!([[], []]), "{at}: {}", h.fake.data("status", "lab"));
+                });
+            }
+        }
     }
 }

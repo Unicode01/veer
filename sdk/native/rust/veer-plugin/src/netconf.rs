@@ -359,6 +359,260 @@ pub fn cleanup_removed_neighbors(host: &Host, previous_dev: &Value, previous_nei
     }
 }
 
+/// The order in which things are taken away: rules first, so nothing is sent
+/// to a table that is being emptied, and links last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Rule,
+    Address,
+    Route,
+    Neighbor,
+    Link,
+}
+
+impl Kind {
+    const ALL: [(Kind, &'static str); 5] =
+        [(Kind::Rule, "rules"), (Kind::Address, "addresses"), (Kind::Route, "routes"), (Kind::Neighbor, "neighbors"), (Kind::Link, "links")];
+}
+
+#[derive(Clone, Debug)]
+struct Item {
+    request: Value,
+    error: Option<String>,
+}
+
+/// What a plugin may have in the kernel for one of its records: rules,
+/// addresses, routes and neighbors as the requests that take them away, and
+/// links by name.
+///
+/// A handler can be cut off after any host call, so a status written at the
+/// end does not know what an unfinished one did. A plugin therefore stores
+/// what it is about to add before it adds it, and forgets an item when it is
+/// known to be gone. The host does not mind deleting what is not there.
+#[derive(Clone, Debug, Default)]
+pub struct Installed {
+    items: BTreeMap<(Kind, String), Item>,
+}
+
+impl Installed {
+    /// The `addresses`, `routes`, `rules` and `neighbors` of a profile or
+    /// status whose link is `interface`.
+    pub fn listed(interface: &str, data: &Value) -> Self {
+        let mut out = Self::default();
+        let interface = safe_iface_name(&json!(interface));
+        if !interface.is_empty() {
+            for cidr in cidr_list(g(data, "addresses")) {
+                out.add(Kind::Address, json!({"interface": interface, "cidr": cidr}));
+            }
+        }
+        js::array(g(data, "routes")).iter().filter_map(|route| route_request(&interface, route)).for_each(|request| out.add(Kind::Route, request));
+        js::array(g(data, "rules")).iter().filter_map(rule_request).for_each(|request| out.add(Kind::Rule, request));
+        js::array(g(data, "neighbors")).iter().filter_map(|neighbor| neighbor_request(&interface, neighbor)).for_each(|request| out.add(Kind::Neighbor, request));
+        out
+    }
+
+    /// `pending` of a status: what may be in the kernel besides what the
+    /// status lists.
+    pub fn pending(status: &Value) -> Self {
+        let value = g(status, "pending");
+        let mut out = Self::default();
+        for (kind, field) in Kind::ALL {
+            for item in js::array(g(value, field)) {
+                let request = match kind {
+                    Kind::Rule => rule_request(&item),
+                    Kind::Route => route_request("", &item),
+                    Kind::Neighbor => neighbor_request("", &item),
+                    Kind::Address => Some(item).filter(|item| !safe_iface_name(g(item, "interface")).is_empty() && !js::text(g(item, "cidr")).is_empty()),
+                    Kind::Link => Some(item).filter(|item| !safe_iface_name(g(item, "name")).is_empty()),
+                };
+                if let Some(request) = request {
+                    out.add(kind, request);
+                }
+            }
+        }
+        out
+    }
+
+    /// Makes these the `pending` of a status. Usually there are none, and no
+    /// such field.
+    pub fn set_pending(&self, status: &mut Value) {
+        let mut out = json!({});
+        for (kind, field) in Kind::ALL {
+            let items: Vec<&Value> = self.of(kind).collect();
+            if !items.is_empty() {
+                out[field] = json!(items);
+            }
+        }
+        if !self.is_empty() {
+            status["pending"] = out;
+        } else if let Some(status) = status.as_object_mut() {
+            status.remove("pending");
+        }
+    }
+
+    fn of(&self, kind: Kind) -> impl Iterator<Item = &Value> {
+        self.items.iter().filter(move |((of, _), _)| *of == kind).map(|(_, item)| &item.request)
+    }
+
+    fn add(&mut self, kind: Kind, request: Value) {
+        let key = match kind {
+            Kind::Rule => rule_key(&request),
+            Kind::Route => route_key(&request),
+            Kind::Neighbor => neighbor_key(&request),
+            Kind::Address | Kind::Link => js::stable_json(&request),
+        };
+        self.items.entry((kind, key)).or_insert(Item { request, error: None });
+    }
+
+    /// Adds a link: its `name`, and whatever else tells it from another link
+    /// of that name.
+    pub fn add_link(&mut self, link: Value) {
+        if !safe_iface_name(g(&link, "name")).is_empty() {
+            self.add(Kind::Link, link);
+        }
+    }
+
+    pub fn links(&self) -> Vec<Value> {
+        self.of(Kind::Link).cloned().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        for (key, item) in other.items {
+            self.items.entry(key).or_insert(item);
+        }
+    }
+
+    /// The items `other` does not have.
+    pub fn without(mut self, other: &Self) -> Self {
+        self.items.retain(|key, _| !other.items.contains_key(key));
+        self
+    }
+
+    /// Drops what goes with a link: the link itself, and its addresses,
+    /// routes and neighbors. A rule stays, also when it names the link.
+    pub fn forget_link(&mut self, name: &str) {
+        self.items.retain(|(kind, _), item| match kind {
+            Kind::Rule => true,
+            Kind::Address | Kind::Neighbor => js::text(g(&item.request, "interface")) != name,
+            Kind::Route => js::text(g(&item.request, "dev")) != name,
+            Kind::Link => js::text(g(&item.request, "name")) != name,
+        });
+    }
+
+    /// Deletes the rules, addresses, routes and neighbors. What is left could
+    /// not be deleted, see `errors`.
+    pub fn remove(&mut self, host: &Host) {
+        self.remove_those(host, |_, _| true);
+    }
+
+    fn remove_those(&mut self, host: &Host, goes: impl Fn(Kind, &Value) -> bool) {
+        self.items.retain(|(kind, _), item| {
+            let request = &item.request;
+            if !goes(*kind, request) {
+                return true;
+            }
+            let field = |name: &str| js::string(g(request, name));
+            let (method, what) = match kind {
+                Kind::Rule => ("net.rule.delete", format!("rule priority {}", field("priority"))),
+                Kind::Address => ("net.addr.delete", format!("addr {} {}", field("interface"), field("cidr"))),
+                Kind::Route => ("net.route.delete", format!("route {} dev {}", field("dst"), field("dev"))),
+                Kind::Neighbor => ("net.neigh.delete", format!("neighbor {} dev {}", field("ip"), field("interface"))),
+                Kind::Link => return true,
+            };
+            let Err(err) = host.call(method, json!([request])) else {
+                return false;
+            };
+            // Its link took it along. A rule stays without the link it names:
+            // it matches nothing until there is one of that name again. The
+            // host takes no request with such a name and deletes the rule
+            // when the plugin goes; `remove_links` keeps a link whose rules
+            // are there.
+            if link_missing(&err) {
+                if *kind == Kind::Rule {
+                    host.warn(&format!("{what} cannot be deleted without the link it names: {err}"));
+                }
+                return false;
+            }
+            item.error = Some(format!("{what}: {err}"));
+            true
+        });
+    }
+
+    /// Deletes the links the host's books name as the plugin's own, except
+    /// `keep`. One that is not, or is no longer, is dropped from the list.
+    /// The rules that name a link go before it, and as long as one is left
+    /// the link stays.
+    pub fn remove_links(&mut self, host: &Host, keep: &Value) -> Result<()> {
+        for link in self.links().iter().filter(|link| *link != keep) {
+            let name = js::text(g(link, "name"));
+            if !owns_link(host, &name)? {
+                self.items.remove(&(Kind::Link, js::stable_json(link)));
+                continue;
+            }
+            self.remove_those(host, |kind, request| kind == Kind::Rule && rule_names(request, &name));
+            if self.has_rule_naming(&name) {
+                self.link_failed(link, format!("old link {name}: a rule that names it is still there"));
+                continue;
+            }
+            match delete_link(host, &name) {
+                Ok(()) => self.forget_link(&name),
+                Err(err) => self.link_failed(link, format!("old link {name}: {err}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether one of the rules names the link.
+    pub fn has_rule_naming(&self, name: &str) -> bool {
+        self.of(Kind::Rule).any(|rule| rule_names(rule, name))
+    }
+
+    /// Notes why a link could not be deleted.
+    pub fn link_failed(&mut self, link: &Value, error: String) {
+        self.add_link(link.clone());
+        if let Some(item) = self.items.get_mut(&(Kind::Link, js::stable_json(link))) {
+            item.error = Some(error);
+        }
+    }
+
+    /// Why the items that could not be deleted are still there.
+    pub fn errors(&self) -> Vec<String> {
+        self.items.values().filter_map(|item| item.error.clone()).collect()
+    }
+}
+
+fn rule_names(rule: &Value, link: &str) -> bool {
+    ["iif", "oif"].iter().any(|field| js::text(g(rule, field)) == link)
+}
+
+fn link_missing(err: &crate::Error) -> bool {
+    err.to_string().to_lowercase().contains("link not found")
+}
+
+/// Whether the host's books name the link as one this plugin created. They
+/// know it from the moment the link is there.
+pub fn owns_link(host: &Host, name: &str) -> Result<bool> {
+    let owned = host.call("net.link.owned", json!([]))?;
+    Ok(js::array(&owned).iter().any(|link| js::text(g(link, "name")) == name && matches!(js::text(g(link, "namespace")).as_str(), "" | "host")))
+}
+
+/// Deletes a link the plugin created. With one that is gone nothing is left
+/// to do. One that is there stays an error, also when the host's books name
+/// another owner: called done it would be left behind for good.
+pub fn delete_link(host: &Host, name: &str) -> Result<()> {
+    let Err(err) = host.call("net.link.delete", json!([name])) else {
+        return Ok(());
+    };
+    match host.call("net.link.get", json!([name])) {
+        Err(missing) if link_missing(&missing) => Ok(()),
+        _ => Err(err),
+    }
+}
+
 /// Writes a record unless the stored one already has the same data (ignoring
 /// updated_at fields) and enabled flag.
 pub fn set_record_if_changed(host: &Host, resource: &str, key: &str, data: &Value, enabled: bool) -> Result<()> {
