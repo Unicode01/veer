@@ -2201,9 +2201,10 @@
   }
   // What a refresh did to the outlets bound to the subscription.
   function subSyncMessage(s) {
-    const restarted=s.restarted || [], unchanged=s.unchanged || [], failed=s.failed || [];
-    const rebuilt=(s.updated || []).filter(k=>!unchanged.includes(k) && !restarted.includes(k) && !failed.includes(k));
+    const restarted=s.restarted || [], unchanged=s.unchanged || [], failed=s.failed || [], waiting=s.waiting || [];
+    const rebuilt=(s.updated || []).filter(k=>![unchanged,restarted,failed,waiting].some(list=>list.includes(k)));
     if (failed.length) return ['sub.sync.failed',{keys:failed.join(', ')},'warning'];
+    if (waiting.length) return ['sub.sync.waiting',{keys:waiting.join(', ')}];
     if (restarted.length) return ['sub.sync.restarted',{keys:restarted.join(', ')}];
     if (rebuilt.length) return ['sub.sync.rebuilt',{keys:rebuilt.join(', ')}];
     return [s.nodes_changed?'sub.sync.nodes':'sub.sync.unchanged'];

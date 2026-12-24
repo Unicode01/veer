@@ -96,7 +96,17 @@ struct World {
     vnet_header: bool,
     legacy_net_info: bool,
     procs: BTreeMap<String, Value>,
+    /// What each process was started with, and by which plugin instance.
+    owners: BTreeMap<String, (Value, u64)>,
+    /// Raised by an update of the plugin: the host then lets the old
+    /// instance's processes end.
+    instance: u64,
     specs: Vec<Value>,
+    /// The process id of every core that really began to run.
+    started: Vec<String>,
+    /// A core starts at the present time, not long ago: its TUN is not
+    /// overdue yet.
+    starts_now: bool,
     delayed: bool,
     secrets: BTreeMap<String, String>,
     map: BTreeMap<String, String>,
@@ -385,10 +395,20 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
     fake.adapter("process.start", move |args| {
         let mut st = s.lock().unwrap();
         let spec = args[0].clone();
-        st.specs.push(spec.clone());
         let id = js::string(&spec["id"]);
+        // As the host: only the instance that started it, with what it was
+        // started with, gets a process as it is.
+        let mut identity = spec.clone();
+        identity.as_object_mut().unwrap().remove("files");
+        let owner = (identity, st.instance);
+        if st.procs.contains_key(&id) && st.owners.get(&id).is_some_and(|started| *started != owner) {
+            return Err("process id is already owned by another specification or generation; stop it first".to_string());
+        }
+        st.specs.push(spec.clone());
         if !st.procs.contains_key(&id) {
-            let started = 1000 * st.specs.len() as u64;
+            st.started.push(id.clone());
+            st.owners.insert(id.clone(), owner);
+            let started = if st.starts_now { crate::now() as u64 } else { 1000 * st.specs.len() as u64 };
             st.procs.insert(id.clone(), json!({"id": id, "state": "running", "pid": 100, "starts": 1, "started_at": started}));
             if !st.delayed {
                 let index = st.next;
@@ -409,6 +429,7 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         p["starts"] = json!(js::number(&p["starts"]) as u64 + 1);
         p["started_at"] = json!(js::number(&p["started_at"]) as u64 + 1000);
         st.procs.insert(id.clone(), p.clone());
+        st.started.push(id.clone());
         let name = format!("vtun{}", &id[4..]);
         st.links.retain(|l| l["ifname"] != json!(name));
         let index = st.next;
@@ -2626,11 +2647,15 @@ fn vpn_recovers_chained_exits_front_first_and_rebinds_on_a_rebuilt_front() {
     h.st().links.clear();
     h.st().procs.clear();
     h.fail(|r| js::string(&r["command"]).ends_with("/wg"));
-    let err = h.try_reconcile().unwrap_err();
-    assert!(err.contains("bmid: [upstream_exit_down]") && err.contains("aback: [upstream_exit_down]"), "{err}");
+    // One broken exit does not fail the host's pass, which would refuse the
+    // update of every plugin and take the status back.
+    h.reconcile();
     assert!(h.proc("bmid").is_null());
     assert!(h.proc("aback").is_null());
-    assert_eq!(h.status("bmid")["error_code"], "upstream_exit_down");
+    for key in ["bmid", "aback"] {
+        assert_eq!((h.status(key)["phase"].clone(), h.status(key)["error_code"].clone()), (json!("error"), json!("upstream_exit_down")), "{key}");
+    }
+    assert!(h.timers().contains_key("tunnel_retry"));
     // Once the front is back, the next reconcile restores the whole chain.
     h.unfail();
     h.reconcile();
@@ -3284,6 +3309,7 @@ fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
 }
 
 mod core;
+mod lifecycle;
 mod reload;
 mod steer;
 mod subs;

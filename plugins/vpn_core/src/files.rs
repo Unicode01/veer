@@ -422,8 +422,8 @@ impl Ctx<'_> {
         let refuse = |reason: String| Ok(json!({"accept": false, "error": reason}));
         if op == "delete" {
             if area == RULESETS {
-                if let Some(profile) = self.rule_set_user(&name)? {
-                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by {profile}; remove it from that profile's rule-set rules first")).to_string());
+                if let Some(user) = self.rule_set_user(&name)? {
+                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by {user}")).to_string());
                 }
                 if self.direct_reads(&name)? {
                     return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by steering; remove it from the direct destinations there first")).to_string());
@@ -476,7 +476,10 @@ impl Ctx<'_> {
         }
     }
 
-    /// The first profile whose saved rule-set rules use `name`.
+    /// The first profile whose core reads `name`, and what to do about it: by
+    /// its saved configuration, or by the one that was applied last. A core
+    /// does not start without a file its configuration names, and every start
+    /// before the next apply is with the applied one.
     fn rule_set_user(&self, name: &str) -> Result<Option<String>> {
         for record in self.host.resources_list("profiles")? {
             let data = g(&record, "data");
@@ -488,11 +491,27 @@ impl Ctx<'_> {
                 let s = js::text(g(data, "config_secret"));
                 if s.is_empty() { format!("core_{key}") } else { s }
             };
-            let Some(saved) = self.secret_get(&secret)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+            let Some(raw) = self.secret_get(&secret)? else {
                 continue;
             };
-            if js::array(g(&saved, "rule_sets")).iter().any(|rule| js::text(g(rule, "file")) == name) {
-                return Ok(Some(key));
+            let used = match serde_json::from_str::<Value>(&raw).ok().filter(crate::coreconf::is_managed) {
+                // Transparent proxy options name files outside the rule-set rules.
+                Some(saved) => {
+                    js::array(g(&saved, "rule_sets")).iter().any(|rule| js::text(g(rule, "file")) == name)
+                        || crate::coreconf::generate(&saved).map(|config| names_file(&config.to_string(), name)).unwrap_or(false)
+                }
+                None => names_file(&raw, name),
+            };
+            if used {
+                return Ok(Some(format!("{key}; remove it from that profile's configuration first")));
+            }
+        }
+        for (key, lease) in self.all_leases()? {
+            if !crate::flag(&lease, "active") || !matches!(js::text(g(g(&lease, "plan"), "driver")).as_str(), "mihomo" | "sing_box") {
+                continue;
+            }
+            if self.secret_get(&format!("active_{key}"))?.is_some_and(|config| names_file(&config, name)) {
+                return Ok(Some(format!("the running configuration of {key}; apply that profile again first")));
             }
         }
         Ok(None)

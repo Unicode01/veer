@@ -6,13 +6,13 @@
 //! resource keeps only non-secret metadata, parsed `subscription-userinfo`
 //! traffic statistics, and redacted node summaries with stable content IDs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use veer_plugin::js::{self, get as g, truthy};
-use veer_plugin::{json, Map, Result, Value};
+use veer_plugin::{bail, json, Map, Result, Value};
 
 use crate::webproxy::Proxy;
-use crate::{coreconf, drivers, fail, flag, iface, now, redact_keys, share, token, Ctx};
+use crate::{chain_order, coreconf, drivers, exit_by_boundary, fail, flag, iface, is_vpn_boundary_name, now, redact_keys, share, text, token, Ctx, Error, Leases};
 
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
 
@@ -25,9 +25,29 @@ struct LinkedSync {
     restarted: Vec<String>,
     /// Core configuration unchanged: not re-applied.
     unchanged: Vec<String>,
-    /// Re-applying failed (the warning log says why).
+    /// Re-applying failed (the warning log says why); tried again later.
     failed: Vec<String>,
+    /// Still starting, or behind an exit that is: re-applied later.
+    waiting: Vec<String>,
 }
+
+/// The KV key of an exit whose refreshed nodes are saved while its core still
+/// runs the earlier ones: the subscription, the tries so far and when the
+/// next one is due.
+fn due_key(key: &str) -> String {
+    format!("{DUE}{key}")
+}
+
+const DUE: &str = "sub_due_";
+const DUE_RETRY_MAX_MS: f64 = 600_000.0;
+
+/// What came of applying an exit with its refreshed nodes.
+enum Reapply {
+    Done,
+    Failed,
+    Waits,
+}
+
 const MAX_SUBSCRIPTIONS: usize = 32;
 const MAX_SUB_NODES: usize = 128;
 /// Nodes `sub_list` returns for the subscription the page previews.
@@ -40,7 +60,9 @@ const MAX_FETCH_BYTES_LEGACY: i64 = 4 * 1024 * 1024;
 const FETCH_TIMEOUT_MS: i64 = 15_000;
 const RETRY_BASE_MS: f64 = 60_000.0;
 const RETRY_MAX_MS: f64 = 3_600_000.0;
-const TIMER_MIN_MS: u64 = 10;
+/// Between two pieces of overdue work; also what a refresh that could not
+/// even store its failure waits before the server is asked again.
+const TIMER_MIN_MS: u64 = 1_000;
 const TIMER_MAX_MS: u64 = 86_400_000;
 
 pub fn url_secret(key: &str) -> String {
@@ -855,17 +877,17 @@ impl Ctx<'_> {
             return Err(fail("sub_not_found", "Subscription not found"));
         };
         let mut data = g(&rec, "data").clone();
-        let Some(secret_raw) = self.secret_get(&url_secret(&key))? else {
-            return Err(fail("sub_url_invalid", "Subscription URL secret is missing"));
-        };
-        let secret_obj = sub_secret(&secret_raw);
-        let url = validate_url(&js::text(g(&secret_obj, "url")))?;
         let user_agent = {
             let ua = js::text(g(&data, "user_agent"));
             if ua.is_empty() { "clash.meta/1.18".to_string() } else { ua }
         };
 
         let fetch_res = (|| -> Result<(String, Value, Vec<ParsedEntry>, usize, usize)> {
+            let Some(secret_raw) = self.secret_get(&url_secret(&key))? else {
+                return Err(fail("sub_url_invalid", "Subscription URL secret is missing"));
+            };
+            let secret_obj = sub_secret(&secret_raw);
+            let url = validate_url(&js::text(g(&secret_obj, "url")))?;
             let mut proxy = Proxy::from(&data, &js::text(g(&secret_obj, "proxy_password")))?;
             self.check_proxy(&proxy)?;
             let (egress, source_ip) = self.resolve_sub_interface(&data, &mut proxy)?;
@@ -909,16 +931,20 @@ impl Ctx<'_> {
 
         let ts = now() as u64;
         let interval_hours = g(&data, "interval_hours").as_u64().unwrap_or(24);
-        match fetch_res {
-            Ok((format, userinfo, filtered, total_parsed, skipped)) => {
-                let links = filtered.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>().join("\n");
+        let taken = fetch_res.and_then(|fetched| {
+            let links = fetched.2.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>().join("\n");
+            // The same node list is not written again.
+            let stored_links = self.secret_get(&nodes_secret(&key))?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|v| js::text(g(&v, "links")));
+            let nodes_changed = stored_links.as_deref() != Some(links.as_str());
+            if nodes_changed {
+                self.secret_set(&nodes_secret(&key), &json!({"links": links, "updated_at": ts}).to_string())?;
+            }
+            let sync = self.sync_linked_profiles(&key, &links, !js::is_false(g(payload, "reapply")))?;
+            Ok((fetched, nodes_changed, sync))
+        });
+        match taken {
+            Ok(((format, userinfo, filtered, total_parsed, skipped), nodes_changed, sync)) => {
                 let node_summaries: Vec<Value> = filtered.iter().map(entry_summary).collect();
-                // The same node list is not written again.
-                let stored_links = self.secret_get(&nodes_secret(&key))?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|v| js::text(g(&v, "links")));
-                let nodes_changed = stored_links.as_deref() != Some(links.as_str());
-                if nodes_changed {
-                    self.secret_set(&nodes_secret(&key), &json!({"links": links, "updated_at": ts}).to_string())?;
-                }
                 data["state"] = json!("ready");
                 data["format"] = json!(format);
                 data["node_count"] = json!(filtered.len());
@@ -932,12 +958,12 @@ impl Ctx<'_> {
                 data["consecutive_failures"] = json!(0);
                 data["last_error"] = json!("");
                 data["nodes"] = Value::Array(node_summaries);
-                let sync = self.sync_linked_profiles(&key, &links, !js::is_false(g(payload, "reapply")));
                 // What this refresh did, for the page: rebuilt (restarted)
                 // exits, rewritten configs of exits that are not running,
-                // and exits whose core configuration did not change.
+                // exits whose core configuration did not change, and those
+                // that get their new nodes later.
                 data["last_sync"] = json!({"at": ts, "nodes_changed": nodes_changed, "restarted": sync.restarted,
-                    "updated": sync.updated, "unchanged": sync.unchanged, "failed": sync.failed});
+                    "updated": sync.updated, "unchanged": sync.unchanged, "failed": sync.failed, "waiting": sync.waiting});
                 self.host.resources_set("subscriptions", &key, &data, true)?;
                 self.arm_subscriptions()?;
                 Ok(json!({
@@ -950,10 +976,16 @@ impl Ctx<'_> {
                     "restarted_profiles": sync.restarted,
                     "unchanged_profiles": sync.unchanged,
                     "failed_profiles": sync.failed,
+                    "waiting_profiles": sync.waiting,
                 }))
             }
             Err(err) => {
-                // Failure keeps previous node library intact and backs off retry.
+                // Failure keeps previous node library intact and backs off
+                // retry. An exit that was served meanwhile is noted in the
+                // record.
+                if let Some(rec) = self.host.resources_get("subscriptions", &key)? {
+                    data = g(&rec, "data").clone();
+                }
                 let failures = g(&data, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
                 let shift = failures.saturating_sub(1).min(6) as u32;
                 let backoff = (RETRY_BASE_MS * (1u64 << shift) as f64).min(RETRY_MAX_MS) as u64;
@@ -972,95 +1004,249 @@ impl Ctx<'_> {
     /// `sub_key`, and re-applies active ones when `reapply` is true. A
     /// profile whose saved configuration comes out the same is not written;
     /// one whose generated core configuration is the same is not
-    /// re-applied, so a refresh without changes restarts no core.
-    fn sync_linked_profiles(&mut self, sub_key: &str, all_links: &str, reapply: bool) -> LinkedSync {
+    /// re-applied, so a refresh without changes restarts no core. A running
+    /// exit is noted as due before its new nodes are saved and until its core
+    /// gets them (store_active): the next refresh finds nothing changed.
+    ///
+    /// Fails when the exits or what is stored for them cannot be read or
+    /// written, after all the others got theirs: the refresh is then tried
+    /// again, with the exits it has already done unchanged.
+    fn sync_linked_profiles(&mut self, sub_key: &str, all_links: &str, reapply: bool) -> Result<LinkedSync> {
         let mut sync = LinkedSync::default();
-        let Ok(records) = self.host.resources_list("profiles") else {
-            return sync;
-        };
-        let leases = self.all_leases().unwrap_or_default();
+        let mut records = self.host.resources_list("profiles")?;
+        let leases = self.all_leases()?;
+        // An exit in front of another first.
+        let order = chain_order(&leases);
+        records.sort_by_key(|rec| order.iter().position(|key| *key == js::text(g(rec, "key"))).unwrap_or(order.len()));
+        let due = self.due_exits()?;
+        let mut failures = Vec::new();
         for rec in records {
             let pkey = js::text(g(&rec, "key"));
             if pkey.is_empty() {
                 continue;
             }
-            let pdata = g(&rec, "data");
-            let driver = js::text(g(pdata, "driver"));
-            if !matches!(driver.as_str(), "mihomo" | "sing_box" | "xray") {
-                continue;
-            }
-            let secret_name = {
-                let s = js::text(g(pdata, "config_secret"));
-                if s.is_empty() { format!("core_{pkey}") } else { s }
-            };
-            let Ok(Some(raw_secret)) = self.secret_get(&secret_name) else {
-                continue;
-            };
-            let Ok(previous) = serde_json::from_str::<Value>(&raw_secret) else {
-                continue;
-            };
-            if !coreconf::is_managed(&previous) || js::text(g(&previous, "subscription")) != sub_key {
-                continue;
-            }
-            let compatible: Vec<&str> = all_links
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && share::parse(&json!(l), &driver).is_ok())
-                .collect();
-            if compatible.is_empty() {
-                continue;
-            }
-            let links_text = compatible.join("\n");
-            let prev_sel = g(&previous, "selected").as_u64().unwrap_or(0) as usize;
-            let selected = if prev_sel < compatible.len() { json!(prev_sel) } else { json!(0) };
-            let via: Vec<Value> = js::array(g(&previous, "via"))
-                .into_iter()
-                .filter(|v| v.as_u64().map(|i| (i as usize) < compatible.len() && (i as usize) != selected.as_u64().unwrap_or(0) as usize).unwrap_or(false))
-                .collect();
-            let Ok(mut next) = share::create(&driver, &json!(links_text), &selected, g(&previous, "options"), &Value::Array(via)) else {
-                continue;
-            };
-            next["subscription"] = json!(sub_key);
-            if !g(&previous, "inbounds").is_null() {
-                next["inbounds"] = g(&previous, "inbounds").clone();
-            }
-            if !g(&previous, "overlay").is_null() {
-                next["overlay"] = g(&previous, "overlay").clone();
-            }
-            if !g(&previous, "groups").is_null() {
-                next["groups"] = g(&previous, "groups").clone();
-            }
-            if !g(&previous, "rule_sets").is_null() {
-                next["rule_sets"] = g(&previous, "rule_sets").clone();
-            }
-            let Ok(generated) = coreconf::generate(&next) else {
-                continue;
-            };
-            if next == previous {
-                sync.unchanged.push(pkey);
-                continue;
-            }
-            if self.secret_set(&secret_name, &next.to_string()).is_err() {
-                continue;
-            }
-            sync.updated.push(pkey.clone());
-            // Only the saved form changed (not what the core reads): no restart.
-            if coreconf::generate(&previous).ok().as_ref() == Some(&generated) {
-                sync.unchanged.push(pkey);
-                continue;
-            }
-            let active = leases.get(&pkey).map(|l| flag(l, "active") && !flag(l, "pending")).unwrap_or(false);
-            if reapply && active && !js::is_false(g(&rec, "enabled")) {
-                match self.apply(&pkey, pdata, true, g(&rec, "revision")) {
-                    Ok(_) => sync.restarted.push(pkey),
-                    Err(err) => {
-                        self.host.warn(&format!("Subscription refresh failed to re-apply profile {pkey}: {err}"));
-                        sync.failed.push(pkey);
-                    }
-                }
+            let running = leases.get(&pkey).map(|l| flag(l, "active")).unwrap_or(false) && !js::is_false(g(&rec, "enabled"));
+            if let Err(err) = self.sync_linked_profile(&rec, sub_key, all_links, reapply && running, due.contains_key(&pkey), &mut sync) {
+                self.host.warn(&format!("Subscription {sub_key} could not update profile {pkey}: {err}"));
+                failures.push(format!("{pkey}: {err}"));
             }
         }
-        sync
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(sync)
+    }
+
+    fn sync_linked_profile(&mut self, rec: &Value, sub_key: &str, all_links: &str, reapply: bool, due: bool, sync: &mut LinkedSync) -> Result<()> {
+        let pkey = js::text(g(rec, "key"));
+        let pdata = g(rec, "data");
+        let driver = js::text(g(pdata, "driver"));
+        if !matches!(driver.as_str(), "mihomo" | "sing_box" | "xray") {
+            return Ok(());
+        }
+        let secret_name = {
+            let s = js::text(g(pdata, "config_secret"));
+            if s.is_empty() { format!("core_{pkey}") } else { s }
+        };
+        // A name no apply takes, as a draft from the API may have, holds
+        // nothing of this subscription.
+        if token(&json!(secret_name)).is_err() {
+            return Ok(());
+        }
+        let Some(raw_secret) = self.secret_get(&secret_name)? else {
+            return Ok(());
+        };
+        let Ok(previous) = serde_json::from_str::<Value>(&raw_secret) else {
+            return Ok(());
+        };
+        if !coreconf::is_managed(&previous) || js::text(g(&previous, "subscription")) != sub_key {
+            return Ok(());
+        }
+        let compatible: Vec<&str> = all_links
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && share::parse(&json!(l), &driver).is_ok())
+            .collect();
+        if compatible.is_empty() {
+            return Ok(());
+        }
+        let links_text = compatible.join("\n");
+        let prev_sel = g(&previous, "selected").as_u64().unwrap_or(0) as usize;
+        let selected = if prev_sel < compatible.len() { json!(prev_sel) } else { json!(0) };
+        let via: Vec<Value> = js::array(g(&previous, "via"))
+            .into_iter()
+            .filter(|v| v.as_u64().map(|i| (i as usize) < compatible.len() && (i as usize) != selected.as_u64().unwrap_or(0) as usize).unwrap_or(false))
+            .collect();
+        let Ok(mut next) = share::create(&driver, &json!(links_text), &selected, g(&previous, "options"), &Value::Array(via)) else {
+            return Ok(());
+        };
+        next["subscription"] = json!(sub_key);
+        for field in ["inbounds", "overlay", "groups", "rule_sets"] {
+            if !g(&previous, field).is_null() {
+                next[field] = g(&previous, field).clone();
+            }
+        }
+        let Ok(generated) = coreconf::generate(&next) else {
+            return Ok(());
+        };
+        // Only the saved form may have changed, not what the core reads: no restart.
+        let behind = due || (next != previous && coreconf::generate(&previous).ok().as_ref() != Some(&generated));
+        let apply = reapply && behind;
+        if apply {
+            self.set_due(&pkey, sub_key, 0, now())?;
+        }
+        if next != previous {
+            if let Err(err) = self.secret_set(&secret_name, &next.to_string()) {
+                if apply && !due {
+                    // Nothing new was saved that the core could be behind.
+                    self.host.kv_delete(&due_key(&pkey))?;
+                }
+                return Err(err);
+            }
+            sync.updated.push(pkey.clone());
+        }
+        if !behind {
+            sync.unchanged.push(pkey);
+        } else if apply {
+            match self.reapply(&pkey, rec, sub_key, 0) {
+                Reapply::Done => sync.restarted.push(pkey),
+                Reapply::Failed => sync.failed.push(pkey),
+                Reapply::Waits => sync.waiting.push(pkey),
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------- exits behind their nodes
+
+    fn due_exits(&self) -> Result<BTreeMap<String, Value>> {
+        Ok(self.kv_records(DUE)?.into_iter().collect())
+    }
+
+    fn set_due(&self, key: &str, sub: &str, tries: u64, next: f64) -> Result<()> {
+        self.host.kv_set(&due_key(key), &json!({"sub": sub, "tries": tries, "next": js::num(next)}))
+    }
+
+    /// The exit is not behind its nodes any more: `running` has them now, or
+    /// it was taken down. The page's line about the refresh follows.
+    pub(crate) fn clear_due(&self, key: &str, running: bool) -> Result<()> {
+        let Some(mark) = self.host.kv_get(&due_key(key))? else {
+            return Ok(());
+        };
+        self.host.kv_delete(&due_key(key))?;
+        self.note_sync(&js::text(g(g(&mark, "data"), "sub")), key, running.then_some("restarted"));
+        Ok(())
+    }
+
+    /// Moves `key` to `list` in what the page says about the last refresh of
+    /// `sub`. Only the page reads it, so a failure ends nothing.
+    fn note_sync(&self, sub: &str, key: &str, list: Option<&str>) {
+        let Ok(Some(record)) = self.host.resources_get("subscriptions", sub) else {
+            return;
+        };
+        let mut data = g(&record, "data").clone();
+        // An apply counts as done once the core has its nodes, and may still
+        // fail after that.
+        let from: &[&str] = if list == Some("failed") { &["waiting", "failed", "restarted"] } else { &["waiting", "failed"] };
+        if !from.iter().any(|name| js::array(g(g(&data, "last_sync"), name)).contains(&json!(key))) {
+            return;
+        }
+        for name in ["restarted", "failed", "waiting"] {
+            let mut keys = js::array(g(&data["last_sync"], name));
+            keys.retain(|k| *k != json!(key));
+            if list == Some(name) {
+                keys.push(json!(key));
+            }
+            data["last_sync"][name] = Value::Array(keys);
+        }
+        if data == *g(&record, "data") {
+            return;
+        }
+        if let Err(err) = self.host.resources_set("subscriptions", sub, &data, !js::is_false(g(&record, "enabled"))) {
+            self.host.warn(&format!("Subscription {sub} keeps its last refresh result: {err}"));
+        }
+    }
+
+    /// Applies an exit noted as due with the nodes a refresh saved for it.
+    /// An exit that is still starting, or behind one that is not up, waits:
+    /// its core would be stopped for nothing.
+    fn reapply(&mut self, key: &str, record: &Value, sub: &str, tries: u64) -> Reapply {
+        // Before the apply, which may be cut off: store_active drops the note.
+        let next = now() + (RETRY_BASE_MS * (1u64 << tries.min(6)) as f64).min(DUE_RETRY_MAX_MS);
+        if let Err(err) = self.set_due(key, sub, tries + 1, next) {
+            return self.not_reapplied(key, &err);
+        }
+        let data = g(record, "data").clone();
+        match self.all_leases().and_then(|leases| self.can_reapply(key, &data, &leases)) {
+            Ok(false) => Reapply::Waits,
+            Ok(true) => match self.apply(key, &data, true, g(record, "revision")) {
+                Ok(_) => Reapply::Done,
+                Err(err) => self.not_reapplied(key, &err),
+            },
+            Err(err) => self.not_reapplied(key, &err),
+        }
+    }
+
+    fn not_reapplied(&self, key: &str, err: &Error) -> Reapply {
+        self.host.warn(&format!("Subscription refresh failed to re-apply profile {key}: {err}"));
+        Reapply::Failed
+    }
+
+    fn can_reapply(&self, key: &str, data: &Value, leases: &Leases) -> Result<bool> {
+        let starting = |key: &str| -> Result<bool> { Ok(self.status_record(key)?.map(|s| text(g(&s, "data"), "phase") == "starting").unwrap_or(false)) };
+        if leases.get(key).map(|lease| flag(lease, "pending")).unwrap_or(false) && starting(key)? {
+            return Ok(false);
+        }
+        let upstream = js::text(g(data, "upstream_interface"));
+        match exit_by_boundary(&upstream, leases) {
+            Some((front, lease)) => Ok(!flag(&lease, "pending") && self.applied(&front)?),
+            None => Ok(!is_vpn_boundary_name(&upstream)),
+        }
+    }
+
+    /// Whether the saved configuration of a profile is still built from the
+    /// nodes of `sub`.
+    fn bound_to(&self, key: &str, data: &Value, sub: &str) -> Result<bool> {
+        let name = {
+            let s = js::text(g(data, "config_secret"));
+            if s.is_empty() { format!("core_{key}") } else { s }
+        };
+        let saved = self.secret_get(&name)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
+        Ok(coreconf::is_managed(&saved) && js::text(g(&saved, "subscription")) == sub)
+    }
+
+    /// Tries the first exit whose turn it is again; false when there is none.
+    fn reapply_due(&mut self) -> Result<bool> {
+        let due = self.due_exits()?;
+        if due.is_empty() {
+            return Ok(false);
+        }
+        let leases = self.all_leases()?;
+        let order = chain_order(&leases);
+        for key in due.keys().filter(|key| !order.contains(key)) {
+            self.clear_due(key, false)?;
+        }
+        for key in order {
+            let Some(mark) = due.get(&key) else {
+                continue;
+            };
+            let sub = js::text(g(mark, "sub"));
+            let record = self.host.resources_get("profiles", &key)?.filter(|r| !js::is_false(g(r, "enabled")));
+            let Some(record) = record.filter(|_| flag(&leases[&key], "active")).filter(|r| self.bound_to(&key, g(r, "data"), &sub).unwrap_or(true)) else {
+                // Not this subscription's exit any more: what is saved now is
+                // the user's to apply.
+                self.clear_due(&key, false)?;
+                continue;
+            };
+            if js::number(g(mark, "next")) > now() {
+                continue;
+            }
+            if matches!(self.reapply(&key, &record, &sub, g(mark, "tries").as_u64().unwrap_or(0)), Reapply::Failed) {
+                self.note_sync(&sub, &key, Some("failed"));
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Binds a subscription's nodes (with optional strategy groups) into a
@@ -1174,6 +1360,10 @@ impl Ctx<'_> {
                 earliest = Some(earliest.map_or(next, |cur| cur.min(next)));
             }
         }
+        for mark in self.due_exits()?.values() {
+            let next = js::number(g(mark, "next")).max(0.0) as u64;
+            earliest = Some(earliest.map_or(next, |cur| cur.min(next)));
+        }
         match earliest {
             Some(due) => {
                 let delay = due.saturating_sub(now_u).clamp(TIMER_MIN_MS, TIMER_MAX_MS);
@@ -1183,15 +1373,31 @@ impl Ctx<'_> {
         }
     }
 
+    /// One overdue exit or one overdue subscription at a time: a slow server
+    /// takes up to 15 s, a restarted core some more, and the host ends a
+    /// handler after 20 s.
     pub(crate) fn sub_tick(&mut self) -> Result<()> {
+        let outcome = self.sub_tick_once();
+        self.arm_subscriptions()?;
+        outcome
+    }
+
+    fn sub_tick_once(&mut self) -> Result<()> {
+        if self.reapply_due()? {
+            return Ok(());
+        }
         let now_u = now() as u64;
+        let mut overdue: Option<(u64, String)> = None;
         for rec in self.host.resources_list("subscriptions")? {
-            let key = js::text(g(&rec, "key"));
             let next = g(g(&rec, "data"), "next_update_at").as_u64().unwrap_or(0);
-            if next > 0 && next <= now_u {
-                let _ = self.sub_refresh(&json!({"key": key}), false);
+            if next > 0 && next <= now_u && overdue.as_ref().is_none_or(|(at, _)| next < *at) {
+                overdue = Some((next, js::text(g(&rec, "key"))));
             }
         }
-        self.arm_subscriptions()
+        if let Some((_, key)) = overdue {
+            // The record says why it failed.
+            let _ = self.sub_refresh(&json!({"key": key}), false);
+        }
+        Ok(())
     }
 }
