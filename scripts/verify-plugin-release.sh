@@ -897,6 +897,7 @@ run_core_dataplane_kernel() {
 		kernel_plugin_xdp_linux::tests::root::root_plugin_xdp_detach_ownership_linux_integration
 		plugin_ebpf_maps_linux::tests::root_plugin_map_transaction_rejects_lru_before_mutation
 		plugin_control_l2_linux::pppoe_mss_tests::root_bundled_pppoe_mss_clamp_linux
+		plugin_control_l2_linux::pppoe_mss_tests::root_pppoe_upload_shows_the_queue_its_ip_header
 		plugin_control_net_linux::tests::root_plugin_control_net_ensure_veth_rejects_mismatched_existing_peers
 		plugin_control_net_linux::tests::root_owned_link_mac_is_stable
 		plugin_control_runtime::integration_linux_tests::root_plugin_wan_core_linux_integration

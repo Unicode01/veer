@@ -11,6 +11,10 @@
 #define BPF_FUNC_skb_change_tail 38
 #endif
 
+#ifndef BPF_FUNC_skb_change_head
+#define BPF_FUNC_skb_change_head 43
+#endif
+
 #ifndef BPF_FUNC_skb_vlan_push
 #define BPF_FUNC_skb_vlan_push 18
 #endif
@@ -57,10 +61,6 @@
 
 #ifndef PPPOE_DECAP_ADJ_MODE
 #define PPPOE_DECAP_ADJ_MODE BPF_ADJ_ROOM_MAC
-#endif
-
-#ifndef PPPOE_ENCAP_ADJ_FLAGS
-#define PPPOE_ENCAP_ADJ_FLAGS BPF_F_ADJ_ROOM_NO_CSUM_RESET
 #endif
 
 #ifndef PPPOE_DECAP_ADJ_BASE_FLAGS
@@ -235,6 +235,7 @@ static int (*const bpf_skb_change_tail)(struct __sk_buff *skb, __u32 len, __u64 
 static int (*const bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) = (void *)BPF_FUNC_skb_pull_data;
 static int (*const bpf_skb_vlan_push)(struct __sk_buff *skb, __u16 vlan_proto, __u16 vlan_tci) = (void *)BPF_FUNC_skb_vlan_push;
 static int (*const bpf_skb_vlan_pop)(struct __sk_buff *skb) = (void *)BPF_FUNC_skb_vlan_pop;
+static int (*const bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *)BPF_FUNC_skb_change_head;
 static int (*const bpf_skb_adjust_room)(struct __sk_buff *skb, __s32 len_diff, __u32 mode, __u64 flags) = (void *)BPF_FUNC_skb_adjust_room;
 static long (*const pppoe_ringbuf_output)(void *ringbuf, void *data, __u64 size, __u64 flags) = (void *)BPF_FUNC_ringbuf_output;
 
@@ -871,7 +872,15 @@ static __always_inline int encap_known_l3_to_pppoe(struct __sk_buff *skb, struct
 		return TC_ACT_UNSPEC;
 	}
 
-	if (bpf_skb_adjust_room(skb, sizeof(hdr), BPF_ADJ_ROOM_MAC, PPPOE_ENCAP_ADJ_FLAGS) < 0) {
+	/*
+	 * The packet keeps its protocol (IPv4 or IPv6), and whoever handles the
+	 * frame from here on reads that header where the network header points:
+	 * the queue of the port (cake's classes, flows, hosts and ACK filter,
+	 * the flow hash of fq_codel and fq) and some drivers. This helper leaves
+	 * it on the IP packet and only makes the Ethernet header 8 bytes longer.
+	 * bpf_skb_adjust_room would move it onto the PPPoE header.
+	 */
+	if (bpf_skb_change_head(skb, sizeof(hdr), 0) < 0) {
 		bump_tunnel_stat(17);
 		return TC_ACT_SHOT;
 	}

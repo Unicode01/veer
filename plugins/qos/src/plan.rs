@@ -9,17 +9,6 @@ use veer_plugin::{json, Value};
 
 use crate::config::{AckFilter, Compensation, Line, Link, Settings};
 
-/// Added to the overhead of an upload shaper on a line whose PPPoE
-/// header Veer's dataplane writes itself (WAN Core driver `pppoe`).
-///
-/// Measured (DESIGN.md 3.7): on the physical interface the network header
-/// of these frames is the PPPoE header (`tc -s qdisc`: "average network
-/// hdr offset: 14", largest network layer size 1500 at an MTU of 1492), so
-/// the 8 bytes of it are already in the length cake measures, and the
-/// line types, which count from the IP packet, are 8 too many. With 0 a
-/// 19 Mbit/s setting passed 18.9 Mbit/s (19000 * 1538 / 1546).
-pub const PPPOE_UPLOAD_OVERHEAD_ADJUST: i64 = -8;
-
 /// The upload's ACK filter goes on (`auto`) when the download is at least
 /// this many times the upload.
 pub const ACK_FILTER_RATIO: u64 = 10;
@@ -346,10 +335,9 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             AckFilter::Off => false,
             AckFilter::Auto => download > 0 && download >= upload * ACK_FILTER_RATIO,
         };
-        let mut compensation = first.compensation(link);
-        if let Some(c) = compensation.as_mut().filter(|_| view.driver == "pppoe") {
-            c.overhead += PPPOE_UPLOAD_OVERHEAD_ADJUST;
-        }
+        // Counted from the IP packet, on a PPPoE line too: there the network
+        // header of a frame is the one of the packet inside (DESIGN.md 3.2).
+        let compensation = first.compensation(link);
         let names: Vec<String> = members.iter().map(|&index| settings.lines[index].name().to_string()).collect();
         let message = if names.len() > 1 { format!("shared by lines {}", names.join(", ")) } else { String::new() };
         plan.shapers.push(Shaper {

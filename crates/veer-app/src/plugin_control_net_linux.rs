@@ -706,7 +706,13 @@ impl PluginControlNetAdmin for LinuxPluginControlNetAdmin {
             return Err(anyhow!("interface is required"));
         }
         plugin_control_net_link_by_name(name)?;
-        open_plugin_offload_device(name)?.read()
+        let device = open_plugin_offload_device(name)?;
+        let mut features = device.read()?;
+        // Not a state to set: what the "tx" of this device covers.
+        if let Some(generic) = device.tx_generic() {
+            features.insert("tx_generic".to_string(), generic);
+        }
+        Ok(features)
     }
 
     fn link_set_offloads(&self, req: &PluginControlNetOffloadRequest) -> Result<()> {

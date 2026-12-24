@@ -175,6 +175,10 @@ fn offload_read_matches_ethtool() {
         };
         let got = ioctl_offloads(&name).unwrap_or_else(|err| panic!("{name} ({}): ioctl read: {err:#}", link.link_type()));
         assert_eq!(got, want, "{name} ({}): ioctl vs ethtool", link.link_type());
+        let out = Command::new("ethtool").args(["-k", &name]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let generic = text.lines().find_map(|line| line.trim().strip_prefix("tx-checksum-ip-generic: ")).map(|state| state.starts_with("on"));
+        assert_eq!(LinuxPluginControlNetAdmin::default().link_get_offloads(&name).unwrap().get("tx_generic").copied(), generic, "{name}: tx_generic");
         compared += 1;
     }
     if compared == 0 {
@@ -413,7 +417,12 @@ fn run_live_step(admin: &LinuxPluginControlNetAdmin, step: &serde_json::Value, s
             }
             "setARP" => link_json(&admin.link_set_arp(&s(&req, "name"), b(&req, "enabled"))?),
             "setPromiscuous" => link_json(&admin.link_set_promiscuous(&s(&req, "name"), b(&req, "enabled"))?),
-            "getOffloads" => serde_json::to_value(admin.link_get_offloads(&s(&req, "name"))?)?,
+            "getOffloads" => {
+                let mut features = admin.link_get_offloads(&s(&req, "name"))?;
+                // Newer than the Go answers this is compared with.
+                features.remove("tx_generic");
+                serde_json::to_value(features)?
+            }
             "setOffloads" => {
                 let features: BTreeMap<String, bool> = serde_json::from_value(req["features"].clone())?;
                 admin.link_set_offloads(&PluginControlNetOffloadRequest { interface: s(&req, "name"), features, ..Default::default() })?;

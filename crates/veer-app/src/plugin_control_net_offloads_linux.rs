@@ -111,6 +111,13 @@ impl PluginOffloadDevice {
         Ok(out)
     }
 
+    /// Whether the checksum offload finishes any packet, not only plain IPv4
+    /// and IPv6 ones; None when the device does not say.
+    pub fn tx_generic(&self) -> Option<bool> {
+        use std::os::fd::AsFd;
+        veer_sys::netlink::ethtool_tx_generic(self.fd.as_fd(), &self.name).ok()
+    }
+
     /// Go `set`: asks for each requested group state, then compares the
     /// result the way `ethtool -K` does: it fails only when a requested
     /// state was not reached and nothing on the device changed; a partly

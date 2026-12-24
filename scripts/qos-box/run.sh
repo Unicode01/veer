@@ -36,7 +36,7 @@
 #
 # usage: run.sh [api|sqm|limit|bpftime] ["parts"]
 #   api parts: api (default)
-#   sqm parts: base sqm fair up path rate state idle (default: all, about 9
+#   sqm parts: base sqm fair up class path rate state idle (default: all, about 9
 #              minutes); QOS_WAN=pppoe runs it over PPPoE
 #   limit parts: list counters down up info block drops delete restart
 #              pace paceplugin off (default: all, about 8 minutes);

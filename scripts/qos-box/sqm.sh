@@ -25,7 +25,7 @@
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/ and qos/, for pppoe also wan_core/ and pppoe_client/, each
 # plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are kept),
-# QOS_WAN (ipoe), QOS_PARTS (base sqm fair up path rate state idle),
+# QOS_WAN (ipoe), QOS_PARTS (base sqm fair up class path rate state idle),
 # QOS_LOAD_SECS (40) and QOS_LOAD_STREAMS (16): how long and with how many
 # TCP streams the line is loaded in the base and sqm parts. (With 8 streams
 # for 20 s TCP has not filled the download queue yet: the unshaped line
@@ -37,7 +37,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-sqm}
-PARTS=${QOS_PARTS:-base sqm fair up path rate state idle}
+PARTS=${QOS_PARTS:-base sqm fair up class path rate state idle}
 WAN=${QOS_WAN:-ipoe}
 SECS=${QOS_LOAD_SECS:-40}
 STREAMS=${QOS_LOAD_STREAMS:-16}
@@ -59,16 +59,12 @@ SET_DOWN=95000
 case $WAN in
 ipoe)
 	OVERHEAD=38
-	OVERHEAD_UP=38
 	EXTRA_UP=24
 	EXTRA_DOWN=24
 	LINE='"interface":"wan0","link":"ethernet"'
 	;;
 pppoe)
 	OVERHEAD=46
-	# On wan0 cake counts the PPPoE header itself (its network header
-	# offset is 14 there): the plugin sets 8 less than the line type's.
-	OVERHEAD_UP=38
 	EXTRA_UP=24
 	EXTRA_DOWN=32
 	LINE='"wan":"rb","link":"auto"'
@@ -162,8 +158,9 @@ wait_if() {
 	echo "${s:-none}"
 }
 kind() { tc -j qdisc show dev "$1" root | py "d[0]['kind']"; }
-tcq() { # interface, expression over q, the root qdisc as tc -j prints it
-	tc -j qdisc show dev "$1" root | python3 -c "import json,sys
+tcq() { # interface, expression over q, the root qdisc as tc -j prints it (-s: with statistics)
+	# shellcheck disable=SC2086 # one option or none
+	tc ${3:-} -j qdisc show dev "$1" root | python3 -c "import json,sys
 q=json.load(sys.stdin)[0]
 print($2)" 2>/dev/null
 }
@@ -405,7 +402,7 @@ if has sqm; then
 	t=$(tc qdisc show dev wan0 root)
 	contains "tc: wan0 flows" "$t" "dual-srchost"
 	contains "tc: wan0 diffserv" "$t" "diffserv3"
-	contains "tc: wan0 overhead" "$t" "overhead $OVERHEAD_UP "
+	contains "tc: wan0 overhead" "$t" "overhead $OVERHEAD "
 	contains "tc: wan0 mpu" "$t" "mpu 84"
 	contains "tc: wan0 no ack filter (the line is 5:1)" "$t" "no-ack-filter"
 	t=$(tc qdisc show dev br-lan root)
@@ -484,6 +481,71 @@ if has up; then
 	check "settings" "$(qos_on $SET_UP $SET_DOWN)" 200
 	wait_if wan0 active >/dev/null
 	contains "tc: the classifier is back" "$(tc filter show dev wan0 parent "$(tcq wan0 "q['handle']")")" veer_lan_sender
+fi
+
+if has class; then
+	echo "--- class: the upload's priority classes, and its flows"
+	# $1 UDP packets with the DSCP $2, each from a port of its own, to $3
+	# from namespace $4 ("" is the router). The sockets are not connected and
+	# make no IPv6 flow label: the kernel gives their packets no flow hash,
+	# like most packets a network card receives.
+	cat >"$W/marked.py" <<'EOF'
+import socket, sys
+count, dscp, dst = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+v6 = ":" in dst
+socks = []
+for i in range(count):
+    s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(*((socket.IPPROTO_IPV6, socket.IPV6_TCLASS) if v6 else (socket.IPPROTO_IP, socket.IP_TOS)), dscp << 2)
+    if v6:
+        s.setsockopt(socket.IPPROTO_IPV6, 70, 0)  # IPV6_AUTOFLOWLABEL
+    s.bind(("", 41000 + i))
+    socks.append(s)
+for s in socks:
+    s.sendto(b"x" * 400, (dst, 7000))
+EOF
+	marked() {
+		if [ -n "$4" ]; then
+			ip netns exec "$4" python3 "$W/marked.py" "$1" "$2" "$3"
+		else
+			python3 "$W/marked.py" "$1" "$2" "$3"
+		fi
+	}
+	tins() { tcq wan0 "' '.join(str(t['sent_packets']) for t in q['tins'])" -s; }
+	# Sends 40 marked packets and says which class most of them left in and
+	# how many queues they waited in.
+	class_of() { # DSCP destination namespace
+		c0=$(tins)
+		marked 40 "$1" "$2" "$3"
+		c_queues=$(tc -s class show dev wan0 | grep -c 'backlog [1-9]')
+		sleep 3
+		python3 -c "import sys
+a, b = ([int(x) for x in v.split()] for v in sys.argv[1:3])
+d = [y - x for x, y in zip(a, b)]
+print(['bulk', 'best effort', 'voice'][d.index(max(d))] if max(d) >= 40 else 'none', d, file=sys.stderr)
+print(['bulk', 'best effort', 'voice'][d.index(max(d))] if max(d) >= 40 else 'none')" "$c0" "$(tins)"
+		echo "  DSCP $1 to $2: $c_queues queues" >&2
+		echo "$c_queues" >"$W/queues"
+	}
+	# Slow enough that the packets wait: 40 of them take about 1.5 s.
+	check "settings" "$(qos_on 100 0)" 200
+	wait_if wan0 active >/dev/null
+	check "IPv4, not marked" "$(class_of 0 8.8.8.8 cli)" "best effort"
+	between "IPv4: 40 flows wait in queues of their own" "$(cat "$W/queues")" 30 40
+	check "IPv4, EF" "$(class_of 46 8.8.8.8 cli)" voice
+	check "IPv4, CS1" "$(class_of 8 8.8.8.8 cli)" bulk
+	# IPv6 from the router itself: the line's interface is the same.
+	sysctl -qw "net.ipv6.conf.$EGRESS.disable_ipv6=0"
+	ip -6 addr add 2001:db8:77::1/64 dev "$EGRESS" nodad
+	ip -6 neigh replace 2001:db8:77::2 lladdr 02:00:00:00:77:02 dev "$EGRESS"
+	check "IPv6, not marked" "$(class_of 0 2001:db8:77::2 "")" "best effort"
+	between "IPv6: 40 flows wait in queues of their own" "$(cat "$W/queues")" 30 40
+	check "IPv6, EF" "$(class_of 46 2001:db8:77::2 "")" voice
+	check "IPv6, CS1" "$(class_of 8 2001:db8:77::2 "")" bulk
+	ip -6 addr del 2001:db8:77::1/64 dev "$EGRESS"
+	tc -s qdisc show dev wan0 root >"$OUT/class-wan0.tc.txt"
+	echo "  wan0: $(grep -oE 'average network hdr offset: *[0-9]*|network layer size: .*' "$OUT/class-wan0.tc.txt" | tr '\n' ' ')"
+	check "settings" "$(qos_on $SET_UP $SET_DOWN)" 200
 fi
 
 if has path; then

@@ -10,7 +10,7 @@ The control plane, Veer's NAT/flows/policies and the plugin orchestration keep t
 
 | Operation | What the module does |
 | --- | --- |
-| PPPoE egress | Takes a GSO skb, segments it in C, adds the PPPoE length and checksum to each segment and sends it to the physical WAN |
+| PPPoE egress | Takes a GSO skb, segments it in C, adds the PPPoE length and checksum to each segment and sends it to the physical WAN; the network header stays on the IP packet inside, where the queue of the port reads it (1.3.2) |
 | PPPoE ingress | Checks the session and length, removes padding, adjusts the skb header, and hands the packet to local ingress through single-interface GRO cells or the compatible veth GRO |
 | WG egress | Removes the Ethernet header and hands the L3 skb to the kernel's WireGuard, keeping GSO |
 | WG ingress | Adds an Ethernet header and returns to the core's reply flow through WAN Core's local border, with GRO/GSO allowed |
@@ -153,7 +153,7 @@ Cost per packet (bpftime of `scripts/qos-box`, two devices behind an ordinary br
 
 Limits: the tag's PCP is always 0; MST and 802.1ad are not resolved by the kernel; a module loaded while the daemon is running takes effect only at the next start or hot update.
 
-PPPoE keeps the non-secret preparation parameters of a live session. If the mode changes during recovery, the interface offload leases it holds are updated through `apply_session` of WAN Core; it does not dial again or mark an online WAN as prepared/down. When preparing an interface fails, the tunnel map is emptied and the configuration is kept and tried again. WG likewise coordinates GSO/GRO by the object actually selected during apply/repair.
+PPPoE keeps the non-secret preparation parameters of a live session. If the mode changes during recovery, the interface offload leases it holds are updated through `apply_session` of WAN Core; it does not dial again or mark an online WAN as prepared/down. When preparing an interface fails, the tunnel map is emptied and the configuration is kept and tried again. Packets of the router itself and of its guests reach the boundary with checksums that are still to be finished. The module finishes them; in the base mode the port of the line does. A network card that offloads the checksums of plain IPv4 and IPv6 packets only (`tx_generic` of `net.link.getOffloads()` is `false`) may not find the packet behind the PPPoE header, so for such a card the boundary's TX checksum offload is off and the kernel finishes the checksums there. A live session follows a change of the port at the next check, without a redial. WG likewise coordinates GSO/GRO by the object actually selected during apply/repair.
 
 A shared daemon lease keeps overlapping starts and upgrades from unloading each other's module. Only the last Veer that exits normally tries to unload the module, and only if it loaded it itself: the boot ID and a random instance made at every load of the module mark the ownership together. A module that was loaded by hand or replaced is not unloaded by Veer. While BPF references remain or privileges are missing, the module is kept and the log says so; it is never unloaded by force.
 

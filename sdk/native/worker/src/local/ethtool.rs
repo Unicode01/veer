@@ -15,6 +15,10 @@ const ETHTOOL_GGSO: u32 = 0x23;
 const ETHTOOL_GFLAGS: u32 = 0x25;
 const ETHTOOL_GGRO: u32 = 0x2b;
 const ETH_FLAG_LRO: u32 = 1 << 15;
+const ETHTOOL_GSTRINGS: u32 = 0x1b;
+const ETHTOOL_GSSET_INFO: u32 = 0x37;
+const ETHTOOL_GFEATURES: u32 = 0x3a;
+const ETH_SS_FEATURES: u32 = 4;
 
 const GROUPS: [(&str, u32); 7] = [
     ("rx", ETHTOOL_GRXCSUM),
@@ -35,13 +39,13 @@ struct EthtoolValue {
 #[repr(C)]
 struct Ifreq {
     name: [u8; 16],
-    data: *mut EthtoolValue,
+    data: *mut libc::c_void,
     _pad: [u8; 16],
 }
 
 fn ethtool(fd: &OwnedFd, name: &[u8; 16], cmd: u32) -> Result<u32, i32> {
     let mut value = EthtoolValue { cmd, data: 0 };
-    let mut request = Ifreq { name: *name, data: &mut value, _pad: [0; 16] };
+    let mut request = Ifreq { name: *name, data: (&mut value as *mut EthtoolValue).cast(), _pad: [0; 16] };
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut request as *mut Ifreq) };
     if rc < 0 {
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
@@ -49,8 +53,43 @@ fn ethtool(fd: &OwnedFd, name: &[u8; 16], cmd: u32) -> Result<u32, i32> {
     Ok(value.data)
 }
 
+/// The host's veer_sys::netlink::ethtool_tx_generic: whether the checksum
+/// offload is the generic one (tx-checksum-ip-generic), which finishes any
+/// packet and not only plain IPv4 and IPv6 ones.
+fn tx_generic(fd: &OwnedFd, name: &[u8; 16]) -> Result<bool, i32> {
+    let call = |data: &mut [u32]| {
+        let mut request = Ifreq { name: *name, data: data.as_mut_ptr().cast(), _pad: [0; 16] };
+        // SAFETY: an ifreq whose data points at a buffer the caller sized
+        // for its command; both live for the whole call.
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut request as *mut Ifreq) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        Ok(())
+    };
+    // struct ethtool_sset_info: cmd, reserved, sset_mask (u64), data[1].
+    let mut sset = [0u32; 6];
+    sset[0] = ETHTOOL_GSSET_INFO;
+    sset[if cfg!(target_endian = "big") { 3 } else { 2 }] = 1 << ETH_SS_FEATURES;
+    call(&mut sset)?;
+    let count = sset[4] as usize;
+    // struct ethtool_gstrings: cmd, string_set, len, then len names of 32 bytes.
+    let mut names = vec![0u32; 3 + count * 8];
+    (names[0], names[1], names[2]) = (ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32);
+    call(&mut names)?;
+    let names: Vec<u8> = names[3..].iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let bit = names.chunks(32).position(|text| text.starts_with(b"tx-checksum-ip-generic\0")).ok_or(libc::EOPNOTSUPP)?;
+    // struct ethtool_gfeatures: cmd, size, then size blocks of available,
+    // requested, active, never_changed.
+    let blocks = count.div_ceil(32);
+    let mut features = vec![0u32; 2 + blocks * 4];
+    (features[0], features[1]) = (ETHTOOL_GFEATURES, blocks as u32);
+    call(&mut features)?;
+    Ok(features[2 + bit / 32 * 4 + 2] >> (bit % 32) & 1 != 0)
+}
+
 /// The host's pluginOffloadDevice.read: each group, ufo skipped when the
-/// kernel has none, then lro from the flags.
+/// kernel has none, then lro from the flags; and tx_generic, when known.
 pub fn read(name: &str) -> Result<Value, String> {
     if name.is_empty() || name.len() >= 16 {
         return Err(format!("invalid interface name {name:?}"));
@@ -94,6 +133,9 @@ pub fn read(name: &str) -> Result<Value, String> {
         }
         let detail = first_err.map(super::rtnl::errno_text).unwrap_or_else(|| "<nil>".to_string());
         return Err(format!("no offload information for {name}: {detail}"));
+    }
+    if let Ok(generic) = tx_generic(&fd, &ifname) {
+        out.insert("tx_generic".to_string(), Value::Bool(generic));
     }
     Ok(Value::Object(out))
 }

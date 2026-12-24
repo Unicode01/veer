@@ -221,6 +221,9 @@ struct World {
     padt_send_error: String,
     missing_link: String,
     set_gso_error: String,
+    /// What net.link.getOffloads answers for an interface; else a card with
+    /// every offload.
+    offloads: BTreeMap<String, Value>,
     // Another access concentrator (MAC, session id) answers from now on, as
     // when a redial reaches a different BRAS.
     peer: Option<(&'static str, u64)>,
@@ -277,6 +280,11 @@ impl World {
             features.as_object().map(|map| map.iter().map(|(key, value)| format!("{key}={}", js::string(value))).collect()).unwrap_or_default();
         parts.sort();
         self.net_calls.push(format!("setOffloads:{name}:{}", parts.join(",")));
+        if let (Some(current), Some(features)) = (self.offloads.get_mut(name), features.as_object()) {
+            for (key, value) in features {
+                current[key] = value.clone();
+            }
+        }
     }
 
     fn plugin_record_data(&self, key: &str) -> Value {
@@ -699,6 +707,14 @@ const HOST: &[(&str, HostFn)] = &[
     ("net.link.setMTU", |w, a| {
         w.net_calls.push(format!("setMTU:{}:{}", js::text(&arg(a, 0)), js::string(&arg(a, 1))));
         Ok(Value::Null)
+    }),
+    ("net.link.list", |w, _| Ok(Value::Array(w.links.values().cloned().collect()))),
+    ("net.link.getOffloads", |w, a| {
+        let name = js::text(&arg(a, 0));
+        w.check_link(&name)?;
+        Ok(w.offloads.get(&name).cloned().unwrap_or_else(
+            || json!({"rx": true, "tx": true, "sg": true, "tso": true, "gso": true, "gro": true, "lro": false, "tx_generic": true}),
+        ))
     }),
     ("net.link.setOffloads", |w, a| {
         w.set_offloads(&js::text(&arg(a, 0)), &arg(a, 1));
@@ -1379,7 +1395,7 @@ fn pap_ipv6_pd_tunnel() {
         .expect("WAN Core handoff should be prepared before dialing");
     let preparation = &prepare["payload"]["interface_preparation"];
     assert_eq!(preparation["local_gso"], json!({"max_size": 1492, "max_segs": 1}));
-    assert_eq!(preparation["local_offloads"], json!({"sg": false, "tso": false, "gso": false}));
+    assert_eq!(preparation["local_offloads"], json!({"tx": true, "sg": false, "tso": false, "gso": false}));
     assert_eq!(preparation["pipeline_offloads"], json!({"gro": false, "lro": false}));
     let sync = t.plugin_record("wan_core/sessions/default").expect("wan_core session handoff should be written through plugin.resource");
     assert_eq!(sync["data"]["driver"], "pppoe");
@@ -3551,7 +3567,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
         let calls = t.w().net_calls.clone();
         let expect = |call: &str| assert!(calls.iter().any(|item| item == call), "missing {call} in {calls:?}");
         expect(&format!("setGSO:veerlocal0:{}", if enhanced { "65536:65535" } else { "1492:1" }));
-        expect(if enhanced { "setOffloads:veerlocal0:gro=true,gso=true,sg=true,tso=true" } else { "setOffloads:veerlocal0:gso=false,sg=false,tso=false" });
+        expect(if enhanced { "setOffloads:veerlocal0:gro=true,gso=true,sg=true,tso=true,tx=true" } else { "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true" });
         expect(&if enhanced { format!("setOffloads:{PIPELINE}:gro=true,lro=false,tso=false") } else { format!("setOffloads:{PIPELINE}:gro=false,lro=false") });
         t.w().net_calls.clear();
         t.repair();
@@ -3566,6 +3582,159 @@ fn tunnel_dataplane_switch_preserves_the_session() {
     t.repair();
     assert_eq!(t.last_put(), js::text(&original["value_hex"]), "retry must restore the same session");
     assert_eq!(t.data("tunnel_configs", "active")["dataplane"], "kfuncs");
+}
+
+/// Answers net.link.getOffloads for `port` as a card does whose checksum
+/// offload covers plain IP packets only.
+fn plain_ip_checksums(t: &mut T, port: &str) {
+    t.w().offloads.insert(port.to_string(), json!({"rx": true, "tx": true, "sg": true, "tso": true, "gso": true, "gro": true, "lro": false, "tx_generic": false}));
+}
+
+fn tunnel_probe_with_wan_core() -> Value {
+    json!({"interface": "eth0", "username": "user", "password": "pass", "auth": "pap", "timeout_ms": 50, "post_session_control_ms": 0, "send_padt": false,
+        "local_interface": "veerlocal0", "pipeline_interface": PIPELINE, "wan_core_sync": true})
+}
+
+#[test]
+fn the_boundary_finishes_checksums_the_port_cannot() {
+    let sent = |t: &T| {
+        let calls = t.w().plugin_action_calls.clone();
+        let prepare = calls.iter().find(|item| item["action"] == "prepare_handoff").expect("WAN Core prepares the boundary");
+        prepare["payload"]["interface_preparation"]["local_offloads"]["tx"].clone()
+    };
+    let link = |name: &str, kind: &str, more: Value| js::merge(&json!({"name": name, "ifindex": 30, "kind": kind, "mtu": 1500, "mac": LOCAL_MAC, "up": true}), &more);
+    let dial = |setup: &dyn Fn(&mut T)| {
+        let mut t = T::new(auth("pap"));
+        setup(&mut t);
+        t.run("traffic_probe", tunnel_probe_with_wan_core());
+        let record = t.data("tunnel_configs", "active")["boundary_tx_offload"].clone();
+        assert_eq!(record, sent(&t));
+        record
+    };
+    assert_eq!(dial(&|_| {}), true, "a card that takes any packet");
+    assert_eq!(dial(&|t| plain_ip_checksums(t, "eth0")), false);
+    assert_eq!(dial(&|t| {
+        plain_ip_checksums(t, "eth0");
+        t.w().offloads.get_mut("eth0").unwrap()["tx"] = json!(false);
+    }), true, "without any offload the kernel finishes them at the port");
+    assert_eq!(dial(&|t| {
+        t.w().offloads.insert("eth0".into(), json!({"tx": true}));
+    }), true, "an older host does not say");
+    // The port of a VLAN, and one of the ports of a bridge.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "eth9"})));
+        plain_ip_checksums(t, "eth9");
+    }), false);
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "bridge", json!({})));
+        t.w().links.insert("eth8".into(), link("eth8", "device", json!({"master_name": "eth0"})));
+        t.w().links.insert("eth9".into(), link("eth9", "device", json!({"master_name": "eth0"})));
+        plain_ip_checksums(t, "eth9");
+    }), false);
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "bridge", json!({})));
+        t.w().links.insert("eth9".into(), link("eth9", "device", json!({"master_name": "br7"})));
+        plain_ip_checksums(t, "eth9");
+    }), true, "the port of another bridge");
+    // A VLAN on a bridge on a bond, as on a virtualization host.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "vmbr0"})));
+        t.w().links.insert("vmbr0".into(), link("vmbr0", "bridge", json!({})));
+        t.w().links.insert("bond0".into(), link("bond0", "bond", json!({"master_name": "vmbr0"})));
+        t.w().links.insert("nic1".into(), link("nic1", "device", json!({"master_name": "bond0"})));
+        plain_ip_checksums(t, "nic1");
+    }), false);
+    // Interfaces that name each other end.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "eth9"})));
+        t.w().links.insert("eth9".into(), link("eth9", "vlan", json!({"parent": "eth0"})));
+    }), true);
+}
+
+/// The dial switches the offloads of the port itself off after it prepared
+/// the boundary: applying the record finds that the boundary got something
+/// else and brings it up to date.
+#[test]
+fn the_boundary_follows_a_port_the_dial_changes() {
+    let mut t = T::new(auth("pap"));
+    plain_ip_checksums(&mut t, "eth0");
+    t.run("traffic_probe", js::merge(&tunnel_probe_with_wan_core(), &json!({"prepare_wan_offloads": true})));
+    assert_eq!(t.w().offloads["eth0"]["tx"], false);
+    // The first setting went through WAN Core.
+    let calls = t.w().plugin_action_calls.clone();
+    let prepare = calls.iter().find(|item| item["action"] == "prepare_handoff").unwrap();
+    assert_eq!(prepare["payload"]["interface_preparation"]["local_offloads"]["tx"], false);
+    let sent: Vec<String> = t.w().net_calls.iter().filter(|item| item.starts_with("setOffloads:veerlocal0:") || item.starts_with("setOffloads:eth0:")).cloned().collect();
+    assert_eq!(sent, [
+        "setOffloads:eth0:gro=false,gso=false,sg=false,tso=false,tx=false",
+        "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true",
+        "setOffloads:eth0:gro=false,gso=false,sg=false,tso=false,tx=false",
+    ]);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], true);
+}
+
+/// The plugin may read every interface: the card below its port can have any
+/// name.
+#[test]
+fn the_manifest_reads_every_interface() {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    let rules = js::array(&manifest["control"]["net_access"]);
+    assert!(rules.iter().any(|rule| rule["interfaces"] == json!(["*"]) && rule["operations"] == json!(["link.read"])));
+}
+
+#[test]
+fn a_live_session_follows_what_the_port_does_with_checksums() {
+    let mut t = T::new(auth("pap"));
+    t.run("traffic_probe", tunnel_probe_with_wan_core());
+    // Up to 1.13.12 the record says nothing, and the boundary keeps them open.
+    t.h.fake.edit_record("tunnel_configs", "active", |data| {
+        assert_eq!(data.as_object_mut().unwrap().remove("boundary_tx_offload"), Some(json!(true)));
+    });
+    let old = t.data("tunnel_configs", "active");
+    assert_eq!(old.get("boundary_tx_offload"), None);
+    let sends = t.w().l2_sends.len();
+    t.w().net_calls.clear();
+    t.w().map_puts.clear();
+    t.repair();
+    assert!(t.w().net_calls.is_empty(), "nothing to change for a card that takes any packet");
+    assert_eq!(t.data("tunnel_configs", "active"), old);
+
+    // The tunnel works without the change: a failure waits for the next check.
+    plain_ip_checksums(&mut t, "eth0");
+    t.w().set_gso_error = "GSO preparation failed".to_string();
+    t.repair();
+    assert_eq!(t.data("tunnel_configs", "active").get("boundary_tx_offload"), None);
+    t.w().set_gso_error.clear();
+    // So does a record that cannot be written, the last call of the check.
+    t.h.fake.clear_calls();
+    t.w().net_calls.clear();
+    t.repair();
+    let calls = t.h.fake.call_names();
+    let write = calls.iter().rposition(|name| name.starts_with("resources.set")).expect("the record is written");
+    let set = "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=false";
+    assert!(t.w().net_calls.iter().any(|item| item == set), "{:?}", t.w().net_calls);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], false);
+    t.set("tunnel_configs", "active", old.clone());
+    t.h.fake.fail_after(write);
+    t.repair();
+    assert!(t.h.fake.take_interrupt());
+    assert_eq!(t.data("tunnel_configs", "active").get("boundary_tx_offload"), None, "the write that failed");
+    assert!(!t.has_timer("tunnel_retry"));
+    t.repair();
+    let current = t.data("tunnel_configs", "active");
+    assert_eq!(current["boundary_tx_offload"], false);
+    assert_eq!(current["value_hex"], old["value_hex"]);
+    t.w().net_calls.clear();
+    t.repair();
+    assert_eq!(t.w().net_calls.len(), 0, "sent once");
+
+    // The offload of the card is switched off: the kernel finishes them there.
+    t.w().offloads.get_mut("eth0").unwrap()["tx"] = json!(false);
+    t.repair();
+    assert!(t.w().net_calls.iter().any(|item| item == "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true"), "{:?}", t.w().net_calls);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], true);
+    assert_eq!(t.w().map_puts.len(), 0, "the settings must not touch the tunnel");
+    assert_eq!(t.w().l2_sends.len(), sends, "the settings must not redial");
 }
 
 #[test]

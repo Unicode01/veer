@@ -10,7 +10,7 @@
 
 | 操作 | 模块承担的工作 |
 | --- | --- |
-| PPPoE 出站 | 接收 GSO skb，在 C 内分段，逐段补 PPPoE 长度和校验和，再发到物理 WAN |
+| PPPoE 出站 | 接收 GSO skb，在 C 内分段，逐段补 PPPoE 长度和校验和，再发到物理 WAN；网络头仍指向里面的 IP 包，端口上的队列从那里读（1.3.2） |
 | PPPoE 入站 | 校验会话与长度，去除 padding，调整 skb 头部，经单口 GRO cells 或兼容 veth GRO 后交给 local ingress |
 | WG 出站 | 去除 Ethernet 头，把 L3 skb 交给内核 WireGuard，保留 GSO |
 | WG 入站 | 补 Ethernet 头，经 WAN Core 本机边界回到核心 reply flow，允许 GRO/GSO |
@@ -153,7 +153,7 @@ helper 1.3.0 增加 `veer_bridge_path_v1()`：给出网桥（或网桥上的 802
 
 限制：标签的 PCP 固定为 0；MST、802.1ad 不由内核解析；模块在 daemon 运行中才加载时，下次启动或热更新才生效。
 
-PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，会通过 WAN Core 的 `apply_session` 更新其持有的接口 offload 租约；不会重新拨号或把在线 WAN 标为 prepared/down。接口准备失败就清空 tunnel map，保留配置重试。WG 在 apply/repair 时同样根据实际选中的对象协调 GSO/GRO。
+PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，会通过 WAN Core 的 `apply_session` 更新其持有的接口 offload 租约；不会重新拨号或把在线 WAN 标为 prepared/down。接口准备失败就清空 tunnel map，保留配置重试。路由器自己和本机虚拟机发出的包到边界时，校验和还没有算完。有模块时由模块算完；基础模式下由线路所在的网口算完。只能卸载普通 IPv4、IPv6 包校验和的网卡（`net.link.getOffloads()` 的 `tx_generic` 为 `false`）不一定能在 PPPoE 头后面找到 IP 包，遇到这种网卡就关掉边界接口的发送校验和卸载，由内核在那里算完。网口的情况变了，在线会话在下一次检查时跟上，不用重拨。WG 在 apply/repair 时同样根据实际选中的对象协调 GSO/GRO。
 
 共享 daemon lease 避免重叠启动/升级互相卸载。只有最后一个正常退出的 Veer 才尝试卸载自己加载的模块；boot ID 与模块每次加载生成的随机 instance 共同标记所有权。手动加载或替换后的模块不由 Veer 卸载。BPF 引用仍在、权限不足等情况下保留模块并记录日志，不强制卸载。
 

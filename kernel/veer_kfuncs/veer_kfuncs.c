@@ -310,6 +310,13 @@ static int veer_pppoe_encap(struct sk_buff *skb, const struct veer_handoff_v1 *c
 		return -ENOMEM;
 	skb_push(skb, sizeof(*ppp));
 	veer_eth(skb, c, htons(ETH_P_PPP_SES));
+	/* To the queue of the port this stays the IP packet it carries, behind
+	 * a longer Ethernet header: cake finds its class, flow, host and ACKs
+	 * there, and does not look behind a PPPoE header for them.
+	 */
+	skb_set_network_header(skb, ETH_HLEN + sizeof(*ppp));
+	skb_reset_mac_len(skb);
+	skb->protocol = proto;
 	ppp = (void *)(skb->data + ETH_HLEN);
 	ppp->version = 0x11;
 	ppp->code = 0;
@@ -622,4 +629,4 @@ module_init(veer_kfuncs_init);
 module_exit(veer_kfuncs_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Optional Veer TC packet capabilities");
-MODULE_VERSION("1.3.1");
+MODULE_VERSION("1.3.2");

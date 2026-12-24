@@ -1,6 +1,7 @@
 //! plugin_pppoe_mss_linux_test.go: the bundled pppoe_client plugin's BPF
 //! helpers under BPF_PROG_TEST_RUN (the MSS clamp, the PPPoE decapsulation
-//! copy and the DHCPv6 control classification), compiled from
+//! copy and the DHCPv6 control classification) and what an uploaded packet
+//! looks like to the port's queue, compiled from
 //! plugins/pppoe_client/pppoe_tunnel.bpf.c with test entry points, and its
 //! installed tunnel program beside a protocol-bound L2 control socket of
 //! this module. `#[ignore]`d root test: run it on the test box inside the
@@ -115,19 +116,7 @@ fn assert_pppoe_dhcpv6_control_socket(collection: &Collection) {
     config[36..42].copy_from_slice(&host_mac);
     config[42..48].copy_from_slice(&peer_mac);
     collection.maps["pppoe_tunnel_config"].update_raw(&0u32.to_ne_bytes(), &config, UpdateFlags::ANY).expect("write pppoe_tunnel_config");
-    crate::kernel_runtime_linux::ensure_clsact_qdisc(pair.host.if_index).expect("clsact on the WAN link");
-    let filter = BpfFilter {
-        link_index: pair.host.if_index as i32,
-        parent: tcnl::HANDLE_MIN_INGRESS,
-        handle: 1,
-        priority: 1,
-        protocol: tcnl::ETH_P_ALL,
-        fd: collection.programs["tc_tunnel"].fd(),
-        name: "veer_pd_test".into(),
-        direct_action: true,
-        ..Default::default()
-    };
-    tcnl::filter_replace(&filter).expect("attach tc_tunnel");
+    attach_pppoe_program(collection, "tc_tunnel", pair.host.if_index, tcnl::HANDLE_MIN_INGRESS);
     let mut req = PluginControlL2RecvRequest {
         interface: wan.clone(),
         ether_type: 0x8864,
@@ -168,26 +157,15 @@ fn assert_pppoe_dhcpv6_control_socket(collection: &Collection) {
     }
 }
 
-// TestBundledPPPoEMSSClampLinux.
-#[test]
-#[ignore = "root: needs clang, the pppoe_client sources and links in the wrapper's namespace"]
-fn root_bundled_pppoe_mss_clamp_linux() {
+/// Compiles the bundled tunnel program with `extra` test entry points behind
+/// it and loads everything. None, with a note, on a host without clang.
+fn load_pppoe_with(extra: &str) -> Option<Collection> {
     veer_ebpf::features::remove_memlock().expect("remove memlock");
     let source = bundled_plugins_source_dir().join("pppoe_client").join("pppoe_tunnel.bpf.c");
     let source = source.canonicalize().unwrap_or_else(|err| panic!("{}: {err}", source.display()));
     let dir = crate::db::test_support::TempDir::new();
-    let wrapper = format!(
-        r#"#include {:?}
-SEC("tc/test_mss_v4") int test_mss_v4(struct __sk_buff *skb) {{ return clamp_tcp_mss_v4(skb, 1400); }}
-SEC("tc/test_mss_v6") int test_mss_v6(struct __sk_buff *skb) {{ return clamp_tcp_mss_v6(skb, 1400); }}
-SEC("tc/test_mss_off") int test_mss_off(struct __sk_buff *skb) {{ return clamp_tcp_mss_v6(skb, 0); }}
-SEC("tc/test_compact") int test_compact(struct __sk_buff *skb) {{ return compact_pppoe_payload_to_l3(skb, skb->len - 22); }}
-SEC("tc/test_dhcpv6") int test_dhcpv6(struct __sk_buff *skb) {{ return pppoe_dhcpv6_to_client(skb, skb->len - 22); }}
-"#,
-        source.to_string_lossy()
-    );
-    let (cfile, object) = (dir.0.join("mss.c"), dir.0.join("mss.o"));
-    std::fs::write(&cfile, wrapper).expect("write the wrapper");
+    let (cfile, object) = (dir.0.join("test.c"), dir.0.join("test.o"));
+    std::fs::write(&cfile, format!("#include {:?}\n{extra}", source.to_string_lossy())).expect("write the wrapper");
     // Go fails when the compile fails; a host without clang is a skip.
     let output = match std::process::Command::new("clang").args(["-O2", "-g", "-target", "bpf", "-c"]).arg(&cfile).arg("-o").arg(&object).output() {
         Ok(output) => output,
@@ -195,7 +173,7 @@ SEC("tc/test_dhcpv6") int test_dhcpv6(struct __sk_buff *skb) {{ return pppoe_dhc
             let message = format!("clang unavailable: {err}");
             assert!(std::env::var("VEER_TEST_REQUIRE_CLANG").as_deref() != Ok("1"), "{message}");
             eprintln!("skipped: {message}");
-            return;
+            return None;
         }
     };
     assert!(output.status.success(), "compile PPPoE: {}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
@@ -204,14 +182,165 @@ SEC("tc/test_dhcpv6") int test_dhcpv6(struct __sk_buff *skb) {{ return pppoe_dhc
     for program in spec.programs.values_mut() {
         program.flags |= BPF_F_STRICT_ALIGNMENT;
     }
-    let collection = match Collection::new(&spec) {
-        Ok(collection) => collection,
+    match Collection::new(&spec) {
+        Ok(collection) => Some(collection),
         Err(err) => {
             for line in veer_ebpf::collection::kernel_verifier_log_lines(&err) {
                 eprintln!("PPPoE verifier: {line}");
             }
             panic!("load PPPoE programs: {err}");
         }
+    }
+}
+
+/// Attaches one of the collection's programs to a link's clsact.
+fn attach_pppoe_program(collection: &Collection, program: &str, if_index: i64, parent: u32) {
+    crate::kernel_runtime_linux::ensure_clsact_qdisc(if_index).expect("clsact");
+    let filter = BpfFilter {
+        link_index: if_index as i32,
+        parent,
+        handle: 1,
+        priority: 1,
+        protocol: tcnl::ETH_P_ALL,
+        fd: collection.programs[program].fd(),
+        name: "veer_pd_test".into(),
+        direct_action: true,
+        ..Default::default()
+    };
+    tcnl::filter_replace(&filter).unwrap_or_else(|err| panic!("attach {program}: {err}"));
+}
+
+/// What the queue of the port (cake, fq_codel, fq) and its driver see of an
+/// uploaded packet: the frame on the wire is PPPoE, but its protocol and its
+/// network header are those of the IP packet inside. cake reads the priority
+/// class, the flow, the host and the ACKs there; with the network header on
+/// the PPPoE header every IPv6 upload was voice traffic to it and the marks
+/// of IPv4 did not count.
+#[test]
+#[ignore = "root: needs clang, the pppoe_client sources and links in the wrapper's namespace"]
+fn root_pppoe_upload_shows_the_queue_its_ip_header() {
+    let Some(collection) = load_pppoe_with(
+        r#"
+struct test_seen { __u32 frames; __u32 protocol; __u8 net[4]; };
+struct bpf_map_def SEC("maps") test_seen_map = {
+	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(__u32), .value_size = sizeof(struct test_seen), .max_entries = 1,
+};
+static long (*const test_load_relative)(const void *skb, __u32 offset, void *to, __u32 len, __u32 start_header) = (void *)68;
+SEC("tc/test_egress") int test_egress(struct __sk_buff *skb)
+{
+	__u32 key = 0;
+	__u16 ether_type = 0;
+	struct test_seen *seen = bpf_map_lookup_elem(&test_seen_map, &key);
+
+	if (!seen || bpf_skb_load_bytes(skb, 12, &ether_type, sizeof(ether_type)) < 0 || ether_type != htons16(ETH_P_PPP_SES))
+		return TC_ACT_UNSPEC;
+	seen->protocol = ntohs16((__u16)skb->protocol);
+	/* 1: BPF_HDR_START_NET. */
+	if (test_load_relative(skb, 0, seen->net, sizeof(seen->net), 1) < 0)
+		return TC_ACT_UNSPEC;
+	seen->frames++;
+	return TC_ACT_UNSPEC;
+}
+"#,
+    ) else {
+        return;
+    };
+    let admin = LinuxPluginControlNetAdmin::default();
+    let (wan, peer) = (integration_link_name("puw"), integration_link_name("pup"));
+    let (local, pipeline) = (integration_link_name("pul"), integration_link_name("pui"));
+    let _links = LinksGuard(vec![wan.clone(), local.clone()]);
+    let line = admin.link_ensure_veth(&PluginControlNetVethRequest { host: wan, peer: peer.clone(), up: true, ..Default::default() }).expect("ensure the WAN veth pair");
+    // The boundary has the MTU of a PPPoE line, as on a router. Its own IPv6
+    // (router solicitations, MLD reports) would go up the tunnel and count
+    // as frames of the test.
+    let mut request = PluginControlNetVethRequest { host: local.clone(), peer: pipeline.clone(), mtu: 1492, up: false, ..Default::default() };
+    admin.link_ensure_veth(&request).expect("ensure the boundary veth pair");
+    for name in [&local, &pipeline] {
+        std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1").unwrap_or_else(|err| panic!("disable IPv6 on {name}: {err}"));
+    }
+    request.up = true;
+    let boundary = admin.link_ensure_veth(&request).expect("bring the boundary veth pair up");
+    let (wan_mac, peer_mac) = (parse_mac(&line.host.mac), parse_mac(&line.peer.mac));
+    let mut config = vec![0u8; 52];
+    config[0..4].copy_from_slice(&1u32.to_ne_bytes());
+    config[4..8].copy_from_slice(&(boundary.host.if_index as u32).to_ne_bytes());
+    config[8..12].copy_from_slice(&(boundary.peer.if_index as u32).to_ne_bytes());
+    config[12..16].copy_from_slice(&(line.host.if_index as u32).to_ne_bytes());
+    config[16..18].copy_from_slice(&77u16.to_ne_bytes());
+    config[36..42].copy_from_slice(&wan_mac);
+    config[42..48].copy_from_slice(&peer_mac);
+    collection.maps["pppoe_tunnel_config"].update_raw(&0u32.to_ne_bytes(), &config, UpdateFlags::ANY).expect("write pppoe_tunnel_config");
+    attach_pppoe_program(&collection, "tc_tunnel", boundary.peer.if_index, tcnl::HANDLE_MIN_INGRESS);
+    attach_pppoe_program(&collection, "test_egress", line.host.if_index, tcnl::HANDLE_MIN_EGRESS);
+
+    let mut frames = 0u32;
+    // DSCP 0, EF (voice) and CS1 (bulk), in a small and in a full packet.
+    for (v6, dscp, length) in [(false, 0u8, 60usize), (false, 46, 60), (false, 8, 1492), (true, 0, 60), (true, 46, 1492), (true, 8, 60)] {
+        let name = format!("IPv{} DSCP {dscp}, {length} bytes", if v6 { 6 } else { 4 });
+        let mut packet: Vec<u8> = (0..length).map(|i| (i * 31) as u8).collect();
+        if v6 {
+            packet[..40].fill(0);
+            (packet[0], packet[1], packet[6], packet[7]) = (0x60 | dscp >> 2, dscp << 6, 17, 64);
+            packet[4..6].copy_from_slice(&((length - 40) as u16).to_be_bytes());
+            (packet[8], packet[9], packet[23], packet[24], packet[25], packet[39]) = (0x20, 1, 1, 0x20, 1, 2);
+        } else {
+            packet[..20].fill(0);
+            (packet[0], packet[1], packet[8], packet[9]) = (0x45, dscp << 2, 64, 17);
+            packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+            packet[12..20].copy_from_slice(&[192, 0, 2, 1, 192, 0, 2, 2]);
+            let sum = pppoe_test_checksum(&packet[..20]);
+            packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        let ether_type = if v6 { 0x86dd } else { 0x0800 };
+        let recv = PluginControlL2RecvRequest {
+            interface: peer.clone(),
+            ether_type: 0x8864,
+            timeout: Duration::from_secs(2),
+            // The whole frame: 14 + 8 + 1492 bytes.
+            max_bytes: 2048,
+            pppoe_session_id: 77,
+            has_pppoe_session_id: true,
+            ..Default::default()
+        };
+        let (fd, iface) = open_recv_socket(&recv).expect("open the socket at the line's far end");
+        let send = PluginControlL2SendRequest { interface: local.clone(), ether_type, dst_mac: parse_mac(&boundary.peer.mac), payload: packet.clone(), ..Default::default() };
+        LinuxPluginControlL2Transport.send(&send).unwrap_or_else(|err| panic!("{name}: send: {err}"));
+        let frame = recv_frame(&fd, &iface, &recv).unwrap_or_else(|err| panic!("{name}: no PPPoE frame reached the line: {err}"));
+        let mut want = vec![0x11, 0, 0, 77];
+        want.extend_from_slice(&((length + 2) as u16).to_be_bytes());
+        want.extend_from_slice(if v6 { &[0, 0x57] } else { &[0, 0x21] });
+        want.extend_from_slice(&packet);
+        assert!(
+            frame.payload == want,
+            "{name}: the frame on the line is not the packet behind a PPPoE header: {} bytes, want {}: {:02x?}",
+            frame.payload.len(),
+            want.len(),
+            &frame.payload[..frame.payload.len().min(40)]
+        );
+
+        frames += 1;
+        let mut seen = [0u8; 12];
+        collection.maps["test_seen_map"].lookup_raw(&0u32.to_ne_bytes(), &mut seen).expect("read test_seen_map");
+        let word = |at: usize| u32::from_ne_bytes(seen[at..at + 4].try_into().expect("four bytes"));
+        assert_eq!(word(0), frames, "{name}: frames seen at the port");
+        assert_eq!((word(4), &seen[8..12]), (ether_type as u32, &packet[..4]), "{name}: protocol and network header at the port");
+    }
+}
+
+// TestBundledPPPoEMSSClampLinux.
+#[test]
+#[ignore = "root: needs clang, the pppoe_client sources and links in the wrapper's namespace"]
+fn root_bundled_pppoe_mss_clamp_linux() {
+    let Some(collection) = load_pppoe_with(
+        r#"
+SEC("tc/test_mss_v4") int test_mss_v4(struct __sk_buff *skb) { return clamp_tcp_mss_v4(skb, 1400); }
+SEC("tc/test_mss_v6") int test_mss_v6(struct __sk_buff *skb) { return clamp_tcp_mss_v6(skb, 1400); }
+SEC("tc/test_mss_off") int test_mss_off(struct __sk_buff *skb) { return clamp_tcp_mss_v6(skb, 0); }
+SEC("tc/test_compact") int test_compact(struct __sk_buff *skb) { return compact_pppoe_payload_to_l3(skb, skb->len - 22); }
+SEC("tc/test_dhcpv6") int test_dhcpv6(struct __sk_buff *skb) { return pppoe_dhcpv6_to_client(skb, skb->len - 22); }
+"#,
+    ) else {
+        return;
     };
 
     // installed_tunnel_dhcpv6_socket

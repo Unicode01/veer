@@ -32,7 +32,7 @@ parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
 # The topology, plugin loaders and iperf3 server always come up; "setup" alone
 # runs nothing else. CI runs one check per step to see which one a runner that
 # stops responding was in.
-CHECKS = ["setup", "ping", "udp", "malformed", "nonlinear", "nonlinear-attached", "nonlinear-tailcalled", "merged", "gro", "throughput"]
+CHECKS = ["setup", "ping", "queue", "udp", "malformed", "nonlinear", "nonlinear-attached", "nonlinear-tailcalled", "merged", "gro", "throughput"]
 parser.add_argument("--checks", default="all", help="comma-separated subset of " + ",".join(CHECKS) + ", or all")
 args = parser.parse_args()
 if args.direct and args.mode == "bpf":
@@ -204,6 +204,49 @@ def malformed_frames(mode):
         "PPPoE padding, truncated lengths, wrong session/protocol/peer checks passed",
         flush=True,
     )
+
+
+def queue_headers(mode):
+    # What the queue of the port (cake) reads of an upload: the protocol and
+    # the network header of the IP packet inside the PPPoE frame. A guard on
+    # the port lets only such frames through, and none with the mark 0x04,
+    # which shows that it is there.
+    source, obj = BASE / (mode + "-queue.c"), BASE / (mode + "-queue.o")
+    source.write_text(
+        '#include "' + str(ROOT / "plugins/include/veer_plugin_helpers.h") + '"\n'
+        'struct bpf_map_def SEC("maps") queue_map = { .type = 2, .key_size = 4, .value_size = 4, .max_entries = 1 };\n'
+        'static long (*load)(const void *, __u32, void *, __u32) = (void *)26;\n'
+        'static long (*load_relative)(const void *, __u32, void *, __u32, __u32) = (void *)68;\n'
+        'SEC("tc/queue_guard") int queue_guard(struct __sk_buff *skb) {\n'
+        '  __u8 type[2] = {}, wire[2] = {}, net[2] = {};\n'
+        '  __u16 protocol = veer_ntohs((__u16)skb->protocol);\n'
+        '  if (load(skb, 12, type, 2) || type[0] != 0x88 || type[1] != 0x64) return -1;\n'
+        '  if (load(skb, 22, wire, 2) || load_relative(skb, 0, net, 2, 1)) return 2;\n'
+        '  if (wire[0] != net[0] || wire[1] != net[1]) return 2;\n'
+        '  if (protocol != ((net[0] >> 4) == 6 ? 0x86dd : 0x0800)) return 2;\n'
+        '  if (net[0] == 0x60 ? (net[1] & 0xf0) == 0x40 : net[1] == 0x04) return 2;\n'
+        '  return -1;\n}\n'
+    )
+    run(["clang", "-O2", "-g", "-target", "bpf", "-mcpu=" + os.environ.get("BPF_CPU", "v1"), "-c", str(source), "-o", str(obj)])
+    config = BASE / (mode + "-queue.json")
+    config.write_text(json.dumps({
+        "Object": str(obj), "Program": "queue_guard", "Map": "queue_map",
+        "EgressInterfaces": ["wan0"], "Entries": [], "TCX": args.tcx,
+    }))
+    guard = proc([str(LOADER), str(config)], mode + "-queue")
+    try:
+        wait_ready([guard], "queue guard")
+        for destination in ["10.90.0.2", "fd90::2"]:
+            ping = ["ping", "-n", "-c", "2", "-i", "0.2", "-W", "1"]
+            for mark in ["0", "0xb8", "0x20"]:
+                run(ping + ["-Q", mark, destination])
+            if subprocess.run(ping + ["-Q", "0x04", destination], capture_output=True, timeout=20).returncode == 0:
+                raise RuntimeError("the guard on the port did not see the frames")
+        print(mode, "the port's queue sees the IP header of IPv4 and IPv6 uploads", flush=True)
+    finally:
+        guard.terminate()
+        guard.wait(timeout=4)
+        procs.remove(guard)
 
 
 def capture_program(mode, label, guard, wrapped, obj):
@@ -934,6 +977,8 @@ try:
             )
             if "error" in transfer or transfer["end"]["sum_received"]["bytes"] <= 0:
                 raise RuntimeError("TCP transfer failed")
+        if "queue" in checks:
+            queue_headers(mode)
         if "malformed" in checks:
             malformed_frames(mode)
         if "nonlinear" in checks:

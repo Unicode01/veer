@@ -18,6 +18,9 @@ const SIOCETHTOOL: libc::c_ulong = 0x8946;
 const ETHTOOL_GSSET_INFO: u32 = 0x37;
 const ETHTOOL_GSTATS: u32 = 0x1d;
 const ETH_SS_STATS: u32 = 1;
+const ETHTOOL_GSTRINGS: u32 = 0x1b;
+const ETHTOOL_GFEATURES: u32 = 0x3a;
+const ETH_SS_FEATURES: u32 = 4;
 const IFNAMSIZ: usize = 16;
 
 #[repr(C)]
@@ -154,6 +157,52 @@ pub fn ethtool_value(fd: std::os::fd::BorrowedFd<'_>, name: &str, cmd: u32, data
         return Err(last_errno());
     }
     Ok(value.data)
+}
+
+/// Whether the checksum offload of interface `name` is the generic one
+/// (`tx-checksum-ip-generic` of `ethtool -k`, NETIF_F_HW_CSUM): it finishes
+/// the checksum of any packet, from the offsets the kernel gives it. Any
+/// other checksum offload covers plain IPv4 or IPv6 packets only, which the
+/// card finds itself. `fd` as for [`ethtool_value`]; the errno on failure.
+pub fn ethtool_tx_generic(fd: std::os::fd::BorrowedFd<'_>, name: &str) -> std::result::Result<bool, i32> {
+    if name.is_empty() || name.len() >= IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(libc::EINVAL);
+    }
+    let request = |data: &mut [u32]| {
+        let mut req = IfReqData { name: [0; IFNAMSIZ], data: data.as_mut_ptr().cast(), _pad: [0; 16] };
+        req.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: SIOCETHTOOL reads the interface name and the ifr_data
+        // pointer from an ifreq (IfReqData is its layout) and reads and
+        // writes the request it points to; both live for the whole call, and
+        // each caller sizes the buffer for its command.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut req as *mut IfReqData) } < 0 {
+            return Err(last_errno());
+        }
+        Ok(())
+    };
+    // struct ethtool_sset_info: cmd, reserved, sset_mask (u64), data[1].
+    let mut sset = [0u32; 6];
+    sset[0] = ETHTOOL_GSSET_INFO;
+    sset[if cfg!(target_endian = "big") { 3 } else { 2 }] = 1 << ETH_SS_FEATURES;
+    request(&mut sset)?;
+    let count = sset[4] as usize;
+    // struct ethtool_gstrings: cmd, string_set, len, then len names of 32
+    // bytes. The numbers of the features are the kernel's own; the names
+    // are its interface.
+    let mut names = vec![0u32; 3 + count * 8];
+    (names[0], names[1], names[2]) = (ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32);
+    request(&mut names)?;
+    let names: Vec<u8> = names[3..].iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let Some(bit) = names.chunks(32).position(|text| text.starts_with(b"tx-checksum-ip-generic\0")) else {
+        return Err(libc::EOPNOTSUPP);
+    };
+    // struct ethtool_gfeatures: cmd, size, then size blocks of available,
+    // requested, active, never_changed.
+    let blocks = count.div_ceil(32);
+    let mut features = vec![0u32; 2 + blocks * 4];
+    (features[0], features[1]) = (ETHTOOL_GFEATURES, blocks as u32);
+    request(&mut features)?;
+    Ok(features[2 + bit / 32 * 4 + 2] >> (bit % 32) & 1 != 0)
 }
 
 /// TUNSETIFF on an open /dev/net/tun descriptor for `name` with `flags`

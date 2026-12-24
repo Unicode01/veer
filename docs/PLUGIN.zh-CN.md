@@ -1541,7 +1541,7 @@ let result = host.call("net.link.ensureMacvlan", json!([{
 host.info(&format!("{} created={}", result["link"]["name"], result["created"]));
 ```
 
-`mac` 必须是非零单播地址。清理前应记录并校验 `created=true`，只删除插件自己创建的接口。`net.link.getOffloads()` 和 `net.link.setOffloads()` 由宿主直接调用 ethtool ioctl，不需要系统安装 `ethtool`，也不启动子进程。`setOffloads()` 的成败规则与 `ethtool -K` 相同：只有请求的状态没有达成、且设备上什么都没改变时才报错，部分生效视为成功。唯一的差别：内核已不支持 UFO（Linux 4.14 起）时，请求 `ufo: false` 视为成功，而 `ethtool -K` 会报告无法修改。需要这两个 API 的插件仍应声明 `control.net_offloads.v1`。`net.link.setGSO(iface, {max_size: mtu, max_segs: 1})` 只设置设备 GSO 上限，不能保证 TC egress 在执行前已完成分段；不支持 GSO 的封装器还必须在 ingress 侧限制 GRO/GSO，或使用显式分段边界。
+`mac` 必须是非零单播地址。清理前应记录并校验 `created=true`，只删除插件自己创建的接口。`net.link.getOffloads()` 和 `net.link.setOffloads()` 由宿主直接调用 ethtool ioctl，不需要系统安装 `ethtool`，也不启动子进程。`setOffloads()` 的成败规则与 `ethtool -K` 相同：只有请求的状态没有达成、且设备上什么都没改变时才报错，部分生效视为成功。唯一的差别：内核已不支持 UFO（Linux 4.14 起）时，请求 `ufo: false` 视为成功，而 `ethtool -K` 会报告无法修改。`getOffloads()` 还返回 `tx_generic`：`true` 表示发送校验和卸载能算完任意包的校验和（`ethtool -k` 的 `tx-checksum-ip-generic`），`false` 表示它关着，或者只管普通的 IPv4、IPv6 包；在包前面加头的插件要看这一项。它只说所问的这个接口：VLAN、网桥、bond 不管下面的网卡怎样都返回 `true`，要去问它的父接口或端口。它只读，`setOffloads()` 不接受，旧版本不返回。需要这两个 API 的插件仍应声明 `control.net_offloads.v1`。`net.link.setGSO(iface, {max_size: mtu, max_segs: 1})` 只设置设备 GSO 上限，不能保证 TC egress 在执行前已完成分段；不支持 GSO 的封装器还必须在 ingress 侧限制 GRO/GSO，或使用显式分段边界。
 
 `net.udp.exchange` 适合做一次请求一次响应的控制面探测：
 

@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-pppoe-client"
-version = "1.13.12"
+version = "1.13.13"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-qos"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "veer-plugin",
 ]

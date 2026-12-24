@@ -11,7 +11,7 @@ use veer_plugin::MsgKind;
 
 use super::*;
 use crate::config::{AckFilter, Line, Link};
-use crate::plan::{build, lan_bandwidths, options_match, PPPOE_UPLOAD_OVERHEAD_ADJUST};
+use crate::plan::{build, lan_bandwidths, options_match};
 
 #[derive(Default)]
 struct World {
@@ -203,11 +203,11 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
         (Link::Vdsl2Pppoe, "", json!([30, 0, "ptm", false])),
         (Link::AdslPppoe, "", json!([40, 0, "atm", false])),
         (Link::Raw, "", json!([0, 0, "none", true])),
-        // Veer's own PPPoE: the frames on the interface carry the PPPoE
-        // header, cake counts its 8 bytes itself (measured, DESIGN.md 3.7).
-        (Link::Auto, "pppoe", json!([38, 84, "none", false])),
-        (Link::Pppoe, "pppoe", json!([38, 84, "none", false])),
-        (Link::Vdsl2Pppoe, "pppoe", json!([22, 0, "ptm", false])),
+        // Veer's own PPPoE: cake counts from the IP packet inside the
+        // frames on the interface too (measured, DESIGN.md 3.7).
+        (Link::Auto, "pppoe", json!([46, 84, "none", false])),
+        (Link::Pppoe, "pppoe", json!([46, 84, "none", false])),
+        (Link::Vdsl2Pppoe, "pppoe", json!([30, 0, "ptm", false])),
         (Link::Raw, "pppoe", json!([0, 0, "none", true])),
         (Link::Auto, "dhcp", json!([38, 84, "none", false])),
         (Link::Auto, "", json!([38, 84, "none", false])),
@@ -236,8 +236,7 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
     let mut tuned = plain_line(19_000, 0, Link::Custom);
     tuned.overhead = Some(44);
     let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "pppoe")], &[], &present(&["eth0"]), HostView::default());
-    assert_eq!(plan.shapers[0].options["overhead"], 44 + PPPOE_UPLOAD_OVERHEAD_ADJUST);
-    assert_eq!(PPPOE_UPLOAD_OVERHEAD_ADJUST, -8);
+    assert_eq!(plan.shapers[0].options["overhead"], 44);
 }
 
 #[test]
@@ -255,9 +254,9 @@ fn upload_and_download_get_the_decided_cake_settings() {
         json!([download["bandwidth_bps"], download["diffserv"], download["flow_mode"], download["ingress"], download["ack_filter"]]),
         json!([95_000_000, "besteffort", "dual-dsthost", true, "off"])
     );
-    // The download uses the line's compensation, without the upload's PPPoE adjustment.
+    // Both use the line's compensation.
     assert_eq!(json!([download["overhead"], download["mpu"], download["raw"]]), json!([46, 84, false]));
-    assert_eq!(json!([upload["overhead"], upload["mpu"], upload["raw"]]), json!([38, 84, false]));
+    assert_eq!(json!([upload["overhead"], upload["mpu"], upload["raw"]]), json!([46, 84, false]));
     // Every option net.qdisc.list reports is there, so a replace sets the whole state.
     assert_eq!(upload.as_object().unwrap().len(), 16);
     assert!(options_match(upload, upload));

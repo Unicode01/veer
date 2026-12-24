@@ -1121,7 +1121,7 @@ impl<'a> Ctx<'a> {
             Value::Null
         };
         let offloads = flag(profile, "prepare_offloads");
-        let request = json!({"local_gso": local_gso, "local_offloads": if offloads { self.tunnel_local_offloads() } else { Value::Null },
+        let request = json!({"local_gso": local_gso, "local_offloads": if offloads { self.tunnel_local_offloads(profile) } else { Value::Null },
             "pipeline_offloads": if offloads { self.tunnel_pipeline_offloads() } else { Value::Null }, "allow_unsafe_offloads": flag(profile, "allow_unsafe_offloads")});
         if request["local_gso"].is_null() && request["local_offloads"].is_null() && request["pipeline_offloads"].is_null() {
             return Value::Null;
@@ -1129,12 +1129,48 @@ impl<'a> Ctx<'a> {
         request
     }
 
-    fn tunnel_local_offloads(&self) -> Value {
-        let mut features = json!({"sg": self.kfuncs, "tso": self.kfuncs, "gso": self.kfuncs});
+    fn tunnel_local_offloads(&self, profile: &Value) -> Value {
+        let wan = js::string(js::first(&[g(profile, "wan_interface"), g(profile, "interface"), &json!("")]));
+        let mut features = json!({"tx": self.boundary_keeps_checksums_open(&wan), "sg": self.kfuncs, "tso": self.kfuncs, "gso": self.kfuncs});
         if self.kfuncs {
             features["gro"] = json!(true);
         }
         features
+    }
+
+    /// Whether packets of the router itself and of its guests may pass the
+    /// boundary with a checksum that is still to be finished ("tx" on). The
+    /// module finishes it. Without the module the port of the line has to,
+    /// and one that offloads the checksums of plain IP packets only may not
+    /// find the packet behind the PPPoE header: only then the boundary
+    /// finishes them ("tx" off). It has a price: before Linux 6.11 a program
+    /// cannot send segmented UDP (QUIC, Hysteria2) through a device without
+    /// checksum offload and has to send packet by packet.
+    fn boundary_keeps_checksums_open(&self, wan: &str) -> bool {
+        self.kfuncs || self.port_takes_open_checksums(wan, 8)
+    }
+
+    /// `depth` is as deep as Linux stacks interfaces, and ends a loop of ones
+    /// that name each other. What cannot be read (an older host, an interface
+    /// that is gone) counts as fine.
+    fn port_takes_open_checksums(&self, name: &str, depth: u32) -> bool {
+        let Some(link) = (depth > 0 && !name.is_empty()).then(|| self.link_get(name).ok()).flatten() else {
+            return true;
+        };
+        match lower(g(&link, "kind")).as_str() {
+            // Of these and of a VLAN the kernel says that they take any packet,
+            // whatever the card below does.
+            "bridge" | "bond" | "team" => {
+                let links = self.host.call("net.link.list", json!([])).unwrap_or(Value::Null);
+                js::array(&links).iter().filter(|port| s(port, "master_name") == name).all(|port| self.port_takes_open_checksums(&s(port, "name"), depth - 1))
+            }
+            "vlan" | "macvlan" if !s(&link, "parent").is_empty() => self.port_takes_open_checksums(&s(&link, "parent"), depth - 1),
+            // Without any offload the kernel finishes the checksum there.
+            _ => match self.host.call("net.link.getOffloads", json!([name])) {
+                Ok(features) => !flag(&features, "tx") || !js::is_false(g(&features, "tx_generic")),
+                Err(_) => true,
+            },
+        }
     }
 
     fn tunnel_pipeline_offloads(&self) -> Value {
@@ -1192,6 +1228,9 @@ impl<'a> Ctx<'a> {
         if wan_dst_mac.is_empty() {
             bail!("the PADS source MAC is required to install the TC tunnel");
         }
+        // As it is sent to the boundary: preparing may switch the offloads of
+        // the port itself off.
+        let tx_offload = self.boundary_keeps_checksums_open(&s(profile, "wan_interface"));
         let preparation = self.prepare_tunnel_interfaces(profile, Some(&boundary))?;
         let hook_bindings = self.sync_tunnel_hook_bindings(profile, Some(&boundary))?;
         self.clear_tunnel_stats();
@@ -1204,7 +1243,8 @@ impl<'a> Ctx<'a> {
         let lcp_magic = normalize_lcp_magic_hex(g(profile, "lcp_magic"))?;
         let record = json!({
             "profile_key": profile["profile_key"], "object": "pppoe_tunnel", "map": "pppoe_tunnel_config", "value_hex": value,
-            "dataplane": self.dataplane(), "mode": boundary.mode, "local_interface": profile["local_interface"], "pipeline_interface": pipeline_name,
+            "dataplane": self.dataplane(), "boundary_tx_offload": tx_offload, "mode": boundary.mode,
+            "local_interface": profile["local_interface"], "pipeline_interface": pipeline_name,
             "wan_interface": profile["wan_interface"], "wan_link_mac": if truthy(&wan_link) { wan_link["mac"].clone() } else { json!("") },
             "local_dst_mac_explicit": truthy(g(profile, "local_dst_mac")),
             // Snapshot only non-secret preparation settings for this live
@@ -1336,7 +1376,7 @@ impl<'a> Ctx<'a> {
         }
         if flag(profile, "prepare_offloads") {
             if !delegated {
-                self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &local, "local", self.tunnel_local_offloads())?;
+                self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &local, "local", self.tunnel_local_offloads(profile))?;
                 self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &pipeline, "pipeline", self.tunnel_pipeline_offloads())?;
             }
             if flag(profile, "prepare_wan_offloads") {
@@ -1533,13 +1573,25 @@ impl<'a> Ctx<'a> {
         let changed = js::string(&next["value_hex"]) != decoded_hex;
         let dataplane = self.dataplane();
         let mode_changed = js::string(js::or(g(&data, "dataplane"), &json!("bpf"))) != dataplane;
+        let tx_offload = self.boundary_keeps_checksums_open(&s(&data, "wan_interface"));
+        let prepared = truthy(g(&data, "repair_preparation")) && truthy(g(&data, "profile_key"));
+        let mut runtime_profile = merge(js::or(g(&data, "repair_preparation"), &json!({})), &json!({"profile_key": data["profile_key"],
+            "interface": data.get("wan_interface"), "wan_interface": data.get("wan_interface"), "local_interface": data.get("local_interface"),
+            "pipeline_interface": data.get("pipeline_interface"), "mac_mode": "manual", "mac_address": next.get("wan_src_mac")}));
+        // The port of the line changed what it does with checksums, or an
+        // older version set the session up, which always left them open. The
+        // tunnel itself stays as it is, so a failure waits for the next check.
+        let mut resent = false;
+        if !changed && !mode_changed && prepared && !js::is_false(g(&data, "boundary_tx_offload")) != tx_offload {
+            match self.refresh_tunnel_preparation(&mut runtime_profile, &boundary, g(&next, "session_id")) {
+                Ok(_) => resent = true,
+                Err(err) => self.info(&format!("pppoe tunnel interface settings not renewed: {}", error_message(&err))),
+            }
+        }
         if changed || mode_changed {
-            if !truthy(g(&data, "repair_preparation")) || !truthy(g(&data, "profile_key")) {
+            if !prepared {
                 bail!("Legacy PPPoE tunnel endpoints changed; redial is required");
             }
-            let mut runtime_profile = merge(g(&data, "repair_preparation"), &json!({"profile_key": data["profile_key"], "interface": data.get("wan_interface"),
-                "wan_interface": data.get("wan_interface"), "local_interface": data.get("local_interface"), "pipeline_interface": data.get("pipeline_interface"),
-                "mac_mode": "manual", "mac_address": next.get("wan_src_mac")}));
             self.refresh_tunnel_preparation(&mut runtime_profile, &boundary, g(&next, "session_id"))?;
             let identity = self.resolve_l2_identity(&mut runtime_profile)?;
             if lower(g(&identity, "mac_address")) != lower(g(&next, "wan_src_mac")) {
@@ -1550,9 +1602,15 @@ impl<'a> Ctx<'a> {
         if current != js::string(&next["value_hex"]) {
             self.map_put("pppoe_tunnel_config", &u32lehex(0), &js::string(&next["value_hex"]))?;
         }
-        if changed || mode_changed {
+        if changed || mode_changed || resent {
             next["dataplane"] = json!(dataplane);
-            self.res_set_apply(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY, &next, true, false)?;
+            next["boundary_tx_offload"] = json!(tx_offload);
+            match self.res_set_apply(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY, &next, true, false) {
+                Err(err) if !changed && !mode_changed => self.info(&format!("pppoe tunnel config record not renewed: {}", error_message(&err))),
+                stored => {
+                    stored?;
+                }
+            }
         }
         Ok(())
     }
