@@ -13,7 +13,7 @@ use veer_gocompat::json::GoValue;
 use veer_gocompat::time::GoTime;
 
 use super::{read_body, reply};
-use crate::api::{api_bind_exposes_remote_clients, api_listen_addr, listen_tcp, ApiDeps};
+use crate::api::{api_listen_addr, listen_tcp, panel_reaches_remote_clients, ApiDeps};
 use crate::api_listener::api_addr_ip;
 use crate::api_tls::{load_x509_key_pair, resolve_panel_tls_path};
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
@@ -285,7 +285,7 @@ fn lockout(d: &ApiDeps, r: &Request, next: &Config) -> Option<(&'static str, Str
     }
     let peer = api_addr_ip(&r.remote_addr);
     let remote = !peer.is_some_and(|ip| veer_sys::goip::is_loopback(&ip));
-    if remote && !api_bind_exposes_remote_clients(Some(next)) {
+    if remote && !panel_reaches_remote_clients(next) {
         return Some(("web_bind", "the panel would listen only on this host, and you are using it from another one".to_string()));
     }
     let auth = d.auth.as_ref()?;

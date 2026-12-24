@@ -43,6 +43,12 @@ fn start(install: &Install) -> Result<Option<HostRestoreSession>> {
     Ok(session)
 }
 
+fn change_config(install: &Install, changes: &[(&str, &str)]) {
+    let path = &install.host.config_path;
+    let config = changes.iter().fold(std::fs::read_to_string(path).unwrap(), |config, (old, new)| config.replace(old, new));
+    std::fs::write(path, config).unwrap();
+}
+
 fn leftovers(install: &Install) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(&install.host.base_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.retain(|name| name.contains("restore") || name.contains("veer-backup"));
@@ -95,6 +101,38 @@ fn panel_access_comes_along_when_chosen() {
     assert!(std::fs::read_to_string(&target.host.config_path).unwrap().contains("another-web-token-0000001"));
     assert_eq!(std::fs::read_to_string(target.path("tls/panel.key")).unwrap(), "key source-marker");
     assert!(!std::path::Path::new(&target.path("tls/.panel.crt.tmp-1")).exists());
+}
+
+/// A key replaced because it leaked, a port: what was changed on this host
+/// after the restore was asked for stays, but for what comes from the
+/// backup.
+#[test]
+fn settings_changed_while_a_restore_waits_stay() {
+    const NEW_KEY: &str = "changed-web-token-0000001";
+    let source = Install::new("source-marker");
+    let restored = |panel_access: bool, changes: &[(&str, &str)]| {
+        let mut target = Install::new("target");
+        stage(&source, &mut target, true, panel_access);
+        std::fs::remove_file(source.path("backup-true.tar.gz")).unwrap();
+        change_config(&target, changes);
+        start(&target).unwrap().expect("applied").confirm();
+        std::fs::read_to_string(&target.host.config_path).unwrap()
+    };
+    let changes = [(WEB_TOKEN, NEW_KEY), ("8443", "9443"), ("\"max_workers\": 6", "\"max_workers\": 5, \"plugins_require_signed_packages\": true")];
+    let config = restored(false, &changes);
+    for want in [NEW_KEY, "9443", "\"plugins_require_signed_packages\": true", "\"max_workers\": 13"] {
+        assert!(config.contains(want), "{want}: {config}");
+    }
+    let config = restored(true, &changes);
+    for want in [WEB_TOKEN, "8443", "\"plugins_require_signed_packages\": true", "\"max_workers\": 13"] {
+        assert!(config.contains(want), "{want}: {config}");
+    }
+    // A config that does not load any more does not keep the restore, which
+    // may be to mend it, from what it was given before.
+    for changes in [[("8443", "\"no port\"")], [("{", "")]] {
+        let config = restored(false, &changes);
+        assert!(config.contains(WEB_TOKEN) && config.contains("8443") && config.contains("\"max_workers\": 13"), "{config}");
+    }
 }
 
 #[test]
@@ -188,6 +226,7 @@ fn a_crash_at_any_rename_goes_on_or_back() {
         let source = Install::new("source-marker");
         let mut target = Install::new("target");
         stage(&source, &mut target, true, false);
+        change_config(&target, &[("8443", "9443")]);
         let path = journal_path(&target.host.database);
         let journal = pending_host_restore(&target.host.database).unwrap().unwrap();
         let mut session = HostRestoreSession { journal_path: path.clone(), journal };
@@ -204,6 +243,8 @@ fn a_crash_at_any_rename_goes_on_or_back() {
         drop(session);
         start(&target).unwrap().expect("goes on").confirm();
         assert_eq!(target.state(), four("source-marker"), "after {installed} items");
+        let config = std::fs::read_to_string(&target.host.config_path).unwrap();
+        assert!(config.contains("9443") && config.contains("\"max_workers\": 13"), "after {installed} items: {config}");
         assert_eq!(leftovers(&target), Vec::<String>::new());
     }
 }

@@ -395,6 +395,9 @@ impl HostSettings {
         let safety_backup = make_safety_backup(self.database()?, &self.paths, self.info())?;
         let choice = HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() };
         let id = stage_host_restore(&candidate.opened, &self.paths, &choice)?;
+        if let Err(err) = drop_old_safety_backups(&self.paths, &safety_backup, &candidate.file_name) {
+            veer_gocompat::log::printf!("settings: remove the oldest saved state: {err:#}");
+        }
         let restarting = crate::daemon_restart::request_restart(RESTART_DELAY);
         self.work.lock().restarting = restarting;
         veer_gocompat::log::printf!("settings: restore {id} staged ({})", if restarting { "restarting" } else { "restart Veer to apply it" });
@@ -514,7 +517,7 @@ fn panel_access_value(config: &RestoredConfig) -> GoValue {
 }
 
 /// Saves the state as it is, with its keys, before a restore replaces it;
-/// the file name. Older ones go.
+/// the file name.
 pub fn make_safety_backup(db: &Db, host: &HostPaths, info: HostBackupInfo) -> Result<String> {
     let dir = host.ensure_backup_dir()?;
     ensure_free_space(&dir, host_backup_source_bytes(host).saturating_mul(2))?;
@@ -526,13 +529,23 @@ pub fn make_safety_backup(db: &Db, host: &HostPaths, info: HostBackupInfo) -> Re
         .ok_or_else(|| anyhow!("too many backups in {dir}"))?;
     create_host_backup(db, host, &HostBackupOptions { include_secrets: true, info }, &paths::join(&dir, &name))
         .map_err(|err| anyhow!("back up the state before the restore: {err:#}"))?;
-    let mut saved: Vec<String> = std::fs::read_dir(&dir)?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| valid_saved_name(name)).collect();
-    // The names sort by time.
-    saved.sort();
-    for old in saved.iter().rev().skip(SAFETY_BACKUPS_KEPT) {
+    Ok(name)
+}
+
+/// Once a restore is staged: of the saved states, the one `made` for it and
+/// the one it restores (`restored`, the file name of any backup) stay, and
+/// of the others the newest, [`SAFETY_BACKUPS_KEPT`] in all.
+pub fn drop_old_safety_backups(host: &HostPaths, made: &str, restored: &str) -> Result<()> {
+    let dir = host.backup_dir();
+    let names = std::fs::read_dir(&dir)?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+    let (kept, mut others): (Vec<String>, Vec<String>) = names.filter(|name| valid_saved_name(name)).partition(|name| name == made || name == restored);
+    // The names sort by time, that of the clock then: the one just made may
+    // be none of the last.
+    others.sort();
+    for old in others.iter().rev().skip(SAFETY_BACKUPS_KEPT.saturating_sub(kept.len())) {
         fsx::remove_if_exists(&paths::join(&dir, old))?;
     }
-    Ok(name)
+    Ok(())
 }
 
 fn valid_saved_name(name: &str) -> bool {

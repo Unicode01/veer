@@ -29,8 +29,21 @@ fn three_safety_backups_are_kept() {
         std::fs::write(paths::join(&dir, &format!("{SAFETY_BACKUP_PREFIX}-2026010{day}-000000.tar.gz")), b"old").unwrap();
     }
     let name = make_safety_backup(install.db(), &install.host, HostBackupInfo { store: veer_store::ENGINE_NAME.into(), ..Default::default() }).unwrap();
-    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    left.sort();
-    assert_eq!(left, [format!("{SAFETY_BACKUP_PREFIX}-20260103-000000.tar.gz"), format!("{SAFETY_BACKUP_PREFIX}-20260104-000000.tar.gz"), name.clone()]);
+    let of = |day: u32| format!("{SAFETY_BACKUP_PREFIX}-2026010{day}-000000.tar.gz");
+    let left = || {
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        left
+    };
+    assert_eq!(left(), [of(1), of(2), of(3), of(4), name.clone()], "a restore that is not staged removes none");
+    // The one being restored stays, however old it is.
+    drop_old_safety_backups(&install.host, &name, &of(1)).unwrap();
+    assert_eq!(left(), [of(1), of(4), name.clone()]);
+    // So does the one just made, with the clock behind.
+    for day in [2, 3] {
+        std::fs::write(paths::join(&dir, &of(day)), b"old").unwrap();
+    }
+    drop_old_safety_backups(&install.host, &of(1), "uploaded.tar.gz").unwrap();
+    assert_eq!(left(), [of(1), of(4), name.clone()]);
     assert!(valid_saved_name(&name) && !valid_saved_name("../veer-before-restore.tar.gz") && !valid_saved_name("veer-before-restore/x.tar.gz"));
 }

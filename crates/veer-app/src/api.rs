@@ -334,13 +334,19 @@ fn start_local_api_logged(base_dir: &str, handler: BoxHandler) -> Option<gohttp:
     }
 }
 
+/// The address [`listen_tcp`] binds for `addr`. A name is looked up, which
+/// blocks.
+fn listen_address(addr: &str) -> Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = addr.to_socket_addrs().map_err(|e| anyhow!("listen tcp {addr}: {e}"))?.collect();
+    addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.first()).copied().ok_or_else(|| anyhow!("listen tcp {addr}: no suitable address"))
+}
+
 /// Go `net.Listen("tcp", addr)`: SO_REUSEADDR (std sets it on Unix), IPv6
 /// sockets dual-stack, a host name resolved to its first IPv4 address
 /// when it has one.
 pub fn listen_tcp(addr: &str) -> Result<std::net::TcpListener> {
-    use std::net::ToSocketAddrs;
-    let addrs: Vec<std::net::SocketAddr> = addr.to_socket_addrs().map_err(|e| anyhow!("listen tcp {addr}: {e}"))?.collect();
-    let target = addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.first()).copied().ok_or_else(|| anyhow!("listen tcp {addr}: no suitable address"))?;
+    let target = listen_address(addr)?;
     let domain = if target.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).map_err(|e| anyhow!("listen tcp {addr}: socket: {}", veer_gocompat::os::io_text(&e)))?;
     #[cfg(unix)]
@@ -856,6 +862,15 @@ pub fn api_bind_exposes_remote_clients(cfg: Option<&Config>) -> bool {
         return !veer_sys::goip::is_loopback(&ip);
     }
     true
+}
+
+/// Whether the panel of `cfg` could be reached from another host.
+/// [`api_bind_exposes_remote_clients`] takes a host name for an address
+/// others reach; here it is looked up, which blocks: the name of a Debian
+/// host is often 127.0.1.1. One that is not found counts as reachable.
+pub fn panel_reaches_remote_clients(cfg: &Config) -> bool {
+    let name = veer_sys::goip::parse_ip(go_trim_space(&normalize_web_bind(&cfg.web_bind))).is_none();
+    api_bind_exposes_remote_clients(Some(cfg)) && !(name && listen_address(&api_listen_addr(Some(cfg))).is_ok_and(|addr| veer_sys::goip::is_loopback(&addr.ip())))
 }
 
 /// Go `securityHeadersMiddleware`.

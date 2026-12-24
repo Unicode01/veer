@@ -56,8 +56,13 @@ fn a_broken_database_is_moved_aside_first() {
     assert!(run(&["status", "--install-dir", &dir]).1.contains("no restore waits"));
 
     std::fs::rename(&database, format!("{database}.broken")).unwrap();
+    // States with a database, which this one is not: it takes no place of
+    // theirs.
+    let whole = [1, 2, 3].map(|day| format!("{}/veer-before-restore-2026010{day}-000000.tar.gz", target.host.ensure_backup_dir().unwrap()));
+    whole.iter().for_each(|name| std::fs::write(name, "saved").unwrap());
     let (result, stdout, _) = run(&["restore", "--install-dir", &dir, &file]);
     result.unwrap();
+    assert!(whole.iter().all(|name| std::path::Path::new(name).exists()));
     assert!(stdout.contains("here to save") && stdout.contains("waits for the next start"), "{stdout}");
     // What else was here is saved, the key of the plugin secrets above all.
     let saved = stdout.lines().find_map(|line| line.strip_prefix("the rest of the present state is saved in ")).expect("a safety backup");
@@ -67,6 +72,20 @@ fn a_broken_database_is_moved_aside_first() {
     assert_eq!(key(&format!("{}/database", opened.payload)), key(&dir));
     recover_pending_host_restore(&target.host.database, &target.host.config_path).unwrap().expect("applied").confirm();
     assert_eq!(target.state().0, "source-marker");
+}
+
+/// `veer backup status` names the saved states; restoring one leaves it.
+#[test]
+fn a_saved_state_outlives_its_restore() {
+    let mut target = Install::new("target");
+    let (file, _) = target.backup(true);
+    target.close();
+    let dir = target.host.base_dir.clone();
+    let saved = |day: u32| format!("{}/veer-before-restore-2026010{day}-000000.tar.gz", target.host.ensure_backup_dir().unwrap());
+    std::fs::rename(&file, saved(1)).unwrap();
+    [2, 3, 4].iter().for_each(|&day| std::fs::write(saved(day), "saved").unwrap());
+    run(&["restore", "--install-dir", &dir, &saved(1)]).0.unwrap();
+    assert_eq!([1, 2, 3, 4].map(|day| std::path::Path::new(&saved(day)).exists()), [true, false, false, true]);
 }
 
 #[test]

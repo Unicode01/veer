@@ -198,6 +198,15 @@ fn panel_settings_that_would_lock_out_do_not_come_along() {
     assert_eq!((refused.code, &refused.body["code"], &refused.body["field"]), (409, &Value::from("lockout"), &Value::from("web_bind")));
     assert_eq!(target.get("/api/settings/backup")["pending"], false);
 
+    // The same goes for a name that stands for this host alone, as a host's own
+    // often does; to the resolver of Unix "127.1" is one of 127.0.0.1.
+    #[cfg(unix)]
+    {
+        let candidate = look("\"web_bind\": \"127.1\", \"web_port\": 8443");
+        let access = &candidate["panel_access"];
+        assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("lockout"), &Value::from("web_bind")), "{access}");
+    }
+
     let candidate = look(&format!("\"web_bind\": \"0.0.0.0\", \"web_port\": {port}"));
     let access = &candidate["panel_access"];
     assert_eq!((&access["available"], &access["code"], &access["field"]), (&Value::from(false), &Value::from("port_in_use"), &Value::from("web_port")), "{access}");

@@ -41,6 +41,8 @@ const PHASE_CONFIRMED: &str = "confirmed";
 pub const HOST_RESTORE_MAX_ATTEMPTS: i64 = 2;
 /// How long a work directory a command may be using is left alone.
 const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+/// The config a restore installs, in its stage once a start has made it.
+const INSTALLED_CONFIG_NAME: &str = "config.installed.json";
 /// The outcome of the last restore, in the backup directory.
 pub const HOST_RESTORE_RECORD_NAME: &str = "last-restore.json";
 
@@ -88,18 +90,14 @@ pub struct RestoredConfig {
     pub warnings: Vec<String>,
 }
 
-/// The backup's config with this host's values for [`HOST_CONFIG_KEYS`]
-/// and, unless `panel_access`, for what decides access to the panel.
-pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access: bool) -> Result<RestoredConfig> {
-    if panel_access && !opened.info().includes_secrets {
-        return Err(anyhow!("the backup holds no API key, so the panel's access settings cannot come from it"));
-    }
-    let current = ConfigDocument::read(&host.config_path)?;
+/// `doc` with the values `current`, this host's config, has for
+/// [`HOST_CONFIG_KEYS`] and, unless `panel_access`, for what decides access
+/// to the panel.
+fn with_host_members(mut doc: ConfigDocument, current: &ConfigDocument, panel_access: bool) -> Result<ConfigDocument> {
     let kept = |key: &str| {
         let key = key.to_ascii_lowercase();
         HOST_CONFIG_KEYS.contains(&key.as_str()) || (!panel_access && panel_config_key(&key))
     };
-    let mut doc = ConfigDocument::read(&opened.config())?;
     let names: Vec<String> = doc.members.iter().map(|member| member.key.clone()).filter(|key| kept(key)).collect();
     for key in names {
         if current.member(&key)?.is_none() {
@@ -109,6 +107,16 @@ pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access
     for member in current.members.iter().filter(|member| kept(&member.key)) {
         doc = doc.with(&member.key, &member.raw)?;
     }
+    Ok(doc)
+}
+
+/// The backup's config with what stays this host's ([`with_host_members`]).
+pub fn restored_config(opened: &OpenedHostBackup, host: &HostPaths, panel_access: bool) -> Result<RestoredConfig> {
+    if panel_access && !opened.info().includes_secrets {
+        return Err(anyhow!("the backup holds no API key, so the panel's access settings cannot come from it"));
+    }
+    let current = ConfigDocument::read(&host.config_path)?;
+    let mut doc = with_host_members(ConfigDocument::read(&opened.config())?, &current, panel_access)?;
     let load = |doc: &ConfigDocument| load_config_data(&doc.data).map_err(|err| anyhow!("the backup's config does not load: {err:#}"));
     let mut cfg = load(&doc)?;
     let mut certificate_missing = false;
@@ -257,6 +265,7 @@ pub fn stage_host_restore(opened: &OpenedHostBackup, host: &HostPaths, choice: &
 
     let restore = HostRestoreJournal {
         config_path: host.config_path.clone(),
+        panel_access: choice.panel_access,
         tls_dir: if with_tls { host.tls_dir() } else { String::new() },
         backup_created_at: opened.manifest.created_at.clone(),
         backup_hostname: info.hostname,
@@ -468,9 +477,36 @@ impl HostRestoreSession {
         if keyring {
             crate::plugin_secrets::load_or_create_plugin_secret_keyring(&key)?;
         }
-        load_config_data(&std::fs::read(paths::join(&fresh, HOST_BACKUP_CONFIG_PATH))?)?;
+        let config = paths::join(&fresh, HOST_BACKUP_CONFIG_PATH);
+        self.keep_host_members(&config)?;
+        load_config_data(&std::fs::read(&config)?)?;
         fsx::remove_all(&payload)?;
         fsx::rename(&fresh, &payload)
+    }
+
+    /// Gives the unpacked `config` what this host's own has now for the
+    /// members that stay as they are here: the API key, a port or a
+    /// certificate may have changed while the restore waited. The outcome is
+    /// kept in the stage before anything is moved, so a start that goes on
+    /// after a crash installs the same file.
+    fn keep_host_members(&self, config: &str) -> Result<()> {
+        let Some(host) = self.journal.host.as_deref() else { return Ok(()) };
+        let installed = paths::join(&self.journal.stage_root, INSTALLED_CONFIG_NAME);
+        if std::fs::symlink_metadata(&installed).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            let now = || {
+                let doc = with_host_members(ConfigDocument::read(config)?, &ConfigDocument::read(&host.config_path)?, host.panel_access)?;
+                load_config_data(&doc.data).map(|_| doc.data)
+            };
+            let data = match now() {
+                Ok(data) => data,
+                Err(err) => {
+                    veer_gocompat::log::printf!("restore {}: the present config.json cannot be used, so what stays of it is as it was when the restore was asked for: {err:#}", self.journal.id);
+                    std::fs::read(config)?
+                }
+            };
+            crate::plugin_repository::write_plugin_package_file_atomic(&installed, &data, false, 0o600)?;
+        }
+        Ok(std::fs::write(config, std::fs::read(&installed)?)?)
     }
 
     fn put_back(&mut self, outcome: &str, error: &str) -> Result<()> {

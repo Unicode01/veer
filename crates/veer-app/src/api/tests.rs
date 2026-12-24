@@ -61,6 +61,18 @@ fn api_bind_exposes_remote_clients_matches_go() {
     }
 }
 
+/// A host name is what it stands for. "127.1" is no address to Go, and the
+/// resolver of Unix finds 127.0.0.1 for it without asking anyone.
+#[test]
+fn a_name_of_this_host_alone_reaches_no_other() {
+    let reaches = |bind: &str| panel_reaches_remote_clients(&Config { web_bind: bind.into(), ..Default::default() });
+    assert!(api_bind_exposes_remote_clients(Some(&Config { web_bind: "127.1".into(), ..Default::default() })));
+    #[cfg(unix)]
+    assert!(!reaches("127.1"));
+    assert_eq!(["localhost", "127.0.0.1", "::1", ""].map(reaches), [false; 4]);
+    assert_eq!(["0.0.0.0", "::", "192.0.2.10", "no such host"].map(reaches), [true; 4]);
+}
+
 // TestBuildAPIHandlerRateLimitsInvalidBearerTokens.
 #[test]
 fn build_api_handler_rate_limits_invalid_bearer_tokens() {

@@ -5107,6 +5107,8 @@ veer_gocompat::go_json_struct! {
     #[derive(Debug, Clone, Default)]
     pub struct HostRestoreJournal ["app.hostRestoreJournal"] {
         pub config_path: String => "config_path",
+        /// The panel's own settings come from the backup too.
+        pub panel_access: bool => "panel_access" [omitempty],
         /// The panel's certificate directory, when it is restored too.
         pub tls_dir: String => "tls_dir" [omitempty],
         /// Starts of the daemon with the restored state that did not get as

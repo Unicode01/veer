@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::flag::FlagSet;
 use veer_gocompat::fmt::quote;
 
-use crate::api::{api_bind_exposes_remote_clients, api_listen_addr};
+use crate::api::{api_listen_addr, panel_reaches_remote_clients};
 use crate::cli_main::{cli_flag_error, BuildStamp};
 use crate::config::load_config;
 use crate::host_backup::{
@@ -18,7 +18,7 @@ use crate::host_backup::{
 use crate::host_restore::{
     address_on_this_host, cancel_host_restore, last_host_restore, pending_host_restore, restored_config, stage_host_restore, HostRestoreChoice,
 };
-use crate::host_settings::{compare_plugins, is_newer_release, make_safety_backup};
+use crate::host_settings::{compare_plugins, drop_old_safety_backups, is_newer_release, make_safety_backup};
 use crate::kernel_module_cli::kernel_helper_cli_install_dir;
 use crate::model::Config;
 use crate::plugin_state_backup::paths;
@@ -190,7 +190,8 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
     let safety_backup = match &db {
         // The configuration, the plugins' data and the keys are replaced all
         // the same, and the keys may be all that reads the database moved
-        // aside. What cannot be saved does not hold up mending it.
+        // aside. What cannot be saved does not hold up mending it. No older
+        // state goes for this one: they have the database it lacks.
         None => {
             let _ = writeln!(stdout, "there is no {} here to save", host.database);
             match OpenDb::current(&paths::join(&work.0, "empty.db")).and_then(|empty| make_safety_backup(&empty.0, &host, here)) {
@@ -210,15 +211,21 @@ fn restore(args: &[String], stamp: &BuildStamp, stdout: &mut dyn Write, stderr: 
             name
         }
     };
+    let whole = db.is_some();
     drop(db);
-    stage_host_restore(&opened, &host, &HostRestoreChoice { config: config.data, panel_access, safety_backup })?;
+    stage_host_restore(&opened, &host, &HostRestoreChoice { config: config.data, panel_access, safety_backup: safety_backup.clone() })?;
+    if whole {
+        if let Err(err) = drop_old_safety_backups(&host, &safety_backup, &veer_gocompat::filepath::base(&archive)) {
+            let _ = writeln!(stderr, "warning: the oldest saved state is not removed: {err:#}");
+        }
+    }
     if panel_access && !crate::edition::NET_API {
         let _ = writeln!(stderr, "warning: this build of Veer has no panel on the network: those settings of the backup change nothing here");
     } else if panel_access {
         let scheme = if config.cfg.web_tls_enabled() { "https" } else { "http" };
         let what = if config.cfg.web_ui_enabled() { "panel" } else { "API (the backup turns the panel off)" };
         let _ = writeln!(stdout, "the {what} will be at {scheme}://{}, with the API key of the backup", api_listen_addr(Some(&config.cfg)));
-        if !api_bind_exposes_remote_clients(Some(&config.cfg)) {
+        if !panel_reaches_remote_clients(&config.cfg) {
             let _ = writeln!(stderr, "warning: that is only for this host: from another one it cannot be reached");
         } else if !address_on_this_host(&config.cfg.web_bind) {
             let _ = writeln!(stderr, "warning: this host does not have that address now: unless the restored settings bring it up, the restore is undone");
