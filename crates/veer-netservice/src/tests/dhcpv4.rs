@@ -360,6 +360,10 @@ fn host_name_option_is_kept_only_when_acceptable() {
     for bad in [b"pri\x07nter".as_slice(), b"line\nbreak", b"\x7f", &[b'a'; DHCPV4_MAX_HOST_NAME_BYTES + 1], &[0xff, 0xfe, 0x41], b"", b"\0\0"] {
         assert_eq!(host_name_of(bad), "", "{bad:?}");
     }
+    for hidden in ['\u{61c}', '\u{200b}', '\u{200e}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{feff}'] {
+        assert_eq!(host_name_of(format!("nas{hidden}").as_bytes()), "", "{hidden:?} would not be seen");
+    }
+    assert_eq!(host_name_of("می\u{200c}خواهم".as_bytes()), "می\u{200c}خواهم", "a joiner is part of the word");
     let absent = parse_dhcpv4_message(&request_packet(&[DHCPV4_OPTION_MESSAGE_TYPE, 1, DHCPV4_MESSAGE_REQUEST])).unwrap();
     assert_eq!(absent.hostname, "");
 }

@@ -287,7 +287,8 @@ pub fn parse_dhcpv4_message(packet: &[u8]) -> anyhow::Result<DHCPv4Message> {
 }
 
 /// Option 12 as a lease keeps it: without trailing NULs, 1 to 63 bytes of
-/// UTF-8 without control characters; anything else counts as no name. The
+/// UTF-8 without control characters and [invisible ones](is_invisible);
+/// anything else counts as no name. The
 /// client chooses it, so whoever turns it into a domain name has to check
 /// it against the rules for those.
 pub fn parse_dhcpv4_host_name(value: &[u8]) -> String {
@@ -297,9 +298,16 @@ pub fn parse_dhcpv4_host_name(value: &[u8]) -> String {
         return String::new();
     }
     match std::str::from_utf8(value) {
-        Ok(name) if !name.chars().any(char::is_control) => name.to_string(),
+        Ok(name) if !name.chars().any(|c| c.is_control() || is_invisible(c)) => name.to_string(),
         _ => String::new(),
     }
+}
+
+/// Characters that show nothing or change the order of the text around them:
+/// with these a device could look like another one in the panel. The joiners
+/// U+200C and U+200D are part of words in some scripts.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// Go `buildManagedNetworkDHCPv4Option` (exported as `BuildDHCPv4Option`).

@@ -261,6 +261,12 @@
     return app.deviceDisplayName(device) || device.mac;
   }
 
+  // For a decision about one device: it may have taken the name of another.
+  app.deviceIdentity = function deviceIdentity(device) {
+    const name = app.deviceDisplayName(device);
+    return name && name !== device.mac ? `${name} (${device.mac})` : device.mac;
+  };
+
   function statusCell(device) {
     const wrap = app.createNode('span', { className: 'device-status' });
     wrap.appendChild(app.createBadgeNode(device.online ? 'badge-running' : 'badge-stopped', app.t(device.online ? 'devices.status.online' : 'devices.status.offline')));
@@ -542,7 +548,7 @@
   async function blockDevice(device) {
     const ok = await app.confirmAction({
       title: app.t('devices.block.title'),
-      message: app.t('devices.block.message', { name: deviceLabel(device) }),
+      message: app.t('devices.block.message', { name: app.deviceIdentity(device) }),
       confirmText: app.t('devices.action.block'),
       danger: true
     });
@@ -568,7 +574,7 @@
   async function removeDevice(device) {
     const ok = await app.confirmAction({
       title: app.t('devices.remove.title'),
-      message: app.t(device.lease ? 'devices.remove.messageLease' : 'devices.remove.message', { name: deviceLabel(device) }),
+      message: app.t(device.lease ? 'devices.remove.messageLease' : 'devices.remove.message', { name: app.deviceIdentity(device) }),
       confirmText: app.t('devices.action.remove'),
       danger: true
     });
@@ -636,7 +642,7 @@
     if (!network || !address) return;
     const ok = await app.confirmAction({
       title: app.t('devices.reserve.title'),
-      message: app.t(network.plugin ? 'devices.reserve.messageLan' : 'devices.reserve.message', { address, name: deviceLabel(device), network: network.name }),
+      message: app.t(network.plugin ? 'devices.reserve.messageLan' : 'devices.reserve.message', { address, name: app.deviceIdentity(device), network: network.name }),
       confirmText: app.t('devices.action.reserve')
     });
     if (!ok) return;
@@ -802,7 +808,7 @@
   }
   const limitDialog = createDeviceDialog('deviceLimit', {
     fields: [app.el.deviceLimitUpload, app.el.deviceLimitDownload],
-    describe: deviceLabel,
+    describe: app.deviceIdentity,
     fill(device) {
       app.el.deviceLimitUpload.value = Number(device.upload_kbps) > 0 ? app.formatDeviceMbit(device.upload_kbps) : '';
       app.el.deviceLimitDownload.value = Number(device.download_kbps) > 0 ? app.formatDeviceMbit(device.download_kbps) : '';

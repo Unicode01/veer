@@ -111,6 +111,12 @@ test('device names: the given one, then the host name, then the reservation rema
   assert.equal(app.deviceDisplayName({ mac: '02:00:00:00:00:0a' }), '');
 });
 
+test('a decision about a device names its MAC address too', () => {
+  const app = loadDevices();
+  assert.equal(app.deviceIdentity({ mac: '02:00:00:00:00:0a', hostname: 'laptop' }), 'laptop (02:00:00:00:00:0a)');
+  assert.equal(app.deviceIdentity({ mac: '02:00:00:00:00:0a', hostname: '' }), '02:00:00:00:00:0a');
+});
+
 test('devices are listed by address until a header is clicked', () => {
   const app = loadDevices();
   assert.deepEqual([app.state.devices.sortKey, app.state.devices.defaultSort, app.state.devices.sortAsc], ['address', 'address', true]);

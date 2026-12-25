@@ -3387,7 +3387,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   const dialog = page.locator('#deviceLimitModal');
   await (await menuOf(laptop)).filter({ hasText: L('限速', 'Limit') }).click();
   await expect(dialog).toBeVisible();
-  await expect(page.locator('#deviceLimitTarget')).toHaveText('laptop');
+  await expect(page.locator('#deviceLimitTarget')).toHaveText('laptop (02:00:00:00:00:0a)');
   await expect(page.locator('#deviceLimitUpload')).toBeFocused();
   await page.locator('#deviceLimitUpload').fill('abc');
   await page.locator('#deviceLimitSubmitBtn').click();
@@ -3413,6 +3413,7 @@ test('devices page limits, blocks, unblocks, clears and reserves, and turns off 
   await (await menuOf(laptop)).filter({ hasText: L('断流', 'Block') }).click();
   await expect(page.locator('#confirmModal')).toBeVisible();
   await expect(page.locator('#confirmMessage')).toContainText('IPv6');
+  await expect(page.locator('#confirmMessage')).toContainText('(02:00:00:00:00:0a)');
   await page.locator('#confirmSubmitBtn').click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes.pop()).toEqual({ method: 'PUT', mac: '02:00:00:00:00:0a', body: { upload_kbps: 2500, download_kbps: 10000, blocked: true } });
@@ -5303,7 +5304,7 @@ test('a rate limit save keeps to the dialog it came from, also when it fails', a
     await expect(page.locator(ok ? '.toast-success' : '.toast-error').last()).toContainText('laptop');
     await expect(laptop.locator('.action-dropdown-trigger')).toBeEnabled();
     await expect(dialog).toBeVisible();
-    await expect(page.locator('#deviceLimitTarget')).toHaveText('printer');
+    await expect(page.locator('#deviceLimitTarget')).toHaveText('printer (02:00:00:00:00:0b)');
     await expect(upload).toHaveValue('5');
     await expect(error).toBeHidden();
     await expect(submit).toBeEnabled();
