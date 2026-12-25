@@ -6,7 +6,7 @@
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{json, Error, Map, Result, Value};
 
-const LIMIT: usize = 256 * 1024;
+pub(crate) const LIMIT: usize = 256 * 1024;
 const MAX_NODES: usize = 128;
 pub const MAX_VIA: usize = 2;
 
@@ -975,10 +975,7 @@ pub fn create(driver: &str, source: &Value, selected: &Value, raw_options: &Valu
     }
     // runtime_query has a 64 KiB response bound, including JSON escaping.
     let summary = json!({"nodes": nodes.iter().map(|n| json!({"name": n["name"], "type": n["type"]})).collect::<Vec<_>>(), "options": value["options"]});
-    let text = summary.to_string();
-    // Go's JSON encoder additionally escapes HTML and line separators.
-    let extra: usize = text.chars().map(|c| if matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}') { 6usize.saturating_sub(c.len_utf8()) } else { 0 }).sum();
-    if text.len() + extra > 48 * 1024 {
+    if crate::bounds::stored_size(&summary) > 48 * 1024 {
         return fail("summary");
     }
     Ok(value)

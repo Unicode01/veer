@@ -3340,6 +3340,7 @@ fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
 
 mod core;
 mod lifecycle;
+mod random;
 mod reload;
 mod steer;
 mod subs;

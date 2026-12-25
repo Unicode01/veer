@@ -262,9 +262,9 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
   - 资源 `subscriptions`：`{name, user_agent, interval_hours, interface?, via_exit?, filter{include, exclude, types}}`；原始订阅 URL（可能内嵌凭证）与解析后的节点凭证全部存入宿主加密 Secret（`sub_url_<key>`、`sub_nodes_<key>`），公共资源仅保留脱敏节点摘要与 `has_url` 标记。
   - 下载经宿主 `net.http.request`，可选直连物理上联或经已应用出口边界（`via_exit` 绑定 `plan.local` 与出口源 IP）；支持 Base64 / 分享链接列表 / Clash YAML `proxies:`（流式与块式）/ sing-box JSON `outbounds` 解析，并按内容生成跨改名稳定的节点 ID 及驱动兼容性标注（`mihomo` / `sing_box` / `xray`）。
   - 解析响应头 `subscription-userinfo` 得到 `upload` / `download` / `total` / `expire` 并在订阅页展示进度条与到期时间。
-  - 定时更新使用一次性定时器 `vpn_sub`，失败时保留上一版节点库并按指数退避重试（1 分钟起，上限 1 小时），错误消息对 URL 脱敏。
+  - 定时更新使用一次性定时器 `vpn_sub`，失败时保留上一版节点库并按指数退避重试（1 分钟起，上限 1 小时），错误消息对 URL 脱敏。每次刷新开始前先存下次重试的时间，所以让工作进程中途退出的、或者结果存不下的刷新，都和失败一样等到退避时间再试（连续两次让工作进程退出后，页面显示为失败）。一次响应最多检查 4096 条链接，保留 128 个节点、合计 256 KiB 的链接；解析后要占用约 128 MiB 以上内存的 JSON 会被拒绝。
   - 动作 `sub_list` / `sub_save` / `sub_refresh` / `sub_delete` / `sub_apply_to_profile`（完整尊重 `read_only` 模式）；`sub_refresh` 成功后自动同步引用该订阅的受管 profile 配置，并重新应用运行中的受影响出口/服务。
-  - `sub_list` 不带节点列表，只给 `node_count`：32 个订阅各 128 个节点就会超过宿主 64 KiB 的查询结果上限，整个列表读取失败。页面点“节点列表”时以 `{"nodes": <订阅 key>}` 再读一次，只有这个订阅带前 50 个节点，页面写明“显示前 N 个，共 M 个节点”。
+  - `sub_list` 不带节点列表，只给 `node_count`：32 个订阅各 128 个节点就会超过宿主 64 KiB 的查询结果上限，整个列表读取失败。页面点“节点列表”时以 `{"nodes": <订阅 key>}` 再读一次，只有这个订阅带前 50 个节点，页面写明“显示前 N 个，共 M 个节点”。记录里也只保存这些节点，名称很长、会超出 `max_record_bytes` 的 32 KiB 时更少；全部节点的链接在 `sub_nodes_<key>` 里。
 - **SDK 契约 v29 适配与边界说明**：
   - 已升级为运行时检测 `control.http_large_response.v1`（v29），支持完整 8 MiB `max_response_bytes` 并显式传 `"response_body": "text"`（旧宿主优雅回退 4 MiB + `"text"`），解除此前 1 MiB 插件侧上限。
   - 节点库更新当前通过重新应用受影响 profile 生效，尚未走 Mihomo 控制 API `PUT /configs?force=true` 热加载（避免破坏 `core_api` 白名单边界；sing-box 亦无热加载 API）。
@@ -312,7 +312,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 - **远端规则集**：资源 `ruleset_sources`（每插件最多 64 条，`url` 是 `secret_fields`，HTTP / 页面读到的是 `__redacted__`，页面只显示去掉查询串的 `url_display`）。字段：`name`（规则集文件名，与上传文件同一命名规则）、`url`（http / https，没有用户名密码、`#` 片段和空白，最长 2048）、`via_exit`（空为直连，或已应用出口的 key）、`interval_hours`（0–168，0 只手动更新，默认 24），以及运行结果 `state`（never / ready / error）、`last_checked_at`、`last_updated_at`、`last_error`、`bytes`、`sha256`、`next_update_at`、`consecutive_failures`。
 - 动作：`ruleset_source_save`（新建或修改；URL 留空保留原 URL）、`ruleset_source_delete`（只删远端设置，文件保留；页面的“删除”先删文件再删设置）、`ruleset_update`（立即更新）。定时器 `vpn_rulesets` 每次只处理一条到期的来源。
 - 下载：`net.http.request`，直连时绑默认路由所在的接口（`direct_uplink`：对公网地址做一次 UDP connect，不发包，看内核选的源地址在哪个接口上；`0.20.0` 之前是名字排第一的上联接口，可能选到 LAN 网桥），经出口时用该出口的本地接口（与经出口下载核心相同，出口没有应用时报 `ruleset_fetch_failed`）；超时 15 秒，宿主有 `control.http_large_response.v1` 时上限 8 MiB，否则 4 MiB，超过报 `ruleset_too_large`。错误信息里的 URL 一律换成 `[url]`，不会带出查询串里的令牌。
-- 校验与替换：内容按扩展名做与上传相同的检查（`files::check_rule_file`），另外拒绝 HTML 页面、没有 `payload:` 的 YAML、没有规则行的文本、没有 `rules` 数组的 sing-box 源格式；通过后 `files.put` 原子替换（插件自己写的文件不经过 `verify_action`，所以检查在插件里做）。失败时保留原文件，按 60 秒起翻倍、最多 1 小时退避重试。
+- 校验与替换：内容按扩展名做与上传相同的检查（`files::check_rule_file`），另外拒绝 HTML 页面、没有 `payload:` 的 YAML、没有规则行的文本、没有 `rules` 数组的 sing-box 源格式；通过后 `files.put` 原子替换（插件自己写的文件不经过 `verify_action`，所以检查在插件里做）。失败时保留原文件，按 60 秒起翻倍、最多 1 小时退避重试。和订阅（4.1）一样，下载开始前先存下次重试的时间，JSON 的内存限制也相同。
 - 重载：内容的 SHA-256 变了（或第一次下载）时，找出配置读这个文件的已应用 Mihomo / sing-box 出口（`files::reads`），把新文件交给它们：能热加载的核心不重启，其余 `process.stop` 后由修复计时器按已应用的配置重启（`0.19.0` 起，见 4.10；之前一律重启）。内容没变时什么都不做。
 - 测试：`rulesrc` 的单测（URL、下载内容检查、间隔），`vpn_remote_rule_sets_download_check_replace_and_restart_their_cores`（`src/tests.rs`），`dashboard.spec.js` 的“VPN rule sets and local cores”（远端设置、状态、令牌不出现在页面、核心管理页的状态与对齐）。
 
@@ -378,7 +378,7 @@ profile（`driver: "wireguard", role: "server"`）：`listen_port`（必填）�
 | `.mrs` | Mihomo 二进制规则集，行为是 ipcidr 的（zstd，`src/zstd.rs` 自带的解码器） |
 | `GeoIP.dat` | 一个国家代码（`value`，如 `cn`） |
 
-只取单凭目的地址就能判断的规则。带域名、端口、进程等别的条件的规则、取反的规则、源地址规则都跳过，并把跳过的条数告诉用户，因为少直连几个地址只是绕远，多直连会漏出去。`GeoSite.dat`、`Country.mmdb` 和 ASN 库不支持。地址段去重、合并相邻的、拆成最少的前缀；一个文件最多给出表的容量那么多段。读文件按窗口读（每次 1 MiB），`GeoIP.dat` 只读需要的国家。
+只取单凭目的地址就能判断的规则。带域名、端口、进程等别的条件的规则、取反的规则、源地址规则都跳过，并把跳过的条数告诉用户，因为少直连几个地址只是绕远，多直连会漏出去。`GeoSite.dat`、`Country.mmdb` 和 ASN 库不支持。地址段去重、合并相邻的、拆成最少的前缀；一个文件最多给出表的容量那么多段，多出好几倍的文件直接拒绝，不会全部放进内存。读文件按窗口读（每次 1 MiB），`GeoIP.dat` 只读需要的国家。
 
 **什么时候检查**：
 

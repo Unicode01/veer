@@ -873,6 +873,19 @@ fn overdue_subscriptions_are_fetched_one_at_a_time() {
     assert!(js::number(&h.timers()["vpn_sub"]["delay_ms"]) > 50_000.0, "{:?}", h.timers()["vpn_sub"]);
 }
 
+#[test]
+fn an_exit_that_cannot_take_the_refreshed_nodes_is_named() {
+    let (mut h, served) = subscribed(one_exit(), &["default"]);
+    let (core, running) = (h.secret("core_default"), runs_on(&h, "default"));
+    // More names than a form of the page holds.
+    let name = uri_encode(&"香".repeat(128));
+    *served.lock().unwrap() = (0..128).map(|n| format!("ss://{}@192.0.2.20:{}#{name}\n", b64url(b"aes-128-gcm:pw"), 1000 + n)).collect();
+    let answer = h.act("sub_refresh", json!({"key": "corp"}));
+    assert_eq!((answer["node_count"].clone(), answer["failed_profiles"].clone()), (json!(128), json!(["default"])));
+    assert_eq!((sync_of(&h, "failed"), sync_of(&h, "updated")), (json!(["default"]), json!([])));
+    assert_eq!((h.secret("core_default"), runs_on(&h, "default")), (core, running));
+}
+
 // -------------------------------------------------------------- rule sets
 
 #[test]
@@ -905,4 +918,68 @@ fn a_rule_set_that_a_core_would_read_at_its_next_start_stays() {
         assert!(js::string(&delete(&mut h, "cn.mrs")["error"]).contains("used by default"), "{native}");
         assert_eq!(delete(&mut h, "n.mrs"), json!({"accept": true}));
     }
+}
+
+#[test]
+fn a_rule_set_download_is_noted_before_it_can_end_the_worker() {
+    let mut h = vpn_files("mihomo", &[]);
+    h.fake().adapter("net.link.list", |_| Ok(json!([{"name": "eth0", "kind": "device", "up": true, "addresses": ["192.0.2.1/24"]}])));
+    h.act("ruleset_source_save", json!({"name": "cn.list", "url": "https://rules.example/cn.list", "interval_hours": 1}));
+    let fake = h.h.fake.clone();
+    h.fake().adapter("net.http.request", move |_| {
+        fake.cut_after(0);
+        Err("cut off".into())
+    });
+    for failures in 1..=3u32 {
+        let due = js::number(&h.fake().data("ruleset_sources", "cn.list")["next_update_at"]);
+        shift_clock(due - crate::now() + 1.0);
+        let _ = h.h.fire_timer("vpn_rulesets");
+        h.h.restart().unwrap();
+        let record = h.fake().data("ruleset_sources", "cn.list");
+        // The first may just be running; after two the page says it.
+        assert_eq!((record["state"].clone(), record["consecutive_failures"].clone()), (json!(if failures == 1 { "never" } else { "error" }), json!(failures)));
+        assert_eq!(js::string(&record["last_error"]).contains("did not finish"), failures > 1);
+        assert!(js::number(&h.timers()["vpn_rulesets"]["delay_ms"]) >= 50_000.0 * f64::from(1 << (failures - 1)));
+    }
+}
+
+#[test]
+fn a_rule_set_whose_outcome_cannot_be_stored_waits() {
+    let mut h = vpn_files("mihomo", &["cn.mrs"]);
+    let (served, _, _) = serve_rule_downloads(&h);
+    let url = "https://rules.example/cn.mrs";
+    h.act("set_core_config", json!({"format": "links", "driver": "mihomo", "value": import_links(), "selected": 0, "rule_sets": [{"file": "cn.mrs", "behavior": "domain", "target": "DIRECT"}]}));
+    h.apply();
+    h.act("ruleset_source_save", json!({"name": "cn.mrs", "url": url, "interval_hours": 6}));
+    let due = |h: &Env| js::number(&h.fake().data("ruleset_sources", "cn.mrs")["next_update_at"]) - crate::now();
+    // The host quotes where a server wanted to send the download.
+    served.lock().unwrap().insert(url.into(), Err(format!("Get \"https://other.example/{}\": cross-origin HTTP redirects are not allowed", "a?b=1&c/".repeat(8000))));
+    h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    assert!(js::string(&h.fake().data("ruleset_sources", "cn.mrs")["last_error"]).len() < 1000);
+    assert!(due(&h) >= 50_000.0);
+    // The core that should start again with the new file cannot be stopped.
+    served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0102"})));
+    let (w, busy) = (h.w.clone(), Arc::new(AtomicBool::new(true)));
+    let fails = busy.clone();
+    h.fake().adapter("process.stop", move |args| {
+        if fails.load(Ordering::SeqCst) {
+            return Err("the host is busy".into());
+        }
+        let mut st = w.lock().unwrap();
+        let id = js::string(&args[0]);
+        st.procs.remove(&id);
+        st.links.retain(|l| l["ifname"] != json!(format!("vtun{}", &id[4..])));
+        Ok(json!({}))
+    });
+    let err = h.act_err("ruleset_update", json!({"name": "cn.mrs"}));
+    let record = h.fake().data("ruleset_sources", "cn.mrs");
+    assert_eq!((record["state"].clone(), record["last_error"].clone(), record["consecutive_failures"].clone()), (json!("error"), json!(err), json!(2)));
+    assert!(due(&h) >= 110_000.0);
+    // The file is in place, but the core has not read it: the next attempt
+    // sees to that, and the one after it has nothing to do.
+    busy.store(false, Ordering::SeqCst);
+    let done = h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    assert_eq!((&done["changed"], js::array(&done["restarted"]).len()), (&json!(true), 1), "{done}");
+    let done = h.act("ruleset_update", json!({"name": "cn.mrs"}));
+    assert_eq!((&done["changed"], js::array(&done["restarted"]).len()), (&json!(false), 0), "{done}");
 }

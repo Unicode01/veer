@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use veer_plugin::js::{self, get as g};
-use veer_plugin::{json, Result, Value};
+use veer_plugin::{json, Error, Result, Value};
 
 use crate::files::{self, RuleFile, RULESETS};
 use crate::ipset::{self, IpSet, ReadAt};
@@ -161,10 +161,16 @@ fn range(width: u32, bits: u32, at: u128) -> (u128, u128) {
     (at, at | host)
 }
 
-/// The prefixes of a set the hook can meet, IPv4 and IPv6.
-fn split(set: &IpSet) -> [Vec<(u32, u128)>; 2] {
+/// The prefixes of a set the hook can meet, IPv4 and IPv6. None when they
+/// would fill the table several times; a few more than fit may still be
+/// inside the plan's own prefixes.
+fn split(set: &IpSet) -> Option<[Vec<(u32, u128)>; 2]> {
     let v6 = set.v6.iter().map(|(from, to)| (*from.max(&GLOBAL_V6.0), *to.min(&GLOBAL_V6.1))).filter(|(from, to)| from <= to).collect();
-    [ipset::prefixes(set.v4.clone(), V4.width), ipset::prefixes(v6, V6.width)]
+    Some([ipset::prefixes(set.v4.clone(), V4.width, 4 * V4.capacity)?, ipset::prefixes(v6, V6.width, 4 * V6.capacity)?])
+}
+
+fn too_large(file: &str) -> Error {
+    fail("steer_set_too_large", &format!("{file} does not fit: the direct table holds {} IPv4 and {} IPv6 prefixes", V4.capacity, V6.capacity))
 }
 
 /// The entries of one family: the plan's own prefixes, and what the sets
@@ -221,7 +227,7 @@ impl Ctx<'_> {
             return set.map(Ok);
         }
         Ok(set.and_then(|set| {
-            if split(&set).iter().all(Vec::is_empty) {
+            if split(&set).ok_or_else(|| too_large(file))?.iter().all(Vec::is_empty) {
                 return Err(fail("steer_set_empty", &format!("{file} has no rules that go by the destination address alone, so it cannot be used as direct destinations")));
             }
             Ok(set)
@@ -265,18 +271,18 @@ impl Ctx<'_> {
                 Some(size) => self.direct_set(file, value, size, &|at, max| self.stored_bytes(file, at, max))?,
             };
             let joined = set.and_then(|set| {
-                let [v4, v6] = split(&set);
+                let [v4, v6] = split(&set).ok_or_else(|| too_large(file))?;
                 let skipped = set.skipped;
                 let ranges = (all.v4.len(), all.v6.len());
                 all.extend(set);
-                let [all_v4, all_v6] = split(&all);
-                let (all_v4, all_v6) = (entries(&V4, &own[0], all_v4), entries(&V6, &own[1], all_v6));
-                if all_v4.len() > V4.capacity || all_v6.len() > V6.capacity {
+                let joined = split(&all).map(|[v4, v6]| (entries(&V4, &own[0], v4), entries(&V6, &own[1], v6)));
+                let Some(fits) = joined.filter(|(v4, v6)| v4.len() <= V4.capacity && v6.len() <= V6.capacity) else {
                     all.v4.truncate(ranges.0);
                     all.v6.truncate(ranges.1);
-                    return Err(fail("steer_set_too_large", &format!("{file} does not fit: the direct table holds {} IPv4 and {} IPv6 prefixes", V4.capacity, V6.capacity)));
-                }
-                (table.v4, table.v6) = (all_v4, all_v6);
+                    return Err(too_large(file));
+                };
+                (table.v4, table.v6) = fits;
+                all.join();
                 Ok((v4.len(), v6.len(), skipped))
             });
             match joined {
@@ -476,7 +482,7 @@ mod tests {
         let mut set = IpSet::default();
         set.add("::".parse().unwrap(), "2001::ffff".parse().unwrap());
         set.add("fc00::".parse().unwrap(), "fdff::".parse().unwrap());
-        let [v4, v6] = split(&set);
+        let [v4, v6] = split(&set).unwrap();
         assert!(v4.is_empty());
         assert_eq!(v6, [(16, 0x2000 << 112), (112, 0x2001 << 112)]);
     }

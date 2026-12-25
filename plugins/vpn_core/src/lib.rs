@@ -24,6 +24,7 @@
 #![recursion_limit = "256"]
 
 pub mod api_page;
+mod bounds;
 pub mod coreconf;
 mod direct;
 pub mod drivers;

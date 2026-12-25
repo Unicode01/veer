@@ -547,6 +547,8 @@ fn xxh64(data: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use veer_plugin::testing::fuzz;
+
     use super::*;
 
     fn unhex(text: &str) -> Vec<u8> {
@@ -585,6 +587,28 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 20, "{seen}");
+    }
+
+    /// Several faults in one frame, several frames in one file: whatever
+    /// comes out keeps to the bound, however the frame ends.
+    #[test]
+    fn damaged_frames_keep_to_the_bound() {
+        let frames: Vec<Vec<u8>> = include_str!("tests/data/zstd.txt").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| unhex(l.split(' ').nth(1).unwrap())).collect();
+        let skipped = [&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0][..], b"abc"].concat();
+        let mut whole = 0;
+        fuzz::run("zstd frames", 3000, |fuzz| {
+            let mut input = Vec::new();
+            for _ in 0..1 + fuzz.below(3) {
+                let frame = if fuzz.one_in(5) { &skipped } else { &frames[fuzz.below(frames.len())] };
+                input.extend(if fuzz.one_in(4) { frame.clone() } else { fuzz.damaged(frame) });
+            }
+            let max = [0, 63, 5000, 100_000][fuzz.below(4)];
+            if let Ok(out) = decompress(&input, max) {
+                assert!(out.len() <= max && out.capacity() <= 2 * max + 64, "{} of {max}", out.capacity());
+                whole += 1;
+            }
+        });
+        assert!(whole > 100, "{whole}");
     }
 
     /// The content a line of zstd.txt was packed from, by its recipe

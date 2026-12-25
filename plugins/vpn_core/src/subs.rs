@@ -12,7 +12,7 @@ use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, json, Map, Result, Value};
 
 use crate::webproxy::Proxy;
-use crate::{chain_order, coreconf, drivers, exit_by_boundary, fail, flag, iface, is_vpn_boundary_name, now, redact_keys, share, text, token, Ctx, Error, Leases};
+use crate::{bounds, chain_order, coreconf, drivers, exit_by_boundary, fail, flag, iface, is_vpn_boundary_name, now, redact_keys, share, text, token, Ctx, Error, Leases};
 
 pub(crate) const SUB_TIMER: &str = "vpn_sub";
 
@@ -25,7 +25,8 @@ struct LinkedSync {
     restarted: Vec<String>,
     /// Core configuration unchanged: not re-applied.
     unchanged: Vec<String>,
-    /// Re-applying failed (the warning log says why); tried again later.
+    /// Re-applying failed (the warning log says why) and is tried again
+    /// later, or the exit cannot take these nodes.
     failed: Vec<String>,
     /// Still starting, or behind an exit that is: re-applied later.
     waiting: Vec<String>,
@@ -50,8 +51,14 @@ enum Reapply {
 
 const MAX_SUBSCRIPTIONS: usize = 32;
 const MAX_SUB_NODES: usize = 128;
+/// Links of one answer that are looked at: eight MiB hold a million bad
+/// ones, and a handler has 20 seconds.
+const MAX_CANDIDATES: usize = 4096;
 /// Nodes `sub_list` returns for the subscription the page previews.
 const SUB_PREVIEW_NODES: usize = 50;
+/// What a stored subscription may take: a little less than the 32 KiB of
+/// `max_record_bytes` in plugin.json.
+const SUB_RECORD_BYTES: usize = 32_000;
 /// Host `net.http.request` response body limit: 8 MiB with SDK contract 29
 /// (`control.http_large_response.v1`, requires `response_body: "text"`), or
 /// 4 MiB on earlier hosts.
@@ -236,7 +243,9 @@ fn structured_proxy_to_uri(obj: &Value) -> Option<String> {
     let name = js::text(js::first(&[g(obj, "name"), g(obj, "tag")]));
     let server = js::text(g(obj, "server"));
     let port = g(obj, "port").as_u64().or_else(|| g(obj, "server_port").as_u64()).filter(|&p| (1..=65535).contains(&p))?;
-    if server.is_empty() {
+    // It goes into the link as it is: only a name or an address may.
+    let bare = server.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&server);
+    if share::hostname(bare).is_err() {
         return None;
     }
     let frag = if name.is_empty() { String::new() } else { format!("#{}", uri_encode(&name)) };
@@ -332,7 +341,7 @@ fn structured_proxy_to_uri(obj: &Value) -> Option<String> {
             let vmess_obj = json!({
                 "v": "2",
                 "ps": name,
-                "add": server,
+                "add": bare,
                 "port": port,
                 "id": uuid,
                 "aid": 0,
@@ -416,23 +425,33 @@ fn append_transport_params(obj: &Value, params: &mut Vec<String>) {
     }
 }
 
+/// Maps inside maps of one YAML node that are read; text below them stays
+/// text. A node has two or three levels.
+const YAML_LEVELS: usize = 8;
+/// Values of one YAML node that are read, those of its maps included. A node
+/// has some dozen.
+const YAML_VALUES: usize = 256;
+
+fn is_proxies_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !line.starts_with([' ', '\t']) && (trimmed == "proxies:" || trimmed.starts_with("proxies: "))
+}
+
 /// Parses a Clash/Mihomo YAML `proxies:` section (both flow `- {k: v}` and
 /// block `- name: ...` entries) into JSON objects without shell or external YAML crate.
 pub fn parse_clash_yaml_proxies(text: &str) -> Vec<Value> {
-    let lines: Vec<&str> = text.lines().collect();
-    let Some(start_idx) = lines.iter().position(|line| {
-        let trimmed = line.trim();
-        !line.starts_with([' ', '\t']) && (trimmed == "proxies:" || trimmed.starts_with("proxies: "))
-    }) else {
+    let mut lines = text.lines();
+    if !lines.any(is_proxies_line) {
         return Vec::new();
-    };
+    }
 
     let mut out = Vec::new();
     let mut current: Option<Map<String, Value>> = None;
     let mut item_indent = 0usize;
     let mut nested_key: Option<String> = None;
+    let mut left = 0usize;
 
-    for &raw_line in &lines[start_idx + 1..] {
+    for raw_line in lines {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -450,21 +469,22 @@ pub fn parse_clash_yaml_proxies(text: &str) -> Vec<Value> {
             }
             item_indent = indent;
             nested_key = None;
+            left = YAML_VALUES;
             let rest = after_dash.trim();
             if rest.starts_with('{') && rest.ends_with('}') {
-                if let Some(obj) = parse_yaml_flow_object(rest) {
+                if let Some(obj) = parse_yaml_flow_object(rest, YAML_LEVELS, &mut left) {
                     out.push(Value::Object(obj));
                     if out.len() >= MAX_SUB_NODES * 2 {
                         break;
                     }
                 }
-            } else if let Some((k, v)) = parse_yaml_kv(rest) {
+            } else if let Some((k, v)) = parse_yaml_kv(rest, YAML_LEVELS, &mut left) {
                 let mut map = Map::new();
                 map.insert(k, v);
                 current = Some(map);
             }
         } else if let Some(map) = current.as_mut() {
-            if let Some((k, v)) = parse_yaml_kv(trimmed) {
+            if let Some((k, v)) = parse_yaml_kv(trimmed, YAML_LEVELS, &mut left) {
                 if indent >= item_indent + 4 {
                     if let Some(parent) = &nested_key {
                         let entry = map.entry(parent.clone()).or_insert_with(|| json!({}));
@@ -488,7 +508,9 @@ pub fn parse_clash_yaml_proxies(text: &str) -> Vec<Value> {
     out
 }
 
-fn parse_yaml_flow_object(text: &str) -> Option<Map<String, Value>> {
+/// `levels` more maps may stand inside each other from here on, and `left`
+/// more values belong to the node.
+fn parse_yaml_flow_object(text: &str, levels: usize, left: &mut usize) -> Option<Map<String, Value>> {
     let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut map = Map::new();
     let mut depth = 0usize;
@@ -508,7 +530,7 @@ fn parse_yaml_flow_object(text: &str) -> Option<Map<String, Value>> {
                 '}' | ']' => depth = depth.saturating_sub(1),
                 ',' if depth == 0 => {
                     let pair = inner[start..i].trim();
-                    if let Some((k, v)) = parse_yaml_kv(pair) {
+                    if let Some((k, v)) = parse_yaml_kv(pair, levels, left) {
                         map.insert(k, v);
                     }
                     start = i + 1;
@@ -520,18 +542,19 @@ fn parse_yaml_flow_object(text: &str) -> Option<Map<String, Value>> {
     if map.is_empty() { None } else { Some(map) }
 }
 
-fn parse_yaml_kv(pair: &str) -> Option<(String, Value)> {
+fn parse_yaml_kv(pair: &str, levels: usize, left: &mut usize) -> Option<(String, Value)> {
     let (raw_k, raw_v) = pair.split_once(':')?;
     let key = raw_k.trim().trim_matches(['"', '\'']).to_string();
     if key.is_empty() {
         return None;
     }
+    *left = left.checked_sub(1)?;
     let val_str = raw_v.trim();
     if val_str.is_empty() {
         return Some((key, Value::Null));
     }
-    if val_str.starts_with('{') && val_str.ends_with('}') {
-        if let Some(obj) = parse_yaml_flow_object(val_str) {
+    if levels > 1 && val_str.starts_with('{') && val_str.ends_with('}') {
+        if let Some(obj) = parse_yaml_flow_object(val_str, levels - 1, left) {
             return Some((key, Value::Object(obj)));
         }
     }
@@ -562,50 +585,52 @@ pub fn parse_subscription_body(sub_key: &str, body: &str) -> Result<(&'static st
         return Err(fail("sub_parse_failed", "Subscription response is empty"));
     }
 
-    let (format, candidate_uris): (&'static str, Vec<String>) = if trimmed.starts_with('{') {
-        let parsed: Value = serde_json::from_str(trimmed).map_err(|_| fail("sub_parse_failed", "Invalid JSON subscription"))?;
-        let outbounds = js::array(g(&parsed, "outbounds"));
-        if outbounds.is_empty() {
+    // The links are made one at a time, out of these.
+    let (parsed, proxies, decoded);
+    let (format, candidates): (&'static str, Box<dyn Iterator<Item = String> + '_>) = if trimmed.starts_with('{') {
+        parsed = bounds::json(trimmed).ok_or_else(|| fail("sub_parse_failed", "Invalid or too large JSON subscription"))?;
+        let Some(outbounds) = g(&parsed, "outbounds").as_array().filter(|list| !list.is_empty()) else {
             return Err(fail("sub_parse_failed", "JSON subscription has no outbounds"));
-        }
-        let uris = outbounds.iter().filter_map(structured_proxy_to_uri).collect();
-        ("sing_box", uris)
-    } else if trimmed.lines().any(|l| !l.starts_with([' ', '\t']) && (l.trim() == "proxies:" || l.trim().starts_with("proxies: "))) {
-        let proxies = parse_clash_yaml_proxies(trimmed);
-        let uris = proxies.iter().filter_map(structured_proxy_to_uri).collect();
-        ("clash_yaml", uris)
+        };
+        ("sing_box", Box::new(outbounds.iter().filter_map(structured_proxy_to_uri)))
+    } else if trimmed.lines().any(is_proxies_line) {
+        proxies = parse_clash_yaml_proxies(trimmed);
+        ("clash_yaml", Box::new(proxies.iter().filter_map(structured_proxy_to_uri)))
     } else {
         let text = if trimmed.contains("://") {
-            trimmed.to_string()
+            trimmed
         } else {
-            share::base64(trimmed).map_err(|_| fail("sub_parse_failed", "Subscription content is not valid Base64, YAML, JSON or link list"))?
+            decoded = share::base64(trimmed).map_err(|_| fail("sub_parse_failed", "Subscription content is not valid Base64, YAML, JSON or link list"))?;
+            decoded.as_str()
         };
-        let uris: Vec<String> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains("://"))
-            .map(str::to_string)
-            .collect();
-        ("links", uris)
+        let links = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains("://")).map(str::to_string);
+        ("links", Box::new(links))
     };
 
     let mut entries = Vec::new();
     let mut skipped = 0usize;
     let mut seen_ids = BTreeSet::new();
+    let mut length = 0usize;
 
-    for uri in candidate_uris {
+    for mut uri in candidates.take(MAX_CANDIDATES) {
         if entries.len() >= MAX_SUB_NODES {
             break;
         }
+        // It is stored as one line of a text, which an exit takes up to
+        // share::LIMIT.
+        uri.retain(|c| !c.is_control());
+        let uri = uri.trim();
         // Validate against Mihomo first (broadest protocol set), then probe sing-box & xray compatibility.
-        let Ok(parsed) = share::parse(&json!(uri), "mihomo") else {
+        let parsed = share::parse(&json!(uri), "mihomo").unwrap_or_default();
+        let [node] = parsed.as_slice() else {
             skipped += 1;
             continue;
         };
-        let Some(node) = parsed.first() else {
+        if length + uri.len() + 1 > share::LIMIT {
             skipped += 1;
             continue;
-        };
+        }
+        length += uri.len() + 1;
         let proto = node.get("type").map(js::string).unwrap_or_default();
         let name = node.get("name").map(js::string).unwrap_or_default();
         let server = node.get("server").map(js::string).unwrap_or_default();
@@ -629,7 +654,7 @@ pub fn parse_subscription_body(sub_key: &str, body: &str) -> Result<(&'static st
         if share::parse(&json!(uri), "xray").is_ok() {
             compat.push("xray");
         }
-        entries.push(ParsedEntry { uri, name, protocol: proto, server, port, id, compatible_drivers: compat });
+        entries.push(ParsedEntry { uri: uri.to_string(), name, protocol: proto, server, port, id, compatible_drivers: compat });
     }
 
     if entries.is_empty() {
@@ -795,9 +820,24 @@ impl Ctx<'_> {
             "nodes": js::array(g(&prev_data, "nodes")),
             "last_sync": g(&prev_data, "last_sync"),
         });
-        self.host.resources_set("subscriptions", &key, &record, true)?;
+        self.store_sub(&key, record)?;
         self.arm_subscriptions()?;
         Ok(json!({"key": key, "stored": true}))
+    }
+
+    /// Stores a subscription in a size the host takes: as many of its first
+    /// nodes as the page shows and as fit, and the beginning of a long error.
+    /// `node_count` has the total and the secret all the links.
+    fn store_sub(&self, key: &str, mut data: Value) -> Result<()> {
+        data["last_error"] = json!(bounds::short_error(&js::text(g(&data, "last_error"))));
+        let nodes = js::array(&data["nodes"].take());
+        let mut room = SUB_RECORD_BYTES.saturating_sub(bounds::stored_size(&data));
+        let fitting = nodes.into_iter().take(SUB_PREVIEW_NODES).map_while(|node| {
+            room = room.checked_sub(bounds::stored_size(&node) + 1)?;
+            Some(node)
+        });
+        data["nodes"] = fitting.collect();
+        self.host.resources_set("subscriptions", key, &data, true)
     }
 
     pub(crate) fn sub_delete(&mut self, payload: &Value, read_only: bool) -> Result<Value> {
@@ -882,6 +922,28 @@ impl Ctx<'_> {
             if ua.is_empty() { "clash.meta/1.18".to_string() } else { ua }
         };
 
+        // Noted before it begins, so that one that ends the worker is not
+        // tried again at once by the next.
+        let failures = g(&data, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
+        let failed = |mut data: Value, at: u64, error: String| {
+            let shift = failures.saturating_sub(1).min(6) as u32;
+            let backoff = (RETRY_BASE_MS * (1u64 << shift) as f64).min(RETRY_MAX_MS) as u64;
+            data["state"] = json!("error");
+            data["consecutive_failures"] = json!(failures);
+            data["last_error"] = json!(error);
+            data["next_update_at"] = json!(at.saturating_add(backoff));
+            data
+        };
+        let mut attempt = failed(data.clone(), now() as u64, fail("sub_fetch_failed", "The refresh did not finish").to_string());
+        if failures == 1 {
+            // The page may read the record while the refresh runs: a first
+            // try has not failed yet.
+            for field in ["state", "last_error"] {
+                attempt[field] = data[field].clone();
+            }
+        }
+        self.store_sub(&key, attempt)?;
+
         let fetch_res = (|| -> Result<(String, Value, Vec<ParsedEntry>, usize, usize)> {
             let Some(secret_raw) = self.secret_get(&url_secret(&key))? else {
                 return Err(fail("sub_url_invalid", "Subscription URL secret is missing"));
@@ -942,62 +1004,51 @@ impl Ctx<'_> {
             let sync = self.sync_linked_profiles(&key, &links, !js::is_false(g(payload, "reapply")))?;
             Ok((fetched, nodes_changed, sync))
         });
-        match taken {
-            Ok(((format, userinfo, filtered, total_parsed, skipped), nodes_changed, sync)) => {
-                let node_summaries: Vec<Value> = filtered.iter().map(entry_summary).collect();
-                data["state"] = json!("ready");
-                data["format"] = json!(format);
-                data["node_count"] = json!(filtered.len());
-                data["total_parsed"] = json!(total_parsed);
-                data["skipped"] = json!(skipped);
-                if !userinfo.is_null() {
-                    data["userinfo"] = userinfo;
-                }
-                data["last_updated_at"] = json!(ts);
-                data["next_update_at"] = json!(if interval_hours > 0 { ts.saturating_add(interval_hours * 3_600_000) } else { 0 });
-                data["consecutive_failures"] = json!(0);
-                data["last_error"] = json!("");
-                data["nodes"] = Value::Array(node_summaries);
-                // What this refresh did, for the page: rebuilt (restarted)
-                // exits, rewritten configs of exits that are not running,
-                // exits whose core configuration did not change, and those
-                // that get their new nodes later.
-                data["last_sync"] = json!({"at": ts, "nodes_changed": nodes_changed, "restarted": sync.restarted,
-                    "updated": sync.updated, "unchanged": sync.unchanged, "failed": sync.failed, "waiting": sync.waiting});
-                self.host.resources_set("subscriptions", &key, &data, true)?;
-                self.arm_subscriptions()?;
-                Ok(json!({
-                    "key": key,
-                    "state": "ready",
-                    "node_count": filtered.len(),
-                    "format": format,
-                    "nodes_changed": nodes_changed,
-                    "updated_profiles": sync.updated,
-                    "restarted_profiles": sync.restarted,
-                    "unchanged_profiles": sync.unchanged,
-                    "failed_profiles": sync.failed,
-                    "waiting_profiles": sync.waiting,
-                }))
+        let done = taken.and_then(|((format, userinfo, filtered, total_parsed, skipped), nodes_changed, sync)| {
+            let node_summaries: Vec<Value> = filtered.iter().map(entry_summary).collect();
+            data["state"] = json!("ready");
+            data["format"] = json!(format);
+            data["node_count"] = json!(filtered.len());
+            data["total_parsed"] = json!(total_parsed);
+            data["skipped"] = json!(skipped);
+            if !userinfo.is_null() {
+                data["userinfo"] = userinfo;
             }
-            Err(err) => {
-                // Failure keeps previous node library intact and backs off
-                // retry. An exit that was served meanwhile is noted in the
-                // record.
-                if let Some(rec) = self.host.resources_get("subscriptions", &key)? {
-                    data = g(&rec, "data").clone();
-                }
-                let failures = g(&data, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
-                let shift = failures.saturating_sub(1).min(6) as u32;
-                let backoff = (RETRY_BASE_MS * (1u64 << shift) as f64).min(RETRY_MAX_MS) as u64;
-                data["state"] = json!("error");
-                data["consecutive_failures"] = json!(failures);
-                data["last_error"] = json!(err.to_string());
-                data["next_update_at"] = json!(ts.saturating_add(backoff));
-                self.host.resources_set("subscriptions", &key, &data, true)?;
-                self.arm_subscriptions()?;
-                Err(err)
+            data["last_updated_at"] = json!(ts);
+            data["next_update_at"] = json!(if interval_hours > 0 { ts.saturating_add(interval_hours * 3_600_000) } else { 0 });
+            data["consecutive_failures"] = json!(0);
+            data["last_error"] = json!("");
+            data["nodes"] = Value::Array(node_summaries);
+            // What this refresh did, for the page: rebuilt (restarted)
+            // exits, rewritten configs of exits that are not running,
+            // exits whose core configuration did not change, and those
+            // that get their new nodes later.
+            data["last_sync"] = json!({"at": ts, "nodes_changed": nodes_changed, "restarted": sync.restarted,
+                "updated": sync.updated, "unchanged": sync.unchanged, "failed": sync.failed, "waiting": sync.waiting});
+            self.store_sub(&key, data)?;
+            Ok(json!({
+                "key": key,
+                "state": "ready",
+                "node_count": filtered.len(),
+                "format": format,
+                "nodes_changed": nodes_changed,
+                "updated_profiles": sync.updated,
+                "restarted_profiles": sync.restarted,
+                "unchanged_profiles": sync.unchanged,
+                "failed_profiles": sync.failed,
+                "waiting_profiles": sync.waiting,
+            }))
+        });
+        if let Err(err) = &done {
+            // Failure keeps the previous node library intact and backs off
+            // the retry. An exit that was served meanwhile is noted in the
+            // record.
+            if let Some(rec) = self.host.resources_get("subscriptions", &key)? {
+                self.store_sub(&key, failed(g(&rec, "data").clone(), ts, err.to_string()))?;
             }
         }
+        self.arm_subscriptions()?;
+        done
     }
 
     /// Regenerates saved managed configurations for any profiles bound to
@@ -1077,17 +1128,24 @@ impl Ctx<'_> {
             .into_iter()
             .filter(|v| v.as_u64().map(|i| (i as usize) < compatible.len() && (i as usize) != selected.as_u64().unwrap_or(0) as usize).unwrap_or(false))
             .collect();
-        let Ok(mut next) = share::create(&driver, &json!(links_text), &selected, g(&previous, "options"), &Value::Array(via)) else {
-            return Ok(());
-        };
-        next["subscription"] = json!(sub_key);
-        for field in ["inbounds", "overlay", "groups", "rule_sets"] {
-            if !g(&previous, field).is_null() {
-                next[field] = g(&previous, field).clone();
+        let made = share::create(&driver, &json!(links_text), &selected, g(&previous, "options"), &Value::Array(via)).and_then(|mut next| {
+            next["subscription"] = json!(sub_key);
+            for field in ["inbounds", "overlay", "groups", "rule_sets"] {
+                if !g(&previous, field).is_null() {
+                    next[field] = g(&previous, field).clone();
+                }
             }
-        }
-        let Ok(generated) = coreconf::generate(&next) else {
-            return Ok(());
+            let generated = coreconf::generate(&next)?;
+            Ok((next, generated))
+        });
+        let (next, generated) = match made {
+            Ok(made) => made,
+            Err(err) => {
+                // It keeps the nodes it has, and the page names it.
+                self.host.warn(&format!("Subscription {sub_key} has nodes that profile {pkey} cannot take: {err}"));
+                sync.failed.push(pkey);
+                return Ok(());
+            }
         };
         // Only the saved form may have changed, not what the core reads: no restart.
         let behind = due || (next != previous && coreconf::generate(&previous).ok().as_ref() != Some(&generated));

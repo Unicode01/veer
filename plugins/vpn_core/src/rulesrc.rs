@@ -20,7 +20,7 @@ use veer_plugin::{bail, json, Result, Value};
 
 use crate::files::{self, RuleFile, RULESETS};
 use crate::webproxy::Proxy;
-use crate::{drivers, eq, fail, flag, now, redact_keys, text, token, Ctx};
+use crate::{bounds, drivers, eq, fail, flag, now, redact_keys, text, token, Ctx};
 
 pub(crate) const TIMER: &str = "vpn_rulesets";
 pub(crate) const RESOURCE: &str = "ruleset_sources";
@@ -45,7 +45,8 @@ const DEFAULT_HOURS: i64 = 24;
 const MAX_HOURS: i64 = 168;
 const RETRY_BASE_MS: u64 = 60_000;
 const RETRY_MAX_MS: u64 = 3_600_000;
-const TIMER_MIN_MS: u64 = 10;
+/// Also the pause between two tries whose record could not be written.
+const TIMER_MIN_MS: u64 = 1000;
 const TIMER_MAX_MS: u64 = 86_400_000;
 const HEAD: usize = 4096;
 /// files.read returns at most 1 MiB per call.
@@ -108,9 +109,10 @@ pub fn check_download(kind: RuleFile, head: &[u8], tail: &[u8], body: Option<&st
     match kind {
         RuleFile::Provider("yaml") if !body.lines().any(|l| l.trim_end().starts_with("payload:")) => invalid("The download is not a Mihomo YAML rule set (no payload: list)"),
         RuleFile::Provider("text") if lines().next().is_none() => invalid("The download has no rules"),
-        RuleFile::RuleSet("source") => match serde_json::from_str::<Value>(body.trim_start_matches('\u{feff}')) {
-            Ok(value) if value.get("rules").is_some_and(Value::is_array) => None,
-            _ => invalid("The download is not a sing-box source rule set (a JSON object with rules)"),
+        RuleFile::RuleSet("source") => match bounds::json(body.trim_start_matches('\u{feff}')) {
+            Some(value) if value.get("rules").is_some_and(Value::is_array) => None,
+            Some(_) => invalid("The download is not a sing-box source rule set (a JSON object with rules)"),
+            None => invalid("The download is not valid JSON or takes too much memory"),
         },
         _ => None,
     }
@@ -161,6 +163,19 @@ struct Delivered {
 /// The source record key of a rule-set file name.
 fn source_key(name: &str) -> String {
     name.to_ascii_lowercase()
+}
+
+/// The record of a source after a failed try at `at`: the file in place
+/// stays, and the next try waits longer each time.
+fn failed(mut data: Value, at: u64, error: &str) -> Value {
+    let failures = g(&data, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
+    let backoff = (RETRY_BASE_MS << failures.saturating_sub(1).min(6)).min(RETRY_MAX_MS);
+    data["state"] = json!("error");
+    data["last_checked_at"] = json!(at);
+    data["consecutive_failures"] = json!(failures);
+    data["last_error"] = json!(bounds::short_error(error));
+    data["next_update_at"] = json!(at.saturating_add(backoff));
+    data
 }
 
 fn hours(value: &Value) -> Result<i64> {
@@ -289,56 +304,61 @@ impl Ctx<'_> {
         let mut data = g(&record, "data").clone();
         let name = js::text(g(&data, "name"));
         let url = js::text(g(&data, "url"));
+        // Noted before it begins, so that one that ends the worker is not
+        // tried again at once by the next.
+        let unfinished = fail("ruleset_fetch_failed", "The download did not finish").to_string();
+        let mut attempt = failed(data.clone(), now() as u64, &unfinished);
+        if g(&data, "consecutive_failures").as_u64().unwrap_or(0) == 0 {
+            // The page may read the record while the download runs: a first
+            // try has not failed yet.
+            for field in ["state", "last_error", "last_checked_at"] {
+                attempt[field] = data[field].clone();
+            }
+        }
+        self.host.resources_set(RESOURCE, key, &attempt, true)?;
         let fetched = Proxy::from(&data, "").and_then(|proxy| self.fetch_rule_set(&name, &url, &js::text(g(&data, "via_exit")), proxy));
         let ts = now() as u64;
-        data["last_checked_at"] = json!(ts);
         let interval = g(&data, "interval_hours").as_u64().unwrap_or(DEFAULT_HOURS as u64);
-        let outcome = match fetched {
-            Ok((info, changed)) => {
-                let sha = js::text(g(&info, "sha256"));
-                // Only new content reaches the kernel's direct table and the
-                // cores that read the file.
-                let direct = changed && self.direct_refresh(Some(&name))?;
-                let mut delivered = if changed { self.deliver_rule_set(&name, deadline)? } else { Delivered::default() };
-                if !changed {
-                    // A core that refused this content still runs without it
-                    // until it starts again.
-                    for item in js::array(g(&data, "refused")) {
-                        let proc = self.proc_status(&js::text(g(&item, "key")))?;
-                        if text(&proc, "state") == "running" && eq(g(&proc, "started_at"), g(&item, "started_at")) {
-                            delivered.refused.push(item);
-                        }
+        let outcome = fetched.and_then(|(info, changed)| {
+            let sha = js::text(g(&info, "sha256"));
+            // Also what an attempt has stored that failed after that.
+            let changed = changed || (g(&data, "consecutive_failures").as_u64().unwrap_or(0) > 0 && sha != js::text(g(&data, "sha256")));
+            // Only new content reaches the kernel's direct table and the
+            // cores that read the file.
+            let direct = changed && self.direct_refresh(Some(&name))?;
+            let mut delivered = if changed { self.deliver_rule_set(&name, deadline)? } else { Delivered::default() };
+            if !changed {
+                // A core that refused this content still runs without it
+                // until it starts again.
+                for item in js::array(g(&data, "refused")) {
+                    let proc = self.proc_status(&js::text(g(&item, "key")))?;
+                    if text(&proc, "state") == "running" && eq(g(&proc, "started_at"), g(&item, "started_at")) {
+                        delivered.refused.push(item);
                     }
                 }
-                if changed || g(&data, "last_updated_at").as_u64().unwrap_or(0) == 0 {
-                    data["last_updated_at"] = json!(ts);
-                }
-                data["changed"] = json!(changed);
-                if changed {
-                    data["reloaded"] = json!(delivered.reloaded);
-                    data["restarted"] = json!(delivered.restarted);
-                    data["direct"] = json!(direct);
-                }
-                data["refused"] = json!(delivered.refused);
-                data["state"] = json!("ready");
-                data["bytes"] = g(&info, "bytes").clone();
-                data["sha256"] = json!(sha);
-                data["last_error"] = json!("");
-                data["consecutive_failures"] = json!(0);
-                data["next_update_at"] = json!(if interval > 0 { ts.saturating_add(interval * 3_600_000) } else { 0 });
-                Ok(json!({"name": name, "changed": changed, "bytes": data["bytes"], "reloaded": delivered.reloaded, "restarted": delivered.restarted, "refused": delivered.refused, "direct": direct}))
             }
-            Err(err) => {
-                // The file in place stays; retries back off.
-                let failures = g(&data, "consecutive_failures").as_u64().unwrap_or(0).saturating_add(1);
-                let backoff = (RETRY_BASE_MS << failures.saturating_sub(1).min(6)).min(RETRY_MAX_MS);
-                data["state"] = json!("error");
-                data["consecutive_failures"] = json!(failures);
-                data["last_error"] = json!(err.to_string());
-                data["next_update_at"] = json!(ts.saturating_add(backoff));
-                Err(err)
+            if changed || g(&data, "last_updated_at").as_u64().unwrap_or(0) == 0 {
+                data["last_updated_at"] = json!(ts);
             }
-        };
+            data["last_checked_at"] = json!(ts);
+            data["changed"] = json!(changed);
+            if changed {
+                data["reloaded"] = json!(delivered.reloaded);
+                data["restarted"] = json!(delivered.restarted);
+                data["direct"] = json!(direct);
+            }
+            data["refused"] = json!(delivered.refused);
+            data["state"] = json!("ready");
+            data["bytes"] = g(&info, "bytes").clone();
+            data["sha256"] = json!(sha);
+            data["last_error"] = json!("");
+            data["consecutive_failures"] = json!(0);
+            data["next_update_at"] = json!(if interval > 0 { ts.saturating_add(interval * 3_600_000) } else { 0 });
+            Ok(json!({"name": name, "changed": changed, "bytes": data["bytes"], "reloaded": delivered.reloaded, "restarted": delivered.restarted, "refused": delivered.refused, "direct": direct}))
+        });
+        if let Err(err) = &outcome {
+            data = failed(data, ts, &err.to_string());
+        }
         self.host.resources_set(RESOURCE, key, &data, true)?;
         self.arm_rule_sources()?;
         outcome
@@ -678,6 +698,8 @@ mod tests {
         let json = r#"{"version":3,"rules":[{"domain_suffix":["example.com"]}]}"#;
         assert!(check_download(source, json.as_bytes(), &[], Some(json)).is_none());
         assert!(check_download(source, b"{\"version\":3}", &[], Some("{\"version\":3}")).unwrap().contains("rules"));
+        let many = format!("{{\"rules\":[{}{{}}]}}", "{\"\":0},".repeat(250_000));
+        assert!(check_download(source, &many.as_bytes()[..100], &[], Some(&many)).unwrap().contains("too much memory"));
         assert!(check_download(RuleFile::RuleSet("binary"), b"SRS\x01", &[], None).is_none());
         assert!(check_download(RuleFile::Geo("GeoSite.dat"), &[0x0a, 1], &[], None).is_none());
         assert!(check_download(RuleFile::Geo("Country.mmdb"), &[1, 2], b"no marker", None).is_some());
