@@ -607,6 +607,112 @@ fn after_a_restart_the_table_comes_from_the_blob_without_the_network() {
     assert!(e.lists_delay() > 23 * 3_600_000, "the next check keeps its time");
 }
 
+/// A step over the host's time limit ends the worker, and the service with
+/// it: a list that does so must not be read again at every start.
+#[test]
+fn a_list_that_ended_the_worker_waits_like_a_failed_one() {
+    let mut e = env();
+    e.publish(hosts_list(5, "ads.example"), "\"k\"");
+    e.subscribe("ads", block_list(URL));
+    e.f.h.fake.put_record("rules", "own", json!({"action": "block", "file": "own.txt"}), true);
+    e.upload("own.txt", b"a.example\n".to_vec());
+    // The last step of the list that is due now never reports: the plugin
+    // starts anew meanwhile.
+    let killed = |e: &mut Env| {
+        e.f.h.fire_timer(LISTS_TIMER).unwrap();
+        loop {
+            let job = e.jobs.lock().unwrap().remove(0);
+            if e.f.h.fake.records("list_state").iter().any(|record| !record["data"]["reading"].is_null()) {
+                break;
+            }
+            e.worker.run(MsgKind::Event, crate::lists::STEP_HANDLER, json!({"kind": "worker", "payload": job})).unwrap();
+            e.f.h.fire_timer(STEP_TIMER).unwrap();
+        }
+        e.f.h.fake.clear_timers();
+        e.f.h = Harness::load(MANIFEST, e.f.h.fake.clone());
+        e.f.h.reconcile().unwrap();
+    };
+    for failures in 1..=2 {
+        killed(&mut e);
+        killed(&mut e);
+        for key in ["ads", "own"] {
+            let state = e.state(key);
+            assert_eq!((&state["state"], &state["failures"], &state["reading"]), (&json!("error"), &json!(failures), &Value::Null), "{key}: {state}");
+            assert_eq!(state["error"], "the plugin was stopped while it read the list");
+        }
+        let wait = crate::lists::retry_delay_ms(failures);
+        assert!((wait - 1000..=wait).contains(&e.lists_delay()), "{}", e.lists_delay());
+        shift_clock(wait + 1);
+        if failures == 1 {
+            // The file is not read again on its own.
+            e.f.h.action("refresh_lists", json!({"key": "own"})).unwrap();
+        }
+    }
+    assert_eq!(e.check(), 2);
+    let state = e.state("ads");
+    assert_eq!((&state["state"], &state["failures"], &state["error"], &state["entries"]), (&json!("ok"), &json!(0), &json!(""), &json!(5)));
+    assert_eq!((&state["reading"], &state["stopped"]), (&Value::Null, &Value::Null));
+}
+
+#[test]
+fn what_a_server_says_does_not_keep_a_check_from_being_recorded() {
+    let mut e = env();
+    // Too long to be kept: fetched whole each time.
+    let etag = |length: usize| format!("\"{}\"", "e".repeat(length));
+    e.publish(hosts_list(5, "ads.example"), &etag(5_000));
+    e.subscribe("ads", block_list(URL));
+    e.check();
+    let state = e.state("ads");
+    assert_eq!((&state["state"], &state["entries"], &state["etag"]), (&json!("ok"), &json!(5), &json!("")));
+    assert_eq!(state["last_modified"], "Mon, 07 Dec 2026 10:00:00 GMT");
+    e.publish(hosts_list(5, "ads.example"), &etag(500));
+    e.f.h.action("refresh_lists", json!({"key": "ads"})).unwrap();
+    e.check();
+    assert_eq!(e.state("ads")["etag"], json!(etag(500)));
+
+    // An address that is none, of characters that take six bytes each.
+    e.site.lock().unwrap().redirects.insert(URL.into(), (302, format!("ftp://{}", "<".repeat(20_000))));
+    e.f.h.action("refresh_lists", json!({"key": "ads"})).unwrap();
+    e.check();
+    let state = e.state("ads");
+    assert_eq!((&state["state"], &state["failures"], &state["revision"]), (&json!("error"), &json!(1), &json!(2)));
+    let error = state["error"].as_str().unwrap();
+    assert!(error.starts_with("a redirect to \"ftp://<<<") && error.len() < 300, "{error}");
+    assert!((299_000..=300_000).contains(&e.lists_delay()));
+}
+
+#[test]
+fn a_server_that_sends_a_few_bytes_at_a_time_does_not_hold_up_the_other_lists() {
+    let mut e = env();
+    let body = hosts_list(200_000, "ads.example");
+    // A part of 16 bytes every ten seconds.
+    let (fake, sent) = (e.f.h.fake.clone(), Arc::new(Mutex::new(0usize)));
+    let count = sent.clone();
+    let (size, slow) = (Arc::new(Mutex::new(16)), body.clone());
+    let part = size.clone();
+    e.f.h.fake.adapter("net.http.request", move |_| {
+        fake.advance_ms(10_000);
+        let mut sent = count.lock().unwrap();
+        let first = *sent;
+        *sent = (first + *part.lock().unwrap()).min(slow.len());
+        let headers = json!({"Content-Range": [format!("bytes {first}-{}/{}", *sent - 1, slow.len())]});
+        Ok(json!({"status_code": 206, "headers": headers, "body_hex": hex_encode(&slow[first..*sent]), "bytes": *sent - first}))
+    });
+    e.subscribe("ads", block_list(URL));
+    e.check();
+    let state = e.state("ads");
+    assert_eq!((&state["state"], &state["failures"]), (&json!("error"), &json!(1)));
+    let error = state["error"].as_str().unwrap();
+    assert!(error.starts_with("the server is too slow: ") && error.ends_with(" bytes in 10 minutes"), "{error}");
+    // Slow, but as fast as the smallest part has to be: more than ten
+    // minutes, and a list in the end.
+    assert!(body.len() / crate::lists::MIN_CHUNK as usize * 10 > 600);
+    (*sent.lock().unwrap(), *size.lock().unwrap()) = (0, crate::lists::MIN_CHUNK as usize);
+    shift_clock(300_001);
+    e.check();
+    assert_eq!((e.state("ads")["state"].clone(), e.state("ads")["entries"].clone()), (json!("ok"), json!(200_000)));
+}
+
 #[test]
 fn a_damaged_blob_is_named_and_fetched_again() {
     let mut e = env();

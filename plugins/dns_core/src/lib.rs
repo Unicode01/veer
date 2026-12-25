@@ -166,6 +166,8 @@ pub struct DnsCore {
     /// [`Subscription::attempt`]: one that never succeeded is checked once
     /// at start, then on its retry schedule.
     tried: HashMap<String, u64>,
+    /// Whether this instance has looked at the stored states of the lists.
+    looked: bool,
     /// Lists that are due and wait for the one under way.
     waiting: Vec<String>,
     /// Uploads accepted for files in use: name, and SHA-256 to wait for.
@@ -212,6 +214,7 @@ impl Plugin for DnsCore {
             jobs_started: 0,
             forced: Vec::new(),
             tried: HashMap::new(),
+            looked: false,
             waiting: Vec::new(),
             uploads: BTreeMap::new(),
             upload_looks: 0,
@@ -451,6 +454,27 @@ fn fresh_state(url_hash: &str) -> Value {
         "state": "never", "format": "", "entries": 0, "exceptions": 0, "skipped": 0, "bytes": 0, "fetched_at": 0, "checked_at": 0, "next_at": 0,
         "error": "", "failures": 0, "etag": "", "last_modified": "", "url_hash": url_hash, "revision": 0, "reader": 0,
     })
+}
+
+/// Marks in a list's state, each with the [`Subscription::attempt`]: the list
+/// is being read just now; the last time it was read ended the worker.
+const READING: &str = "reading";
+const STOPPED: &str = "stopped";
+
+/// Takes such a mark off a list's state.
+fn take_mark(state: &mut Value, mark: &str) -> Option<Value> {
+    state.as_object_mut()?.remove(mark)
+}
+
+/// Puts a failed check into a list's state. An uploaded file is not checked
+/// again on its own.
+fn note_failure(state: &mut Value, error: &str, file: bool) {
+    let (now, failures) = (now_ms(), number(state, "failures") + 1);
+    state["state"] = json!("error");
+    state["checked_at"] = json!(now);
+    state["failures"] = json!(failures);
+    state["error"] = json!(lists::cut_error(error));
+    state["next_at"] = json!(if file { 0 } else { now.saturating_add(lists::retry_delay_ms(failures)) });
 }
 
 /// The rule sets the service runs on, and a line for each that cannot.
@@ -924,6 +948,7 @@ impl DnsCore {
             }
         }
         self.lists.retain(|key, loaded| records.iter().any(|record| record.key == *key && record.enabled && record.url_hash() == loaded.url_hash));
+        let looked = std::mem::replace(&mut self.looked, true);
         for record in records.iter().filter(|record| record.has_list()) {
             let hash = record.url_hash();
             let state = states.get(&record.key);
@@ -934,6 +959,19 @@ impl DnsCore {
                 set_record_if_changed(host, "list_state", &record.key, &fresh_state(&hash), true)?;
                 self.lists.remove(&record.key);
                 continue;
+            }
+            if let Some(mut state) = state.filter(|_| !looked).cloned() {
+                // The worker did not live to tell how reading this list
+                // ended. The list may be the reason, so it waits like one
+                // that failed, however often the plugin starts until then.
+                if let Some(attempt) = take_mark(&mut state, READING) {
+                    state[STOPPED] = attempt;
+                    note_failure(&mut state, "the plugin was stopped while it read the list", !record.file.is_empty());
+                    set_record_if_changed(host, "list_state", &record.key, &state, true)?;
+                }
+                if let Ok(attempt) = u64::from_str_radix(&js::text(g(&state, STOPPED)), 16) {
+                    self.tried.insert(record.key.clone(), attempt);
+                }
             }
             let revision = state.map(|state| number(state, "revision")).unwrap_or(0);
             let current = self.lists.get(&record.key).is_some_and(|loaded| loaded.revision == revision);
@@ -957,10 +995,10 @@ impl DnsCore {
     }
 
     /// When a list is next checked. One that never succeeded is checked at
-    /// once the first time after start; after a failure its retry time
-    /// holds, unless it is fetched another way now; otherwise its interval
-    /// after the last check. An uploaded file is read once, and again when
-    /// it was replaced.
+    /// once the first time after start, unless reading it ended the worker;
+    /// after a failure its retry time holds, unless it is fetched another
+    /// way now; otherwise its interval after the last check. An uploaded
+    /// file is read once, and again when it was replaced.
     fn due_ms(&self, subscription: &Subscription, now: u64) -> u64 {
         let state = &subscription.state;
         if self.forced.contains(&subscription.key) {
@@ -1086,6 +1124,18 @@ impl DnsCore {
         Ok(())
     }
 
+    /// The next step reads the whole list. Should that end the worker, its
+    /// state says so to the next one ([`DnsCore::sync_lists`]).
+    fn note_reading(&mut self, host: &Host, key: &str, url_hash: &str) -> Result<()> {
+        let mut state = host.resources_data("list_state", key)?;
+        let Some(attempt) = self.tried.get(key).filter(|_| js::text(g(&state, "url_hash")) == url_hash) else {
+            return Ok(());
+        };
+        state[READING] = json!(format!("{attempt:016x}"));
+        set_record_if_changed(host, "list_state", key, &state, true)?;
+        Ok(())
+    }
+
     /// A step of the download reported back: the next one is dispatched,
     /// or the result is taken in.
     fn list_step(&mut self, host: &Host, report: &Value) -> Result<()> {
@@ -1096,6 +1146,9 @@ impl DnsCore {
         if !js::is_true(g(report, "done")) {
             job.progress_ms = now_ms();
             (job.bytes, job.total) = (number(report, "bytes"), number(report, "total"));
+            if js::is_true(g(report, "received")) {
+                self.note_reading(host, &key, &url_hash)?;
+            }
             if let Err(err) = host.call("worker.dispatch", json!([lists::WORKER, lists::STEP_HANDLER, {"job": id}])) {
                 self.job = None;
                 return self.list_finished(host, &key, &url_hash, Finished::Failed(format!("the download could not go on: {err}")));
@@ -1125,12 +1178,13 @@ impl DnsCore {
         // The address changed while the list was fetched: that one is
         // fetched anew.
         if js::text(g(&state, "url_hash")) == url_hash {
+            take_mark(&mut state, READING);
+            take_mark(&mut state, STOPPED);
             let now = now_ms();
             let record = rules_from_records(&host.resources_list("rules")?).ok().and_then(|records| records.into_iter().find(|record| record.key == key));
-            // An uploaded file is not checked again on its own.
             let file = record.as_ref().is_some_and(|record| !record.file.is_empty());
-            let after = |wait: u64| if file { 0 } else { now.saturating_add(wait) };
-            let next_ok = after(record.map_or(24, |record| record.interval_hours).saturating_mul(3_600_000));
+            let interval = record.map_or(24, |record| record.interval_hours).saturating_mul(3_600_000);
+            let next_ok = if file { 0 } else { now.saturating_add(interval) };
             state["checked_at"] = json!(now);
             match finished {
                 Finished::Unchanged => {
@@ -1155,13 +1209,7 @@ impl DnsCore {
                     state["error"] = json!("");
                     state["next_at"] = json!(next_ok);
                 }
-                Finished::Failed(error) => {
-                    let failures = number(&state, "failures") + 1;
-                    state["state"] = json!("error");
-                    state["failures"] = json!(failures);
-                    state["error"] = json!(error);
-                    state["next_at"] = json!(after(lists::retry_delay_ms(failures)));
-                }
+                Finished::Failed(error) => note_failure(&mut state, &error, file),
             }
             set_record_if_changed(host, "list_state", key, &state, true)?;
         } else if matches!(finished, Finished::Fetched { .. }) && js::text(g(&state, "url_hash")).is_empty() {
@@ -1402,5 +1450,7 @@ impl DnsCore {
     }
 }
 
+#[cfg(test)]
+mod fuzz_tests;
 #[cfg(test)]
 mod tests;

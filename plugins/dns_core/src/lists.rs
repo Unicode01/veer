@@ -45,6 +45,16 @@ pub const REQUEST_TIMEOUT_MS: u64 = 10_000;
 /// The host's limit on one response body.
 pub const HOST_MAX_RESPONSE: u64 = 4 << 20;
 const MAX_REDIRECTS: u32 = 5;
+/// How long a download may take, and the bytes per second that give it more
+/// time: fewer than the smallest part needs to arrive before its request
+/// times out. The other lists wait for this one, and a server that sends a
+/// few bytes per part would keep them waiting for days.
+const DEADLINE_MS: u64 = 10 * 60_000;
+const SLOWEST: u64 = 4 << 10;
+/// What an ETag or Last-Modified and an error may take in a list's state,
+/// which holds 4096 bytes: most of what they say is up to the server.
+const MAX_VALIDATOR: usize = 512;
+const MAX_ERROR: usize = 1000;
 /// Goes up when a list can be read differently from before. A table read by
 /// an earlier version serves on, but the next check fetches its list whole
 /// instead of asking whether it has changed.
@@ -239,6 +249,25 @@ pub fn url_host(url: &str) -> String {
     authority.rsplit_once(':').map(|(host, _)| host).unwrap_or(authority).to_string()
 }
 
+/// The bytes a character takes in JSON at most.
+fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' => 2,
+        '\0'..='\x1f' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// As much of an error as a list's state has room for.
+pub fn cut_error(error: &str) -> String {
+    let mut size = 0;
+    let fits = |c: &char| {
+        size += json_len(*c);
+        size <= MAX_ERROR
+    };
+    error.chars().take_while(fits).collect()
+}
+
 fn is_timeout(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline")
@@ -253,8 +282,13 @@ struct Validator {
 }
 
 impl Validator {
+    /// One that is too long to be kept is as good as none.
     fn of(response: &Value) -> Validator {
-        Validator { etag: header(response, "ETag"), last_modified: header(response, "Last-Modified") }
+        let short = |name: &str| {
+            let value = header(response, name);
+            if value.chars().map(json_len).sum::<usize>() <= MAX_VALIDATOR { value } else { String::new() }
+        };
+        Validator { etag: short("ETag"), last_modified: short("Last-Modified") }
     }
 
     fn if_range(&self) -> Option<&str> {
@@ -300,6 +334,10 @@ pub struct Download {
     category: String,
     reader: Reader,
     bytes: u64,
+    /// When it started (the host's monotonic clock), and all that arrived
+    /// since then, also before a restart.
+    started_ms: u64,
+    arrived: u64,
     /// Every byte is in: the next step writes the table.
     received: bool,
 }
@@ -311,7 +349,7 @@ enum Step {
 }
 
 impl Download {
-    pub fn new(payload: &Value) -> Download {
+    pub fn new(payload: &Value, now_ms: u64) -> Download {
         let category = js::text(g(payload, "category"));
         Download {
             job: js::text(g(payload, "job")),
@@ -332,6 +370,8 @@ impl Download {
             reader: Reader::new(&category),
             category,
             bytes: 0,
+            started_ms: now_ms,
+            arrived: 0,
             received: false,
         }
     }
@@ -375,7 +415,7 @@ impl Download {
     }
 
     fn fail(&self, message: impl Into<String>) -> Step {
-        Step::Done(Finished::Failed(message.into()))
+        Step::Done(Finished::Failed(cut_error(&message.into())))
     }
 
     /// The download starts over: the file changed while it ran.
@@ -397,6 +437,7 @@ impl Download {
     /// Reads a part of the file, which is `total` bytes long if that is known.
     fn feed(&mut self, body: &[u8], total: Option<u64>) -> Option<Step> {
         self.bytes += body.len() as u64;
+        self.arrived += body.len() as u64;
         self.offset += body.len() as u64;
         self.total = total.unwrap_or(0);
         if let Err(error) = self.reader.feed(body) {
@@ -416,6 +457,9 @@ impl Download {
         }
         if !self.file.is_empty() {
             return self.read_file(host);
+        }
+        if host.monotonic_ms().saturating_sub(self.started_ms) > DEADLINE_MS + self.arrived * 1000 / SLOWEST {
+            return self.fail(format!("the server is too slow: {} bytes in {} minutes", self.arrived, (host.monotonic_ms() - self.started_ms) / 60_000));
         }
         let response = match host.call("net.http.request", json!([self.request()])) {
             Ok(response) => response,
@@ -600,7 +644,7 @@ impl Fetcher {
     pub fn step(&mut self, host: &Host, payload: &Value) -> Value {
         let job = js::text(g(payload, "job"));
         if js::is_true(g(payload, "start")) {
-            self.download = Some(Download::new(payload));
+            self.download = Some(Download::new(payload, host.monotonic_ms()));
         }
         let step = match self.download.as_mut() {
             Some(download) if download.job == job => download.advance(host),
@@ -609,8 +653,11 @@ impl Fetcher {
         };
         match step {
             Step::More => {
-                let (bytes, total) = self.download.as_ref().map_or((0, 0), |download| (download.bytes, download.total));
-                json!({"job": job, "done": false, "bytes": bytes, "total": total})
+                let mut report = json!({"job": job, "done": false});
+                if let Some(download) = &self.download {
+                    (report["bytes"], report["total"], report["received"]) = (json!(download.bytes), json!(download.total), json!(download.received));
+                }
+                report
             }
             Step::Done(finished) => {
                 if self.download.as_ref().is_some_and(|download| download.job == job) {

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::{groups_from_records, Proxy};
-use crate::secure::Links;
+use crate::secure::{Links, MAX_UNSENT};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
@@ -458,9 +458,13 @@ impl ByHand {
     fn run_for(&mut self, now: Instant, wait: Duration) -> Vec<(usize, Result<Vec<String>, String>)> {
         let end = Instant::now() + wait;
         while self.links.done.is_empty() && Instant::now() < end {
-            self.poll.poll(&mut self.events, Some(Duration::from_millis(20))).unwrap();
-            for event in self.events.iter() {
-                self.links.ready(self.poll.registry(), event.token().0, now);
+            let again = std::mem::take(&mut self.links.again);
+            self.poll.poll(&mut self.events, Some(Duration::from_millis(if again.is_empty() { 20 } else { 0 }))).unwrap();
+            for token in again.into_iter().chain(self.events.iter().map(|event| event.token().0)) {
+                match token % KINDS {
+                    KIND_NAME => self.links.name_ready(self.poll.registry(), token, now),
+                    _ => self.links.ready(self.poll.registry(), token, now),
+                }
             }
         }
         std::mem::take(&mut self.links.done).into_iter().map(|(exchange, result)| (exchange, result.map(|message| data(&message)))).collect()
@@ -520,6 +524,81 @@ fn connections_that_stall_are_replaced_and_idle_ones_closed() {
     assert_eq!(hand.links.len(), 1);
     hand.timers(end + Duration::from_secs(61));
     assert_eq!(hand.links.len(), 0, "unused for a minute");
+}
+
+/// A server that sends pings from the handshake on for as long as they are
+/// taken. It decrypts nothing of what comes back, and leaves it unread when
+/// `deaf`.
+fn pings(deaf: bool) -> u16 {
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(CHAIN).map(|cert| cert.unwrap()).collect();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
+    let mut tls = builder.with_no_client_auth().with_single_cert(certs, PrivateKeyDer::from_pem_slice(KEY).unwrap()).unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut tls = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+        while tls.is_handshaking() {
+            tls.complete_io(&mut stream).unwrap();
+        }
+        if !deaf {
+            let mut answers = stream.try_clone().unwrap();
+            std::thread::spawn(move || std::io::copy(&mut answers, &mut std::io::sink()));
+        }
+        // Empty settings, then pings.
+        tls.writer().write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        let some = [&[0, 0, 8, 6, 0, 0, 0, 0, 0][..], &[7; 8]].concat().repeat(500);
+        while tls.writer().write_all(&some).is_ok() {
+            while tls.wants_write() {
+                if tls.write_tls(&mut stream).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn a_server_that_never_pauses_gets_its_turn_and_no_more() {
+    for deaf in [true, false] {
+        let mut hand = ByHand::new(&secure_config(json!({"servers": [format!("https://127.0.0.1:{}/dns-query", pings(deaf))]})));
+        let start = Instant::now();
+        hand.ask("a.example", start);
+        let mut full = 0;
+        while full < 20 {
+            // No answer, and a turn that ends.
+            assert_eq!(hand.run_for(start, Duration::from_millis(20)), []);
+            let unsent = hand.links.unsent();
+            // The last read may bring as much again as a read holds.
+            assert!(unsent <= MAX_UNSENT + 32 * 1024, "{unsent} bytes wait");
+            full += usize::from(if deaf { unsent > MAX_UNSENT } else { !hand.links.again.is_empty() });
+            assert!(start.elapsed() < 2 * WAIT, "{unsent} bytes wait");
+        }
+        assert_eq!(hand.links.len(), 1);
+    }
+}
+
+/// A name server's wrong answer is not believed for as long as it says.
+#[test]
+fn an_address_that_does_not_work_is_asked_for_again() {
+    let server = FakeSecure::start(Speaks::Dot);
+    // No connection goes to the broadcast address.
+    let bootstrap = FakeUpstream::udp(|query, before| match parse_query(query).unwrap().qtype {
+        TYPE_A => vec![a_response(query, 86_400, &[if before < 2 { [255, 255, 255, 255] } else { [127, 0, 0, 1] }])],
+        _ => vec![response(query, RCODE_NOERROR, 0, [&[], &[], &[]], false)],
+    });
+    let config = secure_config(json!({"servers": [format!("tls://localhost:{}", server.port)], "bootstrap": [bootstrap.address.to_string()]}));
+    let mut hand = ByHand::new(&config);
+    let now = Instant::now();
+    let first = hand.ask("a.example", now);
+    let failed = hand.run(now);
+    assert!(matches!(&failed[..], [(exchange, Err(_))] if *exchange == first), "{failed:?}");
+    let later = now + Duration::from_millis(300);
+    let second = hand.ask("a.example1", later);
+    assert_eq!(hand.run(later), [(second, Ok(expect("a.example1")))]);
 }
 
 #[test]

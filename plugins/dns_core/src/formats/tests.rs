@@ -414,6 +414,35 @@ fn sets_that_are_no_trees() {
     holds("", &srs(&set(&leaves, &bitmap, &[b'a'; 2000])), "srs", "=aaaaa", 1);
 }
 
+/// A small file can repeat long names in ways that do not count as entries,
+/// so the work is counted by itself.
+#[test]
+fn the_names_of_a_binary_rule_set_are_walked_for_a_bounded_time() {
+    let error = Err("the names in the rule set are too long together".to_string());
+    let set = set(&[0b1010], &[0b1101100], b"aba");
+    let walk = |walked: u64, file: &[u8]| {
+        let mut found = Found { walked, ..Found::default() };
+        packed::srs(file, &mut found).map(|()| (found.count(), found.skipped, found.walked - walked))
+    };
+    // Three steps, and names of one and two characters.
+    let one = [&[1][..], &set].concat();
+    assert_eq!(walk(0, &srs(&one[1..])), Ok((2, 0, 6)));
+    assert_eq!(walk(MAX_WALK - 6, &srs(&one[1..])), Ok((2, 0, 6)));
+    assert_eq!(walk(MAX_WALK - 5, &srs(&one[1..])), error);
+    // Rules with a further condition take their names back, not the work.
+    // The set stands between "a rule", its kind and the end.
+    let rule = &set[1..];
+    let further = [&rule[..rule.len() - 2], &[19, 0xff, 0]].concat();
+    let repeated = [vec![100], further.repeat(100)].concat();
+    assert_eq!(walk(0, &srs(&repeated)), Ok((0, 100, 600)));
+    assert_eq!(walk(MAX_WALK - 599, &srs(&repeated)), error);
+    // Also in rules in rules, which end at once.
+    let nested = [&[1, 1, 1, 100][..], &further.repeat(100), &[0]].concat();
+    assert_eq!(walk(MAX_WALK - 599, &srs(&nested)), error);
+    let mut mrs = Found { walked: MAX_WALK, ..Found::default() };
+    assert_eq!(packed::mrs(file("plain.mrs"), &mut mrs), error.map(|_: (usize, u64, u64)| ()));
+}
+
 #[test]
 fn what_unpacks_to_too_much() {
     // A count that the file does not hold takes no memory.

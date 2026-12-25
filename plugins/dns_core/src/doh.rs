@@ -13,6 +13,9 @@ use std::collections::HashMap;
 /// The largest DNS message, and so the largest body.
 const MAX_BODY: usize = 65_535;
 const MAX_HEAD: usize = 16 * 1024;
+/// What an HTTP/1.1 server may send for one answer: its head, the body and
+/// what comes with the chunks of one.
+const MAX_INPUT: usize = MAX_HEAD + 4 * MAX_BODY;
 const MEDIA_TYPE: &str = "application/dns-message";
 const USER_AGENT: &str = "veer-dns";
 /// An answer an HTTP cache kept would come with TTLs that have not counted
@@ -403,6 +406,11 @@ impl Http1 {
     /// `ended`: the server closed the connection.
     pub fn feed(&mut self, bytes: &[u8], ended: bool) -> Result<Option<Reply>, String> {
         self.input.extend_from_slice(bytes);
+        // Extensions of chunks and trailers may go on for as long as the
+        // server likes.
+        if self.input.len() > MAX_INPUT {
+            return Err("HTTP/1.1: an answer is too large".to_string());
+        }
         loop {
             let Some(end) = self.input.windows(4).position(|window| window == b"\r\n\r\n") else {
                 return if self.input.len() > MAX_HEAD { Err("HTTP/1.1: the head of a response is too large".to_string()) } else { Ok(None) };
@@ -465,7 +473,7 @@ fn chunks(bytes: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
     loop {
         let Some(end) = line(at) else { return Ok(None) };
         let size = std::str::from_utf8(&bytes[at..end]).ok().and_then(|text| usize::from_str_radix(text.split(';').next()?.trim(), 16).ok());
-        let Some(size) = size.filter(|size| body.len() + size <= MAX_BODY) else {
+        let Some(size) = size.filter(|size| *size <= MAX_BODY - body.len()) else {
             return Err("HTTP/1.1: a bad chunk".to_string());
         };
         at = end + 2;

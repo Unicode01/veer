@@ -196,8 +196,23 @@ fn http1_responses_end_in_several_ways() {
         ("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n", "HTTP/1.1: an answer is too large"),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "HTTP/1.1: a bad chunk"),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffff0\r\n", "HTTP/1.1: a bad chunk"),
+        // A size that no sum with what is there may hold.
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n", "HTTP/1.1: a bad chunk"),
     ] {
         assert_eq!(whole(bytes, false).0, Err(error.to_string()), "{bytes:?}");
     }
     assert!(Http1::default().feed(&[b'x'; MAX_HEAD + 1], false).is_err());
+    // An extension of a chunk, and trailers, that never end.
+    for (start, part) in [("1;", "x".repeat(1000)), ("0\r\n", "T: 1\r\n".repeat(200))] {
+        let mut http = Http1::default();
+        let mut fed = http.feed(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{start}").as_bytes(), false);
+        for _ in 0..=MAX_INPUT / part.len() {
+            assert_eq!(fed, Ok(None));
+            fed = http.feed(part.as_bytes(), false);
+            if fed.is_err() {
+                break;
+            }
+        }
+        assert_eq!(fed, Err("HTTP/1.1: an answer is too large".to_string()), "{start:?}");
+    }
 }

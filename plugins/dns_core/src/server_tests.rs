@@ -1121,6 +1121,26 @@ fn the_addresses_of_an_exit_group_are_in_the_maps_before_the_answer_goes_out() {
     assert_eq!(dns.stats()["cache"]["entries"], 0);
 }
 
+/// The table of an exit's addresses is full of names nobody uses otherwise.
+#[test]
+fn answers_through_an_exit_are_kept_for_an_hour_at_most() {
+    let day = || FakeUpstream::udp(|query, _| vec![a_response(query, 86_400, &[[198, 51, 100, 7]])]);
+    let (main, abroad) = (day(), day());
+    let mut config = split_config(main.address, abroad.address);
+    config.groups[1].upstream.through_exit = true;
+    config.ttl.max_ttl = 86_400;
+    let dns = serve(config);
+    let (v4, v6) = (MemoryMap::new(4, 8, 64), MemoryMap::new(16, 8, 64));
+    dns.service.request(WAIT, |reply| Control::Exits(Some(Box::new(Exits::open(v4.open(), v6.open(), 0).unwrap())), reply)).unwrap();
+    let ttl = |name: &str| answer_records(&dns.ask(&query(1, name, TYPE_A, None)))[0].ttl;
+    assert_eq!([ttl("example.org"), ttl("git.corp.example")], [86_400, exits::MAX_TTL]);
+    let ends: Vec<u64> = v4.entries.lock().unwrap().values().map(|end| u64::from_ne_bytes(end.as_slice().try_into().unwrap())).collect();
+    // An hour after the TTL, by a clock that says one second.
+    assert_eq!(ends.iter().map(|end| end / 1_000_000_000).collect::<Vec<_>>(), [1 + 2 * 3600]);
+    // From the cache as well: nothing writes the address again.
+    assert!(ttl("git.corp.example") <= exits::MAX_TTL);
+}
+
 #[test]
 fn stale_answers_are_given_at_once_and_replaced() {
     let upstream = FakeUpstream::udp(|message, before| vec![a_response(message, 1, &[[192, 0, 2, before as u8 + 1]])]);
@@ -1297,8 +1317,63 @@ fn an_exit_that_swallows_everything_leaves_the_other_names_alone() {
     let mut config = config(&[silent.address]);
     config.query_deadline = Duration::from_secs(30);
     let dns = serve(config);
-    let _waiting = ask_many(&dns, "127.0.0.1", "n", 300);
+    let _waiting: Vec<StdUdpSocket> = (1..=3).map(|client| ask_many(&dns, &format!("127.0.0.{client}"), &format!("c{client}n"), 100)).collect();
     assert_eq!(dns.stats()["inflight"], 300);
+}
+
+#[test]
+fn a_client_that_asks_for_names_nobody_answers_leaves_places_to_the_others() {
+    let answers = answers_with([192, 0, 2, 1]);
+    let main = FakeUpstream::udp(move |query, before| if asks_for(query, "www") { answers(query, before) } else { Vec::new() });
+    let mut config = config(&[main.address]);
+    config.query_deadline = Duration::from_secs(30);
+    let dns = serve(config.clone());
+    let _waiting = ask_many(&dns, "127.0.0.2", "n", 600);
+    assert_eq!(dns.stats()["inflight"], CLIENT_INFLIGHT);
+    assert_eq!(rcode(&ask_from(dns.udp, "127.0.0.2", "www.example")), RCODE_SERVFAIL);
+    // What others ask for is there for this one too, and so is the cache.
+    assert_eq!(addresses(&ask_from(dns.udp, "127.0.0.1", "www.example")), ["192.0.2.1"]);
+    assert_eq!(addresses(&ask_from(dns.udp, "127.0.0.2", "www.example")), ["192.0.2.1"]);
+    let _more = ask_many(&dns, "127.0.0.1", "m", 100);
+    assert_eq!(dns.stats()["inflight"], CLIENT_INFLIGHT + 100);
+
+    // Three servers asked at once: the first questions ask them all, those
+    // after them one server at a time.
+    drop(dns);
+    config.groups = vec![group("default", &[main.address; 3])];
+    let mut server = by_hand(config);
+    let (udp, client) = (server.listeners[0].udp.unwrap().1, StdUdpSocket::bind("127.0.0.2:0").unwrap());
+    for n in 0..CLIENT_INFLIGHT {
+        client.send_to(&query(1, &format!("n{n}.example"), TYPE_A, None), udp).unwrap();
+        eventually(|| {
+            round(&mut server);
+            server.queries.len() == n + 1
+        });
+    }
+    assert!(server.queries.values().all(|pending| !pending.exchanges.is_empty()));
+    let exchanges = server.exchanges.len();
+    assert!((CLIENT_EXCHANGES..=CLIENT_EXCHANGES + CLIENT_INFLIGHT).contains(&exchanges) && exchanges < MAX_EXCHANGES, "{exchanges}");
+}
+
+/// With its share taken a client's question does not ask all servers at
+/// once, but it gets to those after one that refuses or says nothing.
+#[test]
+fn a_client_with_its_share_taken_still_gets_to_every_server() {
+    let answers = answers_with([192, 0, 2, 1]);
+    let refusing = FakeUpstream::udp(|query, _| if asks_for(query, "refused") { vec![response(query, RCODE_REFUSED, 0, [&[], &[], &[]], true)] } else { Vec::new() });
+    let silent = FakeUpstream::udp(|_, _| Vec::new());
+    let live = FakeUpstream::udp(move |query, before| if asks_for(query, "refused") || asks_for(query, "silent") { answers(query, before) } else { Vec::new() });
+    let mut config = config(&[]);
+    config.query_deadline = Duration::from_secs(30);
+    config.groups = vec![group("default", &[refusing.address, silent.address, live.address])];
+    let timeout = config.groups[0].upstream.timeout;
+    let dns = serve(config);
+    let _waiting = ask_many(&dns, "127.0.0.2", "n", 100);
+    for (name, silent) in [("refused.example", 1), ("silent.example", 2)] {
+        let asked = Instant::now();
+        assert_eq!(addresses(&ask_from(dns.udp, "127.0.0.2", name)), ["192.0.2.1"], "{name}");
+        assert!(asked.elapsed() >= timeout * silent, "{name} went to all at once");
+    }
 }
 
 #[test]
@@ -1321,7 +1396,11 @@ fn the_exits_have_one_half_together_and_each_of_several_half_of_it() {
     // The other exit is not applied and asks nobody.
     let mut one = both;
     one.groups[2] = group("vpn:us", &[]);
-    assert_eq!(inflight(&one, &["127.0.0.2"]), MAX_INFLIGHT / 2);
+    let clients = ["127.0.0.4", "127.0.0.5", "127.0.0.6"];
+    one.follow.prefixes.extend(clients.map(|client| (Prefix::parse(client).unwrap(), 1)));
+    let dns = serve(one);
+    let _waiting: Vec<StdUdpSocket> = clients.iter().zip(["a", "b", "c"]).map(|(client, label)| ask_many(&dns, client, label, 100)).collect();
+    assert_eq!(dns.stats()["inflight"], MAX_INFLIGHT / 2);
 }
 
 #[test]
@@ -1500,6 +1579,61 @@ fn connections_and_what_comes_over_them_are_taken_a_part_at_a_time() {
     server.close_client(client);
     round(&mut server);
     assert!(server.backlog.is_empty());
+}
+
+#[test]
+fn one_client_cannot_have_every_connection() {
+    let mut server = by_hand(config(&[]));
+    let (tcp, address) = server.listeners[0].tcp.unwrap();
+    let start = Instant::now();
+    let connect = |server: &mut Server, from: &str, now: Instant| {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&SocketAddr::new(from.parse().unwrap(), 0).into()).unwrap();
+        socket.connect(&address.into()).unwrap();
+        server.ready(tcp, now);
+        StdTcpStream::from(socket)
+    };
+    let of = |server: &Server, from: &str| {
+        let from: IpAddr = from.parse().unwrap();
+        server.clients.values().filter(|client| client.peer == from).count()
+    };
+    let _greedy: Vec<StdTcpStream> = (0..MAX_CLIENTS as u64).map(|n| connect(&mut server, "127.0.0.2", start + Duration::from_millis(n))).collect();
+    assert_eq!(of(&server, "127.0.0.2"), MAX_CLIENTS);
+    // No more for the one that has them all.
+    let later = start + Duration::from_secs(1);
+    let _refused = connect(&mut server, "127.0.0.2", later);
+    assert_eq!((of(&server, "127.0.0.2"), server.stats.dropped), (MAX_CLIENTS, 1));
+    // Another client gets the place of the one that is idle for longest,
+    // and a half in the end.
+    let _others: Vec<StdTcpStream> = (0..MAX_CLIENTS).map(|_| connect(&mut server, "127.0.0.3", later)).collect();
+    assert_eq!((of(&server, "127.0.0.2"), of(&server, "127.0.0.3")), (MAX_CLIENTS / 2, MAX_CLIENTS / 2));
+    let kept = server.clients.values().filter(|client| client.peer == IpAddr::from([127, 0, 0, 2])).map(|client| client.active).min();
+    assert_eq!(kept, Some(start + Duration::from_millis(MAX_CLIENTS as u64 / 2)));
+}
+
+#[test]
+fn a_part_of_a_message_does_not_keep_a_connection_open() {
+    let mut hosts = Hosts::default();
+    hosts.add("nas.lan", &[[192, 168, 1, 10].into()]).unwrap();
+    let mut server = by_hand(Config { hosts, ..config(&[]) });
+    let (tcp, address) = server.listeners[0].tcp.unwrap();
+    let mut stream = StdTcpStream::connect(address).unwrap();
+    let start = Instant::now();
+    server.ready(tcp, start);
+    let token = *server.clients.keys().next().unwrap();
+    let message = framed(&query(1, "nas.lan", TYPE_A, None));
+    let mut active = |bytes: &[u8], after: u64| {
+        stream.write_all(bytes).unwrap();
+        let before = server.clients[&token].input.len();
+        eventually(|| {
+            server.ready(token, start + Duration::from_secs(after));
+            server.clients[&token].input.len() != before
+        });
+        server.clients[&token].active - start
+    };
+    assert_eq!(active(&message[..5], 3), Duration::ZERO);
+    assert_eq!(active(&message[5..9], 6), Duration::ZERO);
+    assert_eq!(active(&message[9..], 9), Duration::from_secs(9));
 }
 
 #[test]

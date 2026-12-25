@@ -55,6 +55,13 @@ const IDLE: Duration = Duration::from_secs(60);
 /// with every further one.
 const FIRST_REST: Duration = Duration::from_millis(250);
 const LONGEST_REST: Duration = Duration::from_secs(4);
+/// Nothing more is read from a server that has this much yet to take: what
+/// it says may want answers (settings, pings), and it could go on forever.
+/// Far more than the questions on one connection.
+pub(crate) const MAX_UNSENT: usize = 64 * 1024;
+/// Reads (of some 4 KiB) from one connection before the others get their
+/// turn.
+const LINK_BATCH: usize = 16;
 /// How long the address of a server is kept; past that it is still used when
 /// nobody answers.
 const NAME_TTL: TtlLimits = TtlLimits { min_ttl: 60, max_ttl: 86_400, negative_max_ttl: 60 };
@@ -148,6 +155,8 @@ struct Link {
     /// When a question last came or was answered.
     used: Instant,
     armed: Option<Instant>,
+    /// Its last turn ended before everything the server sent was read.
+    unread: bool,
     /// Why the last address did not work.
     error: String,
 }
@@ -186,6 +195,9 @@ pub struct Links {
     pub done: Vec<(usize, Result<Vec<u8>, String>)>,
     /// When which link has to be looked at; the server sets the timers.
     pub timers: Vec<(Instant, usize)>,
+    /// Links with something left to read after their turn. Their sockets do
+    /// not say so again.
+    pub again: Vec<usize>,
     #[cfg(test)]
     test_root: Vec<u8>,
 }
@@ -326,6 +338,13 @@ impl Links {
         self.test_root.clone_from(&config.test_root);
     }
 
+    /// What waits for the servers to take it.
+    #[cfg(test)]
+    pub fn unsent(&mut self) -> usize {
+        let states = self.links.values_mut().filter_map(|link| link.tls.as_mut());
+        states.map(|tls| tls.process_new_packets().map_or(0, |state| state.tls_bytes_to_write())).sum()
+    }
+
     pub fn len(&self) -> usize {
         self.links.len()
     }
@@ -415,6 +434,7 @@ impl Links {
             heard: now,
             used: now,
             armed: None,
+            unread: false,
             error: String::new(),
         };
         if let Err(error) = self.look_up(registry, token, &mut link, false, now) {
@@ -436,10 +456,16 @@ impl Links {
     }
 
     fn setup_failed(&mut self, place: Place, error: &str, now: Instant) {
-        if let Some(target) = self.targets.get_mut(&place) {
-            target.failures += 1;
-            target.rest_until = Some(now + FIRST_REST.saturating_mul(1 << (target.failures - 1).min(8)).min(LONGEST_REST));
-            target.error = error.to_string();
+        let Some(target) = self.targets.get_mut(&place) else { return };
+        target.failures += 1;
+        target.rest_until = Some(now + FIRST_REST.saturating_mul(1 << (target.failures - 1).min(8)).min(LONGEST_REST));
+        target.error = error.to_string();
+        // Its addresses may be wrong, whatever their TTL says: the next
+        // setup asks for them again.
+        for v6 in [false, true] {
+            if let Some(known) = self.known.get_mut(&(place.0, target.peer().0.to_string(), v6)) {
+                known.until = known.until.min(now);
+            }
         }
     }
 
@@ -607,7 +633,8 @@ impl Links {
         let target = self.targets.get(&link.place).ok_or("no such server")?;
         let (name, https) = (target.name.clone(), target.server.path.is_some());
         let mut tls = ClientConnection::new(self.tls_config(https)?, name).map_err(|err| err.to_string())?;
-        // What waits to be sent is bounded by the number of questions.
+        // What waits to be sent is bounded by the number of questions and by
+        // MAX_UNSENT.
         tls.set_buffer_limit(None);
         link.tls = Some(Box::new(tls));
         link.stage = Stage::Handshake;
@@ -624,7 +651,11 @@ impl Links {
 
     fn advance(&mut self, registry: &Registry, token: usize, now: Instant) {
         if let Some(mut link) = self.links.remove(&token) {
+            link.unread = false;
             let result = self.drive(&mut link, now);
+            if link.unread {
+                self.again.push(token);
+            }
             self.after(registry, token, link, result, now);
         }
     }
@@ -709,7 +740,7 @@ impl Links {
 
     fn drive_tls(&mut self, link: &mut Link, now: Instant) -> Result<(), String> {
         let mut plain = Vec::new();
-        loop {
+        for turn in 0.. {
             if matches!(link.stage, Stage::Open) {
                 self.send_waiting(link, now)?;
             }
@@ -721,6 +752,14 @@ impl Links {
                     Err(err) if err.kind() == ErrorKind::Interrupted => {}
                     Err(err) => return Err(err.to_string()),
                 }
+            }
+            // The socket says when it takes more.
+            if tls.wants_write() && tls.process_new_packets().map_err(|err| tls_error(&err))?.tls_bytes_to_write() > MAX_UNSENT {
+                return Ok(());
+            }
+            if turn == LINK_BATCH {
+                link.unread = true;
+                return Ok(());
             }
             let ended = match tls.read_tls(stream) {
                 Ok(len) => len == 0,
@@ -753,6 +792,7 @@ impl Links {
                 return Err("the server closed the connection".to_string());
             }
         }
+        Ok(())
     }
 
     fn opened(&mut self, link: &mut Link, http2: bool, now: Instant) {

@@ -7,8 +7,9 @@
 //! an upstream group marked `through_exit` into two kernel maps before the
 //! answer goes out, and the steering program sends them through the exit.
 //!
-//! An entry ends an hour after the answer's TTL; the program keeps those in
-//! use. Nothing runs on a timer: entries that ended go when new ones come.
+//! An entry ends an hour after the answer's TTL, which is an hour at most
+//! ([`MAX_TTL`]); the program keeps those in use. Nothing runs on a timer:
+//! entries that ended go when new ones come.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -20,6 +21,11 @@ use veer_plugin::{SharedMap, MAP_FULL};
 /// How long an address stays after its answer's TTL: clients keep using
 /// addresses for longer than DNS says. vpn_steer.bpf.c renews by the same.
 const KEEP_SECONDS: u64 = 3600;
+/// The longest TTL of an answer whose addresses are kept here. A full table
+/// drops what ends first: names with a TTL of a day would stay in it at the
+/// cost of those in use. The answer itself gets this TTL, so that nobody
+/// uses it for longer than its addresses are known.
+pub const MAX_TTL: u32 = 3600;
 const SECOND: u64 = 1_000_000_000;
 /// Entries a table may have before the ones that ended are looked for.
 const FIRST_SWEEP: usize = 4096;

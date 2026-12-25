@@ -75,7 +75,7 @@ When an answer is larger than the UDP size the client can receive (the value dec
 - When an answer has TC, the same server is asked again over TCP.
 - The total time limit is 5 s, after which SERVFAIL is returned. `timeout_ms` only decides when the next server is asked and does not end the query early.
 - When a client repeats the same question after 800 ms, it is sent once more to the upstreams that have not answered (the first packet may have been lost).
-- Upper limits: 512 queries in flight, 512 upstream sockets open at the same time, at most 64 clients waiting for the same question; queries beyond these get SERVFAIL at once. The groups of the followed VPN exits (16.3) together get at most half of the queries and half of the sockets, and each of several exits at most half of that.
+- Upper limits: 512 queries in flight, 512 upstream sockets open at the same time, at most 64 clients waiting for the same question; queries beyond these get SERVFAIL at once. One client address gets at most a quarter of the queries, so that a device that asks for names nobody answers leaves room for the others; once it has half of the sockets, each further query of it gets one server at a time. This does not cover a DNS over HTTPS server that speaks HTTP/1.1 only and so takes four queries at a time: names it is slow with hold up the other queries to it, whoever asks. The groups of the followed VPN exits (16.3) together get at most half of the queries and half of the sockets, and each of several exits at most half of that.
 - An answer of SERVFAIL / REFUSED moves on to the next server with `order`; when all servers answer like this, the last answer is returned to the client unchanged.
 
 #### Servers that do not answer go to the back with `order`
@@ -101,7 +101,7 @@ When an answer is larger than the UDP size the client can receive (the value dec
 
 The plugin uses only three timers of the host, all one-shot and none of them set when idle: aligning after a change of addresses (250 ms), trying to bind again (2–60 s), and the restart after the service thread has ended (see section 7).
 
-TCP clients: a length prefix of two bytes, at most 64 connections, closed after 10 s of idling. A client that ends its sending side still gets the answers it waits for (since 0.7.1). While 128 KiB of answers wait for a client to take them, nothing more is read from it. The listening UDP sockets ask the kernel for a receive buffer of 1 MiB (in fact at most `net.core.rmem_max`), so that queries that arrive in the few milliseconds in which the service thread is not scheduled wait there instead of being dropped.
+TCP clients: a length prefix of two bytes, at most 64 connections, closed after 10 s in which no whole message arrived. When all are taken and a client connects that has clearly fewer than the one that has most, the connection of that one that was idle for longest makes room. A client that ends its sending side still gets the answers it waits for (since 0.7.1). While 128 KiB of answers wait for a client to take them, nothing more is read from it. The listening UDP sockets ask the kernel for a receive buffer of 1 MiB (in fact at most `net.core.rmem_max`), so that queries that arrive in the few milliseconds in which the service thread is not scheduled wait there instead of being dropped.
 
 ## 6. Resources and actions
 
@@ -228,8 +228,8 @@ A list of 500 thousand entries takes 4 MB. Every rule set has at most two tables
 One answer of the host's `net.http.request` is limited to 4 MiB and its timeout to 15 s, a handler may take at most 20 s, and a handler that times out makes the host stop the whole worker (and DNS restarts with it). So downloads are done in pieces, with a bound on every step:
 
 - Downloads run in an instance of `worker.dispatch` (named `lists`) and do not occupy the main instance, which goes on handling changes of addresses, status queries and saved settings.
-- Every step sends one request with `Range` for 1 MiB (timeout 10 s) and parses it into hashes as it arrives; the original text is not kept. After a timeout the length is halved (at least 64 KiB) and tried again, at most 3 times at one position.
-- The first piece is a conditional request with the last `ETag` / `Last-Modified`, and 304 means no change. The following pieces have `If-Range`; when the server suddenly returns the whole file (it has changed), the download starts over.
+- Every step sends one request with `Range` for 1 MiB (timeout 10 s) and parses it into hashes as it arrives; the original text is not kept. After a timeout the length is halved (at least 64 KiB) and tried again, at most 3 times at one position. A download fails that takes longer than 10 minutes plus one second per 4 KiB received: the other lists wait for it.
+- The first piece is a conditional request with the last `ETag` / `Last-Modified` (values longer than 512 bytes are not kept), and 304 means no change. The following pieces have `If-Range`; when the server suddenly returns the whole file (it has changed), the download starts over.
 - When the server does not support `Range`, a list of at most 4 MiB is fetched at once; for a larger one the error is that the list is larger than 4 MiB and the server does not support downloads in pieces.
 - The plugin follows redirects itself (at most 5, also to other domains), because the host follows only those of the same origin.
 - No compressed transfer is asked for; an answer with `Content-Encoding` is an error.
@@ -251,7 +251,7 @@ Lines it recognizes (the formats added in 0.4.0 are in chapter 13):
 
 Lines that start with `#`, `!`, `;` or `//` and ` #…` at the end of a line are comments. Names have to be ASCII (internationalized names as punycode), with labels of at most 63 bytes and at most 253 in total. Lines that are not recognized are counted and skipped; the number is in `list_state`.
 
-Schedule: one one-shot timer of the host, `dns_core_lists`, set for the subscription that is due first; without subscriptions it is not set. After a failed check it is tried again after 5 minutes, doubling up to 6 hours, and after a success `interval_hours` applies again. After a restart of the daemon the tables are loaded directly from the blobs without the network; a subscription that never succeeded is fetched right after the start.
+Schedule: one one-shot timer of the host, `dns_core_lists`, set for the subscription that is due first; without subscriptions it is not set. After a failed check it is tried again after 5 minutes, doubling up to 6 hours, and after a success `interval_hours` applies again. After a restart of the daemon the tables are loaded directly from the blobs without the network; a subscription that never succeeded is fetched right after the start. Before the step that reads a whole list, `list_state` gets the mark `reading`. When the plugin starts and finds it, reading that list was cut off, perhaps because it took longer than a handler may, which ends the worker: this counts as a failed check, and the list waits for its retry instead of ending the worker at every start.
 
 ### 10.5 Upstream groups
 
@@ -428,8 +428,8 @@ The direct rule sets of vpn_core let domestic destinations through by address (4
 
 ### 12.1 What is written, and when
 
-- It is written after the service thread has received the upstream's answer and before it is sent to any device: when a device gets an address, the table has it already. `wire::addresses` takes the A and AAAA records of the answer, `ipv4hint` and `ipv6hint` of HTTPS / SVCB records, and the addresses that come along with HTTPS / SVCB; addresses of name servers in the authority section are not taken.
-- An entry is valid for the TTL of the answer (after the plugin's lower and upper limits) plus 1 hour. When the previous entry has more left than the TTL plus half an hour, it is not written again: repeated queries cause no system calls.
+- It is written after the service thread has received the upstream's answer and before it is sent to any device: when a device gets an address, the table has it already. `wire::addresses` takes the A and AAAA records of the answer, `ipv4hint` and `ipv6hint` of HTTPS / SVCB records, and the addresses that come along with HTTPS / SVCB, 128 per answer at most; addresses of name servers in the authority section are not taken.
+- An entry is valid for the TTL of the answer (after the plugin's lower and upper limits) plus 1 hour. Answers of these groups get a TTL of at most 1 hour, or a few names with a TTL of a day would fill the table. When the previous entry has more left than the TTL plus half an hour, it is not written again: repeated queries cause no system calls.
 - Cache hits write nothing. When a table is new (vpn_core has just started to use direct rule sets, or was loaded again), the answers in the cache that belong to these groups and have not expired are written once, so that the addresses that devices hold are in the table as well.
 - Changing the switch of a group empties the cache like any other change of the group.
 
@@ -525,15 +525,15 @@ Changing `category` changes `url_hash`, like another URL: the list is fetched ag
 | Entries of a list | 1 million, repeats included |
 | File as text, YAML, JSON or geosite.dat | 64 MiB; read while it arrives, never kept |
 | File as `.srs` or `.mrs` | 8 MiB; has to be whole before it can be read |
-| `.srs` unpacked | 64 MiB in total, unpacked 16 KiB at a time; one set of names at most 16 MiB |
-| `.mrs` unpacked | 16 MiB |
+| `.srs` unpacked | 64 MiB in total, unpacked 16 KiB at a time; one set of names at most 16 MiB; 128 million characters of names |
+| `.mrs` unpacked | 16 MiB; 128 million characters of names |
 | A line | 4 KiB; longer ones are skipped |
 | JSON | 64 levels; longer strings than 1 KiB are skipped |
 | A domain of a geosite.dat | 4 KiB; longer ones are skipped |
 
 A limit on the file is an error as soon as the size is known, with ranged downloads after the first part. A length or a number inside a file takes no memory before the data is really there, so a small file with large numbers in it, or one that unpacks to very much, ends with an error and not with the memory of the router.
 
-The set of names in `.srs` and `.mrs` is a trie of the reversed names in two bitmaps. Before it is walked the bitmaps are checked to have as many nodes as a tree has, and the walk passes every branch once and goes at most 256 characters deep; so it ends for any input.
+The set of names in `.srs` and `.mrs` is a trie of the reversed names in two bitmaps. Before it is walked the bitmaps are checked to have as many nodes as a tree has, and the walk passes every branch once and goes at most 256 characters deep; so it ends for any input. A file of a few KiB can still hold millions of long names that share their ends, so the walk counts its steps and the characters of all names, also of those that do not count in the end, and stops with an error at 128 million.
 
 The largest file that all limits allow needs about 35 MiB while it is read, and 8 MiB afterwards for the million entries. Measured on a desktop PC with files at the limits (2026-12-20, test `the_largest_files`): 999 thousand names as `.srs`, 7.0 MiB that unpack to 14.4 MiB, took 35 MiB at the peak and 0.9 s; a million names as text (56 MiB) 8 MiB and 0.6 s, as JSON (49 MiB) 8 MiB and 0.4 s.
 
@@ -573,13 +573,13 @@ The manifest declares the file area `rulesets` (`control.files.v1`): files of at
 
 - Before the host keeps an upload it asks `file_verify`, which looks at the first 512 bytes and the size: empty files, gzip, archives and other binary data, web pages, and files over the limit of their format are refused with the reason. Whether the rest can be read shows when it is imported.
 - The import runs like a download: an instance `lists`, steps of 1 MiB (`files.read`), the table in a blob, the state in `list_state`. A file never is in memory as a whole. Its SHA-256 takes the place of the `ETag`: when it changes between two parts, the import starts over, and in `list_state` it tells from which content the table was made.
-- A file is imported once. It is imported again when its SHA-256 is another one, when the reader of the plugin is newer, when the categories change, or with `refresh_lists` and its `key`. There is no regular check and no retry: `next_at` is 0, and without other subscriptions no timer is set.
+- A file is imported once. It is imported again when its SHA-256 is another one, when the reader of the plugin is newer, when the categories change, or with `refresh_lists` and its `key`. There is no regular check and no retry, also not at the next start when reading it ended the worker (10.4): `next_at` is 0, and without other subscriptions no timer is set.
 - Uploading under the same name replaces the file. The host has no event for this, so after `file_verify` has accepted a file that some rule set uses, the timer `dns_core_files` looks every 0.3 s whether the new content is in place (for 30 s at most) and then imports it. The old table serves until the new one is there, and stays when the new file cannot be read.
 - `file_verify` refuses to delete a file that a rule set uses.
 
 ### 14.4 Progress
 
-The action `status` has `updating`, with one entry for every list that is being read or waits for its turn, under the key of its rule set: `{"state": "running", "bytes": 3250586, "total": 8388608}` (`total` is 0 when the server does not give the size) or `{"state": "waiting"}`. It is kept in memory only, and the resource `list_state` is still written once per check. The page shows it as a badge in the row of the rule set and asks once a second as long as there is an entry, otherwise every 5 s as before.
+The action `status` has `updating`, with one entry for every list that is being read or waits for its turn, under the key of its rule set: `{"state": "running", "bytes": 3250586, "total": 8388608}` (`total` is 0 when the server does not give the size) or `{"state": "waiting"}`. It is kept in memory only, and the resource `list_state` is still written once per check, or twice when a list is read (10.4). The page shows it as a badge in the row of the rule set and asks once a second as long as there is an entry, otherwise every 5 s as before.
 
 ### 14.5 What a lookup did
 
@@ -612,8 +612,8 @@ A server in `servers` can be `tls://name[:port]` (port 853) or `https://name[:po
 - TLS is done by the plugin itself (rustls, TLS 1.2 and 1.3), on the service thread and without blocking. The certificate is checked against the name, or the address, in the URL and the CA certificates of the system; without any (`ca-certificates` is not installed) these servers fail with that message. There is no setting that turns the check off and no fallback to plain DNS.
 - DNS over HTTPS uses `GET` (RFC 8484) over HTTP/2 or, when the server speaks nothing newer, HTTP/1.1. Every question has the ID 0.
 - A connection is kept, because setting one up costs several round trips. One connection carries up to 64 questions at once (over HTTP/1.1 one at a time); a server has at most 4, all servers together 64. A connection without questions is closed after 60 s, and nothing is sent to keep one open. A question whose connection ends is put once more over another one, within the 5 s of the query.
-- A step that hangs is given up: 2.5 s for the name, 2.5 s for each address up to the end of the TLS handshake, 5 s without a word while a question is open. After a failed setup the server rests for 250 ms, doubling to 4 s, so a dead server does not get a connection attempt per query. The last reason is in `error` of the server in `status`.
-- **Bootstrap**: the address of a server given by name is asked from `bootstrap` (addresses, plain DNS), over the interface of the group. Left empty, the plain servers of the group itself take its place, then the bootstrap servers and the plain servers of the group `default`, then 1.1.1.1, 8.8.8.8 and 223.5.5.5. The address is kept for its TTL, at least 60 s, and still used afterwards when nobody answers.
+- A step that hangs is given up: 2.5 s for the name, 2.5 s for each address up to the end of the TLS handshake, 5 s without a word while a question is open. While more than 64 KiB wait for a server to take them, nothing more is read from it. After a failed setup the server rests for 250 ms, doubling to 4 s, so a dead server does not get a connection attempt per query. The last reason is in `error` of the server in `status`.
+- **Bootstrap**: the address of a server given by name is asked from `bootstrap` (addresses, plain DNS), over the interface of the group. Left empty, the plain servers of the group itself take its place, then the bootstrap servers and the plain servers of the group `default`, then 1.1.1.1, 8.8.8.8 and 223.5.5.5. The address is kept for its TTL, at least 60 s, and still used afterwards when nobody answers. After a failed setup it is asked for again, whatever its TTL says.
 - **Interface and proxy**: `interface` binds these connections as well. `proxy` is `http://host:port` or `socks5://host:port`, with the login in fields of its own and the password stored encrypted. The proxy resolves the names of the servers, so no bootstrap query is sent for them. A group with a proxy can only have encrypted servers: plain DNS over UDP would pass by the proxy, so this is refused instead of done silently.
 - Rule-set downloads of the host need plain DNS servers (14.1); for a group with encrypted servers only, its bootstrap servers are asked.
 

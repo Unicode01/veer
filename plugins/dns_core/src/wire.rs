@@ -311,13 +311,15 @@ pub fn parse_response(msg: &[u8]) -> Option<Response> {
     }
     let mut response =
         Response { id, flags, answers, question_end, end: question_end, ttl_offsets: Vec::new(), min_ttl: u32::MAX, negative_ttl: None, opt: None };
-    let total = answers as usize + authorities as usize + additionals as usize;
     let authority = answers as usize..answers as usize + authorities as usize;
+    let total = authority.end + additionals as usize;
     let mut pos = question_end;
     for index in 0..total {
         let record = read_record(msg, pos)?;
         if record.rtype == TYPE_OPT {
-            if response.opt.is_some() {
+            // One at most, and only here (RFC 6891 §6.1.1): whoever cuts it
+            // off counts one additional record less.
+            if response.opt.is_some() || index < authority.end {
                 return None;
             }
             response.opt = Some((pos, record.end));
@@ -336,12 +338,20 @@ pub fn parse_response(msg: &[u8]) -> Option<Response> {
     Some(response)
 }
 
+/// The most addresses taken from one answer, far more than a name has. An
+/// answer has room for 16,000: each is compared with those before it, and a
+/// few such answers would fill the tables of the VPN exits.
+pub const MAX_ADDRESSES: usize = 128;
+
 /// The addresses a client may connect to because of this answer: those of
 /// its A and AAAA records, the hints in its SVCB and HTTPS records, and the
-/// addresses sent along with those.
+/// addresses sent along with those. The first [`MAX_ADDRESSES`] of them.
 pub fn addresses(msg: &[u8], response: &Response) -> Vec<IpAddr> {
     let mut found = Vec::new();
     let mut add = |bytes: &[u8]| {
+        if found.len() == MAX_ADDRESSES {
+            return;
+        }
         let address = match bytes.len() {
             4 => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
             16 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
@@ -917,6 +927,15 @@ mod tests {
         let owner = parse_response(&looping).unwrap().question_end;
         looping[owner + 1] = owner as u8;
         assert!(parse_response(&looping).is_none(), "a pointer must point backwards");
+        // An OPT record among the answers or name servers: without it one of
+        // their counts would be wrong.
+        let opt = |section: usize| {
+            let mut sections: [&[Vec<u8>]; 3] = [&[], &[], &[]];
+            let records = [record(TYPE_A, 60, &[1, 2, 3, 4]), record(TYPE_OPT, 0, &[])];
+            sections[section] = &records;
+            parse_response(&response(&q, RCODE_NOERROR, 0, sections, false)).map(|parsed| parsed.opt.is_some())
+        };
+        assert_eq!([opt(0), opt(1), opt(2)], [None, None, Some(true)]);
         // A TTL with the top bit set is zero.
         let negative_ttl = response(&q, RCODE_NOERROR, 0, [&[record(TYPE_A, 0x8000_0001, &[1, 2, 3, 4])], &[], &[]], false);
         assert_eq!(parse_response(&negative_ttl).unwrap().min_ttl, 0);
@@ -1072,5 +1091,14 @@ mod tests {
         service.truncate(service.len() - 1);
         assert_eq!(found(TYPE_SVCB, [&[record(TYPE_SVCB, 60, &service)], &[], &[]]), ["192.0.2.10", "192.0.2.11"]);
         assert!(found(TYPE_HTTPS, [&[record(TYPE_HTTPS, 60, &[0])], &[], &[]]).is_empty());
+
+        // No more than there is use for, wherever they stand.
+        let many: Vec<Vec<u8>> = (0..300u32).map(|n| record(TYPE_A, 60, &n.to_be_bytes())).collect();
+        assert_eq!(found(TYPE_A, [&many, &[], &[]]).len(), MAX_ADDRESSES);
+        let mut service = vec![0, 1, 0, 0, 4];
+        service.extend_from_slice(&(4 * 16_000u16).to_be_bytes());
+        service.extend((0..16_000u32).flat_map(u32::to_be_bytes));
+        let hints = found(TYPE_HTTPS, [&[record(TYPE_HTTPS, 60, &service)], &[], &[a(12)]]);
+        assert_eq!((hints.len(), hints[MAX_ADDRESSES - 1].as_str()), (MAX_ADDRESSES, "0.0.0.127"));
     }
 }

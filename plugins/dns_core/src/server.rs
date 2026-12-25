@@ -28,7 +28,7 @@ use veer_plugin::{json, Error, Host, Result, Value};
 use crate::cache::{Answer, Cache, Hit, Route};
 use crate::clients::{self, Follow, View, Views};
 use crate::config::{self, Config, Group, Listen, Strategy};
-use crate::exits::Exits;
+use crate::exits::{self, Exits};
 use crate::follow::GROUP_PREFIX;
 use crate::querylog::{QueryLog, Seen, Wanted};
 use crate::secure::Links;
@@ -54,6 +54,11 @@ pub const MAX_INFLIGHT: usize = 512;
 /// Every exchange with an upstream holds one socket. The limit keeps the
 /// service well under the process's file descriptor limit.
 const MAX_EXCHANGES: usize = 512;
+/// What one client may have of them: names that nobody answers for keep
+/// their places until the deadline, and the other clients need some. With
+/// that many exchanges its further questions have one at a time.
+const CLIENT_INFLIGHT: usize = MAX_INFLIGHT / 4;
+const CLIENT_EXCHANGES: usize = MAX_EXCHANGES / 2;
 const MAX_WAITERS: usize = 64;
 /// Questions under way that nobody waits for: cached answers asked for anew.
 const MAX_REFRESHES: usize = 32;
@@ -298,6 +303,17 @@ enum Origin {
     Lookup { reply: Reply<Lookup> },
 }
 
+impl Origin {
+    /// The address of the client that asks.
+    fn client(&self) -> Option<IpAddr> {
+        match self {
+            Origin::Udp { peer, .. } => Some(peer.ip()),
+            Origin::Tcp { peer, .. } => Some(*peer),
+            Origin::Lookup { .. } => None,
+        }
+    }
+}
+
 /// Someone waiting for a forwarded query.
 struct Waiter {
     origin: Origin,
@@ -331,6 +347,8 @@ impl Waiter {
 /// A question under way upstream and everyone waiting for it.
 struct Pending {
     key: Box<[u8]>,
+    /// The client that asked first; none for a renewal or a lookup.
+    client: Option<IpAddr>,
     /// The upstream group asked.
     group: usize,
     /// The rule set that chose it ([`Route::rule`]).
@@ -1187,7 +1205,7 @@ impl Server {
             };
             match accepted {
                 Ok((mut stream, peer)) => {
-                    if self.clients.len() >= MAX_CLIENTS {
+                    if self.clients.len() >= MAX_CLIENTS && !self.make_room(peer.ip()) {
                         self.stats.dropped += 1;
                         continue;
                     }
@@ -1206,6 +1224,24 @@ impl Server {
             }
         }
         self.again(token);
+    }
+
+    /// Closes a connection for one more from `peer`, when all are taken: the
+    /// one that was idle for longest of the address that has the most, if
+    /// it has more than `peer` would.
+    fn make_room(&mut self, peer: IpAddr) -> bool {
+        let mut connections: HashMap<IpAddr, usize> = HashMap::new();
+        for client in self.clients.values() {
+            *connections.entry(client.peer).or_default() += 1;
+        }
+        let own = connections.get(&peer).copied().unwrap_or(0);
+        let Some((most, _)) = connections.into_iter().filter(|(_, count)| *count > own + 1).max_by_key(|(_, count)| *count) else {
+            return false;
+        };
+        let idle = self.clients.iter().filter(|(_, client)| client.peer == most).min_by_key(|(_, client)| client.active);
+        let Some(token) = idle.map(|(token, _)| *token) else { return false };
+        self.close_client(token);
+        true
     }
 
     fn client_ready(&mut self, token: usize, now: Instant) {
@@ -1254,6 +1290,9 @@ impl Server {
                     break;
                 };
                 self.stats.tcp += 1;
+                // A part of a message is no sign of life: it could go on
+                // coming for days.
+                client.active = now;
                 let view = self.view(client.interface, client.peer, now);
                 let answered = match self.answer_locally(message, view, Some(client.peer), false, now) {
                     Step::Answered(_) => true,
@@ -1279,7 +1318,6 @@ impl Server {
                 }
                 Ok(len) => {
                     client.input.extend_from_slice(&chunk[..len]);
-                    client.active = now;
                     taken += 1;
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -1348,7 +1386,7 @@ impl Server {
             refused?
         } else {
             let do_bit = query.edns.is_some_and(|edns| edns.do_bit);
-            match self.start_query(query.key.as_bytes(), query.question, do_bit, query.flags & FLAG_CD != 0, route, now) {
+            match self.start_query(query.key.as_bytes(), query.question, do_bit, query.flags & FLAG_CD != 0, route, waiter.origin.client(), now) {
                 Some(pending) => {
                     pending.waiters.push(waiter);
                     return None;
@@ -1384,22 +1422,39 @@ impl Server {
         all < limit / 2 && (!several || own < limit / 4)
     }
 
-    /// Whether `group` may have one more exchange.
+    /// The queries under way that `client` started.
+    fn queries_of(&self, client: IpAddr) -> impl Iterator<Item = &Pending> {
+        self.queries.values().filter(move |pending| pending.client == Some(client))
+    }
+
+    /// Whether the client of a query, which is not among those under way
+    /// just now, has all the exchanges that are its share.
+    fn over_share(&self, pending: &Pending) -> bool {
+        let Some(client) = pending.client else { return false };
+        let others: usize = self.queries_of(client).map(|other| other.exchanges.len()).sum();
+        others + pending.exchanges.len() >= CLIENT_EXCHANGES
+    }
+
     fn may_exchange(&self, group: usize) -> bool {
         self.exchanges.len() < MAX_EXCHANGES && self.has_room(group, MAX_EXCHANGES, self.exchanges.values().map(|exchange| exchange.group))
     }
 
     /// Puts a question upstream, with nobody waiting for it yet.
-    fn start_query(&mut self, key: &[u8], question: &[u8], do_bit: bool, cd: bool, route: Route, now: Instant) -> Option<&mut Pending> {
+    #[allow(clippy::too_many_arguments)]
+    fn start_query(&mut self, key: &[u8], question: &[u8], do_bit: bool, cd: bool, route: Route, client: Option<IpAddr>, now: Instant) -> Option<&mut Pending> {
         // Not the default group in its place: a client whose group is not
         // known ([`clients::UNDECIDED`]) may be one that must not use it.
         let group = route.group as usize;
         if self.queries.len() >= MAX_INFLIGHT || !self.has_room(group, MAX_INFLIGHT, self.queries.values().map(|pending| pending.group)) {
             return None;
         }
+        if client.is_some_and(|client| self.queries_of(client).count() >= CLIENT_INFLIGHT) {
+            return None;
+        }
         let servers = self.config.groups.get(group)?.upstream.servers.len();
         let mut pending = Pending {
             key: key.into(),
+            client,
             group,
             rule: route.rule,
             question: question.into(),
@@ -1417,13 +1472,13 @@ impl Server {
         self.last_query += 1;
         let id = self.last_query;
         match self.config.groups[group].upstream.strategy {
-            Strategy::Race => {
+            Strategy::Race if !self.over_share(&pending) => {
                 for server in 0..servers {
                     self.start_exchange(&mut pending, id, server, now);
                 }
                 pending.next_server = pending.order.len();
             }
-            Strategy::Order => {
+            _ => {
                 self.start_next_server(&mut pending, id, now);
             }
         }
@@ -1446,7 +1501,7 @@ impl Server {
             let exit = self.config.groups.get(group).is_some_and(is_exit);
             let queries = self.queries.values().map(|pending| pending.group).filter(|other| !exit || *other == group);
             let room = self.refreshing < MAX_REFRESHES && self.has_room(group, MAX_REFRESHES, refreshing) && self.has_room(group, MAX_INFLIGHT / 2, queries);
-            if room && !self.inflight.contains_key(&key) && self.start_query(&key, &question, do_bit, cd, route, now).is_some() {
+            if room && !self.inflight.contains_key(&key) && self.start_query(&key, &question, do_bit, cd, route, None, now).is_some() {
                 self.refreshing += 1;
                 self.stats.refreshes += 1;
             }
@@ -1485,9 +1540,14 @@ impl Server {
         }
     }
 
+    /// Sets the timers of the links, and gives those another turn that have
+    /// something left to read.
     fn arm_links(&mut self) {
         for (at, link) in std::mem::take(&mut self.links.timers) {
             self.timer(at, TimerKind::Link(link));
+        }
+        for link in std::mem::take(&mut self.links.again) {
+            self.again(link);
         }
     }
 
@@ -1567,7 +1627,8 @@ impl Server {
     }
 
     /// Asks the next server in order that can be asked, and sets the time
-    /// for the one after it.
+    /// for the one after it. The query does not wait for those before it any
+    /// more when its client has its share.
     fn start_next_server(&mut self, pending: &mut Pending, query: u64, now: Instant) -> bool {
         let servers = pending.order.len();
         while pending.next_server < servers {
@@ -1576,6 +1637,10 @@ impl Server {
             if self.start_exchange(pending, query, server, now) {
                 pending.last_sent = now;
                 pending.waiting = pending.exchanges.last().copied();
+                if self.over_share(pending) {
+                    let before = pending.exchanges.len() - 1;
+                    self.close_exchanges(pending.exchanges.drain(..before));
+                }
                 if pending.next_server < servers {
                     pending.next_try = now + self.config.groups[pending.group].upstream.timeout;
                     self.timer(pending.next_try, TimerKind::NextServer(query));
@@ -1613,8 +1678,8 @@ impl Server {
         };
     }
 
-    fn close_exchanges(&mut self, pending: &mut Pending) {
-        for token in std::mem::take(&mut pending.exchanges) {
+    fn close_exchanges(&mut self, tokens: impl Iterator<Item = usize>) {
+        for token in tokens {
             if let Some(exchange) = self.exchanges.remove(&token) {
                 self.close_exchange(token, exchange);
             }
@@ -1769,10 +1834,15 @@ impl Server {
     /// cache keeps it if it may.
     fn complete(&mut self, mut pending: Pending, message: &[u8], response: &Response, server: usize, now: Instant) {
         self.inflight.remove(&pending.key);
-        self.close_exchanges(&mut pending);
-        let mut answer = Answer::from_response(message, response, &self.config.ttl);
+        self.close_exchanges(pending.exchanges.drain(..));
+        let mut limits = self.config.ttl;
+        let through_exit = self.config.groups.get(pending.group).is_some_and(|group| group.upstream.through_exit);
+        if through_exit {
+            limits.max_ttl = limits.max_ttl.min(exits::MAX_TTL);
+        }
+        let mut answer = Answer::from_response(message, response, &limits);
         let name = self.stats.groups.get(pending.group).and_then(|servers| servers.get(server)).map(|server| server.name.clone());
-        answer.through_exit = self.config.groups.get(pending.group).is_some_and(|group| group.upstream.through_exit);
+        answer.through_exit = through_exit;
         answer.route = Route { group: pending.group as u16, rule: pending.rule };
         if let Some(exits) = self.exits.as_mut().filter(|_| answer.through_exit) {
             // Before anyone gets the answer and connects.
@@ -1787,7 +1857,7 @@ impl Server {
     /// server sent, or SERVFAIL.
     fn fail(&mut self, mut pending: Pending, now: Instant) {
         self.inflight.remove(&pending.key);
-        self.close_exchanges(&mut pending);
+        self.close_exchanges(pending.exchanges.drain(..));
         self.stats.failed += 1;
         let answer = pending.failure.take().and_then(|message| wire::parse_response(&message).map(|response| Answer::from_response(&message, &response, &self.config.ttl)));
         let key = std::mem::take(&mut pending.key);
@@ -1799,11 +1869,7 @@ impl Server {
         if !self.log.on() {
             return;
         }
-        let client = match waiter.origin {
-            Origin::Udp { peer, .. } => peer.ip(),
-            Origin::Tcp { peer, .. } => peer,
-            Origin::Lookup { .. } => return,
-        };
+        let Some(client) = waiter.origin.client() else { return };
         let qtype = waiter.question.len().checked_sub(4).map_or(0, |at| u16::from_be_bytes([waiter.question[at], waiter.question[at + 1]]));
         let micros = now.saturating_duration_since(waiter.since).as_micros().min(u32::MAX as u128) as u32;
         self.log.add(Seen { client, name, qtype, rcode, source, route, server, micros, exit });

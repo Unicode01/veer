@@ -71,18 +71,16 @@ pub struct Answer {
 impl Answer {
     /// `msg` must be the message `response` was parsed from.
     pub fn from_response(msg: &[u8], response: &Response, limits: &TtlLimits) -> Answer {
-        let mut bytes = msg[..response.end].to_vec();
-        let mut has_opt = false;
-        if let Some((start, end)) = response.opt {
-            if end == response.end {
-                bytes.truncate(start);
-                let additionals = u16::from_be_bytes([bytes[10], bytes[11]]).saturating_sub(1);
-                bytes[10..12].copy_from_slice(&additionals.to_be_bytes());
-            } else {
-                // Cutting it out would move the records after it, and with
-                // them the names later records point at.
-                has_opt = true;
-            }
+        let last_opt = response.opt.filter(|(_, end)| *end == response.end);
+        // Cutting it out elsewhere would move the records after it, and with
+        // them the names later records point at.
+        let has_opt = response.opt.is_some() && last_opt.is_none();
+        // Copied without it: it may be far larger than the answer, and what
+        // is allocated here is what the cache holds.
+        let mut bytes = msg[..last_opt.map_or(response.end, |(start, _)| start)].to_vec();
+        if last_opt.is_some() {
+            let additionals = u16::from_be_bytes([bytes[10], bytes[11]]).saturating_sub(1);
+            bytes[10..12].copy_from_slice(&additionals.to_be_bytes());
         }
         let rcode = response.rcode();
         let positive = rcode == wire::RCODE_NOERROR && response.answers > 0;
@@ -493,6 +491,17 @@ mod tests {
         let big = answer(&response(&q, RCODE_NOERROR, 0, [&many, &[], &[]], false), &TtlLimits::default());
         assert_eq!(big.ttl(), 60);
         assert!(!big.cacheable(), "{} bytes", rendered(&big, &q, 0).len());
+    }
+
+    #[test]
+    fn a_kept_answer_takes_no_more_memory_than_its_records() {
+        let q = query(1, "example.com", TYPE_A, None);
+        let padding = record(crate::wire::TYPE_OPT, 0, &vec![0; 65_000]);
+        let msg = response(&q, RCODE_NOERROR, 0, [&[record(TYPE_A, 60, &[192, 0, 2, 1])], &[], &[padding]], false);
+        let kept = answer(&msg, &TtlLimits::default());
+        assert!(kept.cacheable());
+        assert!(kept.bytes.capacity() <= MAX_ENTRY_BYTES, "{} bytes", kept.bytes.capacity());
+        assert_eq!(parse_response(&rendered(&kept, &q, 0)).unwrap().opt, None);
     }
 
     #[test]

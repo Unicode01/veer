@@ -6,7 +6,7 @@
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::{Found, Result};
+use super::{Found, Result, MAX_WALK};
 
 /// The decoder vpn_core has for its own `.mrs` files.
 #[path = "../../../vpn_core/src/zstd.rs"]
@@ -94,9 +94,10 @@ impl<'a> Names<'a> {
     /// no. Returns how many branches were left out because nothing in them
     /// is short enough for a name.
     ///
-    /// Every 0 of the bitmap is the way to one node and is passed once, so
-    /// this ends for any input, and `MAX_KEY` bounds the depth.
-    fn each(&self, mut visit: impl FnMut(&[u8]) -> bool) -> u64 {
+    /// Every 0 of the bitmap is the way to one node and is passed once, and
+    /// `MAX_KEY` bounds the depth. `walked` counts every step and the length
+    /// of every name, and ends the walk at [`MAX_WALK`].
+    fn each(&self, walked: &mut u64, mut visit: impl FnMut(&[u8]) -> bool) -> u64 {
         let mut key: Vec<u8> = Vec::with_capacity(MAX_KEY);
         // Of every node on the way: itself and the position of the child
         // that comes next.
@@ -116,7 +117,9 @@ impl<'a> Names<'a> {
             }
             key.push(self.labels[edge]);
             let child = edge + 1;
-            if bit(self.leaves, child) && !visit(&key) {
+            let named = bit(self.leaves, child);
+            *walked += 1 + if named { key.len() as u64 } else { 0 };
+            if *walked > MAX_WALK || (named && !visit(&key)) {
                 break;
             }
             way.push((child, self.end(child - 1) + 1));
@@ -128,9 +131,10 @@ impl<'a> Names<'a> {
 /// Reads the names of a set into `found`. `read` takes the reversed name
 /// apart: the reversed name without markers and whether it covers what is
 /// under it, or `None` when it is something else.
-fn names(set: &Names<'_>, found: &mut Found, read: impl Fn(&[u8]) -> Option<(&[u8], bool)>) {
+fn names(set: &Names<'_>, found: &mut Found, read: impl Fn(&[u8]) -> Option<(&[u8], bool)>) -> Result<()> {
     let mut name = [0u8; MAX_KEY];
-    let too_long = set.each(|key| {
+    let mut walked = found.walked;
+    let too_long = set.each(&mut walked, |key| {
         match read(key) {
             Some((reversed, suffix)) => {
                 for (to, from) in name.iter_mut().zip(reversed.iter().rev()) {
@@ -143,6 +147,8 @@ fn names(set: &Names<'_>, found: &mut Found, read: impl Fn(&[u8]) -> Option<(&[u
         !found.full
     });
     found.skipped += too_long;
+    found.walked = walked;
+    found.check()
 }
 
 /// How sing-box writes a name: `name\n` covers what is under it as well,
@@ -205,8 +211,7 @@ pub fn mrs(file: Vec<u8>, found: &mut Found) -> Result<()> {
         take(&mut data, count.checked_mul(size).ok_or(DAMAGED)?)
     };
     let (leaves, bitmap, labels) = (part(8)?, part(8)?, part(1)?);
-    names(&Names::new(leaves, bitmap, labels)?, found, mihomo);
-    Ok(())
+    names(&Names::new(leaves, bitmap, labels)?, found, mihomo)
 }
 
 /// The newest sing-box binary rule set this reads.
@@ -221,9 +226,6 @@ pub fn srs(file: &[u8], found: &mut Found) -> Result<()> {
     let mut data = Unpacked::new(packed);
     for _ in 0..data.varint()? {
         rule(&mut data, found, 0)?;
-        if found.full {
-            return Ok(());
-        }
     }
     data.end()
 }
@@ -359,7 +361,7 @@ fn rule(data: &mut Unpacked<'_>, found: &mut Found, depth: usize) -> Result<()> 
                 let leaves = data.part(8, 0)?;
                 let bitmap = data.part(8, leaves.len())?;
                 let labels = data.part(1, leaves.len() + bitmap.len())?;
-                names(&Names::new(&leaves, &bitmap, &labels)?, found, sing_box);
+                names(&Names::new(&leaves, &bitmap, &labels)?, found, sing_box)?;
             }
             // Keywords and patterns.
             3 | 4 => found.skipped += strings(data)?,
@@ -401,9 +403,6 @@ fn rule(data: &mut Unpacked<'_>, found: &mut Found, depth: usize) -> Result<()> 
             }
             0xff => break,
             _ => return Err("the rule set has an unknown kind of rule item".to_string()),
-        }
-        if found.full {
-            return Ok(());
         }
     }
     if data.byte()? != 0 || further {

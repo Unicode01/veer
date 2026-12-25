@@ -31,6 +31,10 @@ pub const MAX_ENTRIES: usize = 1_000_000;
 pub const MAX_FILE: u64 = 64 << 20;
 /// The largest `.srs` or `.mrs` file, which is kept until it is whole.
 pub const MAX_PACKED: u64 = 8 << 20;
+/// The most characters looked at in the names of a binary rule set, with those
+/// that do not count in the end: a small file can hold the same long ends of
+/// names thousands of times. A million names of usual length take a quarter.
+const MAX_WALK: u64 = 128_000_000;
 /// What [`Reader`] looks at to tell the format: enough for the header of the
 /// first category of a geosite.dat.
 const HEAD: usize = 512;
@@ -48,6 +52,8 @@ pub struct Found {
     pub skipped: u64,
     /// There were more than [`MAX_ENTRIES`]; the rest was left out.
     full: bool,
+    /// Counts up to [`MAX_WALK`]; what is taken back stays counted.
+    walked: u64,
 }
 
 impl Found {
@@ -103,6 +109,9 @@ impl Found {
     fn check(&self) -> Result<()> {
         if self.full {
             return Err(format!("the list has more than {MAX_ENTRIES} entries"));
+        }
+        if self.walked > MAX_WALK {
+            return Err("the names in the rule set are too long together".to_string());
         }
         Ok(())
     }
