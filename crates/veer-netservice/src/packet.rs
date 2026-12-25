@@ -39,7 +39,7 @@ pub struct SockFilter {
 
 /// `bpf.Assemble`.
 pub fn assemble_filter(insts: &[BpfInstruction]) -> anyhow::Result<Vec<SockFilter>> {
-    const LD_ABS: u16 = 0x00 | 0x20; // BPF_LD | BPF_ABS
+    const LD_ABS: u16 = 0x20; // BPF_LD (0) | BPF_ABS
     insts
         .iter()
         .enumerate()

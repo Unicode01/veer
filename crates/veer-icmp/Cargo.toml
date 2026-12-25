@@ -8,8 +8,5 @@ publish.workspace = true
 
 # The plugin worker (sdk/native/worker) links this too, so it depends on
 # nothing but libc.
-[lints]
-workspace = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }

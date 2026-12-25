@@ -19,6 +19,3 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
-
-[lints]
-workspace = true

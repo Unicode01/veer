@@ -8,9 +8,6 @@ publish.workspace = true
 # Embeds the manifest, the eBPF objects and the page of each plugin.
 build = "build.rs"
 
-[lints]
-workspace = true
-
 [features]
 default = []
 # Embed the plugins' pages too.

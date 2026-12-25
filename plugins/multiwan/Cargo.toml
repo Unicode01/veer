@@ -17,6 +17,3 @@ serde_json.workspace = true
 
 [dev-dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
-
-[lints]
-workspace = true

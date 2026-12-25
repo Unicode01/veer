@@ -196,7 +196,7 @@ fn root_a_step_back_reuses_the_maps_both_versions_know() {
     let older = [contract("clients", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
     let mut spec = empty_spec();
     spec.maps.insert("clients".into(), hash_spec("clients"));
-    let mut kept = |version: &str| {
+    let kept = |version: &str| {
         let previous = LoadedPluginObjectRef { plugin_version: "0.24.1".into(), ..test_ref(newer.clone()) };
         let mut kept = Vec::new();
         load_plugin_object_with_handoff(&candidate(version, &older), Some(&previous), false, &mut |previous, unchanged| {
@@ -276,7 +276,7 @@ fn root_plugin_map_handoff_knows_a_step_back() {
     let older = [contract("kept", PLUGIN_OBJECT_MAP_PRESERVE, 1)];
     let mut spec = empty_spec();
     spec.maps.insert("kept".into(), hash_spec("kept"));
-    let mut load = |version: &str| {
+    let load = |version: &str| {
         let mut calls = Vec::new();
         load_plugin_object_with_handoff(&candidate(version, &older), None, false, &mut |previous, unchanged| {
             calls.push(previous.is_some());
