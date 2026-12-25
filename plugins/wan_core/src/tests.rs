@@ -647,6 +647,15 @@ fn an_uplink_cannot_claim_the_ipv6_internet() {
         let f = Fixture::new(payload);
         let status = f.h.fake.data("status", "default");
         assert_eq!((&status["phase"], &status["pd_prefix"]), (&json!("applied"), &json!(used)), "{prefix}");
+        // Nor by the list, from which the LAN takes the first one otherwise.
+        payload = session();
+        payload["pd_prefix"] = json!(prefix);
+        payload["pd_prefixes"] = json!([{"prefix": prefix, "valid_lifetime": 3600}, {"prefix": "2001:db8:7::/56", "valid_lifetime": 3600}]);
+        let f = Fixture::new(payload);
+        let listed = f.h.fake.data("status", "default");
+        let all: Vec<&str> = listed["pd_prefixes"].as_array().unwrap().iter().filter_map(|item| item["prefix"].as_str()).collect();
+        let want = if used.is_empty() { vec!["2001:db8:7::/56"] } else { vec![used, "2001:db8:7::/56"] };
+        assert_eq!((listed["pd_prefix"].as_str(), all), (Some(want[0]), want.clone()), "{prefix}");
         // The line still works for the address of the router itself.
         let source = if used.is_empty() { "2001:db8::2/128" } else { used };
         let rules: Vec<Value> = js::array(&status["rules"]).into_iter().filter(|rule| rule["family"] == "ipv6").collect();

@@ -634,8 +634,8 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let inline = if truthy(inline_session) { inline_session } else if truthy(payload) { payload } else { &Value::Null };
     let raw_session = js::merge(&session_base, inline);
     let session = normalize_session(&key, &raw_session);
-    // The stored session has only what was taken, so this comes once for each
-    // the driver publishes.
+    // A driver that writes the session itself (PPPoE Client) leaves it as it
+    // came, so this comes back with every repair.
     let given = first_text(&[g(&raw_session, "pd_prefix")]);
     if !given.is_empty() && !assignable_prefix(&given) {
         host.warn(&format!("WAN {key}: the uplink delegated {given}, which is no network of one line: not used"));
@@ -1318,11 +1318,13 @@ fn veer_core_handoff(profile: &Value, segmentation_ready: bool) -> Value {
 
 fn normalize_session(key: &str, raw: &Value) -> Value {
     let ipv6_addresses = js::array(g(raw, "ipv6_addresses"));
-    let pd_prefixes = js::array(g(raw, "pd_prefixes"));
+    // The plugins of the LAN take the first of these if there is no pd_prefix.
+    let pd_prefixes: Vec<Value> = js::array(g(raw, "pd_prefixes")).into_iter().filter(|item| assignable_prefix(&delegated(item))).collect();
     let dns_servers = js::array(g(raw, "dns_servers"));
     let first_ipv6 = ipv6_addresses.first().map(|item| g(item, "address").clone()).unwrap_or(Value::Null);
-    let first_pd = pd_prefixes.first().map(|item| g(item, "prefix").clone()).unwrap_or(Value::Null);
     let assignable = |prefix: String| if assignable_prefix(&prefix) { prefix } else { String::new() };
+    let pd_prefix = assignable(first_text(&[g(raw, "pd_prefix")]));
+    let pd_prefix = if pd_prefix.is_empty() { pd_prefixes.first().map(delegated).unwrap_or_default() } else { pd_prefix };
     json!({
         "wan_id": js::token(js::or(g(raw, "wan_id"), &json!(key))),
         "profile_key": js::token(js::or(g(raw, "profile_key"), &json!(key))),
@@ -1341,7 +1343,7 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "ipv6_peer_link_local": first_text(&[g(raw, "ipv6_peer_link_local"), g(raw, "peer_ipv6_link_local")]),
         "ipv6_gateway": first_text(&[g(raw, "ipv6_gateway"), g(raw, "ipv6_router")]),
         "ipv6_prefix": assignable(first_text(&[g(raw, "ipv6_prefix")])),
-        "pd_prefix": assignable(first_text(&[g(raw, "pd_prefix"), &first_pd])),
+        "pd_prefix": pd_prefix,
         "pd_prefixes": pd_prefixes,
         "dns_servers": dns_servers,
         "install_default_route_v6": js::bool_value(g(raw, "install_default_route_v6"), false),
@@ -1349,6 +1351,11 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "session_id": js::int_value(g(raw, "session_id"), 0, 65535, 0),
         "updated_at": first_text(&[g(raw, "updated_at")]),
     })
+}
+
+/// The network of an entry of `pd_prefixes`.
+fn delegated(item: &Value) -> String {
+    if item.is_object() { first_text(&[g(item, "prefix"), g(item, "cidr")]) } else { first_text(&[item]) }
 }
 
 /// Whether an uplink can have been given this network. Its routes and rules
