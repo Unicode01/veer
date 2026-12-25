@@ -16,7 +16,7 @@ use veer_sys::goip;
 
 use crate::dhcpv4::{after, throttle};
 use crate::packet::{
-    build_packet_socket_equality_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
+    build_untagged_packet_socket_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
     PACKET_SOCKET_IPV6_HOP_LIMIT_OFFSET, PACKET_SOCKET_IPV6_ICMP_TYPE_OFFSET, PACKET_SOCKET_IPV6_NEXT_HEADER_OFFSET,
 };
 use crate::types::RAConfig;
@@ -189,7 +189,7 @@ pub(crate) fn is_ipv6_router_solicitation_frame(frame: &[u8]) -> bool {
 
 /// Go `buildIPv6RouterSolicitationSocketFilter`.
 pub(crate) fn build_ipv6_router_solicitation_socket_filter() -> Vec<BpfInstruction> {
-    build_packet_socket_equality_filter(&[
+    build_untagged_packet_socket_filter(&[
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_ETHER_TYPE_OFFSET, size: 2, value: 0x86dd },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV6_NEXT_HEADER_OFFSET, size: 1, value: IPV6_NEXT_HEADER_ICMPV6.into() },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV6_HOP_LIMIT_OFFSET, size: 1, value: IPV6_RA_HOP_LIMIT.into() },

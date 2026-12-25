@@ -788,15 +788,18 @@ run_privileged_plugins() {
 		'TestPluginLANCoreGeneratedEgressNATTCIntegration TestPluginLANCoreResolvesWANCoreEgressNATTCIntegration' \
 		FORWARD_RUN_EGRESS_NAT_TEST=1 FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
 
-	# Stopping DHCPv4, DHCPv6 and RA must leave other descriptors alone. The
-	# test makes its own links in the wrapper's namespace.
-	netservice_test=tests::linux::services_stop_promptly_without_closing_foreign_descriptors
+	# Stopping DHCPv4, DHCPv6 and RA must leave other descriptors alone, and
+	# they hear only what is sent to them, in their own network. The tests
+	# make their own links in the wrapper's namespace.
+	set -- tests::linux::services_stop_promptly_without_closing_foreign_descriptors \
+		tests::linux::packet_listener_hears_only_what_its_interface_receives \
+		tests::linux::tagged_requests_of_other_vlans_are_not_heard
 	netservice_log="$TMP_DIR/netservice-privileged.log"
-	require_rust_names "privileged network service stop" "$NETSERVICE_TEST" "$netservice_test"
-	run_no_skips "privileged network service stop" "$netservice_log" \
+	require_rust_names "privileged network services" "$NETSERVICE_TEST" "$@"
+	run_no_skips "privileged network services" "$netservice_log" \
 		wrap netservice --rust env VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1 \
-		"$NETSERVICE_TEST" --ignored --exact --show-output "$netservice_test"
-	require_rust_summary "$netservice_log" 1
+		"$NETSERVICE_TEST" --ignored --exact --show-output --test-threads=1 "$@"
+	require_rust_summary "$netservice_log" $#
 }
 
 # The PPPoE black box: data, the flow cache, IPv6, the timer fence and a
