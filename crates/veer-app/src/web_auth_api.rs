@@ -128,6 +128,12 @@ impl WebAuth {
             write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
             return;
         }
+        // Not even read: whoever holds it back would hold a place among the
+        // uploads.
+        if r.content_length > WEB_LOGIN_BODY_MAX_BYTES {
+            write_web_auth_error(w, 400, "bad_request", "invalid login request");
+            return;
+        }
         let client = self.client_key(r);
         let mut req = WebLoginRequest::default();
         r.body.limit(WEB_LOGIN_BODY_MAX_BYTES);

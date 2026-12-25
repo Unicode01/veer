@@ -351,6 +351,18 @@ impl Url {
         escape(&self.path, Encoding::Path)
     }
 
+    /// The path for a log line: escaped, so that it holds no space or line
+    /// break to make up another message with, and not without end.
+    pub fn path_for_log(&self) -> String {
+        const MAX: usize = 200;
+        let mut path = self.escaped_path();
+        if let Some((at, _)) = path.char_indices().nth(MAX) {
+            path.truncate(at);
+            path.push_str("...");
+        }
+        path
+    }
+
     /// Go `EscapedFragment`.
     pub fn escaped_fragment(&self) -> String {
         if !self.raw_fragment.is_empty() && valid_encoded(&self.raw_fragment, Encoding::Fragment) {
@@ -656,5 +668,38 @@ mod tests {
         assert_eq!(v.values("a"), &["1".to_string(), "x y".to_string()]);
         assert!(!v.has("b") && !v.has("d"));
         assert_eq!(err.unwrap().0, "invalid semicolon separator in query");
+    }
+
+    /// A log line shows a path as it was asked for, never decoded.
+    #[test]
+    fn a_path_in_a_log_line_makes_up_no_message() {
+        let log = |path: &str| parse_request_uri(path).unwrap().path_for_log();
+        assert_eq!(log("/api/rules?x=1"), "/api/rules");
+        assert_eq!(log("/%0Aauth:%20login%20failed%20client=192.0.2.7"), "/%0Aauth:%20login%20failed%20client=192.0.2.7");
+        assert_eq!(log(&format!("/{}", "a".repeat(300))), format!("/{}...", "a".repeat(199)));
+    }
+
+    #[test]
+    fn random_request_targets() {
+        let valid = ["/api/plugins/dns_core/actions/save?x=1&y=%41+b;c", "/a%2Fb/../c//d/%E4%BD%A0", "http://user:pw@[2001:db8::1%25eth0]:8080/x?y#z", "*", "//host/path"];
+        let tokens = ["%", "%0a", "%zz", "//", "?", "#", "@", "[", "]", ":", " ", "\u{e9}", "\u{0}", "..", "&", "=", ";", "+"];
+        veer_plugin::testing::fuzz::run("request_targets", 40_000, |fuzz| {
+            let text = fuzz.pick(&valid);
+            let text = fuzz.damaged_text(text, &tokens);
+            let _ = parse(&text);
+            let Ok(url) = parse_request_uri(&text) else { return };
+            let logged = url.path_for_log();
+            assert!(logged.len() <= 203 && logged.bytes().all(|b| b > 0x20 && b != 0x7f), "{text:?} is logged as {logged:?}");
+            if text.starts_with('/') {
+                let again = parse_request_uri(&url.request_uri()).unwrap_or_else(|err| panic!("{text:?}: {err:?}"));
+                assert_eq!((&again.path, &again.raw_query), (&url.path, &url.raw_query), "{text:?}");
+            }
+            let (values, _) = parse_query(&url.raw_query);
+            let held: usize = values.0.iter().map(|(key, all)| key.len() + all.iter().map(String::len).sum::<usize>()).sum();
+            assert!(held <= url.raw_query.len(), "{text:?}");
+            path_clean(&url.path);
+            url.query();
+            url.hostname();
+        });
     }
 }

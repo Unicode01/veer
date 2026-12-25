@@ -258,6 +258,7 @@ fn server_timeouts_follow_go() {
         write_timeout: Some(Duration::from_millis(1000)),
         idle_timeout: Some(Duration::from_millis(600)),
         max_header_bytes: 0,
+        max_conns: 0,
     };
     let server = serve_api_listener(listener, handler, None, None, params).unwrap();
     let closed_within = |mut conn: &std::net::TcpStream, limit: Duration| {
@@ -625,5 +626,247 @@ fn handlers_neither_starve_the_runtime_nor_wait_on_their_own_body() {
     (&conn).write_all(b"world").unwrap();
     let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
     assert_eq!((resp.status, resp.body_string().as_str()), (200, "/post helloworld"), "{resp:?}");
+    server.close();
+}
+
+/// Clients that announce a body and hold it back keep no thread waiting:
+/// with far more of them than threads the panel still answers, and each
+/// body is read once it comes.
+#[test]
+fn withheld_bodies_keep_no_thread() {
+    use std::io::{BufReader, Write};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).enable_all().build().unwrap();
+    let _enter = rt.enter();
+    let dir = TempDir::new();
+    let panel = Arc::new(setup_panel_tls(Some(&Config { web_tls_setting: Some(Box::new(true)), ..Default::default() }), &dir.0.to_string_lossy()).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| match r.body.read_all() {
+        Ok(body) => w.write_str(&format!("read {}", body.len())),
+        Err(err) => {
+            w.write_header(400);
+            w.write_str(&err.to_string());
+        }
+    });
+    let params = ServerParams { read_timeout: Some(Duration::from_secs(20)), write_timeout: Some(Duration::from_secs(20)), ..Default::default() };
+    let server = serve_api_listener(listener, handler, Some(panel), None, params).unwrap();
+    let post = |length: usize, body: &[u8]| {
+        let conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (&conn).write_all(format!("POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {length}\r\n\r\n").as_bytes()).unwrap();
+        (&conn).write_all(body).unwrap();
+        conn
+    };
+    let answer = |conn: std::net::TcpStream| {
+        let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
+        (resp.status, resp.body_string())
+    };
+    let ok = |length: usize| (200, format!("read {length}"));
+
+    let held: Vec<_> = (0..12).map(|_| post(10, b"abc")).collect();
+    let mut h2 = RawH2::open(addr, 65_535);
+    for stream in 0..20 {
+        // POST, https, `/`, no END_STREAM, and three bytes of a body.
+        h2.frame(1, 0x4, 1 + 2 * stream, b"\x83\x87\x84\x01\x05panel");
+        h2.frame(0, 0, 1 + 2 * stream, b"abc");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let begin = Instant::now();
+    assert_eq!(answer(post(0, b"")), ok(0));
+    assert_eq!(answer(post(10, b"0123456789")), ok(10));
+    assert!(begin.elapsed() < Duration::from_secs(2), "{:?}", begin.elapsed());
+    for conn in held {
+        (&conn).write_all(b"defghij").unwrap();
+        assert_eq!(answer(conn), ok(10));
+    }
+    server.close();
+}
+
+/// Only so many requests at a time may wait on a thread for the rest of a
+/// large body. One too many is turned away, small ones are served.
+#[test]
+fn large_uploads_have_a_limit() {
+    use std::io::{BufReader, Write};
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| {
+        let read = r.body.read_all().map(|body| body.len());
+        w.write_str(&format!("{read:?}"));
+    });
+    let server = serve_api_listener(listener, handler, None, None, ServerParams { read_timeout: Some(Duration::from_secs(20)), ..Default::default() }).unwrap();
+    const SIZE: usize = 100_000;
+    let post = |length: usize, body: &[u8]| {
+        let conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (&conn).write_all(format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n").as_bytes()).unwrap();
+        (&conn).write_all(body).unwrap();
+        conn
+    };
+    let answer = |conn: std::net::TcpStream| {
+        let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(conn), false).unwrap();
+        (resp.status, resp.body_string())
+    };
+    let body = vec![7u8; SIZE];
+    let mut held: Vec<_> = (0..32).map(|_| post(SIZE, &body[..SIZE / 2])).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(answer(post(SIZE, &body[..SIZE / 2])).0, 503);
+    assert_eq!(answer(post(5, b"small")), (200, "Ok(5)".to_string()));
+    let first = held.remove(0);
+    (&first).write_all(&body[SIZE / 2..]).unwrap();
+    assert_eq!(answer(first), (200, format!("Ok({SIZE})")));
+    assert_eq!(answer(post(SIZE, &body)), (200, format!("Ok({SIZE})")));
+    // One that breaks off is an error for the handler, not a short body.
+    let broken = held.remove(0);
+    broken.shutdown(std::net::Shutdown::Write).unwrap();
+    let short = post(10, b"abc");
+    short.shutdown(std::net::Shutdown::Write).unwrap();
+    for conn in [broken, short] {
+        let (status, body) = answer(conn);
+        assert!(status == 200 && body.starts_with("Err("), "{status} {body}");
+    }
+    server.close();
+}
+
+/// A handler that refuses a request for its head answers before any of a
+/// long body has come, and holds no place among the uploads.
+#[test]
+fn a_refused_upload_need_not_be_sent() {
+    use std::io::{BufReader, Write};
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, _: &mut Request| w.write_header(413));
+    let server = serve_api_listener(listener, handler, None, None, ServerParams { read_timeout: Some(Duration::from_secs(20)), ..Default::default() }).unwrap();
+    let held: Vec<_> = (0..40)
+        .map(|_| {
+            let conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            (&conn).write_all(b"POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 30000\r\n\r\n").unwrap();
+            let resp = crate::gohttp::testclient::read_response(&mut BufReader::new(&conn), false).unwrap();
+            assert_eq!(resp.status, 413, "asked for the body first");
+            conn
+        })
+        .collect();
+    drop(held);
+    server.close();
+}
+
+/// Whether the server has closed a connection that expects no answer.
+fn closed(conn: &mut impl std::io::Read) -> bool {
+    use std::io::ErrorKind::*;
+    match conn.read(&mut [0u8; 1]) {
+        Ok(read) => read == 0,
+        Err(err) => matches!(err.kind(), ConnectionReset | ConnectionAborted | UnexpectedEof),
+    }
+}
+
+/// `check` holds before long.
+fn before_long(what: &str, mut check: impl FnMut() -> bool) {
+    let begin = Instant::now();
+    while !check() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The connections of one client are not without end: one that waits for its
+/// next request makes room, one with a request or an answer under way does
+/// not, nor one that has just begun.
+#[test]
+fn connections_have_a_limit() {
+    use std::io::{BufReader, Read, Write};
+    const LARGE: usize = 32 << 20;
+    let rt = runtime();
+    let _enter = rt.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler: BoxHandler = Arc::new(|w: &mut ResponseWriter, r: &mut Request| w.write_str(&"a".repeat(if r.url.path == "/large" { LARGE } else { 2 })));
+    let server = serve_api_listener(listener, handler, None, None, ServerParams { max_conns: 3, ..Default::default() }).unwrap();
+    let connect = || {
+        let conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn
+    };
+    let ask = |mut conn: &std::net::TcpStream, path: &str| conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+    let answer = |conn: &std::net::TcpStream| crate::gohttp::testclient::read_response(&mut BufReader::with_capacity(1, conn), false).unwrap().body.len();
+    let served = || raw_exchange(addr, &get_req("/", addr, ""), false).is_ok_and(|resp| resp.body_string() == "aa");
+    let settled = |count: usize| before_long("the connections do not end", || server.open_connections() == count);
+
+    let idle: Vec<_> = (0..3)
+        .map(|_| {
+            let conn = connect();
+            ask(&conn, "/");
+            assert_eq!(answer(&conn), 2);
+            conn
+        })
+        .collect();
+    assert!(served());
+    assert!(closed(&mut &idle[0]), "the one that waited for longest makes room");
+    ask(&idle[1], "/");
+    assert_eq!(answer(&idle[1]), 2);
+    drop(idle);
+    settled(0);
+
+    // The start of a request, an answer that is not taken, and nothing yet.
+    // Windows takes an answer of any length in one write: only the start of
+    // the request there too.
+    let mut busy = [connect(), connect(), connect()];
+    (&busy[0]).write_all(b"GET").unwrap();
+    let request = b"GET /large HTTP/1.1\r\nHost: x\r\n\r\n";
+    let (first, later) = request.split_at(if cfg!(windows) { 3 } else { request.len() });
+    (&busy[1]).write_all(first).unwrap();
+    settled(3);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(closed(&mut connect()), "a fourth connection was served");
+    assert_eq!(server.open_connections(), 3);
+    (&busy[1]).write_all(later).unwrap();
+    assert_eq!(answer(&busy[1]), LARGE);
+    before_long("the one that has its answer makes room", served);
+    assert!(closed(&mut busy[1]));
+    let [begun, _, silent] = busy;
+    drop(silent);
+    settled(1);
+    (&begun).write_all(b" / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut rest = String::new();
+    (&begun).read_to_string(&mut rest).unwrap();
+    assert!(rest.ends_with("aa"), "{rest}");
+    server.close();
+}
+
+/// An HTTP/2 connection makes room once its streams have ended.
+#[test]
+fn an_h2_connection_makes_room_once_its_streams_have_ended() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let dir = TempDir::new();
+    let panel = Arc::new(setup_panel_tls(Some(&Config { web_tls_setting: Some(Box::new(true)), ..Default::default() }), &dir.0.to_string_lossy()).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started, wait_started) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
+        if r.url.path == "/wait" {
+            started.send(()).unwrap();
+            let _ = wait.lock().recv_timeout(Duration::from_secs(20));
+        }
+        w.write_str("ok");
+    });
+    let server = serve_api_listener(listener, handler, Some(panel), None, ServerParams { max_conns: 1, ..Default::default() }).unwrap();
+    let refused = || {
+        let mut conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        closed(&mut conn)
+    };
+    let mut client = RawH2::open(addr, 65_535);
+    assert!(refused(), "a connection makes room before its first request");
+    client.get("/wait");
+    wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(refused(), "a connection with an open stream makes room");
+    go_on.send(()).unwrap();
+    before_long("a connection without a stream makes no room", || raw_exchange(addr, &get_req("/", addr, ""), false).is_ok_and(|resp| resp.status > 0));
     server.close();
 }

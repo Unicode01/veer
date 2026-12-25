@@ -397,12 +397,12 @@ enum Cond {
 }
 
 /// Go `scanETag`.
-fn scan_etag(s: &str) -> (String, String) {
+fn scan_etag(s: &str) -> (&str, &str) {
     let s = trim_string(s);
     let b = s.as_bytes();
     let start = if s.starts_with("W/") { 2 } else { 0 };
     if b.len() - start < 2 || b[start] != b'"' {
-        return (String::new(), String::new());
+        return ("", "");
     }
     for i in start + 1..b.len() {
         let c = b[i];
@@ -410,11 +410,11 @@ fn scan_etag(s: &str) -> (String, String) {
             continue;
         }
         if c == b'"' {
-            return (s[..i + 1].to_string(), s[i + 1..].to_string());
+            return (&s[..i + 1], &s[i + 1..]);
         }
-        return (String::new(), String::new());
+        return ("", "");
     }
-    (String::new(), String::new())
+    ("", "")
 }
 
 fn etag_strong_match(a: &str, b: &str) -> bool {
@@ -426,27 +426,27 @@ fn etag_weak_match(a: &str, b: &str) -> bool {
 }
 
 fn check_if_match(w: &mut ResponseWriter, r: &Request) -> Cond {
-    let mut im = r.header.get("If-Match").to_string();
+    let mut im = r.header.get("If-Match");
     if im.is_empty() {
         return Cond::None;
     }
     loop {
-        im = trim_string(&im).to_string();
+        im = trim_string(im);
         if im.is_empty() {
             break;
         }
         if let Some(rest) = im.strip_prefix(',') {
-            im = rest.to_string();
+            im = rest;
             continue;
         }
         if im.starts_with('*') {
             return Cond::True;
         }
-        let (etag, remain) = scan_etag(&im);
+        let (etag, remain) = scan_etag(im);
         if etag.is_empty() {
             break;
         }
-        if etag_strong_match(&etag, w.header().get("Etag")) {
+        if etag_strong_match(etag, w.header().get("Etag")) {
             return Cond::True;
         }
         im = remain;
@@ -469,28 +469,27 @@ fn check_if_unmodified_since(r: &Request, modtime: &Option<GoTime>) -> Cond {
 }
 
 fn check_if_none_match(w: &mut ResponseWriter, r: &Request) -> Cond {
-    let inm = r.header.get("If-None-Match").to_string();
-    if inm.is_empty() {
+    let mut buf = r.header.get("If-None-Match");
+    if buf.is_empty() {
         return Cond::None;
     }
-    let mut buf = inm;
     loop {
-        buf = trim_string(&buf).to_string();
+        buf = trim_string(buf);
         if buf.is_empty() {
             break;
         }
         if let Some(rest) = buf.strip_prefix(',') {
-            buf = rest.to_string();
+            buf = rest;
             continue;
         }
         if buf.starts_with('*') {
             return Cond::False;
         }
-        let (etag, remain) = scan_etag(&buf);
+        let (etag, remain) = scan_etag(buf);
         if etag.is_empty() {
             break;
         }
-        if etag_weak_match(&etag, w.header().get("Etag")) {
+        if etag_weak_match(etag, w.header().get("Etag")) {
             return Cond::False;
         }
         buf = remain;
@@ -525,7 +524,7 @@ fn check_if_range(w: &mut ResponseWriter, r: &Request, modtime: &Option<GoTime>)
     }
     let (etag, _) = scan_etag(ir);
     if !etag.is_empty() {
-        return if etag_strong_match(&etag, w.header().get("Etag")) { Cond::True } else { Cond::False };
+        return if etag_strong_match(etag, w.header().get("Etag")) { Cond::True } else { Cond::False };
     }
     let Some(m) = modtime else { return Cond::False };
     if m.is_zero() {
@@ -937,7 +936,41 @@ mod tests {
         assert_eq!(w.code(), 200);
         let w = get("/js/b.js", &[("If-Modified-Since", "Mon, 02 Jan 2006 15:04:05 GMT")]);
         assert_eq!(w.code(), 200);
+        // Long lists are read once, not once for each entry.
+        let begin = std::time::Instant::now();
+        for list in [",".repeat(1 << 20), "\"a\",".repeat(1 << 18), "W/\"a\" , ".repeat(1 << 17)] {
+            assert_eq!(get("/js/b.js", &[("If-None-Match", list.as_str())]).code(), 200);
+            assert_eq!(get("/js/b.js", &[("If-Match", list.as_str())]).code(), 412);
+        }
+        assert!(begin.elapsed() < std::time::Duration::from_secs(20), "{:?}", begin.elapsed());
         let w = get("/js/b.js", &[("If-None-Match", "*")]);
         assert_eq!(w.code(), 304);
+    }
+
+    /// Whatever the conditions and ranges ask for, the answer is one of
+    /// those there are and no larger than the file and a head for each part.
+    #[test]
+    fn random_conditions_and_ranges() {
+        let valid = [
+            ("Range", "bytes=1-3,5-,-2"),
+            ("If-Range", "\"abc\""),
+            ("If-None-Match", "\"a\", W/\"b\" ,*"),
+            ("If-Match", "\"a\",\"b\""),
+            ("If-Modified-Since", "Tue, 14 Nov 2023 22:13:20 GMT"),
+            ("If-Unmodified-Since", "Tuesday, 14-Nov-23 22:13:20 GMT"),
+        ];
+        let tokens = ["bytes=", "-", ",", "0-0", "9223372036854775807", "-1", "\"", "W/", "*", "Nov", " ", "\u{e9}", ":"];
+        veer_plugin::testing::fuzz::run("http_conditions", 20_000, |fuzz| {
+            let mut headers: Vec<(&str, String)> = Vec::new();
+            for (name, value) in valid {
+                if fuzz.one_in(3) {
+                    headers.push((name, if fuzz.one_in(4) { value.to_string() } else { fuzz.damaged_text(value, &tokens) }));
+                }
+            }
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            let w = get("/js/b.js", &headers);
+            assert!(matches!(w.code(), 200 | 206 | 304 | 412 | 416), "{} for {headers:?}", w.code());
+            assert!(w.body().len() <= 11 + 200 * 200, "{} bytes for {headers:?}", w.body().len());
+        });
     }
 }

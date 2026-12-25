@@ -239,7 +239,7 @@ pub fn new_api_plain_http_guard(next: BoxHandler, panel: Option<Arc<PanelTls>>, 
                 veer_gocompat::log::printf!(
                     "web server: plain HTTP {} {} from {} refused ({refusal}); the panel serves remote clients over HTTPS only",
                     r.method,
-                    r.url.path,
+                    r.url.path_for_log(),
                     r.remote_addr
                 );
             }

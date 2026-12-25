@@ -78,10 +78,21 @@ pub const API_SERVER_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const API_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const API_SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const API_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-pub const API_SERVER_MAX_HEADER_BYTES: usize = 1 << 20;
+pub const API_SERVER_MAX_HEADER_BYTES: usize = 64 << 10;
 pub const API_AUTH_FAILURE_LIMIT: i64 = 10;
 pub const API_AUTH_FAILURE_WINDOW: GoDuration = GoDuration::MINUTE;
 pub const API_AUTH_FAILURE_MAX_CLIENTS: usize = 4096;
+
+/// How many TCP connections the panel serves at a time: an eighth of the
+/// files the process may open and one for 4 MiB of memory, 32 to 512.
+fn api_server_max_conns() -> usize {
+    let files = crate::userspace_limits::userspace_listener_limit() as usize;
+    let memory = match veer_sys::kernelcap::detect_adaptive_map_total_memory() {
+        0 => usize::MAX,
+        bytes => (bytes >> 22) as usize,
+    };
+    files.min(memory).clamp(32, 512)
+}
 
 /// The `http.Server` parameters of `startAPI`.
 pub fn api_server_params() -> ServerParams {
@@ -91,6 +102,7 @@ pub fn api_server_params() -> ServerParams {
         write_timeout: Some(API_SERVER_WRITE_TIMEOUT),
         idle_timeout: Some(API_SERVER_IDLE_TIMEOUT),
         max_header_bytes: API_SERVER_MAX_HEADER_BYTES,
+        max_conns: api_server_max_conns(),
     }
 }
 

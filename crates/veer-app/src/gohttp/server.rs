@@ -18,7 +18,12 @@
 //!
 //! Not in Go: a handler that moves a large body (`Body::allow_slow`,
 //! `ResponseWriter::send_file`) is not held to these as a whole; they
-//! bound each wait for the client instead.
+//! bound each wait for the client instead. A short body is read before the
+//! handler gets a thread, and only a few requests at a time may wait on one
+//! for a long body: a client that announces bodies and holds them back
+//! would otherwise use up the threads. With `max_conns` reached, a
+//! connection that waits for its next request makes room for a new one,
+//! and without any a client with many gives one up ([`Conns::admit`]).
 //!
 //! Handlers run on tokio's blocking pool; a panicking handler closes its
 //! connection without a response (an HTTP/2 stream reset), as Go's server
@@ -31,7 +36,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +49,7 @@ use hyper::http::{HeaderName, HeaderValue, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::Instant;
 
 use super::header::{canonical_mime_header_key, trim_string, Header};
@@ -66,6 +71,8 @@ pub struct ServerParams {
     pub idle_timeout: Option<Duration>,
     /// 0 is Go's default (1 MiB).
     pub max_header_bytes: usize,
+    /// TCP connections at a time; 0 is no limit, as in Go.
+    pub max_conns: usize,
 }
 
 impl ServerParams {
@@ -90,6 +97,17 @@ impl ServerParams {
         }
     }
 }
+
+/// How much of a request body is read before the handler runs, unless the
+/// head says that it is longer: more than a request without a session may
+/// send (the sign-in, 16 KiB).
+const BODY_READ_AHEAD: usize = 20 << 10;
+
+/// How many handlers may wait for more of a body at a time.
+const MAX_WAITING_UPLOADS: usize = 32;
+
+/// The streams of an HTTP/2 connection at a time.
+const H2_MAX_STREAMS: u32 = 64;
 
 /// The TLS side of a server.
 pub struct TlsSetup {
@@ -120,7 +138,81 @@ struct Shared {
     idle: Notify,
     next_id: AtomicU64,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    conns: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    conns: Mutex<Conns>,
+    uploads: Arc<Semaphore>,
+}
+
+/// Since when a connection waits for its next request. None while it has
+/// one, while a part of the last answer waits for the client, and before its
+/// first: a client that opens several at once would lose all but the last.
+struct Idle(Mutex<Option<Instant>>);
+
+impl Idle {
+    fn new() -> Arc<Idle> {
+        Arc::new(Idle(Mutex::new(None)))
+    }
+
+    fn set(&self, since: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = since;
+    }
+
+    fn since(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The open connections, and by client the ones from the network.
+#[derive(Default)]
+struct Conns {
+    open: HashMap<u64, (tokio::task::AbortHandle, Arc<Idle>)>,
+    clients: HashMap<IpAddr, Vec<u64>>,
+    full_logged: Option<Instant>,
+}
+
+/// Whom a connection counts for: an IPv4 address, or an IPv6 /64.
+fn client_of(remote: &SocketAddr) -> IpAddr {
+    match veer_sys::goip::canonical(&remote.ip()) {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) >> 64 << 64).into()),
+        ip => ip,
+    }
+}
+
+impl Conns {
+    /// Whether another connection of `client` may be served. When there are
+    /// `max` already, one that waits for its next request makes room: the
+    /// one that has waited for longest, of the client with the most, which
+    /// may be this one but none with fewer. When all are busy, the client
+    /// with the most gives up its oldest, unless that is this one.
+    fn admit(&mut self, client: IpAddr, max: usize) -> bool {
+        if max == 0 || self.clients.values().map(Vec::len).sum::<usize>() < max {
+            return true;
+        }
+        if self.full_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            self.full_logged = Some(Instant::now());
+            veer_gocompat::log::printf!("web server: {} connections are open, the most there may be; idle ones and those of clients with many are closed", max);
+        }
+        let own = self.clients.get(&client).map_or(0, Vec::len);
+        let waiting = self.clients.iter().filter(|(_, ids)| ids.len() >= own).flat_map(|(owner, ids)| {
+            ids.iter().filter_map(|id| Some((std::cmp::Reverse(ids.len()), self.open.get(id)?.1.since()?, *id, *owner)))
+        });
+        let busy = || self.clients.iter().max_by_key(|(_, ids)| ids.len()).filter(|(_, ids)| ids.len() > own + 1).map(|(owner, ids)| (ids[0], *owner));
+        let Some((id, owner)) = waiting.min().map(|(_, _, id, owner)| (id, owner)).or_else(busy) else { return false };
+        if let Some((task, _)) = self.open.get(&id) {
+            task.abort();
+        }
+        self.remove(id, owner);
+        true
+    }
+
+    fn remove(&mut self, id: u64, client: IpAddr) {
+        self.open.remove(&id);
+        if let Some(open) = self.clients.get_mut(&client) {
+            open.retain(|other| *other != id);
+            if open.is_empty() {
+                self.clients.remove(&client);
+            }
+        }
+    }
 }
 
 /// A running server (Go `*http.Server` after `Serve`).
@@ -149,11 +241,18 @@ pub fn go_addr_string(addr: &SocketAddr) -> String {
 struct ConnGuard {
     shared: Arc<Shared>,
     id: u64,
+    client: Option<IpAddr>,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.shared.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        {
+            let mut conns = self.shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+            match self.client {
+                Some(client) => conns.remove(self.id, client),
+                None => drop(conns.open.remove(&self.id)),
+            }
+        }
         if self.shared.active.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.shared.idle.notify_waiters();
         }
@@ -177,7 +276,8 @@ impl Server {
             idle: Notify::new(),
             next_id: AtomicU64::new(1),
             accept_task: Mutex::new(None),
-            conns: Mutex::new(HashMap::new()),
+            conns: Mutex::default(),
+            uploads: Arc::new(Semaphore::new(MAX_WAITING_UPLOADS)),
         });
         let task = tokio::spawn(accept_loop(Arc::clone(&shared), listener));
         *shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
@@ -204,7 +304,8 @@ impl Server {
             idle: Notify::new(),
             next_id: AtomicU64::new(1),
             accept_task: Mutex::new(None),
-            conns: Mutex::new(HashMap::new()),
+            conns: Mutex::default(),
+            uploads: Arc::new(Semaphore::new(MAX_WAITING_UPLOADS)),
         });
         let task = tokio::spawn(accept_loop_unix(Arc::clone(&shared), listener));
         *shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
@@ -247,8 +348,8 @@ impl Server {
         if let Some(task) = self.shared.accept_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();
         }
-        for (_, handle) in self.shared.conns.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-            handle.abort();
+        for (_, (task, _)) in self.shared.conns.lock().unwrap_or_else(|e| e.into_inner()).open.drain() {
+            task.abort();
         }
     }
 
@@ -267,17 +368,24 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                 if *shared.state.borrow() != STATE_RUNNING {
                     return;
                 }
+                let client = client_of(&remote);
+                let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+                if !conns.admit(client, shared.cfg.params.max_conns) {
+                    continue;
+                }
                 let _ = tcp.set_nodelay(true);
                 let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
                 shared.active.fetch_add(1, Ordering::SeqCst);
-                let guard = ConnGuard { shared: Arc::clone(&shared), id };
+                let guard = ConnGuard { shared: Arc::clone(&shared), id, client: Some(client) };
                 let task_shared = Arc::clone(&shared);
-                let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = Idle::new();
+                let task_idle = Arc::clone(&idle);
                 let handle = tokio::spawn(async move {
                     let _guard = guard;
-                    serve_tcp(task_shared, tcp, remote).await;
+                    serve_tcp(task_shared, tcp, remote, task_idle).await;
                 });
-                conns.insert(id, handle.abort_handle());
+                conns.open.insert(id, (handle.abort_handle(), idle));
+                conns.clients.entry(client).or_default().push(id);
             }
             Err(err) => {
                 // Go's Serve backs off on temporary accept errors.
@@ -304,16 +412,18 @@ async fn accept_loop_unix(shared: Arc<Shared>, listener: tokio::net::UnixListene
                 let peer = UnixPeer { uid: cred.uid(), gid: cred.gid(), pid: cred.pid() };
                 let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
                 shared.active.fetch_add(1, Ordering::SeqCst);
-                let guard = ConnGuard { shared: Arc::clone(&shared), id };
+                let guard = ConnGuard { shared: Arc::clone(&shared), id, client: None };
                 let task_shared = Arc::clone(&shared);
                 let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = Idle::new();
+                let task_idle = Arc::clone(&idle);
                 let handle = tokio::spawn(async move {
                     let _guard = guard;
                     let state = task_shared.state.subscribe();
                     let handler = Arc::clone(&task_shared.cfg.plain_handler);
-                    serve_http1(&task_shared, stream, SocketAddr::from(([0, 0, 0, 0], 0)), Some(peer), None, None, handler, state).await;
+                    serve_http1(&task_shared, stream, SocketAddr::from(([0, 0, 0, 0], 0)), Some(peer), None, None, handler, state, task_idle).await;
                 });
-                conns.insert(id, handle.abort_handle());
+                conns.open.insert(id, (handle.abort_handle(), idle));
             }
             Err(err) => {
                 veer_gocompat::log::printf!("http: Accept error: {}; retrying in {}", err, veer_gocompat::time::GoDuration::from_std(delay).go_string());
@@ -329,12 +439,12 @@ const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 /// Go `apiProtocolPeekWait`.
 const PROTOCOL_PEEK_WAIT: Duration = Duration::from_secs(10);
 
-async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
+async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr, idle: Arc<Idle>) {
     let local = tcp.local_addr().ok();
     let mut state = shared.state.subscribe();
     let Some(acceptor) = shared.acceptor.clone() else {
         let handler = Arc::clone(&shared.cfg.plain_handler);
-        serve_http1(&shared, tcp, remote, None, local, None, handler, state).await;
+        serve_http1(&shared, tcp, remote, None, local, None, handler, state, idle).await;
         return;
     };
     let mut first = [0u8; 1];
@@ -348,7 +458,7 @@ async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
     }
     if first[0] != TLS_RECORD_HANDSHAKE {
         let handler = Arc::clone(&shared.cfg.plain_handler);
-        serve_http1(&shared, tcp, remote, None, local, None, handler, state).await;
+        serve_http1(&shared, tcp, remote, None, local, None, handler, state, idle).await;
         return;
     }
     let tls = shared.cfg.tls.as_ref().expect("tls setup");
@@ -380,9 +490,9 @@ async fn serve_tcp(shared: Arc<Shared>, tcp: TcpStream, remote: SocketAddr) {
         server_name: conn.server_name().unwrap_or_default().to_string(),
     };
     if tls_state.negotiated_protocol == "h2" {
-        serve_http2(&shared, stream, remote, local, tls_state, handler, state).await;
+        serve_http2(&shared, stream, remote, local, tls_state, handler, state, idle).await;
     } else {
-        serve_http1(&shared, stream, remote, None, local, Some(tls_state), handler, state).await;
+        serve_http1(&shared, stream, remote, None, local, Some(tls_state), handler, state, idle).await;
     }
 }
 
@@ -393,7 +503,8 @@ enum Phase {
     AwaitingHead { since: Instant, first_byte: Option<Instant>, first_request: bool },
     /// A request is being served; its header was read at `header_done`.
     InRequest { header_done: Instant },
-    /// The handler moves a large body: each of its reads has a deadline.
+    /// The start of a body is read, or the handler moves a large one: each
+    /// of these reads has a deadline.
     Slow,
     /// The answer after that, or a file, is on its way; the client last
     /// took a part of it at `since`.
@@ -403,13 +514,15 @@ enum Phase {
 struct ConnTimers {
     phase: Mutex<Phase>,
     changed: Notify,
+    idle: Arc<Idle>,
 }
 
 impl ConnTimers {
-    fn new() -> Arc<ConnTimers> {
+    fn new(idle: Arc<Idle>) -> Arc<ConnTimers> {
         Arc::new(ConnTimers {
             phase: Mutex::new(Phase::AwaitingHead { since: Instant::now(), first_byte: None, first_request: true }),
             changed: Notify::new(),
+            idle,
         })
     }
 
@@ -419,6 +532,10 @@ impl ConnTimers {
 
     fn set(&self, phase: Phase) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
+        self.idle.set(match phase {
+            Phase::AwaitingHead { since, first_byte: None, .. } => Some(since),
+            _ => None,
+        });
         self.changed.notify_waiters();
     }
 
@@ -427,7 +544,16 @@ impl ConnTimers {
         if let Phase::AwaitingHead { first_byte: first @ None, .. } = &mut *phase {
             *first = Some(Instant::now());
             drop(phase);
+            self.idle.set(None);
             self.changed.notify_waiters();
+        }
+    }
+
+    /// Something was written, or could not be. An answer has ended once hyper
+    /// has all of it, and the client may take its time for the rest.
+    fn note_write(&self, pending: bool) {
+        if matches!(self.phase(), Phase::AwaitingHead { first_byte: None, first_request: false, .. }) {
+            self.idle.set((!pending).then(Instant::now));
         }
     }
 
@@ -471,7 +597,8 @@ impl ConnTimers {
     }
 }
 
-/// An IO that tells [`ConnTimers`] when request bytes arrive.
+/// An IO that tells [`ConnTimers`] when request bytes arrive and whether
+/// the client takes what is written.
 struct TimedIo<T> {
     inner: T,
     timers: Arc<ConnTimers>,
@@ -492,11 +619,15 @@ impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.timers.note_write(res.is_pending());
+        res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        self.timers.note_write(res.is_pending());
+        res
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -504,7 +635,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.timers.note_write(res.is_pending());
+        res
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -622,6 +755,7 @@ impl hyper::body::Body for RespBody {
 struct Streams {
     state: Mutex<StreamsState>,
     changed: Notify,
+    idle: Arc<Idle>,
 }
 
 struct StreamsState {
@@ -657,7 +791,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WatchedIo<T> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        self.streams.note_write(&self.streams.state(), res.is_pending());
+        res
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -676,10 +812,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WatchedIo<T> {
 }
 
 impl Streams {
-    fn new() -> Arc<Streams> {
+    fn new(idle: Arc<Idle>) -> Arc<Streams> {
         let now = Instant::now();
         let state = StreamsState { next: 0, open: 0, ended: now, written: now, sending: Vec::new() };
-        Arc::new(Streams { state: Mutex::new(state), changed: Notify::new() })
+        Arc::new(Streams { state: Mutex::new(state), changed: Notify::new(), idle })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, StreamsState> {
@@ -691,6 +827,7 @@ impl Streams {
         state.open += 1;
         state.next += 1;
         let id = state.next;
+        self.idle.set(None);
         drop(state);
         self.changed.notify_waiters();
         DoneGuard::H2(Arc::clone(self), id)
@@ -699,8 +836,17 @@ impl Streams {
     /// The client took something of what waits for it. No timer needs to
     /// know: the one that runs finds it.
     fn wrote(&self, res: &Poll<io::Result<usize>>) {
+        let mut state = self.state();
         if matches!(res, Poll::Ready(Ok(n)) if *n > 0) {
-            self.state().written = Instant::now();
+            state.written = Instant::now();
+        }
+        self.note_write(&state, res.is_pending());
+    }
+
+    /// As [`ConnTimers::note_write`], once there has been a stream.
+    fn note_write(&self, state: &StreamsState, pending: bool) {
+        if state.open == 0 && state.next > 0 {
+            self.idle.set((!pending).then(Instant::now));
         }
     }
 
@@ -724,6 +870,9 @@ impl Streams {
         state.open = state.open.saturating_sub(1);
         state.sending.retain(|(stream, _)| *stream != id);
         state.ended = Instant::now();
+        if state.open == 0 {
+            self.idle.set(Some(state.ended));
+        }
         drop(state);
         self.changed.notify_waiters();
     }
@@ -754,6 +903,7 @@ struct ConnInfo {
     tls: Option<TlsState>,
     params: ServerParams,
     handler: BoxHandler,
+    uploads: Arc<Semaphore>,
     h2: bool,
 }
 
@@ -868,6 +1018,7 @@ fn build_request(
             deadline: body_deadline,
             idle_timeout: info.params.read_timeout,
             slow: false,
+            failed: None,
         })
     };
     Ok(Request {
@@ -892,10 +1043,10 @@ fn build_request(
 }
 
 /// Go `globalOptionsHandler`: 200 with an empty body; up to 4 KiB of a
-/// request body is read.
+/// request body is read (Go: also the start of a longer one).
 fn global_options_handler(w: &mut ResponseWriter, r: &mut Request) {
     w.header().set("Content-Length", "0");
-    if r.content_length != 0 {
+    if r.content_length != 0 && r.content_length <= 4 << 10 {
         r.body.limit(4 << 10);
         let _ = std::io::copy(&mut r.body, &mut std::io::sink());
     }
@@ -917,22 +1068,43 @@ async fn handle(
     done: DoneGuard,
 ) -> Result<hyper::Response<RespBody>, io::Error> {
     let body_deadline = info.params.read_timeout.map(|d| start + d);
-    let write_deadline = info.params.write_timeout.map(|d| Instant::now() + d);
+    let refuse = |mut res: hyper::Response<RespBody>, done: DoneGuard| {
+        if let DoneGuard::H2(streams, id) = &done {
+            streams.sending(*id);
+        }
+        res.body_mut()._done = Some(done);
+        Ok(res)
+    };
     let mut r = match build_request(req, &info, body_deadline) {
         Ok(r) => r,
-        Err(mut res) => {
-            if let DoneGuard::H2(streams, id) = &done {
-                streams.sending(*id);
-            }
-            res.body_mut()._done = Some(done);
-            return Ok(res);
-        }
+        Err(res) => return refuse(res, done),
     };
     let _cancel = CancelOnDrop(r.ctx.clone());
     let timers = match &done {
         DoneGuard::H1(timers) => Some(Arc::clone(timers)),
         DoneGuard::H2(..) => None,
     };
+    // Nothing of a long body is waited for: the handler may refuse the
+    // request for its length alone, or for want of a session, and a client
+    // that asks first (Expect: 100-continue) then sends none of it.
+    let mut waits = r.content_length > BODY_READ_AHEAD as i64;
+    if !waits && !matches!(r.body.src, BodySource::Empty) {
+        if let Some(timers) = &timers {
+            timers.set(Phase::Slow);
+        }
+        waits = !r.body.read_ahead(BODY_READ_AHEAD).await;
+        if let Some(timers) = &timers {
+            timers.set(Phase::InRequest { header_done: Instant::now() });
+        }
+    }
+    let mut upload = None;
+    if waits {
+        match Arc::clone(&info.uploads).try_acquire_owned() {
+            Ok(permit) => upload = Some(permit),
+            Err(_) => return refuse(server_reply(503, "503 Service Unavailable: too many uploads at a time"), done),
+        }
+    }
+    let write_deadline = info.params.write_timeout.map(|d| Instant::now() + d);
     let shared = Arc::clone(&r.body.shared);
     if let Some(timers) = timers.clone() {
         let _ = shared.on_slow.set(Box::new(move || timers.set(Phase::Slow)));
@@ -954,6 +1126,7 @@ async fn handle(
         handler.serve_http(&mut w, &mut r);
         let finished = w.finish(&method, proto11);
         drop(r);
+        drop(upload);
         finished
     };
     let panicked = |payload: Box<dyn std::any::Any + Send>| {
@@ -987,7 +1160,7 @@ async fn handle(
             Err(payload) => return Err(panicked(payload)),
         }
     } else {
-        // A body still on the HTTP/1 connection, or a current-thread
+        // More of a body still on the HTTP/1 connection, or a current-thread
         // runtime (tests), which cannot block in place.
         let mut job = tokio::task::spawn_blocking(run);
         let joined = match write_deadline {
@@ -1048,12 +1221,13 @@ async fn serve_http1<IO>(
     tls: Option<TlsState>,
     handler: BoxHandler,
     mut state: watch::Receiver<u8>,
+    idle: Arc<Idle>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let params = shared.cfg.params;
-    let timers = ConnTimers::new();
-    let info = Arc::new(ConnInfo { remote, peer, local, tls, params, handler, h2: false });
+    let timers = ConnTimers::new(idle);
+    let info = Arc::new(ConnInfo { remote, peer, local, tls, params, handler, uploads: Arc::clone(&shared.uploads), h2: false });
     let svc_timers = Arc::clone(&timers);
     let service = hyper::service::service_fn(move |req| {
         let start = svc_timers.request_start();
@@ -1122,16 +1296,17 @@ async fn serve_http2<IO>(
     tls: TlsState,
     handler: BoxHandler,
     mut state: watch::Receiver<u8>,
+    idle: Arc<Idle>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let params = shared.cfg.params;
-    let info = Arc::new(ConnInfo { remote, peer: None, local, tls: Some(tls), params, handler, h2: true });
-    let streams = Streams::new();
+    let info = Arc::new(ConnInfo { remote, peer: None, local, tls: Some(tls), params, handler, uploads: Arc::clone(&shared.uploads), h2: true });
+    let streams = Streams::new(idle);
     let svc_streams = Arc::clone(&streams);
     let service = hyper::service::service_fn(move |req| handle(req, Arc::clone(&info), Instant::now(), svc_streams.begin()));
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-    builder.timer(TokioTimer::new()).max_header_list_size((params.max_header() + 10 * 32) as u32);
+    builder.timer(TokioTimer::new()).max_concurrent_streams(H2_MAX_STREAMS).max_header_list_size((params.max_header() + 10 * 32) as u32);
     let conn = builder.serve_connection(TokioIo::new(WatchedIo { inner: io, streams: Arc::clone(&streams) }), service);
     tokio::pin!(conn);
     let mut told = None;
@@ -1172,6 +1347,59 @@ async fn serve_http2<IO>(
 mod tests {
     use super::*;
 
+    /// Idle connections make room first. A client that opens many gives them
+    /// up for others, and not the other way round.
+    #[tokio::test]
+    async fn a_full_server_closes_idle_connections_then_those_of_the_client_with_the_most() {
+        let addr = |text: &str| client_of(&SocketAddr::new(text.parse().unwrap(), 1));
+        assert_eq!(addr("2001:db8:1:2:3:4:5:6"), addr("2001:db8:1:2::1"));
+        assert_ne!(addr("2001:db8:1:2::1"), addr("2001:db8:1:3::1"));
+        assert_eq!(addr("::ffff:192.0.2.1"), addr("192.0.2.1"));
+
+        let (many, few, new) = (addr("192.0.2.1"), addr("192.0.2.2"), addr("192.0.2.3"));
+        let mut conns = Conns::default();
+        let open = |conns: &mut Conns, client: IpAddr, id: u64| {
+            if !conns.admit(client, 5) {
+                return None;
+            }
+            let task = tokio::spawn(std::future::pending::<()>());
+            conns.open.insert(id, (task.abort_handle(), Idle::new()));
+            conns.clients.entry(client).or_default().push(id);
+            Some(task)
+        };
+        let ids = |conns: &Conns, client: IpAddr| conns.clients.get(&client).cloned().unwrap_or_default();
+        let first = open(&mut conns, many, 1).unwrap();
+        for id in 2..=5 {
+            open(&mut conns, many, id).unwrap();
+        }
+        assert!(open(&mut conns, many, 6).is_none(), "the client's own busy connections are not traded");
+        for id in 7..=8 {
+            assert!(open(&mut conns, few, id).is_some(), "{id}");
+        }
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!((ids(&conns, many), ids(&conns, few), conns.open.len()), (vec![3, 4, 5], vec![7, 8], 5));
+        assert!(open(&mut conns, few, 9).is_none(), "3 and 2 stay as they are");
+
+        let now = Instant::now();
+        let waits = |conns: &Conns, id: u64, seconds: u64| conns.open[&id].1.set(Some(now - Duration::from_secs(seconds)));
+        waits(&conns, 7, 9);
+        waits(&conns, 4, 1);
+        waits(&conns, 5, 2);
+        assert!(open(&mut conns, few, 10).is_some());
+        assert_eq!((ids(&conns, many), ids(&conns, few)), (vec![3, 4], vec![7, 8, 10]), "the longest idle of the client with the most");
+        assert!(open(&mut conns, few, 11).is_some());
+        assert_eq!((ids(&conns, many), ids(&conns, few)), (vec![3, 4], vec![8, 10, 11]), "its own idle one, not that of a client with fewer");
+        assert!(open(&mut conns, new, 12).is_some());
+        assert_eq!((ids(&conns, many), ids(&conns, few)), (vec![3], vec![8, 10, 11]), "an idle one before a busy one of the client with the most");
+        assert!(open(&mut conns, new, 13).is_some());
+        assert_eq!((ids(&conns, few), ids(&conns, new)), (vec![10, 11], vec![12, 13]));
+        for id in [10, 11] {
+            conns.remove(id, few);
+        }
+        assert!(!conns.clients.contains_key(&few));
+        assert!(open(&mut conns, many, 14).is_some());
+    }
+
     /// When an HTTP/2 connection is told to go and when it is closed, in
     /// seconds. Data of a stream that ended may still wait for a slow
     /// client: what is written counts, not what was handed over.
@@ -1183,7 +1411,7 @@ mod tests {
         let due = |open: usize, sending: &[u64], (ended, written): (u64, u64), told: Option<u64>| {
             let sending = sending.iter().enumerate().map(|(id, since)| (id as u64, at(*since))).collect();
             let state = StreamsState { next: 9, open, ended: at(ended), written: at(written), sending };
-            let streams = Streams { state: Mutex::new(state), changed: Notify::new() };
+            let streams = Streams { state: Mutex::new(state), changed: Notify::new(), idle: Idle::new() };
             streams.due(&params, told.map(at)).map(|due| due.duration_since(begin).as_secs())
         };
         // Nothing open: told after the idle time, closed a second later.

@@ -94,7 +94,7 @@ pub fn local_api_middleware(read_only: Option<Arc<ReadOnlyMode>>, next: BoxHandl
             .with_value(Arc::new(LocalApiRequest { peer: (*peer).clone() }));
         if !matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
             let pid = peer.pid.map(|pid| format!(" pid {pid}")).unwrap_or_default();
-            veer_gocompat::log::printf!("local api: {} {} by {user}{pid}", r.method, r.url.path);
+            veer_gocompat::log::printf!("local api: {} {} by {user}{pid}", r.method, r.url.path_for_log());
         }
         next.serve_http(w, r);
     })
