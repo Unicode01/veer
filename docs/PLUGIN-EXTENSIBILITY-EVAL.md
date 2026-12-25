@@ -105,7 +105,15 @@ What a mark in the flow would save is A's own lookup for packets it has seen bef
 
 In the case the proposal does not name: packets sent **from the flow cache**. They pass no hook, but they do pass the queue of the WAN. A classifier that looks at the first packets and gives the connection a traffic class for the rest of its life cannot be built today without turning the cache off, which costs 10.9% of the upload throughput and doubles the time per packet (see [FLOW-CACHE-HOOKS.md](FLOW-CACHE-HOOKS.md)).
 
-**Come back** when `qos` or another plugin is to classify by connection. The design to start from is then narrower than a general mark: one field of `tc_policy_v1`, a traffic class of a few bits, which the core keeps in the flow's `flags` (six of its 16 bits are free) and writes to `skb->priority` when it sends the packet. That needs no larger flow entries and no new context ABI.
+### A traffic class for one connection
+
+The narrower design is one field of `tc_policy_v1`, a traffic class of a few bits, which the core keeps in the flow's `flags` (five of its 16 bits are free) and writes to `skb->priority` when it sends the packet. It needs no larger flow entries and no new context ABI, and the verifier leaves room for it (the largest program takes 0.72 of 1 million instructions). It was measured in December 2026 and not built, because the queues do not read the field that way:
+
+- **cake ignores a small number**: it takes a tin from `skb->priority` only when the upper half of the value is its own handle. The kernel chooses that handle, and it is another one each time the queue is built again. With `besteffort`, which `qos` sets for downloads, cake does not look at it at all.
+- **fq_codel as the default queue has no handle**: there a small number selects one of its flows directly, and all connections of a class would share a single one.
+- **Nothing would use it**: `qos` has no program that classifies, and the plugins that do look at first packets (`multiwan`, `vpn_core`) choose an exit, not a class.
+
+**Come back** when `qos` or another plugin is to classify by connection. Two designs work with the queues as they are: a filter on the cake itself, which runs before the tin is chosen, sees the packets from the flow cache as well and needs no change in the core; or a class in the bits that the device number leaves free in the `skb->mark` the core sets on WAN packets, together with the `fwmark` option of cake.
 
 ## Further reading
 
