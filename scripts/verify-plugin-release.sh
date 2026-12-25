@@ -681,14 +681,11 @@ require_privileged() {
 	new_temp_dir
 }
 
-# The in-process plugin tests, the LAN core daemon tests and the network
-# service stop.
+# The in-process plugin tests and the network service stop.
 run_privileged_plugins() {
 	require_privileged
 	need_app_test
 	need_netservice_test
-	need_veer
-	need_go_driver
 
 	# Go's privileged pattern, in-process tests (Go -> Rust, phase4.md §6-§9;
 	# Go's TestNativePlugin.* is every native plugin test).
@@ -783,11 +780,6 @@ run_privileged_plugins() {
 		kernel_plugin_xdp_linux::tests::root::root_ordered_kernel_runtime_chains_xdp_into_tc_plugin'
 	run_rust "privileged plugin integration" privileged "$privileged_rust"
 
-	# The two tests of the pattern that start a daemon.
-	run_driver "LAN core generated egress NAT against the Rust daemon" lancore 10m \
-		'TestPluginLANCoreGeneratedEgressNATTCIntegration TestPluginLANCoreResolvesWANCoreEgressNATTCIntegration' \
-		FORWARD_RUN_EGRESS_NAT_TEST=1 FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
-
 	# Stopping DHCPv4, DHCPv6 and RA must leave other descriptors alone, and
 	# they hear only what is sent to them, in their own network. The tests
 	# make their own links in the wrapper's namespace.
@@ -802,11 +794,13 @@ run_privileged_plugins() {
 	require_rust_summary "$netservice_log" $#
 }
 
-# The PPPoE black box: data, the flow cache, IPv6, the timer fence and a
-# steady state that writes nothing.
+# The PPPoE black box: data (with the LAN's DHCPv4 lease), the firewall below
+# the session, the flow cache, IPv6, the timer fence and a steady state that
+# writes nothing.
 run_privileged_pppoe() {
 	require_privileged
 	run_pppoe "IPv4 data and manual redial" VEER_PPPOE_BLACKBOX_SECONDS=8
+	run_pppoe "data through the firewall on the Ethernet port" VEER_PPPOE_BLACKBOX_SECONDS=2 VEER_PPPOE_BLACKBOX_FIREWALL=1
 	run_pppoe "LAN data through the TC flow cache" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_FLOW_CACHE=1
 	run_pppoe "IPv6 data" VEER_PPPOE_BLACKBOX_SECONDS=4 VEER_PPPOE_BLACKBOX_TEST_IPV6=1
 	run_pppoe "timer fence" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE=1
@@ -819,9 +813,9 @@ run_privileged_system() {
 	require_privileged
 
 	# The firewall next to Veer forwards, the XDP engine, plugin disable and a
-	# broken object, connection tracking, and alongside pppoe_client and vpn_core.
+	# broken object, connection tracking, and alongside vpn_core.
 	run_driver "firewall plugin system and coexistence against the Rust daemon" firewall 10m \
-		'TestFirewallSystemPortForwardAllowlist TestFirewallSystemFlowCacheUnaffected TestFirewallSystemXDPEnginePinning TestFirewallSystemDisableDetaches TestFirewallSystemBrokenObjectFailsOpen TestFirewallSystemConnectionTracking TestFirewallCoexistVPNCore TestFirewallCoexistPPPoE' \
+		'TestFirewallSystemPortForwardAllowlist TestFirewallSystemFlowCacheUnaffected TestFirewallSystemXDPEnginePinning TestFirewallSystemDisableDetaches TestFirewallSystemBrokenObjectFailsOpen TestFirewallSystemConnectionTracking TestFirewallCoexistVPNCore' \
 		FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1
 
 	run_pppoe "automatic redial" VEER_PPPOE_BLACKBOX_RUN_IPERF=0 VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL=1

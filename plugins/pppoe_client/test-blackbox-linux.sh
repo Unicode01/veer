@@ -24,6 +24,10 @@ fi
 : "${VEER_PPPOE_BLACKBOX_DECAP_MODE:=auto}"
 : "${VEER_PPPOE_BLACKBOX_LAN_TRAFFIC:=1}"
 : "${VEER_PPPOE_BLACKBOX_FLOW_CACHE:=0}"
+# The firewall plugin on the Ethernet interface the session runs over, bound
+# before the first dial: the session comes up through it, its policy filters
+# TCP inside the session, LAN traffic passes, keepalives and a redial work.
+: "${VEER_PPPOE_BLACKBOX_FIREWALL:=0}"
 # Steady state: with STEADY_SECONDS > 0 the WAN profile also carries what a
 # router installs on its PPPoE boundary (default routes, IPv6 routes with
 # metric 0 and a link scope, policy rules, a permanent IPv6 neighbour), the
@@ -46,6 +50,10 @@ if [ "$VEER_PPPOE_BLACKBOX_RUN_IPERF" = "1" ] && ! command -v iperf3 >/dev/null 
 fi
 if [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ] && ! command -v python3 >/dev/null 2>&1; then
 	echo "python3 is required to send forged PADTs in the auto-redial test" >&2
+	exit 1
+fi
+if { [ "$VEER_PPPOE_BLACKBOX_LAN_TRAFFIC" = "1" ] || [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; } && ! command -v python3 >/dev/null 2>&1; then
+	echo "python3 is required for the LAN's DHCP client and the firewall probes" >&2
 	exit 1
 fi
 if [ "$VEER_PPPOE_BLACKBOX_CAPTURE" = "1" ] && ! command -v tcpdump >/dev/null 2>&1; then
@@ -140,6 +148,19 @@ case "$VEER_PPPOE_BLACKBOX_FLOW_CACHE" in
 		exit 1
 		;;
 esac
+case "$VEER_PPPOE_BLACKBOX_FIREWALL" in
+	0|1) ;;
+	*)
+		echo "VEER_PPPOE_BLACKBOX_FIREWALL must be 0 or 1" >&2
+		exit 1
+		;;
+esac
+if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then
+	if [ "$VEER_PPPOE_BLACKBOX_TEST_TIMER_FENCE" = "1" ] || [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ] || [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
+		echo "the firewall is a separate test; disable timer-fence, auto-redial and the steady-state check" >&2
+		exit 1
+	fi
+fi
 case "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" in
 	''|*[!0-9]*)
 		echo "VEER_PPPOE_BLACKBOX_STEADY_SECONDS must be a non-negative integer" >&2
@@ -187,6 +208,7 @@ veer_unit=
 pppoe_pid=
 iperf_pid=
 sampler_pid=
+listener_pid=
 capture_pid=
 capture_local_pid=
 capture_pipeline_pid=
@@ -197,6 +219,7 @@ cleanup() {
 	set +e
 	if [ -n "$iperf_pid" ]; then kill "$iperf_pid" 2>/dev/null || true; fi
 	if [ -n "$sampler_pid" ]; then kill "$sampler_pid" 2>/dev/null || true; fi
+	if [ -n "$listener_pid" ]; then kill "$listener_pid" 2>/dev/null || true; fi
 	if [ -n "$capture_pid" ]; then kill "$capture_pid" 2>/dev/null || true; fi
 	if [ -n "$capture_local_pid" ]; then kill "$capture_local_pid" 2>/dev/null || true; fi
 	if [ -n "$capture_pipeline_pid" ]; then kill "$capture_pipeline_pid" 2>/dev/null || true; fi
@@ -250,6 +273,9 @@ copy_plugin() {
 	cp -R "$PLUGIN_DIR" "$work_dir/plugins/pppoe_client"
 	cp -R "$ROOT_DIR/plugins/wan_core" "$work_dir/plugins/wan_core"
 	cp -R "$ROOT_DIR/plugins/lan_core" "$work_dir/plugins/lan_core"
+	if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then
+		cp -R "$ROOT_DIR/plugins/firewall" "$work_dir/plugins/firewall"
+	fi
 }
 
 start_topology() {
@@ -288,6 +314,8 @@ lcp-restart 1
 lcp-max-configure 5
 nodefaultroute
 noipdefault
+ms-dns 192.0.2.53
+ms-dns 192.0.2.54
 debug
 EOF
 	ip netns exec "$server_ns" pppoe-server \
@@ -459,6 +487,12 @@ assert_tc_program_attached() {
 	echo "no TC program attached to $1 ingress" >&2
 	cat "$work_dir/kernel-runtime.json" >&2
 	exit 1
+}
+
+# Whether an XDP program runs in the driver of interface $1 (ip says
+# xdpgeneric for one that does not).
+has_native_xdp() {
+	ip link show dev "$1" | head -n 1 | grep -q ' xdp '
 }
 
 assert_gro_enabled() {
@@ -849,6 +883,196 @@ lan_iperf() {
 	fi
 }
 
+# A lease for the LAN client from the running daemon, as a guest's DHCP
+# client gets one: prints "address/prefix router dns[,dns...]" of the ACK.
+# The replies are read below IP, where nothing expects the client to have an
+# address yet.
+lan_dhcp_lease() {
+	ip netns exec "$client_ns" python3 - "$lan_peer" <<'EOF'
+import os, socket, struct, sys, time
+
+ifname = sys.argv[1]
+mac = bytes.fromhex(open(f"/sys/class/net/{ifname}/address").read().strip().replace(":", ""))
+xid = os.urandom(4)
+out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+out.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+out.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode())
+out.bind(("0.0.0.0", 68))
+replies = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+replies.bind((ifname, 0x0800))
+
+
+def send(kind, options=b""):
+    head = struct.pack("!BBBB4sHH", 1, 1, 6, 0, xid, 0, 0x8000) + bytes(16) + mac + bytes(10 + 64 + 128)
+    options = bytes([53, 1, kind, 55, 4, 1, 3, 6, 51]) + options + b"\xff"
+    out.sendto(head + b"\x63\x82\x53\x63" + options, ("255.255.255.255", 67))
+
+
+def wait(kind, seconds):
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        replies.settimeout(left)
+        try:
+            packet = replies.recv(2048)
+        except TimeoutError:
+            break
+        udp = (packet[0] & 15) * 4
+        if packet[9] != 17 or packet[udp:udp + 4] != b"\x00\x43\x00\x44":
+            continue
+        message = packet[udp + 8:]
+        if message[0] != 2 or message[4:8] != xid or message[28:34] != mac:
+            continue
+        options, at = {}, 240
+        while at < len(message) and message[at] != 255:
+            if message[at] == 0:
+                at += 1
+                continue
+            size = message[at + 1]
+            options[message[at]] = message[at + 2:at + 2 + size]
+            at += 2 + size
+        if options.get(53) == bytes([kind]):
+            return message[16:20], options
+    return None
+
+
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline:
+    send(1)
+    if (offer := wait(2, 2)) is None:
+        continue
+    address, options = offer
+    send(3, b"\x32\x04" + address + b"\x36\x04" + options[54])
+    if (ack := wait(5, 2)) is None:
+        continue
+    address, options = ack
+    text = socket.inet_ntoa
+    prefix = bin(int.from_bytes(options[1], "big")).count("1")
+    servers = options.get(6, b"")
+    print(f"{text(address)}/{prefix}", text(options[3][:4]), ",".join(text(servers[n:n + 4]) for n in range(0, len(servers), 4)))
+    sys.exit(0)
+sys.exit("no DHCPv4 lease within 20 s")
+EOF
+}
+
+# The policy of the firewall test: TCP to the host's port $firewall_port only
+# from the sources given (JSON strings of CIDRs, separated by spaces).
+firewall_policy() {
+	sources=
+	for source in "$@"; do
+		sources="$sources${sources:+,}{\"cidr\":\"$source\",\"action\":\"allow\"}"
+	done
+	firewall_put policies host "{\"name\":\"host\",\"protocol\":\"tcp\",\"ports\":[\"$firewall_port\"],\"default_action\":\"drop\",\"sources\":[$sources]}"
+	firewall_apply
+}
+
+firewall_put() {
+	firewall_url="http://127.0.0.1:$VEER_PPPOE_BLACKBOX_PORT/api/plugins/firewall/resources/$1"
+	set -- "$2" "$3" -sS --max-time 30 -H "Authorization: Bearer $VEER_PPPOE_BLACKBOX_TOKEN" -H "Content-Type: application/json"
+	record_key=$1
+	record_data=$2
+	shift 2
+	if [ "$(curl "$@" -o "$work_dir/firewall-put.json" -w '%{http_code}' -X PUT -d "{\"data\":$record_data,\"enabled\":true}" "$firewall_url/$record_key")" = "404" ]; then
+		curl "$@" --fail-with-body -o "$work_dir/firewall-put.json" -d "{\"key\":\"$record_key\",\"data\":$record_data,\"enabled\":true}" "$firewall_url"
+	fi
+	if ! grep -q "\"key\":\"$record_key\"" "$work_dir/firewall-put.json"; then
+		echo "the firewall did not take $firewall_url/$record_key" >&2
+		cat "$work_dir/firewall-put.json" >&2
+		exit 1
+	fi
+}
+
+# Apply as the page does it: check, accept its warnings, apply, confirm.
+firewall_apply() {
+	api_post_plugin_action firewall check '{}' >"$work_dir/firewall-check.json"
+	warnings=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$work_dir/firewall-check.json" | head -n 1)
+	api_post_plugin_action firewall apply "{\"accept_warnings\":\"$warnings\"}" >"$work_dir/firewall-apply.json"
+	api_post_plugin_action firewall confirm '{}' >"$work_dir/firewall-confirm.json"
+}
+
+start_firewall() {
+	firewall_port=$((33000 + ($$ % 1000)))
+	python3 - "$firewall_port" <<'EOF' &
+import socket, sys
+server = socket.create_server(("0.0.0.0", int(sys.argv[1])))
+while True:
+    conn, peer = server.accept()
+    conn.sendall(peer[0].encode())
+    conn.close()
+EOF
+	listener_pid=$!
+	firewall_put settings default "{\"interfaces\":[$(json_string "$wan_host")],\"confirm_timeout_seconds\":60}"
+	firewall_policy 8.8.8.8/32
+	if ! has_native_xdp "$wan_host"; then
+		echo "the firewall is not attached to $wan_host" >&2
+		ip -details link show dev "$wan_host" >&2
+		exit 1
+	fi
+	# A second address behind the server, which the policy does not allow.
+	ip netns exec "$server_ns" ip address add 8.8.4.4/32 dev lo
+}
+
+# From the server, inside the session: a connection from each source to the
+# host's port must be answered (1) or not (0). $1 says when; then 8.8.8.8's
+# and 8.8.4.4's expectation.
+assert_firewall_filters() {
+	ip route replace 8.8.4.4/32 dev "$local_if" src 198.18.0.2
+	for check in "8.8.8.8 $2" "8.8.4.4 $3"; do
+		source=${check% *}
+		seen=$(ip netns exec "$server_ns" python3 - "$source" "$firewall_port" <<'EOF'
+import socket, sys
+try:
+    conn = socket.create_connection(("198.18.0.2", int(sys.argv[2])), timeout=2, source_address=(sys.argv[1], 0))
+    print(conn.recv(64).decode())
+except OSError:
+    pass
+EOF
+)
+		want=
+		if [ "${check#* }" = "1" ]; then want=$source; fi
+		if [ "$seen" != "$want" ]; then
+			echo "$1: a TCP connection from $source inside the session: the host saw '$seen', want '$want'" >&2
+			api_post_plugin_action firewall status '{}' >&2 || true
+			dump_dataplane_state
+			exit 1
+		fi
+	done
+	echo "firewall $1: 8.8.8.8 allowed $2, 8.8.4.4 allowed $3"
+}
+
+# The keepalive's answers come back through the bound hook: it keeps
+# succeeding, on the same session.
+assert_firewall_keepalive() {
+	api_get_resource sessions keepalive >"$work_dir/keepalive-before.json"
+	before=$(sed -n 's/.*"updated_at":"\([^"]*\)".*/\1/p' "$work_dir/keepalive-before.json")
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		sleep 1
+		api_get_resource sessions keepalive >"$work_dir/keepalive-after.json"
+		after=$(sed -n 's/.*"updated_at":"\([^"]*\)".*/\1/p' "$work_dir/keepalive-after.json")
+		if [ "$after" != "$before" ]; then break; fi
+	done
+	api_get_resource sessions last >"$work_dir/session-after-keepalive.json"
+	if [ "$after" = "$before" ] || ! grep -q '"phase":"keepalive_ok"' "$work_dir/keepalive-after.json" ||
+		! session_is_up "$work_dir/session-after-keepalive.json" ||
+		[ "$(session_generation "$work_dir/session-after-keepalive.json")" != "$(session_generation "$work_dir/session.json")" ]; then
+		echo "the session's keepalive does not work with the firewall bound" >&2
+		cat "$work_dir/keepalive-after.json" "$work_dir/session-after-keepalive.json" >&2
+		dump_dataplane_state
+		exit 1
+	fi
+	echo "firewall: keepalive $before -> $after"
+}
+
+assert_firewall_counted() {
+	api_post_plugin_action firewall status '{}' >"$work_dir/firewall-status.json"
+	python3 - "$work_dir/firewall-status.json" <<'EOF'
+import json, sys
+counters = [policy["counters"] for policy in json.load(open(sys.argv[1]))["result"]["policies"]]
+passed, dropped = (sum(entry[name] for entry in counters) for name in ("pass", "drop"))
+print(f"firewall counters: {passed} passed, {dropped} dropped")
+sys.exit(0 if passed and dropped else "the firewall counted no pass or no drop")
+EOF
+}
+
 # Prints the packets the TC core has sent from fast-path records so far.
 flow_cache_hits() {
 	fetch_kernel_runtime "$work_dir/kernel-runtime-hits.json"
@@ -905,8 +1129,17 @@ run_lan_traffic() {
 	ip netns add "$client_ns"
 	ip link set "$lan_peer" netns "$client_ns"
 	ip netns exec "$client_ns" ip link set lo up
-	ip netns exec "$client_ns" ip addr add 192.0.2.2/24 dev "$lan_peer"
 	ip netns exec "$client_ns" ip link set "$lan_peer" up
+	# The LAN hands on the DNS servers the session negotiated.
+	lease=$(lan_dhcp_lease)
+	echo "LAN DHCPv4 lease: $lease"
+	if [ "$lease" != "192.0.2.2/24 192.0.2.1 192.0.2.53,192.0.2.54" ]; then
+		echo "the LAN client's lease is wrong, want 192.0.2.2/24 192.0.2.1 192.0.2.53,192.0.2.54" >&2
+		cat "$work_dir/lan-status.json" >&2
+		tail -100 "$work_dir/veer.log" >&2
+		exit 1
+	fi
+	ip netns exec "$client_ns" ip addr add "${lease%% *}" dev "$lan_peer"
 	ip netns exec "$client_ns" ip route replace default via 192.0.2.1 dev "$lan_peer"
 	if [ "$VEER_PPPOE_BLACKBOX_FLOW_CACHE" = "1" ]; then
 		# The records live in the core's flow entries; the TC engine reports
@@ -1156,6 +1389,8 @@ run_blackbox() {
 	start_pppoe_server
 	build_veer_binary
 	start_veer
+	# The firewall first, as on a router that dials after boot.
+	if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then start_firewall; fi
 
 	wan_boundary_fields="\"routes\": [{\"dst\":\"8.8.8.8/32\",\"dev\":$(json_string "$local_if"),\"src\":\"198.18.0.2\"}]"
 	if [ "$VEER_PPPOE_BLACKBOX_STEADY_SECONDS" != "0" ]; then
@@ -1227,6 +1462,15 @@ EOF
   "keepalive_interval_ms": 2000,
 EOF
 )
+	elif [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then
+		keepalive_test_fields=$(cat <<'EOF'
+  "keepalive_interval_ms": 500,
+  "keepalive_failure_threshold": 2,
+  "keepalive_failure_grace_ms": 0,
+  "keepalive_confirm_timeout_ms": 250,
+  "auto_redial": false,
+EOF
+)
 	elif [ "$VEER_PPPOE_BLACKBOX_TEST_AUTO_REDIAL" = "1" ]; then
 		# Silence is found in about 10 s; the AC's PADT or Terminate-Request
 		# at once through the session_end ring, so the trigger tells the two apart.
@@ -1276,7 +1520,7 @@ EOF
 	api_get_plugin_resource wan_core status blackbox >"$work_dir/wan-status.json"
 	grep -q '"segmentation_ready":true' "$work_dir/wan-status.json"
 	grep -q '"noarp_ready":true' "$work_dir/wan-status.json"
-	if ip -details link show dev "$wan_host" | grep -q 'prog/xdp'; then
+	if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "0" ] && ip -details link show dev "$wan_host" | grep -q 'prog/xdp'; then
 		echo "PPPoE TC path unexpectedly attached XDP to $wan_host" >&2
 		exit 1
 	fi
@@ -1313,7 +1557,10 @@ EOF
   "wan_egress_interface": $(json_string "$local_if"),
   "protocol": "tcp+udp+icmp",
   "auto_egress_nat": true,
-  "dhcpv4_enabled": false
+  "dhcpv4_enabled": true,
+  "dhcpv4_pool_start": "192.0.2.2",
+  "dhcpv4_pool_end": "192.0.2.2",
+  "dns_mode": "auto"
 }
 EOF
 )
@@ -1397,6 +1644,14 @@ EOF
 	if [ "$VEER_PPPOE_BLACKBOX_LAN_TRAFFIC" = "1" ]; then
 		run_lan_traffic
 	fi
+	if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then
+		assert_firewall_filters "bound before the dial" 1 0
+		firewall_policy 8.8.8.8/32 8.8.4.4/32
+		assert_firewall_filters "with both sources allowed" 1 1
+		firewall_policy 8.8.8.8/32
+		assert_firewall_filters "with one of them taken back" 1 0
+		assert_firewall_keepalive
+	fi
 	api_post_action traffic_stats '{"profile_key":"blackbox"}' >"$work_dir/traffic-after.json"
 	grep -q '"available":true' "$work_dir/traffic-after.json"
 	grep -Eq '"rx_bytes":[1-9][0-9]*' "$work_dir/traffic-after.json"
@@ -1454,6 +1709,10 @@ EOF
 	if ! ping -I "$local_if" -c 3 -W 2 8.8.8.8; then
 		dump_dataplane_state
 		exit 1
+	fi
+	if [ "$VEER_PPPOE_BLACKBOX_FIREWALL" = "1" ]; then
+		assert_firewall_filters "after a redial" 1 0
+		assert_firewall_counted
 	fi
 	api_post_action disconnect "{\"profile_key\":\"blackbox\",\"interface\":$(json_string "$wan_host")}" >"$work_dir/redial-disconnect-action.json"
 	wait_for_session_disconnected

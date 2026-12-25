@@ -290,8 +290,8 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: privileged (${{ matrix.part }})
     runs-on: ubuntu-latest
-    # plugins: the in-process plugin tests, LAN core and the network service
-    # stop; pppoe: five PPPoE black-box runs; system: the firewall system and
+    # plugins: the in-process plugin tests and the network service stop;
+    # pppoe: six PPPoE black-box runs; system: the firewall system and
     # coexistence tests and PPPoE's automatic redial (about 4 minutes each).
     timeout-minutes: 30
     strategy:
