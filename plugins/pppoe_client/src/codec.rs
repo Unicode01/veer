@@ -651,10 +651,29 @@ pub fn parse_ipv6_udp(payload_hex: &str) -> Option<Udp6> {
 #[derive(Clone, Debug)]
 pub struct Icmp6 {
     pub src: String,
-    pub dst: String,
+    pub hop_limit: u8,
+    pub checksum_ok: bool,
     pub ty: u64,
     pub code: u64,
     pub body_hex: String,
+}
+
+impl Icmp6 {
+    /// Whether a neighbour on the link sent it, as RFC 4861 (6.1.2) asks of a
+    /// router advertisement: every router on the way lowers the hop limit, so
+    /// nothing from further away arrives with 255.
+    pub fn from_neighbour(&self) -> bool {
+        self.hop_limit == 255 && self.code == 0 && self.checksum_ok && is_link_local(&self.src)
+    }
+}
+
+fn is_link_local(address: &str) -> bool {
+    address.parse::<std::net::Ipv6Addr>().is_ok_and(|address| address.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// Whether both are the same address, however they are written.
+pub fn same_ipv6(a: &str, b: &str) -> bool {
+    a.parse::<std::net::Ipv6Addr>().is_ok_and(|a| b.parse() == Ok(a))
 }
 
 pub fn parse_ipv6_icmp(payload_hex: &str) -> Option<Icmp6> {
@@ -667,9 +686,14 @@ pub fn parse_ipv6_icmp(payload_hex: &str) -> Option<Icmp6> {
     if end < 44 {
         return None;
     }
+    let mut summed = bytes[8..40].to_vec();
+    summed.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    summed.extend_from_slice(&[0, 0, 0, 58]);
+    summed.extend_from_slice(&bytes[40..end]);
     Some(Icmp6 {
         src: ipv6_bytes_to_text(&bytes[8..24]),
-        dst: ipv6_bytes_to_text(&bytes[24..40]),
+        hop_limit: bytes[7],
+        checksum_ok: end == 40 + payload_len && ones_complement_checksum(&summed) == 0,
         ty: bytes[40] as u64,
         code: bytes[41] as u64,
         body_hex: bytes_to_hex(&bytes[44..end]),
@@ -745,12 +769,6 @@ pub struct Dhcp6Option {
     pub options: Vec<Dhcp6Option>,
 }
 
-impl Dhcp6Option {
-    pub fn to_value(&self) -> Value {
-        json!({"code": self.code, "value_hex": self.value_hex, "options": self.options.iter().map(Dhcp6Option::to_value).collect::<Vec<_>>()})
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Dhcp6 {
     pub message_type: u64,
@@ -766,7 +784,20 @@ pub fn parse_dhcpv6(payload_hex: &str) -> Dhcp6 {
     Dhcp6 { message_type: bytes[0] as u64, transaction_id: bytes_to_hex(&bytes[1..4]), options: parse_dhcpv6_options(&bytes[4..]) }
 }
 
-pub fn parse_dhcpv6_options(bytes: &[u8]) -> Vec<Dhcp6Option> {
+/// The options of a message, those of its IAs with them.
+fn parse_dhcpv6_options(bytes: &[u8]) -> Vec<Dhcp6Option> {
+    let mut out = dhcpv6_option_list(bytes);
+    for option in &mut out {
+        if option.code == DHCPV6_OPT_IA_NA || option.code == DHCPV6_OPT_IA_PD {
+            // An IA holds no other IA, so this goes no deeper, whatever the
+            // message says.
+            option.options = dhcpv6_option_list(hex_to_bytes(&option.value_hex).get(12..).unwrap_or_default());
+        }
+    }
+    out
+}
+
+fn dhcpv6_option_list(bytes: &[u8]) -> Vec<Dhcp6Option> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos + 4 <= bytes.len() {
@@ -776,9 +807,7 @@ pub fn parse_dhcpv6_options(bytes: &[u8]) -> Vec<Dhcp6Option> {
         if pos + len > bytes.len() {
             break;
         }
-        let value = &bytes[pos..pos + len];
-        let nested = if (code == DHCPV6_OPT_IA_NA || code == DHCPV6_OPT_IA_PD) && value.len() >= 12 { parse_dhcpv6_options(&value[12..]) } else { Vec::new() };
-        out.push(Dhcp6Option { code, value_hex: bytes_to_hex(value), options: nested });
+        out.push(Dhcp6Option { code, value_hex: bytes_to_hex(&bytes[pos..pos + len]), options: Vec::new() });
         pos += len;
     }
     out
@@ -936,6 +965,10 @@ pub fn dhcpv6_lease_has_binding(lease: &Value) -> bool {
 }
 
 const INFINITE_LIFETIME: f64 = 4294967295.0;
+/// A renewal is stored and applied, so a lease that asks for one every second
+/// would keep the disk busy: it is renewed no sooner than this, and one that
+/// does not last twice as long is refused.
+const MIN_RENEW_SECONDS: f64 = 30.0;
 
 /// Whether the lease holds something that never has to be renewed.
 pub fn dhcpv6_lease_never_ends(lease: &Value) -> bool {
@@ -967,11 +1000,14 @@ pub fn dhcpv6_lease_timing(lease: &Value) -> std::result::Result<(f64, f64, f64)
         if valid != INFINITE && ((t1 > 0.0 && t1 >= valid) || (t2 > 0.0 && t2 >= valid)) {
             return Err(format!("{ty} has renewal timers outside its valid lifetime"));
         }
+        if valid < 2.0 * MIN_RENEW_SECONDS {
+            return Err(format!("{ty} lasts only {valid} seconds"));
+        }
         if t1 > 0.0 {
-            renew.push(t1);
+            renew.push(t1.max(MIN_RENEW_SECONDS));
         }
         if t2 > 0.0 {
-            rebind.push(t2);
+            rebind.push(t2.max(MIN_RENEW_SECONDS));
         }
         if valid != INFINITE {
             expires.push(valid);

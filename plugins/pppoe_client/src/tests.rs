@@ -2,9 +2,10 @@
 //! host did: the access concentrator behind the raw-L2 calls, WAN Core's
 //! wan.adapter service, the links, the eBPF maps, secrets and crypto.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use veer_plugin::testing::fuzz::{self, Fuzz};
 use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{js, json, MsgKind, Outcome, Value};
 
@@ -144,6 +145,16 @@ struct Opts {
     direct: bool,
     // The host offers worker timers (control.worker_timers.v1).
     worker_timers: bool,
+    /// Once its IPCP is open the AC passes on what the Internet sends to the
+    /// line's address: more than any receive takes, and this many frames of
+    /// it before each of its own.
+    traffic: usize,
+    /// The AC answers each LCP Configure-Ack with another Configure-Request.
+    lcp_never_settles: bool,
+    /// What else arrives before the router advertisement.
+    before_router_advertisement: Vec<Value>,
+    /// What else arrives before a DHCPv6 answer.
+    before_dhcpv6: Vec<Value>,
 }
 
 fn auth(auth: &'static str) -> Opts {
@@ -227,11 +238,47 @@ struct World {
     // Another access concentrator (MAC, session id) answers from now on, as
     // when a redial reaches a different BRAS.
     peer: Option<(&'static str, u64)>,
+    /// Damages some of the frames the access concentrator sends.
+    noise: Option<Fuzz>,
+    /// What waits behind the traffic of `Opts::traffic`.
+    behind_traffic: VecDeque<Value>,
+    client_link_local: String,
+    client_lcp_acks: u32,
 }
 
 impl World {
+    /// The frames a receive gets when traffic arrives with them.
+    fn among_traffic(&mut self, req: &Value, frames: Vec<Value>) -> Vec<Value> {
+        if self.o.traffic == 0 || !self.client_ipcp_acked {
+            return frames;
+        }
+        let packet = |n: usize| session_frame(0x0021, &format!("45000020{n:04x}000040110000cb007109640000010035d431000c0000deadbeef"));
+        for frame in frames {
+            let traffic = self.o.traffic;
+            self.behind_traffic.extend((0..traffic).map(packet));
+            self.behind_traffic.push_back(frame);
+        }
+        let limit = js::number(js::or(js::get(req, "max_frames"), &json!(1))) as usize;
+        let mut out: Vec<Value> = self.behind_traffic.drain(..limit.min(self.behind_traffic.len())).collect();
+        out.extend((out.len()..limit).map(packet));
+        out
+    }
+
     /// Frames as the current access concentrator sends them.
-    fn as_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
+    fn as_peer(&mut self, mut frames: Vec<Value>) -> Vec<Value> {
+        if let Some(fuzz) = &mut self.noise {
+            for frame in &mut frames {
+                if fuzz.one_in(3) {
+                    let mut bytes = hex_to_bytes(&js::text(&frame["payload_hex"]));
+                    // Mostly past the PPPoE header, which only says whose
+                    // frame it is.
+                    let kept = if fuzz.one_in(4) { 0 } else { 6.min(bytes.len()) };
+                    let damaged = fuzz.damaged(&bytes[kept..]);
+                    bytes.splice(kept.., damaged);
+                    frame["payload_hex"] = json!(bytes_to_hex(&bytes));
+                }
+            }
+        }
         let Some((mac, session_id)) = self.peer else {
             return frames;
         };
@@ -440,7 +487,8 @@ impl World {
             dhcpv6_option(25, &ia_pd),
             dhcpv6_option(23, dns)
         );
-        session_frame(PPP_IPV6, &ipv6_udp("fe80::2", "fe80::1", 547, 546, &payload).unwrap())
+        let client = if self.client_link_local.is_empty() { "fe80::1" } else { &self.client_link_local };
+        session_frame(PPP_IPV6, &ipv6_udp("fe80::2", client, 547, 546, &payload).unwrap())
     }
 
     /// The access concentrator's answer to one exchange.
@@ -510,6 +558,12 @@ impl World {
             }
             return frames;
         }
+        if parsed.protocol == PPP_LCP && cp.code == 2 {
+            self.client_lcp_acks += 1;
+            if self.o.lcp_never_settles {
+                return vec![session_frame(PPP_LCP, &cp_packet(1, self.client_lcp_acks as u64 & 0xff, &cp_option_u16(1, 1492)))];
+            }
+        }
         if parsed.protocol == PPP_LCP && cp.code == 2 && cp.identifier == PEER_LCP_ID {
             self.queue_peer_network_requests();
             return vec![];
@@ -527,7 +581,9 @@ impl World {
             let mut input = vec![cp.identifier as u8];
             input.extend_from_slice(b"chap-pass");
             input.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
-            assert_eq!(bytes_to_hex(&bytes[1..17]), bytes_to_hex(&md5(&input)), "CHAP response digest should match MD5(ID + password + challenge)");
+            if self.noise.is_none() {
+                assert_eq!(bytes_to_hex(&bytes[1..17]), bytes_to_hex(&md5(&input)), "CHAP response digest should match MD5(ID + password + challenge)");
+            }
             return vec![session_frame(PPP_CHAP, &cp_packet(3, cp.identifier, &string_hex("ok")))];
         }
         if parsed.protocol == PPP_IPCP && cp.code == 1 {
@@ -557,24 +613,39 @@ impl World {
         }
         if parsed.protocol == PPP_IPV6 {
             if parse_ipv6_icmp(&parsed.payload).is_some_and(|icmp| icmp.ty == 133) {
-                return vec![router_advertisement_frame()];
+                let mut frames = self.o.before_router_advertisement.clone();
+                frames.push(router_advertisement_frame());
+                return frames;
             }
             let packet = parse_ipv6_udp(&parsed.payload).expect("DHCPv6 test path should send IPv6/UDP");
             let dhcp = parse_dhcpv6(&packet.payload_hex);
+            self.client_link_local = packet.src;
             self.dhcpv6.push(dhcp.clone());
             assert!(!has_option(&dhcp, 20), "unsupported Reconfigure Accept must not be sent");
-            if dhcp.message_type == 1 || (!self.o.omit_iana && !self.o.dhcpv6_no_address) {
-                assert!(has_option(&dhcp, 3), "DHCPv6 should request IA_NA");
-            } else if self.o.dhcpv6_no_address {
-                assert!(!has_option(&dhcp, 3), "failed IA_NA must be omitted after Solicit");
+            // What the client asks for follows from what it was offered.
+            if self.noise.is_none() {
+                if dhcp.message_type == 1 || (!self.o.omit_iana && !self.o.dhcpv6_no_address) {
+                    assert!(has_option(&dhcp, 3), "DHCPv6 should request IA_NA");
+                } else if self.o.dhcpv6_no_address {
+                    assert!(!has_option(&dhcp, 3), "failed IA_NA must be omitted after Solicit");
+                }
+                let refused = dhcp.message_type == 3 && self.o.dhcpv6_no_prefix.contains(&2);
+                assert_eq!(has_option(&dhcp, 25), !refused, "DHCPv6 should request IA_PD, also again in a renewal without one");
             }
-            let refused = dhcp.message_type == 3 && self.o.dhcpv6_no_prefix.contains(&2);
-            assert_eq!(has_option(&dhcp, 25), !refused, "DHCPv6 should request IA_PD, also again in a renewal without one");
             if self.o.dhcpv6_timeout_types.contains(&dhcp.message_type) {
                 return vec![];
             }
             match dhcp.message_type {
-                1 => return vec![self.dhcpv6_frame(2, &dhcp.transaction_id)],
+                1 => {
+                    let mut frames = self.o.before_dhcpv6.clone();
+                    for frame in &mut frames {
+                        // Whoever sends it has seen the transaction id.
+                        let payload = js::text(&frame["payload_hex"]).replace("aabbcc", &dhcp.transaction_id);
+                        frame["payload_hex"] = json!(payload);
+                    }
+                    frames.push(self.dhcpv6_frame(2, &dhcp.transaction_id));
+                    return frames;
+                }
                 3 => return vec![self.dhcpv6_frame(7, &dhcp.transaction_id)],
                 5 => {
                     assert!(has_option(&dhcp, 2), "Renew must include Server Identifier");
@@ -804,6 +875,7 @@ const HOST: &[(&str, HostFn)] = &[
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
+        let frames = w.among_traffic(&arg(a, 0), frames);
         Ok(Value::Array(w.as_peer(frames)))
     }),
     ("net.l2.recv", |w, a| {
@@ -822,6 +894,7 @@ const HOST: &[(&str, HostFn)] = &[
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
+        let frames = w.among_traffic(&arg(a, 0), frames);
         Ok(Value::Array(w.as_peer(frames)))
     }),
 ];
@@ -1665,7 +1738,8 @@ fn a_withdrawn_prefix_is_given_up_at_once() {
 /// names the old one again, has none or says nothing of it in between.
 #[test]
 fn a_prefix_that_was_taken_back_is_asked_for_until_there_is_another() {
-    let answers: [(&str, fn(&mut Opts)); 2] = [
+    type Change = fn(&mut Opts);
+    let answers: [(&str, Change); 2] = [
         ("the old one, taken back", |_| {}),
         ("none", |o| {
             o.dhcpv6_prefix_withdrawn = false;
@@ -4204,4 +4278,149 @@ fn upgrade_restore_does_not_poison_feature_probing_and_worker_disconnect_clears_
     t.w().padt_send_error = "link is down".to_string();
     t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
     assert!(t.h.fake.local_timer("lcp_echo").is_none(), "fail-closed disconnect must clear worker local lcp_echo timer");
+}
+
+/// A router advertisement of another router, sent as given.
+fn other_advertisement(src: &str, hop_limit: u64, code: u64) -> Value {
+    let prefix_info = format!("030440c0{}{}{}20010db8dead00010000000000000000", u32hex(7200), u32hex(3600), u32hex(0));
+    let rdnss = format!("19030000{}20010db8dead00000000000000000053", u32hex(600));
+    let body = format!("40000708{}{}{prefix_info}{rdnss}", u32hex(0), u32hex(0));
+    session_frame(PPP_IPV6, &ipv6_icmp(src, "fe80::11:2233:4455:6677", 134, code, &body, hop_limit).unwrap())
+}
+
+/// Whatever is sent to an address behind the line arrives in the session as
+/// well: only a neighbour's word counts for a router advertisement.
+#[test]
+fn router_advertisements_from_beyond_the_link_are_ignored() {
+    let mut damaged = other_advertisement("fe80::9", 255, 0);
+    let payload = js::text(&damaged["payload_hex"]);
+    damaged["payload_hex"] = json!(format!("{}ff", &payload[..payload.len() - 2]));
+    let others = vec![
+        other_advertisement("2001:db8:bad::1", 52, 0),
+        other_advertisement("2001:db8:bad::1", 255, 0),
+        other_advertisement("fe80::9", 52, 0),
+        other_advertisement("fe80::9", 255, 1),
+        damaged,
+    ];
+    let mut t = T::new(Opts { before_router_advertisement: others, ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({})));
+    let ra = t.data("sessions", "last")["ipv6_ra"].clone();
+    assert_eq!((&ra["router"], &ra["dns_servers"]), (&json!("fe80::2"), &json!(["2001:4860:4860::8888"])), "{ra}");
+    assert_eq!(ra["prefix"], "2001:db8:cafe:1::/64");
+}
+
+#[test]
+fn dhcpv6_answers_to_another_address_are_ignored() {
+    let ia_pd = format!("{}{}{}{}", u32hex(1), u32hex(1800), u32hex(2880), dhcpv6_option(26, &format!("{}{}3820010db8bad000000000000000000000", u32hex(3600), u32hex(7200))));
+    let payload = format!("02aabbcc{}{}", dhcpv6_option(2, "00030001020000000099"), dhcpv6_option(25, &ia_pd));
+    let forged = session_frame(PPP_IPV6, &ipv6_udp("2001:db8:bad::1", "2001:db8:cafe::1", 547, 546, &payload).unwrap());
+    let mut t = T::new(Opts { before_dhcpv6: vec![forged], ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({})));
+    let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+    assert_eq!(lease["server_id"], "00030001020000000002", "{lease}");
+}
+
+/// A peer that never settles does not hold a dial until the host ends it.
+#[test]
+fn a_peer_that_asks_for_lcp_options_without_end_ends_the_dial() {
+    let mut t = T::new(Opts { lcp_never_settles: true, ..auth("none") });
+    let started = std::time::Instant::now();
+    let error = t.fails("dial", plain_dial(json!({"auth": "none"})));
+    assert!(error.contains("LCP options"), "{error}");
+    assert_eq!(t.w().client_lcp_acks, 20);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// The Internet goes on sending to the line's address while it redials.
+#[test]
+fn traffic_during_the_dial_does_not_count_as_an_answer() {
+    let mut t = T::new(Opts { ipcp_dns: true, traffic: 100, ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({"request_ipv6_address": true})));
+    let session = t.data("sessions", "last");
+    assert_eq!((&session["ipcp"]["up"], &session["ipv6cp"]["up"]), (&json!(true), &json!(true)), "{session}");
+    assert_eq!(session["dhcpv6_pd"]["prefix"], "2001:db8:1234::/56", "{}", session["dhcpv6_pd"]);
+    assert_eq!(session["ipv6_ra"]["router"], "fe80::2");
+}
+
+#[test]
+fn a_lease_is_not_renewed_every_second() {
+    let timing = |t1: u64, t2: u64, valid: u64| {
+        dhcpv6_lease_timing(&json!({"ia_states": [{"type": "ia_pd", "t1": t1, "t2": t2, "valid_lifetime": valid}]}))
+    };
+    assert_eq!(timing(1, 2, 3600), Ok((30.0, 30.0, 3600.0)));
+    assert_eq!(timing(0, 0, 60), Ok((30.0, 48.0, 60.0)));
+    assert!(timing(1, 2, 3).unwrap_err().contains("3 seconds"));
+    assert_eq!(timing(1800, 2880, 7200), Ok((1800.0, 2880.0, 7200.0)));
+}
+
+/// What the codec makes of a frame's bytes, as the callers go through it.
+fn read_frame(bytes: &[u8]) {
+    let frame = json!({"payload_hex": bytes_to_hex(bytes), "src_mac": AC_MAC});
+    if let Ok(discovery) = parse_discovery_frame(&frame) {
+        assert!(discovery.tags.iter().map(|tag| 4 + tag.value_hex.len() / 2).sum::<usize>() <= bytes.len());
+        let _ = (tag_summary(&discovery.tags), first_tag_text(&discovery, TAG_AC_NAME));
+    }
+    let Ok(session) = parse_session_frame(&frame) else { return };
+    let cp = parse_cp(&session.payload);
+    assert!(cp.data_hex.len() <= session.payload.len());
+    let options = parse_cp_options(&cp.data_hex);
+    let _ = (first_cp_ipv4_option(&options, 3), first_cp_hex_option(&options, 1));
+    let _ = parse_ipv6_icmp(&session.payload);
+    if let Some(packet) = parse_ipv6_udp(&session.payload) {
+        let reply = parse_dhcpv6(&packet.payload_hex);
+        let lease = stamp_dhcpv6_lease(dhcpv6_lease_data(&reply.options), now());
+        let _ = (dhcpv6_lease_timing(&lease), dhcpv6_top_level_status(&reply.options), dhcpv6_lease_never_ends(&lease));
+        assert!(reply.options.iter().flat_map(|option| &option.options).all(|option| option.options.is_empty()));
+    }
+}
+
+#[test]
+fn damaged_frames() {
+    let world = World::default();
+    let reply = world.dhcpv6_frame(7, "010203");
+    let valid: Vec<Vec<u8>> = [
+        discovery_frame(CODE_PADO, 0, &[tag_string(TAG_AC_NAME, "ac"), tag_string(TAG_SERVICE_NAME, ""), tag_hex(TAG_HOST_UNIQ, "0102030405060708")]),
+        session_frame(PPP_LCP, &cp_packet(1, 1, &format!("{}{}", cp_option_u16(1, 1492), cp_option_hex(3, "c22305")))),
+        session_frame(PPP_IPCP, &cp_packet(3, 1, &format!("{}{}", cp_option_ipv4(3, "10.0.0.2"), cp_option_ipv4(129, "10.0.0.1")))),
+        router_advertisement_frame(),
+        reply,
+    ]
+    .iter()
+    .map(|frame| hex_to_bytes(&js::text(&frame["payload_hex"])))
+    .collect();
+    valid.iter().for_each(|bytes| read_frame(bytes));
+    fuzz::run("pppoe frames", 40_000, |fuzz| {
+        let which = fuzz.below(valid.len());
+        read_frame(&fuzz.damaged(&valid[which]));
+    });
+}
+
+/// An IA holds no other IA: a message of nothing else does not become a tree
+/// as deep as it is long.
+#[test]
+fn nested_dhcpv6_ias_go_one_level() {
+    let mut value = String::new();
+    while value.len() / 2 < 1400 {
+        value = dhcpv6_option(25, &format!("{}{value}", "00".repeat(12)));
+    }
+    let packet = ipv6_udp("fe80::2", "fe80::11:2233:4455:6677", 547, 546, &format!("07010203{value}")).unwrap();
+    read_frame(&hex_to_bytes(&js::text(&session_frame(PPP_IPV6, &packet)["payload_hex"])));
+}
+
+/// Whole dials with an access concentrator that sends some frames damaged:
+/// they end, with a session or an error.
+#[test]
+fn dials_with_damaged_frames() {
+    fuzz::run("pppoe dials", 150, |fuzz| {
+        let kind = *fuzz.pick(&[&"none", &"pap", &"chap", &"auto"]);
+        let mut t = T::new(Opts { ipcp_dns: true, echo_replies: true, ..auth(kind) });
+        t.w().noise = Some(Fuzz::new(fuzz.number()));
+        let mut payload = dhcpv6_payload(json!({"auth": if kind == "none" { "none" } else { "auto" }}));
+        if fuzz.one_in(3) {
+            payload["negotiate_ipv6"] = json!(false);
+        }
+        let _ = t.h.action("dial", payload);
+        t.w().noise = None;
+        t.deactivate();
+    });
 }
