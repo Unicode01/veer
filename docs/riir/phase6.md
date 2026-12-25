@@ -44,6 +44,7 @@ archive branch. Every step below needs the user's OK at the time.
    - (b) port the black-box tests to Rust (cargo integration tests that
      start the binary). Removes Go from CI entirely; the larger job.
    Proposal: (a) now, (b) as later work.
+   What (b) takes, test by test: [go-driver.md](go-driver.md).
 2. **The archive branch's name** (for example `go-archive`), and whether
    `riir-go-baseline` is pushed.
 
