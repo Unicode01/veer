@@ -969,7 +969,7 @@ fn an_l3_interface_is_marked_so_the_program_skips_ethernet_parsing() {
 
 #[test]
 fn an_ip_tunnel_is_an_l3_interface_although_it_shows_an_address() {
-    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "sit1", "gre1", "tnl6", "gretap1"]}}}}));
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "sit1", "gre1", "tnl6", "gretap1", "vti1", "vti6"]}}}}));
     // A tunnel's link-layer address is its local IP address.
     *env.links.lock().unwrap() = json!([
         {"name": "eth0", "ifindex": 2, "kind": "device", "mac": "02:00:00:00:00:02", "up": true},
@@ -977,6 +977,9 @@ fn an_ip_tunnel_is_an_l3_interface_although_it_shows_an_address() {
         {"name": "gre1", "ifindex": 7, "kind": "gre", "mac": "00:00:00:00", "up": true},
         {"name": "tnl6", "ifindex": 8, "kind": "ip6tnl", "mac": "20:01:0d:b8:00:00:00:00:00:00:00:00:00:00:00:01", "up": true},
         {"name": "gretap1", "ifindex": 9, "kind": "gretap", "mac": "02:00:00:00:00:09", "up": true},
+        // Behind IPsec, these keep the Ethernet header of the outer packet.
+        {"name": "vti1", "ifindex": 10, "kind": "vti", "mac": "cb:00:71:05", "up": true},
+        {"name": "vti6", "ifindex": 11, "kind": "vti6", "mac": "20:01:0d:b8:00:00:00:00:00:00:00:00:00:00:00:01", "up": true},
     ]);
     apply_accepting(&mut env);
     let tunnel = |ifindex: &str| (ifindex.to_string(), "02000000".to_string());
@@ -1686,9 +1689,29 @@ fn sources_that_policies_listed_do_not_keep_an_apply_out_of_a_full_map() {
     assert_eq!(env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.8"]})), json!({"added": 1}));
     assert_eq!(cidrs(&env, "api"), BTreeSet::from(["198.51.100.8/32".to_string()]));
 
+    // A listed address that becomes an element of the set itself is written
+    // over, not removed first: one transaction takes each key once.
+    env.fake().put_record("sets", "scanners", json!({"elements": ["192.0.2.0/24", "198.51.100.7", "2001:db8:0:fff::/64"]}), true);
+    fill(&env);
+    env.maps.lock().unwrap().get_mut("fw_sets").unwrap().insert(c::set_key(id, &cidr("2001:db8:0:fff::/64")), c::set_value(1.0, c::SET_KIND_POLICY));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert!(cidrs(&env, "static").contains("2001:db8:0:fff::/64"));
+
+    // Nor does a flooded set stay in the way of the rule set that drops it.
+    fill(&env);
+    env.fake().put_record("policies", "trap", policy(json!({"name": "trap", "ports": ["23"], "add_to_set": {"set": "found"}}))["data"].take(), true);
+    env.fake().put_record("sets", "found", json!({"elements": ["203.0.113.0/24"]}), true);
+    env.fake().put_record("settings", "default", settings_with(json!({"blocklists": ["found"], "baseline": {"bogon_sources": "reserved"}}))["data"].take(), true);
+    env.fake().delete_record("sets", "scanners");
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(cidrs(&env, "policy"), BTreeSet::new());
+    assert!(env.set_entries().iter().any(|entry| entry.1 == "203.0.113.0/24"));
+
     // A map full of what nobody but the administrator may remove says so.
     *env.set_capacity.lock().unwrap() = 1;
-    assert!(env.act_err("set_add", json!({"set": "scanners", "elements": ["198.51.100.9"]})).contains("no space left"));
+    assert!(env.act_err("set_add", json!({"set": "found", "elements": ["198.51.100.9"]})).contains("no space left"));
 }
 
 #[test]

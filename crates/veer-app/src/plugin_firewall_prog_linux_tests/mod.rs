@@ -629,6 +629,11 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         // A TCP first fragment that ends before the flags would carry a SYN
         // past the SYN limit, so it is evasive even from an allowed source.
         ("ipv4 first fragment hiding its tcp flags", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0x2000, Some(&rdp_bytes[..8])), 0, FW_VERDICT_DROP),
+        // Linux drops what is behind the last whole 8 bytes of it, and takes
+        // the flags from the next fragment.
+        ("ipv4 first fragment cut behind its tcp flags", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0x2000, Some(&rdp_bytes[..14])), 0, FW_VERDICT_DROP),
+        ("ipv4 first fragment of 15 bytes", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0x2000, Some(&rdp_bytes[..15])), 0, FW_VERDICT_DROP),
+        ("ipv4 first fragment of 16 bytes", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0x2000, Some(&rdp_bytes[..16])), 0, FW_VERDICT_PASS),
         ("ipv4 first fragment padded with zeros", padded(fw_ethernet(0x0800, &[], &short_v4), 0), 0, FW_VERDICT_DROP),
         ("ipv4 first fragment padded with an ACK", padded(fw_ethernet(0x0800, &[], &short_v4), 0x10), 0, FW_VERDICT_DROP),
         ("ipv4 first fragment padded in a pppoe session", padded(fw_pppoe(0x0021, &short_v4), 0x10), 0, FW_VERDICT_DROP),
@@ -713,8 +718,8 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         r.fatal(format!("slot 1 trusted = {got}, want 1"));
     }
     let got = r.counter(0, FW_CNT_EVASIVE);
-    if got != 10 {
-        r.fatal(format!("evasive drops = {got}, want 10"));
+    if got != 12 {
+        r.fatal(format!("evasive drops = {got}, want 12"));
     }
     if r.counter(1, FW_CNT_DROP) == 0 || r.counter(1, FW_CNT_PASS) == 0 {
         r.fatal("slot 1 counted no pass or no drop".into());

@@ -923,9 +923,12 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 		pkt->sport = ports->source;
 		/* The flags byte is the 14th of the TCP header. A first fragment
 		 * that ends before it hides a SYN from the limit: the host
-		 * reassembles it, so it is evasive like one that hides its ports. */
+		 * reassembles it, so it is evasive like one that hides its ports.
+		 * Linux keeps only whole blocks of 8 bytes of a fragment with more
+		 * to come: it takes the 14th from the next one unless this one
+		 * has 16. */
 		if (pkt->proto == FW_PROTO_TCP) {
-			if (fragmented && ip_end < off + 14)
+			if (fragmented && ip_end < off + 16)
 				return FW_PARSE_EVASIVE;
 			if (veer_bounds_ok(p, ports, 14))
 				pkt->tcp_flags = ((__u8 *)ports)[13];

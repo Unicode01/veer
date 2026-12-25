@@ -323,8 +323,13 @@ fn page_limit(value: &Value, fallback: u64, max: u64) -> u64 {
 /// The fw_ifaces mark of an interface with this link-layer address; none for
 /// one with Ethernet frames. PPP, WireGuard and tun have no address and hand
 /// over bare IP packets. So does an IP tunnel (sit, GRE, IPIP, ip6tnl), which
-/// shows its local IP address instead, of 4 or 16 bytes.
-fn l3_mark(mac: &str) -> Option<u64> {
+/// shows its local IP address instead, of 4 or 16 bytes. A vti shows one too,
+/// but IPsec leaves the Ethernet header of the packet around it in front.
+fn l3_mark(link: &Value) -> Option<u64> {
+    if matches!(js::string(g(link, "kind")).as_str(), "vti" | "vti6") {
+        return None;
+    }
+    let mac = js::string(js::or(g(link, "mac"), &json!("")));
     match mac.split(':').count() {
         6 if mac != "00:00:00:00:00:00" => None,
         4 | 16 => Some(IFACE_TUNNEL),
@@ -755,7 +760,7 @@ impl<'a> Fw<'a> {
             if !truthy(&link) || !ifindex.is_finite() || ifindex <= 0.0 {
                 continue;
             }
-            if let Some(mark) = l3_mark(&js::string(js::or(g(&link, "mac"), &json!("")))) {
+            if let Some(mark) = l3_mark(&link) {
                 marks.insert(compile::u32le(ifindex as u64), compile::u32le(mark));
             }
         }
@@ -866,7 +871,8 @@ impl<'a> Fw<'a> {
     ///
     /// Strangers decide how many elements add_to_set makes, and a full map
     /// takes nothing more (older kernels do not even overwrite), so only what
-    /// changes is written, and what policies listed gives way to it.
+    /// changes is written, and what policies listed gives way to it, first of
+    /// all in sets that the new rule set does without.
     fn sync_sets_before(&self, ruleset: &Ruleset) -> Result<Vec<String>> {
         let desired = compile::compile_sets(&ruleset.sets, &ruleset.settings.baseline)?;
         let mut known: HashSet<u64> = ruleset.sets.iter().map(|set| set.id as u64).collect();
@@ -885,15 +891,13 @@ impl<'a> Fw<'a> {
                 return;
             }
             let key = compile::decode_set_key(&key_hex);
-            match (key.filter(|key| known.contains(&key.id)), compile::decode_set_value(&value_hex)) {
-                (Some(_), Some(value)) if value.kind == "static" && wanted.is_none() => {
-                    stale.insert(key_hex);
-                }
-                (Some(_), Some(value)) if value.kind == "policy" => listed.push((value.expires_ms, key_hex)),
-                (Some(_), _) => {}
-                (None, _) => {
-                    stale.insert(key_hex);
-                }
+            let known = key.is_some_and(|key| known.contains(&key.id));
+            let kind = compile::decode_set_value(&value_hex);
+            if let Some(value) = kind.as_ref().filter(|value| value.kind == "policy" && wanted.is_none()) {
+                listed.push((if known { value.expires_ms } else { -1.0 }, key_hex.clone()));
+            }
+            if !known || kind.is_some_and(|value| value.kind == "static" && wanted.is_none()) {
+                stale.insert(key_hex);
             }
         })?;
         // An element that set_add made and an apply took over as a static one
@@ -2050,13 +2054,12 @@ impl<'a> Fw<'a> {
                 .iter()
                 .filter(|l| truthy(g(l, "name")) && js::string(g(l, "name")) != "lo")
                 .map(|l| {
-                    let mac = js::string(js::or(g(l, "mac"), &json!("")));
                     json!({
                         "name": l["name"],
                         "kind": js::or(g(l, "kind"), &json!("")),
                         "up": truthy(g(l, "up")),
                         "master": js::or(g(l, "master_name"), &json!("")),
-                        "l3": l3_mark(&mac).is_some(),
+                        "l3": l3_mark(l).is_some(),
                     })
                 })
                 .collect(),
