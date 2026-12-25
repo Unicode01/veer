@@ -2677,6 +2677,7 @@ dependencies = [
  "veer-managednet",
  "veer-model",
  "veer-netservice",
+ "veer-plugin",
  "veer-store",
  "veer-sys",
  "veer-unixcrypt",
@@ -2718,6 +2719,9 @@ dependencies = [
 [[package]]
 name = "veer-gocompat"
 version = "0.0.1"
+dependencies = [
+ "veer-plugin",
+]
 
 [[package]]
 name = "veer-icmp"
@@ -2754,6 +2758,7 @@ dependencies = [
  "serde_json",
  "veer-gocompat",
  "veer-model",
+ "veer-plugin",
  "veer-sys",
 ]
 
@@ -2903,6 +2908,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "veer-gocompat",
+ "veer-plugin",
 ]
 
 [[package]]
@@ -2916,6 +2922,7 @@ dependencies = [
  "tokio",
  "veer-gocompat",
  "veer-model",
+ "veer-plugin",
 ]
 
 [[package]]

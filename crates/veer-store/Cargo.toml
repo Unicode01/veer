@@ -20,4 +20,6 @@ rusqlite = { workspace = true, optional = true }
 veer-gocompat = { path = "../veer-gocompat" }
 
 [dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 serde_json.workspace = true

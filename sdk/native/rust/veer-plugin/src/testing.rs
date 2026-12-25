@@ -17,6 +17,8 @@ use serde_json::Value;
 
 use crate::host::{Host, HostBackend, LogLevel};
 
+pub mod fuzz;
+
 pub use crate::harness::{interrupt_everywhere, Adapter, FakeHost, Harness};
 pub use crate::maps::testing::MemoryMap;
 

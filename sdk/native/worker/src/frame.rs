@@ -124,4 +124,22 @@ mod tests {
         bytes[4 + 28] = 200;
         assert!(read_frame(&mut bytes.as_slice(), 1 << 20).is_err());
     }
+
+    /// A frame is refused or read as what it says, and what follows it in the
+    /// stream stays in its place.
+    #[test]
+    fn damaged_frames() {
+        veer_plugin::testing::fuzz::run("worker frames", 20_000, |fuzz| {
+            let (name, payload) = (fuzz.bytes(40), fuzz.bytes(200));
+            let valid = encode(CALL, fuzz.number() as u32, fuzz.number(), fuzz.number(), fuzz.number() as i32, &name, &payload);
+            let bytes = [fuzz.damaged(&valid), valid].concat();
+            let mut rest = bytes.as_slice();
+            while let Ok(frame) = read_frame(&mut rest, 4096) {
+                let again = encode(frame.kind, frame.instance, frame.id, frame.reference, frame.status, &frame.name, &frame.payload);
+                let end = bytes.len() - rest.len();
+                let read = &bytes[end - again.len()..end];
+                assert_eq!((&read[..5], &read[8..]), (&again[..5], &again[8..]));
+            }
+        });
+    }
 }

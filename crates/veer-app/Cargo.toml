@@ -159,6 +159,8 @@ harness = false
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 # Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
 # host's tests drive the plugin host API with small JavaScript plugins, as
 # the Go tests did with goja. Pure Rust; no default features (Temporal,
