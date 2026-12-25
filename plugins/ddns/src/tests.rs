@@ -339,6 +339,19 @@ fn credential_redaction_strips_all_secret_fields() {
     };
     assert_eq!(creds.redact("at ?token=a%2Bb%2Fc%3Ddd: refused"), "at ?token=[redacted]: refused");
     assert_eq!(creds.redact("at https://hooks.example.com/a+b/c=dd/SECRET99"), "at [redacted]");
+
+    // What a service repeats of a request need not be the value as entered.
+    let creds = Credentials {
+        login_token: "12345, dnspod-token".to_string(),
+        auth_header_value: "Bearer header-token".to_string(),
+        basic_user: "me".to_string(),
+        basic_password: "pass word".to_string(),
+        ..Credentials::default()
+    };
+    let sent = format!("Basic {} / {} / header-token / dnspod-token / Bearer", base64_encode(b"me:pass word"), "pass word");
+    assert_eq!(creds.redact(&sent), "Basic [redacted] / [redacted] / [redacted] / [redacted] / Bearer");
+    let user_only = Credentials { basic_user: "someone".to_string(), ..Credentials::default() };
+    assert_eq!(user_only.redact("no user someone"), "no user someone");
 }
 
 // ---- Provider end-to-end flows

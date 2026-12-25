@@ -199,6 +199,41 @@ fn a_check_that_failed_for_one_address_family_is_repeated() {
     }
 }
 
+/// A webhook does not say what its record has: it is sent an address again
+/// only after a failure, and a service may take a repeated one for abuse.
+#[test]
+fn a_failed_update_of_one_address_family_does_not_repeat_the_other() {
+    let net = Net::new(false);
+    let store = Store::of(&net.env);
+    let refuse = Arc::new(Mutex::new(true));
+    let (sent, refused) = (net.sent.clone(), refuse.clone());
+    net.env.set_http(move |req| {
+        let ip = req["url"].as_str().unwrap().rsplit('=').next().unwrap().replace("%3A", ":");
+        let status = if ip.contains(':') && *refused.lock().unwrap() { 500 } else { 200 };
+        sent.lock().unwrap().push(ip);
+        Ok(json!({"status_code": status, "body_text": ""}))
+    });
+    net.env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    net.put("wh", webhook("eth0", "both", 300));
+    let mut h = net.env.harness();
+    h.reconcile().unwrap();
+    assert_eq!(net.sent(), ["9.9.9.9", "2606:4700::9"]);
+    net.pass_after(&mut h, net.wait());
+    assert_eq!(net.sent(), ["2606:4700::9"]);
+
+    // The state of an earlier version does not say which family failed.
+    store.kv.lock().unwrap().get_mut("ddns_state_wh").unwrap().as_object_mut().unwrap().remove("failed_families");
+    net.pass_after(&mut h, net.wait());
+    assert_eq!(net.sent(), ["9.9.9.9", "2606:4700::9"]);
+
+    *refuse.lock().unwrap() = false;
+    net.pass_after(&mut h, net.wait());
+    assert_eq!(net.sent(), ["2606:4700::9"]);
+    assert_eq!(net.env.fake.data("status", "wh")["state"], "synced");
+    net.pass_after(&mut h, 300);
+    assert!(net.sent().is_empty());
+}
+
 /// Behind another router nothing here tells that its line is back.
 #[test]
 fn the_end_of_an_outage_is_found_within_the_interval() {

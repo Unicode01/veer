@@ -7,7 +7,7 @@ use veer_plugin::js::{self, get as g};
 use veer_plugin::netconf::iface_name;
 use veer_plugin::{bail, json, Result, Value};
 
-use crate::crypto::{hex_encode, percent_encode, sha256};
+use crate::crypto::{base64_encode, hex_encode, percent_encode, sha256};
 
 pub const MAX_PROFILES: usize = 32;
 pub const MIN_TTL: u32 = 60;
@@ -453,22 +453,28 @@ impl Credentials {
     /// Replaces the secret values occurring in `text`, also in the form they
     /// have in a URL, with `[redacted]`.
     pub fn redact(&self, text: &str) -> String {
+        // A service that repeats what it was sent may show a part of a value
+        // (the token after "Bearer" or the ID), or what was made of two.
+        let basic = base64_encode(format!("{}:{}", self.basic_user, self.basic_password).as_bytes());
         let mut out = text.to_string();
         for secret in [
             // First: another one can be a part of it.
-            &self.webhook_url,
+            self.webhook_url.as_str(),
             &self.api_token,
             &self.api_key,
             &self.access_key_secret,
             &self.secret_key,
             &self.login_token,
+            self.login_token.split_once(',').map_or("", |(_, token)| token.trim()),
             &self.huawei_secret_key,
             &self.auth_header_value,
+            self.auth_header_value.split_whitespace().next_back().unwrap_or(""),
+            if self.basic_password.is_empty() { "" } else { &basic },
             &self.basic_password,
             &self.secret_token,
         ] {
             if secret.len() >= 4 {
-                out = out.replace(secret.as_str(), "[redacted]").replace(&percent_encode(secret), "[redacted]");
+                out = out.replace(secret, "[redacted]").replace(&percent_encode(secret), "[redacted]");
             }
         }
         out

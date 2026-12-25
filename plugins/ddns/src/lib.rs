@@ -240,6 +240,13 @@ impl Ddns {
     }
 }
 
+/// Whether the last update of a family ("ipv4", "ipv6") failed. States of
+/// earlier versions do not say which one it was: both, then.
+fn family_failed(state: &Value, family: &str) -> bool {
+    g(state, "consecutive_failures").as_u64().unwrap_or(0) > 0
+        && g(state, "failed_families").as_array().is_none_or(|failed| failed.iter().any(|name| name.as_str() == Some(family)))
+}
+
 /// What a write or a step failed with, if none before it did.
 fn first_error(result: &mut Result<()>, next: Result<()>) {
     if result.is_ok() {
@@ -720,6 +727,13 @@ impl Ddns {
             (if any_updated { "synced" } else { "unchanged" }, 0, 0, String::new())
         };
 
+        // One that was not tried this time stays as it was.
+        let mut failed_families = vec!["ipv4", "ipv6"];
+        failed_families.retain(|family| match outcomes.iter().find(|item| js::text(g(item, "family")) == *family) {
+            Some(item) => js::text(g(item, "result")) == "error",
+            None => consecutive_failures > 0 && (outcomes.is_empty() || family_failed(&prev, family)),
+        });
+
         let next_state = json!({
             "state": state_label,
             "target": target,
@@ -732,6 +746,7 @@ impl Ddns {
             "last_success_at": last_success_at,
             "last_error": last_error,
             "consecutive_failures": consecutive_failures,
+            "failed_families": failed_families,
             "next_retry_at": next_retry_at,
         });
         if let Some(plan) = self.plans.get_mut(&key) {
@@ -1136,11 +1151,11 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool, answ
     let last_v6 = js::text(g(&prev, "last_ipv6"));
     let target = profile.target(&creds);
     // Whether the provider has to be asked even for an address it was sent.
-    let ask = force || g(&prev, "consecutive_failures").as_u64().unwrap_or(0) > 0 || js::text(g(&prev, "target")) != target;
+    let ask = force || js::text(g(&prev, "target")) != target;
     let mut outcomes = Vec::new();
 
     if let Some(v4) = detected.ipv4 {
-        if !ask && ipv4_str == last_v4 {
+        if !ask && !family_failed(&prev, "ipv4") && ipv4_str == last_v4 {
             outcomes.push(
                 UpdateOutcome {
                     family: RecordFamily::A,
@@ -1170,7 +1185,7 @@ fn execute_profile_sync(host: &Host, key: &str, trigger: &str, force: bool, answ
     }
 
     if let Some(v6) = detected.ipv6 {
-        if !ask && ipv6_str == last_v6 {
+        if !ask && !family_failed(&prev, "ipv6") && ipv6_str == last_v6 {
             outcomes.push(
                 UpdateOutcome {
                     family: RecordFamily::Aaaa,
