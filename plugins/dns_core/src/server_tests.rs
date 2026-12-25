@@ -10,7 +10,7 @@ use crate::wire::BlockResponse;
 use crate::wire::testing::*;
 use crate::wire::{answer_records, parse_query, parse_response, FLAG_RD, RCODE_NOTIMP, RCODE_REFUSED, TYPE_A, TYPE_AAAA, TYPE_OPT};
 use std::net::{IpAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use veer_plugin::testing::{MemoryMap, MockHost};
@@ -21,6 +21,16 @@ mod secure;
 const WAIT: Duration = Duration::from_secs(5);
 
 type Answers = Arc<dyn Fn(&[u8], usize) -> Vec<Vec<u8>> + Send + Sync>;
+
+/// The same free port for UDP and TCP; another program may hold one for TCP.
+fn both_ports() -> (StdUdpSocket, StdTcpListener) {
+    loop {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        if let Ok(listener) = StdTcpListener::bind(socket.local_addr().unwrap()) {
+            return (socket, listener);
+        }
+    }
+}
 
 /// A fake upstream server. `udp` gets every datagram and how many came
 /// before it, and returns the datagrams to send back; `tcp` does the same
@@ -46,14 +56,7 @@ impl FakeUpstream {
     }
 
     fn start(udp: Answers, tcp: Option<Answers>) -> FakeUpstream {
-        // The same port for both; another program may hold it for TCP.
-        let (socket, listener) = loop {
-            let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-            match StdTcpListener::bind(socket.local_addr().unwrap()) {
-                Ok(listener) => break (socket, listener),
-                Err(_) => continue,
-            }
-        };
+        let (socket, listener) = both_ports();
         let address = socket.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let udp_seen = Arc::new(Mutex::new(Vec::new()));
@@ -559,8 +562,9 @@ fn listeners_follow_the_configuration() {
     let asked = query(1, "example.com", TYPE_A, None);
     assert_eq!(addresses(&dns.ask(&asked)), ["192.0.2.1"]);
 
-    // An address whose UDP port another program holds cannot be opened.
-    let holder = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    // An address whose UDP port another program holds cannot be opened. Its
+    // TCP port is held, too, so that nothing else gets it in the meantime.
+    let (holder, tcp_holder) = both_ports();
     let held = Listen { interface: String::new(), ifindex: 0, address: holder.local_addr().unwrap() };
     let mut wanted = config(&[upstream.address]);
     wanted.listen = vec![loopback(), held.clone()];
@@ -573,7 +577,7 @@ fn listeners_follow_the_configuration() {
     assert_eq!(addresses(&dns.ask(&asked)), ["192.0.2.1"]);
 
     // Once the port is free, the same configuration opens it.
-    drop(holder);
+    drop((holder, tcp_holder));
     let listeners = dns.configure(wanted.clone());
     assert!(listeners[1].listening(), "{:?}", listeners[1]);
     assert_eq!(listeners[1].error, "");
@@ -594,12 +598,14 @@ fn many_clients_at_once_are_all_answered() {
     let dns = serve(config(&[upstream.address]));
     dns.ask(&query(0, "example.com", TYPE_A, None));
     // More datagrams at once than one batch takes from the socket. The
-    // answers are read while the questions go out, and the questions go
-    // out 200 at a time: neither socket's buffer has to hold all 400.
+    // questions go out 200 at a time, and the next ones once those are
+    // answered: neither socket's buffer has to hold all 400.
     let client = dns.client();
     client.set_read_timeout(Some(WAIT)).unwrap();
     let total = 400u16;
     let reader = client.try_clone().unwrap();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = answered.clone();
     let answers = std::thread::spawn(move || {
         let mut seen = std::collections::HashSet::new();
         let mut buffer = [0u8; 512];
@@ -608,13 +614,14 @@ fn many_clients_at_once_are_all_answered() {
                 break;
             };
             seen.insert(parse_response(&buffer[..len]).unwrap().id);
+            count.store(seen.len(), Ordering::Release);
         }
         seen.len()
     });
     for id in 1..=total {
         client.send(&query(id, "example.com", TYPE_A, None)).unwrap();
         if id % 200 == 0 {
-            std::thread::sleep(Duration::from_millis(20));
+            eventually(|| answered.load(Ordering::Acquire) == id as usize);
         }
     }
     assert_eq!(answers.join().unwrap(), total as usize, "an answer went missing");
