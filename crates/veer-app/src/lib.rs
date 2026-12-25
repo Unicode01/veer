@@ -434,7 +434,6 @@ pub mod userspace_accept;
 #[cfg(feature = "userspace-forward")]
 pub mod userspace_binding;
 pub mod userspace_hotrestart;
-#[cfg(any(feature = "userspace-forward", feature = "sites"))]
 pub mod userspace_limits;
 pub mod userspace_listen_scope;
 #[cfg(any(feature = "userspace-forward", feature = "sites"))]
