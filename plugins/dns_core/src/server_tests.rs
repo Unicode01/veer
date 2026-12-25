@@ -1403,8 +1403,9 @@ fn the_exits_have_one_half_together_and_each_of_several_half_of_it() {
     assert_eq!(dns.stats()["inflight"], MAX_INFLIGHT / 2);
 }
 
-#[test]
-fn an_exit_that_went_silent_does_not_take_every_place_for_renewals() {
+/// The answers of an exit that went silent are all past their TTL, and so are
+/// two of others. They are asked for `at_once`, or one after the other.
+fn renewals_beside_a_silent_exit(at_once: bool) {
     let main = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[192, 0, 2, 1]])]);
     let us = FakeUpstream::udp(|query, _| vec![a_response(query, 1, &[[10, 9, 0, 2]])]);
     let names = MAX_REFRESHES + 8;
@@ -1416,10 +1417,39 @@ fn an_exit_that_went_silent_does_not_take_every_place_for_renewals() {
     ask_others();
     ask_all();
     std::thread::sleep(Duration::from_millis(1100));
-    ask_all();
-    ask_others();
+    if at_once {
+        let clients = [2, 1, 3].map(|last| StdUdpSocket::bind((format!("127.0.0.{last}"), 0)).unwrap());
+        let messages: Vec<Vec<u8>> = (0..names).map(|n| query(7, &format!("n{n}.example"), TYPE_A, None)).collect();
+        // The service finds them all when it goes on: one batch. Once it has
+        // taken the first message it only waits for the second.
+        let (taken, first) = std::sync::mpsc::sync_channel(0);
+        let (go_on, second) = std::sync::mpsc::channel();
+        dns.service.send(Control::Hold(first)).unwrap();
+        dns.service.send(Control::Hold(second)).unwrap();
+        taken.send(()).unwrap();
+        for message in &messages {
+            clients[0].send_to(message, dns.udp).unwrap();
+        }
+        for client in &clients[1..] {
+            client.send_to(&query(7, "kept.example", TYPE_A, None), dns.udp).unwrap();
+        }
+        drop(go_on);
+    } else {
+        ask_all();
+        ask_others();
+    }
     eventually(|| asked(&main, "kept") == 2 && asked(&us, "kept") == 2);
     assert_eq!(dns.stats()["refreshes"], MAX_REFRESHES / 4 + 2);
+}
+
+#[test]
+fn an_exit_that_went_silent_does_not_take_every_place_for_renewals() {
+    renewals_beside_a_silent_exit(false);
+}
+
+#[test]
+fn an_exit_that_went_silent_leaves_places_for_renewals_in_the_same_batch() {
+    renewals_beside_a_silent_exit(true);
 }
 
 fn framed(message: &[u8]) -> Vec<u8> {

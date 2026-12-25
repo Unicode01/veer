@@ -1100,7 +1100,9 @@ impl Server {
             answer.render(&mut self.out, &asker, age);
             self.stats.cache_hits += 1;
             route = answer.route;
-            if refresh && self.refreshes.len() < MAX_REFRESHES {
+            // One batch of queries may find more due than can start, all of an
+            // exit that went silent: each group has places of its own here.
+            if refresh && self.refreshes.iter().filter(|due| due.route.group == route.group).count() < MAX_REFRESHES {
                 self.refreshes.push(Refresh { key: query.key.as_bytes().into(), question: query.question.into(), do_bit: asker.do_bit(), cd: query.flags & FLAG_CD != 0, route });
             }
             if answer.through_exit && (stale || self.log.on() && client.is_some()) {
