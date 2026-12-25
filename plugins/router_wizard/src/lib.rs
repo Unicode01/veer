@@ -257,6 +257,12 @@ fn check_config(host: &Host, cfg: &Value) -> Result<()> {
         pppoe_payload(cfg)?;
     }
     lan_payload(cfg)?;
+    // The bridge takes what comes in on its ports, so no answer would get to
+    // the client: the line goes down with the next dial at the latest.
+    let dialed_on = js::text(&wan["pppoe"]["interface"]);
+    if pppoe && js::array(&lan["ports"]).iter().any(|port| js::text(port) == dialed_on) {
+        bail!("PPPoE cannot dial on {dialed_on}: it is a LAN port");
+    }
     let interface = js::text(if pppoe { &wan["pppoe"]["interface"] } else { &wan["egress_interface"] });
     let links = js::array(&host.call("net.link.list", json!([]))?);
     if !same_wan && !links.iter().any(|link| js::text(g(link, "name")) == interface) {

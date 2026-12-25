@@ -657,6 +657,22 @@ fn check_router_says_what_an_apply_comes_to() {
     assert!(err.to_string().contains("network interface eth9 does not exist"), "{err}");
 }
 
+#[test]
+fn pppoe_does_not_dial_on_a_lan_port() {
+    let (d, mut h) = orchestrated();
+    let mut config = pppoe_router("old", 1500);
+    let interface = js::text(&config["wan"]["pppoe"]["interface"]);
+    config["lan"]["ports"] = json!(["eth7", interface]);
+    for action in ["check_router", "apply_router"] {
+        let err = h.action(action, config.clone()).unwrap_err();
+        assert!(err.to_string().contains(&format!("PPPoE cannot dial on {interface}: it is a LAN port")), "{action}: {err}");
+    }
+    assert!(d.lock().unwrap().take_calls().is_empty());
+    // A VLAN of a port is an interface of its own.
+    config["lan"]["ports"] = json!(["eth7", format!("{interface}.100")]);
+    h.query("check_router", config);
+}
+
 /// An operation the daemon did not see the end of.
 fn interrupted(d: &Arc<Mutex<Downstream>>, h: &Harness<RouterWizard>, payload: Value, pending: bool) {
     let cfg = normalize_config(&payload).unwrap();

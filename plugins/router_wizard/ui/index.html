@@ -219,6 +219,7 @@
           'error.interfaceMissing': '这台主机上没有网卡 {{name}}。',
           'error.egressRequired': '请填写 WAN 出口接口。',
           'error.pppoeInterfaceRequired': '请填写 PPPoE 物理口。',
+          'error.pppoeOnLANPort': '{{name}} 已选作 LAN 端口，不能再用来拨号：请从 LAN 端口中去掉它，或换一个物理口。',
           'error.usernameRequired': '请填写 PPPoE 用户名。',
           'error.dnsRequired': '手动指定 DNS 时至少填写一个服务器。',
           'error.noDNS': '系统已有 WAN 没有可继承的 DNS：请手动指定 DNS 服务器，或选择不下发。',
@@ -409,6 +410,7 @@
           'error.interfaceMissing': 'This host has no network interface {{name}}.',
           'error.egressRequired': 'Enter the WAN egress interface.',
           'error.pppoeInterfaceRequired': 'Enter the physical interface for PPPoE.',
+          'error.pppoeOnLANPort': '{{name}} is a LAN port and cannot dial: remove it from the LAN ports, or choose another physical interface.',
           'error.usernameRequired': 'Enter the PPPoE username.',
           'error.dnsRequired': 'Manual DNS needs at least one server.',
           'error.noDNS': 'The existing system WAN has no DNS to inherit: enter DNS servers manually, or do not distribute DNS.',
@@ -1076,6 +1078,8 @@
         const text = String((e && e.message) || e);
         const missing = /network interface (\S+) does not exist on this host/.exec(text);
         if (missing) return new Error(T('error.interfaceMissing', { name: missing[1] }));
+        const onPort = /PPPoE cannot dial on (\S+): it is a LAN port/.exec(text);
+        if (onPort) return new Error(T('error.pppoeOnLANPort', { name: onPort[1] }));
         const known = [
           ['WAN egress interface is required', 'error.egressRequired'],
           ['PPPoE interface is required', 'error.pppoeInterfaceRequired'],
