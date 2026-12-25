@@ -214,7 +214,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.locator('#vpn-upstreams option')).toHaveCount(2);
   await expect(frame.locator('#vpn-upstreams option').first()).toHaveAttribute('label','vmbr0 · 192.168.10.1/24 · 已启用');
   await frame.getByLabel('实际出站接口', {exact:true}).fill('vmbr0');
-  await frame.getByText('分流与高级配置',{exact:true}).click();
+  await clickFar(frame.getByText('分流与高级配置',{exact:true}));
   await frame.getByLabel('核心配置方式').selectOption('native');
   await expect(frame.getByLabel('节点分享链接或 Base64')).toBeHidden();
   const coreJSON=JSON.stringify({proxies:[{password:'core-secret'}],rules:['MATCH,DIRECT']});
@@ -319,7 +319,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await pacePluginFrameRequests(page);
   // Two nodes leave no candidate for a second hop.
   await expect(secondHop).toBeHidden();
-  await frame.getByText('分流与高级配置',{exact:true}).click();
+  await clickFar(frame.getByText('分流与高级配置',{exact:true}));
   await frame.getByLabel('直连网段').fill('10.0.0.0/8');
   await frame.getByLabel('直连域名').fill('example.com');
   // Transparent-proxy switches: the DNS split and the IPv6 list show only when they apply.
@@ -365,7 +365,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('链式代理：第一跳',{exact:true})).toHaveValue('0');
   await expect(frame.getByLabel('出站 IP',{exact:true})).toHaveValue('192.0.2.9');
   await expect(frame.getByLabel('直连网段')).toBeHidden();
-  await frame.getByText('分流与高级配置',{exact:true}).click();
+  await clickFar(frame.getByText('分流与高级配置',{exact:true}));
   await expect(frame.getByLabel('直连网段')).toHaveValue('10.0.0.0/8');
   // The switches read back from the saved form.
   await expect(tproxy.getByRole('checkbox',{name:'屏蔽 QUIC（UDP 443）',exact:true})).toBeChecked();
@@ -600,7 +600,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expect(vless.locator('.vpn-public')).toContainText(/公钥（填入客户端）：[A-Za-z0-9_-]{43}$/);
   const uuid = await vless.getByLabel('UUID', {exact:true}).inputValue(), realityKey = await vless.getByLabel('REALITY 私钥', {exact:true}).inputValue();
   const publicKey = await vless.locator('.vpn-public').textContent();
-  await frame.getByText('分流与高级配置', {exact:true}).click();
+  await clickFar(frame.getByText('分流与高级配置', {exact:true}));
   const overlay = '{"log":{"level":"warning"}}';
   await frame.getByLabel('专家覆盖（JSON）', {exact:true}).fill(overlay);
   await frame.getByRole('button', {name:'保存草稿', exact:true}).click();
@@ -1315,7 +1315,7 @@ test('VPN rule sets and local cores go through the plugin file areas', async ({ 
   await frame.locator('.vpn-outlet').getByRole('button', {name:'编辑', exact:true}).click();
   // The editor rebuilds its sections while it loads the outlet: open one once it has loaded.
   await expect(frame.locator('.vpn-editor h2')).toHaveText('编辑出口 · hk');
-  await frame.getByText('分流与高级配置', {exact:true}).click();
+  await clickFar(frame.getByText('分流与高级配置', {exact:true}));
   const rules = frame.locator('.vpn-ruleset-rules'), rows = rules.locator('.vpn-ruleset-rule');
   await expect(rows).toHaveCount(1);
   await expect(rows.first().getByLabel('规则集', {exact:true})).toHaveValue('cn.mrs');
