@@ -269,12 +269,7 @@
     if (!fileArea('rulesets') || !['mihomo','sing_box'].includes(currentDriver)) return;
     F.files.list('rulesets').then(a=>{const changed=ruleNames(a)!==ruleNames(ruleArea);ruleArea=a;if(changed)renderRuleRules();}).catch(()=>{});
   }
-  function ruleTargets() {
-    const out=[['PROXY',T('ruleset.target.proxy')],['DIRECT',T('ruleset.target.direct')],['REJECT',T('ruleset.target.reject')]];
-    formGroups.forEach(name=>out.push([name,T('ruleset.target.group',{name})]));
-    if (formGroups.length) nodeNames.forEach(n=>out.push([n.name,T('ruleset.target.node',{name:n.name})]));
-    return out;
-  }
+  const ruleTargets=()=>M.ruleTargets(currentDriver,formGroups,nodeNames,T);
   function touchRules() { ruleSetsTouched=true;dirty=true; }
   function renderRuleRules() {
     if (!fileArea('rulesets') || !['mihomo','sing_box'].includes(currentDriver)) {ruleRulesBox.replaceChildren();ruleRulesBox.hidden=true;return;}

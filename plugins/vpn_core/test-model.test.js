@@ -129,6 +129,16 @@ test('uploaded rule sets are recognised by name like the plugin does and get usa
   assert.equal(M.rulesetSnippet('nothing.bin'),'');
 });
 
+test('a node of a subscription does not pose as a target of rules', () => {
+  const t=(key,params)=>key.split('.').pop()+(params?':'+params.name:'');
+  const nodes=['HK','DIRECT','Auto','HK','GLOBAL','PASS'].map(name=>({name}));
+  const targets=driver=>M.ruleTargets(driver,['Auto','Media'],nodes,t).slice(3).map(target=>target.join('='));
+  assert.deepEqual(targets('mihomo'),['Auto=group:Auto','Media=group:Media','HK=node:HK']);
+  assert.deepEqual(targets('sing_box'),['Auto=group:Auto','Media=group:Media','HK=node:HK','GLOBAL=node:GLOBAL','PASS=node:PASS']);
+  // Without groups the core has one way out, whatever the nodes are called.
+  assert.deepEqual(M.ruleTargets('mihomo',[],nodes,t).map(target=>target[0]),['PROXY','DIRECT','REJECT']);
+});
+
 test('the card names the live node of strategy groups and keeps the applied one otherwise', () => {
   const t=(key,params)=>key+':'+params.path;
   // A single node, a chain: as applied.

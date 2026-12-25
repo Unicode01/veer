@@ -245,7 +245,18 @@
     if (n.live && Array.isArray(n.path) && n.path.length) return text+' · '+t('list.byGroup',{path:n.path.join(' → ')});
     return Array.isArray(n.via) && n.via.length?text+' · '+t('list.via',{path:n.via.map(v=>v && v.name).filter(Boolean).join(' → ')}):text;
   }
-  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet,nodeLabel};
+  // Where a rule-set rule can send: the fixed three, the strategy groups and,
+  // next to groups, the nodes. A node called like one of the others is under
+  // another name in the core (src/coreconf.rs), so its name would mean the other.
+  function ruleTargets(driver,groups,nodes,t) {
+    const out=[['PROXY',t('ruleset.target.proxy')],['DIRECT',t('ruleset.target.direct')],['REJECT',t('ruleset.target.reject')]];
+    const taken=new Set(['PROXY','DIRECT','REJECT','direct',...(driver==='mihomo'?['REJECT-DROP','PASS','COMPATIBLE','GLOBAL']:[])]);
+    const add=(name,key)=>{ if (!taken.has(name)) {taken.add(name);out.push([name,t(key,{name})]);} };
+    groups.forEach(name=>add(name,'ruleset.target.group'));
+    if (groups.length) nodes.forEach(node=>add(node.name,'ruleset.target.node'));
+    return out;
+  }
+  const api={ruleTargets,drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet,nodeLabel};
   if (typeof module==='object' && module.exports) module.exports=api;
   else root.VPNConfig=api;
 })(typeof window==='object' ? window : globalThis);
