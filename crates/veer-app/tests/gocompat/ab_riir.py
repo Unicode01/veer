@@ -2587,6 +2587,16 @@ def rel_step(label, script, env, topo, service, previous, report, cold=None):
     return later
 
 
+def rel_taken_back(lines):
+    """Whether the closing daemon took the processes it had handed over back
+    and stopped them. Releases up to v0.7.0 do when a health check of vpn_core
+    ends meanwhile."""
+    events = lines.get("handover") or []
+    at = {name: next((i for i, line in enumerate(events) if name in line), None)
+          for name in ("plugin processes: adopted", "preserved tc session state")}
+    return None not in at.values() and at["plugin processes: adopted"] < at["preserved tc session state"]
+
+
 def rel_checks(step, cold):
     boot = step.get("bootstrap") or {}
     verdict = "cold" if cold else "hot"
@@ -2610,11 +2620,19 @@ def rel_checks(step, cold):
         checks["no cold restart"] = not lines.get("cold")
         checks["counters not reset"] = bool(step.get("counters_handover")) and not step["counters_handover"].get("went_down")
     checks["no panic"] = not lines.get("panic")
-    checks["no error line"] = not lines.get("errors")
+    known = not cold and re.match(r"v0\.[5-7]\.", REL_OLD) and rel_taken_back(lines)
+    errors = lines.get("errors") or []
+    if known:
+        errors = [line for line in errors if not re.search(r"timer vpn_core/\S+ failed: plugin runtime target is not loaded", line)]
+    checks["no error line"] = not errors
     checks["counters keep counting"] = bool((step.get("counters_after") or {}).get("keep_counting"))
     procs = step.get("processes") or {}
     for role in ("keeper", "managed"):
-        checks["%s kept" % role] = (procs.get(role) or {}).get("fate") == "kept"
+        fate = (procs.get(role) or {}).get("fate")
+        if known:
+            checks["%s started again (a fault of %s)" % (role, REL_OLD)] = fate == "replaced"
+        else:
+            checks["%s kept" % role] = fate == "kept"
     return checks
 
 
