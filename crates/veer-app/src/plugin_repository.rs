@@ -405,6 +405,7 @@ impl PluginPackageManager<'_> {
         }
         let client = self.repository_http_client.clone().unwrap_or_default();
         let mut cfg = UpdaterConfig::new(&repository.metadata_url, root, Box::new(client))?;
+        cfg.known_root_version = repository.root_version;
         cfg.local_metadata_dir = filepath_join(&dir, "metadata");
         cfg.local_targets_dir = filepath_join(&dir, "targets");
         cfg.remote_targets_url = repository.targets_url.clone();

@@ -262,3 +262,73 @@ fn end_to_end_with_client_and_key_rotation() {
     let err = run_cli_err(&["repository", "rotate-key", "--directory", &workspace, "--role", "mirror"]);
     assert!(err.contains("root, targets, snapshot, or timestamp"), "bad role error = {err}");
 }
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let to = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).expect("copy");
+        }
+    }
+}
+
+/// Whoever has a key that was replaced can still sign what the first root
+/// allows. A client that has seen the later root does not go back to it.
+#[test]
+fn a_key_that_was_replaced_is_not_believed_again() {
+    let root = TestDir::new();
+    let workspace = path(&root.0, "workspace");
+    run_cli_ok(&["repository", "init", "--directory", &workspace]);
+    let public = Path::new(&workspace).join("public");
+    let first_root = std::fs::read(public.join("metadata").join("1.root.json")).expect("1.root.json");
+    let server = TestHttpsServer::dir(&public.to_string_lossy(), 0);
+    let mut manager = new_plugin_package_manager_for_test();
+    manager.repository_http_client = Some(server.client());
+    let request = PluginRepositoryRequest {
+        id: "rotated".to_string(),
+        name: "Rotated".to_string(),
+        metadata_url: format!("{}/metadata/", server.url()),
+        targets_url: format!("{}/targets/", server.url()),
+        channel: "stable".to_string(),
+        root: RawJson::new(first_root.clone()),
+    };
+    manager.add_repository(&request).expect("add repository");
+    let refresh = || manager.refresh_repository("rotated").map(|catalog| catalog.root_version);
+    assert_eq!(refresh().unwrap(), 1);
+
+    let old = root.0.join("old");
+    copy_tree(&public, &old);
+    for role in ["timestamp", "snapshot"] {
+        run_cli_ok(&["repository", "rotate-key", "--directory", &workspace, "--role", role]);
+    }
+    assert_eq!(refresh().unwrap(), 3);
+    let cached = Path::new(&manager.state_root).join("repositories").join("rotated").join("metadata").join("root.json");
+    let newest_root = std::fs::read(&cached).unwrap();
+    assert_eq!(newest_root, std::fs::read(public.join("metadata").join("3.root.json")).unwrap());
+
+    server.set_dir(&old.to_string_lossy());
+    let err = format!("{:#}", refresh().unwrap_err());
+    assert!(err.contains("Verifying timestamp failed"), "{err}");
+    assert_eq!(std::fs::read(&cached).unwrap(), newest_root);
+    // Veer v0.7.0 put the first root back before each refresh; a cache can
+    // also be lost.
+    for lost in [&first_root[..], b"{", b""] {
+        std::fs::write(&cached, lost).unwrap();
+        let err = format!("{:#}", refresh().unwrap_err());
+        assert!(err.contains("root version 1 is older than version 3 of an earlier refresh"), "{err}");
+    }
+    assert_eq!(manager.list_repositories().unwrap()[0].root_version, 3);
+
+    // The repository itself goes on from each of them.
+    run_cli_ok(&["repository", "rotate-key", "--directory", &workspace, "--role", "root"]);
+    server.set_dir(&public.to_string_lossy());
+    for cache in [&first_root[..], b"{", &newest_root] {
+        std::fs::write(&cached, cache).unwrap();
+        assert_eq!(refresh().unwrap(), 4);
+        assert_eq!(std::fs::read(&cached).unwrap(), std::fs::read(public.join("metadata").join("4.root.json")).unwrap());
+    }
+}
