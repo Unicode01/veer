@@ -135,21 +135,27 @@ impl PluginRingSubscriptionRuntime {
         }
     }
 
-    /// Go `noteRingRead`.
+    /// Go `noteRingRead`. The time goes first, and the snapshot reads it
+    /// last, so what is counted always has one.
     fn note_ring_read(&self, result: &PluginEBPFRingReadResult) {
+        {
+            let mut last = self.last.lock();
+            last.read_at = GoTime::now().utc().format_rfc3339_nano();
+            last.error.clear();
+        }
         self.read_records.fetch_add(result.records.len() as u64, Ordering::SeqCst);
         self.read_bytes.fetch_add(result.bytes.max(0) as u64, Ordering::SeqCst);
         self.read_dropped.fetch_add(result.dropped_records, Ordering::SeqCst);
-        let mut last = self.last.lock();
-        last.read_at = GoTime::now().utc().format_rfc3339_nano();
-        last.error.clear();
     }
 
-    /// Go `noteRingDelivery`.
+    /// Go `noteRingDelivery`, in the order of [`Self::note_ring_read`].
     fn note_ring_delivery(&self) {
-        let mut last = self.last.lock();
-        last.delivery = GoTime::now().utc().format_rfc3339_nano();
-        last.error.clear();
+        {
+            let mut last = self.last.lock();
+            last.delivery = GoTime::now().utc().format_rfc3339_nano();
+            last.error.clear();
+        }
+        self.delivered.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Go `noteRingError`.
@@ -447,11 +453,7 @@ impl PluginControlManager {
                 if sub.plugin_id != plugin_id {
                     continue;
                 }
-                let (read_at, delivery, error) = {
-                    let last = sub.last.lock();
-                    (last.read_at.clone(), last.delivery.clone(), last.error.clone())
-                };
-                let item = PluginRingSubscriptionState {
+                let mut item = PluginRingSubscriptionState {
                     plugin_ring_subscription_id: sub.spec.id.clone(),
                     plugin_ring_subscription__object: sub.spec.object.clone(),
                     plugin_ring_subscription__map: sub.spec.map.clone(),
@@ -474,10 +476,14 @@ impl PluginControlManager {
                     dropped_records: sub.drop_records.load(Ordering::SeqCst),
                     read_errors: sub.read_errors.load(Ordering::SeqCst),
                     handler_errors: sub.handler_errs.load(Ordering::SeqCst),
-                    last_read_at: read_at,
-                    last_delivery_at: delivery,
-                    last_error: error,
+                    ..Default::default()
                 };
+                {
+                    let last = sub.last.lock();
+                    item.last_read_at = last.read_at.clone();
+                    item.last_delivery_at = last.delivery.clone();
+                    item.last_error = last.error.clone();
+                }
                 state.subscription_count += 1;
                 state.pending += item.pending;
                 state.read_records += item.read_records;
@@ -619,10 +625,7 @@ pub fn run_plugin_ring_delivery(rt: Weak<PluginControlManager>, sub: Arc<PluginR
                 sub.handler_errs.fetch_add(1, Ordering::SeqCst);
                 sub.note_ring_error(&err);
             }
-            Ok(_) => {
-                sub.delivered.fetch_add(1, Ordering::SeqCst);
-                sub.note_ring_delivery();
-            }
+            Ok(_) => sub.note_ring_delivery(),
         }
     }
     // Stopped: wait for the reader, then release what is still queued.
