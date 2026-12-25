@@ -44,7 +44,9 @@ impl ProcessManager {
                 _ = self.shutdown.wait() => return,
                 _ = tokio::time::sleep(delay) => {
                     let pm = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || pm.refresh_plugin_repositories()).await;
+                    if let Err(err) = tokio::task::spawn_blocking(move || pm.refresh_plugin_repositories()).await {
+                        log::printf!("plugin repository refresh ended early: {err}");
+                    }
                     delay = interval;
                 }
             }

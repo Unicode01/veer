@@ -36,3 +36,6 @@ pub mod syscall;
 mod tables;
 pub mod time;
 pub mod unicode;
+
+#[cfg(test)]
+mod fuzz_tests;
