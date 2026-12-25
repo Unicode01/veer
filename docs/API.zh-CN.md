@@ -60,7 +60,7 @@ API Key 来自 `config.json`：
 
 所有 `/api/*` 端点以及 `/metrics`、`/debug/pprof/` 都需要 Bearer Token 或有效的网页会话；`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 例外（见[网页登录与会话](#网页登录与会话)）。`/healthz` 和 `/readyz` 用于本机或负载均衡探活，不需要 Bearer Token。脚本和集成照旧只用 Bearer Token，不需要 Cookie，也不需要 CSRF 头。
 
-认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer 密钥和失败的网页登录（系统账户或 API Key）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录。[只读 Key](#只读-key) 单独计数：错误的只读 Key 不占用这里的次数，有效的也不会清除任何记录。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
+认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer 密钥和失败的网页登录（系统账户或 API Key）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录。超过限制后，正确的 Bearer 密钥仍被接受，这样某个工具带错密钥时不会把同一地址后面的其他工具锁在外面；保护密钥的是它的长度，自己取的短密钥请换掉（`veer token reset`）。[只读 Key](#只读-key) 单独计数：错误的只读 Key 不占用这里的次数，有效的也不会清除任何记录。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
 
 请求头示例：
 
@@ -173,16 +173,16 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 
 ### 会话
 
-- Cookie `veer_session`：HttpOnly、SameSite=Strict、`Path=/`，TLS 下（含可信代理声明的 HTTPS）带 Secure；不设过期时间，关闭浏览器即丢弃。
+- Cookie `veer_session`：HttpOnly、SameSite=Strict、`Path=/`，TLS 下（含可信代理声明的 HTTPS）带 Secure；不设过期时间，关闭浏览器即丢弃。浏览器不按端口区分 Cookie：面板所用主机名下的其他服务（例如转发出去的端口、站点）也会收到它，并能在会话结束前用它读取数据。不信任的服务请换一个主机名。
 - 内容是用 `auth/session.key`（安装目录下，0600，首次启动生成）签名的票据，所以重启和热重启后会话仍然有效。删除该文件并重启会让所有会话失效。
 - 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 和插件页面的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
-- 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，API Key 会话在密钥轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
+- 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后、以及之后调大 `web_session_max_hours` 时仍有效）；系统账户被锁定、过期、移出管理组或改了密码，API Key 会话在密钥轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
 
 会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。只读 Key 不存在或已吊销时，原因为 `read_only_key_invalid`。
 
 ### CSRF
 
-带会话 Cookie 的 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须带 `X-Veer-CSRF: <csrf_token>`（登录响应和 `GET /api/auth/session` 返回，用途与 PVE 的 `CSRFPreventionToken` 相同），否则返回 `403`、`code: csrf`。浏览器发了 `Origin` 时，它的主机和端口必须与请求的 `Host` 一致（经可信代理时与 `X-Forwarded-Host` 一致）；`Sec-Fetch-Site` 为 `cross-site` 或 `same-site` 的请求也被拒绝（`code: cross_origin`）。反向代理请保留 `Host` 或设置 `X-Forwarded-Host`。Bearer 请求不受这些限制。
+带会话 Cookie 的 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须带 `X-Veer-CSRF: <csrf_token>`（登录响应返回，用途与 PVE 的 `CSRFPreventionToken` 相同），否则返回 `403`、`code: csrf`。浏览器发了 `Origin` 时，它的主机和端口必须与请求的 `Host` 一致（经可信代理时与 `X-Forwarded-Host` 一致）；`Sec-Fetch-Site` 为 `cross-site` 或 `same-site` 的请求也被拒绝（`code: cross_origin`）。反向代理请保留 `Host` 或设置 `X-Forwarded-Host`。Bearer 请求不受这些限制。
 
 ### `GET /api/auth/session`
 
@@ -203,6 +203,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 }
 ```
 
+- 请求自己在 `X-Veer-CSRF` 里带着这个令牌时才返回 `csrf_token`，只有 Cookie 换不到它。登录的一方保存登录响应里的令牌；WebUI 把它放在 `localStorage`，只属于这一个端口。
 - 未登录时 `authenticated` 为 `false`，没有 `identity`、`csrf_token`、`session`；带着失效 Cookie 访问时 `refused` 给出上面的原因。
 - `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
 - 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。用[只读 Key](#只读-key) 调用时 `identity.realm` 为 `read_only_key`，`read_only` 始终为 `true`。
@@ -221,7 +222,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 { "realm": "token", "token": "<api_key>" }
 ```
 
-成功返回 `200`、设置 `veer_session`，响应体同 `GET /api/auth/session`。失败：
+成功返回 `200`、设置 `veer_session`，响应体同 `GET /api/auth/session`，并且总带 `csrf_token`。失败：
 
 | 状态 | `code` | 含义 |
 | --- | --- | --- |
@@ -237,7 +238,7 @@ WebUI 不保存 API Key：登录时把凭据交给服务端，换一个会话 Co
 
 ### `POST /api/auth/logout`
 
-带会话 Cookie 和 `X-Veer-CSRF`。撤销当前会话并清除 Cookie，返回 `{"ok": true}`。没有有效会话时只清除 Cookie。
+带会话 Cookie 和 `X-Veer-CSRF`。撤销当前会话并清除 Cookie，返回 `{"ok": true}`。没有有效会话时只清除 Cookie。来自其他来源的请求得到 `403`、`code: cross_origin`，Cookie 不受影响。
 
 ### 日志
 

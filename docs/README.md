@@ -350,7 +350,7 @@ The WebUI has two ways to sign in, chosen by `web_auth_realms`:
 
 **Sessions**
 
-After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, and Secure over HTTPS), and the browser no longer stores the key. A key stored in the browser by earlier versions is exchanged for a session and deleted when the panel is opened.
+After signing in the server sets a session cookie (HttpOnly, SameSite=Strict, and Secure over HTTPS), and the browser no longer stores the key. Browsers send that cookie to every port of the same host name, so open services you do not trust (a forwarded port, a site) under another name than the panel's; see [API.md](API.md#web-sign-in-and-sessions). A key stored in the browser by earlier versions is exchanged for a session and deleted when the panel is opened.
 
 - **Life time:** a session ends after `web_session_idle_minutes` (30 by default) minutes without activity, or `web_session_max_hours` (12 by default) hours after signing in. The panel's automatic refresh does not count as activity.
 - **Restarts:** sessions are signed with `auth/session.key` in the installation directory and stay valid across restarts and hot restarts. Deleting this file and restarting ends all sessions at once.

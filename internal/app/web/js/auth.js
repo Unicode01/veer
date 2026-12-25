@@ -3,13 +3,16 @@
 
   // Panel sign-in. The browser keeps no credential: logging in (with a
   // system account or the API key) gets an HttpOnly session cookie, and
-  // requests that change something carry the session's CSRF token. A token
+  // requests that change something carry the session's CSRF token. Only the
+  // sign-in hands out that token. It stays in localStorage, which belongs to
+  // this port, while the cookie goes to every port of the host. A token
   // that an older panel saved in localStorage is exchanged for a session once
   // and then deleted.
   const app = window.VeerApp;
   const $ = app.$;
   const legacyTokenKeys = ['veer_token', 'forward_token'];
   const realmStorageKey = 'veer_login_realm';
+  const csrfStorageKey = 'veer_csrf';
   const activityThrottleMS = 1000;
 
   const el = {
@@ -70,6 +73,12 @@
     legacyTokenKeys.forEach((key) => storageSet(localStorage, key, null));
   };
 
+  // Another tab may have signed in again, which ends the session this page
+  // knows: what is stored counts first.
+  function csrfToken() {
+    return storageGet(localStorage, csrfStorageKey) || (app.state.session && app.state.session.csrf) || '';
+  }
+
   app.isAuthenticated = function isAuthenticated() {
     return !!app.state.session;
   };
@@ -79,8 +88,8 @@
   app.authHeaders = function authHeaders(method, extra, options) {
     const headers = Object.assign({}, extra || {});
     const upper = String(method || 'GET').toUpperCase();
-    const session = app.state.session;
-    if (upper !== 'GET' && upper !== 'HEAD' && session && session.csrf) headers['X-Veer-CSRF'] = session.csrf;
+    const csrf = app.state.session ? csrfToken() : '';
+    if (upper !== 'GET' && upper !== 'HEAD' && csrf) headers['X-Veer-CSRF'] = csrf;
     if (options && options.background && app.state.lastActivityAt <= app.state.activityReportedAt) {
       headers['X-Veer-Background'] = '1';
     } else {
@@ -165,6 +174,9 @@
   function applySessionView(view) {
     app.state.authMethods = view && view.methods ? view.methods : null;
     app.state.authTransport = view && view.transport ? view.transport : null;
+    // A cookie without its token, from a sign-in on another port of this host
+    // or by an older panel, could only read: signing in again gets both.
+    if (view && view.session && !view.csrf_token) view = Object.assign({}, view, { authenticated: false });
     if (view && view.authenticated && view.identity) {
       app.state.session = {
         identity: view.identity,
@@ -181,6 +193,11 @@
     return app.state.session;
   }
 
+  function fetchSession() {
+    const csrf = csrfToken();
+    return fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store', headers: csrf ? { 'X-Veer-CSRF': csrf } : {} });
+  }
+
   async function postLogin(body) {
     const response = await fetch('/api/auth/login', {
       method: 'POST',
@@ -189,6 +206,7 @@
       body: JSON.stringify(body)
     });
     const payload = await response.json().catch(() => ({}));
+    if (response.ok) storageSet(localStorage, csrfStorageKey, payload.csrf_token || null);
     return { response, payload };
   }
 
@@ -216,7 +234,7 @@
       }
     }
     try {
-      const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+      const response = await fetchSession();
       if (!response.ok) throw new Error(response.statusText || String(response.status));
       const view = await response.json();
       if (applySessionView(view)) return true;
@@ -228,7 +246,7 @@
   };
 
   app.refreshSessionInfo = async function refreshSessionInfo() {
-    const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetchSession();
     if (!response.ok) throw new Error(response.statusText || String(response.status));
     return applySessionView(await response.json());
   };
@@ -455,6 +473,7 @@
       return false;
     }
     app.state.session = null;
+    storageSet(localStorage, csrfStorageKey, null);
     app.clearLegacyToken();
     app.renderSessionIdentity();
     app.showTokenModal({ loggedOut: true });

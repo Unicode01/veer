@@ -350,7 +350,7 @@ WebUI 有两种登录方式，由 `web_auth_realms` 决定：
 
 **会话**
 
-登录成功后服务端下发会话 Cookie（HttpOnly、SameSite=Strict，HTTPS 下带 Secure），浏览器不再保存密钥；以前保存在浏览器里的密钥会在打开面板时自动换成会话并删除。
+登录成功后服务端下发会话 Cookie（HttpOnly、SameSite=Strict，HTTPS 下带 Secure），浏览器不再保存密钥。浏览器会把这个 Cookie 发给同一主机名的每个端口，所以不信任的服务（转发出去的端口、站点）请用与面板不同的主机名打开，见 [API.md](API.zh-CN.md#网页登录与会话)。以前保存在浏览器里的密钥会在打开面板时自动换成会话并删除。
 
 - **有效期：** 空闲 `web_session_idle_minutes`（默认 30）分钟没有操作，或登录满 `web_session_max_hours`（默认 12）小时，会话结束。面板的自动刷新不算操作。
 - **重启：** 会话用安装目录下 `auth/session.key` 签名，重启和热重启后仍然有效。删除这个文件再重启，所有会话立即失效。

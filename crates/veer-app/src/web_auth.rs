@@ -6,14 +6,17 @@
 //! auth/session.key under the install directory, so Go and Rust accept
 //! each other's tickets on the same key across restarts, hot restarts and
 //! rollbacks. Every request is checked again: a logout revokes the session
-//! id (kept in `web_session_revocations` until the session would have
-//! expired), a changed password or API key changes the fingerprint, and
+//! id (kept in `web_session_revocations` for as long as any session can
+//! last), a changed password or API key changes the fingerprint, and
 //! a system account that is locked, expired or no longer an administrator
 //! stops working at once.
 //!
 //! Requests that change something with a session cookie must carry the
 //! session's CSRF token in X-Veer-CSRF and, when the browser sends one, an
-//! Origin naming this host. Bearer requests need neither. A Bearer token is
+//! Origin naming this host. A browser sends the cookie to every port of the
+//! panel's host, so only the sign-in hands that token out: whoever serves
+//! something else there and keeps the cookie can read with it, not write.
+//! Bearer requests need neither. A Bearer token is
 //! the API key or a read-only key (crate::read_only_keys), which never
 //! becomes a session.
 //!
@@ -36,7 +39,7 @@ use veer_sys::goip::{self, IpNet};
 use crate::api::{api_auth_client_key, write_api_auth_rate_limit, write_json, ApiAuthFailureLimiter};
 use crate::api_listener::{api_addr_ip, api_plain_request_relayed};
 use crate::config::go_trim_space;
-use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM, WEB_AUTH_REALM_TOKEN};
+use crate::config_web_auth::{parse_trusted_proxy, MAX_WEB_SESSION_MAX_HOURS, WEB_AUTH_REALM_SYSTEM, WEB_AUTH_REALM_TOKEN};
 use crate::gohttp::cookie::{set_cookie, Cookie, SameSite};
 use crate::gohttp::{self, BoxHandler, Request, ResponseWriter};
 use crate::gosync::Mutex;
@@ -546,6 +549,12 @@ impl WebAuth {
         raw_url_encode(&self.mac(&["csrf", &ticket.id])[..18])
     }
 
+    /// Whether `r` carries the CSRF token of the session.
+    pub fn csrf_token_matches(&self, r: &Request, ticket: &WebSessionTicket) -> bool {
+        let provided = go_trim_space(r.header.get(WEB_CSRF_HEADER));
+        !provided.is_empty() && constant_time_eq(provided.as_bytes(), self.csrf_token(ticket).as_bytes())
+    }
+
     /// Go `tokenFingerprint`, of the API key. With api_key_sha256 the MAC
     /// covers the hash (under its own label); a plaintext api_key keeps Go's
     /// value of the same web_token (the labels stay, so sessions outlive
@@ -622,6 +631,13 @@ impl WebAuth {
     /// Go `sessionExpiry`.
     pub fn session_expiry(&self, ticket: &WebSessionTicket) -> GoTime {
         GoTime::unix(ticket.issued_at, 0).add(GoDuration::from_std(self.live.session_lifetime()))
+    }
+
+    /// Ends a session for good: longer than it lasts by the settings of this
+    /// moment, which may be raised while a copy of the cookie is about.
+    pub fn revoke_session(&self, ticket: &WebSessionTicket) -> Result<()> {
+        let longest = GoDuration::HOUR * MAX_WEB_SESSION_MAX_HOURS;
+        self.revoked.add(&ticket.id, &GoTime::unix(ticket.issued_at, 0).add(longest))
     }
 
     /// Go `checkSession`: "" when the ticket is still good for `r`.
@@ -845,8 +861,7 @@ impl WebAuth {
                 write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
                 return;
             }
-            let provided = go_trim_space(r.header.get(WEB_CSRF_HEADER));
-            if provided.is_empty() || !constant_time_eq(provided.as_bytes(), self.csrf_token(&ticket).as_bytes()) {
+            if !self.csrf_token_matches(r, &ticket) {
                 write_web_auth_error(w, 403, "csrf", &format!("missing or invalid {WEB_CSRF_HEADER} header"));
                 return;
             }

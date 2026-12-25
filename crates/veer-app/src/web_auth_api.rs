@@ -86,7 +86,6 @@ impl WebAuth {
             via: identity.via.clone(),
         }));
         if let Some(ticket) = &identity.ticket {
-            view.csrf_token = self.csrf_token(ticket);
             view.session = Some(Box::new(WebSessionInfoView {
                 issued_at: GoTime::unix(ticket.issued_at, 0).utc(),
                 expires_at: self.session_expiry(ticket).utc(),
@@ -104,7 +103,11 @@ impl WebAuth {
         }
         w.header().set("Cache-Control", "no-store");
         let identity = request_web_identity(r);
-        let view = self.session_view(r, identity.as_ref());
+        let mut view = self.session_view(r, identity.as_ref());
+        // Not to a request that has the cookie alone (see web_auth.rs).
+        if let Some(ticket) = identity.and_then(|identity| identity.ticket).filter(|ticket| self.csrf_token_matches(r, ticket)) {
+            view.csrf_token = self.csrf_token(&ticket);
+        }
         write_json(w, 200, &view);
     }
 
@@ -224,7 +227,7 @@ impl WebAuth {
         self.limiter.reset(&client);
         if let Some(previous) = request_web_identity(r) {
             if let Some(ticket) = &previous.ticket {
-                let _ = self.revoked.add(&ticket.id, &self.session_expiry(ticket));
+                let _ = self.revoke_session(ticket);
             }
         }
         let ticket = self.new_session(w, r, &realm, &user, &fingerprint);
@@ -233,8 +236,10 @@ impl WebAuth {
             sanitize_log_user(&user),
             short_session_id(&ticket.id)
         ));
+        let csrf_token = self.csrf_token(&ticket);
         let identity = WebIdentity { realm, user, via: "session".into(), ticket: Some(ticket), access: WebAccess::Full };
-        let view = self.session_view(r, Some(&identity));
+        let mut view = self.session_view(r, Some(&identity));
+        view.csrf_token = csrf_token;
         write_json(w, 200, &view);
     }
 
@@ -286,9 +291,15 @@ impl WebAuth {
             return;
         }
         w.header().set("Cache-Control", "no-store");
+        // The middleware checks this of a request with a session only. A form
+        // on another site comes without the cookie, and would still delete it.
+        if !self.same_origin_request(r) {
+            write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
+            return;
+        }
         if let Some(identity) = request_web_identity(r) {
             if let Some(ticket) = &identity.ticket {
-                if let Err(err) = self.revoked.add(&ticket.id, &self.session_expiry(ticket)) {
+                if let Err(err) = self.revoke_session(ticket) {
                     self.logf(&format!("auth: record logout: {err:#}"));
                 }
                 self.logf(&format!(

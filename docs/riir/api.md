@@ -477,6 +477,8 @@ No credentials needed; always 200 (non-GET → 405). Body `webSessionView`
 }
 ```
 - `identity`, `csrf_token`, `session` omitted when unauthenticated;
+  since v0.8.0 `csrf_token` only for a request whose `X-Veer-CSRF` header
+  already has it (the login answer hands it out);
   `refused` only when unauthenticated with a refused cookie (cleared when
   authenticated). Bearer callers: `identity.via="bearer"`, `realm="token"`,
   `name="token"`, no `user`/`csrf_token`/`session`.

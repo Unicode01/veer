@@ -204,7 +204,7 @@ fn web_login_system_account_issues_session() {
 
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie.value)]).code(), 200);
     let session = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&cookie.value)]));
-    assert!(session.authenticated && session.identity.unwrap().name == "root@system" && session.csrf_token == view.csrf_token);
+    assert!(session.authenticated && session.identity.unwrap().name == "root@system");
 
     let alice = f.login(&login_body(WEB_AUTH_REALM_SYSTEM, "alice", TEST_PASSWORD, ""), &[]);
     assert_eq!(alice.view.identity.unwrap().name, "alice@system");
@@ -436,7 +436,7 @@ fn web_session_logout_revokes_across_restarts() {
     let rec = f.do_req("GET", "/api/tags", None, &[with_cookie(&kept.cookie)]);
     assert_eq!(rec.code(), 200, "session after restart: {:?}", reason(&rec));
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&ended.cookie)]).code(), 401);
-    let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&kept.cookie)]));
+    let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&kept.cookie), with_header(WEB_CSRF_HEADER, &kept.csrf)]));
     assert_eq!(view.csrf_token, kept.csrf, "CSRF token changed across restart");
 
     // A new key (auth/session.key deleted) ends every session.
@@ -444,6 +444,54 @@ fn web_session_logout_revokes_across_restarts() {
     f.build();
     let rec = f.do_req("GET", "/api/tags", None, &[with_cookie(&kept.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_INVALID, "{} {:?}", rec.code(), reason(&rec));
+}
+
+// A service on another port of the panel's host gets the cookie too.
+#[test]
+fn the_cookie_alone_does_not_yield_the_csrf_token() {
+    let f = WebAuthFixture::new(|_| {});
+    let login = f.login(&root_login(), &[]);
+    let other = f.login(&login_body(WEB_AUTH_REALM_SYSTEM, "alice", TEST_PASSWORD, ""), &[]);
+    let token = |opts: &[Opt]| {
+        let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, opts));
+        assert!(view.authenticated && view.session.is_some());
+        view.csrf_token
+    };
+    assert_eq!(token(&[with_cookie(&login.cookie)]), "");
+    assert_eq!(token(&[with_cookie(&login.cookie), with_header(WEB_CSRF_HEADER, &other.csrf)]), "", "the token of another session");
+    assert_eq!(token(&[with_cookie(&login.cookie), with_header(WEB_CSRF_HEADER, &login.csrf)]), login.csrf);
+}
+
+#[test]
+fn a_page_of_another_site_cannot_sign_the_browser_out() {
+    let f = WebAuthFixture::new(|_| {});
+    // The cookie is SameSite=Strict, so such a request comes without it.
+    for foreign in [with_header("Sec-Fetch-Site", "cross-site"), with_header("Origin", "https://evil.example")] {
+        let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[foreign]);
+        assert_eq!((rec.code(), decode_auth_error(&rec).as_str()), (403, "cross_origin"));
+        assert!(session_cookie(&rec).is_none(), "the answer deletes the cookie");
+    }
+    let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[]);
+    assert!(rec.code() == 200 && session_cookie(&rec).is_some_and(|cookie| cookie.max_age < 0), "{}", rec.code());
+}
+
+#[test]
+fn a_session_that_was_signed_out_stays_out_when_sessions_get_longer() {
+    let mut f = WebAuthFixture::new(|cfg| cfg.web_session_max_hours = 1);
+    let login = f.login(&root_login(), &[]);
+    let mut cookie = login.cookie.clone();
+    for _ in 0..2 {
+        f.advance(GoDuration::MINUTE * 25);
+        cookie = session_cookie(&f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie)])).expect("a refreshed cookie").value;
+    }
+    let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[with_cookie(&cookie), with_header(WEB_CSRF_HEADER, &login.csrf)]);
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    f.advance(GoDuration::MINUTE * 20);
+    let refused = |f: &WebAuthFixture| reason(&f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie)]));
+    assert_eq!(refused(&f), WEB_SESSION_EXPIRED);
+    f.cfg.web_session_max_hours = 24;
+    f.build();
+    assert_eq!(refused(&f), WEB_SESSION_REVOKED);
 }
 
 // TestWebSessionEndsWhenTheAccountChanges.

@@ -60,7 +60,7 @@ Note:
 
 All `/api/*` endpoints as well as `/metrics` and `/debug/pprof/` need a Bearer token or a valid web session; `/api/auth/session`, `/api/auth/login` and `/api/auth/logout` are the exceptions (see [Web sign-in and sessions](#web-sign-in-and-sessions)). `/healthz` and `/readyz` are for probes on the host or by a load balancer and need no Bearer token. Scripts and integrations use just the Bearer token as before, without cookies or a CSRF header.
 
-Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. [Read-only keys](#read-only-keys) are counted apart: wrong ones do not use up these attempts, and one that works clears nothing. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
+Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. The right Bearer key is accepted over the limit too, so that a tool with a wrong key does not lock out the others behind the same address; what protects the key is its length, so replace a short one you chose yourself (`veer token reset`). [Read-only keys](#read-only-keys) are counted apart: wrong ones do not use up these attempts, and one that works clears nothing. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
 
 Example request headers:
 
@@ -173,16 +173,16 @@ System accounts are checked by the daemon itself, which reads `/etc/passwd`, `/e
 
 ### Sessions
 
-- Cookie `veer_session`: HttpOnly, SameSite=Strict, `Path=/`, and Secure under TLS (including HTTPS stated by a trusted proxy); it has no expiry time and is dropped when the browser is closed.
+- Cookie `veer_session`: HttpOnly, SameSite=Strict, `Path=/`, and Secure under TLS (including HTTPS stated by a trusted proxy); it has no expiry time and is dropped when the browser is closed. Browsers do not separate cookies by port: whatever else is served under the panel's host name, such as a forwarded port or a site, receives this cookie as well and can read with it until the session ends. Give services you do not trust another host name.
 - Its content is a ticket signed with `auth/session.key` (in the install directory, 0600, created at the first start), so sessions stay valid across restarts and hot restarts. Deleting that file and restarting ends all sessions.
 - A session ends after `web_session_idle_minutes` (30 by default) minutes without user activity, or `web_session_max_hours` (12 by default) hours after signing in. Requests with `X-Veer-Background: 1` (the automatic refresh of the WebUI and of plugin pages) do not count as activity and do not extend the idle time; other requests refresh the cookie at most once per minute.
-- Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and API Key sessions when the key is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
+- Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart, and also when `web_session_max_hours` is raised later). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and API Key sessions when the key is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
 
 When a session is no longer valid, endpoints that need authentication return `401` with the reason in `X-Veer-Auth-Reason`: `session_idle`, `session_expired`, `session_revoked`, `session_credentials_changed`, `session_account_refused`, `session_realm_disabled`, `session_insecure_channel` or `session_invalid`. For a read-only key that is unknown or revoked it is `read_only_key_invalid`.
 
 ### CSRF
 
-`POST`, `PUT`, `PATCH` and `DELETE` requests with a session cookie must carry `X-Veer-CSRF: <csrf_token>` (returned by the sign-in and by `GET /api/auth/session`; it has the same purpose as PVE's `CSRFPreventionToken`), otherwise `403` with `code: csrf` is returned. When the browser sends `Origin`, its host and port must match the `Host` of the request (or `X-Forwarded-Host` behind a trusted proxy); requests whose `Sec-Fetch-Site` is `cross-site` or `same-site` are refused as well (`code: cross_origin`). A reverse proxy should keep `Host` or set `X-Forwarded-Host`. These limits do not apply to Bearer requests.
+`POST`, `PUT`, `PATCH` and `DELETE` requests with a session cookie must carry `X-Veer-CSRF: <csrf_token>` (returned by the sign-in; it has the same purpose as PVE's `CSRFPreventionToken`), otherwise `403` with `code: csrf` is returned. When the browser sends `Origin`, its host and port must match the `Host` of the request (or `X-Forwarded-Host` behind a trusted proxy); requests whose `Sec-Fetch-Site` is `cross-site` or `same-site` are refused as well (`code: cross_origin`). A reverse proxy should keep `Host` or set `X-Forwarded-Host`. These limits do not apply to Bearer requests.
 
 ### `GET /api/auth/session`
 
@@ -203,6 +203,7 @@ No credentials needed. Returns the current identity (if any), the ways to sign i
 }
 ```
 
+- `csrf_token` is there only when the request itself carries it in `X-Veer-CSRF`, so the cookie alone does not yield it. Whoever signs in keeps the token of that answer; the WebUI has it in `localStorage`, which belongs to one port.
 - When not signed in, `authenticated` is `false` and there is no `identity`, `csrf_token` or `session`; with an invalid cookie, `refused` gives one of the reasons above.
 - When `methods.system.available` is `false`, `reason` is `disabled` (not enabled in `web_auth_realms`), `insecure_channel` (HTTPS or access from the host is needed) or `accounts_unreadable` (the account files cannot be read). `default_user` is empty when root may not sign in.
 - When called with a Bearer token, `identity.via` is `bearer` and there is no `csrf_token`. With a [read-only key](#read-only-keys) `identity.realm` is `read_only_key` and `read_only` is always `true`.
@@ -221,7 +222,7 @@ The body must be `application/json`; when a browser sends `Origin`, it must be t
 { "realm": "token", "token": "<api_key>" }
 ```
 
-On success it returns `200`, sets `veer_session`, and has the same body as `GET /api/auth/session`. Failures:
+On success it returns `200`, sets `veer_session`, and has the same body as `GET /api/auth/session`, always with `csrf_token`. Failures:
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
@@ -237,7 +238,7 @@ On success it returns `200`, sets `veer_session`, and has the same body as `GET 
 
 ### `POST /api/auth/logout`
 
-With the session cookie and `X-Veer-CSRF`. Revokes the current session, clears the cookie and returns `{"ok": true}`. Without a valid session it only clears the cookie.
+With the session cookie and `X-Veer-CSRF`. Revokes the current session, clears the cookie and returns `{"ok": true}`. Without a valid session it only clears the cookie. A request from another origin gets `403` with `code: cross_origin` and leaves the cookie alone.
 
 ### Logs
 

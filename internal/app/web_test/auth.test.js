@@ -227,6 +227,39 @@ test('writes carry the CSRF token and background polls do not keep the session a
   assert.equal(h.app.authHeaders('GET', {}, { background: true })['X-Veer-Background'], '1');
 });
 
+// Only the sign-in answers with the token: whoever serves another port of this
+// host gets the cookie too, but not what this page keeps in localStorage.
+test('the CSRF token of the sign-in is kept for later page loads and tabs', async () => {
+  const h = createHarness({
+    respond(request) {
+      if (request.url === '/api/auth/login') return jsonResponse(200, signedIn('root@system', 'system'));
+      const known = (request.headers || {})['X-Veer-CSRF'] === 'csrf-123';
+      return jsonResponse(200, known ? signedIn('root@system', 'system') : sessionView());
+    }
+  });
+  assert.equal(await h.app.restoreSession(), false);
+  h.elements.loginUsername.value = 'root';
+  h.elements.loginPassword.value = 'secret';
+  await h.elements.loginForm.dispatch('submit');
+  assert.equal(h.storage.get('veer_csrf'), 'csrf-123');
+  assert.equal(await h.app.restoreSession(), true);
+  assert.equal(h.requests.at(-1).headers['X-Veer-CSRF'], 'csrf-123');
+
+  // Another tab signed in again: its token is the one that counts now.
+  h.storage.set('veer_csrf', 'csrf-456');
+  assert.equal(h.app.authHeaders('POST', {})['X-Veer-CSRF'], 'csrf-456');
+  assert.equal(await h.app.logout(), true);
+  assert.equal(h.storage.has('veer_csrf'), false);
+});
+
+test('a session whose CSRF token this browser does not know has to sign in again', async () => {
+  const withoutToken = Object.assign(signedIn('root@system', 'system'), { csrf_token: undefined });
+  const h = createHarness({ respond: () => jsonResponse(200, withoutToken) });
+  assert.equal(await h.app.restoreSession(), false);
+  assert.equal(h.app.isAuthenticated(), false);
+  assert.equal(h.elements.tokenModal.classList.contains('active'), true);
+});
+
 test('read-only mode follows the session view and the API response header', async () => {
   let readOnly = '0';
   const h = createHarness({

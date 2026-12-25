@@ -319,7 +319,7 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
         ],
     ),
     // Panel sessions are signed cookies; a logout records the session here
-    // until it would have expired anyway, so it stays revoked across
+    // for as long as any session can last, so it stays revoked across
     // restarts and hot restarts.
     (
         "web_session_revocations",
