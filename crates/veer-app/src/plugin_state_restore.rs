@@ -28,10 +28,10 @@ use crate::model::{
 use crate::plugin_secrets::{PLUGIN_SECRET_ENVELOPE_FIELD, PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
 use crate::plugin_paths::path_within_root;
 use crate::plugin_runtime::DEFAULT_PLUGINS_DIR;
-use crate::plugin_state_backup::pending::{normalize_plugin_package_entry_name, write_plugin_package_cli_json, PLUGIN_PACKAGE_STATE_SUFFIX};
+use crate::plugin_state_backup::pending::{write_plugin_package_cli_json, PLUGIN_PACKAGE_STATE_SUFFIX};
 use crate::plugin_state_backup::{
-    bounded_regular_file_exists, copy_plugin_state_backup_file, fsx, hex, paths, PLUGIN_STATE_BACKUP_FORMAT_VERSION, PLUGIN_STATE_BACKUP_MANIFEST_PATH,
-    PLUGIN_STATE_BACKUP_MAX_ENTRIES, PLUGIN_STATE_BACKUP_MAX_FILE_BYTES, PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES,
+    bounded_regular_file_exists, copy_plugin_state_backup_file, fsx, hex, paths, valid_backup_entry_name, PLUGIN_STATE_BACKUP_FORMAT_VERSION,
+    PLUGIN_STATE_BACKUP_MANIFEST_PATH, PLUGIN_STATE_BACKUP_MAX_ENTRIES, PLUGIN_STATE_BACKUP_MAX_FILE_BYTES, PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES,
 };
 
 pub const PLUGIN_STATE_RESTORE_FORMAT_VERSION: i64 = 1;
@@ -724,7 +724,7 @@ pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, chec
     let digest = crate::plugin_object::sha256_file(&abs_archive)?;
     fsx::mkdir(destination)?;
     let archive = std::fs::File::open(&abs_archive).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("open", &abs_archive, &err)))?;
-    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(archive));
+    let (mut tar, allowance) = crate::plugin_package_archive::bounded_tar(flate2::read::MultiGzDecoder::new(archive));
     let mut entries = tar.entries().map_err(|err| anyhow!("{}", io_text(&err)))?;
     let mut first = match entries.next() {
         None => return Err(anyhow!("read backup manifest: EOF")),
@@ -732,7 +732,7 @@ pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, chec
         Some(Ok(entry)) => entry,
     };
     let first_name = String::from_utf8_lossy(&first.path_bytes()).into_owned();
-    let first_size = first.header().size().map_err(|err| anyhow!("{}", io_text(&err)))? as i64;
+    let first_size = i64::try_from(first.size()).unwrap_or(i64::MAX);
     if first_name != PLUGIN_STATE_BACKUP_MANIFEST_PATH
         || first.header().entry_type() != tar::EntryType::Regular
         || first_size <= 0
@@ -740,6 +740,7 @@ pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, chec
     {
         return Err(anyhow!("backup manifest must be the first bounded regular entry"));
     }
+    allowance.entry(first_size as u64);
     let mut manifest_data = Vec::new();
     let read = (&mut first).take(first_size as u64 + 1).read_to_end(&mut manifest_data);
     if read.is_err() || manifest_data.len() as i64 != first_size {
@@ -766,21 +767,21 @@ pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, chec
     let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
     for entry in entries {
         let mut entry = entry.map_err(|err| anyhow!("{}", io_text(&err)))?;
-        let header_name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let name = match normalize_plugin_package_entry_name(&header_name) {
-            Ok(name) if !name.is_empty() && name == header_name && entry.header().entry_type() == tar::EntryType::Regular => name,
-            _ => return Err(anyhow!("backup contains invalid entry {}", veer_gocompat::fmt::quote(&header_name))),
-        };
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if !valid_backup_entry_name(&name) || entry.header().entry_type() != tar::EntryType::Regular {
+            return Err(anyhow!("backup contains invalid entry {}", veer_gocompat::fmt::quote(&name)));
+        }
         let Some(expected) = files.get(&name) else {
             return Err(anyhow!("backup contains unlisted entry {}", veer_gocompat::fmt::quote(&name)));
         };
         if seen.contains(&name) {
             return Err(anyhow!("backup contains duplicate entry {}", veer_gocompat::fmt::quote(&name)));
         }
-        let size = entry.header().size().map_err(|err| anyhow!("{}", io_text(&err)))? as i64;
-        if size != expected.bytes {
+        let size = expected.bytes;
+        if entry.size() != size as u64 {
             return Err(anyhow!("backup entry {} has unexpected size", veer_gocompat::fmt::quote(&name)));
         }
+        allowance.entry(entry.size());
         let target = paths::join(destination, &name);
         if !path_within_root(destination, &target) {
             return Err(anyhow!("backup entry escapes extraction root"));
@@ -857,21 +858,21 @@ pub(crate) fn backup_manifest_files(manifest: &PluginStateBackupManifest, valid:
     let mut files: BTreeMap<String, PluginStateBackupFile> = BTreeMap::new();
     let mut total: i64 = 0;
     for file in manifest.files.iter() {
-        let name = match normalize_plugin_package_entry_name(&file.path) {
-            Ok(name) if !name.is_empty() && name == file.path && valid(&name) => name,
-            _ => return Err(anyhow!("backup manifest path {} is invalid", veer_gocompat::fmt::quote(&file.path))),
-        };
-        if files.contains_key(&name) {
-            return Err(anyhow!("backup manifest path {} is duplicated", veer_gocompat::fmt::quote(&name)));
+        let name = &file.path;
+        if !valid_backup_entry_name(name) || !valid(name) {
+            return Err(anyhow!("backup manifest path {} is invalid", veer_gocompat::fmt::quote(name)));
+        }
+        if files.contains_key(name) {
+            return Err(anyhow!("backup manifest path {} is duplicated", veer_gocompat::fmt::quote(name)));
         }
         if file.bytes < 0 || file.bytes > PLUGIN_STATE_BACKUP_MAX_FILE_BYTES || !valid_sha256_hex(&file.sha256) {
-            return Err(anyhow!("backup manifest metadata for {} is invalid", veer_gocompat::fmt::quote(&name)));
+            return Err(anyhow!("backup manifest metadata for {} is invalid", veer_gocompat::fmt::quote(name)));
         }
         if total > PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES - file.bytes {
             return Err(anyhow!("backup manifest exceeds {PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES} bytes"));
         }
         total += file.bytes;
-        files.insert(name, file.clone());
+        files.insert(name.clone(), file.clone());
     }
     if !files.contains_key("database/forward.db") {
         return Err(anyhow!("backup manifest does not contain database/forward.db"));
@@ -916,12 +917,15 @@ impl Drop for OpenDb {
 }
 
 /// Go `validatePluginStateSQLite`: read-only `quick_check` and the tables a
-/// Veer database has.
+/// Veer database has; nothing in it that would run by itself.
 pub fn validate_plugin_state_sqlite(database_path: &str) -> Result<()> {
     let abs_path = paths::abs(database_path)?;
     let db = OpenDb::open(&abs_path);
     db.0.set_max_open_conns(1);
     veer_store::RuleStore::exec(&db.0, "PRAGMA query_only = ON", &[]).map_err(|err| anyhow!("enable SQLite query-only validation: {err:#}"))?;
+    if veer_store::ENGINE_NAME == "sqlite" {
+        refuse_what_would_run(&db.0)?;
+    }
     let result = veer_store::query_row(&db.0, "PRAGMA quick_check(1)", &[], |row| row.string(0)).map_err(|err| anyhow!("SQLite quick_check: {err:#}"))?;
     if result != "ok" {
         return Err(anyhow!("SQLite quick_check: {result}"));
@@ -933,6 +937,47 @@ pub fn validate_plugin_state_sqlite(database_path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Veer creates plain tables and indexes only. In a database from elsewhere
+/// a view in a table's place can keep whoever reads it busy for ever, a
+/// trigger writes what nobody asked for as long as the host runs, and an
+/// expression in a table or an index is worked out for every row that is
+/// checked or written. One call of a function in it can take days, and
+/// nothing interrupts that.
+fn refuse_what_would_run(db: &Db) -> Result<()> {
+    // The index of a key has no statement.
+    let statements = veer_store::query_rows(db, "SELECT COALESCE(name, ''), sql FROM sqlite_master WHERE sql IS NOT NULL", &[], |row| Ok((row.string(0)?, row.string(1)?)))?;
+    match statements.iter().find(|(_, sql)| !runs_nothing(sql)) {
+        Some((name, _)) => Err(anyhow!("the database has {name:?}, a view, a trigger, a virtual table or an expression in a table or an index, which Veer never creates")),
+        None => Ok(()),
+    }
+}
+
+/// Whether `sql`, a statement in the words SQLite keeps it in, makes a
+/// table whose only inner lists are those of keys, or an index on columns
+/// or one of Veer's own.
+fn runs_nothing(sql: &str) -> bool {
+    if sql.contains("--") || sql.contains("/*") {
+        return false;
+    }
+    if let Some(table) = sql.strip_prefix("CREATE TABLE ") {
+        // What an expression needs, a list does not have: CHECK, AS,
+        // DEFAULT or the name of a function in front of it.
+        let before: Vec<&str> = table.split('(').collect();
+        let inner = before.get(1..before.len() - 1).unwrap_or_default();
+        return inner.iter().all(|before| {
+            let before = before.trim_ascii_end().to_ascii_uppercase();
+            before.ends_with("KEY") || before.ends_with("UNIQUE")
+        });
+    }
+    if veer_store::SCHEMA_CONSTRAINT_INDEXES.iter().any(|index| index.create_sql.replacen("IF NOT EXISTS ", "", 1) == sql) {
+        return true;
+    }
+    let is_name = |column: &str| !column.is_empty() && column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let index = sql.strip_prefix("CREATE INDEX ").or_else(|| sql.strip_prefix("CREATE UNIQUE INDEX "));
+    let columns = index.and_then(|index| index.split_once('(')).and_then(|(_, columns)| columns.strip_suffix(')'));
+    columns.is_some_and(|columns| columns.split(',').all(|column| is_name(column.trim_ascii())))
 }
 
 /// Go `validatePluginStateSecretEnvelopes`: encrypted records and

@@ -38,6 +38,11 @@ const RECORD_HEADER: u64 = 8;
 const SNAPSHOT_RECORD: usize = 64 << 10;
 /// Records behind the snapshot that are not worth writing it again for.
 const JOURNAL_MIN: u64 = 256 << 10;
+/// Many times what a build declares, of columns in a table and of tables it
+/// does not know. A file with more is none of Veer's, and its rows could
+/// take far more memory than it has bytes.
+const COLUMNS_MAX: usize = 256;
+const UNKNOWN_TABLES_MAX: usize = 256;
 
 const OP_TABLE: u8 = 1;
 const OP_ROW: u8 = 2;
@@ -145,7 +150,11 @@ impl<'a> Reader<'a> {
             ONE => Cell::Int(1),
             EMPTY => Cell::text(""),
             INT => Cell::Int(self.int()?),
-            REAL => Cell::Real(f64::from_bits(u64::from_le_bytes(self.take(8)?.try_into()?))),
+            REAL => match f64::from_bits(u64::from_le_bytes(self.take(8)?.try_into()?)) {
+                // As in SQLite: no value has a place in an order with this.
+                v if v.is_nan() => Cell::Null,
+                v => Cell::Real(v),
+            },
             TEXT => Cell::text_bytes(self.bytes()?),
             BLOB => Cell::blob(self.bytes()?),
             kind => bail!("unknown value kind {kind}"),
@@ -245,7 +254,7 @@ impl Image {
             let id = r.int()?;
             match op {
                 OP_ROW => {
-                    let mut cells = vec![Cell::Null; table.def.columns.len()];
+                    let mut cells = vec![Cell::Null; columns.iter().max().map_or(0, |last| last + 1)];
                     for column in columns {
                         cells[*column] = r.cell()?;
                     }
@@ -267,20 +276,31 @@ impl Image {
             bail!("table number {number} is out of turn");
         }
         let name = r.name()?;
-        let names = (0..r.uint()?).map(|_| r.name()).collect::<Result<Vec<_>>>()?;
+        let count = r.uint()?;
+        if count > COLUMNS_MAX as u64 {
+            bail!("table {name:?} has {count} columns");
+        }
+        let names = (0..count).map(|_| r.name()).collect::<Result<Vec<_>>>()?;
         let table = match self.tables.iter().position(|table| table.def.name == name) {
             Some(table) => table,
+            None if self.tables.len() >= catalog.tables.len() + UNKNOWN_TABLES_MAX => bail!("table {name:?} is one of too many"),
             None => {
                 self.tables.push(Arc::new(Table::new(Arc::new(TableDef::unknown(&name, &names)))));
                 self.tables.len() - 1
             }
         };
         debug_assert!(table >= catalog.tables.len() || catalog.tables[table].name == name);
+        // Whoever declares a table again has all its columns, and more.
+        if self.layouts.current.get(&table).is_some_and(|before| self.layouts.numbers[*before].1.len() >= names.len()) {
+            bail!("table {name:?} is declared again without new columns");
+        }
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
             let def = &self.tables[table].def;
             columns.push(match def.columns.iter().position(|column| column.name == name) {
+                Some(column) if columns.contains(&column) => bail!("column {name:?} is declared twice"),
                 Some(column) => column,
+                None if def.columns.len() >= COLUMNS_MAX => bail!("table {:?} has too many columns", def.name),
                 // A newer build's: kept behind the declared ones.
                 None => {
                     let mut def = (**def).clone();

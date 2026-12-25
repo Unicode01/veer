@@ -3,8 +3,10 @@
 
 use std::io::Write;
 
+use super::test_support::{damaged_tar, files_below, gunzip, gzip, header};
 use super::*;
 use crate::db::test_support::TempDir;
+use veer_plugin::testing::fuzz;
 
 /// A `.tar.gz` of (name, type, data) entries.
 fn archive(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
@@ -83,7 +85,7 @@ fn limits_entries() {
 
 #[test]
 fn entry_names_follow_go() {
-    for (value, want) in [("./a/b/", Ok("a/b")), ("", Ok("")), (".", Ok("")), ("a\\b", Err("contains invalid characters")), ("a//b", Err("not a canonical")), ("a/./b", Err("not a canonical")), ("a/LPT1", Err("invalid path component")), ("a/LPT0", Ok("a/LPT0")), ("a/b<c", Err("invalid path component"))] {
+    for (value, want) in [("./a/b/", Ok("a/b")), ("", Ok("")), (".", Ok("")), ("a\\b", Err("contains invalid characters")), ("a//b", Err("not a canonical")), ("a/./b", Err("not a canonical")), ("a/LPT1", Err("invalid path component")), ("a/LPT0", Ok("a/LPT0")), ("a/com9.x", Err("invalid path component")), ("a/abé.txt", Ok("a/abé.txt")), ("éé", Ok("éé")), ("a/😀", Ok("a/😀")), ("a/b<c", Err("invalid path component"))] {
         match (normalize_plugin_package_entry_name(value), want) {
             (Ok(got), Ok(want)) => assert_eq!(got, want, "{value:?}"),
             (Err(err), Err(want)) => assert!(format!("{err:#}").contains(want), "{value:?}: {err:#}"),
@@ -110,4 +112,67 @@ fn bounded_writes_and_strict_copies() {
         std::os::unix::fs::symlink("/etc/hostname", Path::new(&source).join("link")).unwrap();
         assert_eq!(format!("{:#}", copy_plugin_directory_strict(&source, &dir.join("copy2")).unwrap_err()), "plugin path link is a symbolic link");
     }
+}
+
+/// The tar reader takes a long name or attributes into memory: they are
+/// refused for their size before that.
+#[test]
+fn headers_are_read_up_to_a_limit() {
+    for kind in *b"LKx" {
+        // Says 4 GiB, and would have them.
+        let tar = [&header("././@LongLink", kind, 4 << 30)[..], &vec![b'a'; 1 << 20]].concat();
+        let err = extract(&gzip(&tar)).0.unwrap_err();
+        assert_eq!(format!("{err:#}"), "read tar entry: tar headers are larger than 65536 bytes");
+    }
+    // Also between entries, and in front of a long one.
+    let entry = |name: &str, kind: u8, data: &[u8]| [&header(name, kind, data.len() as u64)[..], data, &vec![0; data.len().next_multiple_of(512) - data.len()]].concat();
+    let late = [&entry("a/x", b'0', &vec![b'x'; 300_000])[..], &header("././@LongLink", b'L', 1 << 30), &vec![b'a'; 1 << 20]].concat();
+    assert!(format!("{:#}", extract(&gzip(&late)).0.unwrap_err()).contains("tar headers are larger"));
+    let long = format!("a/{}/{}", "d".repeat(200), "f".repeat(90));
+    let whole = [entry("a/x", b'0', &vec![b'x'; 300_000]), entry("././@LongLink", b'L', format!("{long}\0").as_bytes()), entry("a/short", b'0', b"long name"), vec![0; 1024]].concat();
+    let (root, dir) = extract(&gzip(&whole));
+    root.unwrap();
+    assert_eq!(files_below(&dir.0.join("out")).iter().map(|(name, data)| (name.as_str(), data.len())).collect::<Vec<_>>(), [(long.as_str(), 9), ("a/x", 300_000)]);
+}
+
+/// What is unpacked only to be read past counts as what is written.
+#[test]
+fn entries_that_are_left_out_count_too() {
+    for (name, kind) in [("./", b'5'), (".", b'0'), ("a/b", b'5')] {
+        let tar = [&header(name, kind, 1 << 30)[..], &[0; 4096]].concat();
+        let err = extract(&gzip(&tar)).0.unwrap_err();
+        assert_eq!(format!("{err:#}"), "plugin package extracted content exceeds 134217728 bytes", "{name}");
+    }
+}
+
+#[test]
+fn a_damaged_package_is_refused_or_stays_in_its_directory() {
+    let long = format!("demo/{}/{}", "d".repeat(100), "f".repeat(60));
+    let names = ["demo/plugin.json", "demo", "./", "demo/lib/a.js", "demo/lib", "other/x"];
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in [("demo/plugin.json", &b"{}"[..]), (&long, &[b'x'; 700]), ("demo/lib/a.js", b"a"), ("demo/empty", b"")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, data).unwrap();
+    }
+    let valid = builder.into_inner().unwrap();
+    let mut taken = 0;
+    fuzz::run("plugin packages", 300, |fuzz| {
+        let tar = damaged_tar(fuzz, &valid, &names);
+        let (data, most) = if fuzz.one_in(5) { (fuzz.damaged(&gzip(&valid)), valid.len()) } else { (gzip(&tar), tar.len()) };
+        let (result, dir) = extract(&data);
+        let mut beside: Vec<String> = std::fs::read_dir(&dir.0).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        beside.retain(|name| name != "out");
+        assert_eq!(beside, ["package.tar.gz"]);
+        let written: usize = files_below(&dir.0.join("out")).iter().map(|(_, data)| data.len()).sum();
+        assert!(written <= most);
+        if let Ok(root) = result {
+            taken += 1;
+            assert_eq!(Path::new(&root).parent().unwrap().file_name().unwrap(), "out");
+            assert!(std::fs::read_dir(dir.0.join("out")).unwrap().count() == 1);
+        }
+    });
+    assert!(taken > 15 || std::env::var("VEER_FUZZ_SEED").is_ok(), "{taken} packages were taken");
+    assert_eq!(gunzip(&gzip(&valid)), valid);
 }

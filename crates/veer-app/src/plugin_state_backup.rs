@@ -372,20 +372,26 @@ pub fn plugin_state_backup_skip_volatile(rel: &str, _is_dir: bool) -> bool {
         || rel.starts_with(&format!("{work}/"))
 }
 
+/// Whether an archive may hold a file under `name`: a relative path with no
+/// part to be left out, each part a name Linux takes. Plugin packages are
+/// held to names Windows takes too (normalize_plugin_package_entry_name),
+/// but a plugin may call a blob or a file aux.srs, and one such name must
+/// not keep the whole router from being backed up.
+pub(crate) fn valid_backup_entry_name(name: &str) -> bool {
+    !name.contains(['\0', '\\']) && name.split('/').all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255)
+}
+
 /// Go `addPluginStateBackupFile`.
 pub fn add_plugin_state_backup_file(sources: &mut Vec<PluginStateBackupSource>, disk_path: &str, archive_path: &str) -> Result<()> {
-    let archive_path = match pending::normalize_plugin_package_entry_name(archive_path) {
-        Ok(name) if !name.is_empty() => name,
-        Ok(name) => return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(&name))),
-        // Go quotes the value its failing call returned: "".
-        Err(_) => return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(""))),
-    };
+    if !valid_backup_entry_name(archive_path) {
+        return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(archive_path)));
+    }
     let info = fsx::lstat(disk_path)?;
     if info.file_type().is_symlink() || !info.is_file() || info.len() as i64 > PLUGIN_STATE_BACKUP_MAX_FILE_BYTES {
         return Err(anyhow!("backup file {disk_path} is invalid or exceeds {PLUGIN_STATE_BACKUP_MAX_FILE_BYTES} bytes"));
     }
     let digest = crate::plugin_object::sha256_file(disk_path)?;
-    sources.push(PluginStateBackupSource { disk_path: disk_path.to_string(), archive_path, size: info.len() as i64, digest });
+    sources.push(PluginStateBackupSource { disk_path: disk_path.to_string(), archive_path: archive_path.to_string(), size: info.len() as i64, digest });
     Ok(())
 }
 

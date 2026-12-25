@@ -356,3 +356,171 @@ fn cost_of(db: &dyn RuleStore) {
         time("ten log lines", size / 5, &mut |_| add_plugin_logs(Some(db), &logs).unwrap());
     }
 }
+
+/// A store file of these payloads, each with its right checksum.
+fn file_of(payloads: &[&[u8]]) -> Vec<u8> {
+    let mut out = file::header(file::EMPTY_FILE).to_vec();
+    for payload in payloads {
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// The operation that declares a table; names of up to 127 bytes.
+fn declaration(number: u8, table: &str, columns: &[String]) -> Vec<u8> {
+    let mut out = vec![1, number, table.len() as u8];
+    out.extend_from_slice(table.as_bytes());
+    out.extend_from_slice(&[columns.len() as u8 | 0x80, (columns.len() >> 7) as u8]);
+    for column in columns {
+        out.push(column.len() as u8);
+        out.extend_from_slice(column.as_bytes());
+    }
+    out
+}
+
+/// A file somebody else made, such as the one in a backup, cannot name so
+/// many columns that a few bytes of a row take much memory.
+#[test]
+fn a_file_with_absurd_tables_is_refused() {
+    let dir = Dir::new();
+    let path = dir.path("store.db");
+    let names = |count: usize| (0..count).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    let open = |payloads: &[&[u8]]| {
+        std::fs::write(&path, file_of(payloads)).unwrap();
+        init(&path).map(|db| ports(&db)).map_err(|err| {
+            assert_eq!(sqlite_code(&err), Some(NOT_A_DATABASE));
+            format!("{err:#}")
+        })
+    };
+    let refused = |payloads: &[&[u8]], why: &str| {
+        let err = open(payloads).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    };
+    assert_eq!(open(&[&declaration(0, "planets", &names(256))]), Ok(vec![]));
+    refused(&[&declaration(0, "planets", &names(257))], "table \"planets\" has 257 columns");
+    refused(&[&declaration(0, "rules", &names(256))], "table \"rules\" has too many columns");
+    refused(&[&declaration(0, "planets", &["a".into(), "a".into()])], "column \"a\" is declared twice");
+    let wide = declaration(0, "planets", &names(200));
+    for narrow in [vec![], vec!["c199".to_string()], names(200)] {
+        refused(&[&wide, &declaration(1, "planets", &narrow)], "table \"planets\" is declared again without new columns");
+    }
+    let many: Vec<u8> = (0..128).flat_map(|i| declaration(i, &format!("t{i}"), &names(1))).collect();
+    assert_eq!(open(&[&many]), Ok(vec![]));
+
+    // A row is as wide as what it was written with, and as it always was
+    // for whoever reads it.
+    let columns: Vec<String> = ["id", "in_port", "protocol"].map(String::from).to_vec();
+    let row = |port: u8| [&[2, 0, port * 2, 0, 1, port * 2, 3, 3][..], b"tcp"].concat();
+    std::fs::write(&path, file_of(&[&declaration(0, "rules", &columns), &row(7), &declaration(1, "rules", &[&columns[..], &names(200)].concat()), &row(8)])).unwrap();
+    let image = Image::load(&File::open(&path).unwrap(), catalog().unwrap()).unwrap();
+    let rules = image.tables.iter().find(|table| table.def.name == "rules").unwrap();
+    assert!(rules.rows.iter().all(|(_, row)| row.len() < 40), "a row of 11 bytes is wide");
+    let db = init(&path).unwrap();
+    assert_eq!(ports(&db), [7, 8]);
+    let found = get_rules(&db).unwrap();
+    assert_eq!((found[0].id, found[0].protocol.as_str(), found[0].enabled), (7, "tcp", true));
+}
+
+/// SQLite reads such a number as NULL; one that compares to nothing has no
+/// place in a key or an order.
+#[test]
+fn a_number_that_is_none_is_null() {
+    let dir = Dir::new();
+    let path = dir.path("store.db");
+    let row = |id: u8, value: f64| [&[2, 0, id * 2, 2][..], &value.to_le_bytes()].concat();
+    let rows = [row(1, 2.5), row(2, f64::NAN), row(3, -f64::NAN), row(4, 1.5)].concat();
+    std::fs::write(&path, file_of(&[&declaration(0, "rules", &["in_port".to_string()]), &rows])).unwrap();
+    let db = init(&path).unwrap();
+    let ids = query_rows(&db, "SELECT id FROM rules ORDER BY in_port, id", &[], |row| row.int64(0)).unwrap();
+    assert_eq!(ids, [2, 3, 4, 1]);
+}
+
+/// The records before the damage are all there, and the store goes on
+/// behind them.
+#[test]
+fn a_damaged_file_is_read_up_to_the_damage() {
+    let dir = Dir::new();
+    let path = dir.path("store.db");
+    let db = init(&path).unwrap();
+    for port in 1..=6 {
+        add_rule(&db, &rule(port)).unwrap();
+    }
+    db.exec("VACUUM INTO ?", &[&dir.path("copy.db")]).unwrap();
+    let copy = dir.path("copy.db");
+    let snapshot = std::fs::metadata(&copy).unwrap().len() as usize;
+    let db = init(&copy).unwrap();
+    let mut ends = vec![(snapshot, 6)];
+    for port in 7..=20 {
+        add_rule(&db, &rule(port)).unwrap();
+        ends.push((std::fs::metadata(&copy).unwrap().len() as usize, port));
+    }
+    let valid = std::fs::read(&copy).unwrap();
+    let mut exact = 0;
+    veer_plugin::testing::fuzz::run("store files", 400, |fuzz| {
+        let from = if fuzz.one_in(4) { 0 } else { snapshot };
+        let bytes = [&valid[..from], &fuzz.damaged(&valid[from..])].concat();
+        let same = valid.iter().zip(&bytes).take_while(|(a, b)| a == b).count();
+        std::fs::write(&copy, &bytes).unwrap();
+        let read = init(&copy).map(|db| (ports(&db), add_rule(&db, &rule(99))));
+        let Some((_, whole)) = ends.iter().rev().find(|(end, _)| *end <= same) else {
+            // Of a damaged snapshot nothing is taken for the whole; the
+            // start of a header alone is a new store.
+            assert!(read.is_err() || bytes.len() < 20);
+            return;
+        };
+        let (before, added) = read.unwrap();
+        let intact: Vec<i64> = (1..=*whole).collect();
+        // A record that was cut out as a whole does not show.
+        assert!(before.starts_with(&intact), "{before:?} of {intact:?}");
+        exact += usize::from(before == intact);
+        added.unwrap();
+        assert_eq!(ports(&init(&copy).unwrap()), [&before[..], &[99]].concat());
+    });
+    assert!(exact > 200 || std::env::var("VEER_FUZZ_SEED").is_ok(), "{exact} files ended at the damage");
+}
+
+/// Records with a right checksum and anything in them, as a stranger can
+/// write: refused, or a store of a size its bytes explain, which is the
+/// same after it was written again.
+#[test]
+fn a_record_with_anything_in_it_is_refused_or_kept() {
+    let dir = Dir::new();
+    let path = dir.path("store.db");
+    let mut image = Image::empty(catalog().unwrap());
+    let rules = image.tables.iter().position(|table| table.def.name == "rules").unwrap();
+    image.tables.push(Arc::new(super::table::Table::new(Arc::new(TableDef::unknown("planets", &["name".to_string(), "mass".to_string()])))));
+    let planets = image.tables.len() - 1;
+    let width = image.tables[rules].def.columns.len();
+    for id in 1..=3 {
+        let mut cells = vec![Cell::Null; width];
+        (cells[1], cells[2], cells[3]) = (Cell::text("eth0"), Cell::Int(id * 1000), Cell::text(""));
+        Arc::make_mut(&mut image.tables[rules]).set(id, Some(cells.into())).unwrap();
+        Arc::make_mut(&mut image.tables[planets]).set(id * 9, Some(vec![Cell::blob(b"Mars"), Cell::Real(0.5)].into())).unwrap();
+    }
+    image.write_snapshot(&mut File::create(&path).unwrap()).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let valid = &bytes[28..];
+    let load = |path: &str| Image::load(&File::open(path).unwrap(), catalog().unwrap());
+    let shown = |image: &Image| -> Vec<(String, i64, Vec<(i64, Vec<Cell>)>)> {
+        let tables = image.tables.iter().filter(|table| table.last != 0 || table.rows.iter().next().is_some());
+        let row = |def: &TableDef, row: &[Cell]| (0..def.columns.len()).map(|column| super::table::cell(def, row, column)).collect();
+        tables.map(|table| (table.def.name.clone(), table.last, table.rows.iter().map(|(id, cells)| (*id, row(&table.def, cells))).collect())).collect()
+    };
+    let again = dir.path("again.db");
+    let mut taken = 0;
+    veer_plugin::testing::fuzz::run("store records", 800, |fuzz| {
+        let payload = fuzz.damaged(valid);
+        std::fs::write(&path, file_of(&[&payload])).unwrap();
+        let Ok(image) = load(&path) else { return };
+        taken += 1;
+        let cells: usize = image.tables.iter().flat_map(|table| table.rows.iter()).map(|(_, row)| row.len()).sum();
+        assert!(cells <= 40 * payload.len(), "{cells} cells of {} bytes", payload.len());
+        image.write_snapshot(&mut File::create(&again).unwrap()).unwrap();
+        assert_eq!(shown(&load(&again).unwrap()), shown(&image));
+        let db = init(&path).unwrap();
+        let _ = (get_rules(&db), crate::get_sites(&db));
+    });
+    assert!(taken > 40 || std::env::var("VEER_FUZZ_SEED").is_ok(), "{taken} files were taken");
+}

@@ -90,22 +90,38 @@ impl ConfigDocument {
 
     /// The document without the member `key` (every one of that name).
     pub fn without(self, key: &str) -> Result<ConfigDocument> {
-        let mut doc = self;
-        while let Some(index) = doc.members.iter().position(|member| veer_gocompat::strings::equal_fold(&member.key, key)) {
-            let (start, end) = match (doc.members.get(index + 1), index) {
-                (Some(next), _) => (doc.members[index].start, next.start),
-                (None, 0) => (doc.members[index].start, doc.members[index].end),
-                (None, _) => (doc.members[index - 1].end, doc.members[index].end),
+        self.without_any(|name| veer_gocompat::strings::equal_fold(name, key))
+    }
+
+    /// The document without the members whose key `gone` is true for.
+    pub fn without_any(self, mut gone: impl FnMut(&str) -> bool) -> Result<ConfigDocument> {
+        let members = &self.members;
+        let gone: Vec<bool> = members.iter().map(|member| gone(&member.key)).collect();
+        let mut edits = Vec::new();
+        let mut from = 0;
+        // Members beside each other go in one piece, with the comma after
+        // them, or the one before them at the end of the object.
+        while let Some(first) = (from..members.len()).find(|&index| gone[index]) {
+            let next = (first..members.len()).find(|&index| !gone[index]).unwrap_or(members.len());
+            let (start, end) = match (members.get(next), first) {
+                (Some(next), _) => (members[first].start, next.start),
+                (None, 0) => (members[0].start, members[next - 1].end),
+                (None, _) => (members[first - 1].end, members[next - 1].end),
             };
-            doc = doc.edited(Edit { start, end, text: String::new() })?;
+            edits.push(Edit { start, end, text: String::new() });
+            from = next;
         }
-        Ok(doc)
+        if edits.is_empty() {
+            return Ok(self);
+        }
+        ConfigDocument::parse(&self.path, apply_edits(&self.data, edits))
     }
 
     /// The document with the member `key` as `raw` (a JSON value): in the
     /// place it has, else at the end.
     pub fn with(self, key: &str, raw: &[u8]) -> Result<ConfigDocument> {
-        let text = format!("\"{key}\": {}", String::from_utf8_lossy(raw));
+        let name = json::marshal(&key.to_string()).map_err(|err| anyhow!("{err}"))?;
+        let text = format!("{}: {}", String::from_utf8_lossy(&name), String::from_utf8_lossy(raw));
         let edit = match self.member(key)? {
             Some(member) => Edit::replace(member, text),
             None => self.insert_after(self.members.last(), text),
@@ -140,14 +156,17 @@ impl Edit {
     }
 }
 
-/// Applies edits that do not overlap, from the end of the file back so
-/// earlier offsets stay valid.
+/// Applies edits that do not overlap.
 pub(crate) fn apply_edits(data: &[u8], mut edits: Vec<Edit>) -> Vec<u8> {
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
-    let mut out = data.to_vec();
+    edits.sort_by_key(|edit| edit.start);
+    let mut out = Vec::with_capacity(data.len());
+    let mut done = 0;
     for edit in edits {
-        out.splice(edit.start..edit.end, edit.text.into_bytes());
+        out.extend_from_slice(&data[done..edit.start]);
+        out.extend_from_slice(edit.text.as_bytes());
+        done = edit.end;
     }
+    out.extend_from_slice(&data[done..]);
     out
 }
 
@@ -174,5 +193,66 @@ mod tests {
         assert_eq!(text(doc(config).with("web_port", b"9090").unwrap()), config.replace("8080", "9090"));
         assert_eq!(text(doc(config).with("tags", b"[]").unwrap()), config.replace("[1, 2]", "[1, 2],\n  \"tags\": []"));
         assert!(doc("{\"a\": 1, \"A\": 2}").with("a", b"3").is_err());
+        let not_a = |text_of: &str| text(doc(text_of).without_any(|key| key.starts_with('a')).unwrap());
+        assert_eq!(not_a("{\"a\": 1, \"b\": 2, \"a2\": 3, \"a3\": 4, \"c\": 5, \"a4\": 6}"), "{\"b\": 2, \"c\": 5}");
+        assert_eq!(not_a("{ \"a\": 1 , \"a2\": 2 }"), "{  }");
+        assert_eq!(not_a("{\"b\": 1,\n \"a\": 2,\n \"a2\": 3\n}"), "{\"b\": 1\n}");
+    }
+
+    #[test]
+    fn a_key_with_quotes_stays_a_key() {
+        let odd = "a\": 1, \"b\\\n";
+        let changed = doc("{\"c\": 1}").with(odd, b"2").unwrap();
+        assert_eq!(changed.members.iter().map(|member| member.key.as_str()).collect::<Vec<_>>(), ["c", odd]);
+        assert_eq!(text(changed.with(odd, b"3").unwrap().without(odd).unwrap()), "{\"c\": 1}");
+    }
+
+    /// A document taken apart and put together again and again: what an edit
+    /// says is what a reader of the result gets, and nothing else changes.
+    #[test]
+    fn an_edit_of_an_odd_document_fails_or_does_what_it_says() {
+        use veer_plugin::testing::fuzz;
+        const VALID: &str = "{\n  \"web_port\": 8443,\n  \"api_key\": \"a, b\",\n  \"tags\": [\"x\", {\"web_port\": 1}],\n  \"max_workers\": 3, \"plugins_dir\" :\"p\"\n}\n";
+        const TOKENS: &[&str] = &["{", "}", "[", "]", ",", ":", "\"", "\\", "\\u017f", "null", "\"web_port\": 2,", "\"WEB_PORT\": 3,", ", \"plugin\\u017f_dir\": \"q\"", " ", "\n"];
+        let values = |doc: &ConfigDocument| doc.members.iter().map(|member| (member.key.clone(), member.raw.clone())).collect::<Vec<_>>();
+        let mut parsed = 0;
+        fuzz::run("config documents", 3_000, |fuzz| {
+            let mut valid = VALID.to_string();
+            if fuzz.one_in(2) {
+                let at = 1 + valid[1..].find(',').unwrap() + 1;
+                valid.insert_str(at, fuzz.pick(TOKENS));
+            }
+            let input = if fuzz.one_in(8) { valid } else { fuzz.damaged_text(&valid, TOKENS) };
+            let Ok(doc) = ConfigDocument::parse("config.json", input.clone().into_bytes()) else { return };
+            parsed += 1;
+            let before = values(&doc);
+            for member in &doc.members {
+                assert_eq!(doc.data[member.start], b'"', "{input:?}");
+                assert_eq!(&doc.data[member.end - member.raw.len()..member.end], &member.raw[..], "{input:?}");
+            }
+            let key = if before.is_empty() || fuzz.one_in(3) { fuzz.pick(&["web_port", "plugins_dir", "new \"one\"", ""]).to_string() } else { before[fuzz.below(before.len())].0.clone() };
+            let named = |name: &str| veer_gocompat::strings::equal_fold(name, &key);
+            let rest: Vec<_> = before.iter().filter(|(name, _)| !named(name)).cloned().collect();
+            let again = |data: &[u8]| ConfigDocument::parse("config.json", data.to_vec()).unwrap();
+            if fuzz.one_in(2) {
+                let without = doc.without(&key).unwrap();
+                assert_eq!(values(&without), rest, "{input:?} without {key:?}");
+                assert!(again(&without.data).member(&key).unwrap().is_none());
+                assert!(without.data.len() <= input.len());
+                return;
+            }
+            let value = fuzz.pick(&["1", "\"x\"", "{\"web_port\": [2]}", "null"]).as_bytes();
+            let several = before.len() - rest.len() > 1;
+            match doc.with(&key, value) {
+                Err(_) => assert!(several, "{input:?} with {key:?}"),
+                Ok(with) => {
+                    assert!(!several);
+                    let with = again(&with.data);
+                    assert_eq!(with.member(&key).unwrap().unwrap().raw, value, "{input:?} with {key:?}");
+                    assert_eq!(values(&with).into_iter().filter(|(name, _)| !named(name)).collect::<Vec<_>>(), rest, "{input:?} with {key:?}");
+                }
+            }
+        });
+        assert!(parsed > 300 || std::env::var("VEER_FUZZ_SEED").is_ok(), "{parsed} documents were read");
     }
 }

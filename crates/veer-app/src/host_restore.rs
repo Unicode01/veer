@@ -16,7 +16,7 @@ use veer_store::{query_rows, Db, RuleStore, ToSql};
 
 use crate::api_tls::load_x509_key_pair;
 use crate::config::{go_trim_space, load_config_data};
-use crate::config_document::ConfigDocument;
+use crate::config_document::{ConfigDocument, Member};
 use crate::host_backup::{
     ensure_free_space, manifest_files, validate_host_backup_manifest, HostPaths, OpenDb, OpenedHostBackup, WorkDir, CARRIED_TABLES, HOST_BACKUP_CONFIG_PATH,
     HOST_BACKUP_DIR_NAME,
@@ -78,6 +78,13 @@ fn panel_config_key(key: &str) -> bool {
     key.starts_with("web_") || key.starts_with("api_key") || key.starts_with("plugin_admin_token")
 }
 
+/// A member's key as [`HOST_CONFIG_KEYS`] writes it, whatever spelling of it
+/// the daemon would take for that member: it knows a member without case, and
+/// for that a long s and the Kelvin sign are an s and a k too.
+fn plain_config_key(key: &str) -> String {
+    String::from_utf8_lossy(&veer_gocompat::unicode::fold_name(key.as_bytes())).to_ascii_lowercase()
+}
+
 /// The config a restore installs.
 #[derive(Debug, Clone, Default)]
 pub struct RestoredConfig {
@@ -93,18 +100,19 @@ pub struct RestoredConfig {
 /// `doc` with the values `current`, this host's config, has for
 /// [`HOST_CONFIG_KEYS`] and, unless `panel_access`, for what decides access
 /// to the panel.
-fn with_host_members(mut doc: ConfigDocument, current: &ConfigDocument, panel_access: bool) -> Result<ConfigDocument> {
-    let kept = |key: &str| {
-        let key = key.to_ascii_lowercase();
-        HOST_CONFIG_KEYS.contains(&key.as_str()) || (!panel_access && panel_config_key(&key))
-    };
-    let names: Vec<String> = doc.members.iter().map(|member| member.key.clone()).filter(|key| kept(key)).collect();
-    for key in names {
-        if current.member(&key)?.is_none() {
-            doc = doc.without(&key)?;
-        }
-    }
-    for member in current.members.iter().filter(|member| kept(&member.key)) {
+fn with_host_members(doc: ConfigDocument, current: &ConfigDocument, panel_access: bool) -> Result<ConfigDocument> {
+    let kept = |key: &str| HOST_CONFIG_KEYS.contains(&key) || (!panel_access && panel_config_key(key));
+    let own: Vec<(String, &Member)> = current.members.iter().map(|member| (plain_config_key(&member.key), member)).filter(|(key, _)| kept(key)).collect();
+    // Where the backup has a member of this host, its first one stays for now:
+    // the host's takes its place.
+    let mut places = std::collections::BTreeSet::new();
+    let mut doc = doc.without_any(|key| {
+        let key = plain_config_key(key);
+        kept(&key) && !(own.iter().any(|(own, _)| *own == key) && places.insert(key))
+    })?;
+    for (key, member) in &own {
+        // Refuses a config that has it twice.
+        current.member(key)?;
         doc = doc.with(&member.key, &member.raw)?;
     }
     Ok(doc)

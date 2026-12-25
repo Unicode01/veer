@@ -359,3 +359,53 @@ fn the_config_keeps_what_belongs_to_the_host() {
     let opened = open_host_backup(&archive, &target.path("opened-2"), &target.host).unwrap();
     assert!(restored_config(&opened, &target.host, true).is_err());
 }
+
+/// The daemon finds a member of the config without case, and takes a long s
+/// for an s and the Kelvin sign for a k: a backup cannot bring a setting of
+/// this host in by writing it that way.
+#[test]
+fn no_spelling_brings_a_setting_of_this_host_from_a_backup() {
+    let source = Install::new("source-marker");
+    let target = Install::new("target");
+    std::fs::write(&target.host.config_path, "{\"api_key\": \"target-web-token-0000001\", \"plugins_require_signed_packages\": true, \"max_workers\": 3}").unwrap();
+    // Raw letters and JSON escapes, a member this host has and ones it has
+    // not, the same one twice.
+    let backup = "{\"plugin\u{17f}_dir\": \"elsewhere\", \"plugin\\u017f_require_\\u017figned_packages\": false, \"PLUGINS_REQUIRE_SIGNED_PACKAGES\": false,
+        \"plugin\\u017f_min_\\u017fandbox_level\": \"none\", \"plugin\u{17f}_remote_in\u{17f}tall_enabled\": true, \"web_u\u{17f}ername\": \"x\",
+        \"api_\\u212aey\": \"source-web-token-0000001\", \"max_worker\\u017f\": 7, \"meine_schlüssel\": 1}";
+    std::fs::write(&source.host.config_path, backup).unwrap();
+    let cfg = load_config_data(backup.as_bytes()).unwrap();
+    assert_eq!((cfg.plugins_dir.as_str(), cfg.plugins_min_sandbox_level.as_str(), cfg.max_workers), ("elsewhere", "none", 7), "the daemon takes these spellings");
+    let (archive, _) = source.backup(true);
+    let opened = open_host_backup(&archive, &target.path("opened"), &target.host).unwrap();
+    let own = load_config_data(&std::fs::read(&target.host.config_path).unwrap()).unwrap();
+    for panel_access in [false, true] {
+        let restored = restored_config(&opened, &target.host, panel_access).unwrap();
+        let cfg = &restored.cfg;
+        assert_eq!(cfg.plugins_dir, own.plugins_dir);
+        assert!(cfg.plugins_require_signed_packages());
+        assert_eq!(cfg.plugins_min_sandbox_level, own.plugins_min_sandbox_level);
+        assert_eq!(cfg.max_workers, 7);
+        assert_eq!(cfg.api_key, if panel_access { "source-web-token-0000001" } else { "target-web-token-0000001" });
+        let doc = ConfigDocument::parse("restored", restored.data).unwrap();
+        let access: &[&str] = if panel_access { &["web_u\u{17f}ername", "api_\u{212a}ey"] } else { &["api_key"] };
+        let want = [&["plugins_require_signed_packages"], access, &["max_worker\u{17f}", "meine_schlüssel"]].concat();
+        assert_eq!(doc.members.iter().map(|member| member.key.as_str()).collect::<Vec<_>>(), want, "in the backup's order");
+    }
+}
+
+/// Taking the members out one by one would read the config again for each.
+#[test]
+fn a_config_with_very_many_members_is_restored_at_once() {
+    let source = Install::new("source-marker");
+    let target = Install::new("target");
+    let members: Vec<String> = (0..30_000).map(|index| format!("\"web_{index}\": 1, \"x{index}\": 1")).collect();
+    let text = format!("{{\"api_key\": \"{WEB_TOKEN}\", {}}}", members.join(", "));
+    std::fs::write(&source.host.config_path, &text).unwrap();
+    let doc = ConfigDocument::read(&source.host.config_path).unwrap();
+    let current = ConfigDocument::read(&target.host.config_path).unwrap();
+    let begin = std::time::Instant::now();
+    let doc = with_host_members(doc, &current, false).unwrap();
+    assert!(begin.elapsed() < std::time::Duration::from_secs(20), "{:?}", begin.elapsed());
+    assert_eq!(doc.members.len(), 30_000 + 3);
+}
