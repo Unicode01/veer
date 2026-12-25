@@ -252,3 +252,44 @@ async fn proxy_process_answers_idle_and_stop() {
     d.send(&IPCMessage { r#type: "stop".into(), ..Default::default() }).await;
     tokio::time::timeout(Duration::from_secs(5), task).await.expect("stop ends the proxy").unwrap();
 }
+
+/// The name of a TLS ClientHello is a part of it or none, and a Host header
+/// gives a name without anything that parts a header or a path.
+#[test]
+fn random_server_names_and_hosts() {
+    let hello = build_shared_quic_test_client_hello("random.example.test");
+    let mut record = vec![0x16, 3, 1, (hello.len() >> 8) as u8, hello.len() as u8];
+    record.extend_from_slice(&hello);
+    assert_eq!(extract_sni(&record), b"random.example.test");
+    let tokens = [":", "[", "]", ",", "/", " ", "\r\n", "443", ".", "\u{212a}", "\u{e9}", "%", "::1"];
+    veer_plugin::testing::fuzz::run("server_names", 40_000, |fuzz| {
+        let input = fuzz.damaged(&record);
+        let name = extract_sni(&input);
+        assert!(name.is_empty() || input.windows(name.len()).any(|part| part == name));
+
+        let host = fuzz.pick(&["Example.com:443", "[2001:DB8::1]:443", "[::1]", "a.b"]);
+        let host = fuzz.damaged_text(host, &tokens);
+        if let Ok(name) = normalize_shared_proxy_host_header(&host) {
+            assert!(!name.contains([' ', '\t', ',', '/', '\r', '\n']), "{host:?} -> {name:?}");
+        }
+        let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-For: 198.51.100.1\r\nA: b\r\n\r\n");
+        let head = fuzz.damaged(head.as_bytes());
+        if let Ok(headers) = read_shared_proxy_http_headers(&mut &head[..], "203.0.113.10") {
+            want_forwarding(&headers.lines);
+            assert!(!headers.lines[1..headers.lines.len() - 3].iter().any(|line| line.to_ascii_lowercase().starts_with("x-forwarded-for:")), "{:?}", headers.lines);
+        }
+    });
+}
+
+/// The address of a client is read like the standard library reads it.
+#[test]
+fn random_client_addresses() {
+    let tokens = [":", "::", ".", "0", "1", "00", "255", "256", "ffff", "::ffff:", "%", "[", " ", "\u{e9}"];
+    veer_plugin::testing::fuzz::run("client_addresses", 40_000, |fuzz| {
+        let text = fuzz.pick(&["192.0.2.1", "2001:db8::1:0:0:1", "::ffff:192.0.2.1", "fe80::1%eth0", "1:2:3:4:5:6:7:8", "::"]);
+        let text = fuzz.damaged_text(text, &tokens);
+        let plain = crate::config::go_trim_space(&text).split('%').next().unwrap_or_default();
+        let want = plain.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+        assert_eq!(normalize_shared_proxy_client_ip(&text), want, "{text:?}");
+    });
+}

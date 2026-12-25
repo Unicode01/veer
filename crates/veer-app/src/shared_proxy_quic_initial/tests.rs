@@ -92,3 +92,56 @@ fn packet_numbers_decode_like_rfc9000() {
     assert_eq!(decode_shared_quic_packet_number(0xa82f30ea, 0x9b32, 2), 0xa82f9b32);
     assert_eq!(decode_shared_quic_packet_number(-1, 0, 1), 0);
 }
+
+/// A ClientHello in any number of pieces, in any order, some of them twice,
+/// gives the name it holds; damaged frames give none it does not hold.
+#[test]
+fn random_initials() {
+    veer_plugin::testing::fuzz::run("quic_initials", 1_500, |fuzz| {
+        let hello = build_shared_quic_test_client_hello("random.example.test");
+        let mut at = 0;
+        let mut pieces: Vec<(u64, &[u8])> = Vec::new();
+        for piece in fuzz.pieces(&hello) {
+            pieces.push((at, piece));
+            at += piece.len() as u64;
+        }
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, fuzz.below(i + 1));
+        }
+        if fuzz.one_in(2) {
+            pieces.push(pieces[fuzz.below(pieces.len())]);
+        }
+        let mut crypto = new_shared_quic_crypto_accumulator();
+        let mut name = None;
+        for (number, (offset, piece)) in pieces.iter().enumerate() {
+            let datagram = build_shared_quic_test_initial(SHARED_QUIC_VERSION1, b"randomid", number as u64, *offset, piece);
+            if let (found, true) = crypto.feed(&datagram).unwrap() {
+                name.get_or_insert(found);
+            }
+        }
+        if pieces.len() <= SHARED_QUIC_MAX_CRYPTO_SEGMENTS {
+            assert_eq!(name.as_deref(), Some(&b"random.example.test"[..]));
+        }
+
+        // The frames are the attacker's: whoever sends an Initial knows its keys.
+        let mut frames = vec![0x01, 0x02, 0x05, 0x00, 0x01, 0x02, 0x00, 0x00];
+        for (offset, piece) in pieces.iter().take(4) {
+            frames.push(0x06);
+            append_varint(&mut frames, *offset);
+            append_varint(&mut frames, piece.len() as u64);
+            frames.extend_from_slice(piece);
+        }
+        let mut frames = fuzz.damaged(&frames);
+        // A sender pads what is too short for the header protection.
+        frames.resize(frames.len().max(4), 0);
+        let mut datagram = build_initial_with_frames(SHARED_QUIC_VERSION2, b"randomid", b"src", 0, &frames);
+        if fuzz.one_in(3) {
+            datagram = fuzz.damaged(&datagram);
+        }
+        let mut crypto = new_shared_quic_crypto_accumulator();
+        if let Ok((name, true)) = crypto.feed(&datagram) {
+            assert!(!name.is_empty() && name.len() <= frames.len());
+        }
+        assert!(crypto.stored_bytes <= SHARED_QUIC_MAX_CRYPTO_BYTES as usize && crypto.segments.len() <= SHARED_QUIC_MAX_CRYPTO_SEGMENTS);
+    });
+}

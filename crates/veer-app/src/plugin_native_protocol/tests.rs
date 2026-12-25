@@ -84,3 +84,43 @@ fn message_kinds() {
         assert_eq!(plugin_native_message_kind(kind), want, "{kind}");
     }
 }
+
+/// Frames come out as they went in, however the stream is cut, and a
+/// damaged stream ends the reading without a frame nobody sent room for.
+#[test]
+fn random_frames() {
+    const MAX: usize = 4 << 10;
+    veer_plugin::testing::fuzz::run("plugin_native_frames", 5_000, |fuzz| {
+        let frames: Vec<PluginNativeFrame> = (0..1 + fuzz.below(4))
+            .map(|_| PluginNativeFrame {
+                frame_type: fuzz.below(12) as u8,
+                flags: fuzz.below(3) as u8,
+                instance: fuzz.number() as u32,
+                id: fuzz.number(),
+                reference: fuzz.number(),
+                status: fuzz.number() as i32,
+                name: fuzz.bytes(40),
+                payload: fuzz.bytes(600),
+            })
+            .collect();
+        let stream: Vec<u8> = frames.iter().flat_map(encode_plugin_native_frame).collect();
+        let (host, worker) = plugin_native_pipe();
+        let mut reader = PluginNativeFrameReader::new(host, MAX);
+        for piece in fuzz.pieces(&stream) {
+            worker.write_all(piece).unwrap();
+        }
+        worker.close();
+        for frame in &frames {
+            assert_eq!(&reader.read().unwrap(), frame);
+        }
+        assert!(plugin_native_end_of_stream(&reader.read().unwrap_err()));
+
+        let damaged = fuzz.damaged(&stream);
+        let mut reader = reader_over(&damaged, MAX);
+        let mut read = 0;
+        while let Ok(frame) = reader.read() {
+            read += 4 + PLUGIN_NATIVE_FRAME_HEADER_LEN + frame.name.len() + frame.payload.len();
+            assert!(read <= damaged.len());
+        }
+    });
+}
