@@ -8,7 +8,7 @@
 //! Every instance has a socket of its own, used only by the plugin VM that
 //! owns the instance, so a message costs one wake-up in each direction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -93,6 +93,68 @@ struct PluginNativeInstanceEntry {
     plugin_id: String,
     hooks: PluginNativeInstanceHooks,
     conn: Arc<dyn PluginNativeConn>,
+    posts: Mutex<PluginNativePosts>,
+}
+
+/// How many messages of an instance to itself (POST) may wait.
+const PLUGIN_NATIVE_MAX_WAITING_POSTS: usize = 64;
+
+/// The messages of an instance to itself that wait for their turn. One
+/// thread delivers them while there are any: a plugin posts what others
+/// make it post (a device that asks UPnP for ports), and a thread for each
+/// message used up the threads of the daemon.
+#[derive(Default)]
+struct PluginNativePosts {
+    waiting: VecDeque<Vec<u8>>,
+    delivering: bool,
+    dropped: u64,
+}
+
+impl PluginNativePosts {
+    /// Adds a message, unless one like it still waits: it says nothing new.
+    /// Whether a thread has to be started, which is also so for what waits
+    /// since one could not be.
+    fn push(&mut self, payload: Vec<u8>) -> bool {
+        if !self.waiting.contains(&payload) {
+            if self.waiting.len() < PLUGIN_NATIVE_MAX_WAITING_POSTS {
+                self.waiting.push_back(payload);
+            } else {
+                self.dropped += 1;
+            }
+        }
+        !std::mem::replace(&mut self.delivering, true)
+    }
+
+    /// The next message; without one the thread ends. With it, how many
+    /// were dropped since.
+    fn next(&mut self) -> (Option<Vec<u8>>, u64) {
+        let payload = self.waiting.pop_front();
+        self.delivering = payload.is_some();
+        (payload, std::mem::take(&mut self.dropped))
+    }
+}
+
+impl PluginNativeInstanceEntry {
+    fn post(self: Arc<Self>, payload: Vec<u8>) {
+        let Some(hook) = self.hooks.post.clone() else { return };
+        if !self.posts.lock().push(payload) {
+            return;
+        }
+        let entry = self.clone();
+        let started = std::thread::Builder::new().name("veer-plugin-post".into()).spawn(move || loop {
+            let (payload, dropped) = entry.posts.lock().next();
+            if dropped > 0 {
+                log::printf!("plugin {}: {} messages to itself dropped, {} were waiting", entry.plugin_id, dropped, PLUGIN_NATIVE_MAX_WAITING_POSTS);
+            }
+            let Some(payload) = payload else { return };
+            // Each used to have a thread of its own to panic in.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(payload)));
+        });
+        if let Err(err) = started {
+            self.posts.lock().delivering = false;
+            log::printf!("plugin {}: its message to itself waits for the next one: {err}", self.plugin_id);
+        }
+    }
 }
 
 /// Go `pluginNativeWorker`: one veer-plugin-worker process.
@@ -381,10 +443,7 @@ impl PluginNativeWorker {
                 }
                 PLUGIN_NATIVE_FRAME_POST => {
                     if let Some(instance) = self.instance(frame.instance) {
-                        if let Some(post) = instance.hooks.post.clone() {
-                            let payload = frame.payload;
-                            let _ = std::thread::Builder::new().name("veer-plugin-post".into()).spawn(move || post(payload));
-                        }
+                        instance.post(frame.payload);
                     }
                 }
                 PLUGIN_NATIVE_FRAME_LOG => {
@@ -446,7 +505,7 @@ impl PluginNativeWorker {
         // The worker serves the plugin's system-call methods itself and
         // checks them against the same declarations the host would.
         let config = plugin_native_load_config(plugin, id, &hooks).map_err(|err| (err, false))?;
-        self.instances.lock().insert(id, Arc::new(PluginNativeInstanceEntry { plugin_id: plugin.id().to_string(), hooks, conn: conn.clone() }));
+        self.instances.lock().insert(id, Arc::new(PluginNativeInstanceEntry { plugin_id: plugin.id().to_string(), hooks, conn: conn.clone(), posts: Mutex::default() }));
         let fail = || {
             self.instances.lock().remove(&id);
             conn.close();

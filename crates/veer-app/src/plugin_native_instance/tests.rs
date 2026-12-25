@@ -255,3 +255,61 @@ fn a_host_call_hands_its_descriptor_to_the_worker_with_the_reply() {
     std::fs::File::from(read_end).read_to_string(&mut held).unwrap();
     assert_eq!(held, "held", "the worker wrote through the descriptor it was handed");
 }
+
+/// Messages of a plugin to itself arrive one after the other on one thread,
+/// however many it posts; one that says the same as another that waits, and
+/// one too many, are left out.
+#[test]
+fn posts_of_an_instance_take_turns() {
+    let (host, _worker) = plugin_native_pipe();
+    let (delivered, seen) = std::sync::mpsc::channel();
+    let gate = Arc::new(Mutex::new(()));
+    let hook = {
+        let gate = gate.clone();
+        Arc::new(move |payload: Vec<u8>| {
+            delivered.send((std::thread::current().id(), payload.clone())).unwrap();
+            drop(gate.lock());
+            assert!(payload != b"panics", "a hook may panic");
+        })
+    };
+    let hooks = PluginNativeInstanceHooks { post: Some(hook), ..Default::default() };
+    let entry = Arc::new(PluginNativeInstanceEntry { plugin_id: "posts".into(), hooks, conn: host, posts: Mutex::default() });
+    let next = || seen.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let closed = gate.lock();
+    entry.clone().post(b"first".to_vec());
+    let (thread, payload) = next();
+    assert_eq!(payload, b"first");
+    // The first is under way: the same message again is news.
+    entry.clone().post(b"first".to_vec());
+    entry.clone().post(b"panics".to_vec());
+    for i in 0..10_000u32 {
+        entry.clone().post(format!("{}", i % 100).into_bytes());
+    }
+    assert_eq!(entry.posts.lock().waiting.len(), PLUGIN_NATIVE_MAX_WAITING_POSTS);
+    assert!(entry.posts.lock().dropped > 0);
+    assert!(seen.try_recv().is_err());
+    drop(closed);
+    let mut want = vec!["first".to_string(), "panics".to_string()];
+    want.extend((0..PLUGIN_NATIVE_MAX_WAITING_POSTS - 2).map(|i| i.to_string()));
+    for want in want {
+        assert_eq!(next(), (thread, want.into_bytes()));
+    }
+    // The thread ends with the last one, and the next message has another.
+    let begin = Instant::now();
+    while entry.posts.lock().delivering {
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    entry.clone().post(b"later".to_vec());
+    assert_eq!(next().1, b"later");
+
+    // What waits because no thread could be started goes with the next
+    // message, also with one that is the same.
+    let mut posts = PluginNativePosts::default();
+    assert!(posts.push(b"state".to_vec()));
+    assert!(!posts.push(b"state".to_vec()));
+    posts.delivering = false;
+    assert!(posts.push(b"state".to_vec()));
+    assert_eq!(posts.waiting, [b"state"]);
+}

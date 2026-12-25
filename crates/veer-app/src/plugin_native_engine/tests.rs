@@ -501,6 +501,10 @@ mod linux {
         }
         h.query("kv", r#"{"counted":true}"#).unwrap();
         assert!(h.rt.native_host_call_count("native_echo", "kv.set") > 0, "kv.set is not counted: the host call counter is not wired");
+        // A name the plugin made up is not kept.
+        let bound = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        assert_eq!(native_call_handler(&bound)("kv.made_up", b"[]").0, PLUGIN_NATIVE_STATUS_INVALID);
+        assert_eq!(h.rt.native_host_call_count("native_echo", "kv.made_up"), 0);
     }
 
     /// The link part of Go TestNativePluginLocalCallsMatchHost: with the

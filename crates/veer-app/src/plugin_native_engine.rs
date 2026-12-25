@@ -447,11 +447,12 @@ fn not_an_array(value: &GoValue) -> Option<&'static str> {
 /// plugin.
 pub fn native_call_handler(host: &Arc<PluginControlHost>) -> impl FnMut(&str, &[u8]) -> (i32, Vec<u8>) + '_ {
     move |method: &str, arguments: &[u8]| {
-        if let Some(rt) = host.runtime() {
-            rt.count_native_host_call(host.plugin().id(), method);
-        }
         if !plugin_host_method_allowed(method) {
             return (PLUGIN_NATIVE_STATUS_INVALID, format!("unknown host method {}", veer_gocompat::fmt::quote(method)).into_bytes());
+        }
+        // Known methods only: the counters stay for good.
+        if let Some(rt) = host.runtime() {
+            rt.count_native_host_call(host.plugin().id(), method);
         }
         let mut args: Vec<GoValue> = Vec::new();
         if arguments.iter().any(|b| !b.is_ascii_whitespace()) {

@@ -415,11 +415,13 @@ fn resolve_path(base: &str, reference: &str) -> String {
             continue;
         }
         if elem == ".." {
-            let rest = dst[1..].to_string();
-            dst = String::from("/");
-            match rest.rfind('/') {
-                None => first = true,
-                Some(index) => dst.push_str(&rest[..index]),
+            // In place: a server may send a very long Location.
+            match dst[1..].rfind('/') {
+                None => {
+                    dst.truncate(1);
+                    first = true;
+                }
+                Some(index) => dst.truncate(1 + index),
             }
         } else {
             if !first {
@@ -551,5 +553,32 @@ mod tests {
         assert_eq!(absolute.to_go_string(), "http://127.0.0.1:9/x");
         let dots = parse_go_url("http://h/a/b/c").unwrap().resolve_reference(&parse_go_url("../d").unwrap());
         assert_eq!(dots.to_go_string(), "http://h/a/d");
+    }
+
+    /// Paths by their elements, as Go resolves them, and a Location of
+    /// 400 KB that goes up 40,000 times in no time.
+    #[test]
+    fn paths_resolve_like_a_list_of_elements() {
+        fn by_elements(path: &str) -> String {
+            let mut out: Vec<&str> = Vec::new();
+            for elem in path.split('/') {
+                match elem {
+                    "." => {}
+                    ".." => drop(out.pop()),
+                    elem => out.push(elem),
+                }
+            }
+            let last = path.rsplit('/').next().unwrap();
+            format!("/{}{}", out.join("/"), if !out.is_empty() && (last == "." || last == "..") { "/" } else { "" })
+        }
+        veer_plugin::testing::fuzz::run("resolve_path", 20_000, |fuzz| {
+            let elements: Vec<&str> = (0..1 + fuzz.below(8)).map(|_| fuzz.pick(&["a", "bc", ".", "..", "...", "a."])).collect();
+            let path = format!("/{}", elements.join("/"));
+            assert_eq!(resolve_path("/base/x", &path), by_elements(&path[1..]), "{path}");
+        });
+        let path = format!("/{}{}", "a".repeat(200_000), "/x/..".repeat(40_000));
+        let begin = std::time::Instant::now();
+        assert_eq!(resolve_path("/", &path).len(), 200_002);
+        assert!(begin.elapsed() < std::time::Duration::from_millis(500), "{:?}", begin.elapsed());
     }
 }
