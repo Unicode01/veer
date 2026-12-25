@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::clean_query_params;
 use crate::gocontext::Ctx;
+use crate::userspace_accept::TcpBudgetPermit;
 use crate::shared_proxy::{SharedProxyEngine, SharedProxyRoute, SharedProxyState, SiteStats};
 
 /// A hyper backend answering with `handler(request, body)`.
@@ -237,10 +238,50 @@ async fn upgrade_preserves_buffered_bytes() {
     assert_eq!(stats.total_conns.load(Ordering::Relaxed), 1);
 }
 
+/// A connection that became a tunnel keeps its place in the budget until
+/// the tunnel ends.
+#[tokio::test]
+async fn a_tunnel_counts_until_it_ends() {
+    use crate::listener_set::UdpNatEntryBudget;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let _ = conn.read(&mut [0u8; 1024]).await.unwrap();
+        conn.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+        conn
+    });
+    let engine = SharedProxyEngine::new(SharedProxyState { http_routes: [("a.test".to_string(), route(&backend, None))].into(), ..Default::default() });
+    let budget: &'static UdpNatEntryBudget = Box::leak(Box::new(UdpNatEntryBudget::new(2)));
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(front.local_addr().unwrap()).await.unwrap();
+    let (conn, peer) = front.accept().await.unwrap();
+    let connection = tokio::spawn(super::serve_http_conn(engine, conn, peer, TcpBudgetPermit::of(budget).unwrap()));
+    client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+    let mut head = [0u8; 12];
+    client.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.1 101");
+    connection.await.unwrap();
+    assert_eq!(budget.active_entries(), 1, "the tunnel has no place in the budget");
+    drop((client, server.await.unwrap()));
+    for _ in 0..250 {
+        if budget.active_entries() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the tunnel ended and keeps its place");
+}
+
 #[test]
 fn clean_query_params_matches_go() {
     assert_eq!(clean_query_params("a=1&b=2"), "a=1&b=2");
     assert_eq!(clean_query_params("b=2;c=3&a=x y"), "a=x+y");
     assert_eq!(clean_query_params("q=%zz&r=1"), "r=1");
     assert_eq!(clean_query_params("z=1&a=%41&a=2;"), "a=A&z=1");
+    veer_plugin::testing::fuzz::run("clean_query", 20_000, |fuzz| {
+        let query = fuzz.damaged_text("a=1&b=x+y&c=%41;d&=&e", &["&", "=", ";", "%", "%zz", "%3b", "+", "\u{e9}", " "]);
+        let clean = clean_query_params(&query);
+        assert_eq!(clean_query_params(&clean), clean, "{query:?}");
+    });
 }

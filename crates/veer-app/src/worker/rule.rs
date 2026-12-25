@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ use super::{compute_binary_hash, dial_transparent_udp, engine, ipc, run_worker_r
 use crate::gocontext::Ctx;
 use crate::gosync::Mutex;
 use crate::ip_family::{tcp_listen_network_for_ip, udp_listen_network_for_ip};
-use crate::listener_set::{UDP_CLEANUP_INTERVAL, UDP_NAT_IDLE_TIMEOUT, UDP_PACKET_BUFFER_SIZE, USERSPACE_UDP_NAT_BUDGET};
+use crate::listener_set::{next_udp_session_id, UdpSessions, UDP_CLEANUP_INTERVAL, UDP_NAT_IDLE_TIMEOUT, UDP_NAT_UNANSWERED_TIMEOUT, UDP_PACKET_BUFFER_SIZE, UDP_SESSION_MOVE_INTERVAL, USERSPACE_UDP_SESSIONS};
 use crate::model::{IPCMessage, RangeStatsReport, Rule, RuleStatsReport};
 use crate::port_validation::valid_forward_ports;
 pub use crate::procmgr_assign::same_userspace_rule_config;
@@ -358,11 +358,28 @@ struct NatEntry {
     id: u64,
     conn: Arc<UdpSocket>,
     last_active: Instant,
+    /// The backend has answered.
+    answered: bool,
+    /// The client has spoken again after an answer.
+    confirmed: bool,
+    /// Its place among the sessions that are not confirmed, and since when.
+    place: (u64, Instant),
     closed: Ctx,
+}
+
+impl NatEntry {
+    /// A datagram has passed, in either direction.
+    fn passed(&mut self, now: Instant, sessions: &UdpSessions) {
+        self.last_active = now;
+        if !self.confirmed && now.saturating_duration_since(self.place.1) >= UDP_SESSION_MOVE_INTERVAL {
+            self.place = (sessions.moved(self.place.0), now);
+        }
+    }
 }
 
 struct NatTable {
     entries: Mutex<HashMap<String, NatEntry>>,
+    sessions: &'static UdpSessions,
     stats: Option<Arc<RuleStats>>,
 }
 
@@ -376,7 +393,8 @@ impl NatTable {
         }
         let entry = entries.remove(key).expect("present");
         inc(&self.stats, |s| &s.nat_table_size, -1);
-        USERSPACE_UDP_NAT_BUDGET.release();
+        self.sessions.settled(entry.place.0);
+        self.sessions.release();
         entry.closed.cancel();
     }
 
@@ -386,7 +404,7 @@ impl NatTable {
             .entries
             .lock()
             .iter()
-            .filter(|(_, e)| now.saturating_duration_since(e.last_active) > UDP_NAT_IDLE_TIMEOUT)
+            .filter(|(_, e)| now.saturating_duration_since(e.last_active) > if e.answered { UDP_NAT_IDLE_TIMEOUT } else { UDP_NAT_UNANSWERED_TIMEOUT })
             .map(|(k, e)| (k.clone(), e.id))
             .collect();
         for (key, id) in stale {
@@ -394,27 +412,37 @@ impl NatTable {
         }
     }
 
-    fn touch(&self, key: &str) {
+    fn answered(&self, key: &str) {
         if let Some(e) = self.entries.lock().get_mut(key) {
-            e.last_active = Instant::now();
+            e.passed(Instant::now(), self.sessions);
+            e.answered = true;
         }
     }
 }
 
-static NEXT_NAT_ENTRY: AtomicU64 = AtomicU64::new(1);
-
 /// Go `serveUDP`: one connected backend socket per client endpoint (the
 /// source address, the local address it reached and the interface), NAT
-/// budget per process, sessions idle after 120 s (scan every 30 s while the
-/// table has sessions, Go scanned always; the reply reader also ends a
-/// session after 120 s without a backend packet).
+/// budget per process, sessions idle after 120 s, 30 s without any answer
+/// (scan every 30 s while the table has sessions, Go scanned always; the
+/// reply reader also ends a session after 120 s without a backend packet).
 pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>, stats: Option<Arc<RuleStats>>) -> Result<(), String> {
+    serve_udp_within(&USERSPACE_UDP_SESSIONS, ctx, closer, pc, rule, stats).await
+}
+
+async fn serve_udp_within(
+    sessions: &'static UdpSessions,
+    ctx: &Ctx,
+    closer: &Ctx,
+    pc: UdpListener,
+    rule: Arc<Rule>,
+    stats: Option<Arc<RuleStats>>,
+) -> Result<(), String> {
     let target = resolve_udp_target(&rule)?;
     let network = udp_listen_network_for_ip(&rule.in_ip);
     let info = pc.info;
     let pc = Arc::new(UdpSocket::from_std(pc.socket).map_err(|err| format!("read {network}: {}", veer_gocompat::os::io_text(&err)))?);
     let local = listener_addr_text(pc.local_addr());
-    let table = Arc::new(NatTable { entries: Mutex::new(HashMap::new()), stats: stats.clone() });
+    let table = Arc::new(NatTable { entries: Mutex::new(HashMap::new()), sessions, stats: stats.clone() });
     let mut readers = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; UDP_PACKET_BUFFER_SIZE];
     let mut oob = vec![0u8; udp_reply_packet_info_buffer_size()];
@@ -452,14 +480,18 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
         let existing = {
             let mut entries = table.entries.lock();
             entries.get_mut(&key).map(|e| {
-                e.last_active = now;
+                if e.answered && !e.confirmed {
+                    e.confirmed = true;
+                    table.sessions.settled(e.place.0);
+                }
+                e.passed(now, table.sessions);
                 (e.id, e.conn.clone())
             })
         };
         let (entry_id, conn) = match existing {
             Some(found) => found,
             None => {
-                if !USERSPACE_UDP_NAT_BUDGET.try_acquire() {
+                if !table.sessions.try_acquire() {
                     inc(&stats, |s| &s.rejected_conns, 1);
                     continue;
                 }
@@ -475,7 +507,7 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
                 let out = match dialed.and_then(|s| UdpSocket::from_std(s).map_err(anyhow::Error::from)) {
                     Ok(out) => Arc::new(out),
                     Err(err) => {
-                        USERSPACE_UDP_NAT_BUDGET.release();
+                        table.sessions.release();
                         inc(&stats, |s| &s.rejected_conns, 1);
                         log::printf!("udp dial: {err:#}");
                         continue;
@@ -485,9 +517,15 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
                 // reap the ended sessions before adding one, so the set
                 // stays the size of the live NAT table.
                 while readers.try_join_next().is_some() {}
-                let id = NEXT_NAT_ENTRY.fetch_add(1, Ordering::Relaxed);
+                let id = next_udp_session_id();
                 let closed = Ctx::background();
-                table.entries.lock().insert(key.clone(), NatEntry { id, conn: out.clone(), last_active: now, closed: closed.clone() });
+                table.entries.lock().insert(key.clone(), NatEntry { id, conn: out.clone(), last_active: now, answered: false, confirmed: false, place: (id, now), closed: closed.clone() });
+                let (weak, evicted) = (Arc::downgrade(&table), key.clone());
+                table.sessions.opened(id, move || {
+                    if let Some(table) = weak.upgrade() {
+                        table.remove(&evicted, Some(id));
+                    }
+                });
                 next_cleanup.get_or_insert_with(|| tokio::time::Instant::now() + UDP_CLEANUP_INTERVAL);
                 inc(&stats, |s| &s.total_conns, 1);
                 inc(&stats, |s| &s.nat_table_size, 1);
@@ -517,7 +555,7 @@ pub async fn serve_udp(ctx: &Ctx, closer: &Ctx, pc: UdpListener, rule: Arc<Rule>
                             table.remove(&key, Some(id));
                             return;
                         }
-                        table.touch(&key);
+                        table.answered(&key);
                     }
                 });
                 (id, out)
