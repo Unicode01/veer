@@ -32,6 +32,13 @@ fn hand_off_managed_for_test(registry: &PluginProcessRegistry) -> Vec<PluginProc
     records
 }
 
+/// The new daemon's side (Go `newPluginProcessRegistry`).
+fn successor_registry(cfg: Option<Arc<Config>>) -> Arc<PluginProcessRegistry> {
+    let registry = PluginProcessRegistry::empty(cfg);
+    registry.adopt_handed_off_processes();
+    registry
+}
+
 /// Go TestPluginManagedProcessSurvivesHandOffAndIsClaimedWithoutRestart.
 #[test]
 fn survives_hand_off_and_is_claimed_without_restart() {
@@ -55,8 +62,15 @@ fn survives_hand_off_and_is_claimed_without_restart() {
         crate::plugin_process_keeper::dial_plugin_keeper(&records[0].socket, &"0".repeat(64), records[0].keeper_pid, records[0].keeper_start_ticks).is_err(),
         "keeper accepted a wrong token"
     );
+    // A catalog that is loaded meanwhile, by the old daemon for one that still
+    // works on something, registers its plugins in a runtime of its own.
+    let enabled = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config::default());
+    let passing = crate::plugin_control_runtime::new_plugin_control_manager(None, Some(Arc::new(enabled)), Default::default()).unwrap();
+    passing.close_runtime().unwrap();
+    assert!(std::fs::metadata(plugin_process_handoff_path()).is_ok(), "a passing runtime took the handoff");
+    assert!(managed_process_alive(before.pid), "a passing runtime stopped a handed-off process");
 
-    let successor = crate::plugin_control_process::new_plugin_process_registry(None);
+    let successor = successor_registry(None);
     let process = successor.get("one", "core").expect("process was not adopted");
     assert!(std::fs::metadata(plugin_process_handoff_path()).is_err(), "handoff file was not consumed");
     let adopted = process.snapshot();
@@ -92,7 +106,7 @@ fn adopted_with_another_specification_is_replaced() {
     old.start("one", "v1", managed_test_request("sleep"), None).unwrap();
     let before = old.get("one", "core").unwrap().snapshot();
     hand_off_managed_for_test(&old);
-    let successor = crate::plugin_control_process::new_plugin_process_registry(None);
+    let successor = successor_registry(None);
     let status = successor.start("one", "v2", managed_test_request("graceful"), None).unwrap();
     assert!(status.pid != before.pid && status.starts == 1, "changed specification: {status:?}");
     wait_managed_process_gone(before.pid);
@@ -118,7 +132,7 @@ fn unclaimed_adoption_is_stopped() {
     old.start("one", "v1", managed_test_request("sleep"), None).unwrap();
     let before = old.get("one", "core").unwrap().snapshot();
     hand_off_managed_for_test(&old);
-    let successor = crate::plugin_control_process::new_plugin_process_registry(None);
+    let successor = successor_registry(None);
     assert!(successor.get("one", "core").is_some(), "process was not adopted");
     wait_managed_process_gone(before.pid);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -196,7 +210,7 @@ fn hand_off_releases_delegated_controllers() {
         assert_eq!(plugin_process_cgroup_path(pid).unwrap(), leaf, "process {pid}");
     }
     assert!(managed_process_alive(before.pid), "handoff stopped the process");
-    let successor = crate::plugin_control_process::new_plugin_process_registry(Some(cfg));
+    let successor = successor_registry(Some(cfg));
     assert!(successor.get("one", "core").is_some(), "process was not adopted");
     let group = format!("{root}/veer-plugins-{}/{limit_owner}", std::process::id());
     for pid in [records[0].keeper_pid, before.pid] {
@@ -311,7 +325,7 @@ fn process_handoff_interop() {
             ));
         }
         "adopt" => {
-            let registry = crate::plugin_control_process::new_plugin_process_registry(None);
+            let registry = successor_registry(None);
             let process = registry.get("riir_plugin", "core").expect("process was not adopted");
             let adopted = process.snapshot();
             let restarts = process.st.lock().restarts;

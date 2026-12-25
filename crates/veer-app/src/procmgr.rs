@@ -907,6 +907,11 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     let control = new_plugin_control_runtime(&db, &cfg, Arc::downgrade(&pm));
     let _ = pm.plugin_control_runtime.set(control.clone());
     if let Some(manager) = plugin_control_manager(control.as_ref()) {
+        // Not in unit tests: they run in parallel, and a manager must not take
+        // the file of a hand-over test.
+        if !cfg!(test) {
+            manager.adopt_handed_off_processes();
+        }
         let secrets = match manager.require_plugin_secret_store() {
             Ok(secrets) => secrets,
             Err(err) => {

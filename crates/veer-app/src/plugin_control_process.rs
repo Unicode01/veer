@@ -917,16 +917,8 @@ impl std::fmt::Debug for PluginProcessRegistry {
     }
 }
 
-/// Go `newPluginProcessRegistry`: adopts the processes the previous daemon
-/// handed off before plugins reconcile and ask for them.
-pub fn new_plugin_process_registry(cfg: Option<Arc<Config>>) -> Arc<PluginProcessRegistry> {
-    let registry = PluginProcessRegistry::empty(cfg);
-    registry.adopt_handed_off_processes();
-    registry
-}
-
 impl PluginProcessRegistry {
-    /// Go `&pluginProcessRegistry{cfg: cfg}` (no adoption).
+    /// Go `&pluginProcessRegistry{cfg: cfg}`.
     pub fn empty(cfg: Option<Arc<Config>>) -> Arc<PluginProcessRegistry> {
         Arc::new_cyclic(|self_ref| PluginProcessRegistry { mu: Mutex::default(), cfg, notify: Mutex::new(None), self_ref: self_ref.clone() })
     }

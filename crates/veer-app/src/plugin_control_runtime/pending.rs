@@ -274,21 +274,10 @@ impl PluginControlManagerExt {
             secret_store: crate::plugin_secrets::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
             log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
             net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
-            process_registry: Some(new_process_registry(cfg)),
+            process_registry: Some(crate::plugin_control_process::PluginProcessRegistry::empty(cfg.map(|cfg| Arc::new(cfg.clone())))),
             ..Default::default()
         }
     }
-}
-
-/// Go `newPluginProcessRegistry(cfg)`. Test runtimes do not adopt: unit
-/// tests run in parallel, and one runtime must not take the handoff file
-/// a hand-over test wrote (those tests adopt explicitly, as Go's do).
-fn new_process_registry(cfg: Option<&Config>) -> Arc<crate::plugin_control_process::PluginProcessRegistry> {
-    let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
-    if cfg!(test) {
-        return crate::plugin_control_process::PluginProcessRegistry::empty(cfg);
-    }
-    crate::plugin_control_process::new_plugin_process_registry(cfg)
 }
 
 /// The runtime's socket registry (Go `rt.socketRegistry`, possibly nil).
@@ -311,6 +300,20 @@ pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {
             );
         }
     }));
+}
+
+impl PluginControlManager {
+    /// Takes over the managed processes the previous daemon handed off. Only
+    /// for the runtime of a starting daemon, before plugins reconcile and ask
+    /// for the processes. The control runtimes that live just for a
+    /// registration would take the handoff file as well, in the daemon that
+    /// has just written it too, and stop the processes when they close. (Go's
+    /// `newPluginProcessRegistry` adopted, and with it each of them.)
+    pub fn adopt_handed_off_processes(&self) {
+        if let Some(registry) = &self.ext.process_registry {
+            registry.adopt_handed_off_processes();
+        }
+    }
 }
 
 /// Go `rt.processRegistry.ClosePlugin`.
