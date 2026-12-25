@@ -507,8 +507,8 @@ jobs:
     if: needs.changes.outputs.tier == 'full'
     runs-on: ubuntu-latest
     # The Rust builds (veer and the veer-app test binary, static on musl, the
-    # native plugins and workers for gnu and musl) and the Go driver, then
-    # about 15 minutes in the guest.
+    # native plugins and workers for gnu and musl), then about 15 minutes in
+    # the guest.
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -516,22 +516,13 @@ jobs:
         profile: [alpine, rocky]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          # Go builds only the black-box driver, from the Go baseline's
-          # sources (d136a63, pinned in crates/veer-app/tests/gocompat/
-          # go_source.sh): this tree has no go.mod. The baseline's go.mod
-          # says go 1.26.11.
-          go-version: "1.26.11"
-          cache: true
-          cache-dependency-path: crates/veer-app/tests/gocompat/go_source.sh
       - name: Install VM and eBPF build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage clang llvm linux-libc-dev python3 patch
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage clang llvm linux-libc-dev python3
       - name: Install the Rust toolchain and the musl toolchain
         # veer and the veer-app test binary are static x86_64 musl builds, the
         # veer release.sh ships for every distribution; the Alpine guest runs
         # the musl plugin worker, which cargo-zigbuild links dynamically, as
-        # release builds do. Go only builds the black-box driver.
+        # release builds do.
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -559,12 +550,11 @@ jobs:
           print(found[-1] if found else "")' /tmp/veer-vm-test.json)
           test -n "$test_binary"
           install -m 0755 "$test_binary" /tmp/veer-vm.test
-          sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
       - name: Verify stock kernel, deployment, plugin worker and reboot
         run: |
           # The runner user cannot normally open /dev/kvm; use the available KVM device.
           sudo python3 scripts/verify-qemu-platform.py "${{ matrix.profile }}" \
-            --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test \
+            --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test \
             --output "${RUNNER_TEMP}/veer-vm-logs"
       - name: Preserve VM verification logs
         if: always()

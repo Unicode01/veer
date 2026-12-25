@@ -290,6 +290,9 @@ pub(crate) mod dataplane_perf_test_support;
 /// dataplane tests (group 4e).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod core_dataplane_test_support;
+/// Traffic through a core runtime of the test process, on both engines.
+#[cfg(all(test, target_os = "linux"))]
+mod core_dataplane_traffic_root_tests;
 /// Root tests of `kernel_ipv6_maps` (the IPv6 maps on demand).
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_ipv6_maps_root_tests;

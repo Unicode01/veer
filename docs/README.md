@@ -734,10 +734,8 @@ cp target/x86_64-unknown-linux-musl/release/veer /tmp/veer-vm-binary
 # The static musl test binary of veer-app: the Executable path printed by cargo
 cargo-zigbuild test --no-run --lib --target x86_64-unknown-linux-musl -p veer-app
 cp <the unittests executable from the previous step> /tmp/veer-vm.test
-# Tests that start the daemon are still driven as black boxes by the original Go tests (docs/riir/phase4.md §10), built from the source of the Go baseline d136a63; this needs Go and git
-sh crates/veer-app/tests/gocompat/go_driver_build.sh /tmp/veer-vm-driver.test
-python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
-python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test --driver /tmp/veer-vm-driver.test
+python3 scripts/verify-qemu-platform.py alpine --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
+python3 scripts/verify-qemu-platform.py rocky --binary /tmp/veer-vm-binary --test-binary /tmp/veer-vm.test
 ```
 
 The eBPF verifier of an old kernel rejects programs more easily than that of a new one. On the first kernel of Ubuntu 22.04 (5.15.0-25), one BPF-to-BPF call in the TC object once pushed `forward_ingress_v4_egress_nat` over the limit of 1 million processed instructions, so the whole TC dataplane fell back to userspace while newer kernels loaded it as usual. CI therefore also boots the distribution kernels of Debian 11 (5.10.0-32), the first Ubuntu 22.04 (5.15.0-25), the updated Ubuntu 22.04 (5.15.0-203) and Debian 12 (6.1.0-50) in QEMU one after another, and loads the embedded TC, TC-stats, XDP and XDP-stats objects and the XDP plugin dispatcher the way the runtime does; a rejected program or a skipped test is a failure. The kernel packages have fixed versions and checked SHA256 sums and come from archives that keep them for a long time (Launchpad, archive.debian.org, snapshot.debian.org). This check only proves that the programs load; it runs no forwarding traffic. Locally it needs QEMU, busybox and dpkg-deb:

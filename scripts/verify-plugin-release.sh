@@ -861,16 +861,6 @@ run_flow_churn() {
 		kernel_tc_flow_cache_linux::root_tests::root_port_forward_tc_flow_cache_serves_established_tcp'
 	run_rust "kernel flow purge and port forward flow cache" flow-churn "$flow_churn_rust"
 
-	run_driver "TC rule mutation and bridge churn against the Rust daemon" mutation 10m \
-		'TestTCKernelRuleMutationEstablishedTCPConnection TestTCKernelRuleMutationBridgeMemberChurnKeepsEstablishedTCPConnection' \
-		FORWARD_RUN_TC_RULE_MUTATION_TEST=1
-	for required_test in \
-		TestTCKernelRuleMutationEstablishedTCPConnection/backend_port_update_breaks_connection \
-		TestTCKernelRuleMutationEstablishedTCPConnection/delete_rule_breaks_connection
-	do
-		require_test_pass "$TMP_DIR/mutation.log" "$required_test"
-	done
-
 	# A daemon under guest, rule and network churn with hot restarts, while
 	# the diagnostics page polls: no failed request, no stalled shutdown, no
 	# descriptor growth (the Rust daemon has no goroutines to count:
@@ -888,7 +878,8 @@ require_core_dataplane() {
 }
 
 # The in-process tests: bundled plugins on the dataplane, then the core's
-# flow cache, fragments, map layouts and hairpin.
+# traffic through both engines, flow cache, fragments, map layouts and
+# hairpin.
 run_core_dataplane_kernel() {
 	require_core_dataplane
 
@@ -919,7 +910,7 @@ run_core_dataplane_kernel() {
 		plugin_firewall_prog_linux_tests::ext::root_firewall_program_connection_tracking'
 	run_rust "bundled plugin recovery, direct TC updates and PPPoE MSS handling" bundled-dataplane "$plugin_rust"
 
-	# Go's core_tests: the in-process ones (the ones that start a daemon are
+	# Go's core_tests, those that need no daemon (the others are
 	# core-dataplane-daemon's).
 	core_rust='
 		kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke
@@ -938,22 +929,34 @@ run_core_dataplane_kernel() {
 		kernel_runtime_xdp_linux::tests::root_xdp_generic_offload_targets_find_the_peer_in_its_namespace
 		kernel_hairpin_linux::integration_tests::root_kernel_tc_hairpin_reaches_forward_from_guest
 		egress_nat::integration_linux_tests::root_egress_nat_tc_leaves_transparent_proxy_replies_to_the_host
-		kernel_bridge_neighbor_keepalive_linux::tests::root_bridge_neighbor_keepalive_keeps_guests_learned'
-	run_rust "core TC/XDP flow cache, fragments, map layouts and hairpin" core-dataplane "$core_rust"
+		kernel_bridge_neighbor_keepalive_linux::tests::root_bridge_neighbor_keepalive_keeps_guests_learned
+		core_dataplane_traffic_root_tests::root_xdp_full_nat_and_transparent_forwards_side_by_side
+		core_dataplane_traffic_root_tests::root_xdp_full_nat_stops_with_its_rule_and_returns_with_it
+		core_dataplane_traffic_root_tests::root_ipv6_forwards_carry_tcp_and_udp_on_both_engines
+		core_dataplane_traffic_root_tests::root_tc_ipv6_port_range_reaches_the_port_of_the_same_offset
+		core_dataplane_traffic_root_tests::root_stray_acks_open_no_flow_on_either_engine
+		core_dataplane_traffic_root_tests::root_tc_connection_ends_with_its_rule_and_only_with_it
+		core_dataplane_traffic_root_tests::root_tc_connection_outlives_other_ports_of_its_bridge
+		core_dataplane_traffic_root_tests::root_egress_nat_tc_translates_tcp_udp_and_icmp
+		core_dataplane_traffic_root_tests::root_egress_nat_xdp_translates_tcp_and_udp
+		core_dataplane_traffic_root_tests::root_egress_nat_udp_mapping_follows_the_nat_type
+		core_dataplane_traffic_root_tests::root_egress_nat_connection_survives_a_forged_reset
+		core_dataplane_traffic_root_tests::root_full_cone_connections_do_not_end_with_a_neighbour
+		core_dataplane_traffic_root_tests::root_egress_nat_leaves_the_frames_of_a_vlan_alone
+		core_dataplane_traffic_root_tests::root_egress_nat_tc_clients_learn_the_uplink_mtu'
+	run_rust "core TC/XDP traffic, flow cache, fragments, map layouts and hairpin" core-dataplane "$core_rust"
 }
 
-# The tests that start a daemon: the firewall plugin, then the core's
-# TC/XDP, IPv4/IPv6, NAT and session guard matrix.
+# The tests that start a daemon: the firewall plugin, then the core's: which
+# of two overlapping NAT items a guest uses, and the ways to reach a rule from
+# the host, a guest and outside.
 run_core_dataplane_daemon() {
 	require_core_dataplane
 	run_driver "firewall plugin integration against the Rust daemon" firewall-integration 10m \
 		TestFirewallPluginLinuxIntegration FORWARD_RUN_PLUGIN_INTEGRATION_TEST=1 FORWARD_RUN_PLUGIN_DATAPLANE_TEST=1
-	run_driver "core TC/XDP, IPv4/IPv6, NAT and session guard matrix against the Rust daemon" core 20m \
-		'TestTCKernelIPv6Integration TestTCKernelIPv6RangeIntegration TestXDPKernelIPv4FullNATIntegration TestXDPKernelIPv4FullNATTransparentCoexists TestXDPKernelIPv4FullNATToggleDisableReenableRestoresConnectivity TestXDPKernelIPv4FullNATDeleteRecreateRestoresConnectivity TestXDPKernelIPv6Integration TestTCKernelTransparentRejectsACKOnlyNewSession TestXDPKernelTransparentRejectsACKOnlyNewSession TestEgressNATTCIntegration TestEgressNATTCSubsetOverridesIntegration TestEgressNATXDPIntegration TestEgressNATUDPMappingRespectsNATType TestEgressNATKernelWildcardForwardCoexists TestEgressNATTCPathMTUAndFragments TestLoopbackAccessMatrix' \
-		FORWARD_RUN_KERNEL_LOAD_SMOKE=1 FORWARD_RUN_TC_IPV6_TEST=1 \
-		FORWARD_RUN_XDP_FULLNAT_TEST=1 FORWARD_RUN_XDP_IPV6_TEST=1 \
-		FORWARD_RUN_TCP_SESSION_GUARD_TEST=1 FORWARD_RUN_EGRESS_NAT_TEST=1 \
-		FORWARD_RUN_EGRESS_NAT_XDP_TEST=1
+	run_driver "core NAT overrides and loopback matrix against the Rust daemon" core 20m \
+		'TestEgressNATTCSubsetOverridesIntegration TestLoopbackAccessMatrix' \
+		FORWARD_RUN_EGRESS_NAT_TEST=1
 }
 
 run_core_dataplane() {
