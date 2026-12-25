@@ -875,8 +875,7 @@ impl<'a> Fw<'a> {
     /// all in sets that the new rule set does without.
     fn sync_sets_before(&self, ruleset: &Ruleset) -> Result<Vec<String>> {
         let desired = compile::compile_sets(&ruleset.sets, &ruleset.settings.baseline)?;
-        let mut known: HashSet<u64> = ruleset.sets.iter().map(|set| set.id as u64).collect();
-        known.insert(compile::SET_BOGON as u64);
+        let known = Self::known_set_ids(ruleset);
         let mut present = HashSet::new();
         let mut unchanged = HashSet::new();
         let mut listed = Vec::new();
@@ -915,6 +914,26 @@ impl<'a> Fw<'a> {
         Ok(stale.into_iter().collect())
     }
 
+    fn known_set_ids(ruleset: &Ruleset) -> HashSet<u64> {
+        ruleset.sets.iter().map(|set| set.id as u64).chain([compile::SET_BOGON as u64]).collect()
+    }
+
+    /// Until the flip the policies of the former rule set go on listing
+    /// sources, also in sets that the new one does without and after
+    /// sync_sets_before has read the map. The next new set would get such an
+    /// id, and those sources with it.
+    fn clear_dropped_sets(&self, ruleset: &Ruleset) -> Result<()> {
+        let known = Self::known_set_ids(ruleset);
+        let mut dropped = Vec::new();
+        self.scan_all("fw_sets", |entry| {
+            let key = js::string(g(entry, "key"));
+            if !compile::decode_set_key(&key).is_some_and(|key| known.contains(&key.id)) {
+                dropped.push(key);
+            }
+        })?;
+        self.remove_stale("fw_sets", &dropped)
+    }
+
     /// Deletes for the elements that policies listed (end, key) and that have
     /// to leave a map of `count` elements before `fresh` more fit in, those
     /// that end soonest first. One place stays free, which older kernels need
@@ -946,6 +965,7 @@ impl<'a> Fw<'a> {
         self.write_config(generation as u64, flags)?;
         self.remove_marks(&wanted, &present)?;
         self.remove_stale("fw_sets", &stale_sets)?;
+        self.clear_dropped_sets(ruleset)?;
         // The prune that follows works out when the next one is due.
         if ruleset.policies.iter().any(|policy| policy.add_to_set.as_ref().is_some_and(|add| add.seconds > 0)) || timed_elements(&self.dynamic_elements()?) {
             self.schedule_prune(PRUNE_MS)?;

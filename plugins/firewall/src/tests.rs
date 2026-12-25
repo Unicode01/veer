@@ -589,6 +589,8 @@ struct Env {
     /// How many elements fw_sets takes. Full, it refuses to overwrite one
     /// too, as the trie of older kernels does.
     set_capacity: Arc<Mutex<usize>>,
+    /// The fw_sets element that a packet adds right before the flip.
+    late_source: Arc<Mutex<Option<(String, String)>>>,
 }
 
 fn on_loaded(fake: &FakeHost, loaded: &Arc<Mutex<bool>>, method: &str, mut adapter: impl FnMut(&[Value]) -> Result<Value, String> + Send + 'static) {
@@ -629,9 +631,14 @@ impl Env {
         on_loaded(&fake, &loaded, "ebpf.mapGet", move |args| {
             Ok(m.lock().unwrap().get(&arg(args, 1)).and_then(|map| map.get(&arg(args, 2))).map(|v| json!(v)).unwrap_or(Value::Null))
         });
-        let m = maps.clone();
+        let late_source: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let (m, late) = (maps.clone(), late_source.clone());
         on_loaded(&fake, &loaded, "ebpf.mapPut", move |args| {
-            m.lock().unwrap().entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
+            let mut maps = m.lock().unwrap();
+            if arg(args, 1) == "fw_cfg" {
+                maps.entry("fw_sets".to_string()).or_default().extend(late.lock().unwrap().take());
+            }
+            maps.entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
             Ok(Value::Null)
         });
         let m = maps.clone();
@@ -689,7 +696,7 @@ impl Env {
             None => Err("not supported".to_string()),
         });
         let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
-        Env { h, maps, counters, mono, links, loaded, set_capacity }
+        Env { h, maps, counters, mono, links, loaded, set_capacity, late_source }
     }
 
     fn fake(&self) -> &FakeHost {
@@ -1704,8 +1711,12 @@ fn sources_that_policies_listed_do_not_keep_an_apply_out_of_a_full_map() {
     env.fake().put_record("sets", "found", json!({"elements": ["203.0.113.0/24"]}), true);
     env.fake().put_record("settings", "default", settings_with(json!({"blocklists": ["found"], "baseline": {"bogon_sources": "reserved"}}))["data"].take(), true);
     env.fake().delete_record("sets", "scanners");
+    // The trap of the former rule set catches one more meanwhile, which must
+    // not end up in the next set with this id.
+    *env.late_source.lock().unwrap() = Some((c::set_key(id, &cidr("198.51.100.66/32")), c::set_value(0.0, c::SET_KIND_POLICY)));
     env.act("apply", json!({}));
     env.act("confirm", json!({}));
+    assert!(env.late_source.lock().unwrap().is_none());
     assert_eq!(cidrs(&env, "policy"), BTreeSet::new());
     assert!(env.set_entries().iter().any(|entry| entry.1 == "203.0.113.0/24"));
 
