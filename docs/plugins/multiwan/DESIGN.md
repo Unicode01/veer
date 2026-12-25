@@ -31,7 +31,7 @@ Key design guarantees:
 
 ### 2.2 Bridge Member Port Expansion
 
-When a steered LAN interface is a Linux bridge with member ports, `multiwan` binds `mwan-steer` to each member port and populates `mwan_ports[port_ifindex] = bridge_router_mac`. The BPF program checks `eth->h_dest == router_mac` on bridge ports so intra-LAN L2 frames switched by the bridge are never intercepted.
+When a steered LAN interface is a Linux bridge with member ports, `multiwan` binds `mwan-steer` to each member port and populates `mwan_ports[port_ifindex] = bridge_router_mac`. The BPF program checks `eth->h_dest == router_mac` on bridge ports so intra-LAN L2 frames switched by the bridge are never intercepted. Frames of a VLAN (a tag with an ID other than 0) are left alone as well: they belong to the VLAN's own interface, which has to be steered itself.
 
 ### 2.3 BPF Maps & Binary Layout (Little-Endian)
 

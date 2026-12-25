@@ -847,6 +847,20 @@ fn root_device_table_counts_blocks_and_limits_ipv6() {
     in_client(&["route", "add", "2001:db8:b::7", "via", "fe80::1", "dev", "prio0", "src", "2001:db8:a::7"]);
     run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.client_ns, "ping", "-6", "-c", "3", "-i", "0.1", "-W", "1", "2001:db8:b::7"]);
     assert_eq!(device_counters(&table, mac).dropped[0], after.dropped[0] + 3, "frames with a priority tag are dropped too");
+    // Two of them, one in the other: the kernel takes off both.
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "add", "link", "prio0", "name", "prio1", "type", "vlan", "id", "0"]);
+    in_client(&["link", "set", "prio1", "up"]);
+    in_client(&["neigh", "add", "fe80::1", "lladdr", &format_mac(router.as_slice().try_into().expect("6 bytes")), "dev", "prio1"]);
+    in_client(&["route", "add", &format!("{BACKEND_V6}/128"), "via", "fe80::1", "dev", "prio1", "src", "2001:db8:a::7"]);
+    let sent = || -> u64 {
+        let path = format!("/sys/class/net/{}/statistics/tx_packets", t.uplink_host_if);
+        std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or_else(|| panic!("read {path}"))
+    };
+    let before_nested = sent();
+    run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.client_ns, "ping", "-6", "-c", "20", "-i", "0.05", "-W", "1", BACKEND_V6]);
+    let left = sent() - before_nested;
+    assert!(left < 10, "{left} packets left by the uplink behind two priority tags");
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "del", "prio1"]);
     must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "del", "prio0"]);
     assert_eq!(udp_round_trips_to(&t, v6(NEIGHBOUR_V6), 512, 1, Duration::ZERO), 1, "the LAN stays open to it");
     table.delete_policy(&net, EGRESS_NAT_CLIENT_ADDR).expect("unblock");

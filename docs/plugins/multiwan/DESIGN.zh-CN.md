@@ -31,7 +31,7 @@
 
 ### 2.2 网桥展开到成员口
 
-被分流的 LAN 接口是带成员口的 Linux 网桥时，`multiwan` 把 `mwan-steer` 绑到每个成员口，并写入 `mwan_ports[port_ifindex] = bridge_router_mac`。BPF 程序在网桥的成员口上检查 `eth->h_dest == router_mac`，所以网桥在 LAN 内部交换的二层帧不会被截住。
+被分流的 LAN 接口是带成员口的 Linux 网桥时，`multiwan` 把 `mwan-steer` 绑到每个成员口，并写入 `mwan_ports[port_ifindex] = bridge_router_mac`。BPF 程序在网桥的成员口上检查 `eth->h_dest == router_mac`，所以网桥在 LAN 内部交换的二层帧不会被截住。VLAN 的帧（标签 ID 不为 0）同样不处理：它们属于 VLAN 自己的接口，要分流就把那个接口也选上。
 
 ### 2.3 BPF map 与二进制布局（小端）
 

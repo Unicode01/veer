@@ -14,6 +14,7 @@ A device is one machine on the LAN, told apart by its MAC address. The device ta
 
 It covers the traffic of devices that goes to the Internet through the router and comes back: IPv4 through egress NAT on the TC engine, and IPv6, which the kernel routes (section 2.8). The following is not counted, limited or blocked:
 
+- IPv4 packets that egress NAT does not translate: those with IP options, and protocols other than TCP, UDP and ICMP. They leave with the device's internal address, so no answer comes back.
 - Traffic of port forwards to a device, and traffic between a device and the router itself (DNS, DHCP, the panel).
 - Traffic between devices, also when the router carries it from one LAN to another.
 - Traffic on interfaces without an Ethernet header on the LAN side (tunnel interfaces), where there is no MAC.

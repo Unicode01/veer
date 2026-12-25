@@ -413,6 +413,8 @@ struct redirect_target_v6 {
 	__u16 dst_port;
 };
 
+#define FORWARD_VLAN_ID_MASK 0x0fff
+
 struct forward_vlan_hdr {
 	__be16 h_vlan_TCI;
 	__be16 h_vlan_encapsulated_proto;
@@ -2863,6 +2865,17 @@ static __always_inline int update_l4_port_checksum_v6(struct __sk_buff *skb, con
 	return bpf_l4_csum_replace(skb, ctx->l4_check_off, old_port, new_port, ctx->l4_port_csum_flags);
 }
 
+/*
+ * A frame of a VLAN. Ahead of these hooks the kernel moves the tag out of the
+ * frame, which then looks like an untagged one of this interface, and hands it
+ * to the VLAN's own interface only after them. VLAN 0 is a mere priority.
+ * vlan_tci alone keeps the last tag on older kernels.
+ */
+static __always_inline int tc_frame_of_vlan(struct __sk_buff *skb)
+{
+	return skb->vlan_present && (skb->vlan_tci & FORWARD_VLAN_ID_MASK) != 0;
+}
+
 static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, int *l3_off)
 {
 	void *data = (void *)(long)skb->data;
@@ -2870,6 +2883,8 @@ static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, 
 	struct ethhdr *eth;
 	struct forward_vlan_hdr *vh;
 
+	if (tc_frame_of_vlan(skb))
+		return -1;
 	eth = data;
 	if ((void *)(eth + 1) > data_end)
 		return -1;
@@ -2878,6 +2893,8 @@ static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, 
 	if (*proto == bpf_htons(ETH_P_8021Q) || *proto == bpf_htons(ETH_P_8021AD)) {
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
+			return -1;
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
 			return -1;
 		*proto = vh->h_vlan_encapsulated_proto;
 		*l3_off = (int)(sizeof(*eth) + sizeof(*vh));
@@ -9760,7 +9777,7 @@ static __always_inline int parse_icmp_error_v4(struct __sk_buff *skb, struct icm
 	const __be16 *l4;
 	__u32 pull = FORWARD_ICMP_ERROR_PULL_LEN;
 
-	if (skb->protocol != bpf_htons(ETH_P_IP))
+	if (skb->protocol != bpf_htons(ETH_P_IP) || tc_frame_of_vlan(skb))
 		return -1;
 	if (skb->len < pull)
 		pull = skb->len;
@@ -10090,7 +10107,7 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 	__u32 nat_cfg_flags = load_kernel_nat_config_flags();
 	__be32 new_addr;
 
-	if (skb->protocol != bpf_htons(ETH_P_IP))
+	if (skb->protocol != bpf_htons(ETH_P_IP) || tc_frame_of_vlan(skb))
 		return TC_ACT_UNSPEC;
 	iph = tc_packet_ptr(skb, l3_off, sizeof(*iph));
 	if (!iph || iph->version != 4 || iph->ihl != 5)
@@ -10630,12 +10647,18 @@ static __always_inline int device_traffic_v6(struct __sk_buff *skb, __u32 direct
 /*
  * Its filter takes every protocol: one for IPv6 passes over a frame with a
  * priority tag (VLAN 0), which the kernel takes for an untagged one later.
- * Those of a VLAN belong to its interface.
+ * Those of a VLAN belong to its interface. The kernel also takes off any
+ * number of priority tags one after another, but only behind this hook: a
+ * second one, which nobody has a use for, would hide the packet here.
  */
 SEC("classifier/device_ingress_v6")
 int device_ingress_v6(struct __sk_buff *skb)
 {
-	if (skb->protocol != bpf_htons(ETH_P_IPV6) || (skb->vlan_present && (skb->vlan_tci & 0x0fff) != 0))
+	if (tc_frame_of_vlan(skb))
+		return TC_ACT_UNSPEC;
+	if (skb->protocol == bpf_htons(ETH_P_8021Q) || skb->protocol == bpf_htons(ETH_P_8021AD))
+		return TC_ACT_SHOT;
+	if (skb->protocol != bpf_htons(ETH_P_IPV6))
 		return TC_ACT_UNSPEC;
 	return device_traffic_v6(skb, FORWARD_TERMINAL_UP);
 }

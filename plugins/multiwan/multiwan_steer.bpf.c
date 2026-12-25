@@ -376,6 +376,9 @@ int tc_mwan_steer(struct __sk_buff *skb)
 	if (!cfg || (cfg->flags & MWAN_FLAG_ENABLED) == 0)
 		goto out;
 
+	/* A VLAN's frames pass its parent first; rules are for its interface. */
+	if (skb->vlan_present && (skb->vlan_tci & 0x0fff) != 0)
+		goto out;
 	if (!veer_packet_from_skb(skb, &pkt) || !veer_parse_l2(&pkt, &l2))
 		goto out;
 

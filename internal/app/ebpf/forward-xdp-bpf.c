@@ -292,6 +292,8 @@ struct redirect_target_v6 {
 	__u16 dst_port;
 };
 
+#define FORWARD_VLAN_ID_MASK 0x0fff
+
 struct forward_vlan_hdr {
 	__be16 h_vlan_TCI;
 	__be16 h_vlan_encapsulated_proto;
@@ -1254,6 +1256,9 @@ static __always_inline int parse_ipv4_l4(struct xdp_md *xdp, struct packet_ctx *
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
 			return -1;
+		/* A VLAN's frames belong to its interface; VLAN 0 is a mere priority. */
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
+			return -1;
 		proto = vh->h_vlan_encapsulated_proto;
 		iph = (void *)(vh + 1);
 		l3_off = sizeof(*eth) + sizeof(*vh);
@@ -1359,6 +1364,9 @@ static __always_inline int parse_ipv6_l4(struct xdp_md *xdp, struct packet_ctx_v
 	if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
+			return -1;
+		/* A VLAN's frames belong to its interface; VLAN 0 is a mere priority. */
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
 			return -1;
 		proto = vh->h_vlan_encapsulated_proto;
 		ip6h = (void *)(vh + 1);

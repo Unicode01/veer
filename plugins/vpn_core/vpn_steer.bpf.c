@@ -310,6 +310,11 @@ int tc_steer(struct __sk_buff *skb)
 	struct veer_packet pkt = {};
 	struct veer_l2_info l2 = {};
 
+	/* A VLAN's frames pass its parent first; rules are for its interface. */
+	if (skb->vlan_present && (skb->vlan_tci & 0x0fff) != 0) {
+		veer_continue_pre_forward(skb);
+		return TC_ACT_UNSPEC;
+	}
 	if (veer_packet_from_skb(skb, &pkt) && veer_parse_l2(&pkt, &l2) && steer_to_router(skb, &l2)) {
 		if (l2.protocol == VEER_ETH_P_IP)
 			steer_v4(skb, &pkt, &l2);
