@@ -486,6 +486,55 @@ process or /tmp/veer-*, /var/tmp/veer-*, /dev/shm/bpffs-* entry was left.
 The stage directories were deleted after fetching the results (scratchpad
 g5b/out, not in the repository).
 
+**The rehearsal since v0.8.0** (2026-12-25). An update is hot, but the way
+back to an older release is a cold restart: v0.8.0 creates its connection
+tables with `BPF_F_NO_PREALLOC`, and an older release cannot take over a map
+whose flags differ from its own. `config.json` also changes: `web_token`
+becomes `api_key`, and an older `deploy.sh` that finds no `web_token` makes
+up a new key. `ab_riir.py rehearsal` therefore goes the whole way:
+
+| Step | What it does | What has to hold |
+|---|---|---|
+| 1 | the old release's bootstrap.sh installs it | rc 0 |
+| 2 | update to the candidate | hot; the key of the install still works, the former administrator token is refused, no former key name is left in config.json |
+| 3 | `api_key` named `web_token` again, as the release notes ask, then back to the old release | verdict cold, and announced as such; new connections work; the same key |
+| 4 | update again | as step 2 |
+| 5 | back to the old release without renaming the key | the old release runs, with a key of its own |
+| 6 | update with both keys in config.json | refused with a message that names them; the old release keeps running |
+| 7 | the new `web_token` deleted, as the message asks, and the update once more | as step 2, with the key of the install |
+
+- `AB_REL_OLD` is the tag of the old release (default v0.4.2, whose way back
+  was hot: set `AB_REL_COLD_BACK=0` for such a pair). Its package goes into
+  the stage as veer-v042.tar.gz with sha256sums-v042.txt and
+  bootstrap-v042.sh, whatever its version.
+- A package made on Windows loses the executable bit of the daemon in the
+  archive. `deploy.sh` sets it on install, but bootstrap.sh's pre-check runs
+  the binary before that and is then skipped in silence: restore the bit in
+  the archive, or the run fails at "hot-restart check: hot".
+- v0.5.0 to v0.7.0 can stop sing-box while they hand it over: a health check
+  of vpn_core that ends in the closing daemon makes it load the plugin
+  catalog, and whoever registered a catalog took the hand-over file. The run
+  names it "started again (a fault of ...)" and passes. A later release that
+  does it fails at "keeper kept".
+
+Result of v0.7.0 (a build of its source) -> candidate of 2026-12-25 on 6.12:
+all seven steps passed.
+
+| Step | Script | API away | Longest pause of the TCP streams |
+|---|---|---|---|
+| 2 update | 13.1 s | 9.1 s | 0.66 s, no reset; the UDP mapping kept |
+| 3 back, prepared | 11.8 s | 9.0 s | started again (cold) |
+| 4 update again | 13.1 s | 9.7 s | none seen |
+| 5 back, not prepared | 12.1 s | not measured | started again (cold) |
+| 6 refused update | 1.1 s | 0 | none |
+| 7 update after the message | 11.2 s | 8.4 s | none seen |
+
+The keeper and its sing-box were kept in steps 2, 3, 4 and 7. The bundled
+plugins stay at the newer version after the way back, and v0.7.0 runs them.
+vpn_core is not in the package and stayed at 0.18.2 throughout. An
+earlier run of the day failed at step 7: the closing daemon took its own
+hand-over file and stopped sing-box. The candidate no longer does that.
+
 ## 8. 5c (part): the A/B rounds on the 5a workload (2026-12-01)
 
 **Note (§11)**: the Rust packages of §6-§10 are GitHub Release builds
