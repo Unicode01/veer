@@ -422,6 +422,8 @@ fn lease_keys_and_generation_changes() {
     assert_eq!(plugin_control_net_route_lease_key(&route), "ns1/192.0.2.9/32|100|5");
     let rule = PluginControlNetRuleRequest { family: "inet".into(), priority: 10, table: 100, mark: 1, mask: u32::MAX, has_mask: true, ..Default::default() };
     assert_eq!(plugin_control_net_rule_lease_key(&rule), "ipv4|10|100|||1|0|false|||false");
+    let all = PluginControlNetRuleRequest { src: "::/0".into(), dst: "2001:db8::/32".into(), priority: 10, table: 100, ..Default::default() };
+    assert_eq!(plugin_control_net_rule_lease_key(&all), "ipv6|10|100||2001:db8::/32|0|0|false|||false", "a prefix of length 0 still names the family");
     let neigh = PluginControlNetNeighRequest { interface: " eth0 ".into(), ip: "192.0.2.1".into(), vlan: 7, ..Default::default() };
     assert_eq!(plugin_control_net_neigh_lease_key(&neigh), "eth0|192.0.2.1|7");
 

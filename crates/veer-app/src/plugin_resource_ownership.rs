@@ -565,7 +565,10 @@ fn normalize_plugin_control_rule_prefix(field: &str, value: &str, family: &str) 
     } else {
         family.to_string()
     };
-    (network.to_string(), family, None)
+    // The kernel keeps no prefix that covers every address, and gives such a
+    // rule back without one: it would never be found again.
+    let prefix = if network.prefix_len == 0 { String::new() } else { network.to_string() };
+    (prefix, family, None)
 }
 
 /// Go `pluginControlNetNeighLeaseKey`.
