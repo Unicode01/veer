@@ -42,6 +42,8 @@ const SAFETY_REPAIR_MS: u64 = 300_000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60_000;
+/// Of a delegated network. A provider itself gets a /20 at most, as a rule.
+const SHORTEST_PREFIX: u8 = 20;
 // NUD_NOARP | NUD_PERMANENT: entries this plugin installs. Dynamic entries
 // cycle through reachable and stale on their own and are not drift.
 const NUD_STATIC: i64 = 0x40 | 0x80;
@@ -632,6 +634,12 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let inline = if truthy(inline_session) { inline_session } else if truthy(payload) { payload } else { &Value::Null };
     let raw_session = js::merge(&session_base, inline);
     let session = normalize_session(&key, &raw_session);
+    // The stored session has only what was taken, so this comes once for each
+    // the driver publishes.
+    let given = first_text(&[g(&raw_session, "pd_prefix")]);
+    if !given.is_empty() && !assignable_prefix(&given) {
+        host.warn(&format!("WAN {key}: the uplink delegated {given}, which is no network of one line: not used"));
+    }
     let profile_raw = js::merge(&js::merge(&raw_session, &load_profile(host, &key)?), payload);
     let profile = normalize_profile(host, &key, &session, &profile_raw)?;
     Ok(Plan { key, session, profile })
@@ -1314,6 +1322,7 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
     let dns_servers = js::array(g(raw, "dns_servers"));
     let first_ipv6 = ipv6_addresses.first().map(|item| g(item, "address").clone()).unwrap_or(Value::Null);
     let first_pd = pd_prefixes.first().map(|item| g(item, "prefix").clone()).unwrap_or(Value::Null);
+    let assignable = |prefix: String| if assignable_prefix(&prefix) { prefix } else { String::new() };
     json!({
         "wan_id": js::token(js::or(g(raw, "wan_id"), &json!(key))),
         "profile_key": js::token(js::or(g(raw, "profile_key"), &json!(key))),
@@ -1331,8 +1340,8 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "ipv6_link_local": first_text(&[g(raw, "ipv6_link_local")]),
         "ipv6_peer_link_local": first_text(&[g(raw, "ipv6_peer_link_local"), g(raw, "peer_ipv6_link_local")]),
         "ipv6_gateway": first_text(&[g(raw, "ipv6_gateway"), g(raw, "ipv6_router")]),
-        "ipv6_prefix": first_text(&[g(raw, "ipv6_prefix")]),
-        "pd_prefix": first_text(&[g(raw, "pd_prefix"), &first_pd]),
+        "ipv6_prefix": assignable(first_text(&[g(raw, "ipv6_prefix")])),
+        "pd_prefix": assignable(first_text(&[g(raw, "pd_prefix"), &first_pd])),
         "pd_prefixes": pd_prefixes,
         "dns_servers": dns_servers,
         "install_default_route_v6": js::bool_value(g(raw, "install_default_route_v6"), false),
@@ -1340,6 +1349,17 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "session_id": js::int_value(g(raw, "session_id"), 0, 65535, 0),
         "updated_at": first_text(&[g(raw, "updated_at")]),
     })
+}
+
+/// Whether an uplink can have been given this network. Its routes and rules
+/// here take everything in it: with half of the IPv6 Internet for a prefix the
+/// LAN, and every other uplink, would lose the hosts there.
+fn assignable_prefix(value: &str) -> bool {
+    let Some((ip, bits)) = value.split_once('/').filter(|_| valid_ipv6_cidr(value)) else {
+        return false;
+    };
+    let first = ip.parse::<std::net::Ipv6Addr>().map_or(0, |ip| ip.segments()[0]);
+    bits.parse::<u8>().is_ok_and(|bits| bits >= SHORTEST_PREFIX) && (first & 0xe000 == 0x2000 || first & 0xfe00 == 0xfc00)
 }
 
 fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Result<Value> {
@@ -1513,11 +1533,7 @@ fn stable_token_hash(value: &str) -> u32 {
 }
 
 fn ipv6_route_source_prefix(session: &Value) -> String {
-    let value = first_text(&[g(session, "pd_prefix"), g(session, "ipv6_prefix")]);
-    if !value.is_empty() && valid_ipv6_cidr(&value) {
-        return value;
-    }
-    strict_ipv6_host_cidr(&js::text(g(session, "ipv6")))
+    first_text(&[g(session, "pd_prefix"), g(session, "ipv6_prefix"), &json!(strict_ipv6_host_cidr(&js::text(g(session, "ipv6"))))])
 }
 
 fn normalize_interface_preparation(value: &Value, mtu: &Value) -> Value {

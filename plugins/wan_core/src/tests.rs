@@ -628,6 +628,32 @@ fn a_session_without_ipv6_is_applied_though_its_profile_asks_for_the_ipv6_route(
     assert!(k.lock().unwrap().links.is_empty());
 }
 
+/// The LAN's network comes out of the same field.
+#[test]
+fn an_uplink_cannot_claim_the_ipv6_internet() {
+    for (prefix, used) in [
+        ("::/0", ""),
+        ("2000::/3", ""),
+        ("2001:db8::/19", ""),
+        ("fe80::/64", ""),
+        ("ff00::/24", ""),
+        ("64:ff9b::/96", ""),
+        ("nonsense", ""),
+        ("2001:db8::/20", "2001:db8::/20"),
+        ("fd00:1:2::/48", "fd00:1:2::/48"),
+    ] {
+        let mut payload = session();
+        payload["pd_prefix"] = json!(prefix);
+        let f = Fixture::new(payload);
+        let status = f.h.fake.data("status", "default");
+        assert_eq!((&status["phase"], &status["pd_prefix"]), (&json!("applied"), &json!(used)), "{prefix}");
+        // The line still works for the address of the router itself.
+        let source = if used.is_empty() { "2001:db8::2/128" } else { used };
+        let rules: Vec<Value> = js::array(&status["rules"]).into_iter().filter(|rule| rule["family"] == "ipv6").collect();
+        assert!(rules.len() == 2 && rules[0]["dst"] == source && rules[1]["src"] == source, "{prefix}: {rules:?}");
+    }
+}
+
 #[test]
 fn each_session_backs_off_on_its_own() {
     let mut f = Fixture::new(session());
