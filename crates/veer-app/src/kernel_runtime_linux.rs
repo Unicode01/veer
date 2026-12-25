@@ -160,9 +160,10 @@ pub const KERNEL_TCP_UNREPLIED_TIMEOUT: u64 = 30 * 1_000_000_000;
 /// How long a connection whose client has not answered the SYN-ACK stays: a
 /// server gives up on it after about as long (nf_conntrack's syn_recv).
 pub const KERNEL_TCP_HALF_OPEN_TIMEOUT: u64 = 60 * 1_000_000_000;
-/// How long a full-cone mapping with one closed direction stays without a
-/// packet: RFC 5382 asks for no less than four minutes.
-pub const KERNEL_TCP_HALF_CLOSED_TIMEOUT: u64 = 4 * 60 * 1_000_000_000;
+/// How long a full-cone mapping that its client closed stays without a packet:
+/// RFC 5382 asks for no less than four minutes, and the programs note the last
+/// packet only every 30 s (FORWARD_TCP_FLOW_REFRESH_NS).
+pub const KERNEL_TCP_HALF_CLOSED_TIMEOUT: u64 = (4 * 60 + 30) * 1_000_000_000;
 pub const KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT: u64 = 10 * 60 * 1_000_000_000;
 pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = crate::config::KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_AUTO_SECONDS as u64 * 1_000_000_000;
 pub const KERNEL_ICMP_FLOW_IDLE_TIMEOUT: u64 = 30 * 1_000_000_000;

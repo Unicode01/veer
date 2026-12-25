@@ -2128,11 +2128,12 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return if age_ns > KERNEL_TCP_UNREPLIED_TIMEOUT { "tcp_unreplied_timeout" } else { "" };
     }
     let closing = KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
-    if flags & closing != 0 && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
+    if flags & KERNEL_FLOW_FLAG_FRONT_CLOSING != 0 && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
         // One of the connections that share the mapping has ended; the port
-        // stays for the others while they have traffic. A single mark may be
-        // all that is left of an end too: data sent between the two FINs
-        // takes the first one off (update_full_cone_close_v4).
+        // stays for the others while they have traffic. The client's mark may
+        // be all that is left of an end too: what it sends between the two
+        // FINs takes the first one off (update_full_cone_close_v4). A FIN
+        // from outside says nothing by itself, since anybody can send one.
         let quiet = if flags & closing == closing { KERNEL_TCP_HALF_OPEN_TIMEOUT } else { KERNEL_TCP_HALF_CLOSED_TIMEOUT };
         if age_ns > quiet {
             return "tcp_full_cone_closed";
