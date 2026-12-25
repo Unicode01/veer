@@ -34,8 +34,18 @@ const TOKEN_SSDP: Token = Token(1);
 const TOKEN_HTTP_BASE: usize = 16;
 const TOKEN_CLIENT_BASE: usize = 1024;
 const MAX_CLIENTS: usize = 32;
+/// Connections of one address: a device asks one thing at a time.
+const MAX_CLIENTS_PER_PEER: usize = 8;
 const CLIENT_IDLE: Duration = Duration::from_secs(5);
+/// A connection carries one request, and ends this long after it began
+/// however slowly that comes.
+const CLIENT_LIFETIME: Duration = Duration::from_secs(15);
 const UDP_BATCH: usize = 64;
+/// Changes of the mappings are reported at once, up to this many of them;
+/// after that one report each REPORT_EVERY stands for all that changed since.
+/// Each makes the plugin store the mappings and apply the rules.
+pub(crate) const REPORT_BURST: u32 = 10;
+pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanEndpoint {
@@ -135,6 +145,41 @@ struct BoundHttp {
     endpoint: LanEndpoint,
     listener: TcpListener,
     bound: SocketAddr,
+    /// Connections may still wait: the last round ended for want of a place,
+    /// and the poll tells of new ones only.
+    waiting: bool,
+}
+
+/// When the main instance is told that mappings changed.
+pub(crate) struct Reports {
+    left: u32,
+    counted: Instant,
+    /// Something changed since the last report.
+    pub(crate) due: bool,
+}
+
+impl Reports {
+    pub(crate) fn new(now: Instant) -> Reports {
+        Reports { left: REPORT_BURST, counted: now, due: false }
+    }
+
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let earned = (now.duration_since(self.counted).as_millis() / REPORT_EVERY.as_millis()) as u32;
+        if earned > 0 {
+            self.left = self.left.saturating_add(earned).min(REPORT_BURST);
+            self.counted += REPORT_EVERY * earned;
+        }
+        if !self.due || self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        self.due = false;
+        true
+    }
+
+    pub(crate) fn wait(&self, now: Instant) -> Option<Duration> {
+        self.due.then(|| (self.counted + REPORT_EVERY).saturating_duration_since(now))
+    }
 }
 
 struct ClientConn {
@@ -145,6 +190,7 @@ struct ClientConn {
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
+    opened: Instant,
     active: Instant,
     writing: bool,
 }
@@ -155,6 +201,8 @@ struct Server {
     started_at: Instant,
     config: Option<ServerConfig>,
     ssdp: Option<(UdpSocket, SocketAddr)>,
+    /// Datagrams may still wait: the last round ended with UDP_BATCH.
+    ssdp_waiting: bool,
     ssdp_error: String,
     http_listeners: HashMap<usize, BoundHttp>,
     listener_statuses: Vec<ListenerStatus>,
@@ -163,6 +211,7 @@ struct Server {
     mappings: BTreeMap<(Protocol, u16), Mapping>,
     stats: ServerStats,
     last_notify: Option<Instant>,
+    reports: Reports,
 }
 
 impl Server {
@@ -173,6 +222,7 @@ impl Server {
             started_at: Instant::now(),
             config: None,
             ssdp: None,
+            ssdp_waiting: false,
             ssdp_error: String::new(),
             http_listeners: HashMap::new(),
             listener_statuses: Vec::new(),
@@ -181,6 +231,7 @@ impl Server {
             mappings: BTreeMap::new(),
             stats: ServerStats::default(),
             last_notify: None,
+            reports: Reports::new(Instant::now()),
         }
     }
 
@@ -237,16 +288,25 @@ impl Server {
                     }
                 }
             }
+            if self.ssdp_waiting {
+                self.read_ssdp();
+            }
             self.sweep_clients(Instant::now());
+            self.accept_waiting(Instant::now());
             self.maybe_send_periodic_notify(Instant::now());
+            self.report_changes(Instant::now());
         }
         self.send_ssdp_byebye();
     }
 
     fn next_poll_timeout(&self) -> Option<Duration> {
-        let mut best: Option<Duration> = None;
+        if self.ssdp_waiting {
+            return Some(Duration::ZERO);
+        }
+        let mut best: Option<Duration> = self.reports.wait(Instant::now());
         if !self.clients.is_empty() {
-            best = Some(Duration::from_secs(1));
+            let sweep = Duration::from_secs(1);
+            best = Some(best.map_or(sweep, |b| b.min(sweep)));
         }
         if let Some(cfg) = &self.config {
             if self.ssdp.is_some() {
@@ -288,7 +348,7 @@ impl Server {
                             error: format!("register tcp listener: {err}"),
                         });
                     } else {
-                        self.http_listeners.insert(token_id, BoundHttp { endpoint: ep.clone(), listener, bound });
+                        self.http_listeners.insert(token_id, BoundHttp { endpoint: ep.clone(), listener, bound, waiting: false });
                         self.listener_statuses.push(ListenerStatus {
                             interface: ep.interface.clone(),
                             address: Some(bound),
@@ -360,6 +420,7 @@ impl Server {
 
     fn read_ssdp(&mut self) {
         let mut buf = [0u8; 2048];
+        self.ssdp_waiting = false;
         for _ in 0..UDP_BATCH {
             let recv = match &self.ssdp {
                 Some((sock, _)) => sock.recv_from(&mut buf),
@@ -398,6 +459,7 @@ impl Server {
                 }
             }
         }
+        self.ssdp_waiting = true;
     }
 
     fn maybe_send_periodic_notify(&mut self, now: Instant) {
@@ -454,22 +516,37 @@ impl Server {
         }
     }
 
+    /// The connections that found no place, now that others have ended.
+    fn accept_waiting(&mut self, now: Instant) {
+        let waiting: Vec<usize> = self.http_listeners.iter().filter(|(_, bound)| bound.waiting).map(|(id, _)| *id).collect();
+        for id in waiting {
+            self.accept_http(id, now);
+        }
+    }
+
     fn accept_http(&mut self, token_id: usize, now: Instant) {
         loop {
-            if self.clients.len() >= MAX_CLIENTS {
+            let Some(bound) = self.http_listeners.get_mut(&token_id) else {
+                return;
+            };
+            bound.waiting = self.clients.len() >= MAX_CLIENTS;
+            if bound.waiting {
                 return;
             }
-            let accepted = match self.http_listeners.get(&token_id) {
-                Some(bound) => match bound.listener.accept() {
-                    Ok((stream, peer)) => Some((stream, peer, bound.endpoint.clone(), bound.bound.port())),
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => return,
-                    Err(_) => return,
-                },
-                None => return,
+            let (mut stream, peer) = match bound.listener.accept() {
+                Ok(accepted) => accepted,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                // One that ended before it was accepted leaves the others.
+                Err(err) if err.kind() == ErrorKind::ConnectionAborted => continue,
+                Err(err) => {
+                    bound.waiting = err.kind() != ErrorKind::WouldBlock;
+                    return;
+                }
             };
-            let Some((mut stream, peer, endpoint, bound_port)) = accepted else {
-                return;
-            };
+            let (endpoint, bound_port) = (bound.endpoint.clone(), bound.bound.port());
+            if self.clients.values().filter(|client| client.peer.ip() == peer.ip()).count() >= MAX_CLIENTS_PER_PEER {
+                continue;
+            }
             let client_id = TOKEN_CLIENT_BASE + self.next_client_id;
             self.next_client_id = self.next_client_id.wrapping_add(1);
             if self.poll.registry().register(&mut stream, Token(client_id), Interest::READABLE).is_err() {
@@ -485,6 +562,7 @@ impl Server {
                     input: Vec::with_capacity(1024),
                     output: Vec::new(),
                     sent: 0,
+                    opened: now,
                     active: now,
                     writing: false,
                 },
@@ -566,7 +644,7 @@ impl Server {
         let expired: Vec<usize> = self
             .clients
             .iter()
-            .filter(|(_, c)| now.duration_since(c.active) >= CLIENT_IDLE)
+            .filter(|(_, c)| now.duration_since(c.active) >= CLIENT_IDLE || now.duration_since(c.opened) >= CLIENT_LIFETIME)
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -600,6 +678,14 @@ impl Server {
         if !peer_v4.is_loopback() && !cfg.settings.allows_client(peer_v4, &subnets) {
             self.stats.mappings_rejected += 1;
             return format_http_response("403 Forbidden", "text/plain", "client subnet not allowed");
+        }
+
+        // Devices use the address of the location that discovery names. A name
+        // instead means a web page of that name, whose browser was then given
+        // this address for it, and an origin means a page of another site:
+        // both would act as the device that shows them.
+        if req.headers.get("host").is_some_and(|host| !is_address(host)) || req.headers.contains_key("origin") {
+            return format_http_response("403 Forbidden", "text/plain", "not for web pages");
         }
 
         match (req.method.as_str(), req.path.as_str()) {
@@ -819,7 +905,9 @@ impl Server {
                 self.stats.mappings_rejected += 1;
                 return soap_err(ERR_CONFLICT_MAPPING, "ConflictInMappingEntry");
             }
-        } else if self.mappings.len() >= cfg.settings.max_mappings {
+        } else if self.mappings.len() >= cfg.settings.max_mappings
+            || self.mappings.values().filter(|m| m.internal_ip == int_ip).count() >= max_mappings_per_client(cfg.settings.max_mappings)
+        {
             self.stats.mappings_rejected += 1;
             return soap_err(ERR_ACTION_FAILED, "Maximum port mappings limit reached");
         } else if router_port_in_use(proto, ext_port, cfg.wan_ip) {
@@ -896,9 +984,28 @@ impl Server {
         soap_ok(service, action, &[])
     }
 
-    fn notify_mappings_changed(&self) {
+    fn notify_mappings_changed(&mut self) {
+        self.reports.due = true;
+        self.report_changes(Instant::now());
+    }
+
+    fn report_changes(&mut self, now: Instant) {
+        if !self.reports.take(now) {
+            return;
+        }
         let _ = self.host.post(&json!({"service": "upnp", "event": "mappings_changed"}));
     }
+}
+
+/// Half of all, so that one device leaves some to the others.
+fn max_mappings_per_client(max_mappings: usize) -> usize {
+    (max_mappings / 2).max(8)
+}
+
+/// Whether a Host header names an address, with or without a port.
+fn is_address(host: &str) -> bool {
+    let host = host.trim();
+    host.is_empty() || host.parse::<IpAddr>().is_ok() || host.parse::<SocketAddr>().is_ok()
 }
 
 fn soap_ok(service: &str, action: &str, fields: &[(&str, String)]) -> Vec<u8> {
@@ -999,3 +1106,7 @@ fn bind_ssdp_socket(port: u16, endpoints: &[LanEndpoint]) -> std::io::Result<(Ud
     let bound = std_sock.local_addr()?;
     Ok((UdpSocket::from_std(std_sock), bound))
 }
+
+#[cfg(test)]
+#[path = "fuzz_tests.rs"]
+mod fuzz_tests;
