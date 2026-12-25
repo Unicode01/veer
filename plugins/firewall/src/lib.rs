@@ -68,11 +68,13 @@ const CFG_HAS_L3: u64 = 1;
 const CFG_ACTIVE: u64 = 2;
 const CFG_LOADED: u64 = 4; // written by this plugin only, tells fresh maps apart
 const IFACE_L3: u64 = 1;
+const IFACE_TUNNEL: u64 = 2;
 const COUNTER_NAMES: [&str; 3] = ["pass", "drop", "trusted"];
 const EVASIVE_COUNTER: usize = 3;
 const DEFAULT_LOG_PER_SECOND: f64 = 10.0;
 const LOG_KEEP: usize = 500;
 const MAX_API_ELEMENTS: usize = 1024; // set_add elements kept in KV across cold starts
+const SET_ROOM: usize = 1024; // places made in a full fw_sets beyond those needed
 const MAX_SET_TIMEOUT: f64 = 30.0 * 86400.0;
 const BOGON_MODES: [&str; 3] = ["off", "reserved", "all"];
 const URPF_MODES: [&str; 3] = ["off", "loose", "strict"];
@@ -318,8 +320,16 @@ fn page_limit(value: &Value, fallback: u64, max: u64) -> u64 {
     }
 }
 
-fn is_l3_mac(mac: &str) -> bool {
-    mac.is_empty() || mac == "00:00:00:00:00:00"
+/// The fw_ifaces mark of an interface with this link-layer address; none for
+/// one with Ethernet frames. PPP, WireGuard and tun have no address and hand
+/// over bare IP packets. So does an IP tunnel (sit, GRE, IPIP, ip6tnl), which
+/// shows its local IP address instead, of 4 or 16 bytes.
+fn l3_mark(mac: &str) -> Option<u64> {
+    match mac.split(':').count() {
+        6 if mac != "00:00:00:00:00:00" => None,
+        4 | 16 => Some(IFACE_TUNNEL),
+        _ => Some(IFACE_L3),
+    }
 }
 
 fn iface_name_valid(name: &str) -> bool {
@@ -745,8 +755,8 @@ impl<'a> Fw<'a> {
             if !truthy(&link) || !ifindex.is_finite() || ifindex <= 0.0 {
                 continue;
             }
-            if is_l3_mac(&js::string(js::or(g(&link, "mac"), &json!("")))) {
-                marks.insert(compile::u32le(ifindex as u64), compile::u32le(IFACE_L3));
+            if let Some(mark) = l3_mark(&js::string(js::or(g(&link, "mac"), &json!("")))) {
+                marks.insert(compile::u32le(ifindex as u64), compile::u32le(mark));
             }
         }
         Ok(marks)
@@ -853,30 +863,67 @@ impl<'a> Fw<'a> {
     /// per generation. Before the flip, the static elements of the new rule
     /// set go in, and set_add elements that a cold start lost come back from
     /// KV. Returns the keys to remove after the flip.
+    ///
+    /// Strangers decide how many elements add_to_set makes, and a full map
+    /// takes nothing more (older kernels do not even overwrite), so only what
+    /// changes is written, and what policies listed gives way to it.
     fn sync_sets_before(&self, ruleset: &Ruleset) -> Result<Vec<String>> {
         let desired = compile::compile_sets(&ruleset.sets, &ruleset.settings.baseline)?;
         let mut known: HashSet<u64> = ruleset.sets.iter().map(|set| set.id as u64).collect();
         known.insert(compile::SET_BOGON as u64);
         let mut present = HashSet::new();
-        let mut stale = Vec::new();
+        let mut unchanged = HashSet::new();
+        let mut listed = Vec::new();
+        let mut stale = HashSet::new();
         self.scan_all("fw_sets", |entry| {
             let key_hex = js::string(g(entry, "key"));
+            let value_hex = js::string(g(entry, "value"));
             present.insert(key_hex.clone());
+            let wanted = desired.get(&key_hex);
+            if wanted == Some(&value_hex) {
+                unchanged.insert(key_hex);
+                return;
+            }
             let key = compile::decode_set_key(&key_hex);
-            let value = compile::decode_set_value(&js::string(g(entry, "value")));
-            match key {
-                Some(key) if known.contains(&key.id) => {
-                    if value.map(|value| value.kind == "static").unwrap_or(false) && !desired.contains_key(&key_hex) {
-                        stale.push(key_hex);
-                    }
+            match (key.filter(|key| known.contains(&key.id)), compile::decode_set_value(&value_hex)) {
+                (Some(_), Some(value)) if value.kind == "static" && wanted.is_none() => {
+                    stale.insert(key_hex);
                 }
-                _ => stale.push(key_hex),
+                (Some(_), Some(value)) if value.kind == "policy" => listed.push((value.expires_ms, key_hex)),
+                (Some(_), _) => {}
+                (None, _) => {
+                    stale.insert(key_hex);
+                }
             }
         })?;
-        let mut ops: Vec<Value> = desired.iter().map(|(key, value)| json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": value})).collect();
-        ops.extend(self.restore_dynamic(ruleset, &desired, &present)?);
+        // An element that set_add made and an apply took over as a static one
+        // goes back to what it was when that apply is undone.
+        let restored = self.restore_dynamic(ruleset, |key| desired.contains_key(key) || present.contains(key) && !stale.contains(key))?;
+        for (key, _) in &restored {
+            stale.remove(key);
+        }
+        let mut puts: Vec<(String, String)> = desired.into_iter().filter(|(key, _)| !unchanged.contains(key)).collect();
+        puts.extend(restored);
+        let fresh = puts.iter().filter(|(key, _)| !present.contains(key)).count();
+        let mut ops = if puts.is_empty() { Vec::new() } else { Self::crowded_out(present.len(), listed, fresh) };
+        ops.extend(puts.iter().map(|(key, value)| json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": value})));
         self.transact(&ops)?;
-        Ok(stale)
+        Ok(stale.into_iter().collect())
+    }
+
+    /// Deletes for the elements that policies listed (end, key) and that have
+    /// to leave a map of `count` elements before `fresh` more fit in, those
+    /// that end soonest first. One place stays free, which older kernels need
+    /// to overwrite an element, and some more, since strangers go on filling
+    /// the map meanwhile.
+    fn crowded_out(count: usize, mut listed: Vec<(f64, String)>, fresh: usize) -> Vec<Value> {
+        if count + fresh < compile::SET_CAPACITY {
+            return Vec::new();
+        }
+        let over = count + fresh + SET_ROOM - compile::SET_CAPACITY;
+        // 0: until removed.
+        listed.sort_by(|a, b| (a.0 == 0.0).cmp(&(b.0 == 0.0)).then(a.0.total_cmp(&b.0)));
+        listed.into_iter().take(over).map(|(_, key)| json!({"op": "delete", "object": OBJECT, "map": "fw_sets", "key": key})).collect()
     }
 
     fn remove_stale(&self, map: &str, keys: &[String]) -> Result<()> {
@@ -1732,7 +1779,22 @@ impl<'a> Fw<'a> {
             added += 1;
         }
         if added > 0 {
-            self.transact(&ops)?;
+            if let Err(err) = self.transact(&ops) {
+                // Perhaps full: what policies listed gives way.
+                let (mut count, mut listed) = (0, Vec::new());
+                self.scan_all("fw_sets", |entry| {
+                    count += 1;
+                    if let Some(value) = compile::decode_set_value(&js::string(g(entry, "value"))).filter(|value| value.kind == "policy") {
+                        listed.push((value.expires_ms, js::string(g(entry, "key"))));
+                    }
+                })?;
+                let crowded_out = Self::crowded_out(count, listed, ops.len());
+                if crowded_out.is_empty() {
+                    return Err(err);
+                }
+                self.transact(&crowded_out)?;
+                self.transact(&ops)?;
+            }
             dyn_sets.insert(name, Value::Object(own));
             self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
             if seconds != 0.0 {
@@ -1828,13 +1890,13 @@ impl<'a> Fw<'a> {
         Ok(json!({"items": items, "cursor": js::or(g(&page, "cursor"), &json!("")), "done": truthy(g(&page, "done"))}))
     }
 
-    /// set_add elements a cold start lost: ops putting back the unexpired ones
-    /// that present lacks, timed from now.
-    fn restore_dynamic(&self, ruleset: &Ruleset, desired: &BTreeMap<String, String>, present: &HashSet<String>) -> Result<Vec<Value>> {
+    /// set_add elements a cold start lost: the unexpired ones that are not
+    /// there, as key and value, timed from now.
+    fn restore_dynamic(&self, ruleset: &Ruleset, is_there: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
         let dyn_sets = self.dynamic_elements()?;
         let mono = self.monotonic_ms();
         let wall = now();
-        let mut ops = Vec::new();
+        let mut restored = Vec::new();
         for set in &ruleset.sets {
             let Some(own) = dyn_sets.get(&set.key).and_then(Value::as_object) else {
                 continue;
@@ -1848,14 +1910,14 @@ impl<'a> Fw<'a> {
                     continue;
                 };
                 let key = compile::set_key(set.id, &cidr);
-                if present.contains(&key) || desired.contains_key(&key) {
+                if is_there(&key) {
                     continue;
                 }
                 let at = if expires != 0.0 { mono.unwrap() + (expires - wall) } else { 0.0 };
-                ops.push(json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": compile::set_value(at, compile::SET_KIND_API)}));
+                restored.push((key, compile::set_value(at, compile::SET_KIND_API)));
             }
         }
-        Ok(ops)
+        Ok(restored)
     }
 
     /// Drops the KV elements of sets that no longer exist.
@@ -1994,7 +2056,7 @@ impl<'a> Fw<'a> {
                         "kind": js::or(g(l, "kind"), &json!("")),
                         "up": truthy(g(l, "up")),
                         "master": js::or(g(l, "master_name"), &json!("")),
-                        "l3": is_l3_mac(&mac),
+                        "l3": l3_mark(&mac).is_some(),
                     })
                 })
                 .collect(),

@@ -118,8 +118,8 @@ hooks.attach({
 2. PPPoE 会话（ethertype `0x8864`）：6 字节 PPPoE 头加 2 字节 PPP 协议号，`0x0021` 视为 IPv4，`0x0057` 视为 IPv6。发现阶段（`0x8863`）和 PPP 控制协议（LCP/IPCP/IPV6CP/PAP/CHAP）一律 `PASS`，否则会断开拨号。
 3. IPv4：校验 IHL；分片偏移非 0（非首片）时没有端口，直接 `PASS`。
 4. IPv6：自己遍历扩展头（最多 6 个，L4 偏移不超过 2047 字节）；遇到偏移非 0 的分片头时 `PASS`。没有用 helper 的 `veer_ipv6_l4`：它用包指针推进，每条路径的偏移范围都不同，verifier 无法合并，这个程序会被展开到约 28 万条指令；这里改用整数偏移，每步检查上界后再经 asm 屏障掩码成 0–2047，处理量降到约 1.6 万条。
-5. 只处理 TCP 与 UDP（P0/P1），其他协议 `PASS`。只读 L4 头的前 4 字节（端口），不要求完整的 TCP 头；分片的首片除外，TCP 首片还要带上第 14 字节的标志位，SYN 限速靠它认出新连接。
-6. **规避解析的包**：IPv6 扩展头超过 6 个或 L4 起点超过 2047 字节，以及首片里读不到端口（TCP 首片还有标志位）的 IPv4/IPv6 分片。Linux 会照常接收并重组这些包，放行就等于绕过过滤，所以只要当前规则集里有策略就丢弃，并计入全局计数；没有策略时照常放行。
+5. 只处理 TCP 与 UDP（P0/P1），其他协议 `PASS`。只读 L4 头的前 4 字节（端口），不要求完整的 TCP 头；分片的首片除外，TCP 首片还要带上第 14 字节的标志位，SYN 限速靠它认出新连接。首片到哪里结束以 IP 头写的长度为准：以太网会把短帧填充到最小长度，填充的字节不算标志位。
+6. **规避解析的包**：IPv6 扩展头超过 6 个或 L4 起点超过 2047 字节，首片里读不到端口（TCP 首片还有标志位）的 IPv4/IPv6 分片，以及带第三层 VLAN 标签的帧（优先级标签不管有几层，Linux 都会逐层去掉）。Linux 会照常接收并重组这些包，放行就等于绕过过滤，所以只要有东西会判断它们（策略、黑名单或基线检查）就丢弃，并计入全局计数；否则照常放行。
 
 ### 4.3 匹配模型
 
@@ -169,7 +169,7 @@ hooks.attach({
 （1.0 的流程；1.1 加入的阶段见第 11.3 节。）
 
 ```text
-规避解析且当前代有策略 ................................... DROP(evasive)
+规避解析且有策略、黑名单或基线检查 ....................... DROP(evasive)
 解析失败 / 非 TCP、UDP / 非首片 ................................ PASS
 g = fw_cfg.generation; 位图 fw_port_bits[g][proto][dport] 为 0 ... PASS   ← 未保护端口：2 次数组查找
 cls = fw_ports LPM; policy = 带目标策略 ? fw_dst LPM : fw_class.any
@@ -311,6 +311,7 @@ TCP SYN 且无 ACK 且策略有限速：窗口计数 +1，超限写封禁 ... DR
 | 巨帧 MTU | Dispatcher 和插件都不支持 XDP 多缓冲区（`xdp.frags`），MTU 超过驱动单缓冲区上限（很多驱动约 3.5 KB）时原生挂载会失败，改走 TC 兜底 |
 | bridge | 挂在成员物理口能看到所有入站包（包括直接桥接给 VM 的）；挂在 bridge 本身（TC 兜底）只看到上送宿主的包，也就是 Veer 核心要处理的那部分 |
 | VLAN 子接口 / PPP / WireGuard / tun | TC 兜底可用（TC 看到的外层 VLAN 标签已在 `skb->vlan_tci` 里）；L3 设备按 4.2 的无 L2 方式解析。能挂到下层物理口时优先挂物理口 |
+| sit / GRE / IPIP / ip6tnl | 1.2.10 起同样标为 L3 设备；以前它们的包被当作以太网帧，全部放行。内核 5.14 起，策略判断的是隧道里面的包；5.14 之前 TC 拿到的包前面还带着外层头，按外层头没有策略判断得了。程序分不清这种包和隧道里的隧道，所以在这类接口上，协议 4、41、47 的包一律放行 |
 | bond | 挂在 bond 主设备上（较新内核对常见模式支持原生 XDP），不要挂在成员口 |
 | 接口上已有其他 XDP 程序 | Veer 不替换，该接口报冲突，其余接口照常挂载 |
 | 硬件 VLAN 剥离 | XDP 可能看不到标签；策略本来就不按 VLAN 区分 |
@@ -356,7 +357,7 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 
 已实现的测试（Linux 测试都要求 root，并在 `scripts/verify-plugin-release.sh` 里出现 skip 即失败）：
 
-- **控制面单元测试**（Rust，`plugins/firewall/src/tests.rs`，77 个，`cargo test -p veer-plugin-firewall`）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚；应用和回滚在每一次写入处断电、进程被杀或写入失败，并把生效的那一代的全部条目与已确认的规则集比较，且从不写入生效的那一代；reconcile 整轮被宿主撤销时的回滚；绑定的接口晚出现、消失或被重建，包括应用正在等待确认的时候。
+- **控制面单元测试**（Rust，`plugins/firewall/src/tests.rs`，81 个，`cargo test -p veer-plugin-firewall`）：编译与 map 布局、端口区间与冲突、提示规则和 token、SYN 限速校验与掩码、封禁和日志解码；apply / confirm / 截止回滚 / 重启恢复 / 热重启保留、check 与 accept_warnings、限速与日志配置写入、bans / unban / events、槽位复用清理、宿主按 key 排序存储后的草稿比较、挂载状态与核心引擎、挂载失败回滚；应用和回滚在每一次写入处断电、进程被杀或写入失败，并把生效的那一代的全部条目与已确认的规则集比较，且从不写入生效的那一代；reconcile 整轮被宿主撤销时的回滚；绑定的接口晚出现、消失或被重建，包括应用正在等待确认的时候。
 - **BPF 单元测试**（`BPF_PROG_TEST_RUN`，`crates/veer-app/src/plugin_firewall_prog_linux_tests/`）：`root_firewall_program_verdicts`（IPv4/IPv6、单层和两层 VLAN、PPPoE 会话、发现帧与 LCP、IPv4/IPv6 首片和非首片、扩展头与过多扩展头、截断包、L3 接口、最长前缀、信任来源、带目标的策略）、`root_firewall_program_without_config_passes`、`firewall_map_keys_match_compiler`（宿主测试的 key 编码与插件 `src/compile.rs` 的字节一致）、`root_firewall_program_syn_limit`（窗口内放行、超限丢弃并封禁、封禁对已建立连接生效、其他策略不受影响、ACK 与 SYN-ACK 不计数、信任来源不受限、规则丢弃不计入限速、IPv6 按 /64 聚合、过期封禁失效、`ban_seconds` 为 0 只丢不封、日志事件内容、日志限流与关闭）。以上对 clang 14、18、21 编出的 object 都跑过。 每个程序测试都对 `xdp_firewall` 和 `tc_firewall` 各跑一遍；TC 下 30 字节截断帧跳过（`BPF_PROG_RUN` 拒收 34 字节以下、IP 头不完整的 TC 帧），线性区之外的头部也测不了（`BPF_PROG_RUN` 只造线性 skb），拉取路径由性能测试里的 GSO 聚合包间接覆盖（受保护端口的包全部按策略放行计数）。
 - **宿主 TC 兜底**：`root_kernel_xdp_plugin_tc_fallback_runs_ahead_of_core`（tcx 和 cls_bpf 两种挂法：兜底排在一个模拟核心的程序之前，丢弃的包核心收不到；同接口排在后面的 Hook 没有兜底时整体改用 generic；排在前面时 XDP 和 TC 同时挂，前面的 Hook 在 generic Dispatcher 里、防火墙在 TC，各只执行一次；去掉后回到纯 TC，没有残留）、`root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place`（旧进程退出后兜底继续丢包；新进程接管同一个 tcx link 或 cls_bpf 位置并换上自己的程序，pin 被清理），以及字段校验、同 object 规则和特性要求的单元测试。
 - **verifier 矩阵**：clang 14 / 18 / 21 × 6.12（原生）/ 5.10.0-32 / 5.15.0-25（QEMU），数字见 4.9。CI 的 kernel-load-matrix 用 `root_load_bundled_plugin_objects_smoke` 在各 runner 内核（含 7.x）和来宾内核里加载 `firewall.o`。
@@ -440,10 +441,10 @@ XDP 在 nftables、iptables 和 pve-firewall 之前执行，只会丢弃、不�
 | `protocol` | 新增 `icmp`、`icmpv6`、`ip`、`any`。`tcp`/`udp`/`tcp+udp` 仍按 `ports` 匹配 |
 | `icmp_types` | `icmp`/`icmpv6` 用：`"8"`（类型的所有代码）、`"3/4"`（单个代码）或名字（`echo-request`、`destination-unreachable` 等）；留空表示全部类型 |
 | `ip_protocols` | `ip` 用：协议号或名字（`gre`、`esp`、`ah`、`sctp`、`ospf`、`vrrp` 等）；1、6、17、58 要用对应的专门策略 |
-| `any` | 全部流量策略：没有其他策略匹配的包（任何端口、协议）都归它，用来做"默认拒绝入站"。可以带目标地址；同一目标上只能有一条 |
+| `any` | 全部流量策略：没有其他策略匹配的包（任何端口、协议）都归它，用来做"默认拒绝入站"。可以带目标地址；同一目标上只能有一条。某个端口的策略如果都写了目标地址，这个端口在其他地址上也归它判断 |
 | `tcp_new_only` | 只判 TCP 连接尝试（SYN 且无 ACK），其余 TCP 包放行。不需要连接跟踪就能让出站连接的回包通过，零开销。代价：已经建立的会话不受新规则影响 |
 | `sources[].set` | 来源条目可以引用集合：`{set, action}`，每条策略最多 4 个。判定顺序：先按地址条目的最长前缀，未命中再按集合在列表里的顺序，都没有用默认动作 |
-| `add_to_set` | `{set, timeout_seconds, ipv6_prefix}`：被这条策略的来源规则丢弃的来源写入集合（TCP 只算 SYN，避免把被伪造来源攻击的受害者写进去），IPv6 按前缀写入（默认 /64）。配合黑名单就是诱捕端口 |
+| `add_to_set` | `{set, timeout_seconds, ipv6_prefix}`：被这条策略的来源规则丢弃的来源写入集合（TCP 只算 SYN，避免把被伪造来源攻击的受害者写进去），IPv6 按前缀写入（默认 /64）。配合黑名单就是诱捕端口。来源地址可以伪造，SYN 的也一样，所以谁都能让某个地址进集合：DNS 服务器、网关和 VPN 对端应当放进信任来源，黑名单管不到它们 |
 
 设置（`settings` 资源，schema 版本 2）新增：`connection_tracking`、`blocklists`（最多 4 个集合）、`baseline`（`bogon_sources: off|reserved|all`、`invalid_tcp_flags`、`drop_fragments`、`urpf: off|loose|strict`）。
 
@@ -471,7 +472,7 @@ XDP 程序只看得到进来的包。1.1 给 XDP Hook 加了宿主能力 `tc_egr
 - ICMP/ICMPv6：echo 请求建立，回 echo 应答。
 - 出站包命中已有记录时刷新时间（最多每秒一次），TCP 看到 FIN/RST 标为关闭中。超时：TCP 1 天、关闭后 120 秒、UDP 180 秒、ICMP 30 秒；入站命中也刷新。
 
-**入站判定**：回包（反转元组查 `fw_ct`）和"相关"的 ICMP 差错（IPv4 类型 3/11/12，IPv6 类型 1/3/4：解析差错里引用的原始包头，按它查 `fw_ct`）在所有策略之前放行，也免于保留地址和反向路径检查（本侧主动连接的光猫、私有地址对端照常可用），但不免于黑名单（fail2ban 的语义：封了就是封了）。只有当这个包会被某条策略判断（端口被覆盖、或有全部流量策略）或者会被基线丢弃时才查表，未保护端口的包不付这个开销。
+**入站判定**：回包（反转元组查 `fw_ct`）和"相关"的 ICMP 差错（IPv4 类型 3/11/12，IPv6 类型 1/3/4：解析差错里引用的原始包头，按它查 `fw_ct`；只认引用的 TCP 和 UDP，关于 Echo 请求的差错交给策略）在所有策略之前放行，也免于保留地址和反向路径检查（本侧主动连接的光猫、私有地址对端照常可用），但不免于黑名单（fail2ban 的语义：封了就是封了）。只有当这个包会被某条策略判断（端口被覆盖、或有全部流量策略）或者会被基线丢弃时才查表，未保护端口的包不付这个开销。
 
 **限制**：
 
@@ -489,7 +490,7 @@ XDP 程序只看得到进来的包。1.1 给 XDP Hook 加了宿主能力 `tc_egr
 |---|---|---|
 | `fw_gcfg` | ARRAY[2] | 每代的全局设置：标志（跟踪、保留地址、非法标志、分片、uRPF 宽松/严格、有协议策略）、全部流量策略的端口类、黑名单集合 id（最多 4 个） |
 | `fw_pext` | ARRAY[2×256] | 每代每策略的扩展：只判新连接、写入集合（集合、超时、IPv6 前缀和掩码）、来源集合（最多 4 个及动作） |
-| `fw_sets` | LPM_TRIE 65536 | 所有集合在一棵树里：键 {地址族, 集合 id, 地址}，两个地址族一次查找；值 {到期时间, 来源}。不分代：运行时元素要跨应用保留，静态元素在切代前写入新增的、切代后删掉旧的。保留地址列表用保留 id 0xfff0 |
+| `fw_sets` | LPM_TRIE 65536 | 所有集合在一棵树里：键 {地址族, 集合 id, 地址}，两个地址族一次查找；值 {到期时间, 来源}。不分代：运行时元素要跨应用保留，静态元素在切代前写入新增的、切代后删掉旧的。`add_to_set` 写入多少由外人决定：树满时，先到期的元素给应用要写的让位。保留地址列表用保留 id 0xfff0 |
 | `fw_ct` | LRU_HASH 131072 | 连接表，见 11.2 |
 | `fw_gstats` | PERCPU_ARRAY | 全局计数：回包放行、相关 ICMP、必放、黑名单/保留地址/反向路径/非法标志/分片丢弃、出口记录与失败、写入集合 |
 | `fw_scratch` | PERCPU_ARRAY[1] | 路由查找参数和日志事件的暂存区（栈上放不下），不跨包使用 |
@@ -500,7 +501,7 @@ XDP 程序只看得到进来的包。1.1 给 XDP Hook 加了宿主能力 `tc_egr
 
 ```text
 解析失败、非 IP ............................................... PASS
-规避解析且当前代有策略 ................................... DROP(evasive)
+规避解析且有策略、黑名单或基线检查 ....................... DROP(evasive)
 非首片：开了丢弃分片 DROP，否则 PASS
 TCP/UDP 发往未覆盖端口，且没有全部流量策略、黑名单和基线检查 ... PASS  ← 1.0 的快路径
 必放：ICMP PTB、ICMPv6 邻居发现/MLD/PTB、DHCP(v6) 客户端回包 ...... PASS

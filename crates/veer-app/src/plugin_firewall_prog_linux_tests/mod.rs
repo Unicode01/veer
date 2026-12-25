@@ -597,6 +597,14 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
     };
     let rdp_bytes = fw_l4_bytes(rdp);
     let https_bytes = fw_l4_bytes(https);
+    // What follows the packet in the frame is padding, whatever is in it:
+    // behind the first 8 bytes of a TCP header, `flags` where they would be.
+    let padded = |mut frame: Vec<u8>, flags: u8| {
+        frame.extend([0, 0, 0, 0, 5 << 4, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        frame
+    };
+    let short_v4 = fw_ipv4("203.0.113.5", "10.0.0.1", 6, 0x2000, &rdp_bytes[..8]);
+    let short_v6 = fw_ipv6("2001:db8::5", "2001:db8:1::443", &[44], 0x0001, 6, &https_bytes[..8]);
     let cases: Vec<(&str, Vec<u8>, u32, u32)> = vec![
         ("allowed source", fw_v4("203.0.113.5", "10.0.0.1", rdp), 0, FW_VERDICT_PASS),
         ("longer drop prefix wins", fw_v4("203.0.113.66", "10.0.0.1", rdp), 0, FW_VERDICT_DROP),
@@ -609,6 +617,9 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         ("scoped udp allowed", fw_v4("192.0.2.20", "198.51.100.7", ssh_udp), 0, FW_VERDICT_PASS),
         ("vlan", fw_ethernet(0x0800, &[10], &fw_ipv4("8.8.8.8", "10.0.0.1", 6, 0, &rdp_bytes)), 0, FW_VERDICT_DROP),
         ("qinq", fw_ethernet(0x0800, &[100, 10], &fw_ipv4("8.8.8.8", "10.0.0.1", 6, 0, &rdp_bytes)), 0, FW_VERDICT_DROP),
+        // Linux takes any number of priority tags off, one after another.
+        ("three tags", fw_ethernet(0x0800, &[0, 0, 0], &fw_ipv4("203.0.113.5", "10.0.0.1", 6, 0, &rdp_bytes)), 0, FW_VERDICT_DROP),
+        ("four tags", fw_ethernet(0x86dd, &[0, 0, 0, 0], &fw_ipv6("2001:db8::5", "2001:db8:1::443", &[], 0, 6, &https_bytes)), 0, FW_VERDICT_DROP),
         ("pppoe session ipv4", fw_pppoe(0x0021, &fw_ipv4("8.8.8.8", "10.0.0.1", 6, 0, &rdp_bytes)), 0, FW_VERDICT_DROP),
         ("pppoe lcp", fw_pppoe(0xc021, &[0u8; 20]), 0, FW_VERDICT_PASS),
         ("pppoe discovery", fw_ethernet(0x8863, &[], &[0u8; 20]), 0, FW_VERDICT_PASS),
@@ -618,6 +629,10 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         // A TCP first fragment that ends before the flags would carry a SYN
         // past the SYN limit, so it is evasive even from an allowed source.
         ("ipv4 first fragment hiding its tcp flags", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0x2000, Some(&rdp_bytes[..8])), 0, FW_VERDICT_DROP),
+        ("ipv4 first fragment padded with zeros", padded(fw_ethernet(0x0800, &[], &short_v4), 0), 0, FW_VERDICT_DROP),
+        ("ipv4 first fragment padded with an ACK", padded(fw_ethernet(0x0800, &[], &short_v4), 0x10), 0, FW_VERDICT_DROP),
+        ("ipv4 first fragment padded in a pppoe session", padded(fw_pppoe(0x0021, &short_v4), 0x10), 0, FW_VERDICT_DROP),
+        ("ipv6 first fragment padded with an ACK", padded(fw_ethernet(0x86dd, &[], &short_v6), 0x10), 0, FW_VERDICT_DROP),
         ("ipv4 unfragmented without tcp flags", ipv4_frag("203.0.113.5", "10.0.0.1", rdp, 0, Some(&rdp_bytes[..8])), 0, FW_VERDICT_PASS),
         ("ipv6 allowed", fw_v6("2001:db8::5", "2001:db8:1::443", &[], 0, https), 0, FW_VERDICT_PASS),
         ("ipv6 default drop", fw_v6("2001:db9::5", "2001:db8:1::443", &[], 0, https), 0, FW_VERDICT_DROP),
@@ -661,6 +676,25 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
     ] {
         r.check(name, r.run(&frame, 1), want);
     }
+    // An IP tunnel: before Linux 5.14 its packets come with the outer header
+    // in front, and by that one the catch-all would drop the whole tunnel.
+    r.put("fw_ifaces", &1u32.to_ne_bytes(), &2u32.to_ne_bytes());
+    let inner = fw_ipv4("8.8.8.8", "10.0.0.1", 6, 0, &rdp_bytes);
+    r.check("tunnel", r.run(&inner, 1), FW_VERDICT_DROP);
+    r.check("tunnel ipv6", r.run(&fw_ipv6("2001:db9::5", "2001:db8:1::443", &[], 0, 6, &https_bytes), 1), FW_VERDICT_DROP);
+    r.class(GEN, 9, 9, false);
+    r.policy(GEN, 9, true);
+    r.gcfg(GEN, 0, 9, &[]);
+    r.check("tunnel, all traffic", r.run(&fw_ipv4("8.8.8.8", "10.0.0.1", 50, 0, &[0; 20]), 1), FW_VERDICT_DROP);
+    for (name, frame) in [
+        ("tunnel, outer ipip header", fw_ipv4("192.0.2.1", "192.0.2.2", 4, 0, &inner)),
+        ("tunnel, outer sit header", fw_ipv4("192.0.2.1", "192.0.2.2", 41, 0, &inner)),
+        ("tunnel, outer gre header", fw_ipv4("192.0.2.1", "192.0.2.2", 47, 0, &inner)),
+        ("tunnel, outer ipv6 header", fw_ipv6("2001:db9::1", "2001:db9::2", &[], 0, 41, &inner)),
+    ] {
+        r.check(name, r.run(&frame, 1), FW_VERDICT_PASS);
+    }
+    r.gcfg(GEN, 0, 0, &[]);
     if let Err(err) = r.map("fw_ifaces").delete_raw(&1u32.to_ne_bytes()) {
         r.fatal(format!("unmark lo: {err}"));
     }
@@ -679,15 +713,15 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         r.fatal(format!("slot 1 trusted = {got}, want 1"));
     }
     let got = r.counter(0, FW_CNT_EVASIVE);
-    if got != 4 {
-        r.fatal(format!("evasive drops = {got}, want 4"));
+    if got != 10 {
+        r.fatal(format!("evasive drops = {got}, want 10"));
     }
     if r.counter(1, FW_CNT_DROP) == 0 || r.counter(1, FW_CNT_PASS) == 0 {
         r.fatal("slot 1 counted no pass or no drop".into());
     }
 
     // Generation 0 is empty: switching to it lets everything through, and
-    // without an active policy an evasive packet passes too.
+    // without anything that judges packets an evasive one passes too.
     r.set_config(0, FW_CFG_LOADED);
     for (name, frame) in [
         ("default drop", fw_v4("8.8.8.8", "10.0.0.1", rdp)),
@@ -697,6 +731,13 @@ fn firewall_program_verdicts(r: &FirewallTestRig) {
         if got != FW_VERDICT_PASS {
             r.fatal(format!("{name} under the empty generation: verdict = {got}, want pass"));
         }
+    }
+    // A blocklist or a baseline check would judge the packet it hides.
+    for (name, flags, blocks) in [("a blocklist", 0, &[1u16][..]), ("the bogon check", ext::FW_G_BOGON, &[]), ("the flags check", ext::FW_G_BAD_FLAGS, &[])] {
+        r.gcfg(0, flags, 0, blocks);
+        let hidden = fw_v6("2001:db9::5", "2001:db8:1::443", &[0, 60, 60, 60, 60, 60, 60], 0, https);
+        r.check(&format!("evasive with only {name}"), r.run(&hidden, 0), FW_VERDICT_DROP);
+        r.check(&format!("a plain packet with only {name}"), r.run(&fw_v4("8.8.8.8", "10.0.0.1", rdp), 0), FW_VERDICT_PASS);
     }
 }
 

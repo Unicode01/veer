@@ -682,7 +682,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "bf71d4abf9917e31c513db8e663bc8aa9be88bfc8c437d3d535617b131f8fa3d",
+        "sha256": "15eccbbbda7b5a50071426c0d91020518400d05096042d7c1c0e1ec52985458c",
         "page": "firewall",
         "page_title": "Firewall",
         "resources": [

@@ -1,6 +1,7 @@
 //! Ports of test-compile.test.js and test-control.test.js.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use veer_plugin::testing::{FakeHost, Harness};
@@ -174,6 +175,49 @@ fn compile_generation_lays_out_the_maps_the_program_reads() {
 }
 
 #[test]
+fn addresses_no_policy_of_a_port_names_fall_to_the_catch_all() {
+    let slotted = |key: &str, slot: u32, data: Value| {
+        let mut policy = pol(key, with(json!({"default_action": "drop"}), data));
+        policy.slot = slot;
+        policy
+    };
+    let ssh = slotted("ssh", 1, json!({"protocol": "tcp", "ports": ["22"], "destinations": ["198.51.100.7"]}));
+    let rdp = slotted("rdp", 2, json!({"protocol": "tcp", "ports": ["3389"]}));
+    let ping = slotted("ping", 3, json!({"protocol": "icmp", "destinations": ["198.51.100.7"]}));
+    let compile = |policies: &[c::Policy]| c::compile_generation(policies, &[], 0, &no_sets(), &c::Settings::default()).unwrap();
+    // Class -> the policy its other destinations fall to; (class, address) -> policy.
+    let any_policy = |out: &c::Compiled| -> Vec<u64> { out.arrays["fw_class"].values().map(|hex| c::hex_u16le(hex, 0)).collect() };
+    let named = |out: &c::Compiled| -> BTreeSet<(u64, String, u64)> {
+        out.lpm["fw_dst4"].iter().map(|e| (c::hex_u16be(&e.key, 12), e.key[16..].to_string() + "/" + &(c::hex_u32le(&e.key, 0) - 32).to_string(), c::hex_u32le(&e.value, 0))).collect()
+    };
+    let to = |class: u64, text: &str, slot: u64| (class, text.to_string(), slot);
+
+    // Without a catch-all the other addresses pass.
+    let out = compile(&[ssh.clone(), rdp.clone(), ping.clone()]);
+    assert_eq!(any_policy(&out), [0, 2, 0]);
+
+    // One for every destination: the classes of ssh and ping end in it,
+    // rdp's own policy already takes every address.
+    let all = slotted("all", 4, json!({"protocol": "any"}));
+    let out = compile(&[ssh.clone(), rdp.clone(), ping.clone(), all]);
+    assert_eq!(any_policy(&out), [4, 2, 4, 4]);
+    assert_eq!(named(&out), BTreeSet::from([to(1, "c6336407/32", 1), to(3, "c6336407/32", 3)]));
+
+    // Ones with destinations: those go into the classes too, but not where
+    // the longest prefix would then beat the policy that names the address.
+    let wide = slotted("wide", 5, json!({"protocol": "any", "destinations": ["198.51.100.0/24", "203.0.113.1"]}));
+    let out = compile(&[ssh, rdp, wide.clone()]);
+    assert_eq!(any_policy(&out), [0, 2, 0]);
+    assert_eq!(
+        named(&out),
+        BTreeSet::from([to(1, "c6336407/32", 1), to(1, "c6336400/24", 5), to(1, "cb007101/32", 5), to(3, "c6336400/24", 5), to(3, "cb007101/32", 5)])
+    );
+    let net = slotted("net", 6, json!({"protocol": "tcp", "ports": ["22"], "destinations": ["203.0.113.0/24"]}));
+    let out = compile(&[net, wide]);
+    assert_eq!(named(&out), BTreeSet::from([to(1, "cb007100/24", 6), to(1, "c6336400/24", 5), to(2, "c6336400/24", 5), to(2, "cb007101/32", 5)]));
+}
+
+#[test]
 fn an_empty_rule_set_is_inactive_and_writes_nothing() {
     let out = c::compile_generation(&[], &[], 0, &no_sets(), &c::Settings::default()).unwrap();
     assert!(!out.active);
@@ -208,6 +252,12 @@ fn warnings_name_drop_policies_that_lock_out_or_drop_replies() {
     assert_eq!(web[0].to_value()["params"], json!({"ports": [8006, 8080], "new_only": false}));
     assert!(ids(&[drop_policy("dns", json!({"protocol": "udp", "ports": ["22"]}))], &[]).is_empty());
     assert!(ids(&[drop_policy("open", json!({"ports": ["22"], "default_action": "allow"}))], &[]).is_empty());
+    // A port policy keeps a catch-all from a port only when it takes every
+    // destination.
+    let all = || drop_policy("all", json!({"protocol": "any"}));
+    let open = |extra: Value| drop_policy("open", with(json!({"ports": ["22", "8006", "8080"], "default_action": "allow"}), extra));
+    assert_eq!(warning_ids(&[all(), open(json!({}))], &[], true), Vec::<String>::new());
+    assert_eq!(warning_ids(&[all(), open(json!({"destinations": ["192.0.2.1"]}))], &[], true), ["lockout:all"]);
     // Reply ports: any port in the NAT pool, ranges in the ephemeral ports.
     assert_eq!(ids(&[drop_policy("game", json!({"ports": ["25565"]}))], &trusted), ["reply_ports:game"]);
     assert!(ids(&[drop_policy("wg", json!({"protocol": "udp", "ports": ["51820"]}))], &[]).is_empty());
@@ -536,6 +586,9 @@ struct Env {
     links: Arc<Mutex<Value>>,
     /// Whether the host has loaded the object; without it no map answers.
     loaded: Arc<Mutex<bool>>,
+    /// How many elements fw_sets takes. Full, it refuses to overwrite one
+    /// too, as the trie of older kernels does.
+    set_capacity: Arc<Mutex<usize>>,
 }
 
 fn on_loaded(fake: &FakeHost, loaded: &Arc<Mutex<bool>>, method: &str, mut adapter: impl FnMut(&[Value]) -> Result<Value, String> + Send + 'static) {
@@ -588,7 +641,8 @@ impl Env {
             }
             Ok(Value::Null)
         });
-        let m = maps.clone();
+        let set_capacity = Arc::new(Mutex::new(c::SET_CAPACITY));
+        let (m, capacity) = (maps.clone(), set_capacity.clone());
         on_loaded(&fake, &loaded, "ebpf.mapTransaction", move |args| {
             let ops = js::array(&args[0]["operations"]);
             if ops.is_empty() || ops.len() > 256 {
@@ -596,10 +650,14 @@ impl Env {
             }
             let mut maps = m.lock().unwrap();
             for op in ops {
-                let map = maps.entry(js::string(&op["map"])).or_default();
+                let name = js::string(&op["map"]);
+                let map = maps.entry(name.clone()).or_default();
                 let key = js::string(&op["key"]).to_lowercase();
                 match op["op"].as_str() {
                     Some("put") => {
+                        if name == "fw_sets" && map.len() >= *capacity.lock().unwrap() {
+                            return Err("no space left on device".to_string());
+                        }
                         map.insert(key, js::string(&op["value"]).to_lowercase());
                     }
                     Some("delete") => {
@@ -616,10 +674,10 @@ impl Env {
             let limit = js::number(&options["limit"]).max(1.0) as usize;
             let cursor = js::string(js::or(&options["cursor"], &json!(""))).to_lowercase();
             let maps = m.lock().unwrap();
-            let records: Vec<(String, String)> = maps.get(&arg(args, 1)).map(|map| map.clone().into_iter().collect()).unwrap_or_default();
-            let start = if cursor.is_empty() { 0 } else { records.iter().position(|(key, _)| *key > cursor).unwrap_or(records.len()) };
-            let entries: Vec<Value> = records[start..].iter().take(limit).map(|(key, value)| json!({"key": key, "value": value})).collect();
-            let done = start + entries.len() >= records.len();
+            let from = if cursor.is_empty() { Bound::Unbounded } else { Bound::Excluded(cursor) };
+            let mut records = maps.get(&arg(args, 1)).map(|map| map.range((from, Bound::Unbounded))).into_iter().flatten();
+            let entries: Vec<Value> = records.by_ref().take(limit).map(|(key, value)| json!({"key": key, "value": value})).collect();
+            let done = records.next().is_none();
             let cursor = if done || entries.is_empty() { json!("") } else { entries[entries.len() - 1]["key"].clone() };
             Ok(json!({"entries": entries, "cursor": cursor, "done": done}))
         });
@@ -631,7 +689,7 @@ impl Env {
             None => Err("not supported".to_string()),
         });
         let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
-        Env { h, maps, counters, mono, links, loaded }
+        Env { h, maps, counters, mono, links, loaded, set_capacity }
     }
 
     fn fake(&self) -> &FakeHost {
@@ -907,6 +965,25 @@ fn an_l3_interface_is_marked_so_the_program_skips_ethernet_parsing() {
     apply_accepting(&mut env);
     assert_eq!(env.cfg().unwrap().1 & 1, 1);
     assert_eq!(env.map("fw_ifaces"), BTreeMap::from([("05000000".to_string(), "01000000".to_string())]));
+}
+
+#[test]
+fn an_ip_tunnel_is_an_l3_interface_although_it_shows_an_address() {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "sit1", "gre1", "tnl6", "gretap1"]}}}}));
+    // A tunnel's link-layer address is its local IP address.
+    *env.links.lock().unwrap() = json!([
+        {"name": "eth0", "ifindex": 2, "kind": "device", "mac": "02:00:00:00:00:02", "up": true},
+        {"name": "sit1", "ifindex": 6, "kind": "sit", "mac": "cb:00:71:05", "up": true},
+        {"name": "gre1", "ifindex": 7, "kind": "gre", "mac": "00:00:00:00", "up": true},
+        {"name": "tnl6", "ifindex": 8, "kind": "ip6tnl", "mac": "20:01:0d:b8:00:00:00:00:00:00:00:00:00:00:00:01", "up": true},
+        {"name": "gretap1", "ifindex": 9, "kind": "gretap", "mac": "02:00:00:00:00:09", "up": true},
+    ]);
+    apply_accepting(&mut env);
+    let tunnel = |ifindex: &str| (ifindex.to_string(), "02000000".to_string());
+    assert_eq!(env.map("fw_ifaces"), BTreeMap::from([tunnel("06000000"), tunnel("07000000"), tunnel("08000000")]));
+    let interfaces = js::array(&env.act("interfaces", json!({})));
+    let l3: Vec<&str> = interfaces.iter().filter(|item| js::is_true(&item["l3"])).filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(l3, ["sit1", "gre1", "tnl6"]);
 }
 
 fn l3_env() -> Env {
@@ -1568,6 +1645,65 @@ fn set_add_set_list_set_del_and_set_flush_change_an_applied_set_at_once() {
     let cidrs: Vec<String> = env.set_entries().into_iter().map(|(_, cidr, _)| cidr).collect();
     assert_eq!(cidrs, ["192.0.2.0/24"]);
     assert!(env.act_err("set_add", json!({"set": "scanners", "elements": ["1.2.3.4"], "timeout_seconds": -1})).contains("timeout_seconds"));
+}
+
+#[test]
+fn sources_that_policies_listed_do_not_keep_an_apply_out_of_a_full_map() {
+    let mut env = Env::new(json!({
+        "policies": {"trap": policy(json!({"name": "trap", "ports": ["23"], "add_to_set": {"set": "scanners"}}))},
+        "sets": {"scanners": set_record(json!(["192.0.2.0/24"]))},
+        "settings": {"default": settings_with(json!({"blocklists": ["scanners"], "baseline": {"bogon_sources": "reserved"}}))},
+    }));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    let id = env.state()["set_ids"]["scanners"].as_u64().unwrap() as u32;
+    let fill = |env: &Env| {
+        let mut maps = env.maps.lock().unwrap();
+        let map = maps.get_mut("fw_sets").unwrap();
+        for i in 0u32.. {
+            if map.len() >= c::SET_CAPACITY {
+                break;
+            }
+            // The first ones end last, and one never does.
+            let ends = if i == 0 { 0.0 } else { 9_000_000.0 - i as f64 };
+            map.insert(c::set_key(id, &cidr(&format!("2001:db8:0:{i:x}::/64"))), c::set_value(ends, c::SET_KIND_POLICY));
+        }
+    };
+    let cidrs = |env: &Env, kind: &str| -> BTreeSet<String> { env.set_entries().into_iter().filter(|e| e.0 == id as u64 && e.2 == kind).map(|e| e.1).collect() };
+    fill(&env);
+    assert_eq!(env.map("fw_sets").len(), *env.set_capacity.lock().unwrap());
+
+    // The draft's own elements get in; those that end soonest make room.
+    env.fake().put_record("sets", "scanners", json!({"elements": ["192.0.2.0/24", "198.51.100.7"]}), true);
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(cidrs(&env, "static"), BTreeSet::from(["192.0.2.0/24".to_string(), "198.51.100.7/32".to_string()]));
+    let listed = cidrs(&env, "policy");
+    assert!(listed.len() > 3000 && listed.contains("2001:db8::/64") && listed.contains("2001:db8:0:1::/64"), "{} left", listed.len());
+
+    // So does what set_add brings.
+    fill(&env);
+    assert_eq!(env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.8"]})), json!({"added": 1}));
+    assert_eq!(cidrs(&env, "api"), BTreeSet::from(["198.51.100.8/32".to_string()]));
+
+    // A map full of what nobody but the administrator may remove says so.
+    *env.set_capacity.lock().unwrap() = 1;
+    assert!(env.act_err("set_add", json!({"set": "scanners", "elements": ["198.51.100.9"]})).contains("no space left"));
+}
+
+#[test]
+fn an_undone_apply_gives_set_add_elements_back() {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "sets": {"office": set_record(json!([]))}, "settings": {"default": settings()}}));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    env.act("set_add", json!({"set": "office", "elements": ["198.51.100.1", "198.51.100.2"], "timeout_seconds": 3600}));
+    env.fake().put_record("sets", "office", json!({"elements": ["198.51.100.1"]}), true);
+    env.act("apply", json!({}));
+    let kinds = |env: &Env| -> Vec<(String, String)> { env.set_entries().into_iter().map(|(_, cidr, kind)| (cidr, kind)).collect() };
+    let entry = |cidr: &str, kind: &str| (cidr.to_string(), kind.to_string());
+    assert_eq!(kinds(&env), [entry("198.51.100.1/32", "static"), entry("198.51.100.2/32", "api")]);
+    env.act("rollback", json!({}));
+    assert_eq!(kinds(&env), [entry("198.51.100.1/32", "api"), entry("198.51.100.2/32", "api")]);
 }
 
 #[test]

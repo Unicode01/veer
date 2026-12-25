@@ -110,8 +110,13 @@ static long (*const fw_ringbuf_output)(void *ringbuf, void *data, __u64 size, __
 /* Checks that judge every packet, whatever its port. */
 #define FW_G_PACKET_CHECKS (FW_G_BOGON | FW_G_BAD_FLAGS | FW_G_DROP_FRAGS | FW_G_URPF_LOOSE | FW_G_URPF_STRICT)
 
+#define FW_IPPROTO_IPIP 4
+#define FW_IPPROTO_IPV6 41
+#define FW_IPPROTO_GRE 47
+
 /* fw_ifaces values */
 #define FW_IFACE_L3 1
+#define FW_IFACE_TUNNEL 2 /* the same, of sit, GRE, IPIP or ip6tnl */
 
 /* fw_policy.flags */
 #define FW_POLICY_VALID 1
@@ -696,13 +701,25 @@ static __always_inline __u32 fw_network(const struct veer_packet *p, __u32 ifind
 	if (cfg->flags & FW_CFG_HAS_L3) {
 		__u32 *kind = veer_bpf_map_lookup_elem(&fw_ifaces, &ifindex);
 
-		if (kind && *kind == FW_IFACE_L3) {
-			/* PPP, WireGuard or tun: the IP header comes first. */
-			__u8 *first = p->data;
+		if (kind) {
+			/* PPP, WireGuard, tun or a tunnel: the IP header comes first. */
+			__u8 *ip = p->data;
 
-			if (!veer_bounds_ok(p, first, 1))
+			if (!veer_bounds_ok(p, ip, 1))
 				return FW_SHORT_NETWORK;
-			*protocol = (*first >> 4) == 6 ? VEER_ETH_P_IPV6 : VEER_ETH_P_IP;
+			*protocol = (*ip >> 4) == 6 ? VEER_ETH_P_IPV6 : VEER_ETH_P_IP;
+			if (*kind == FW_IFACE_TUNNEL) {
+				__u8 next;
+
+				/* Before 5.14 TC gets a tunnel's packets from their
+				 * outer header on, by which no policy can judge them:
+				 * they pass. Later that is a tunnel in the tunnel. */
+				if (!veer_bounds_ok(p, ip, 10))
+					return FW_SHORT_NETWORK;
+				next = *protocol == VEER_ETH_P_IPV6 ? ip[6] : ip[9];
+				if (next == FW_IPPROTO_IPIP || next == FW_IPPROTO_IPV6 || next == FW_IPPROTO_GRE)
+					return FW_NO_NETWORK;
+			}
 			return 0;
 		}
 	}
@@ -806,9 +823,13 @@ static __always_inline __u32 fw_ipv6_l4_offset(const struct veer_packet *p, __u3
  * required (8 bytes of ICMP), and for TCP in a first fragment also the
  * flags. A first fragment without them is FW_PARSE_EVASIVE: the host
  * reassembles it and would hand the ports to a service the filter never
- * checked, or a SYN to it the SYN limit never counted. Other packets without
+ * checked, or a SYN to it the SYN limit never counted. Where the fragment
+ * ends is what its IP header says: a short one is padded to 60 bytes on
+ * Ethernet, and the padding must not be read as flags. Other packets without
  * them are truncated and the stack drops them anyway. Fragments after the
- * first are FW_PARSE_LATER, with their addresses.
+ * first are FW_PARSE_LATER, with their addresses. A frame with a third VLAN
+ * tag is evasive too: Linux takes any number of priority tags off before it
+ * looks at the packet.
  *
  * more says whether the packet may go on past p->data_end. XDP passes 0: its
  * data_end is the end of the packet. TC passes 1, since a GRO aggregate or a
@@ -822,6 +843,7 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 	__u16 protocol = 0;
 	int fragmented = 0;
 	__u32 network_off;
+	__u32 ip_end;
 	__u32 off;
 	__u8 l4proto;
 
@@ -852,6 +874,7 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 		if (frag & 0x1fff)
 			return FW_PARSE_LATER;
 		fragmented = (frag & 0x2000) != 0;
+		ip_end = network_off + veer_ntohs(ip->tot_len);
 		off = network_off + ihl;
 	} else if (protocol == VEER_ETH_P_IPV6) {
 		struct veer_ipv6hdr *ip = (void *)((char *)p->data + network_off);
@@ -864,6 +887,7 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 		__builtin_memcpy(pkt->src, ip->saddr, 16);
 		__builtin_memcpy(pkt->dst, ip->daddr, 16);
 		l4proto = 0;
+		ip_end = network_off + sizeof(*ip) + veer_ntohs(ip->payload_len);
 		off = fw_ipv6_l4_offset(p, network_off + sizeof(*ip), ip->nexthdr, &l4proto, &fragmented);
 		if (off == FW_L4_EVASIVE)
 			return FW_PARSE_EVASIVE;
@@ -877,6 +901,8 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 			return fragmented ? FW_PARSE_EVASIVE : FW_PARSE_PASS;
 		}
 		pkt->ipproto = l4proto;
+	} else if (protocol == VEER_ETH_P_8021Q || protocol == VEER_ETH_P_8021AD) {
+		return FW_PARSE_EVASIVE;
 	} else {
 		return FW_PARSE_PASS;
 	}
@@ -899,6 +925,8 @@ static __always_inline int fw_parse(const struct veer_packet *p, __u32 ifindex, 
 		 * that ends before it hides a SYN from the limit: the host
 		 * reassembles it, so it is evasive like one that hides its ports. */
 		if (pkt->proto == FW_PROTO_TCP) {
+			if (fragmented && ip_end < off + 14)
+				return FW_PARSE_EVASIVE;
 			if (veer_bounds_ok(p, ports, 14))
 				pkt->tcp_flags = ((__u8 *)ports)[13];
 			else if (more)
@@ -1384,7 +1412,8 @@ static __always_inline int fw_judge(void *ctx, const struct veer_packet *p, __u3
 	int covered = 0;
 	int action;
 
-	if (parsed == FW_PARSE_EVASIVE && (cfg->flags & FW_CFG_ACTIVE)) {
+	/* Dropped as soon as anything would judge the packet it hides. */
+	if (parsed == FW_PARSE_EVASIVE && ((cfg->flags & FW_CFG_ACTIVE) || g->block_count || (gflags & FW_G_PACKET_CHECKS))) {
 		fw_count(0, FW_CNT_EVASIVE);
 		return FW_REASON_EVASIVE;
 	}
