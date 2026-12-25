@@ -2427,7 +2427,7 @@ test('LAN page adds, changes and deletes fixed IPs without an apply', async ({ p
   await expect(editor).toBeHidden();
 
   // What is wrong is said before anything is sent; the text goes when it is fixed.
-  await button(card, '添加', 'Add').click();
+  await clickFar(button(card, '添加', 'Add'));
   await expect(mac).toBeFocused();
   for (const [badMac, badAddress, message] of [
     ['', '192.168.100.20', text('MAC 地址', 'MAC address')],
