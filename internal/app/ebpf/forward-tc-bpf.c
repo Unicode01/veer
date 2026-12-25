@@ -6463,7 +6463,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct __sk_buff 
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_full_cone_close_v4(front_value, reply_value, ctx, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
@@ -6933,7 +6933,15 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		close_complete = 1;
+		/* From the Internet, and with full cone from anybody there. */
+		if (is_egress_nat_flow(reply_value) && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v4(front_value, reply_value, now)) {
+				update_front = 1;
+				update_reply = 1;
+			}
+		} else {
+			close_complete = 1;
+		}
 	} else {
 		int close_action;
 
@@ -6956,9 +6964,10 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
 			update_reply = 1;
-		} else if (close_action == FORWARD_TCP_CLOSE_DELETE) {
+		} else if (close_action == FORWARD_TCP_CLOSE_DELETE && !full_cone) {
 			close_complete = 1;
 		} else {
+			/* A full-cone mapping stays: see update_full_cone_close_v4. */
 			if (reply_value->last_seen_ns == 0 || now < reply_value->last_seen_ns || (now - reply_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
 				reply_value->last_seen_ns = now;
 				update_reply = 1;

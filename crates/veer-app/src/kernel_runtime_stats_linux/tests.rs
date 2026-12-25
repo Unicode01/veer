@@ -276,6 +276,22 @@ fn delete_reasons_cover_invalid_entries_and_the_configured_tcp_timeout() {
     assert!(kernel_flow_should_delete_v6(&key6, &TcFlowValueV6 { last_seen_ns: 0, ..seen6 }, 11, true));
 }
 
+/// Full cone maps a client's port once for all servers, so the end of one
+/// connection must not close the port to the others.
+#[test]
+fn a_full_cone_mapping_outlives_a_closed_connection() {
+    let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
+    let closed = KERNEL_FLOW_FLAG_REPLY_SEEN | KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
+    let one = TcFlowValueV4 { rule_id: 1, flags: closed, last_seen_ns: 500, front_close_seen_ns: 10, ..Default::default() };
+    let shared = TcFlowValueV4 { flags: closed | KERNEL_FLOW_FLAG_FULL_CONE, ..one };
+    let grace = 10 + KERNEL_TCP_CLOSING_GRACE_NS + 1;
+    assert_eq!(kernel_flow_delete_reason(&key, &one, grace, true), "tcp_closing_grace_expired");
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, grace, true), "");
+    let quiet = 500 + KERNEL_TCP_HALF_OPEN_TIMEOUT;
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet, true), "");
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet + 1, true), "tcp_full_cone_closed", "a minute after its last packet");
+}
+
 #[test]
 fn a_half_open_flow_goes_after_a_minute() {
     let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };

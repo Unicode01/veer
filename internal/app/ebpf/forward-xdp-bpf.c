@@ -325,6 +325,8 @@ struct packet_ctx {
 	__u16 l4_off;
 	/* Set only while traffic stats are on. */
 	__u16 payload_len;
+	/* Of TCP. */
+	__u8 l4_hdr_len;
 };
 
 struct packet_ctx_v6 {
@@ -1297,6 +1299,7 @@ static __always_inline int parse_ipv4_l4(struct xdp_md *xdp, struct packet_ctx *
 			(tcph->rst ? FORWARD_TCP_FLAG_RST : 0) |
 			(tcph->ack ? FORWARD_TCP_FLAG_ACK : 0);
 		ctx->closing = tcph->fin || tcph->rst;
+		ctx->l4_hdr_len = (__u8)(tcph->doff << 2);
 		FORWARD_SET_PAYLOAD_AFTER(ctx, ctx->tot_len, (sizeof(*iph) + (((__u16)tcph->doff) << 2)));
 		return 0;
 	}
@@ -2941,7 +2944,15 @@ static __always_inline int handle_fullnat_reply(struct xdp_md *xdp, const struct
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		close_complete = 1;
+		/* From the Internet, and with full cone from anybody there. */
+		if (is_egress_nat_flow(reply_value) && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v4(front_value, reply_value, now)) {
+				update_front = 1;
+				update_reply = 1;
+			}
+		} else {
+			close_complete = 1;
+		}
 	} else {
 		int close_action;
 
@@ -2962,9 +2973,10 @@ static __always_inline int handle_fullnat_reply(struct xdp_md *xdp, const struct
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
 			update_reply = 1;
-		} else if (close_action == FORWARD_TCP_CLOSE_DELETE) {
+		} else if (close_action == FORWARD_TCP_CLOSE_DELETE && !full_cone) {
 			close_complete = 1;
 		} else {
+			/* A full-cone mapping stays: see update_full_cone_close_v4. */
 			if (reply_value->last_seen_ns == 0 || now < reply_value->last_seen_ns || (now - reply_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
 				reply_value->last_seen_ns = now;
 				update_reply = 1;
@@ -3174,7 +3186,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct xdp_md *xd
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_full_cone_close_v4(front_value, reply_value, ctx, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;

@@ -337,6 +337,60 @@ static __always_inline int update_tcp_flow_pair_close_v4(struct flow_value_v4 *f
 	return FORWARD_TCP_CLOSE_NONE;
 }
 
+/*
+ * A reset ends nothing by itself where its sender is not known to be the peer:
+ * nobody here checks sequence numbers, the end hosts do, and go on after a
+ * forged one. The pair is half-open again: the client's next packet makes it
+ * whole, and without one user space removes it after a minute. A second reset
+ * does not start that minute over. Returns whether the pair changed.
+ */
+static __always_inline int mark_tcp_flow_reset_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u64 now)
+{
+	if ((reply->flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0)
+		return 0;
+	front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+	reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+	front->last_seen_ns = now;
+	reply->last_seen_ns = now;
+	return 1;
+}
+
+/*
+ * update_tcp_flow_pair_close_v4 for a client's packet of a full-cone mapping,
+ * which all connections of the client's port share, to whatever server. The
+ * end of one of them must not take it from the others, so no packet deletes
+ * it: user space does, a minute after the last one. A new connection, or data
+ * in one, shows that the mapping is in use again and clears the closing marks.
+ */
+static __always_inline int update_full_cone_close_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, const struct packet_ctx *ctx, __u64 now)
+{
+	const __u16 closing = FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING;
+
+	if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
+		if ((reply->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0)
+			return FORWARD_TCP_CLOSE_DELETE;
+		return mark_tcp_flow_reset_v4(front, reply, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+	}
+	if (((front->flags | reply->flags) & closing) != 0 && (ctx->tcp_flags & FORWARD_TCP_FLAG_FIN) == 0 &&
+		((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 || ctx->tot_len > sizeof(struct iphdr) + ctx->l4_hdr_len)) {
+		front->flags &= ~closing;
+		reply->flags &= ~closing;
+		front->front_close_seen_ns = 0;
+		reply->front_close_seen_ns = 0;
+		/* The server has to answer a SYN before the mapping counts as open. */
+		if ((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0) {
+			front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+			reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+		}
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
+	if (update_tcp_flow_pair_close_v4(front, reply, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now) == FORWARD_TCP_CLOSE_UPDATE)
+		return FORWARD_TCP_CLOSE_UPDATE;
+	return FORWARD_TCP_CLOSE_NONE;
+}
+
 static __always_inline int update_tcp_flow_pair_close_v6(struct flow_value_v6 *front, struct flow_value_v6 *reply, __u8 proto, __u8 tcp_flags, __u16 direction, __u64 now)
 {
 	if (tcp_packet_is_rst(proto, tcp_flags))

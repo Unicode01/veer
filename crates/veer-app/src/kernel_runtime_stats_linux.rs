@@ -2128,6 +2128,11 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return if age_ns > KERNEL_TCP_UNREPLIED_TIMEOUT { "tcp_unreplied_timeout" } else { "" };
     }
     let closing = KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
+    if flags & closing == closing && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
+        // One of the connections that share the mapping has ended; the port
+        // stays for the others while they have traffic.
+        return if age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT { "tcp_full_cone_closed" } else { "" };
+    }
     if flags & closing == closing {
         let close_seen_ns = if value.front_close_seen_ns == 0 { value.last_seen_ns } else { value.front_close_seen_ns };
         if now_ns >= close_seen_ns && now_ns - close_seen_ns > KERNEL_TCP_CLOSING_GRACE_NS {
