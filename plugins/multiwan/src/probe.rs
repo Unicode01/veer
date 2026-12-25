@@ -368,6 +368,43 @@ pub struct WanHealth {
     pub total_failures: u64,
 }
 
+/// The room for the error of a check in the host's JSON: the other end writes
+/// it, and an answer holds one for each line and event.
+const ERROR_ROOM: usize = 200;
+
+/// The bytes the host's JSON has for `text`.
+pub fn json_len(text: &str) -> usize {
+    text.chars().map(json_cost).sum()
+}
+
+fn json_cost(c: char) -> usize {
+    match c {
+        '&' | '<' | '>' => 6,
+        '"' | '\\' => 2,
+        c if c.is_control() => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// `text` on one line, as far as it fits into `room` bytes of JSON.
+pub fn cut(text: &str, room: usize) -> String {
+    let line = || text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut used = 0;
+    let fits = line().take_while(|c| {
+        used += json_cost(*c);
+        used <= room
+    });
+    let mut out: String = fits.collect();
+    if out.chars().count() < line().count() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn cut_error(error: &str) -> String {
+    cut(error, ERROR_ROOM)
+}
+
 impl Default for WanHealth {
     fn default() -> Self {
         Self {
@@ -414,7 +451,7 @@ impl WanHealth {
         }
         h.last_target = text(v, "last_target").to_string();
         h.last_reason = text(v, "last_reason").to_string();
-        h.last_error = text(v, "last_error").to_string();
+        h.last_error = cut_error(text(v, "last_error"));
         h.last_checked_at = js::number(g(v, "last_checked_at")) as u64;
         h.last_transition_at = js::number(g(v, "last_transition_at")) as u64;
         h.total_probes = js::number(g(v, "total_probes")) as u64;
@@ -457,7 +494,7 @@ impl WanHealth {
         self.last_checked_at = outcome.checked_at;
         self.last_target = outcome.target.clone();
         self.last_reason = outcome.reason.clone();
-        self.last_error = outcome.error.clone();
+        self.last_error = cut_error(&outcome.error);
 
         if outcome.ok {
             self.consecutive_ok = self.consecutive_ok.saturating_add(1);

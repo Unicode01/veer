@@ -10,8 +10,8 @@ use veer_plugin::{json, MsgKind, Outcome, Value};
 
 use crate::compile::{
     allocate_ring_counts, build_weighted_ring, compile, encode_choice_v1, encode_lpm_v4_key, encode_lpm_v6_key,
-    encode_mac_key, u32_le_hex, LanLink, ResolvedWan, CHOICE_DIRECT, CHOICE_EGRESS, CONFIG_MAP, HOOK,
-    OBJECT, RING_MAP,
+    encode_mac_key, u32_le_hex, Compiled, LanLink, ResolvedWan, CHOICE_DIRECT, CHOICE_EGRESS, CONFIG_MAP, HOOK,
+    OBJECT, PORT_CAPACITY, RING_MAP,
 };
 use crate::config::{
     normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan, parse_ipv4_cidr, parse_ipv6_cidr,
@@ -437,6 +437,34 @@ fn compile_bridge_ports_ipv4_ipv6_policy_rules_and_egress_ipv6_modes() {
     assert_eq!(c1.steer_interfaces, vec!["lan1".to_string(), "lan2".to_string()]);
     assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(11))));
     assert!(c1.policy_entries.contains_key(&("mwan_ports".to_string(), u32_le_hex(12))));
+}
+
+#[test]
+fn ports_the_maps_have_no_room_for_are_left_out_and_named() {
+    let settings = normalize_settings(&json!({"enabled": true, "lan_interfaces": ["br0"]})).unwrap();
+    let rules = vec![(
+        "guests".to_string(),
+        normalize_rule("guests", &json!({"match_type": "interface", "match_value": "br1", "action": "direct"}), &BTreeSet::new()).unwrap(),
+    )];
+    let bridge = |first: usize, count: usize| LanLink {
+        ifindex: 1,
+        mac: Some([2, 0, 0, 0, 0, 1]),
+        ports: (first..first + count).map(|n| (format!("tap{n:04}"), n as u32)).collect(),
+    };
+    let with = |guests: usize| {
+        let lookup = |name: &str| (name == "br0").then(|| bridge(100, 1000)).or_else(|| (name == "br1").then(|| bridge(2000, guests)));
+        compile(&settings, &[], &rules, &BTreeMap::new(), &lookup)
+    };
+    let entries = |c: &Compiled, map: &str| c.policy_entries.keys().filter(|(name, _)| name == map).count();
+
+    let fits = with(24);
+    assert_eq!((fits.steer_interfaces.len(), entries(&fits, "mwan_ports"), entries(&fits, "mwan_ifaces")), (PORT_CAPACITY, PORT_CAPACITY, 24));
+    assert!(fits.warnings.is_empty(), "{:?}", fits.warnings);
+
+    let over = with(30);
+    assert_eq!((over.steer_interfaces.len(), entries(&over, "mwan_ports"), entries(&over, "mwan_ifaces")), (PORT_CAPACITY, PORT_CAPACITY, 24));
+    assert!(!over.steer_interfaces.contains(&"tap2024".to_string()));
+    assert!(over.warnings.len() == 1 && over.warnings[0].contains("6 more are left out"), "{:?}", over.warnings);
 }
 
 #[test]
@@ -1503,6 +1531,47 @@ fn an_update_goes_on_with_the_numbers_of_the_checks() {
     let mut next = Harness::<MultiWanPlugin>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), l.fake.clone());
     next.run(MsgKind::Event, "onUpgradeRestore", json!({"upgrade": {"state": state}})).unwrap();
     assert_eq!(next.query("status", json!({}))["wans"][0]["health"], before);
+}
+
+/// Whoever answers a check over HTTP writes a part of its error, and the
+/// host's JSON has six bytes for a `<`.
+#[test]
+fn errors_of_checks_leave_room_for_the_status() {
+    let _clocks = Clocks;
+    let mut l = Lines::new();
+    l.h.reconcile().unwrap();
+    // Stored by an earlier version.
+    let old = json!({"at": 1, "kind": "failover", "wan": "wan1", "detail": "<".repeat(560)});
+    l.fake.call_builtin("kv.set", &[json!("mwan_events"), json!(vec![old; 50])]).unwrap();
+    let answer_len = |l: &mut Lines| {
+        let text = l.h.query("status", json!({})).to_string();
+        text.len() + 5 * text.matches('<').count()
+    };
+    assert!(answer_len(&mut l) < 32 * 1024);
+
+    let failing = Arc::new(Mutex::new(false));
+    let fails = failing.clone();
+    l.fake.adapter("net.icmp.ping", move |_| match *fails.lock().unwrap() {
+        true => Err(format!("moved to {}", "<\u{7}ü".repeat(400))),
+        false => Ok(json!({"received": 1, "rtt_avg_us": 5000})),
+    });
+    for round in 0..60 {
+        *failing.lock().unwrap() = round % 2 == 0;
+        for _ in 0..3 {
+            l.h.fire_timer("mwan_probe_tick").unwrap();
+            let jobs = l.dispatched();
+            for (_, job) in &jobs {
+                run_check(&mut l.h, job);
+            }
+            Clocks::pass(15_000);
+        }
+    }
+    assert!(answer_len(&mut l) < 32 * 1024);
+    let status = l.h.query("status", json!({}));
+    let events = js::array(&status["events"]);
+    assert!(events.len() > 20 && events[0]["kind"] == "recovery", "{} events", events.len());
+    let failover = events.iter().find(|event| event["kind"] == "failover").map(|event| js::text(&event["detail"])).unwrap();
+    assert!(failover.contains("moved to <") && failover.ends_with("…)"), "{failover}");
 }
 
 /// Both workers end before the plugin gets to either of them.

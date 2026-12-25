@@ -38,12 +38,12 @@
 | Map | 类型 | 键 | 值 | 用途 |
 | --- | --- | --- | --- | --- |
 | `mwan_config` | `ARRAY(1)` | `u32`（`0`） | `mwan_config_v1`（24 字节：`u64 generation`、`u32 flags`、`u32 sticky_mode`、`u32 sticky_seed`、`u32 default_pool_id`） | 运行时配置，兼作 map 自愈的标记 |
-| `mwan_ports` | `HASH(64)` | `u32 ifindex` | `mwan_port_v1`（8 字节：`u8 router_mac[6]`、`u16 pad`） | 网桥成员口上的路由器 MAC 过滤 |
+| `mwan_ports` | `HASH(1024)` | `u32 ifindex` | `mwan_port_v1`（8 字节：`u8 router_mac[6]`、`u16 pad`） | 网桥成员口上的路由器 MAC 过滤 |
 | `mwan_rings` | `ARRAY(4096)` | `u32 ((pool_id << 8) \| slot)` | `u32 egress_id` | 16 个池 × 256 格（`pool 0` = 当前优先级的全局环；`1..=15` = 自定义策略规则的池） |
 | `mwan_dst_v4` / `mwan_dst_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key`（8 字节）/ `mwan_lpm_v6_key`（20 字节） | `mwan_choice_v1`（8 字节：`u32 egress_id`、`u16 mode`、`u16 pool_id`） | 按目的 IPv4/IPv6 网段的策略规则 |
 | `mwan_macs` | `HASH(128)` | `mwan_mac_key_v1`（8 字节） | `mwan_choice_v1`（8 字节） | 按终端源 MAC 的策略规则（IPv4 和 IPv6 都适用） |
 | `mwan_src_v4` / `mwan_src_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key`（8 字节）/ `mwan_lpm_v6_key`（20 字节） | `mwan_choice_v1`（8 字节） | 按源 IPv4/IPv6 网段的策略规则 |
-| `mwan_ifaces` | `HASH(64)` | `u32 ifindex` | `mwan_choice_v1`（8 字节） | 按入口 LAN 接口的策略规则（IPv4 和 IPv6 都适用） |
+| `mwan_ifaces` | `HASH(1024)` | `u32 ifindex` | `mwan_choice_v1`（8 字节） | 按入口 LAN 接口的策略规则（IPv4 和 IPv6 都适用） |
 
 这些 map 都在 `state_maps` 里声明为 `preserve`（`0.1.8`）：热重启时内容保留，直到插件重新启动并完成同步，期间新连接仍按规则走。
 

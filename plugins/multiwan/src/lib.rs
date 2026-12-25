@@ -28,7 +28,7 @@ use crate::config::{
     fail, flag, invalid, normalize_key, normalize_nptv6_prefix, normalize_rule, normalize_settings, normalize_wan,
     parse_mac_bytes, text, MAX_RULES, RING_SLOTS,
 };
-use crate::probe::{execute_probe_job, link_usable, probe_budget_ms, ProbeOutcome, WanHealth};
+use crate::probe::{cut, cut_error, execute_probe_job, json_len, link_usable, probe_budget_ms, ProbeOutcome, WanHealth};
 
 const SETTINGS_RES: &str = "settings";
 const SETTINGS_KEY: &str = "default";
@@ -61,6 +61,8 @@ const RETRY_MS: u64 = 15_000;
 const RETURNING_INTERVAL_MS: u64 = 15_000;
 const PROBE_GRACE_MS: u64 = 3_000;
 const MAX_EVENTS: usize = 50;
+/// The room for the events in an answer, which the host takes up to 64 KiB of.
+const EVENTS_ROOM: usize = 16 * 1024;
 const TX_LIMIT: usize = 256;
 
 #[cfg(test)]
@@ -261,7 +263,16 @@ impl MultiWanPlugin {
     }
 
     fn load_events(&self, host: &Host) -> Vec<Value> {
-        js::array(&Self::kv_get_data(host, KV_EVENTS))
+        Self::newest_that_fit(js::array(&Self::kv_get_data(host, KV_EVENTS)))
+    }
+
+    fn newest_that_fit(events: Vec<Value>) -> Vec<Value> {
+        let mut used = 0;
+        let fits = |event: &Value| {
+            used += json_len(&event.to_string());
+            used <= EVENTS_ROOM
+        };
+        events.into_iter().take(MAX_EVENTS).take_while(fits).collect()
     }
 
     fn push_event(&self, host: &Host, kind: &str, wan: &str, detail: &str) {
@@ -275,8 +286,9 @@ impl MultiWanPlugin {
                 "detail": detail,
             }),
         );
-        events.truncate(MAX_EVENTS);
-        let _ = host.kv_set(KV_EVENTS, &Value::Array(events));
+        if let Err(err) = host.kv_set(KV_EVENTS, &Value::Array(Self::newest_that_fit(events))) {
+            host.warn(&format!("Multi-WAN could not store an event: {err}"));
+        }
     }
 
     /// Reads `wan_core` statuses via the `wan.adapter` typed service contract
@@ -1265,12 +1277,14 @@ impl MultiWanPlugin {
                 let detail = if new_st == "down" {
                     format!(
                         "{old_st} -> down (reason: {}, target: {}, err: {})",
-                        outcome.reason, outcome.target, outcome.error
+                        outcome.reason,
+                        cut(&outcome.target, 120),
+                        cut_error(&outcome.error)
                     )
                 } else {
                     format!(
                         "{old_st} -> up (target: {}, rtt: {}ms)",
-                        outcome.target,
+                        cut(&outcome.target, 120),
                         outcome.rtt_ms.unwrap_or(0)
                     )
                 };
@@ -1318,7 +1332,7 @@ impl MultiWanPlugin {
             "rtt_ms": outcome.rtt_ms,
             "target": outcome.target,
             "reason": outcome.reason,
-            "error": outcome.error.chars().take(500).collect::<String>(),
+            "error": cut_error(&outcome.error),
             "checked_at": outcome.checked_at,
         });
         host.timer_set_timeout(&format!("{TIMER_PROBE_DONE}{}", js::number(g(payload, "slot")) as u64), 10, &report)?;

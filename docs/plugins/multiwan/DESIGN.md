@@ -38,12 +38,12 @@ When a steered LAN interface is a Linux bridge with member ports, `multiwan` bin
 | Map | Type | Key | Value | Purpose |
 | --- | --- | --- | --- | --- |
 | `mwan_config` | `ARRAY(1)` | `u32` (`0`) | `mwan_config_v1` (24B: `u64 generation`, `u32 flags`, `u32 sticky_mode`, `u32 sticky_seed`, `u32 default_pool_id`) | Runtime config + self-healing map sentinel |
-| `mwan_ports` | `HASH(64)` | `u32 ifindex` | `mwan_port_v1` (8B: `u8 router_mac[6]`, `u16 pad`) | Bridge member port router-MAC filter |
+| `mwan_ports` | `HASH(1024)` | `u32 ifindex` | `mwan_port_v1` (8B: `u8 router_mac[6]`, `u16 pad`) | Bridge member port router-MAC filter |
 | `mwan_rings` | `ARRAY(4096)` | `u32 ((pool_id << 8) \| slot)` | `u32 egress_id` | 16 pools × 256 slots (`pool 0` = global active-tier ring; `1..=15` = custom policy rule pools) |
 | `mwan_dst_v4` / `mwan_dst_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key` (8B) / `mwan_lpm_v6_key` (20B) | `mwan_choice_v1` (8B: `u32 egress_id`, `u16 mode`, `u16 pool_id`) | Destination IPv4/IPv6 CIDR policy rules |
 | `mwan_macs` | `HASH(128)` | `mwan_mac_key_v1` (8B) | `mwan_choice_v1` (8B) | Source client MAC policy rules (applies to IPv4 & IPv6) |
 | `mwan_src_v4` / `mwan_src_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key` (8B) / `mwan_lpm_v6_key` (20B) | `mwan_choice_v1` (8B) | Source IPv4/IPv6 CIDR policy rules |
-| `mwan_ifaces` | `HASH(64)` | `u32 ifindex` | `mwan_choice_v1` (8B) | Ingress LAN interface policy rules (applies to IPv4 & IPv6) |
+| `mwan_ifaces` | `HASH(1024)` | `u32 ifindex` | `mwan_choice_v1` (8B) | Ingress LAN interface policy rules (applies to IPv4 & IPv6) |
 
 All of them are declared in `state_maps` with `preserve` (`0.1.8`): a hot restart keeps their contents until the plugin has started again and synced, so new connections go by the rules meanwhile.
 
