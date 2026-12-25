@@ -41,7 +41,7 @@ use crate::kernel_runtime_linux::{
     KERNEL_FLOW_FLAG_REPLY_SEEN, KERNEL_ICMP_FLOW_IDLE_TIMEOUT, KERNEL_NAT_PORT_DRAINING, KERNEL_NAT_PORT_EXCLUSIVE,
     KERNEL_NAT_PORT_SHARED, KERNEL_RULE_FLAG_BRIDGE_L2, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_CONE,
     KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PREPARED_L2, KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TCP_CLOSING_GRACE_NS,
-    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_HALF_OPEN_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
+    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_HALF_CLOSED_TIMEOUT, KERNEL_TCP_HALF_OPEN_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
 };
 use crate::kernel_runtime_observability_linux::KernelFlowPruneMetrics;
 use crate::kernel_runtime_occupancy_linux::{
@@ -2128,12 +2128,16 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return if age_ns > KERNEL_TCP_UNREPLIED_TIMEOUT { "tcp_unreplied_timeout" } else { "" };
     }
     let closing = KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
-    if flags & closing == closing && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
+    if flags & closing != 0 && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
         // One of the connections that share the mapping has ended; the port
-        // stays for the others while they have traffic.
-        return if age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT { "tcp_full_cone_closed" } else { "" };
-    }
-    if flags & closing == closing {
+        // stays for the others while they have traffic. A single mark may be
+        // all that is left of an end too: data sent between the two FINs
+        // takes the first one off (update_full_cone_close_v4).
+        let quiet = if flags & closing == closing { KERNEL_TCP_HALF_OPEN_TIMEOUT } else { KERNEL_TCP_HALF_CLOSED_TIMEOUT };
+        if age_ns > quiet {
+            return "tcp_full_cone_closed";
+        }
+    } else if flags & closing == closing {
         let close_seen_ns = if value.front_close_seen_ns == 0 { value.last_seen_ns } else { value.front_close_seen_ns };
         if now_ns >= close_seen_ns && now_ns - close_seen_ns > KERNEL_TCP_CLOSING_GRACE_NS {
             return "tcp_closing_grace_expired";

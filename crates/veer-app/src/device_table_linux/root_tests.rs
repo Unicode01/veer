@@ -852,15 +852,33 @@ fn root_device_table_counts_blocks_and_limits_ipv6() {
     in_client(&["link", "set", "prio1", "up"]);
     in_client(&["neigh", "add", "fe80::1", "lladdr", &format_mac(router.as_slice().try_into().expect("6 bytes")), "dev", "prio1"]);
     in_client(&["route", "add", &format!("{BACKEND_V6}/128"), "via", "fe80::1", "dev", "prio1", "src", "2001:db8:a::7"]);
-    let sent = || -> u64 {
-        let path = format!("/sys/class/net/{}/statistics/tx_packets", t.uplink_host_if);
+    let packets = |link: &str, direction: &str| -> u64 {
+        let path = format!("/sys/class/net/{link}/statistics/{direction}_packets");
         std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or_else(|| panic!("read {path}"))
     };
+    let sent = || packets(&t.uplink_host_if, "tx");
     let before_nested = sent();
     run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.client_ns, "ping", "-6", "-c", "20", "-i", "0.05", "-W", "1", BACKEND_V6]);
     let left = sent() - before_nested;
     assert!(left < 10, "{left} packets left by the uplink behind two priority tags");
     must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "del", "prio1"]);
+    // A VLAN behind the first one has its own interface, which the kernel
+    // finds: this one's table does not take its frames.
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "add", "link", "prio0", "name", "vlan7", "type", "vlan", "id", "7"]);
+    must_run_dataplane_perf_cmd(&["ip", "link", "add", "link", &t.bridge_if, "name", "vlan7", "type", "vlan", "id", "7"]);
+    for (ip, address) in [(&["ip", "-6", "-n", &t.client_ns][..], "2001:db8:c::2/64"), (&["ip", "-6"][..], "2001:db8:c::1/64")] {
+        must_run_dataplane_perf_cmd(&[ip, &["link", "set", "vlan7", "up"]].concat());
+        must_run_dataplane_perf_cmd(&[ip, &["addr", "add", address, "dev", "vlan7", "nodad"]].concat());
+    }
+    in_client(&["neigh", "add", "2001:db8:c::1", "lladdr", &format_mac(router.as_slice().try_into().expect("6 bytes")), "dev", "vlan7"]);
+    let received = || packets("vlan7", "rx");
+    let before_vlan = received();
+    // The answers have the inner tag alone, for which the client has no interface.
+    run_dataplane_perf_cmd(&["ip", "netns", "exec", &t.client_ns, "ping", "-6", "-c", "10", "-i", "0.05", "-W", "1", "2001:db8:c::1"]);
+    let arrived = received() - before_vlan;
+    assert!(arrived >= 10, "{arrived} of 10 frames of the VLAN behind a priority tag arrived");
+    must_run_dataplane_perf_cmd(&["ip", "link", "del", "vlan7"]);
+    must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "del", "vlan7"]);
     must_run_dataplane_perf_cmd(&["ip", "-n", &t.client_ns, "link", "del", "prio0"]);
     assert_eq!(udp_round_trips_to(&t, v6(NEIGHBOUR_V6), 512, 1, Duration::ZERO), 1, "the LAN stays open to it");
     table.delete_policy(&net, EGRESS_NAT_CLIENT_ADDR).expect("unblock");

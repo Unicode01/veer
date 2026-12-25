@@ -290,6 +290,16 @@ fn a_full_cone_mapping_outlives_a_closed_connection() {
     let quiet = 500 + KERNEL_TCP_HALF_OPEN_TIMEOUT;
     assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet, true), "");
     assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet + 1, true), "tcp_full_cone_closed", "a minute after its last packet");
+
+    // Data between the FINs of the two sides takes the first mark off.
+    for mark in [KERNEL_FLOW_FLAG_FRONT_CLOSING, KERNEL_FLOW_FLAG_REPLY_CLOSING] {
+        let half = TcFlowValueV4 { flags: KERNEL_FLOW_FLAG_REPLY_SEEN | KERNEL_FLOW_FLAG_FULL_CONE | mark, ..one };
+        let quiet = 500 + KERNEL_TCP_HALF_CLOSED_TIMEOUT;
+        assert_eq!(kernel_flow_delete_reason(&key, &half, quiet, true), "");
+        assert_eq!(kernel_flow_delete_reason(&key, &half, quiet + 1, true), "tcp_full_cone_closed", "one side closed");
+        let alone = TcFlowValueV4 { flags: half.flags & !KERNEL_FLOW_FLAG_FULL_CONE, ..half };
+        assert_eq!(kernel_flow_delete_reason(&key, &alone, quiet + 1, true), "", "a connection of its own waits for the other side");
+    }
 }
 
 #[test]

@@ -10649,15 +10649,21 @@ static __always_inline int device_traffic_v6(struct __sk_buff *skb, __u32 direct
  * priority tag (VLAN 0), which the kernel takes for an untagged one later.
  * Those of a VLAN belong to its interface. The kernel also takes off any
  * number of priority tags one after another, but only behind this hook: a
- * second one, which nobody has a use for, would hide the packet here.
+ * second one, which nobody has a use for, would hide the packet here. A tag
+ * that names a VLAN behind the first one makes it a frame of that VLAN.
  */
 SEC("classifier/device_ingress_v6")
 int device_ingress_v6(struct __sk_buff *skb)
 {
+	__be16 tci = 0;
+
 	if (tc_frame_of_vlan(skb))
 		return TC_ACT_UNSPEC;
-	if (skb->protocol == bpf_htons(ETH_P_8021Q) || skb->protocol == bpf_htons(ETH_P_8021AD))
-		return TC_ACT_SHOT;
+	if (skb->protocol == bpf_htons(ETH_P_8021Q) || skb->protocol == bpf_htons(ETH_P_8021AD)) {
+		if (bpf_skb_load_bytes(skb, sizeof(struct ethhdr), &tci, sizeof(tci)) < 0)
+			return TC_ACT_SHOT;
+		return (tci & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0 ? TC_ACT_UNSPEC : TC_ACT_SHOT;
+	}
 	if (skb->protocol != bpf_htons(ETH_P_IPV6))
 		return TC_ACT_UNSPEC;
 	return device_traffic_v6(skb, FORWARD_TERMINAL_UP);
