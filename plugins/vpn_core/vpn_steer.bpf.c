@@ -274,8 +274,11 @@ static __always_inline int steer_v6(struct __sk_buff *skb, const struct veer_pac
 	ip = veer_ipv6_from_l2(pkt, l2);
 	if (!ip)
 		return 0;
-	/* Only global unicast (2000::/3) can leave by the default uplink. */
-	if ((ip->daddr[0] & 0xe0) != 0x20)
+	/* Only global unicast (2000::/3), and on a line with NAT64 what stands
+	 * for the IPv4 Internet there (64:ff9b::/32), can leave by the default
+	 * uplink. */
+	if ((ip->daddr[0] & 0xe0) != 0x20 &&
+	    (ip->daddr[0] != 0x00 || ip->daddr[1] != 0x64 || ip->daddr[2] != 0xff || ip->daddr[3] != 0x9b))
 		return 0;
 	choice = steer_by_mac(l2);
 	if (!choice) {

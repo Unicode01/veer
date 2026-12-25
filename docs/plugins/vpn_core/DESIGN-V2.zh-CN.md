@@ -74,7 +74,7 @@
 - `bypass`：目的地址绕过名单，命中的包不选出口（走原本的出向 NAT）；发往本机和本地网络的包 Veer Core 本来就不换出口。
 - `bypass_sets`（`0.20.0`）：内容也进绕过名单的规则集文件，例如 geoip cn，见 4.11。没有规则集时不存这个字段。
 - `ipv6`：支持三种模式：
-  - `block`（默认）：目的为全局单播（`2000::/3`）且不在 `bypass` 里的 IPv6 包在 Hook 里首包丢弃（不建 flow/缓存），防止从默认 WAN 泄露。
+  - `block`（默认）：目的为全局单播（`2000::/3`）或 NAT64（`64:ff9b::/32`，`0.24.4` 起；有些线路上它代表 IPv4 互联网）且不在 `bypass` 里的 IPv6 包在 Hook 里首包丢弃（不建 flow/缓存），防止从默认 WAN 泄露。
   - `route`（SDK contract 33，`dataplane.egress_targets.ipv6_route.v1`）：原生 IPv6 随 TUN / 双栈出口分流。插件对支持 IPv6 的出口（Mihomo / sing-box / Xray / TUN 及带 IPv6 地址的 WireGuard）在 `egress_target_plans` 声明 `"ipv6": {"mode": "route"}`，并为托管核心 TUN 分配内部 ULA 地址（`fdfe:dcba:9876:<slot>::1/126`）；`tc_steer` 对命中 `STEER_F_ROUTE_V6` 的全局单播 IPv6 调用 `veer_policy_select_egress(egress_id, 0)`（出口缺失黑洞 `64999` 时仍首包 `TC_ACT_SHOT` 保持 fail-closed），由 Veer Core 经每出口内核路由表（含 `unreachable default` fail-closed）路由进 TUN。
   - `allow`：不阻断、不换出口，照常走主路由 IPv6。
   ND、链路本地、ULA 和发往本机的 IPv6 不受影响（本机自己的全局地址，从 `0.24.0` 起，在分流接口上的才是这样，见 4.15）。IPv6 包按源 MAC、IPv6 源前缀和入口接口找规则。
