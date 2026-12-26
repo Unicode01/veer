@@ -11,6 +11,7 @@ use veer_gocompat::flag::FlagSet;
 use veer_gocompat::fmt::quote;
 use veer_gocompat::json::{self, GoValue};
 
+use crate::api_tls::check_named_certificate;
 use crate::cli_main::cli_flag_error;
 use crate::config::{
     load_config_data, normalize_experimental_feature_name, remote_management_token_warnings, EXPERIMENTAL_FEATURE_BRIDGE_XDP, EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG,
@@ -239,6 +240,18 @@ fn run_config_check_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
     }
     let data = std::fs::read(&path).map_err(|err| anyhow!("{}", crate::goerr::path_error("open", &path, &err)))?;
     let cfg = load_config_data(&data).map_err(|err| anyhow!("{path}: {err:#}"))?;
+    if crate::edition::NET_API && cfg.web_tls_enabled() {
+        // Relative names go by the daemon's working directory: the installation
+        // of this binary, or the one the file lies in.
+        let install_dir = flags.get_string("install-dir");
+        let (_, dir) = kernel_helper_cli_install_dir(&install_dir)?;
+        if let Err(err) = check_named_certificate(&cfg, &dir) {
+            let beside = std::path::Path::new(&path).parent().and_then(|dir| dir.to_str()).unwrap_or_default();
+            if !install_dir.is_empty() || check_named_certificate(&cfg, beside).is_err() {
+                return Err(anyhow!("{path}: web TLS: {err:#}"));
+            }
+        }
+    }
     let mut found = check_config(&data, &cfg);
     found.warnings.extend(remote_management_token_warnings(Some(&cfg)).iter().cloned());
     for warning in &found.warnings {
@@ -340,6 +353,23 @@ mod tests {
         // token can go.
         let (stdout, result) = check(&format!(r#"{{"web_token": "{TOKEN}", "plugin_admin_token": "{TOKEN}x"}}"#));
         assert!(result.is_ok() && stdout.contains("can be deleted: plugin_admin_token"), "{stdout}");
+        // The daemon does not start without the certificate it is to use.
+        let (cert, key) = (dir.0.join("own.pem"), dir.0.join("own.key"));
+        let named = |members: &str| format!(r#"{{"web_token": "{TOKEN}", "web_tls_cert_file": {}, "web_tls_key_file": {}{members}}}"#, serde_json::json!(cert), serde_json::json!(key));
+        assert_eq!(check(&named("")), ("FILE: ok\n".to_string(), Ok(())), "not used without web_tls");
+        if crate::edition::NET_API {
+            let (stdout, result) = check(&named(r#", "web_tls": true"#));
+            let err = result.unwrap_err();
+            assert!(stdout.is_empty() && err.starts_with("FILE: web TLS: ") && err.contains("own.pem"), "{err}");
+            let names = crate::api_tls::PanelCertificateNameSet { dns: vec!["panel.example".into()], ips: Vec::new() };
+            let (cert_pem, key_pem) = crate::api_tls::x509::generate_self_signed("panel.example", &names, 1_700_000_000, 4_000_000_000).unwrap();
+            std::fs::write(&cert, cert_pem).unwrap();
+            std::fs::write(&key, key_pem).unwrap();
+            assert_eq!(check(&named(r#", "web_tls": true"#)), ("FILE: ok\n".to_string(), Ok(())));
+            // A file of another installation: its certificate lies beside it.
+            let beside = format!(r#"{{"web_token": "{TOKEN}", "web_tls": true, "web_tls_cert_file": "own.pem", "web_tls_key_file": "own.key"}}"#);
+            assert_eq!(check(&beside), ("FILE: ok\n".to_string(), Ok(())));
+        }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         assert!(run_config_cli(&["config".to_string(), "lint".to_string()], &mut stdout, &mut stderr).1.is_err() && !stderr.is_empty());
         assert!(!run_config_cli(&["token".to_string()], &mut stdout, &mut stderr).0);

@@ -15,7 +15,7 @@ use veer_gocompat::time::GoTime;
 use super::{read_body, reply};
 use crate::api::{api_listen_addr, listen_address, listen_tcp, panel_reaches_remote_clients, ApiDeps};
 use crate::api_listener::api_addr_ip;
-use crate::api_tls::{load_x509_key_pair, resolve_panel_tls_path};
+use crate::api_tls::check_named_certificate;
 use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::host_config::{self as hc, Apply, AutoValues, Field, Kind, LiveConfig};
@@ -253,17 +253,8 @@ fn proc_net_listener(line: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
-/// The certificate files config.json names, if it does: with those Veer
-/// makes none of its own.
 fn named_certificate(base_dir: &str, next: &Config) -> Result<()> {
-    if next.web_tls_cert_file.is_empty() {
-        return Ok(());
-    }
-    let path = |file: &str| resolve_panel_tls_path(base_dir, file);
-    match load_x509_key_pair(&path(&next.web_tls_cert_file), &path(&next.web_tls_key_file)) {
-        Ok(_) => Ok(()),
-        Err(err) => Err(hc::refuse_change(422, "certificate_unreadable", "web_tls", &format!("{err:#}"))),
-    }
+    check_named_certificate(next, base_dir).map_err(|err| hc::refuse_change(422, "certificate_unreadable", "web_tls", &format!("{err:#}")))
 }
 
 fn locked_out(field: &str, message: &str) -> anyhow::Error {
