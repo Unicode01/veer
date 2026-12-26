@@ -383,6 +383,10 @@
       hide(hideOptions) {
         const hideOpts = hideOptions || {};
         const trigger = layer.trigger;
+        // While the layer is still open: a trigger that shows a preview on focus would open it again.
+        if (hideOpts.restoreFocus && trigger && trigger.isConnected !== false && !trigger.disabled && typeof trigger.focus === 'function') {
+          trigger.focus();
+        }
         if (trigger) trigger.setAttribute('aria-expanded', 'false');
         layer.trigger = null;
         layer.pinned = false;
@@ -390,9 +394,6 @@
           layer.el.classList.remove('is-visible', 'is-pinned');
           layer.el.hidden = true;
           app.clearNode(layer.el);
-        }
-        if (hideOpts.restoreFocus && trigger && trigger.isConnected !== false && !trigger.disabled && typeof trigger.focus === 'function') {
-          trigger.focus();
         }
         if (typeof opts.onHide === 'function') opts.onHide();
       },

@@ -2999,6 +2999,74 @@ test('diagnostics frames how full each map is by level, and a click leaves no ri
   await expectNoPageOverflow(page);
 });
 
+test('diagnostics opens the last reconcile with the pointer and the keyboard like the other details', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  const engine = (name, more) => ({ name, available: true, loaded: true, attachments_healthy: true, attachments: 8, active_entries: 12, last_reconcile_mode: 'steady', last_reconcile_ms: 12, ...more });
+  const runtime = { available: true, default_engine: 'auto', configured_order: ['tc', 'xdp'], traffic_stats: false, kernel_tc_flow_cache: true, engines: [
+    engine('tc'), engine('xdp', { last_reconcile_mode: 'rebuild', last_reconcile_error: 'attach xdp to eno1: device busy' })] };
+  await page.route('**/api/kernel/runtime', (route) => route.fulfill({ json: runtime }));
+  await page.route('**/api/kernel/memory', (route) => route.fulfill({ json: { kernel_release: '6.12.0', accuracy: 'usage', total_bytes: 0, map_count: 0, map_bytes: 0, program_count: 0, program_bytes: 0, maps: [], cpu: { bpf_stats_enabled: false } } }));
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await navigatePage(page, 'diagnostics');
+  const reconcile = page.locator('#kernelRuntimeTable .kernel-runtime-reconcile-badge');
+  const details = page.locator('#kernelRuntimeTable .kernel-runtime-detail-trigger');
+  const popover = page.locator('#kernelRuntimeFloatingTooltip');
+  await expect(reconcile).toHaveCount(2);
+  const look = (item) => item.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { text: style.color, line: style.textDecorationColor, shift: style.transform, frame: [style.borderTopWidth, style.paddingLeft, style.backgroundColor].join(' ') };
+  });
+  const press = async (item) => {
+    await item.hover();
+    await page.mouse.down();
+    const { shift } = await look(item);
+    await page.mouse.up();
+    return shift;
+  };
+  const down = await press(details.first());
+  expect(down).not.toBe('none');
+  await page.keyboard.press('Escape');
+
+  for (const [index, error] of [[0, false], [1, true]]) {
+    const item = reconcile.nth(index);
+    await page.mouse.move(0, 0);
+    const rest = await look(item);
+    expect(rest.frame, 'text, not a box').toBe('0px 0px rgba(0, 0, 0, 0)');
+    expect(rest.line).not.toBe(rest.text);
+    await item.hover();
+    const over = await look(item);
+    expect(over.line, 'the line is as strong as the text').toBe(over.text);
+    expect(over.text === rest.text, 'an error stays red').toBe(error);
+    expect(await press(item)).toBe(down);
+    // The click keeps the popover open, and the trigger marked, once the pointer has left.
+    await page.mouse.move(0, 0);
+    await expect(popover).toHaveClass(/is-pinned/);
+    expect(await look(item)).toEqual(over);
+    // Escape closes it for good, also after a click on its text took the focus from the trigger.
+    await popover.locator('.popover-title').click();
+    await page.mouse.move(0, 0);
+    await page.keyboard.press('Escape');
+    await expect(popover).toBeHidden();
+    await expect(item).toBeFocused();
+    expect(await look(item)).toEqual(rest);
+    await item.blur();
+  }
+
+  // From the keyboard the focus shows a preview; Enter and the space bar keep it open and close it again.
+  await reconcile.first().focus();
+  await expect(popover).toBeVisible();
+  await expect(popover).not.toHaveClass(/is-pinned/);
+  for (const key of ['Enter', 'Space']) {
+    await page.keyboard.press(key);
+    await expect(popover).toHaveClass(/is-pinned/);
+    await expect(popover).toContainText('12ms');
+    await expect(reconcile.first()).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press(key);
+    await expect(popover).toBeHidden();
+    await expect(reconcile.first()).toHaveAttribute('aria-expanded', 'false');
+  }
+});
+
 test('diagnostics keeps the detail buttons at the bottom right of their cards', async ({ page }, testInfo) => {
   await openDashboard(page, testInfo);
   const runtime = {
@@ -4898,6 +4966,41 @@ test('lists say that they are loading or could not be read, never that they are 
   await expect(hint.locator('.empty-retry')).toBeHidden();
   await expect(page.locator('#emptyAddRuleBtn')).toBeVisible();
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 503|restarting/.test(entry)));
+});
+
+test('a tag filters its list with the pointer and the keyboard', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  const common = { enabled: true, transparent: false, status: 'running', effective_engine: 'kernel', effective_kernel_engine: 'tc' };
+  const lists = {
+    rules: (id, tag) => ({ ...common, id, tag, in_interface: 'eth0', in_ip: '0.0.0.0', in_port: 80 + id, out_interface: '', out_ip: '10.0.0.2', out_port: 80, protocol: 'tcp', remark: 'rule ' + id }),
+    sites: (id, tag) => ({ ...common, id, tag, domain: 'site' + id + '.example.com', listen_ip: '0.0.0.0', listen_interface: 'eth0', backend_ip: '10.0.0.2', backend_http_port: 80, backend_https_port: 443 }),
+    ranges: (id, tag) => ({ ...common, id, tag, in_interface: 'eth0', in_ip: '0.0.0.0', start_port: id * 100, end_port: id * 100 + 9, out_interface: '', out_ip: '10.0.0.2', out_start_port: id * 100, protocol: 'tcp', remark: 'range ' + id })
+  };
+  for (const [tab, item] of Object.entries(lists)) {
+    await page.route('**/api/' + tab, (route) => route.fulfill({ json: [item(1, 'games'), item(2, 'web'), item(3, 'web')] }));
+    if (tab !== 'rules') await navigatePage(page, tab);
+    await page.evaluate(() => window.VeerApp.refreshActiveTab());
+    const tags = page.locator('#' + tab + 'Table .tag-badge');
+    await expect(tags, tab).toHaveText(['games', 'web', 'web']);
+    const web = page.locator('#' + tab + 'Table').getByRole('button', { name: 'web', exact: true }).first();
+    for (const key of ['Enter', 'Space']) {
+      await web.focus();
+      await page.keyboard.press(key);
+      await expect(tags, tab).toHaveText(['web', 'web']);
+      await expect(web).toHaveAttribute('aria-pressed', 'true');
+      await expect(web).toBeFocused();
+      await page.keyboard.press(key);
+      await expect(tags, tab).toHaveText(['games', 'web', 'web']);
+      await expect(web).toHaveAttribute('aria-pressed', 'false');
+      await expect(web).toBeFocused();
+    }
+    await web.hover();
+    await page.mouse.down();
+    expect(await web.evaluate((el) => getComputedStyle(el).transform), tab).not.toBe('none');
+    await page.mouse.up();
+    await expect(tags, tab).toHaveText(['web', 'web']);
+  }
 });
 
 test('rows with IPv6 addresses, long remarks and long tags stay inside the list', async ({ page }, testInfo) => {
