@@ -55,7 +55,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/ma
 - 回退规则：`VEER_VERSION=latest` 时，若还没有 release 或下载失败，回退为从源码构建 `VEER_REF`（默认 `main`）。指定了版本却下载失败、或校验不通过时，直接报错，不会回退。
 - `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 rustup、crates.io 与 zig 镜像。
 - `VEER_INSTALL_MODE`：固定为 `release` 或 `source`，可关闭上述自动选择。
-- `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，`0` 不安装；没有终端时 `ask` 按 `0` 处理。不安装时构建出的 veer 不能运行插件，本机已安装并启用插件或设置了 `VEER_INSTALL_PLUGINS=1` 时会在构建前停止。
+- `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，没有终端时 `ask` 也直接安装。设为 `0` 或在终端回答否时，脚本在构建前停止：Veer 本身由 Rust 编写，没有这些工具无法构建。release 安装（`VEER_INSTALL_MODE=release`）不需要它们。
 
 默认只安装 Veer 核心；设置 `VEER_INSTALL_PLUGINS=1` 才会安装 bundled stable 插件。支持 `apt`、`dnf/yum`、`apk` 以及 systemd/OpenRC。release 二进制带[可选内核扩展](KERNEL.zh-CN.md)支持，不带 `.ko`；需要时以 `VEER_BUILD_KERNEL_MODULE=1 VEER_INSTALL_KERNEL_MODULE=1` 部署，bootstrap 会用下载的二进制为当前内核构建模块。
 
@@ -80,7 +80,7 @@ ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 
 需要插件时额外上传 `veer-plugins.tar.gz`，并以 `VEER_INSTALL_PLUGINS=1 ./deploy.sh` 部署。安装插件文件与启用插件相互独立。插件与宿主随同一个 release 发布：每次升级，已安装、且插件包里有的插件都会更新为插件包中的版本（已安装版本比插件包新的保留）；没装过的插件不会新装，插件包里没有的插件（lab 与第三方插件）保持原样。
 
-升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（没有 Rust 的源码构建），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
+升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（自行构建时没有带上），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
 
 主机使用 UFW 时，新安装会放行 TCP `80` 和 `443`；面板不是只监听本机时，还会放行面板端口。升级不改动已有的 UFW 规则，只有这次运行改了面板端口，或让原来只监听本机的面板可以从外部访问时，才放行面板端口。
 
