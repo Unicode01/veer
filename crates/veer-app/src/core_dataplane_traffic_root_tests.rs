@@ -700,15 +700,19 @@ impl Connection {
     /// The client, a namespace and an address there, connects to `target`,
     /// which leads to the address of the server in its namespace.
     fn between(client: (&str, SocketAddr), target: SocketAddr, server: (&str, SocketAddr)) -> Connection {
+        Connection::try_between(client, target, server).unwrap_or_else(|err| panic!("connect {} to {target}: {err}", client.1))
+    }
+
+    /// The same, with the error of a client that does not get through.
+    fn try_between(client: (&str, SocketAddr), target: SocketAddr, server: (&str, SocketAddr)) -> std::io::Result<Connection> {
         let listener = in_named_netns(server.0, || TcpListener::bind(server.1).expect("listen on the backend"));
         let client = in_named_netns(client.0, || {
             let socket = Socket::new(Domain::for_address(target), Type::STREAM, None).expect("client socket");
             socket.set_reuse_address(true).unwrap();
             socket.bind(&SockAddr::from(client.1)).expect("bind the client");
             // Time for three SYNs.
-            socket.connect_timeout(&SockAddr::from(target), Duration::from_secs(5)).unwrap_or_else(|err| panic!("connect {} to {target}: {err}", client.1));
-            TcpStream::from(socket)
-        });
+            socket.connect_timeout(&SockAddr::from(target), Duration::from_secs(5)).map(|()| TcpStream::from(socket))
+        })?;
         let (server, seen) = listener.accept().expect("accept");
         for end in [&client, &server] {
             end.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -716,7 +720,7 @@ impl Connection {
         }
         let mut connection = Connection { client, server, seen };
         connection.exchange("a new connection");
-        connection
+        Ok(connection)
     }
 
     /// The server speaks first: its packets need the mapping to exist.
@@ -822,6 +826,21 @@ impl<'a> Forwarded<'a> {
 
     fn open(&self, port: u16) -> Connection {
         Connection::between((&self.t.client_ns, self.client(port)), self.front, (&self.t.backend_ns, self.backend))
+    }
+
+    /// The same, and once more after a reset, which a takeover ended with once
+    /// on a busy machine. The cause is not known: it never came back in 85000
+    /// takeovers. Both ends send again after a second here, at the same
+    /// moment, which two machines hardly do.
+    fn open_at_last(&self, port: u16) -> Connection {
+        match Connection::try_between((&self.t.client_ns, self.client(port)), self.front, (&self.t.backend_ns, self.backend)) {
+            Ok(connection) => connection,
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => {
+                eprintln!("{}: port {port}: {err}, once more", self.context);
+                self.open(port)
+            }
+            Err(err) => panic!("{}: port {port}: {err}", self.context),
+        }
     }
 
     /// Two resets that no TCP takes: from the client's address, or from the
@@ -1026,7 +1045,7 @@ fn root_transparent_forward_gives_way_to_a_new_connection() {
                     forget(server.take().unwrap(), &t.backend_ns);
                 }
                 ip(&t.client_ns, &format!("route add blackhole {}/32", old.front.ip()));
-                new.open(port).close();
+                new.open_at_last(port).close();
                 ip(&t.client_ns, &format!("route del blackhole {}/32", old.front.ip()));
             }
         }
